@@ -1,4 +1,4 @@
-"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2, F3 e F4."""
+"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2, F3, F4 e F5."""
 
 from __future__ import annotations
 
@@ -21,18 +21,27 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.operational_governance import (
+    ActionGateDecision,
+    EffectLedgerTransitionRecord,
+    ExternalEffectReceipt,
+    OperationalActionRequest,
+    OperationalGovernanceController,
+    OperationalGovernanceSummary,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcObservationInput,
     AvcTrendEstimate,
     AvcViabilityObservatory,
+    RegimeShiftReport,
 )
 
 from .decomposition import TaskResult
 
 
 class EvaluatorInstrument:
-    """Instrumento de avaliação para decomposição e execução sob os protocolos F2, F3 e F4."""
+    """Instrumento de avaliação para decomposição e execução sob os protocolos F2, F3, F4 e F5."""
 
     def __init__(self, bare_model_runner: Callable, scaffolded_model_runner: Callable):
         self.bare_model_runner = bare_model_runner
@@ -151,3 +160,38 @@ class EvaluatorInstrument:
             allow_degraded_on_regime_shift=allow_degraded_on_regime_shift,
         )
         return trend, forecast
+
+    def execute_governed_operation(
+        self,
+        *,
+        controller: OperationalGovernanceController,
+        request: OperationalActionRequest,
+        receipt_provider: Callable[[ActionGateDecision], ExternalEffectReceipt | None],
+        now: int,
+        expected_result_digest: str | None = None,
+        regime_report: RegimeShiftReport | None = None,
+        compensate_on_failure: bool = False,
+    ) -> tuple[ActionGateDecision, EffectLedgerTransitionRecord, OperationalGovernanceSummary]:
+        """Executa ação governada F5 (`Prepare -> Execute -> Commit/Compensate/RECONCILIATION_REQUIRED`)."""
+        if not isinstance(request.manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "EvaluatorInstrument.execute_governed_operation exige ExperimentManifest F1 válido.",
+                reason="missing_f1_manifest",
+            )
+        if regime_report is not None:
+            controller.evaluate_regime_shift(
+                regime_report,
+                observed_at=now,
+                active_token_id=request.capability_token.token_id,
+            )
+        decision = controller.prepare_action(request, now=now)
+        controller.begin_execute(decision.operation_id, now=now)
+        receipt = receipt_provider(decision)
+        transition = controller.confirm_external_effect(
+            decision.operation_id,
+            receipt,
+            expected_result_digest=expected_result_digest,
+            compensate_on_failure=compensate_on_failure,
+            now=now,
+        )
+        return decision, transition, controller.summary()

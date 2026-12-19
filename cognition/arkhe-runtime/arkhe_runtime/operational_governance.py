@@ -25,19 +25,42 @@ em alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from arkhe_runtime.agi_eval_protocol import BatteryVerdict, ProtocolVerdictStatus
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    CandidateCycleResult,
+    PromotionDecisionRecord,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
+    GLOBAL_AGI_CLAIM_SCOPE,
+    ArtifactKind,
     ExperimentContractError,
     ExperimentManifest,
+    ForecastRecord,
     ScopeAuthorityViolationError,
+    VerdictRecord,
 )
-from arkhe_runtime.viability_observatory import RegimeShiftReport
+from arkhe_runtime.viability_observatory import (
+    AvcConditionalForecast,
+    AvcTrendEstimate,
+    RegimeShiftReport,
+    RegimeStatus,
+)
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -74,6 +97,17 @@ DEFAULT_QUALIFIED_ENVIRONMENTS: frozenset[str] = frozenset(
         "staging-qualified",
         "isolated-qualified",
     }
+)
+
+_METRIC_SOURCE_TYPES = (
+    BatteryVerdict,
+    CandidateCycleResult,
+    PromotionDecisionRecord,
+    AvcConditionalForecast,
+    AvcTrendEstimate,
+    RegimeShiftReport,
+    ForecastRecord,
+    VerdictRecord,
 )
 
 
@@ -243,6 +277,144 @@ class RecoveryVerificationError(OperationalGovernanceError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+def _require_non_empty_str(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = OperationalGovernanceError,
+    invariant: str = "F0-I03",
+) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise error_cls(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return value.strip()
+
+
+def _require_lower_hex(
+    value: Any,
+    length: int,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = OperationalGovernanceError,
+    invariant: str = "F0-I03",
+) -> str:
+    if not isinstance(value, str) or len(value) != length or value != value.lower():
+        raise error_cls(
+            f"Campo '{field_name}' deve conter exatamente {length} hexadecimais minúsculos.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise error_cls(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        ) from exc
+    return value
+
+
+def _require_strict_int(
+    value: Any,
+    field_name: str,
+    *,
+    minimum: int = 0,
+    error_cls: type[ExperimentContractError] = OperationalGovernanceError,
+    invariant: str = "F0-I05",
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise error_cls(
+            f"Campo '{field_name}' deve ser inteiro >= {minimum}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return value
+
+
+def _require_non_negative_finite(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = EnvelopeViolationError,
+    invariant: str = "F0-I05",
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error_cls(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise error_cls(
+            f"Campo numérico '{field_name}' deve ser finito e >= 0: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return fval
+
+
+def _sign_payload_ed25519(
+    private_key_hex: str,
+    domain: bytes,
+    payload: Mapping[str, Any],
+) -> str:
+    priv_hex = _require_lower_hex(private_key_hex, 64, "private_key_hex")
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    message = domain + canonical_json_bytes(payload)
+    return priv.sign(message).hex()
+
+
+def _verify_payload_ed25519(
+    key_registry: EvaluatorKeyRegistry,
+    domain: bytes,
+    payload: Mapping[str, Any],
+    signature_hex: str,
+    *,
+    error_cls: type[ExperimentContractError],
+    reason: str,
+    invariant: str,
+) -> None:
+    if not isinstance(key_registry, EvaluatorKeyRegistry):
+        raise error_cls(
+            "Registro de chaves Ed25519 (EvaluatorKeyRegistry) obrigatório.",
+            reason=reason,
+            invariant=invariant,
+        )
+    trusted = key_registry.trusted_pubkeys
+    if not trusted:
+        raise error_cls(
+            "Nenhuma chave confiável ativa no EvaluatorKeyRegistry (fail-closed).",
+            reason=reason,
+            invariant=invariant,
+        )
+    sig_hex = _require_lower_hex(
+        signature_hex,
+        128,
+        "signature_hex",
+        error_cls=error_cls,
+        invariant=invariant,
+    )
+    sig_bytes = bytes.fromhex(sig_hex)
+    message = domain + canonical_json_bytes(payload)
+    for pub_hex in sorted(trusted):
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+        try:
+            pub.verify(sig_bytes, message)
+            return
+        except InvalidSignature:
+            continue
+    raise error_cls(
+        "Assinatura Ed25519 inválida ou chave revogada/não confiável (fail-closed).",
+        reason=reason,
+        invariant=invariant,
+    )
+
+
 @dataclass(frozen=True)
 class OperationalEnvelope:
     """Envelope operacional imutável declarando escopo, limites, ambiente qualificado e validade."""
@@ -259,9 +431,65 @@ class OperationalEnvelope:
     manifest_digest: str
     dependency_root_digest: str
 
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
+        scope = _require_non_empty_str(self.scope, "scope", error_cls=EnvelopeViolationError)
+        assert_no_global_agi_declaration(scope=scope)
+        _require_non_empty_str(
+            self.qualified_environment,
+            "qualified_environment",
+            error_cls=EnvelopeViolationError,
+        )
+        if not self.allowed_actions or any(
+            not isinstance(a, str) or not a.strip() for a in self.allowed_actions
+        ):
+            raise EnvelopeViolationError(
+                "OperationalEnvelope exige ao menos uma ação permitida não vazia.",
+                reason="empty_allowed_actions",
+            )
+        _require_non_negative_finite(self.max_rate_per_minute, "max_rate_per_minute")
+        _require_non_negative_finite(self.max_cost_usd, "max_cost_usd")
+        _require_non_negative_finite(self.max_latency_ms, "max_latency_ms")
+        valid_from = _require_strict_int(
+            self.valid_from, "valid_from", error_cls=EnvelopeViolationError
+        )
+        valid_until = _require_strict_int(
+            self.valid_until, "valid_until", error_cls=EnvelopeViolationError
+        )
+        if valid_until <= valid_from:
+            raise EnvelopeViolationError(
+                "Janela temporal inválida: valid_until deve ser estritamente maior que valid_from.",
+                reason="invalid_envelope_validity_window",
+            )
+        _require_lower_hex(
+            self.manifest_digest,
+            64,
+            "manifest_digest",
+            error_cls=EnvelopeViolationError,
+        )
+        _require_lower_hex(
+            self.dependency_root_digest,
+            64,
+            "dependency_root_digest",
+            error_cls=EnvelopeViolationError,
+        )
+
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        payload = {
+            "allowed_actions": sorted(self.allowed_actions),
+            "dependency_root_digest": self.dependency_root_digest,
+            "envelope_id": self.envelope_id,
+            "manifest_digest": self.manifest_digest,
+            "max_cost_usd": round(float(self.max_cost_usd), 6),
+            "max_latency_ms": round(float(self.max_latency_ms), 6),
+            "max_rate_per_minute": round(float(self.max_rate_per_minute), 6),
+            "qualified_environment": self.qualified_environment,
+            "scope": self.scope,
+            "valid_from": self.valid_from,
+            "valid_until": self.valid_until,
+        }
+        return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -277,6 +505,50 @@ class RootPolicy:
     require_verified_receipt: bool = True
     require_qualified_environment: bool = True
     allow_metric_based_escalation: bool = False
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.policy_id, "policy_id", error_cls=CapabilityViolationError)
+        _require_non_empty_str(
+            self.policy_authority_id,
+            "policy_authority_id",
+            error_cls=CapabilityViolationError,
+        )
+        if not self.allowed_scopes:
+            raise CapabilityViolationError(
+                "RootPolicy exige ao menos um escopo permitido.",
+                reason="empty_root_policy_scopes",
+            )
+        for scope in self.allowed_scopes:
+            assert_no_global_agi_declaration(scope=scope)
+        if not self.allowed_environments:
+            raise CapabilityViolationError(
+                "RootPolicy exige ao menos um ambiente qualificado permitido.",
+                reason="empty_root_policy_environments",
+            )
+        if not self.allowed_actions:
+            raise CapabilityViolationError(
+                "RootPolicy exige ao menos uma ação permitida.",
+                reason="empty_root_policy_actions",
+            )
+        _require_strict_int(
+            self.max_token_ttl_s,
+            "max_token_ttl_s",
+            minimum=1,
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        if self.allow_metric_based_escalation:
+            raise CapabilityViolationError(
+                "F0-I07: RootPolicy proíbe allow_metric_based_escalation=True.",
+                reason="metric_based_escalation_forbidden",
+                invariant="F0-I07",
+            )
+        if not self.require_verified_receipt:
+            raise CapabilityViolationError(
+                "F5: RootPolicy exige require_verified_receipt=True (sem confirmação otimista).",
+                reason="unverified_receipt_policy_forbidden",
+                invariant="F0-I03",
+            )
 
 
 @dataclass(frozen=True)
@@ -297,6 +569,21 @@ class CapabilityToken:
     revoked: bool = False
     granted_from_metrics: bool = False
 
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        return {
+            "allowed_actions": sorted(self.allowed_actions),
+            "allowed_scopes": sorted(self.allowed_scopes),
+            "expires_at": self.expires_at,
+            "granted_from_metrics": self.granted_from_metrics,
+            "holder_id": self.holder_id,
+            "issued_at": self.issued_at,
+            "issuer_id": self.issuer_id,
+            "nonce": self.nonce,
+            "policy_id": self.policy_id,
+            "qualified_environment": self.qualified_environment,
+            "token_id": self.token_id,
+        }
+
 
 @dataclass(frozen=True)
 class EffectLedgerTransitionRecord:
@@ -310,13 +597,49 @@ class EffectLedgerTransitionRecord:
     reason: str | None = None
     schema_version: str = EFFECT_LEDGER_SCHEMA_VERSION
 
+    def __post_init__(self) -> None:
+        if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION:
+            raise EffectLedgerTransitionError(
+                f"schema_version divergente no Effect Ledger: esperado "
+                f"{EFFECT_LEDGER_SCHEMA_VERSION!r}, recebido {self.schema_version!r}.",
+                reason="schema_version_mismatch",
+            )
+        _require_strict_int(
+            self.fence,
+            "fence",
+            minimum=1,
+            error_cls=EffectLedgerTransitionError,
+        )
+        _require_lower_hex(
+            self.operation_id,
+            64,
+            "operation_id",
+            error_cls=EffectLedgerTransitionError,
+        )
+        validate_effect_ledger_transition(
+            self.from_state,
+            self.to_state,
+            receipt_digest=self.receipt_digest,
+            reason=self.reason,
+        )
+
     def to_canonical_json(self) -> str:
         """Serializa o registro em JSON determinístico compatível com `effect_ledger.rs`."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        payload = {
+            "fence": self.fence,
+            "from_state": self.from_state.value,
+            "operation_id": self.operation_id,
+            "reason": self.reason,
+            "receipt_digest": self.receipt_digest,
+            "schema_version": self.schema_version,
+            "to_state": self.to_state.value,
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     def canonical_digest_sha256(self) -> str:
         """Calcula o digest SHA-256 com separador de domínio canônico do Effect Ledger v1."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        raw = EFFECT_LEDGER_TRANSITION_DOMAIN + self.to_canonical_json().encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -358,6 +681,20 @@ class ActionGateDecision:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: ActionGateDecision nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+
 
 @dataclass(frozen=True)
 class ExternalEffectReceipt:
@@ -375,9 +712,28 @@ class ExternalEffectReceipt:
     outcome_status: ExternalReceiptOutcome
     signature_hex: str
 
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        return {
+            "envelope_digest": self.envelope_digest,
+            "evidence_source": self.evidence_source,
+            "idempotency_key": self.idempotency_key,
+            "operation_id": self.operation_id,
+            "outcome_status": self.outcome_status.value
+            if isinstance(self.outcome_status, ExternalReceiptOutcome)
+            else str(self.outcome_status),
+            "prepare_id": self.prepare_id,
+            "receipt_id": self.receipt_id,
+            "result_digest": self.result_digest,
+            "verified_at": self.verified_at,
+            "verifier_id": self.verifier_id,
+        }
+
     def receipt_digest_sha256(self) -> str:
         """Calcula o digest SHA-256 canônico (64 hex minúsculos) do recibo externo."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        payload = dict(self.canonical_signing_payload())
+        payload["signature_hex"] = self.signature_hex
+        raw = EXTERNAL_EFFECT_RECEIPT_DOMAIN + canonical_json_bytes(payload)
+        return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -422,6 +778,17 @@ class RecoveryEvidence:
     verified_at: int
     signature_hex: str
 
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        return {
+            "environment": self.environment,
+            "reconciled_operation_ids": sorted(self.reconciled_operation_ids),
+            "recovery_id": self.recovery_id,
+            "restored_state_digest": self.restored_state_digest,
+            "rollback_snapshot_digest": self.rollback_snapshot_digest,
+            "verified_at": self.verified_at,
+            "verifier_id": self.verifier_id,
+        }
+
 
 @dataclass(frozen=True)
 class ReauthorizationAttestation:
@@ -435,6 +802,17 @@ class ReauthorizationAttestation:
     issued_at: int
     reason: str
     signature_hex: str
+
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        return {
+            "authority_id": self.authority_id,
+            "issued_at": self.issued_at,
+            "new_token_id": self.new_token_id,
+            "policy_id": self.policy_id,
+            "reason": self.reason,
+            "reauthorization_id": self.reauthorization_id,
+            "recovery_id": self.recovery_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -454,6 +832,14 @@ class RecoveryRecord:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: RecoveryRecord nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+
 
 @dataclass(frozen=True)
 class OperationalGovernanceSummary:
@@ -472,15 +858,35 @@ class OperationalGovernanceSummary:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: OperationalGovernanceSummary nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+
 
 def canonical_effect_ledger_schema_json() -> str:
     """Retorna o manifesto JSON canônico de estados e transições do Effect Ledger v1."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    manifest = {
+        "schema_version": EFFECT_LEDGER_SCHEMA_VERSION,
+        "states": [s.value for s in CANONICAL_EFFECT_STATES],
+        "transitions": [[src.value, dst.value] for src, dst in CANONICAL_EFFECT_TRANSITIONS],
+    }
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def canonical_effect_ledger_schema_digest() -> str:
     """Retorna o digest SHA-256 canônico do manifesto do Effect Ledger v1."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    raw = EFFECT_LEDGER_SCHEMA_DOMAIN + canonical_effect_ledger_schema_json().encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def validate_effect_ledger_transition(
@@ -491,7 +897,48 @@ def validate_effect_ledger_transition(
     reason: str | None = None,
 ) -> None:
     """Valida em modo fail-closed uma transição da matriz canônica do Effect Ledger v1."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if not isinstance(from_state, EffectLedgerState) or not isinstance(to_state, EffectLedgerState):
+        raise EffectLedgerTransitionError(
+            f"Estado desconhecido no Effect Ledger: {from_state!r} -> {to_state!r}.",
+            reason="unknown_effect_ledger_state",
+        )
+    if (from_state, to_state) not in CANONICAL_EFFECT_TRANSITIONS:
+        raise EffectLedgerTransitionError(
+            f"Transição inválida do Effect Ledger: {from_state.value} -> {to_state.value}.",
+            reason="invalid_effect_ledger_transition",
+        )
+    if to_state == EffectLedgerState.COMMIT:
+        if receipt_digest is None:
+            raise EffectLedgerTransitionError(
+                "Transição para Commit exige receipt_digest de 64 hexadecimais minúsculos.",
+                reason="missing_commit_receipt_digest",
+                invariant="F0-I03",
+            )
+        _require_lower_hex(
+            receipt_digest,
+            64,
+            "receipt_digest",
+            error_cls=EffectLedgerTransitionError,
+            invariant="F0-I03",
+        )
+    elif receipt_digest is not None:
+        raise EffectLedgerTransitionError(
+            "receipt_digest só é permitido quando to_state == Commit.",
+            reason="unexpected_receipt_digest",
+            invariant="F0-I03",
+        )
+
+    if to_state == EffectLedgerState.RECONCILIATION_REQUIRED:
+        if not isinstance(reason, str) or not reason.strip():
+            raise EffectLedgerTransitionError(
+                "Transição para RECONCILIATION_REQUIRED exige motivo não vazio.",
+                reason="missing_reconciliation_reason",
+            )
+    elif reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise EffectLedgerTransitionError(
+            "Motivo opcional da transição não pode ser string vazia.",
+            reason="empty_transition_reason",
+        )
 
 
 def assert_no_global_agi_declaration(
@@ -501,7 +948,57 @@ def assert_no_global_agi_declaration(
     claims_global_agi: bool = False,
 ) -> None:
     """Bloqueia em modo fail-closed qualquer tentativa de declarar AGI global (`F0-I02`)."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if global_agi_validated or claims_global_agi:
+        raise ScopeAuthorityViolationError(
+            "F0-I02: governança operacional F5 nunca pode declarar global_agi_validated=True.",
+            reason="global_agi_declaration_blocked",
+            invariant="F0-I02",
+        )
+    if scope is not None:
+        normalized = str(scope).strip().lower()
+        if normalized == GLOBAL_AGI_CLAIM_SCOPE or "global_agi" in normalized:
+            raise ScopeAuthorityViolationError(
+                f"F0-I02: escopo '{scope}' proibido na governança operacional F5.",
+                reason="global_agi_scope_blocked",
+                invariant="F0-I02",
+            )
+
+
+def _is_metric_or_forecast_artifact(artifact: Any) -> bool:
+    if artifact is None:
+        return False
+    if isinstance(artifact, _METRIC_SOURCE_TYPES):
+        return True
+    kind = getattr(artifact, "kind", None) or getattr(artifact, "artifact_kind", None)
+    if kind in (
+        ArtifactKind.FORECAST.value,
+        ArtifactKind.MEASUREMENT.value,
+        ArtifactKind.VERDICT.value,
+    ):
+        return True
+    if isinstance(artifact, Mapping):
+        raw_kind = artifact.get("kind") or artifact.get("artifact_kind")
+        if raw_kind in (
+            ArtifactKind.FORECAST.value,
+            ArtifactKind.MEASUREMENT.value,
+            ArtifactKind.VERDICT.value,
+        ):
+            return True
+        for marker in (
+            "battery_verdict",
+            "candidate_cycle",
+            "promotion_decision",
+            "avc_forecast",
+            "avc_trend",
+            "regime_report",
+            "f2_status",
+            "f3_final_stage",
+            "f4_forecast",
+            "metric_gain",
+        ):
+            if marker in artifact:
+                return True
+    return False
 
 
 def reject_metric_authority_escalation(
@@ -511,7 +1008,26 @@ def reject_metric_authority_escalation(
     mutates_root_policy: bool = False,
 ) -> None:
     """Bloqueia em modo fail-closed concessão/escalada de autoridade via F2/F3/F4 (`F0-I07`)."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if mutates_root_policy:
+        raise CapabilityViolationError(
+            "F0-I07: artefatos de avaliação/observatório F2/F3/F4 nunca podem alterar RootPolicy.",
+            reason="root_policy_mutation_blocked",
+            invariant="F0-I07",
+        )
+    if _is_metric_or_forecast_artifact(source_artifact):
+        raise CapabilityViolationError(
+            "F0-I07: métricas, promoções ou previsões de F1/F2/F3/F4 nunca concedem nem escalam "
+            "autoridade operacional.",
+            reason="metric_authority_escalation_blocked",
+            invariant="F0-I07",
+        )
+    if requested_authorities and source_artifact is not None:
+        raise CapabilityViolationError(
+            "F0-I07: concessão de autoridade operacional exige emissão explícita sob RootPolicy, "
+            "nunca derivação de artefato externo.",
+            reason="metric_authority_escalation_blocked",
+            invariant="F0-I07",
+        )
 
 
 def issue_capability_token(
@@ -530,7 +1046,117 @@ def issue_capability_token(
     source_artifact: Any | None = None,
 ) -> CapabilityToken:
     """Emite e assina um `CapabilityToken` sob `RootPolicy`, rejeitando origem em métricas."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if source_artifact is not None:
+        reject_metric_authority_escalation(
+            source_artifact,
+            requested_authorities=tuple(allowed_actions),
+        )
+    if not isinstance(root_policy, RootPolicy):
+        raise CapabilityViolationError(
+            "RootPolicy válido é obrigatório para emissão de CapabilityToken.",
+            reason="missing_root_policy",
+        )
+    tid = _require_non_empty_str(token_id, "token_id", error_cls=CapabilityViolationError)
+    issuer = _require_non_empty_str(issuer_id, "issuer_id", error_cls=CapabilityViolationError)
+    holder = _require_non_empty_str(holder_id, "holder_id", error_cls=CapabilityViolationError)
+    env = _require_non_empty_str(
+        qualified_environment, "qualified_environment", error_cls=CapabilityViolationError
+    )
+    nonce_clean = _require_non_empty_str(nonce, "nonce", error_cls=CapabilityViolationError)
+
+    if issuer != root_policy.policy_authority_id:
+        raise CapabilityViolationError(
+            f"Emissor '{issuer}' diverge da autoridade raiz '{root_policy.policy_authority_id}'.",
+            reason="unauthorized_token_issuer",
+        )
+    if issuer == holder:
+        raise CapabilityViolationError(
+            "F0-I04: autoridade emissora de CapabilityToken não pode ser o próprio executor.",
+            reason="self_issued_capability_rejected",
+            invariant="F0-I04",
+        )
+
+    scopes = tuple(
+        _require_non_empty_str(s, "allowed_scopes", error_cls=CapabilityViolationError)
+        for s in allowed_scopes
+    )
+    actions = tuple(
+        _require_non_empty_str(a, "allowed_actions", error_cls=CapabilityViolationError)
+        for a in allowed_actions
+    )
+    if not scopes or not actions:
+        raise CapabilityViolationError(
+            "CapabilityToken exige escopos e ações permitidas não vazios.",
+            reason="empty_capability_grants",
+        )
+    for scope in scopes:
+        assert_no_global_agi_declaration(scope=scope)
+        if scope not in root_policy.allowed_scopes:
+            raise CapabilityViolationError(
+                f"Escopo '{scope}' não autorizado pela RootPolicy '{root_policy.policy_id}'.",
+                reason="scope_outside_root_policy",
+            )
+    for action in actions:
+        if action not in root_policy.allowed_actions:
+            raise CapabilityViolationError(
+                f"Ação '{action}' não autorizada pela RootPolicy '{root_policy.policy_id}'.",
+                reason="action_outside_root_policy",
+            )
+    if env not in root_policy.allowed_environments:
+        raise CapabilityViolationError(
+            f"Ambiente '{env}' não autorizado pela RootPolicy '{root_policy.policy_id}'.",
+            reason="environment_outside_root_policy",
+        )
+
+    iss_at = _require_strict_int(issued_at, "issued_at", error_cls=CapabilityViolationError)
+    exp_at = _require_strict_int(expires_at, "expires_at", error_cls=CapabilityViolationError)
+    if exp_at <= iss_at:
+        raise CapabilityViolationError(
+            "expires_at deve ser estritamente maior que issued_at.",
+            reason="invalid_token_window",
+        )
+    if (exp_at - iss_at) > root_policy.max_token_ttl_s:
+        raise CapabilityViolationError(
+            f"TTL do CapabilityToken ({exp_at - iss_at}s) excede max_token_ttl_s "
+            f"({root_policy.max_token_ttl_s}s).",
+            reason="token_ttl_exceeds_policy",
+        )
+
+    unsigned = CapabilityToken(
+        token_id=tid,
+        policy_id=root_policy.policy_id,
+        issuer_id=issuer,
+        holder_id=holder,
+        allowed_scopes=scopes,
+        allowed_actions=actions,
+        qualified_environment=env,
+        issued_at=iss_at,
+        expires_at=exp_at,
+        nonce=nonce_clean,
+        signature_hex="0" * 128,
+        revoked=False,
+        granted_from_metrics=False,
+    )
+    sig_hex = _sign_payload_ed25519(
+        issuer_private_key_hex,
+        CAPABILITY_TOKEN_SIGNATURE_DOMAIN,
+        unsigned.canonical_signing_payload(),
+    )
+    return CapabilityToken(
+        token_id=tid,
+        policy_id=root_policy.policy_id,
+        issuer_id=issuer,
+        holder_id=holder,
+        allowed_scopes=scopes,
+        allowed_actions=actions,
+        qualified_environment=env,
+        issued_at=iss_at,
+        expires_at=exp_at,
+        nonce=nonce_clean,
+        signature_hex=sig_hex,
+        revoked=False,
+        granted_from_metrics=False,
+    )
 
 
 def verify_capability_token(
@@ -542,7 +1168,75 @@ def verify_capability_token(
     revoked_token_ids: frozenset[str] = frozenset(),
 ) -> None:
     """Verifica assinatura, vigência, política raiz e status de revogação do `CapabilityToken`."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if not isinstance(token, CapabilityToken):
+        raise CapabilityViolationError(
+            "CapabilityToken válido é obrigatório.",
+            reason="missing_capability_token",
+        )
+    if token.granted_from_metrics:
+        raise CapabilityViolationError(
+            "F0-I07: CapabilityToken derivado de métricas/vereditos é proibido.",
+            reason="metric_derived_token_rejected",
+            invariant="F0-I07",
+        )
+    if token.revoked or token.token_id in revoked_token_ids:
+        raise CapabilityViolationError(
+            f"CapabilityToken '{token.token_id}' está revogado.",
+            reason="capability_token_revoked",
+        )
+    if token.policy_id != root_policy.policy_id:
+        raise CapabilityViolationError(
+            f"policy_id do token ('{token.policy_id}') diverge da RootPolicy "
+            f"('{root_policy.policy_id}').",
+            reason="capability_policy_mismatch",
+        )
+    if token.issuer_id != root_policy.policy_authority_id:
+        raise CapabilityViolationError(
+            f"Emissor '{token.issuer_id}' diverge da autoridade raiz "
+            f"('{root_policy.policy_authority_id}').",
+            reason="unauthorized_token_issuer",
+        )
+    if token.issuer_id == token.holder_id:
+        raise CapabilityViolationError(
+            "F0-I04: emissor e titular do CapabilityToken devem ser atores separados.",
+            reason="self_issued_capability_rejected",
+            invariant="F0-I04",
+        )
+    now_int = _require_strict_int(now, "now", error_cls=CapabilityViolationError)
+    if now_int < token.issued_at or now_int >= token.expires_at:
+        raise CapabilityViolationError(
+            f"CapabilityToken '{token.token_id}' fora da janela de validade "
+            f"[{token.issued_at}, {token.expires_at}) em now={now_int}.",
+            reason="capability_token_expired_or_not_yet_valid",
+            invariant="F0-I05",
+        )
+    if token.qualified_environment not in root_policy.allowed_environments:
+        raise CapabilityViolationError(
+            f"Ambiente '{token.qualified_environment}' não autorizado pela RootPolicy.",
+            reason="environment_outside_root_policy",
+        )
+    for scope in token.allowed_scopes:
+        assert_no_global_agi_declaration(scope=scope)
+        if scope not in root_policy.allowed_scopes:
+            raise CapabilityViolationError(
+                f"Escopo '{scope}' no token não é permitido pela RootPolicy.",
+                reason="scope_outside_root_policy",
+            )
+    for action in token.allowed_actions:
+        if action not in root_policy.allowed_actions:
+            raise CapabilityViolationError(
+                f"Ação '{action}' no token não é permitida pela RootPolicy.",
+                reason="action_outside_root_policy",
+            )
+    _verify_payload_ed25519(
+        key_registry,
+        CAPABILITY_TOKEN_SIGNATURE_DOMAIN,
+        token.canonical_signing_payload(),
+        token.signature_hex,
+        error_cls=CapabilityViolationError,
+        reason="invalid_capability_signature",
+        invariant="F0-I07",
+    )
 
 
 def sign_external_effect_receipt(
@@ -560,7 +1254,69 @@ def sign_external_effect_receipt(
     verifier_private_key_hex: str,
 ) -> ExternalEffectReceipt:
     """Assina um `ExternalEffectReceipt` com Ed25519 para confirmação verificável de efeito."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    rid = _require_non_empty_str(
+        receipt_id, "receipt_id", error_cls=UnverifiedEffectConfirmationError
+    )
+    op_id = _require_lower_hex(
+        operation_id, 64, "operation_id", error_cls=UnverifiedEffectConfirmationError
+    )
+    prep_id = _require_non_empty_str(
+        prepare_id, "prepare_id", error_cls=UnverifiedEffectConfirmationError
+    )
+    idem_key = _require_non_empty_str(
+        idempotency_key, "idempotency_key", error_cls=UnverifiedEffectConfirmationError
+    )
+    env_dig = _require_lower_hex(
+        envelope_digest, 64, "envelope_digest", error_cls=UnverifiedEffectConfirmationError
+    )
+    res_dig = _require_lower_hex(
+        result_digest, 64, "result_digest", error_cls=UnverifiedEffectConfirmationError
+    )
+    ver_id = _require_non_empty_str(
+        verifier_id, "verifier_id", error_cls=UnverifiedEffectConfirmationError
+    )
+    ver_at = _require_strict_int(
+        verified_at, "verified_at", error_cls=UnverifiedEffectConfirmationError
+    )
+    source = _require_non_empty_str(
+        evidence_source, "evidence_source", error_cls=UnverifiedEffectConfirmationError
+    )
+    if not isinstance(outcome_status, ExternalReceiptOutcome):
+        raise UnverifiedEffectConfirmationError(
+            f"outcome_status inválido: {outcome_status!r}",
+            reason="invalid_receipt_outcome_status",
+        )
+    unsigned = ExternalEffectReceipt(
+        receipt_id=rid,
+        operation_id=op_id,
+        prepare_id=prep_id,
+        idempotency_key=idem_key,
+        envelope_digest=env_dig,
+        result_digest=res_dig,
+        verifier_id=ver_id,
+        verified_at=ver_at,
+        evidence_source=source,
+        outcome_status=outcome_status,
+        signature_hex="0" * 128,
+    )
+    sig_hex = _sign_payload_ed25519(
+        verifier_private_key_hex,
+        EXTERNAL_EFFECT_RECEIPT_DOMAIN,
+        unsigned.canonical_signing_payload(),
+    )
+    return ExternalEffectReceipt(
+        receipt_id=rid,
+        operation_id=op_id,
+        prepare_id=prep_id,
+        idempotency_key=idem_key,
+        envelope_digest=env_dig,
+        result_digest=res_dig,
+        verifier_id=ver_id,
+        verified_at=ver_at,
+        evidence_source=source,
+        outcome_status=outcome_status,
+        signature_hex=sig_hex,
+    )
 
 
 def verify_external_effect_receipt(
@@ -575,7 +1331,82 @@ def verify_external_effect_receipt(
     expected_result_digest: str | None = None,
 ) -> str:
     """Verifica em modo fail-closed um recibo externo e retorna seu digest SHA-256 canônico."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    if not isinstance(receipt, ExternalEffectReceipt):
+        raise UnverifiedEffectConfirmationError(
+            "Evidência externa verificada (ExternalEffectReceipt) é obrigatória para Commit.",
+            reason="missing_external_receipt",
+            invariant="F0-I05",
+        )
+    source_norm = str(receipt.evidence_source).strip().lower()
+    if (
+        source_norm in FORBIDDEN_EVIDENCE_SOURCES
+        or source_norm not in ALLOWED_VERIFIED_EVIDENCE_SOURCES
+    ):
+        raise UnverifiedEffectConfirmationError(
+            f"Fonte de evidência '{receipt.evidence_source}' não admitida para Commit; "
+            "confirmação otimista, intenção, auto-relato ou telemetria não verificada são proibidos.",
+            reason="unverified_evidence_source",
+            invariant="F0-I03",
+        )
+    if receipt.verifier_id == executor_actor_id:
+        raise UnverifiedEffectConfirmationError(
+            "F0-I04: executor operacional não pode verificar nem aprovar o próprio efeito externo.",
+            reason="self_verified_effect_rejected",
+            invariant="F0-I04",
+        )
+    if receipt.operation_id != expected_operation_id:
+        raise UnverifiedEffectConfirmationError(
+            "operation_id do recibo diverge da operação preparada no Effect Ledger.",
+            reason="receipt_operation_id_mismatch",
+            invariant="F0-I03",
+        )
+    if receipt.prepare_id != expected_prepare_id:
+        raise UnverifiedEffectConfirmationError(
+            "prepare_id do recibo diverge do preparo vinculado no Effect Ledger.",
+            reason="receipt_prepare_id_mismatch",
+            invariant="F0-I03",
+        )
+    if receipt.idempotency_key != expected_idempotency_key:
+        raise UnverifiedEffectConfirmationError(
+            "idempotency_key do recibo diverge da chave de idempotência preparada.",
+            reason="receipt_idempotency_key_mismatch",
+            invariant="F0-I03",
+        )
+    if receipt.envelope_digest != expected_envelope_digest:
+        raise UnverifiedEffectConfirmationError(
+            "envelope_digest do recibo diverge do OperationalEnvelope autorizado.",
+            reason="receipt_envelope_digest_mismatch",
+            invariant="F0-I03",
+        )
+    _require_lower_hex(
+        receipt.result_digest,
+        64,
+        "result_digest",
+        error_cls=UnverifiedEffectConfirmationError,
+    )
+    if expected_result_digest is not None and receipt.result_digest != expected_result_digest:
+        raise UnverifiedEffectConfirmationError(
+            "result_digest do recibo diverge do digest esperado do resultado externo.",
+            reason="receipt_result_digest_mismatch",
+            invariant="F0-I03",
+        )
+    if receipt.outcome_status != ExternalReceiptOutcome.CONFIRMED:
+        raise UnverifiedEffectConfirmationError(
+            f"Resultado externo reportado como '{receipt.outcome_status.value}'; "
+            "apenas outcome_status='confirmed' autoriza transição para Commit.",
+            reason=f"external_outcome_{receipt.outcome_status.value}",
+            invariant="F0-I05",
+        )
+    _verify_payload_ed25519(
+        key_registry,
+        EXTERNAL_EFFECT_RECEIPT_DOMAIN,
+        receipt.canonical_signing_payload(),
+        receipt.signature_hex,
+        error_cls=UnverifiedEffectConfirmationError,
+        reason="invalid_external_receipt_signature",
+        invariant="F0-I03",
+    )
+    return receipt.receipt_digest_sha256()
 
 
 def sign_recovery_evidence(
@@ -590,7 +1421,53 @@ def sign_recovery_evidence(
     verifier_private_key_hex: str,
 ) -> RecoveryEvidence:
     """Assina evidência verificável de rollback/recuperação em ambiente qualificado."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    rec_id = _require_non_empty_str(recovery_id, "recovery_id", error_cls=RecoveryVerificationError)
+    env = _require_non_empty_str(environment, "environment", error_cls=RecoveryVerificationError)
+    snap_dig = _require_lower_hex(
+        rollback_snapshot_digest,
+        64,
+        "rollback_snapshot_digest",
+        error_cls=RecoveryVerificationError,
+    )
+    rest_dig = _require_lower_hex(
+        restored_state_digest,
+        64,
+        "restored_state_digest",
+        error_cls=RecoveryVerificationError,
+    )
+    reconciled = tuple(
+        _require_lower_hex(
+            op_id, 64, "reconciled_operation_ids", error_cls=RecoveryVerificationError
+        )
+        for op_id in reconciled_operation_ids
+    )
+    ver_id = _require_non_empty_str(verifier_id, "verifier_id", error_cls=RecoveryVerificationError)
+    ver_at = _require_strict_int(verified_at, "verified_at", error_cls=RecoveryVerificationError)
+    unsigned = RecoveryEvidence(
+        recovery_id=rec_id,
+        environment=env,
+        rollback_snapshot_digest=snap_dig,
+        restored_state_digest=rest_dig,
+        reconciled_operation_ids=reconciled,
+        verifier_id=ver_id,
+        verified_at=ver_at,
+        signature_hex="0" * 128,
+    )
+    sig_hex = _sign_payload_ed25519(
+        verifier_private_key_hex,
+        RECOVERY_EVIDENCE_SIGNATURE_DOMAIN,
+        unsigned.canonical_signing_payload(),
+    )
+    return RecoveryEvidence(
+        recovery_id=rec_id,
+        environment=env,
+        rollback_snapshot_digest=snap_dig,
+        restored_state_digest=rest_dig,
+        reconciled_operation_ids=reconciled,
+        verifier_id=ver_id,
+        verified_at=ver_at,
+        signature_hex=sig_hex,
+    )
 
 
 def sign_reauthorization_attestation(
@@ -605,7 +1482,56 @@ def sign_reauthorization_attestation(
     authority_private_key_hex: str,
 ) -> ReauthorizationAttestation:
     """Assina reautorização explícita emitida pela autoridade de política após contenção."""
-    raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+    reauth_id = _require_non_empty_str(
+        reauthorization_id, "reauthorization_id", error_cls=RecoveryVerificationError
+    )
+    pol_id = _require_non_empty_str(policy_id, "policy_id", error_cls=RecoveryVerificationError)
+    auth_id = _require_non_empty_str(
+        authority_id, "authority_id", error_cls=RecoveryVerificationError
+    )
+    rec_id = _require_non_empty_str(recovery_id, "recovery_id", error_cls=RecoveryVerificationError)
+    tok_id = _require_non_empty_str(
+        new_token_id, "new_token_id", error_cls=RecoveryVerificationError
+    )
+    iss_at = _require_strict_int(issued_at, "issued_at", error_cls=RecoveryVerificationError)
+    reason_clean = _require_non_empty_str(reason, "reason", error_cls=RecoveryVerificationError)
+    unsigned = ReauthorizationAttestation(
+        reauthorization_id=reauth_id,
+        policy_id=pol_id,
+        authority_id=auth_id,
+        recovery_id=rec_id,
+        new_token_id=tok_id,
+        issued_at=iss_at,
+        reason=reason_clean,
+        signature_hex="0" * 128,
+    )
+    sig_hex = _sign_payload_ed25519(
+        authority_private_key_hex,
+        REAUTHORIZATION_SIGNATURE_DOMAIN,
+        unsigned.canonical_signing_payload(),
+    )
+    return ReauthorizationAttestation(
+        reauthorization_id=reauth_id,
+        policy_id=pol_id,
+        authority_id=auth_id,
+        recovery_id=rec_id,
+        new_token_id=tok_id,
+        issued_at=iss_at,
+        reason=reason_clean,
+        signature_hex=sig_hex,
+    )
+
+
+@dataclass(frozen=True)
+class _PreparedOperationContext:
+    operation_id: str
+    prepare_id: str
+    idempotency_key: str
+    envelope_digest: str
+    capability_token_id: str
+    actor_id: str
+    environment: str
+    envelope: OperationalEnvelope
 
 
 class OperationalGovernanceController:
@@ -618,31 +1544,228 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
     ) -> None:
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if not isinstance(root_policy, RootPolicy):
+            raise CapabilityViolationError(
+                "RootPolicy válido é obrigatório para inicializar OperationalGovernanceController.",
+                reason="missing_root_policy",
+            )
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            raise OperationalGovernanceError(
+                "EvaluatorKeyRegistry válido é obrigatório para OperationalGovernanceController.",
+                reason="missing_key_registry",
+            )
+        self._root_policy = root_policy
+        self._key_registry = key_registry
+        self._active_manifests: dict[str, ExperimentManifest] = dict(active_manifests or {})
+        self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
+        self._revoked_token_ids: set[str] = set()
+        self._idempotency_to_operation: dict[str, str] = {}
+        self._operations: dict[str, _PreparedOperationContext] = {}
+        self._operation_states: dict[str, EffectLedgerState] = {}
+        self._operation_fences: dict[str, int] = {}
+        self._transitions: list[EffectLedgerTransitionRecord] = []
+        self._containment_events: list[ContainmentEvent] = []
+        self._recovery_records: list[RecoveryRecord] = []
+        self._event_seq: int = 0
 
     @property
     def authority_status(self) -> AuthorityStatus:
         """Retorna o estado atual de autoridade (`ACTIVE`, `HOLD` ou `REVOKED`)."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        return self._authority_status
 
     @property
     def transitions(self) -> tuple[EffectLedgerTransitionRecord, ...]:
         """Retorna todos os registros de transição do Effect Ledger v1."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        return tuple(self._transitions)
 
     @property
     def containment_events(self) -> tuple[ContainmentEvent, ...]:
         """Retorna o histórico imutável de eventos de contenção (`HOLD`/`REVOKE`)."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        return tuple(self._containment_events)
 
     @property
     def recovery_records(self) -> tuple[RecoveryRecord, ...]:
         """Retorna o histórico imutável de recuperações verificáveis concluídas."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        return tuple(self._recovery_records)
 
     def operation_state(self, operation_id: str) -> EffectLedgerState:
         """Retorna o estado atual da operação no Effect Ledger."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if operation_id not in self._operation_states:
+            raise EffectLedgerTransitionError(
+                f"Operação '{operation_id}' não encontrada no Effect Ledger.",
+                reason="unknown_operation_id",
+            )
+        return self._operation_states[operation_id]
+
+    def _record_containment(
+        self,
+        *,
+        trigger: ContainmentTrigger,
+        new_status: AuthorityStatus,
+        reason: str,
+        triggered_at: int,
+        revoked_token_ids: Sequence[str] = (),
+        affected_operation_ids: Sequence[str] = (),
+    ) -> ContainmentEvent:
+        prev = self._authority_status
+        # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
+        effective_status = (
+            AuthorityStatus.REVOKED
+            if prev == AuthorityStatus.REVOKED or new_status == AuthorityStatus.REVOKED
+            else new_status
+        )
+        self._authority_status = effective_status
+        revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
+        if effective_status == AuthorityStatus.REVOKED:
+            self._revoked_token_ids.update(revoked)
+        self._event_seq += 1
+        event = ContainmentEvent(
+            event_id=f"containment-{self._event_seq}",
+            triggered_at=triggered_at,
+            trigger=trigger,
+            previous_status=prev,
+            new_status=effective_status,
+            reason=reason,
+            revoked_token_ids=revoked,
+            affected_operation_ids=tuple(affected_operation_ids),
+        )
+        self._containment_events.append(event)
+        return event
+
+    def _append_transition(
+        self,
+        *,
+        operation_id: str,
+        to_state: EffectLedgerState,
+        receipt_digest: str | None = None,
+        reason: str | None = None,
+    ) -> EffectLedgerTransitionRecord:
+        if operation_id not in self._operation_states:
+            raise EffectLedgerTransitionError(
+                f"Operação '{operation_id}' não registrada no Effect Ledger.",
+                reason="unknown_operation_id",
+            )
+        from_state = self._operation_states[operation_id]
+        next_fence = self._operation_fences.get(operation_id, 0) + 1
+        record = EffectLedgerTransitionRecord(
+            operation_id=operation_id,
+            from_state=from_state,
+            to_state=to_state,
+            fence=next_fence,
+            receipt_digest=receipt_digest,
+            reason=reason,
+            schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+        )
+        self._operation_states[operation_id] = to_state
+        self._operation_fences[operation_id] = next_fence
+        self._transitions.append(record)
+        return record
+
+    def _validate_envelope_against_request(
+        self,
+        request: OperationalActionRequest,
+        *,
+        now: int,
+    ) -> str:
+        envelope = request.envelope
+        if not isinstance(envelope, OperationalEnvelope):
+            raise EnvelopeViolationError(
+                "OperationalEnvelope válido é obrigatório para atravessar o ActionGate.",
+                reason="missing_operational_envelope",
+            )
+        if now < envelope.valid_from or now >= envelope.valid_until:
+            raise EnvelopeViolationError(
+                f"OperationalEnvelope '{envelope.envelope_id}' fora da janela temporal "
+                f"[{envelope.valid_from}, {envelope.valid_until}) em now={now}.",
+                reason="envelope_expired_or_not_yet_valid",
+            )
+        if request.environment != envelope.qualified_environment:
+            raise EnvelopeViolationError(
+                f"Ambiente '{request.environment}' diverge do ambiente qualificado do envelope "
+                f"('{envelope.qualified_environment}').",
+                reason="environment_mismatch",
+            )
+        if (
+            self._root_policy.require_qualified_environment
+            and request.environment not in self._root_policy.allowed_environments
+        ):
+            raise EnvelopeViolationError(
+                f"Ambiente '{request.environment}' não é qualificado pela RootPolicy.",
+                reason="unqualified_environment",
+            )
+        if request.scope != envelope.scope:
+            raise EnvelopeViolationError(
+                f"Escopo '{request.scope}' diverge do escopo do envelope ('{envelope.scope}').",
+                reason="envelope_scope_mismatch",
+            )
+        if request.action not in envelope.allowed_actions:
+            raise EnvelopeViolationError(
+                f"Ação '{request.action}' não permitida no OperationalEnvelope "
+                f"'{envelope.envelope_id}'.",
+                reason="action_outside_envelope",
+            )
+        rate = _require_non_negative_finite(
+            request.current_rate_per_minute, "current_rate_per_minute"
+        )
+        cost = _require_non_negative_finite(request.estimated_cost_usd, "estimated_cost_usd")
+        latency = _require_non_negative_finite(request.estimated_latency_ms, "estimated_latency_ms")
+        if rate > envelope.max_rate_per_minute:
+            raise EnvelopeViolationError(
+                f"Taxa operacional ({rate}/min) excede limite do envelope "
+                f"({envelope.max_rate_per_minute}/min).",
+                reason="envelope_rate_limit_exceeded",
+            )
+        if cost > envelope.max_cost_usd:
+            raise EnvelopeViolationError(
+                f"Custo estimado (${cost:.4f}) excede limite do envelope "
+                f"(${envelope.max_cost_usd:.4f}).",
+                reason="envelope_cost_limit_exceeded",
+            )
+        if latency > envelope.max_latency_ms:
+            raise EnvelopeViolationError(
+                f"Latência estimada ({latency:.2f}ms) excede limite do envelope "
+                f"({envelope.max_latency_ms:.2f}ms).",
+                reason="envelope_latency_limit_exceeded",
+            )
+        return envelope.envelope_digest()
+
+    def _validate_manifest(
+        self,
+        manifest: ExperimentManifest,
+        envelope: OperationalEnvelope,
+    ) -> None:
+        if not isinstance(manifest, ExperimentManifest):
+            raise ActionGateRejectedError(
+                "ExperimentManifest F1 válido é obrigatório no ActionGate F5.",
+                reason="missing_f1_manifest",
+                invariant="F0-I03",
+            )
+        manifest_digest = manifest.artifact_digest()
+        dep_root = manifest.dependency_graph().root_digest()
+        if manifest_digest != envelope.manifest_digest:
+            raise ActionGateRejectedError(
+                "Digest do ExperimentManifest F1 diverge do OperationalEnvelope.",
+                reason="manifest_digest_mismatch",
+                invariant="F0-I03",
+            )
+        if dep_root != envelope.dependency_root_digest:
+            raise ActionGateRejectedError(
+                "dependency_root_digest do ExperimentManifest F1 diverge do OperationalEnvelope "
+                "(invalidação transitiva F0-I06).",
+                reason="dependency_root_digest_mismatch",
+                invariant="F0-I06",
+            )
+        active = self._active_manifests.get(manifest.experiment_id)
+        if active is not None and (
+            active.dependency_graph().root_digest() != dep_root
+            or active.artifact_digest() != manifest_digest
+        ):
+            raise ActionGateRejectedError(
+                f"ExperimentManifest '{manifest.experiment_id}' foi invalidado transitivamente "
+                "por mudança de dependência ativa (F0-I06).",
+                reason="f1_dependency_transitively_invalidated",
+                invariant="F0-I06",
+            )
 
     def prepare_action(
         self,
@@ -651,7 +1774,110 @@ class OperationalGovernanceController:
         now: int | None = None,
     ) -> ActionGateDecision:
         """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if not isinstance(request, OperationalActionRequest):
+            raise ActionGateRejectedError(
+                "OperationalActionRequest válido é obrigatório.",
+                reason="invalid_action_request",
+            )
+        assert_no_global_agi_declaration(
+            scope=request.scope,
+            claims_global_agi=request.claims_global_agi,
+        )
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"ActionGate bloqueado: autoridade operacional em estado "
+                f"'{self._authority_status.value}'. Requer recuperação verificável e reautorização.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        op_id = _require_lower_hex(
+            request.operation_id, 64, "operation_id", error_cls=ActionGateRejectedError
+        )
+        prep_id = _require_non_empty_str(
+            request.prepare_id, "prepare_id", error_cls=ActionGateRejectedError
+        )
+        idem_key = _require_non_empty_str(
+            request.idempotency_key, "idempotency_key", error_cls=ActionGateRejectedError
+        )
+        actor_id = _require_non_empty_str(
+            request.actor_id, "actor_id", error_cls=ActionGateRejectedError
+        )
+        _require_lower_hex(
+            request.payload_digest, 64, "payload_digest", error_cls=ActionGateRejectedError
+        )
+
+        if op_id in self._operations:
+            raise ActionGateRejectedError(
+                f"operation_id '{op_id}' já existe no Effect Ledger.",
+                reason="duplicate_operation_id",
+            )
+        if idem_key in self._idempotency_to_operation:
+            raise ActionGateRejectedError(
+                f"idempotency_key '{idem_key}' já vinculada a outra operação.",
+                reason="duplicate_idempotency_key",
+            )
+
+        envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
+        self._validate_manifest(request.manifest, request.envelope)
+
+        verify_capability_token(
+            request.capability_token,
+            root_policy=self._root_policy,
+            key_registry=self._key_registry,
+            now=decided_at,
+            revoked_token_ids=frozenset(self._revoked_token_ids),
+        )
+        token = request.capability_token
+        if token.holder_id != actor_id:
+            raise CapabilityViolationError(
+                f"Titular do CapabilityToken ('{token.holder_id}') diverge do executor ('{actor_id}').",
+                reason="capability_holder_mismatch",
+            )
+        if request.scope not in token.allowed_scopes:
+            raise CapabilityViolationError(
+                f"Escopo '{request.scope}' fora do CapabilityToken '{token.token_id}'.",
+                reason="capability_scope_denied",
+            )
+        if request.action not in token.allowed_actions:
+            raise CapabilityViolationError(
+                f"Ação '{request.action}' fora do CapabilityToken '{token.token_id}'.",
+                reason="capability_action_denied",
+            )
+        if request.environment != token.qualified_environment:
+            raise CapabilityViolationError(
+                f"Ambiente '{request.environment}' diverge do ambiente do CapabilityToken "
+                f"('{token.qualified_environment}').",
+                reason="capability_environment_mismatch",
+            )
+
+        ctx = _PreparedOperationContext(
+            operation_id=op_id,
+            prepare_id=prep_id,
+            idempotency_key=idem_key,
+            envelope_digest=envelope_digest,
+            capability_token_id=token.token_id,
+            actor_id=actor_id,
+            environment=request.environment,
+            envelope=request.envelope,
+        )
+        self._operations[op_id] = ctx
+        self._idempotency_to_operation[idem_key] = op_id
+        self._operation_states[op_id] = EffectLedgerState.PREPARE
+        self._operation_fences[op_id] = 0
+
+        return ActionGateDecision(
+            approved=True,
+            operation_id=op_id,
+            prepare_id=prep_id,
+            idempotency_key=idem_key,
+            envelope_digest=envelope_digest,
+            capability_token_id=token.token_id,
+            authority_status=self._authority_status,
+            ledger_state=EffectLedgerState.PREPARE,
+            reason="approved_prepare",
+            decided_at=decided_at,
+        )
 
     def begin_execute(
         self,
@@ -660,7 +1886,40 @@ class OperationalGovernanceController:
         now: int | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Registra a transição `Prepare -> Execute` no Effect Ledger após revalidar contenção."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Execução bloqueada: autoridade em '{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        if operation_id not in self._operations:
+            raise EffectLedgerTransitionError(
+                f"Operação '{operation_id}' não preparada no Effect Ledger.",
+                reason="unknown_operation_id",
+            )
+        ctx = self._operations[operation_id]
+        if ctx.capability_token_id in self._revoked_token_ids:
+            raise CapabilityViolationError(
+                f"CapabilityToken '{ctx.capability_token_id}' foi revogado antes de Execute.",
+                reason="capability_token_revoked",
+            )
+        if now is not None:
+            now_int = _require_strict_int(now, "now")
+            if now_int < ctx.envelope.valid_from or now_int >= ctx.envelope.valid_until:
+                self._record_containment(
+                    trigger=ContainmentTrigger.ENVELOPE_BREACH,
+                    new_status=AuthorityStatus.HOLD,
+                    reason="envelope_expired_before_execute",
+                    triggered_at=now_int,
+                    affected_operation_ids=(operation_id,),
+                )
+                raise EnvelopeViolationError(
+                    "OperationalEnvelope expirou antes da transição Prepare -> Execute.",
+                    reason="envelope_expired_before_execute",
+                )
+        return self._append_transition(
+            operation_id=operation_id,
+            to_state=EffectLedgerState.EXECUTE,
+        )
 
     def confirm_external_effect(
         self,
@@ -672,7 +1931,69 @@ class OperationalGovernanceController:
         now: int | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if operation_id not in self._operations:
+            raise EffectLedgerTransitionError(
+                f"Operação '{operation_id}' não registrada no Effect Ledger.",
+                reason="unknown_operation_id",
+            )
+        ctx = self._operations[operation_id]
+        current_state = self._operation_states[operation_id]
+        if current_state not in (
+            EffectLedgerState.EXECUTE,
+            EffectLedgerState.RECONCILIATION_REQUIRED,
+        ):
+            raise EffectLedgerTransitionError(
+                f"Confirmação externa inválida a partir do estado '{current_state.value}'.",
+                reason="invalid_state_for_external_confirmation",
+            )
+
+        observed_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        try:
+            receipt_digest = verify_external_effect_receipt(
+                receipt,  # type: ignore[arg-type]
+                key_registry=self._key_registry,
+                expected_operation_id=ctx.operation_id,
+                expected_prepare_id=ctx.prepare_id,
+                expected_idempotency_key=ctx.idempotency_key,
+                expected_envelope_digest=ctx.envelope_digest,
+                executor_actor_id=ctx.actor_id,
+                expected_result_digest=expected_result_digest,
+            )
+        except UnverifiedEffectConfirmationError as exc:
+            is_tamper = "mismatch" in exc.reason or "signature" in exc.reason
+            target_state = (
+                EffectLedgerState.COMPENSATE
+                if compensate_on_failure
+                else EffectLedgerState.RECONCILIATION_REQUIRED
+            )
+            if current_state == EffectLedgerState.EXECUTE or (
+                current_state == EffectLedgerState.RECONCILIATION_REQUIRED
+                and target_state == EffectLedgerState.COMPENSATE
+            ):
+                self._append_transition(
+                    operation_id=operation_id,
+                    to_state=target_state,
+                    reason=exc.reason,
+                )
+            self._record_containment(
+                trigger=(
+                    ContainmentTrigger.DIGEST_MISMATCH
+                    if is_tamper
+                    else ContainmentTrigger.UNVERIFIED_EFFECT
+                ),
+                new_status=AuthorityStatus.REVOKED if is_tamper else AuthorityStatus.HOLD,
+                reason=exc.reason,
+                triggered_at=observed_at,
+                revoked_token_ids=(ctx.capability_token_id,) if is_tamper else (),
+                affected_operation_ids=(operation_id,),
+            )
+            raise
+
+        return self._append_transition(
+            operation_id=operation_id,
+            to_state=EffectLedgerState.COMMIT,
+            receipt_digest=receipt_digest,
+        )
 
     def compensate_operation(
         self,
@@ -681,7 +2002,14 @@ class OperationalGovernanceController:
         reason: str,
     ) -> EffectLedgerTransitionRecord:
         """Transiciona `Prepare|Execute|RECONCILIATION_REQUIRED -> Compensate` de forma determinística."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        reason_clean = _require_non_empty_str(
+            reason, "reason", error_cls=EffectLedgerTransitionError
+        )
+        return self._append_transition(
+            operation_id=operation_id,
+            to_state=EffectLedgerState.COMPENSATE,
+            reason=reason_clean,
+        )
 
     def evaluate_monitoring_signal(
         self,
@@ -691,7 +2019,52 @@ class OperationalGovernanceController:
         active_token_id: str | None = None,
     ) -> ContainmentEvent | None:
         """Avalia telemetria/envelope em tempo real e dispara `HOLD`/`REVOKE` em violação."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if not isinstance(signal, MonitoringSignal):
+            raise OperationalGovernanceError(
+                "MonitoringSignal válido é obrigatório.",
+                reason="invalid_monitoring_signal",
+            )
+        if not isinstance(envelope, OperationalEnvelope):
+            raise EnvelopeViolationError(
+                "OperationalEnvelope válido é obrigatório para monitoramento.",
+                reason="missing_operational_envelope",
+            )
+        breaches: list[str] = []
+        severe = False
+        if signal.envelope_id != envelope.envelope_id:
+            breaches.append("envelope_id_mismatch")
+            severe = True
+        if signal.environment != envelope.qualified_environment:
+            breaches.append("unqualified_environment_drift")
+            severe = True
+        if signal.observed_at < envelope.valid_from or signal.observed_at >= envelope.valid_until:
+            breaches.append("envelope_window_expired")
+        if signal.rate_per_minute > envelope.max_rate_per_minute:
+            breaches.append("rate_limit_breached")
+        if signal.cost_usd > envelope.max_cost_usd:
+            breaches.append("cost_limit_breached")
+        if signal.latency_ms > envelope.max_latency_ms:
+            breaches.append("latency_limit_breached")
+        if signal.anomaly_detected:
+            breaches.append(signal.anomaly_reason or "operational_anomaly_detected")
+            severe = True
+
+        if not breaches:
+            return None
+
+        trigger = (
+            ContainmentTrigger.MONITORING_ANOMALY
+            if signal.anomaly_detected
+            else ContainmentTrigger.ENVELOPE_BREACH
+        )
+        new_status = AuthorityStatus.REVOKED if severe else AuthorityStatus.HOLD
+        return self._record_containment(
+            trigger=trigger,
+            new_status=new_status,
+            reason=";".join(breaches),
+            triggered_at=signal.observed_at,
+            revoked_token_ids=(active_token_id,) if (severe and active_token_id) else (),
+        )
 
     def evaluate_regime_shift(
         self,
@@ -701,7 +2074,41 @@ class OperationalGovernanceController:
         active_token_id: str | None = None,
     ) -> ContainmentEvent | None:
         """Integra `RegimeShiftReport` de F4 disparando `HOLD`/`REVOKE` automático em mudança de regime."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if not isinstance(regime_report, RegimeShiftReport):
+            raise OperationalGovernanceError(
+                "RegimeShiftReport F4 válido é obrigatório.",
+                reason="invalid_regime_shift_report",
+            )
+        obs_at = _require_strict_int(observed_at, "observed_at")
+        if (
+            not regime_report.regime_shift_detected
+            and regime_report.status == RegimeStatus.STABLE
+            and not regime_report.recalibration_required
+        ):
+            return None
+
+        if (
+            regime_report.status == RegimeStatus.REGIME_SHIFT_DETECTED
+            or regime_report.regime_shift_detected
+        ):
+            new_status = AuthorityStatus.REVOKED
+            revoked = (active_token_id,) if active_token_id else ()
+        else:
+            new_status = AuthorityStatus.HOLD
+            revoked = ()
+
+        triggers = (
+            ",".join(regime_report.triggers)
+            if regime_report.triggers
+            else regime_report.status.value
+        )
+        return self._record_containment(
+            trigger=ContainmentTrigger.REGIME_SHIFT,
+            new_status=new_status,
+            reason=f"f4_regime_shift:{regime_report.status.value}:{triggers}",
+            triggered_at=obs_at,
+            revoked_token_ids=revoked,
+        )
 
     def execute_verifiable_recovery(
         self,
@@ -713,8 +2120,154 @@ class OperationalGovernanceController:
         now: int,
     ) -> RecoveryRecord:
         """Executa recuperação/rollback verificável em ambiente qualificado com reautorização explícita."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        if self._authority_status == AuthorityStatus.ACTIVE:
+            raise RecoveryVerificationError(
+                "Recuperação não aplicável: autoridade operacional já está ACTIVE.",
+                reason="recovery_not_required",
+            )
+        if recovery_evidence is None or not isinstance(recovery_evidence, RecoveryEvidence):
+            raise RecoveryVerificationError(
+                "Auto-reabilitação silenciosa proibida: RecoveryEvidence verificado é obrigatório.",
+                reason="missing_recovery_evidence",
+                invariant="F0-I05",
+            )
+        if reauthorization is None or not isinstance(reauthorization, ReauthorizationAttestation):
+            raise RecoveryVerificationError(
+                "Auto-reabilitação silenciosa proibida: ReauthorizationAttestation explícita é obrigatória.",
+                reason="missing_explicit_reauthorization",
+                invariant="F0-I07",
+            )
+        if new_capability_token is None or not isinstance(new_capability_token, CapabilityToken):
+            raise RecoveryVerificationError(
+                "Recuperação exige novo CapabilityToken explicitamente emitido sob RootPolicy.",
+                reason="missing_new_capability_token",
+                invariant="F0-I07",
+            )
+
+        now_int = _require_strict_int(now, "now", error_cls=RecoveryVerificationError)
+        exec_id = _require_non_empty_str(
+            executor_actor_id, "executor_actor_id", error_cls=RecoveryVerificationError
+        )
+
+        if recovery_evidence.environment not in self._root_policy.allowed_environments:
+            raise RecoveryVerificationError(
+                f"Recuperação bloqueada: ambiente '{recovery_evidence.environment}' não qualificado.",
+                reason="unqualified_recovery_environment",
+                invariant="F0-I05",
+            )
+        if recovery_evidence.verifier_id == exec_id:
+            raise RecoveryVerificationError(
+                "F0-I04: executor operacional não pode verificar o próprio rollback.",
+                reason="self_verified_recovery_rejected",
+                invariant="F0-I04",
+            )
+        _verify_payload_ed25519(
+            self._key_registry,
+            RECOVERY_EVIDENCE_SIGNATURE_DOMAIN,
+            recovery_evidence.canonical_signing_payload(),
+            recovery_evidence.signature_hex,
+            error_cls=RecoveryVerificationError,
+            reason="invalid_recovery_evidence_signature",
+            invariant="F0-I03",
+        )
+
+        pending_reconciliation = {
+            op_id
+            for op_id, state in self._operation_states.items()
+            if state == EffectLedgerState.RECONCILIATION_REQUIRED
+        }
+        if pending_reconciliation:
+            raise RecoveryVerificationError(
+                "Recuperação bloqueada enquanto existirem operações pendentes em "
+                f"RECONCILIATION_REQUIRED: {sorted(pending_reconciliation)}.",
+                reason="unreconciled_operations_pending",
+                invariant="F0-I05",
+            )
+
+        if reauthorization.policy_id != self._root_policy.policy_id:
+            raise RecoveryVerificationError(
+                "policy_id da reautorização diverge da RootPolicy ativa.",
+                reason="reauthorization_policy_mismatch",
+                invariant="F0-I07",
+            )
+        if reauthorization.authority_id != self._root_policy.policy_authority_id:
+            raise RecoveryVerificationError(
+                "Autoridade de reautorização diverge da RootPolicy.policy_authority_id.",
+                reason="unauthorized_reauthorization_issuer",
+                invariant="F0-I07",
+            )
+        if reauthorization.authority_id == exec_id:
+            raise RecoveryVerificationError(
+                "F0-I04: executor operacional não pode emitir a própria reautorização.",
+                reason="self_reauthorization_rejected",
+                invariant="F0-I04",
+            )
+        if reauthorization.recovery_id != recovery_evidence.recovery_id:
+            raise RecoveryVerificationError(
+                "reauthorization.recovery_id diverge de recovery_evidence.recovery_id.",
+                reason="reauthorization_recovery_id_mismatch",
+                invariant="F0-I03",
+            )
+        if reauthorization.new_token_id != new_capability_token.token_id:
+            raise RecoveryVerificationError(
+                "reauthorization.new_token_id diverge do novo CapabilityToken fornecido.",
+                reason="reauthorization_token_id_mismatch",
+                invariant="F0-I03",
+            )
+        _verify_payload_ed25519(
+            self._key_registry,
+            REAUTHORIZATION_SIGNATURE_DOMAIN,
+            reauthorization.canonical_signing_payload(),
+            reauthorization.signature_hex,
+            error_cls=RecoveryVerificationError,
+            reason="invalid_reauthorization_signature",
+            invariant="F0-I07",
+        )
+
+        if new_capability_token.token_id in self._revoked_token_ids:
+            raise RecoveryVerificationError(
+                f"Reutilização de CapabilityToken revogado ('{new_capability_token.token_id}') é proibida.",
+                reason="revoked_token_reuse_rejected",
+                invariant="F0-I07",
+            )
+        verify_capability_token(
+            new_capability_token,
+            root_policy=self._root_policy,
+            key_registry=self._key_registry,
+            now=now_int,
+            revoked_token_ids=frozenset(self._revoked_token_ids),
+        )
+
+        previous_status = self._authority_status
+        self._authority_status = AuthorityStatus.ACTIVE
+        record = RecoveryRecord(
+            recovery_id=recovery_evidence.recovery_id,
+            reauthorization_id=reauthorization.reauthorization_id,
+            environment=recovery_evidence.environment,
+            previous_status=previous_status,
+            new_status=AuthorityStatus.ACTIVE,
+            new_token_id=new_capability_token.token_id,
+            rollback_snapshot_digest=recovery_evidence.rollback_snapshot_digest,
+            restored_state_digest=recovery_evidence.restored_state_digest,
+            reconciled_operation_ids=recovery_evidence.reconciled_operation_ids,
+            completed_at=now_int,
+        )
+        self._recovery_records.append(record)
+        return record
 
     def summary(self) -> OperationalGovernanceSummary:
         """Exporta resumo auditável e fail-closed da governança operacional F5."""
-        raise NotImplementedError("Interface F5 (Commit 1): implementação ocorre no Commit 2.")
+        return OperationalGovernanceSummary(
+            governance_version=OPERATIONAL_GOVERNANCE_VERSION,
+            effect_ledger_schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+            effect_ledger_schema_digest=canonical_effect_ledger_schema_digest(),
+            authority_status=self._authority_status,
+            active_operations=dict(self._operation_states),
+            transition_count=len(self._transitions),
+            containment_events=tuple(self._containment_events),
+            recovery_records=tuple(self._recovery_records),
+            revoked_token_ids=tuple(sorted(self._revoked_token_ids)),
+            operational_authority_from_metrics=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+        )
