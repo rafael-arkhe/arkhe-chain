@@ -8,6 +8,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Código de erro estruturado emitido em abortamento fail-closed por violação do envelope.
@@ -281,4 +285,174 @@ pub fn parse_cli_u64_limit(flag: &str, raw: &str) -> Result<u64, ResourceEnvelop
 fn duration_to_ceil_ms(elapsed: Duration) -> u64 {
     let ceil_ms = elapsed.as_micros().div_ceil(1_000);
     u64::try_from(ceil_ms).unwrap_or(u64::MAX)
+}
+
+/// Interpreta o conteúdo de `/proc/self/statm` e calcula o RSS em bytes.
+///
+/// O segundo campo de `/proc/self/statm` informa a contagem de páginas residentes
+/// em memória física (`resident`). Multiplicamos pelo tamanho de página do kernel
+/// com aritmética checada contra overflow.
+pub fn parse_proc_statm_rss_bytes(
+    statm_contents: &str,
+    page_size_bytes: u64,
+) -> Result<u64, ResourceEnvelopeError> {
+    if page_size_bytes == 0 {
+        return Err(ResourceEnvelopeError::RssReadFailed {
+            reason: "tamanho de página do kernel deve ser maior que zero".into(),
+        });
+    }
+    let resident_pages_raw = statm_contents.split_whitespace().nth(1).ok_or_else(|| {
+        ResourceEnvelopeError::RssReadFailed {
+            reason: "formato inválido em /proc/self/statm: segundo campo (resident) ausente".into(),
+        }
+    })?;
+    let resident_pages =
+        resident_pages_raw
+            .parse::<u64>()
+            .map_err(|e| ResourceEnvelopeError::RssReadFailed {
+                reason: format!(
+                    "campo resident inválido em /proc/self/statm ({resident_pages_raw:?}): {e}"
+                ),
+            })?;
+    resident_pages.checked_mul(page_size_bytes).ok_or_else(|| {
+        ResourceEnvelopeError::RssReadFailed {
+            reason: "overflow ao converter páginas residentes em bytes".into(),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_page_size_bytes() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_PAGESZ: usize = 6;
+        const DEFAULT_LINUX_PAGE_SIZE: u64 = 4096;
+
+        let Ok(auxv) = fs::read("/proc/self/auxv") else {
+            return DEFAULT_LINUX_PAGE_SIZE;
+        };
+        let word_len = std::mem::size_of::<usize>();
+        let entry_len = word_len * 2;
+        for chunk in auxv.chunks_exact(entry_len) {
+            let Ok(key_bytes) = <[u8; std::mem::size_of::<usize>()]>::try_from(&chunk[..word_len])
+            else {
+                break;
+            };
+            let Ok(val_bytes) = <[u8; std::mem::size_of::<usize>()]>::try_from(&chunk[word_len..])
+            else {
+                break;
+            };
+            let key = usize::from_ne_bytes(key_bytes);
+            let val = usize::from_ne_bytes(val_bytes);
+            if key == 0 {
+                break;
+            }
+            if key == AT_PAGESZ && val > 0 {
+                return val as u64;
+            }
+        }
+        DEFAULT_LINUX_PAGE_SIZE
+    })
+}
+
+/// Lê a memória residente (RSS) atual do processo a partir de `/proc/self/statm` em Linux.
+///
+/// Falha de forma fail-closed (`ResourceEnvelopeError::RssReadFailed`) se `/proc/self/statm`
+/// não puder ser lido ou analisado, ou em sistemas operacionais sem suporte.
+pub fn current_rss_bytes() -> Result<u64, ResourceEnvelopeError> {
+    #[cfg(target_os = "linux")]
+    {
+        let contents = fs::read_to_string("/proc/self/statm").map_err(|e| {
+            ResourceEnvelopeError::RssReadFailed {
+                reason: format!("falha ao ler /proc/self/statm: {e}"),
+            }
+        })?;
+        parse_proc_statm_rss_bytes(&contents, linux_page_size_bytes())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(ResourceEnvelopeError::RssReadFailed {
+            reason: "leitura de RSS via /proc/self/statm suportada apenas em Linux".into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_statm_computes_rss_bytes_accurately() {
+        let rss = parse_proc_statm_rss_bytes("713 162 137 5 0 123 0\n", 4096)
+            .expect("deve interpretar /proc/self/statm válido");
+        assert_eq!(rss, 162 * 4096);
+    }
+
+    #[test]
+    fn parse_proc_statm_rejects_malformed_or_overflowing_input() {
+        assert!(matches!(
+            parse_proc_statm_rss_bytes("713", 4096),
+            Err(ResourceEnvelopeError::RssReadFailed { .. })
+        ));
+        assert!(matches!(
+            parse_proc_statm_rss_bytes("713 not-a-number 0 0 0 0 0", 4096),
+            Err(ResourceEnvelopeError::RssReadFailed { .. })
+        ));
+        assert!(matches!(
+            parse_proc_statm_rss_bytes("713 100 0 0 0 0 0", 0),
+            Err(ResourceEnvelopeError::RssReadFailed { .. })
+        ));
+        let overflow_line = format!("1 {} 0 0 0 0 0", u64::MAX);
+        assert!(matches!(
+            parse_proc_statm_rss_bytes(&overflow_line, 4096),
+            Err(ResourceEnvelopeError::RssReadFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn envelope_checks_reject_exceeded_rss_and_deadlines_with_structured_code() {
+        let env = WorkerResourceEnvelope {
+            max_rss_bytes: 1024,
+            max_case_duration_ms: 5,
+            max_suite_duration_ms: 20,
+        };
+        env.validate().expect("envelope válido");
+
+        let rss_err = env
+            .check_rss(2048, Some("case-1"))
+            .expect_err("RSS acima do limite deve falhar");
+        assert_eq!(rss_err.error_code(), RESOURCE_ENVELOPE_EXCEEDED_CODE);
+        let rss_json = rss_err.to_structured_json();
+        assert_eq!(
+            rss_json["error_code"],
+            json!(RESOURCE_ENVELOPE_EXCEEDED_CODE)
+        );
+        assert_eq!(rss_json["fail_closed"], json!(true));
+        assert_eq!(rss_json["verdict"], json!("ABORT_FAIL_CLOSED"));
+
+        let case_err = env
+            .check_case_duration(Duration::from_micros(5_001), "case-1")
+            .expect_err("duração acima de 5ms deve falhar");
+        assert_eq!(case_err.error_code(), RESOURCE_ENVELOPE_EXCEEDED_CODE);
+        assert!(matches!(
+            case_err,
+            ResourceEnvelopeError::CaseDeadlineExceeded {
+                elapsed_ms: 6,
+                max_case_duration_ms: 5,
+                ..
+            }
+        ));
+
+        let suite_err = env
+            .check_suite_duration(Duration::from_millis(21), Some("case-2"))
+            .expect_err("duração acumulada acima de 20ms deve falhar");
+        assert_eq!(suite_err.error_code(), RESOURCE_ENVELOPE_EXCEEDED_CODE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_rss_bytes_reads_positive_value_on_linux() {
+        let rss = current_rss_bytes().expect("deve ler /proc/self/statm em Linux");
+        assert!(rss > 0, "RSS atual do processo deve ser > 0");
+    }
 }

@@ -6,7 +6,7 @@
 #![deny(unused_must_use)]
 
 use arkhe_agent::resource_envelope::{
-    parse_cli_u64_limit, ResourceEnvelopeError, WorkerResourceEnvelope,
+    current_rss_bytes, parse_cli_u64_limit, ResourceEnvelopeError, WorkerResourceEnvelope,
 };
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
@@ -65,7 +65,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const BENCH_SUITE_DOMAIN: &[u8] = b"AKG:BENCH:SUITE:v1\0";
 const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
@@ -2962,28 +2963,76 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
     }
 }
 
-fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<(), String> {
-    let file = File::open(dataset_path)
-        .map_err(|e| format!("failed to open dataset {}: {e}", dataset_path.display()))?;
+enum WorkerSuiteError {
+    Envelope(ResourceEnvelopeError),
+    Runtime(String),
+}
+
+fn run_suite(
+    dataset_path: &Path,
+    output_path: Option<&Path>,
+    envelope: WorkerResourceEnvelope,
+) -> Result<(), WorkerSuiteError> {
+    envelope.validate().map_err(WorkerSuiteError::Envelope)?;
+    let suite_start = Instant::now();
+    let initial_rss = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+    envelope
+        .check_rss(initial_rss, None)
+        .map_err(WorkerSuiteError::Envelope)?;
+
+    let file = File::open(dataset_path).map_err(|e| {
+        WorkerSuiteError::Runtime(format!(
+            "failed to open dataset {}: {e}",
+            dataset_path.display()
+        ))
+    })?;
     let reader = BufReader::new(file);
     let mut results = Vec::new();
     let mut suite_version = String::from("cognition-bench/v1");
 
     for (line_no, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("failed to read line {}: {e}", line_no + 1))?;
+        let line = line.map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to read line {}: {e}", line_no + 1))
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let case: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
-        let res = evaluate_suite_case(&case)?;
+        let case: Value = serde_json::from_str(trimmed).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("invalid JSON on line {}: {e}", line_no + 1))
+        })?;
+        let case_id_hint = case["case_id"].as_str();
+
+        let rss_before = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_before, case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+
+        let case_start = Instant::now();
+        let res = evaluate_suite_case(&case).map_err(WorkerSuiteError::Runtime)?;
+
+        envelope
+            .check_case_duration(case_start.elapsed(), &res.case_id)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
+        let rss_after = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_after, Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
+
         suite_version = res.suite_version.clone();
         results.push(res);
     }
 
     if results.is_empty() {
-        return Err("benchmark dataset is empty".into());
+        return Err(WorkerSuiteError::Runtime(
+            "benchmark dataset is empty".into(),
+        ));
     }
 
     results.sort_by(|a, b| a.case_id.cmp(&b.case_id));
@@ -3090,25 +3139,33 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
     if let Some(out) = output_path {
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkerSuiteError::Runtime(format!("failed to create output directory: {e}"))
+                })?;
             }
         }
-        fs::write(out, payload).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+        fs::write(out, payload).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to write {}: {e}", out.display()))
+        })?;
     } else {
         let mut stdout = io::stdout().lock();
         stdout
             .write_all(payload.as_bytes())
-            .map_err(|e| format!("failed to write stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to write stdout: {e}")))?;
         stdout
             .flush()
-            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to flush stdout: {e}")))?;
     }
 
     Ok(())
 }
 
-fn run_interactive() {
+fn run_interactive(envelope: WorkerResourceEnvelope) {
+    if let Err(env_err) = envelope.validate() {
+        eprintln!("{}", env_err.to_structured_json());
+        std::process::exit(2);
+    }
+    let session_start = Instant::now();
     println!("{}", json!({"ready": "arkhe-eval-worker/v2"}));
     let _ = io::stdout().flush();
     for line in io::stdin().lock().lines() {
@@ -3119,14 +3176,49 @@ fn run_interactive() {
         let Ok(input) = serde_json::from_str::<Value>(&line) else {
             break;
         };
+        let req_id = input["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| input["id"].to_string());
+        let rss_before = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_rss(rss_before, Some(&req_id))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
         let observations = input["observations"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        println!(
-            "{}",
-            json!({"id": input["id"], "response": solve(&input["task"], &observations)})
-        );
+        let req_start = Instant::now();
+        let response = solve(&input["task"], &observations);
+
+        let rss_after = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_case_duration(req_start.elapsed(), &req_id)
+            .and_then(|()| envelope.check_rss(rss_after, Some(&req_id)))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
+        println!("{}", json!({"id": input["id"], "response": response}));
         if io::stdout().flush().is_err() {
             break;
         }
@@ -3240,7 +3332,7 @@ fn parse_cli_args(
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        run_interactive();
+        run_interactive(WorkerResourceEnvelope::default());
         return;
     }
 
@@ -3261,13 +3353,20 @@ fn main() {
         std::process::exit(2);
     }
 
-    let _envelope = cli.envelope;
     let dataset_path = cli
         .dataset
         .unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
-    if let Err(err) = run_suite(&dataset_path, cli.output.as_ref()) {
-        eprintln!("FAIL {err}");
-        std::process::exit(1);
+    if let Err(err) = run_suite(&dataset_path, cli.output.as_deref(), cli.envelope) {
+        match err {
+            WorkerSuiteError::Envelope(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+            WorkerSuiteError::Runtime(msg) => {
+                eprintln!("FAIL {msg}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
