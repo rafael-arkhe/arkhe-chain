@@ -838,10 +838,7 @@ contract DualFactorBn254TeeTest is Test {
                 skillId,
                 skillHash,
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1,
-                expectedProofDigest,
-                bytes32(0),
-                uint256(0),
-                bytes32(0)
+                expectedProofDigest
             )
         );
         assertEq(okRes.receiptHash, expectedReceiptHash);

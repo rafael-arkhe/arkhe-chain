@@ -479,7 +479,12 @@ contract AegisSafetyPlaneTest is Test {
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, guardianPubkey));
 
         DeployStage3 deployStage3 = new DeployStage3();
-        (,,, address deployedModel, ActionGate deployedGate,) = deployStage3.run(address(0), false);
+        MockChatModel deployedModel = new MockChatModel(
+            "stage3-s6-s7-unreg-model", bytes("resposta-stage3-s6-s7-unreg"), keccak256("salt-stage3-s6-s7-unreg")
+        );
+        DeployStage3.Deployment memory deployed =
+            deployStage3.run(address(deployedModel), vm.addr(0xED25519), address(0), false);
+        ActionGate deployedGate = deployed.gate;
 
         assertTrue(address(deployedGate.seamS6()) != address(0), "DeployStage3 deve conectar SeamS6AxiomaticCore");
         assertTrue(deployedGate.seamS6Required(), "DeployStage3 deve ativar seamS6Required");
@@ -590,7 +595,12 @@ contract AegisSafetyPlaneTest is Test {
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
         DeployStage3 deployStage3 = new DeployStage3();
-        (,,, address stage3Model, ActionGate stage3Gate,) = deployStage3.run(address(0), false);
+        MockChatModel stage3Model = new MockChatModel(
+            "stage3-s6-s7-chat-model", bytes("resposta-stage3-s6-s7"), keccak256("salt-stage3-s6-s7")
+        );
+        DeployStage3.Deployment memory deployed =
+            deployStage3.run(address(stage3Model), vm.addr(0xED25519), address(0), false);
+        ActionGate stage3Gate = deployed.gate;
 
         SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(stage3Gate.seamS6()));
         SeamS7AuthorityVerifier seamS7 = SeamS7AuthorityVerifier(address(stage3Gate.seamS7()));

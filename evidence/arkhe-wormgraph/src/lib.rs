@@ -1,6 +1,8 @@
 use crate::episodic::OnChainAnchorRef;
 use arkhe_core::{
-    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader, WorkEvidenceCommitter},
+    work::WorkIntent,
+    worker::WorkerExecutionRecord,
     Digest32,
 };
 use arkhe_mmr::{verify_inclusion_proof_checked, InclusionProof, Mmr};
@@ -319,6 +321,28 @@ impl EvidenceCommitter for WormGraph {
         records.insert(id, evidence);
         order.push(id);
         Ok(id)
+    }
+}
+
+#[async_trait]
+impl WorkEvidenceCommitter for WormGraph {
+    async fn commit_work(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        mut evidence: EvidenceEnvelope,
+    ) -> Result<Digest32, String> {
+        if worker.input_digest != intent.digest()
+            || evidence.kind != "work-authorization"
+            || evidence.subject != intent.digest()
+            || evidence.payload_digest != worker.digest()
+            || evidence.policy_digest.is_none()
+            || evidence.causal_parents != worker.evidence_refs
+        {
+            return Err("inconsistent work admission".into());
+        }
+        evidence.record_hash = Self::compute_record_hash(&evidence);
+        self.append_verified(evidence).await
     }
 }
 

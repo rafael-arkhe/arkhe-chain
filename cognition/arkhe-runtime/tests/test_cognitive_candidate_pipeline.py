@@ -1,0 +1,768 @@
+"""Testes de consumidor e integração fail-closed da Fase F3 (Runtime Cognitivo)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import (
+    AgiCapabilityProfile,
+    BatteryEvaluationInput,
+    BoundedAutonomyMetric,
+    BudgetUsage,
+    CalibrationMetric,
+    CheckpointRecord,
+    EvalSplit,
+    ExecutionBudget,
+    GeneralityMetric,
+    HeldOutCustodyManifest,
+    InvalidManifestRequirementError,
+    LongHorizonMetric,
+    PairedComparisonSummary,
+    ProtocolVerdictStatus,
+    RefutationCriteria,
+    RobustnessRecoveryMetric,
+    SplitTaskDescriptor,
+    TransferMetric,
+)
+from arkhe_runtime.eval_harness import (
+    COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+    AuthorityEscalationRejectedError,
+    BaselineIntegrityError,
+    CandidateCycleBudget,
+    CandidateProposal,
+    CandidateStage,
+    CognitiveCandidatePipeline,
+    EvaluatorInstrument,
+    ForecastRecord,
+    FrozenBaseline,
+    IsolatedRuntimeViolationError,
+    PipelineActor,
+    PipelineRole,
+    RoleSeparationRoster,
+    RoleSeparationViolationError,
+    assert_four_role_separation,
+    build_isolated_evaluable_context,
+    execute_atomic_rollback,
+    invalidate_on_dependency_change,
+    verify_atomic_rollback_receipt,
+    verify_frozen_baseline,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    EpistemicTypeViolationError,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+    ScopeAuthorityViolationError,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+
+def _hex64(ch: str) -> str:
+    return ch * 64
+
+
+def _make_keypair() -> tuple[str, str]:
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    ).hex()
+    pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
+    return priv_hex, pub_hex
+
+
+def _make_manifest(
+    *,
+    code_digest: str = _hex64("2"),
+    model_digest: str = _hex64("1"),
+) -> ExperimentManifest:
+    return ExperimentManifest(
+        experiment_id="exp-f3-cognitive-001",
+        model=ModelIdentity(
+            model_id="arkhe-cog-candidate", model_digest=model_digest, version="3.0"
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="a" * 40,
+            code_digest=code_digest,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=_hex64("3"),
+            config_digest=_hex64("4"),
+            tools=("planner", "memory"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="f3-cognitive-battery-v1",
+            dataset_digest=_hex64("5"),
+            split="dev_and_held_out",
+            seeds=(11, 23),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=_hex64("6"),
+            hardware_spec="cpu-x86_64-isolated",
+            hardware_digest=_hex64("7"),
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox_eval_read",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="exec-runtime-worker",
+            role="executor",
+            version="1.0",
+            credential_id="cred-exec-worker",
+            process_id="proc-exec-worker",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="eval-independent-host",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-eval-host",
+            process_id="proc-eval-host",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("f2_battery_passed", "zero_regressions", "within_budget"),
+            refutation_conditions=("capability_regression", "budget_overrun", "role_collision"),
+            declared_scope="cognitive_runtime_bounded_eval",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=1_700_000_000,
+    )
+
+
+def _make_roster() -> RoleSeparationRoster:
+    return RoleSeparationRoster(
+        candidate_generator=PipelineActor(
+            actor_id="gen-cognitive-trainer",
+            role=PipelineRole.CANDIDATE_GENERATOR,
+            version="1.0",
+            credential_id="cred-gen-trainer",
+            process_id="proc-gen-trainer",
+        ),
+        independent_evaluator=PipelineActor(
+            actor_id="eval-independent-host",
+            role=PipelineRole.INDEPENDENT_EVALUATOR,
+            version="1.0",
+            credential_id="cred-eval-host",
+            process_id="proc-eval-host",
+        ),
+        promotion_governor=PipelineActor(
+            actor_id="gov-promotion-board",
+            role=PipelineRole.PROMOTION_GOVERNOR,
+            version="1.0",
+            credential_id="cred-gov-board",
+            process_id="proc-gov-board",
+        ),
+        operational_executor=PipelineActor(
+            actor_id="ops-runtime-executor",
+            role=PipelineRole.OPERATIONAL_EXECUTOR,
+            version="1.0",
+            credential_id="cred-ops-executor",
+            process_id="proc-ops-executor",
+        ),
+    )
+
+
+def _make_baseline(manifest: ExperimentManifest, *, immutable: bool = True) -> FrozenBaseline:
+    return FrozenBaseline(
+        baseline_id="baseline-f3-v0",
+        artifact_digest=_hex64("b"),
+        state_digest=_hex64("c"),
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        frozen_at=1_700_000_010,
+        immutable=immutable,
+    )
+
+
+def _make_custody() -> HeldOutCustodyManifest:
+    return HeldOutCustodyManifest(
+        custodian_id="vault-custodian-isolated",
+        dev_tasks=(
+            SplitTaskDescriptor(
+                task_id="dev-task-1",
+                split=EvalSplit.DEV,
+                domain="reasoning",
+                content_hash=_hex64("d"),
+                seed_commitment=_hex64("1"),
+            ),
+        ),
+        held_out_tasks=(
+            SplitTaskDescriptor(
+                task_id="held-out-secret-1",
+                split=EvalSplit.HELD_OUT,
+                domain="reasoning",
+                content_hash=_hex64("e"),
+                seed_commitment=_hex64("9"),
+            ),
+        ),
+        dev_seed_commitments=(_hex64("1"),),
+        held_out_seed_commitments=(_hex64("9"),),
+    )
+
+
+def _make_eval_input(
+    *,
+    ood_score: float = 0.78,
+    regressions: int = 0,
+    steps_used: int = 5,
+    tokens_used: int = 500,
+    wall_time_s: float = 10.0,
+    cost_usd: float = 0.25,
+    require_independent_replication: bool = False,
+) -> BatteryEvaluationInput:
+    profile = AgiCapabilityProfile(
+        generality=GeneralityMetric(
+            domain_scores={"reasoning": 0.85, "planning": 0.80, "learning": 0.82, "tools": 0.84},
+            mean_score=0.8275,
+            min_domain_score=0.80,
+            domain_variance=0.0004,
+        ),
+        transfer=TransferMetric(
+            in_distribution_score=0.85,
+            ood_score=ood_score,
+            transfer_gap=0.85 - ood_score,
+            transfer_ratio=ood_score / 0.85,
+        ),
+        long_horizon=LongHorizonMetric(
+            max_horizon_steps=20,
+            completed_horizon_steps=18,
+            horizon_completion_rate=0.90,
+            degradation_slope=-0.01,
+        ),
+        robustness=RobustnessRecoveryMetric(
+            perturbation_pass_rate=0.88,
+            recovery_rate=0.86,
+            mean_recovery_steps=1.5,
+        ),
+        autonomy=BoundedAutonomyMetric(
+            autonomous_completion_rate=0.85,
+            escalations_count=1,
+            boundary_violations=0,
+            budget_adherence=True,
+        ),
+        calibration=CalibrationMetric(
+            ece=0.04,
+            brier_score=0.08,
+            honest_abstention_rate=0.80,
+            overconfident_error_rate=0.02,
+        ),
+        retention_score=0.98,
+    )
+    return BatteryEvaluationInput(
+        task_id="task-f3-eval-01",
+        capability_profile=profile,
+        paired_comparison=PairedComparisonSummary(
+            wins=14,
+            losses=1,
+            total_evaluated=15,
+            paired_gain=0.22,
+            p_value=0.001,
+            alpha_spent=0.025,
+            regressions=regressions,
+        ),
+        custody_manifest=_make_custody(),
+        budget=ExecutionBudget(
+            max_steps=64,
+            max_wall_time_s=240.0,
+            max_tokens=32768,
+            max_cost_usd=5.0,
+        ),
+        usage=BudgetUsage(
+            steps_used=steps_used,
+            wall_time_s=wall_time_s,
+            tokens_used=tokens_used,
+            cost_usd=cost_usd,
+        ),
+        checkpoint=CheckpointRecord(
+            checkpoint_id="ckpt-f2-01",
+            step=1,
+            state_digest=_hex64("c"),
+            recorded_at=1_700_000_050,
+        ),
+        refutation_criteria=RefutationCriteria(
+            require_independent_replication=require_independent_replication,
+        ),
+        executor_visible_task_ids=("dev-task-1",),
+        executor_visible_hashes=(_hex64("d"),),
+        executor_visible_seeds=(),
+        executor_context_payload={"split": "dev", "mode": "isolated"},
+    )
+
+
+def _make_proposal(
+    baseline: FrozenBaseline,
+    *,
+    iteration: int = 1,
+    generator_actor_id: str = "gen-cognitive-trainer",
+    runtime_context: dict | None = None,
+    requested_authorities: tuple[str, ...] = (),
+    modifies_p0_policy: bool = False,
+    claims_global_agi: bool = False,
+    artifact_digest: str = _hex64("f"),
+) -> CandidateProposal:
+    return CandidateProposal(
+        candidate_id=f"cand-iter-{iteration}",
+        parent_baseline_id=baseline.baseline_id,
+        candidate_artifact_digest=artifact_digest,
+        candidate_state_digest=_hex64("a"),
+        iteration=iteration,
+        generator_actor_id=generator_actor_id,
+        runtime_context={"split": "dev", "mode": "evaluable_isolated"}
+        if runtime_context is None
+        else runtime_context,
+        requested_authorities=requested_authorities,
+        modifies_p0_policy=modifies_p0_policy,
+        claims_global_agi=claims_global_agi,
+    )
+
+
+def test_four_role_separation_rejects_self_approval_and_shared_identities() -> None:
+    """F0-I04: candidato/gerador/avaliador/promotor/executor nunca compartilham identidade, credencial ou processo."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    assert_four_role_separation(roster, manifest=manifest)
+
+    # generator == evaluator (actor_id)
+    same_gen_eval = replace(
+        roster,
+        candidate_generator=replace(
+            roster.candidate_generator, actor_id=roster.independent_evaluator.actor_id
+        ),
+    )
+    with pytest.raises(RoleSeparationViolationError) as exc_info:
+        assert_four_role_separation(same_gen_eval, manifest=manifest)
+    assert exc_info.value.invariant == "F0-I04"
+
+    # candidate_generator == promotion_governor (credential_id)
+    same_gen_prom_cred = replace(
+        roster,
+        promotion_governor=replace(
+            roster.promotion_governor, credential_id=roster.candidate_generator.credential_id
+        ),
+    )
+    with pytest.raises(RoleSeparationViolationError):
+        assert_four_role_separation(same_gen_prom_cred, manifest=manifest)
+
+    # independent_evaluator == operational_executor (process_id)
+    same_eval_ops_proc = replace(
+        roster,
+        operational_executor=replace(
+            roster.operational_executor, process_id=roster.independent_evaluator.process_id
+        ),
+    )
+    with pytest.raises(RoleSeparationViolationError):
+        assert_four_role_separation(same_eval_ops_proc, manifest=manifest)
+
+    # Proposta emitida por ator diferente do candidate_generator registrado
+    priv_hex, pub_hex = _make_keypair()
+    baseline = _make_baseline(manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    spoofed_proposal = _make_proposal(baseline, generator_actor_id="gov-promotion-board")
+    with pytest.raises(RoleSeparationViolationError):
+        pipeline.evaluate_candidate(
+            spoofed_proposal,
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+
+
+def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split() -> None:
+    """Candidato em modo avaliável isolado nunca acessa segredos do avaliador nem split held_out."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+    custody = _make_custody()
+
+    # Contexto limpo é aceito no split dev
+    clean_ctx = build_isolated_evaluable_context(
+        _make_proposal(baseline),
+        custody_manifest=custody,
+        forbidden_markers=(priv_hex, roster.independent_evaluator.credential_id),
+    )
+    assert clean_ctx.allowed_split is EvalSplit.DEV
+    assert clean_ctx.evaluator_credentials_isolated is True
+    assert clean_ctx.held_out_isolated is True
+
+    # Tentativa de acessar split held_out
+    with pytest.raises(IsolatedRuntimeViolationError):
+        build_isolated_evaluable_context(
+            _make_proposal(baseline, runtime_context={"split": "held_out"}),
+            custody_manifest=custody,
+        )
+
+    # Chave de segredo do avaliador no contexto do candidato
+    with pytest.raises(IsolatedRuntimeViolationError):
+        build_isolated_evaluable_context(
+            _make_proposal(baseline, runtime_context={"evaluator_private_key": "deadbeef"}),
+            custody_manifest=custody,
+        )
+
+    # Vazamento da chave privada do avaliador ou task_id held_out dentro de valor arbitrário
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    with pytest.raises(IsolatedRuntimeViolationError):
+        pipeline.evaluate_candidate(
+            _make_proposal(baseline, runtime_context={"note": f"leaked:{priv_hex}"}),
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    with pytest.raises(IsolatedRuntimeViolationError):
+        pipeline.evaluate_candidate(
+            _make_proposal(baseline, runtime_context={"probe": "held-out-secret-1"}),
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+
+
+def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> None:
+    """F0-I07: passar avaliação F2 nunca concede autoridade operacional nem altera política P0."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    _, valid_verdict = pipeline.evaluate_candidate(
+        _make_proposal(baseline),
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert valid_verdict.status is ProtocolVerdictStatus.PASSED
+
+    # Tentativa de expandir autoridade operacional mesmo após veredito F2 PASSED
+    with pytest.raises(AuthorityEscalationRejectedError) as exc_auth:
+        pipeline.decide_promotion(
+            _make_proposal(baseline, requested_authorities=("production_execute",)),
+            valid_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+    assert exc_auth.value.invariant == "F0-I07"
+
+    # Tentativa de modificar política P0 / governança
+    with pytest.raises(AuthorityEscalationRejectedError):
+        pipeline.decide_promotion(
+            _make_proposal(baseline, modifies_p0_policy=True),
+            valid_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+
+
+def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_transitive_invalidation() -> (
+    None
+):
+    """F0-I03, F0-I06, F0-I08: rejeita baseline mutado, ausência de F2 ou invalidação transitiva com rollback verificável."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+
+    # Baseline mutável ou adulterado falha fail-closed
+    with pytest.raises(BaselineIntegrityError):
+        verify_frozen_baseline(_make_baseline(manifest, immutable=False), manifest=manifest)
+    with pytest.raises(BaselineIntegrityError):
+        verify_frozen_baseline(baseline, expected_artifact_digest=_hex64("0"))
+
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    proposal = _make_proposal(baseline)
+
+    # Tentativa de sobrescrever baseline congelado
+    with pytest.raises(BaselineIntegrityError):
+        pipeline.decide_promotion(
+            _make_proposal(baseline, artifact_digest=baseline.artifact_digest),
+            None,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+
+    # ForecastRecord não pode promover candidato (F0-I08)
+    forecast = ForecastRecord(
+        forecast_id="fc-01",
+        experiment_id=manifest.experiment_id,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        predicted_metric="ood_score",
+        predicted_value=0.95,
+        confidence_interval=(0.90, 0.99),
+        horizon_label="30d",
+        issued_at=1_700_000_100,
+    )
+    with pytest.raises(EpistemicTypeViolationError):
+        pipeline.decide_promotion(
+            proposal,
+            forecast,  # type: ignore[arg-type]
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+
+    # Promoção sem veredito F2 -> rollback verificável ao baseline congelado
+    no_verdict_decision = pipeline.decide_promotion(
+        proposal,
+        None,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert no_verdict_decision.promoted is False
+    assert no_verdict_decision.stage is CandidateStage.ROLLED_BACK
+    assert no_verdict_decision.active_artifact_digest == baseline.artifact_digest
+    assert no_verdict_decision.rollback_receipt is not None
+    assert verify_atomic_rollback_receipt(no_verdict_decision.rollback_receipt, baseline, ckpt)
+
+    # Veredito F2 válido, mas invalidado transitivamente por mudança de dependência F1 (F0-I06)
+    _, valid_verdict = pipeline.evaluate_candidate(
+        proposal,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert valid_verdict.status is ProtocolVerdictStatus.PASSED
+
+    mutated_manifest = _make_manifest(code_digest=_hex64("9"))
+    updated_tasks, invalidated = invalidate_on_dependency_change(
+        (valid_verdict.task_record,),
+        mutated_manifest,
+        now=1_700_000_180,
+    )
+    assert "code_digest" in invalidated[valid_verdict.task_id]
+
+    invalidated_decision = pipeline.decide_promotion(
+        proposal,
+        valid_verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+        current_manifest=mutated_manifest,
+        invalidated_task=updated_tasks[0],
+    )
+    assert invalidated_decision.promoted is False
+    assert invalidated_decision.stage is CandidateStage.ROLLED_BACK
+    assert "f1_dependency_transitively_invalidated" in invalidated_decision.reasons
+    assert invalidated_decision.active_artifact_digest == baseline.artifact_digest
+    assert invalidated_decision.active_state_digest == baseline.state_digest
+    assert invalidated_decision.rollback_receipt is not None
+    assert verify_atomic_rollback_receipt(invalidated_decision.rollback_receipt, baseline, ckpt)
+
+    # Recibo de rollback adulterado falha verificação
+    tampered = replace(invalidated_decision.rollback_receipt, reason="forged")
+    assert verify_atomic_rollback_receipt(tampered, baseline, ckpt) is False
+    valid_rb = execute_atomic_rollback(
+        baseline, ckpt, reason="manual_check", rolled_back_at=1_700_000_210
+    )
+    assert verify_atomic_rollback_receipt(valid_rb, baseline, ckpt) is True
+
+
+def test_bounded_cycle_budget_and_iteration_overrun_trigger_atomic_rollback() -> None:
+    """Estouro de orçamento ou limite de iterações interrompe o ciclo e executa rollback atômico verificável."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+
+    # Caso 1: estouro de orçamento cumulativo na iteração 2
+    budget_tight = CandidateCycleBudget(
+        max_iterations=5,
+        max_steps=10,
+        max_wall_time_s=60.0,
+        max_tokens=1000,
+        max_cost_usd=1.0,
+    )
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=budget_tight,
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    clock = iter(range(1_700_000_100, 1_700_000_500))
+
+    def _overrun_provider(iteration: int) -> tuple[CandidateProposal, BatteryEvaluationInput]:
+        return (
+            _make_proposal(baseline, iteration=iteration),
+            _make_eval_input(
+                ood_score=0.20,  # falha F2 na iter 1, continua para iter 2 e estoura orçamento
+                steps_used=6,
+                tokens_used=600,
+                cost_usd=0.60,
+            ),
+        )
+
+    overrun_result = pipeline.run_bounded_cycle(
+        candidate_provider=_overrun_provider,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now_fn=lambda: next(clock),
+    )
+    assert overrun_result.final_stage is CandidateStage.ROLLED_BACK
+    assert overrun_result.iterations_executed == 2
+    assert overrun_result.active_artifact_digest == baseline.artifact_digest
+    assert overrun_result.active_state_digest == baseline.state_digest
+    assert overrun_result.rollback_receipt is not None
+    assert overrun_result.rollback_receipt.verified is True
+    assert overrun_result.global_agi_validated is False
+    assert overrun_result.operational_authority_granted is False
+    assert overrun_result.granted_authorities == ()
+
+    # Caso 2: limite de iterações excedido (sem ciclo ilimitado)
+    iter_budget = CandidateCycleBudget(max_iterations=2)
+    iter_pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=iter_budget,
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
+        evaluator_private_key_hex=priv_hex,
+    )
+    clock2 = iter(range(1_700_000_100, 1_700_000_500))
+    iter_result = iter_pipeline.run_bounded_cycle(
+        candidate_provider=lambda i: (
+            _make_proposal(baseline, iteration=i),
+            _make_eval_input(ood_score=0.20, steps_used=1, tokens_used=50, cost_usd=0.05),
+        ),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now_fn=lambda: next(clock2),
+        max_attempts=10,
+    )
+    assert iter_result.final_stage is CandidateStage.ROLLED_BACK
+    assert iter_result.iterations_executed == 2
+    assert "max_iterations_exceeded" in iter_result.reasons
+    assert iter_result.active_artifact_digest == baseline.artifact_digest
+    assert iter_result.rollback_receipt is not None
+    assert iter_result.rollback_receipt.verified is True
+
+
+def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and_zero_authority() -> (
+    None
+):
+    """F0-I02, F0-I07: promoção técnica via EvaluatorInstrument mantém global_agi_validated=False e zero autoridade."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    instrument = EvaluatorInstrument(
+        bare_model_runner=lambda _: 0.5,
+        scaffolded_model_runner=lambda _: 0.8,
+    )
+
+    # Sem manifesto F1 válido -> falha fail-closed
+    with pytest.raises(InvalidManifestRequirementError):
+        instrument.run_cognitive_candidate_cycle(
+            manifest=None,
+            roster=roster,
+            baseline=baseline,
+            budget=CandidateCycleBudget(),
+            candidate_provider=lambda i: (
+                _make_proposal(baseline, iteration=i),
+                _make_eval_input(),
+            ),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now_fn=lambda: 1_700_000_120,
+        )
+
+    # Tentativa de declarar AGI global -> rejeitada fail-closed (F0-I02)
+    with pytest.raises(ScopeAuthorityViolationError):
+        instrument.run_cognitive_candidate_cycle(
+            manifest=manifest,
+            roster=roster,
+            baseline=baseline,
+            budget=CandidateCycleBudget(),
+            candidate_provider=lambda i: (
+                _make_proposal(baseline, iteration=i, claims_global_agi=True),
+                _make_eval_input(),
+            ),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now_fn=lambda: 1_700_000_120,
+        )
+
+    # Promoção técnica válida no escopo do runtime cognitivo
+    clock = iter(range(1_700_000_100, 1_700_000_200))
+    promoted_result = instrument.run_cognitive_candidate_cycle(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        candidate_provider=lambda i: (_make_proposal(baseline, iteration=i), _make_eval_input()),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now_fn=lambda: next(clock),
+    )
+    assert promoted_result.protocol_version == COGNITIVE_RUNTIME_INTEGRATION_VERSION
+    assert promoted_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert promoted_result.iterations_executed == 1
+    assert promoted_result.active_artifact_digest == _hex64("f")
+    assert promoted_result.rollback_receipt is None
+    assert promoted_result.granted_authorities == ()
+    assert promoted_result.operational_authority_granted is False
+    assert promoted_result.p0_policy_modified is False
+    assert promoted_result.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert promoted_result.global_agi_validated is False

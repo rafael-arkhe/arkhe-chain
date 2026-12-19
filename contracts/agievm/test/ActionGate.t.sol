@@ -706,9 +706,6 @@ contract ActionGateTest is Test {
                 skillId,
                 skillHash,
                 bytes32(0),
-                bytes32(0),
-                bytes32(0),
-                uint256(0),
                 bytes32(0)
             )
         );

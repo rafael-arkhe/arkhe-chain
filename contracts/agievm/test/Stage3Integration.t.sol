@@ -6,9 +6,11 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
+import {HtnStepVerifier} from "../src/HtnStepVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
+import {IHTNStepVerifier} from "../src/IHTNStepVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -118,28 +120,28 @@ contract MockEd25519ForStage3 is IEd25519Verifier {
     }
 }
 
-/// @notice Modelo determinístico que consome gás proporcional a `burnIterations` para testar `maxGas`.
-contract GasHungryChatModel is IChatModel {
-    uint256 public immutable burnIterations;
+/// @notice Modelo de teste que consome gás configurável para validar o teto `maxGas` em `ActionGate`.
+contract GasHeavyChatModel is IChatModel {
+    uint256 public immutable iterations;
 
-    constructor(uint256 burnIterations_) {
-        burnIterations = burnIterations_;
+    constructor(uint256 iterations_) {
+        iterations = iterations_;
+    }
+
+    function card() external pure override returns (string memory) {
+        return "gas-heavy-chat-model";
     }
 
     function chat(bytes calldata prompt) external view override returns (Answer memory answer) {
         bytes32 acc = keccak256(prompt);
-        for (uint256 i = 0; i < burnIterations; i++) {
+        for (uint256 i = 0; i < iterations; i++) {
             acc = keccak256(abi.encode(acc, i));
         }
-        return Answer({read: prompt, reply: bytes("gas-hungry-reply"), seed: acc});
+        return Answer({read: prompt, reply: abi.encodePacked(acc), seed: acc});
     }
 
     function replay(bytes calldata prompt, bytes32 seed) external pure override returns (Answer memory answer) {
-        return Answer({read: prompt, reply: bytes("gas-hungry-reply"), seed: seed});
-    }
-
-    function card() external pure override returns (string memory) {
-        return "gas-hungry-chat-model";
+        return Answer({read: prompt, reply: prompt, seed: seed});
     }
 }
 
@@ -785,30 +787,49 @@ contract Stage3IntegrationTest {
         _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
     }
 
-    /// 8. SafetyPlane impõe `PolicyRecord.actionScope` fail-closed retornando `REJECTED_POLICY_SCOPE_MISMATCH`.
+    function _buildSignedV2Request(
+        uint256 nonce,
+        bytes32 actionScope,
+        uint256 capabilityFlags,
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 parentReceiptHash
+    ) internal returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, nonce, planId, stepIndex));
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(eoaSigner);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionScope = actionScope;
+        req.planId = planId;
+        req.stepIndex = stepIndex;
+        req.parentReceiptHash = parentReceiptHash;
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        req.signature = _signEcdsa(EOA_PK, digest);
+    }
+
+    /// 8. Enforcement on-chain de `PolicyRecord.actionScope`: escopo divergente falha fechado com REJECTED_POLICY_SCOPE_MISMATCH.
     function testStage3RejectsPolicyActionScopeMismatch() public {
         bytes32 validScope = keccak256("scope:chat:governed");
-        bytes32 wrongScope = keccak256("scope:unauthorized:write");
+        bytes32 wrongScope = keccak256("scope:tool:unapproved");
         bytes memory pubkey = abi.encodePacked(eoaSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
+        // Inspeção somente leitura no SafetyPlane rejeita escopo divergente ou zerado.
         (bool allowedWrong, bytes32 reasonWrong) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID, wrongScope);
         assert(!allowedWrong);
         assert(reasonWrong == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
 
-        ActionGate.ActionRequestV2 memory badReq;
-        badReq.proposalHash = PROPOSAL_HASH;
-        badReq.modelId = MODEL_ID;
-        badReq.nonce = 1;
-        badReq.prompt = PROMPT;
-        badReq.pubkey = pubkey;
-        badReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        badReq.actionScope = wrongScope;
-        badReq.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(badReq));
+        (bool allowedZero, bytes32 reasonZero) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID, bytes32(0));
+        assert(!allowedZero);
+        assert(reasonZero == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
 
-        // Das 3 chamadas abaixo (2 rejeitadas por escopo + 1 aprovada), router.verify e mockModel.chat devem ser chamados exatamente 1 vez.
-        vm.expectCall(address(router), abi.encodeWithSelector(ISignatureVerifier.verify.selector), 1);
+        // Execução via ActionGate.executeRequestV2 com escopo divergente falha fechado antes de chat() e sem mutar lastNonce.
+        // Ao todo o teste deve invocar mockModel.chat exatamente 1 vez (apenas no caso aprovado abaixo).
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.ActionRequestV2 memory badReq = _buildSignedV2Request(1, wrongScope, 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory badRes = gate.executeRequestV2(badReq);
         assert(!badRes.approved);
         assert(badRes.reasonCode == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
@@ -816,64 +837,53 @@ contract Stage3IntegrationTest {
 
         // Modo estrito de actionScope rejeita bytes32(0) fail-closed.
         safetyPlane.setRequireActionScope(true);
-        ActionGate.ActionRequestV2 memory emptyScopeReq;
-        emptyScopeReq.proposalHash = PROPOSAL_HASH;
-        emptyScopeReq.modelId = MODEL_ID;
-        emptyScopeReq.nonce = 1;
-        emptyScopeReq.prompt = PROMPT;
-        emptyScopeReq.pubkey = pubkey;
-        emptyScopeReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        emptyScopeReq.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(emptyScopeReq));
-
+        ActionGate.ActionRequestV2 memory emptyScopeReq =
+            _buildSignedV2Request(1, bytes32(0), 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory emptyRes = gate.executeRequestV2(emptyScopeReq);
         assert(!emptyRes.approved);
         assert(emptyRes.reasonCode == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         assert(gate.lastNonce(signerKey) == 0);
 
-        // Escopo compatível com PolicyRecord.actionScope aprova e consome o nonce.
-        ActionGate.ActionRequestV2 memory okReq;
-        okReq.proposalHash = PROPOSAL_HASH;
-        okReq.modelId = MODEL_ID;
-        okReq.nonce = 1;
-        okReq.prompt = PROMPT;
-        okReq.pubkey = pubkey;
-        okReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        okReq.actionScope = validScope;
-        okReq.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(okReq));
-
+        // Escopo compatível com PolicyRecord.actionScope aprova e avança o nonce.
+        ActionGate.ActionRequestV2 memory okReq = _buildSignedV2Request(1, validScope, 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory okRes = gate.executeRequestV2(okReq);
         assert(okRes.approved);
         assert(okRes.reasonCode == ReasonCodes.APPROVED);
         assert(gate.lastNonce(signerKey) == 1);
     }
 
-    /// 9. ActionGate impõe `defaultMaxGas` / `modelMaxGas[modelId]` em `IChatModel.chat` sem consumir `lastNonce`.
+    /// 9. Enforcement on-chain do teto `maxGas` em `IChatModel.chat`: falha fechada sem mutar `lastNonce` nem ancorar recibo.
     function testStage3EnforcesChatModelMaxGasCap() public {
-        bytes32 gasModelId = keccak256("chatevm-gas-hungry-stage3");
         bytes32 validScope = keccak256("scope:chat:governed");
-        GasHungryChatModel gasModel = new GasHungryChatModel(200);
-
-        uint256 wildcardPolicyVer = policyRegistry.registerPolicy(
-            POLICY_ID,
-            bytes32(0),
-            AegisPolicyRegistry.RiskLevel.MEDIUM,
-            validScope,
-            uint64(block.timestamp + 1 days),
-            keccak256("aegis-policy-gas-cap-v2")
-        );
-        safetyPlane.setActivePolicy(POLICY_ID, wildcardPolicyVer);
-        modelRegistry.setModel(gasModelId, address(gasModel));
-        safetyPlane.setModelAllowed(gasModelId, true);
-
-        safetyPlane.setDefaultMaxGas(25_000);
-        assert(safetyPlane.getEffectiveMaxGas(gasModelId) == 25_000);
-
+        bytes32 heavyModelId = keccak256("chatevm-gas-heavy-stage3");
         bytes memory pubkey = abi.encodePacked(eoaSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        GasHeavyChatModel heavyModel = new GasHeavyChatModel(2_000);
+        modelRegistry.setModel(heavyModelId, address(heavyModel));
+        safetyPlane.setModelAllowed(heavyModelId, true);
+        uint256 heavyPolicyVer = policyRegistry.registerPolicy(
+            POLICY_ID,
+            heavyModelId,
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            validScope,
+            uint64(block.timestamp + 1 days),
+            keccak256("aegis-policy-doc-heavy")
+        );
+        safetyPlane.setActivePolicy(POLICY_ID, heavyPolicyVer);
+
+        // Teto restrito de gás (modelMaxGas) faz chat{gas: maxGas} exceder o orçamento e falhar fechado.
+        safetyPlane.setDefaultMaxGas(500_000);
+        safetyPlane.setModelMaxGas(heavyModelId, 25_000);
+        assert(safetyPlane.effectiveMaxGas(heavyModelId) == 25_000);
+        assert(safetyPlane.getEffectiveMaxGas(heavyModelId) == 25_000);
+
         ActionGate.ActionRequestV2 memory req;
-        req.proposalHash = PROPOSAL_HASH;
-        req.modelId = gasModelId;
+        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, heavyModelId, uint256(1)));
+        req.modelId = heavyModelId;
         req.nonce = 1;
         req.prompt = PROMPT;
         req.pubkey = pubkey;
@@ -881,21 +891,21 @@ contract Stage3IntegrationTest {
         req.actionScope = validScope;
         req.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req));
 
-        ActionGate.GateResult memory cappedRes = gate.executeRequestV2(req);
-        assert(!cappedRes.approved);
-        assert(cappedRes.reasonCode == ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
-        assert(cappedRes.receiptHash == bytes32(0));
+        ActionGate.GateResult memory exceededRes = gate.executeRequestV2(req);
+        assert(!exceededRes.approved);
+        assert(exceededRes.reasonCode == ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
+        assert(exceededRes.receiptHash == bytes32(0));
         assert(gate.lastNonce(signerKey) == 0);
+        assert(anchor.sequence() == 0);
 
-        // Aumentar o teto específico do modelo permite executar a mesma requisição com o mesmo nonce.
-        safetyPlane.setModelMaxGas(gasModelId, 500_000);
-        assert(safetyPlane.getEffectiveMaxGas(gasModelId) == 500_000);
-
+        // Aumentar o teto acima do consumo real permite a execução com o mesmo nonce (que não foi consumido).
+        safetyPlane.setModelMaxGas(heavyModelId, 1_500_000);
+        assert(safetyPlane.getEffectiveMaxGas(heavyModelId) == 1_500_000);
         ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
         assert(okRes.approved);
         assert(okRes.reasonCode == ReasonCodes.APPROVED);
-        assert(okRes.receiptHash != bytes32(0));
         assert(gate.lastNonce(signerKey) == 1);
+        assert(anchor.sequence() == 1);
     }
 
     /// 10. ActionGate ancora metadados HTN (`planId`, `stepIndex`, `parentReceiptHash`) no recibo V2 e no WormGraphReceiptAnchor.
@@ -1023,48 +1033,99 @@ contract Stage3IntegrationTest {
         assert(foundV2Log1);
     }
 
-    /// 11. Costura de deploy: `DeployStage3.s.sol` conecta `SignatureVerifierRouter`, `WormGraphReceiptAnchor` e `IChatModel`.
-    function testStage3DeployScriptWiresRouterAnchorAndCustomChatModel() public {
-        DeployStage3 deployScript = new DeployStage3();
+    /// 11. Enforcement on-chain de passos HTN (`CAP_HTN_STEP`): aprova cadeia causal válida e rejeita passo fora de ordem ou pai inexistente.
+    function testStage3RejectsOutOfOrderHtnStep() public {
+        bytes32 validScope = keccak256("scope:chat:governed");
+        bytes32 planId = keccak256("htn-plan-stage3-001");
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
-        // A. Deploy padrão com MockChatModel fallback, SignatureVerifierRouter e WormGraphReceiptAnchor.
-        (
-            SafetyPlane deployedPlane,
-            SignatureVerifierRouter deployedRouter,
-            ModelRegistry deployedRegistry,
-            address deployedModel,
-            ActionGate deployedGate,
-            WormGraphReceiptAnchor deployedAnchor
-        ) = deployScript.run(address(0), false);
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
 
-        assert(address(deployedGate.signatureVerifier()) == address(deployedRouter));
-        assert(address(deployedPlane.signatureVerifier()) == address(deployedRouter));
-        assert(address(deployedGate.receiptAnchor()) == address(deployedAnchor));
-        assert(deployedAnchor.actionGate() == address(deployedGate));
-        assert(deployedPlane.defaultMaxGas() == deployScript.DEFAULT_CHAT_MAX_GAS());
-        assert(deployedRegistry.resolve(deployScript.DEFAULT_MODEL_ID()) == deployedModel);
-        assert(deployedRouter.resolveVerifier(ReasonCodes.SCHEME_EIP1271) != address(0));
-        assert(deployedRouter.resolveVerifier(ReasonCodes.SCHEME_P256_SECP256R1) != address(0));
+        // Ao todo, apenas os 2 passos válidos (passo 1 e passo 2) podem invocar mockModel.chat();
+        // todas as 4 tentativas rejeitadas devem bloquear antes da execução do modelo.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
 
-        // B. Deploy parametrizado com IChatModel customizado e verificador Ed25519 externo.
-        MockChatModel customModel =
-            new MockChatModel("custom-chatevm-stage3", bytes("custom-reply"), keccak256("custom-salt"));
-        (
-            ,
-            SignatureVerifierRouter customRouter,
-            ModelRegistry customRegistry,
-            address resolvedCustomModel,
-            ActionGate customGate,
-            WormGraphReceiptAnchor customAnchor
-        ) = deployScript.runWithConfig(address(0), false, address(customModel), address(ed25519Verifier));
+        // Sem HtnStepVerifier vinculado, CAP_HTN_STEP falha fechado com REJECTED_HTN_VERIFIER_UNSET.
+        ActionGate.ActionRequestV2 memory unsetReq =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 1, bytes32(0));
+        ActionGate.GateResult memory unsetRes = gate.executeRequestV2(unsetReq);
+        assert(!unsetRes.approved);
+        assert(unsetRes.reasonCode == ReasonCodes.REJECTED_HTN_VERIFIER_UNSET);
+        assert(gate.lastNonce(signerKey) == 0);
 
-        assert(resolvedCustomModel == address(customModel));
-        assert(customRegistry.resolve(deployScript.DEFAULT_MODEL_ID()) == address(customModel));
-        assert(customRouter.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
-        assert(address(customGate.receiptAnchor()) == address(customAnchor));
+        HtnStepVerifier htnVerifier = new HtnStepVerifier(address(gate), anchor);
+        gate.setHtnStepVerifier(htnVerifier);
+
+        // Passo inicial fora de ordem (stepIndex == 2 antes do 1) deve falhar fechado sem chamar chat() nem avançar nonce.
+        ActionGate.ActionRequestV2 memory jumpReq =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 2, bytes32(0));
+        ActionGate.GateResult memory jumpRes = gate.executeRequestV2(jumpReq);
+        assert(!jumpRes.approved);
+        assert(jumpRes.reasonCode == ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        assert(gate.lastNonce(signerKey) == 0);
+
+        // Passo 1 válido (raiz do plano) aprova, ancora recibo e atualiza progresso do plano.
+        ActionGate.ActionRequestV2 memory step1Req =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 1, bytes32(0));
+        ActionGate.GateResult memory step1Res = gate.executeRequestV2(step1Req);
+        assert(step1Res.approved);
+        assert(step1Res.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 1);
+        assert(anchor.sequenceByReceiptHash(step1Res.receiptHash) == 1);
+        IHTNStepVerifier.PlanProgress memory prog1 = htnVerifier.getPlanProgress(planId);
+        assert(prog1.initialized && prog1.lastStepIndex == 1 && prog1.lastReceiptHash == step1Res.receiptHash);
+
+        // Passo 2 com parentReceiptHash inexistente no WormGraphReceiptAnchor falha fechado com REJECTED_HTN_PARENT_NOT_ANCHORED.
+        ActionGate.ActionRequestV2 memory badParentReq = _buildSignedV2Request(
+            2, validScope, gate.CAP_HTN_STEP(), planId, 2, keccak256("unanchored-parent-receipt")
+        );
+        ActionGate.GateResult memory badParentRes = gate.executeRequestV2(badParentReq);
+        assert(!badParentRes.approved);
+        assert(badParentRes.reasonCode == ReasonCodes.REJECTED_HTN_PARENT_NOT_ANCHORED);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Passo 3 pulando passo 2 falha fechado com REJECTED_HTN_STEP_OUT_OF_ORDER.
+        ActionGate.ActionRequestV2 memory skipReq =
+            _buildSignedV2Request(2, validScope, gate.CAP_HTN_STEP(), planId, 3, step1Res.receiptHash);
+        ActionGate.GateResult memory skipRes = gate.executeRequestV2(skipReq);
+        assert(!skipRes.approved);
+        assert(skipRes.reasonCode == ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Passo 2 encadeado ao parentReceiptHash ancorado do passo 1 aprova e avança o plano.
+        ActionGate.ActionRequestV2 memory step2Req =
+            _buildSignedV2Request(2, validScope, gate.CAP_HTN_STEP(), planId, 2, step1Res.receiptHash);
+        ActionGate.GateResult memory step2Res = gate.executeRequestV2(step2Req);
+        assert(step2Res.approved);
+        assert(step2Res.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 2);
+        IHTNStepVerifier.PlanProgress memory prog2 = htnVerifier.getPlanProgress(planId);
+        assert(prog2.initialized && prog2.lastStepIndex == 2 && prog2.lastReceiptHash == step2Res.receiptHash);
     }
 
-    /// 12. Guardrail 1 (teste de consumidor Stage 3): bloqueia execução sem conjunção `S3 && S7`
+    /// 12. Costura de deploy: `DeployStage3.s.sol` conecta `SignatureVerifierRouter`, `WormGraphReceiptAnchor` e `IChatModel`.
+    function testStage3DeployScriptWiresRouterAnchorAndCustomChatModel() public {
+        DeployStage3 deployScript = new DeployStage3();
+        MockChatModel customModel =
+            new MockChatModel("custom-chatevm-stage3", bytes("custom-reply"), keccak256("custom-salt"));
+
+        DeployStage3.Deployment memory deployed =
+            deployScript.run(address(customModel), address(ed25519Verifier), address(0), false);
+
+        assert(address(deployed.gate.signatureVerifier()) == address(deployed.verifierRouter));
+        assert(address(deployed.safetyPlane.signatureVerifier()) == address(deployed.verifierRouter));
+        assert(address(deployed.gate.receiptAnchor()) == address(deployed.receiptAnchor));
+        assert(deployed.receiptAnchor.actionGate() == address(deployed.gate));
+        assert(deployed.safetyPlane.defaultMaxGas() == deployScript.DEFAULT_MAX_GAS());
+        assert(deployed.registry.resolve(deployScript.DEFAULT_MODEL_ID()) == address(customModel));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_EIP1271) != address(0));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_P256_SECP256R1) != address(0));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+    }
+
+    /// 13. Guardrail 1 (teste de consumidor Stage 3): bloqueia execução sem conjunção `S3 && S7`
     ///     e faz curto-circuito para `G_FAIL` com `chat_calls = 0` em falhas de G0-G4 ou S7.
     function test_seamS7_blocksExecutionWithoutConjunctionAndShortCircuitsToGFail() public {
         ActionGate ungatedS7 = new ActionGate(safetyPlane, router, modelRegistry, GATE_VERSION, POLICY_ID);

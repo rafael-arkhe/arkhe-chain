@@ -157,3 +157,12 @@ interface ISafetyPlane is IGuardianHierarchy {
         ComplianceContext calldata compliance
     ) external view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
 }
+
+/// @title ISafetyPlaneV2
+/// @notice Extensão retrocompatível de `ISafetyPlane` com consulta `effectiveMaxGas` por modelo.
+interface ISafetyPlaneV2 is ISafetyPlane {
+    /// @notice Retorna o limite efetivo de gás (`modelMaxGas[modelId]` ou `defaultMaxGas`) para `IChatModel.chat`.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @return maxGas Teto de gás configurado (0 indica ausência de teto explícito).
+    function effectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
+}

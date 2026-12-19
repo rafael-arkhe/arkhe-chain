@@ -2,14 +2,14 @@
 pragma solidity 0.8.28;
 
 import {IGuardianHierarchy} from "../../src/IGuardianHierarchy.sol";
-import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2} from "../../src/ISafetyPlane.sol";
 import {ISeamS7} from "../../src/ISeamS7.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 
 /// @title SafetyPlaneStub
 /// @notice Stub exclusivo de testes do plano de segurança do AGIEVM (Stage 0 + L7 HOLD).
 /// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos e `HOLD` em testes.
-contract SafetyPlaneStub is ISafetyPlane {
+contract SafetyPlaneStub is ISafetyPlaneV2 {
     error Unauthorized();
     error ZeroAddress();
     error InvalidVetoSignature();
@@ -272,6 +272,11 @@ contract SafetyPlaneStub is ISafetyPlane {
         returns (bool allowed, bytes32 reasonCode)
     {
         return isActionAllowed(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    function effectiveMaxGas(bytes32) external pure override returns (uint256) {
+        return 0;
     }
 
     /// @inheritdoc ISafetyPlane
