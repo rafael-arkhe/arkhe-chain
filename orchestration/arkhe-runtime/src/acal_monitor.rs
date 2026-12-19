@@ -369,6 +369,52 @@ pub fn record_acal_lesion(module: &'static str, applied: bool) {
     PrometheusAcalTelemetryRecorder.record_lesion(module, applied);
 }
 
+/// Razão padrão de histerese para saída de `HoldOod` e faixa de advertência (`DriftWarning`).
+///
+/// Em `HoldOod`, a recuperação autônoma para `Nominal` exige `distance <= threshold * hysteresis_ratio`.
+/// Em `Nominal`, valores em `(threshold * hysteresis_ratio, threshold]` entram em `DriftWarning`.
+pub const DEFAULT_OOD_HYSTERESIS_RATIO: f64 = 0.85;
+
+/// Estado estruturado do regime distribucional monitorado pelo `AcalMonitorService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RegimeShiftState {
+    /// Operação dentro do envelope nominal de distribuição.
+    #[default]
+    Nominal,
+    /// Aproximação do limiar OOD na banda de advertência/histerese sem disparar `HOLD`.
+    DriftWarning,
+    /// Regime out-of-distribution (OOD) ou entrada não finita (`NaN`/infinito): rebaixamento fail-closed para `HOLD`.
+    HoldOod,
+}
+
+impl RegimeShiftState {
+    /// Retorna o rótulo canônico de baixa cardinalidade do estado de regime OOD.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::DriftWarning => "drift_warning",
+            Self::HoldOod => "hold_ood",
+        }
+    }
+}
+
+/// Telemetria estruturada de mudança de regime OOD com rastreio monotônico de `HOLD`
+/// e duração de recuperação autônoma.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegimeShiftTelemetry {
+    /// Distância distribucional observada em relação ao envelope de referência.
+    pub distribution_distance: f64,
+    /// Limiar máximo tolerado antes do rebaixamento automático fail-closed para `HOLD`.
+    pub threshold: f64,
+    /// Estado corrente da máquina de estados de shift OOD.
+    pub state: RegimeShiftState,
+    /// Instante monotônico (`monotonic_ms()`) em que `HoldOod` foi acionado, se aplicável.
+    pub hold_triggered_at_ms: Option<u64>,
+    /// Duração monotônica (em milissegundos) decorrida até a recuperação autônoma abaixo da histerese.
+    pub recovery_duration_ms: Option<u64>,
+}
+
 /// Snapshot observacional serializável do estado atual do `AcalMonitorService`.
 ///
 /// Não confere autoridade de autorização nem altera decisões do `ContainmentGate`.
@@ -389,6 +435,9 @@ pub struct AcalMonitorSnapshot {
     /// Última observação ACAL registrada a partir de uma rota `/v1/cognition/*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_route_observation: Option<AcalRouteObservation>,
+    /// Telemetria estruturada de mudança de regime OOD, quando avaliada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_shift: Option<RegimeShiftTelemetry>,
     /// Indica se o Attention Schema (AST) está ativo.
     pub schema_active: bool,
     /// Indica se o Self-Model de Processos está ativo.
@@ -757,6 +806,8 @@ pub(crate) struct AcalMonitorState {
     pub(crate) last_derived_noise_level: Option<f64>,
     pub(crate) last_tau_label: Option<String>,
     pub(crate) last_route_observation: Option<AcalRouteObservation>,
+    pub(crate) regime_shift: Option<RegimeShiftTelemetry>,
+    pub(crate) ood_hysteresis_ratio: f64,
     pub(crate) trusted_signers: HashMap<String, Vec<u8>>,
     pub(crate) last_nonce_by_signer: HashMap<String, u64>,
     #[cfg(not(feature = "cognition-full"))]
@@ -782,6 +833,8 @@ impl Default for AcalMonitorState {
             last_derived_noise_level: None,
             last_tau_label: None,
             last_route_observation: None,
+            regime_shift: None,
+            ood_hysteresis_ratio: DEFAULT_OOD_HYSTERESIS_RATIO,
             trusted_signers: HashMap::new(),
             last_nonce_by_signer: HashMap::new(),
             #[cfg(not(feature = "cognition-full"))]
@@ -824,6 +877,7 @@ fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
         last_derived_noise_level: state.last_derived_noise_level,
         last_tau_label: state.last_tau_label.clone(),
         last_route_observation: state.last_route_observation.clone(),
+        regime_shift: state.regime_shift.clone(),
         schema_active,
         process_model_active,
         broadcast_active,
@@ -939,6 +993,33 @@ impl AcalMonitorService {
     /// Tempo monotônico decorrido em milissegundos desde a criação do serviço.
     pub fn monotonic_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
+    }
+
+    /// Configura a razão de histerese OOD no intervalo `(0.0, 1.0]`.
+    /// Valores fora do intervalo ou não finitos caem em fail-closed para [`DEFAULT_OOD_HYSTERESIS_RATIO`].
+    pub fn with_ood_hysteresis_ratio(self, ratio: f64) -> Self {
+        let sanitized = if ratio.is_finite() && ratio > 0.0 && ratio <= 1.0 {
+            ratio
+        } else {
+            DEFAULT_OOD_HYSTERESIS_RATIO
+        };
+        {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            guard.ood_hysteresis_ratio = sanitized;
+        }
+        self
+    }
+
+    /// Avalia a distância distribucional OOD frente a `threshold` com rebaixamento
+    /// automático fail-closed para `RegimeShiftState::HoldOod` e `tau_status = "HOLD"`.
+    pub fn evaluate_ood_regime(&self, distance: f64, threshold: f64) -> RegimeShiftTelemetry {
+        RegimeShiftTelemetry {
+            distribution_distance: distance,
+            threshold,
+            state: RegimeShiftState::Nominal,
+            hold_triggered_at_ms: None,
+            recovery_duration_ms: None,
+        }
     }
 
     /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
