@@ -24,7 +24,7 @@ use crate::msg::{
 };
 use crate::state::{
     Config, G1PointHex, G2PointHex, ProofSchemeRecord, ProofSchemeStatus, TeePolicy,
-    VerifyingKeyHex, CONFIG, DEFAULT_JUNO_BN254_GAS_BUDGET, PROOF_SCHEMES,
+    VerifiedDigestRecord, VerifyingKeyHex, CONFIG, DEFAULT_JUNO_BN254_GAS_BUDGET, PROOF_SCHEMES,
     PROOF_SCHEME_BN254_GROTH16_TEE_V1, TEE_POLICY, VERIFIED_DIGESTS, VERIFYING_KEY,
 };
 
@@ -50,17 +50,32 @@ fn validate_compact_signature_low_s(sig: &[u8], signer: &str) -> Result<(), Cont
         },
     })
 }
-/// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
-/// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
-pub fn derive_tee_report_data(payload: &[u8]) -> [u8; 64] {
+/// Deriva `report_data` de 64 bytes vinculado simultaneamente a `digest` e `workload_id`:
+/// `BLAKE3("ARKHE-TEE" || digest || workload_id)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
+pub fn derive_tee_report_data(digest: &[u8; 32], workload_id: &[u8; 32]) -> [u8; 64] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(REPORT_DATA_DOMAIN);
-    hasher.update(payload);
+    hasher.update(digest);
+    hasher.update(workload_id);
     let digest = hasher.finalize();
 
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(digest.as_bytes());
     out
+}
+
+/// Decodifica um `workload_id` canônico de 32 bytes (hex), rejeitando fail-closed valores
+/// vazios, malformados ou compostos apenas por zeros.
+fn decode_non_zero_workload_id(raw: &str) -> Result<[u8; 32], ContractError> {
+    let bytes = decode_hex_32(raw).map_err(|reason| ContractError::MissingWorkloadId {
+        reason: format!("formato inválido: {reason}"),
+    })?;
+    if bytes == [0u8; 32] {
+        return Err(ContractError::MissingWorkloadId {
+            reason: "workload_id não pode ser todo zero".to_string(),
+        });
+    }
+    Ok(bytes)
 }
 
 /// Normaliza hex (remove `0x`/`0X`, converte para minúsculas).
@@ -73,11 +88,14 @@ fn normalize_hex(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Calcula o hash SHA-256 canônico assinado pelos operadores WAVS/SGX.
+/// Calcula o hash SHA-256 canônico assinado pelos operadores WAVS/SGX,
+/// vinculando explicitamente `digest` e `workload_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_wavs_signing_hash(
     chain_id: &str,
     contract_addr: &str,
     digest_bytes: &[u8; 32],
+    workload_id: &[u8; 32],
     report_data: &[u8],
     enclave_measurement: &str,
     collateral_fetched_at: u64,
@@ -90,6 +108,8 @@ pub fn compute_wavs_signing_hash(
     hasher.update(contract_addr.as_bytes());
     hasher.update(b"|");
     hasher.update(digest_bytes);
+    hasher.update(b"|");
+    hasher.update(workload_id);
     hasher.update(b"|");
     hasher.update(report_data);
     hasher.update(b"|");
@@ -200,6 +220,7 @@ pub fn execute(
         ExecuteMsg::VerifyDualFactor {
             scheme_id,
             digest,
+            workload_id,
             proof,
             public_inputs,
             tee_attestation,
@@ -208,6 +229,7 @@ pub fn execute(
             env,
             scheme_id,
             digest,
+            workload_id,
             proof,
             public_inputs,
             tee_attestation,
@@ -315,6 +337,7 @@ fn verify_tee_attestation(
     env: &Env,
     policy: &TeePolicy,
     expected_digest: &[u8; 32],
+    expected_workload_id: &[u8; 32],
     att: &TeeAttestationMsg,
 ) -> Result<(), ContractError> {
     // 1. Vínculo exato ao digest da ação/liquidação.
@@ -328,11 +351,21 @@ fn verify_tee_attestation(
         });
     }
 
-    // 2. Vínculo exato de report_data de 64 bytes via BLAKE3("ARKHE-TEE" || digest).
-    let expected_rd = derive_tee_report_data(expected_digest);
+    // 1b. Vínculo criptográfico exato ao mesmo workload_id da prova BN254.
+    let att_workload_id = decode_non_zero_workload_id(&att.workload_id)?;
+    if &att_workload_id != expected_workload_id {
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "workload_id da atestação TEE diverge do workload_id da prova BN254"
+                .to_string(),
+        });
+    }
+
+    // 2. Vínculo exato de report_data de 64 bytes via BLAKE3("ARKHE-TEE" || digest || workload_id).
+    let expected_rd = derive_tee_report_data(expected_digest, expected_workload_id);
     if att.report_data.as_slice() != expected_rd.as_slice() {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "report_data não corresponde a BLAKE3(\"ARKHE-TEE\" || digest)".to_string(),
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "report_data não corresponde a BLAKE3(\"ARKHE-TEE\" || digest || workload_id)"
+                .to_string(),
         });
     }
 
@@ -383,6 +416,7 @@ fn verify_tee_attestation(
         &env.block.chain_id,
         env.contract.address.as_str(),
         expected_digest,
+        expected_workload_id,
         att.report_data.as_slice(),
         &norm_measurement,
         att.collateral_fetched_at,
@@ -428,11 +462,13 @@ fn verify_tee_attestation(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_verify_dual_factor(
     deps: DepsMut,
     env: Env,
     scheme_id: String,
     digest: String,
+    workload_id: String,
     proof: Groth16ProofHex,
     public_inputs: [String; 2],
     tee_attestation: Option<TeeAttestationMsg>,
@@ -465,11 +501,14 @@ fn execute_verify_dual_factor(
     // 3. Nunca permite BN254 sozinho: exige atestação TEE WAVS/SGX obrigatória.
     let att = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-    // 4. Decodifica o digest e vincula public_inputs[0] a digest (mod Fr) antes da verificação Groth16.
+    // 4. Decodifica digest e workload_id não nulo, vinculando public_inputs[0] a digest (mod Fr)
+    //    e public_inputs[1] a workload_id (mod Fr) antes da verificação Groth16.
     let digest_bytes = decode_hex_32(&digest).map_err(|reason| ContractError::InvalidZkProof {
         reason: format!("digest inválido: {reason}"),
     })?;
+    let workload_id_bytes = decode_non_zero_workload_id(&workload_id)?;
     let expected_digest_fr = Fr::from_be_bytes_mod_order(&digest_bytes);
+    let expected_workload_fr = Fr::from_be_bytes_mod_order(&workload_id_bytes);
     let input0_fr =
         parse_fr(&public_inputs[0]).map_err(|reason| ContractError::InvalidZkProof {
             reason: format!("public_inputs[0] inválido: {reason}"),
@@ -477,6 +516,16 @@ fn execute_verify_dual_factor(
     if input0_fr != expected_digest_fr {
         return Err(ContractError::InvalidZkProof {
             reason: "public_inputs[0] não corresponde ao digest (mod Fr)".to_string(),
+        });
+    }
+    let input1_fr =
+        parse_fr(&public_inputs[1]).map_err(|reason| ContractError::InvalidZkProof {
+            reason: format!("public_inputs[1] inválido: {reason}"),
+        })?;
+    if input1_fr != expected_workload_fr {
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "public_inputs[1] da prova BN254 não corresponde ao workload_id (mod Fr)"
+                .to_string(),
         });
     }
 
@@ -491,17 +540,33 @@ fn execute_verify_dual_factor(
         });
     }
 
-    // 6. Verifica simultaneamente a atestação TEE WAVS/SGX vinculada ao mesmo digest.
+    // 6. Verifica simultaneamente a atestação TEE WAVS/SGX vinculada ao mesmo digest e workload_id.
     let policy = TEE_POLICY.load(deps.storage)?;
-    verify_tee_attestation(deps.as_ref(), &env, &policy, &digest_bytes, &att)?;
+    verify_tee_attestation(
+        deps.as_ref(),
+        &env,
+        &policy,
+        &digest_bytes,
+        &workload_id_bytes,
+        &att,
+    )?;
 
     let norm_digest = normalize_hex(&digest);
-    VERIFIED_DIGESTS.save(deps.storage, &norm_digest, &scheme_id)?;
+    let norm_workload_id = normalize_hex(&workload_id);
+    VERIFIED_DIGESTS.save(
+        deps.storage,
+        &norm_digest,
+        &VerifiedDigestRecord {
+            scheme_id: scheme_id.clone(),
+            workload_id: norm_workload_id.clone(),
+        },
+    )?;
 
     Ok(Response::new()
         .add_attribute("action", "verify_dual_factor")
         .add_attribute("scheme_id", scheme_id)
         .add_attribute("digest", norm_digest)
+        .add_attribute("workload_id", norm_workload_id)
         .add_attribute(
             "estimated_juno_gas",
             ESTIMATED_JUNO_V30_BN254_GAS.to_string(),
@@ -647,10 +712,11 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&VerifyProofEnvelopeResponse { valid, reason_code })
         }
         QueryMsg::VerifiedDigest { digest } => {
-            let scheme_id = VERIFIED_DIGESTS.may_load(deps.storage, &normalize_hex(&digest))?;
+            let record = VERIFIED_DIGESTS.may_load(deps.storage, &normalize_hex(&digest))?;
             to_json_binary(&VerifiedDigestResponse {
-                verified: scheme_id.is_some(),
-                scheme_id,
+                verified: record.is_some(),
+                scheme_id: record.as_ref().map(|r| r.scheme_id.clone()),
+                workload_id: record.map(|r| r.workload_id),
             })
         }
     }
@@ -746,6 +812,7 @@ mod tests {
         chain_id: &str,
         contract_addr: &str,
         digest: &[u8; 32],
+        workload_id: &[u8; 32],
         report_data: &[u8; 64],
         enclave_measurement: &str,
         collateral_fetched_at: u64,
@@ -755,6 +822,7 @@ mod tests {
             chain_id,
             contract_addr,
             digest,
+            workload_id,
             report_data,
             enclave_measurement,
             collateral_fetched_at,
@@ -814,8 +882,10 @@ mod tests {
 
         let digest = [0x42u8; 32];
         let digest_hex = format!("0x{}", hex::encode(digest));
+        let workload_id = [0x77u8; 32];
+        let workload_id_hex = format!("0x{}", hex::encode(workload_id));
         let in0 = Fr::from_be_bytes_mod_order(&digest);
-        let in1 = Fr::from(42u64);
+        let in1 = Fr::from_be_bytes_mod_order(&workload_id);
         let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
 
         // Configura a chave de verificação BN254 sob governança.
@@ -874,12 +944,13 @@ mod tests {
             .unwrap();
         assert!(!q_bad_proof.valid);
 
-        // Prepara atestação TEE WAVS/SGX válida vinculada ao digest.
-        let report_data = derive_tee_report_data(&digest);
+        // Prepara atestação TEE WAVS/SGX válida vinculada ao digest e ao workload_id.
+        let report_data = derive_tee_report_data(&digest, &workload_id);
         let fetched_at = 1_797_156_900u64;
 
         let make_att = |meas: &str, ts: u64, tcb: &str, rd: [u8; 64]| TeeAttestationMsg {
             digest: digest_hex.clone(),
+            workload_id: workload_id_hex.clone(),
             report_data: Binary::from(rd.to_vec()),
             enclave_measurement: meas.to_string(),
             collateral_fetched_at: ts,
@@ -890,6 +961,7 @@ mod tests {
                     "juno-1",
                     contract_addr.as_str(),
                     &digest,
+                    &workload_id,
                     &rd,
                     meas,
                     ts,
@@ -900,6 +972,7 @@ mod tests {
                     "juno-1",
                     contract_addr.as_str(),
                     &digest,
+                    &workload_id,
                     &rd,
                     meas,
                     ts,
@@ -916,6 +989,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: proof.clone(),
                     public_inputs: public_inputs.clone(),
                     tee_attestation: None,
@@ -936,6 +1010,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: proof.clone(),
                     public_inputs: public_inputs.clone(),
                     tee_attestation: Some(make_att(
@@ -961,6 +1036,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: proof.clone(),
                     public_inputs: public_inputs.clone(),
                     tee_attestation: Some(make_att(
@@ -986,6 +1062,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: tampered_proof,
                     public_inputs: public_inputs.clone(),
                     tee_attestation: Some(make_att(
@@ -1013,6 +1090,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: unbound_proof,
                     public_inputs: unbound_inputs,
                     tee_attestation: Some(make_att(
@@ -1057,6 +1135,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: proof.clone(),
                     public_inputs: public_inputs.clone(),
                     tee_attestation: Some(high_s_att),
@@ -1076,6 +1155,7 @@ mod tests {
             &ExecuteMsg::VerifyDualFactor {
                 scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                 digest: digest_hex.clone(),
+                workload_id: workload_id_hex.clone(),
                 proof: proof.clone(),
                 public_inputs: public_inputs.clone(),
                 tee_attestation: Some(make_att(
@@ -1103,6 +1183,10 @@ mod tests {
             verified.scheme_id.as_deref(),
             Some(PROOF_SCHEME_BN254_GROTH16_TEE_V1)
         );
+        assert_eq!(
+            verified.workload_id.as_deref(),
+            Some(hex::encode(workload_id).as_str())
+        );
 
         // Depreciação de esquema sob governança bloqueia chamadas futuras com REJECTED_DEPRECATED_PROOF_SCHEME.
         app.execute_contract(
@@ -1122,6 +1206,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof: proof.clone(),
                     public_inputs: public_inputs.clone(),
                     tee_attestation: Some(make_att(
@@ -1170,6 +1255,7 @@ mod tests {
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: "PROOF_SCHEME_BLS12_381_TEE_V2".to_string(),
                     digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
                     proof,
                     public_inputs,
                     tee_attestation: Some(make_att(
@@ -1217,6 +1303,7 @@ mod tests {
             "juno-1",
             spy_env.contract.address.as_str(),
             &digest,
+            &workload_id,
             &report_data,
             &pinned_measurement,
             fetched_at,
@@ -1246,15 +1333,22 @@ mod tests {
 
         let high_s_att = TeeAttestationMsg {
             digest: digest_hex,
+            workload_id: workload_id_hex,
             report_data: Binary::from(report_data.to_vec()),
             enclave_measurement: pinned_measurement,
             collateral_fetched_at: fetched_at,
             tcb_status: "UpToDate".to_string(),
             signatures: vec![high_s_sig],
         };
-        let err_high_s =
-            verify_tee_attestation(spy_deps, &spy_env, &spy_policy, &digest, &high_s_att)
-                .unwrap_err();
+        let err_high_s = verify_tee_attestation(
+            spy_deps,
+            &spy_env,
+            &spy_policy,
+            &digest,
+            &workload_id,
+            &high_s_att,
+        )
+        .unwrap_err();
         assert!(
             err_high_s.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
             "erro inesperado para assinatura high-s: {err_high_s}"
@@ -1424,10 +1518,12 @@ mod tests {
             allowed_tcb_statuses: vec!["UpToDate".to_string()],
         };
         let digest = [0x42u8; 32];
-        let report_data = derive_tee_report_data(&digest);
+        let workload_id = [0x77u8; 32];
+        let report_data = derive_tee_report_data(&digest, &workload_id);
         let fetched_at = 1_797_156_900u64;
         let att = TeeAttestationMsg {
             digest: format!("0x{}", hex::encode(digest)),
+            workload_id: format!("0x{}", hex::encode(workload_id)),
             report_data: Binary::from(report_data.to_vec()),
             enclave_measurement: pinned_measurement.clone(),
             collateral_fetched_at: fetched_at,
@@ -1437,6 +1533,7 @@ mod tests {
                 "juno-1",
                 env.contract.address.as_str(),
                 &digest,
+                &workload_id,
                 &report_data,
                 &pinned_measurement,
                 fetched_at,
@@ -1444,7 +1541,7 @@ mod tests {
             )],
         };
 
-        verify_tee_attestation(deps, &env, &policy, &digest, &att).unwrap();
+        verify_tee_attestation(deps, &env, &policy, &digest, &workload_id, &att).unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1802,8 +1899,10 @@ mod tests {
 
         let digest = [0x42u8; 32];
         let digest_hex = format!("0x{}", hex::encode(digest));
+        let workload_id = [0x77u8; 32];
+        let workload_id_hex = format!("0x{}", hex::encode(workload_id));
         let in0 = Fr::from_be_bytes_mod_order(&digest);
-        let in1 = Fr::from(42u64);
+        let in1 = Fr::from_be_bytes_mod_order(&workload_id);
         let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
         execute(
             deps.as_mut(),
@@ -1813,7 +1912,7 @@ mod tests {
         )
         .unwrap();
 
-        let report_data = derive_tee_report_data(&digest);
+        let report_data = derive_tee_report_data(&digest, &workload_id);
         let fetched_at = 1_797_156_900u64;
 
         let valid_sig_entry = sign_wavs(
@@ -1821,6 +1920,7 @@ mod tests {
             "juno-1",
             env.contract.address.as_str(),
             &digest,
+            &workload_id,
             &report_data,
             &pinned_measurement,
             fetched_at,
@@ -1832,6 +1932,7 @@ mod tests {
 
         let make_att_with_sig = |sig: Binary| TeeAttestationMsg {
             digest: digest_hex.clone(),
+            workload_id: workload_id_hex.clone(),
             report_data: Binary::from(report_data.to_vec()),
             enclave_measurement: pinned_measurement.clone(),
             collateral_fetched_at: fetched_at,
@@ -1850,6 +1951,7 @@ mod tests {
             ExecuteMsg::VerifyDualFactor {
                 scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                 digest: digest_hex.clone(),
+                workload_id: workload_id_hex.clone(),
                 proof: proof.clone(),
                 public_inputs: public_inputs.clone(),
                 tee_attestation: Some(make_att_with_sig(high_s_sig)),
@@ -1874,6 +1976,7 @@ mod tests {
             &env,
             &policy,
             &digest,
+            &workload_id,
             &make_att_with_sig(Binary::from(zero_r)),
         )
         .unwrap_err();
@@ -1891,6 +1994,7 @@ mod tests {
             &env,
             &policy,
             &digest,
+            &workload_id,
             &make_att_with_sig(Binary::from(r_ge_n)),
         )
         .unwrap_err();
@@ -1908,6 +2012,7 @@ mod tests {
             &env,
             &policy,
             &digest,
+            &workload_id,
             &make_att_with_sig(Binary::from(zero_s)),
         )
         .unwrap_err();
@@ -1923,6 +2028,7 @@ mod tests {
             &env,
             &policy,
             &digest,
+            &workload_id,
             &make_att_with_sig(Binary::from(vec![0x11u8; 63])),
         )
         .unwrap_err();
@@ -1941,6 +2047,7 @@ mod tests {
             ExecuteMsg::VerifyDualFactor {
                 scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                 digest: digest_hex,
+                workload_id: workload_id_hex,
                 proof,
                 public_inputs,
                 tee_attestation: Some(valid_att),
