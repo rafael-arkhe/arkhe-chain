@@ -144,6 +144,10 @@ services:
     depends_on:
       otel-collector:
         condition: service_started
+      runtime:
+        condition: service_started
+      mcp:
+        condition: service_started
   grafana:
     image: docker.io/grafana/grafana:11.3.0
     container_name: arkhe-live-grafana

@@ -94,6 +94,7 @@ library ReasonCodes {
     bytes32 internal constant G_FAIL = keccak256("G_FAIL");
     bytes32 internal constant REJECTED_SEAM_S7_MISSING = keccak256("REJECTED_SEAM_S7_MISSING");
     bytes32 internal constant REJECTED_SEAM_S7_FAILED = keccak256("REJECTED_SEAM_S7_FAILED");
+    bytes32 internal constant REJECTED_SEAM_S7_REVOKED = keccak256("REJECTED_SEAM_S7_REVOKED");
 
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");

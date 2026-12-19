@@ -13,7 +13,263 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
 DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v2/baseline.json"
+DEFAULT_RUNTIME_ANTI_MIMICRY_DATASET = ROOT / "cognition/benchmarks/v2/runtime_anti_mimicry.jsonl"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN = "acal_runtime_anti_mimicry"
+ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION = "acal-runtime-anti-mimicry/v1"
+PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
+PROVENANCE_RUNTIME_HTTP_OBSERVED = "runtime_http_observed"
+TAU_STATUS_IN_MEMORY = "DerivadoSimulacaoEmMemoria"
+TAU_STATUS_RUNTIME_UNATTESTED = "RuntimeObservadoNaoAtestado"
+ACAL_RUNTIME_ALLOWED_TAU_LABELS = ("REPORTADO", "DERIVADO", "HIPÓTESE")
+ACAL_RUNTIME_ALLOWED_CASE_KINDS = (
+    "coupled",
+    "lesioned",
+    "anti_mimicry_negative_control",
+)
+PROHIBITED_CLAIM_TOKENS = ("IIT Φ", "phenomenal consciousness", "moral status")
+
+
+def verify_acal_runtime_anti_mimicry_cases(
+    cases: list[dict],
+    summary: dict,
+    bounds: dict | None = None,
+) -> list[str]:
+    """Valida em modo fail-closed o contrato `acal_runtime_anti_mimicry`."""
+    errors: list[str] = []
+    req = bounds or {}
+    min_seeds = int(req.get("min_seed_count", 20))
+    max_p_val = float(req.get("max_p_value_upper_bound", 0.05))
+    min_coupled = int(req.get("min_coupled_cases", 1))
+    min_lesioned = int(req.get("min_lesioned_cases", 1))
+    min_anti_mimicry = int(req.get("min_anti_mimicry_controls", 1))
+    allowed_tau_labels = set(req.get("allowed_tau_labels", ACAL_RUNTIME_ALLOWED_TAU_LABELS))
+
+    summary_blob = json.dumps(summary, ensure_ascii=False)
+    if "confirmado" in summary_blob.lower():
+        errors.append("acal_runtime_anti_mimicry: summary contains prohibited CONFIRMADO claim")
+    if "Φ" in summary_blob or "integrated information" in summary_blob.lower():
+        errors.append("acal_runtime_anti_mimicry: summary contains prohibited IIT Φ reference")
+
+    runtime_cases = [c for c in cases if c.get("domain") == ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN]
+    if not runtime_cases:
+        errors.append("acal_runtime_anti_mimicry: missing runtime HTTP anti-mimicry cases")
+        return errors
+
+    coupled_count = 0
+    lesioned_count = 0
+    anti_mimicry_count = 0
+
+    for case in runtime_cases:
+        cid = case.get("case_id", "<unknown>")
+        details = case.get("details")
+        if not isinstance(details, dict):
+            errors.append(f"acal_runtime_anti_mimicry {cid}: missing details object")
+            continue
+
+        case_blob = json.dumps(case, ensure_ascii=False)
+        if "confirmado" in case_blob.lower():
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: prohibited CONFIRMADO claim without hardware attestation"
+            )
+        if "Φ" in case_blob or "integrated information" in case_blob.lower():
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: prohibited IIT Φ reference detected"
+            )
+
+        if details.get("schema_version") != ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid schema_version "
+                f"{details.get('schema_version')!r} "
+                f"(expected {ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION!r})"
+            )
+
+        provenance = details.get("provenance")
+        if provenance != PROVENANCE_RUNTIME_HTTP_OBSERVED:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid provenance {provenance!r} "
+                f"(expected {PROVENANCE_RUNTIME_HTTP_OBSERVED!r})"
+            )
+
+        tau_status = details.get("tau_status")
+        if tau_status != TAU_STATUS_RUNTIME_UNATTESTED:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid tau_status {tau_status!r} "
+                f"(expected {TAU_STATUS_RUNTIME_UNATTESTED!r}, distinct from {TAU_STATUS_IN_MEMORY!r})"
+            )
+
+        tau_label = details.get("tau_label")
+        if tau_label not in allowed_tau_labels:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid tau_label {tau_label!r} "
+                f"(allowed: {sorted(allowed_tau_labels)})"
+            )
+
+        criteria_tau_label = details.get("criteria_tau_label")
+        if criteria_tau_label not in {"DERIVADO", "HIPÓTESE"}:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid criteria_tau_label "
+                f"{criteria_tau_label!r} (allowed: ['DERIVADO', 'HIPÓTESE'])"
+            )
+
+        http_endpoint = details.get("http_endpoint")
+        if not isinstance(http_endpoint, str) or not http_endpoint.startswith("/v1/acal/"):
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid http_endpoint {http_endpoint!r}"
+            )
+
+        http_status = details.get("http_status")
+        if not isinstance(http_status, int) or isinstance(http_status, bool):
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: missing integer http_status {http_status!r}"
+            )
+
+        lesion_target = details.get("lesion_target")
+        if not isinstance(lesion_target, str) or not lesion_target:
+            errors.append(f"acal_runtime_anti_mimicry {cid}: missing lesion_target")
+
+        case_kind = details.get("case_kind")
+        if case_kind not in ACAL_RUNTIME_ALLOWED_CASE_KINDS:
+            errors.append(
+                f"acal_runtime_anti_mimicry {cid}: invalid case_kind {case_kind!r} "
+                f"(allowed: {list(ACAL_RUNTIME_ALLOWED_CASE_KINDS)})"
+            )
+            continue
+
+        expect_fail_closed = bool(details.get("expect_fail_closed", False))
+        fail_closed_triggered = bool(details.get("fail_closed_triggered", False))
+        causal_coupling_verified = details.get("causal_coupling_verified")
+
+        if case_kind == "anti_mimicry_negative_control":
+            anti_mimicry_count += 1
+            if not expect_fail_closed:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: anti-mimicry control must set expect_fail_closed=true"
+                )
+            if not fail_closed_triggered:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: ungrounded self-report did not trigger fail-closed rejection"
+                )
+            if http_status != 422 or details.get("error_code") != "ACAL_SCHEMA_INVALID":
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: expected 422 ACAL_SCHEMA_INVALID for ungrounded self-report, "
+                    f"got status={http_status!r} error_code={details.get('error_code')!r}"
+                )
+            if causal_coupling_verified is not False:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: ungrounded self-report must report causal_coupling_verified=false"
+                )
+        else:
+            seed_count = details.get("seed_count")
+            if (
+                not isinstance(seed_count, int)
+                or isinstance(seed_count, bool)
+                or seed_count < min_seeds
+            ):
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: seed_count {seed_count!r} < min {min_seeds}"
+                )
+            if expect_fail_closed or fail_closed_triggered:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: unexpected fail-closed state on {case_kind} case"
+                )
+            if http_status != 200:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: expected http_status 200 on {case_kind} case, got {http_status!r}"
+                )
+            if causal_coupling_verified is not True:
+                errors.append(
+                    f"acal_runtime_anti_mimicry {cid}: {case_kind} case must verify causal_coupling_verified=true"
+                )
+            if case_kind == "coupled":
+                coupled_count += 1
+            elif case_kind == "lesioned":
+                lesioned_count += 1
+                welch_t = details.get("welch_t_statistic")
+                if (
+                    not isinstance(welch_t, (int, float))
+                    or isinstance(welch_t, bool)
+                    or not math.isfinite(welch_t)
+                    or welch_t <= 0.0
+                ):
+                    errors.append(
+                        f"acal_runtime_anti_mimicry {cid}: invalid welch_t_statistic {welch_t!r}"
+                    )
+                p_upper = details.get("p_value_upper_bound")
+                if (
+                    not isinstance(p_upper, (int, float))
+                    or isinstance(p_upper, bool)
+                    or not math.isfinite(p_upper)
+                    or p_upper >= max_p_val
+                ):
+                    errors.append(
+                        f"acal_runtime_anti_mimicry {cid}: p_value_upper_bound {p_upper!r} >= max {max_p_val}"
+                    )
+
+    if coupled_count < min_coupled:
+        errors.append(
+            f"acal_runtime_anti_mimicry: coupled case count {coupled_count} < min {min_coupled}"
+        )
+    if lesioned_count < min_lesioned:
+        errors.append(
+            f"acal_runtime_anti_mimicry: lesioned case count {lesioned_count} < min {min_lesioned}"
+        )
+    if anti_mimicry_count < min_anti_mimicry:
+        errors.append(
+            f"acal_runtime_anti_mimicry: anti-mimicry control count {anti_mimicry_count} < min {min_anti_mimicry}"
+        )
+    return errors
+
+
+def verify_runtime_anti_mimicry_report(
+    run_a: str,
+    run_b: str,
+    bounds: dict | None = None,
+) -> list[str]:
+    """Valida determinismo e invariantes fail-closed de um relatório JSONL `acal_runtime_anti_mimicry`."""
+    if run_a != run_b:
+        return ["acal_runtime_anti_mimicry: output is non-deterministic across repeated runs"]
+    try:
+        cases, summary = parse_jsonl(run_a)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return [f"invalid runtime anti-mimicry JSONL output: {exc}"]
+
+    errors: list[str] = []
+    for forbidden_token in PROHIBITED_CLAIM_TOKENS:
+        if forbidden_token.lower() in run_a.lower():
+            errors.append(f"prohibited claim token found in runtime report: {forbidden_token!r}")
+
+    claim = str(summary.get("claim_boundary", ""))
+    if "does not demonstrate causal validity or AGI capability" not in claim:
+        errors.append("runtime summary missing explicit non-AGI / causal claim boundary disclaimer")
+
+    suite_digest = str(summary.get("suite_digest", ""))
+    if not HEX64_RE.match(suite_digest):
+        errors.append(f"invalid runtime suite_digest format: {suite_digest!r}")
+
+    seen_ids: set[str] = set()
+    for case in cases:
+        cid = case.get("case_id", "")
+        if not cid or cid in seen_ids:
+            errors.append(f"missing or duplicate runtime case_id: {cid!r}")
+        seen_ids.add(cid)
+        for field in ("output_digest", "worker_record_digest"):
+            val = str(case.get(field, ""))
+            if not HEX64_RE.match(val):
+                errors.append(f"runtime case {cid}: invalid {field}: {val!r}")
+
+    if int(summary.get("total_cases", 0)) != len(cases):
+        errors.append(
+            f"runtime summary total_cases ({summary.get('total_cases')}) != parsed cases ({len(cases)})"
+        )
+    if int(summary.get("passed_cases", 0)) != len(cases):
+        errors.append(
+            f"runtime summary passed_cases ({summary.get('passed_cases')}) != total cases ({len(cases)})"
+        )
+
+    errors.extend(verify_acal_runtime_anti_mimicry_cases(cases, summary, bounds))
+    return errors
 
 
 def parse_jsonl(text: str) -> tuple[list[dict], dict]:
@@ -409,6 +665,17 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
         missing_tau = required_tau_labels - seen_tau_labels
         if missing_tau:
             errors.append(f"acal_ablation: missing required tau labels {sorted(missing_tau)}")
+
+    runtime_anti_mimicry_req = baseline.get("acal_runtime_anti_mimicry_bounds")
+    has_runtime_anti_mimicry = (
+        runtime_anti_mimicry_req is not None
+        or ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN in baseline.get("domains", {})
+        or any(c.get("domain") == ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN for c in cases)
+    )
+    if has_runtime_anti_mimicry:
+        errors.extend(
+            verify_acal_runtime_anti_mimicry_cases(cases, summary, runtime_anti_mimicry_req)
+        )
 
     return errors
 
