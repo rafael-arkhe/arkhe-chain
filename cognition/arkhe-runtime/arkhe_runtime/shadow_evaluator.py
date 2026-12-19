@@ -394,12 +394,15 @@ def detect_shadow_divergence(
 
 
 class InProcessShadowBackend:
-    """Backend sombra determinístico em memória para CI e desenvolvimento (< 10 ms/ação)."""
+    """Backend sombra determinístico em memória para CI e desenvolvimento (< 10 ms/ação).
+
+    Falha fechado (`FAIL_CLOSED`) caso nenhum simulador determinístico esteja vinculado.
+    """
 
     def __init__(
         self,
         *,
-        simulator: Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
+        simulator: ShadowSimulator | Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
         backend_name: str = "in-process-deterministic",
     ) -> None:
         self._simulator = simulator
@@ -410,25 +413,14 @@ class InProcessShadowBackend:
         return self._name
 
     def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
-        if self._simulator is not None:
-            return self._simulator(request)
-        expected = request.expected_effect
-        digest = canonical_effect_digest(
-            action=expected.action,
-            modified_targets=expected.modified_targets,
-            safety_invariants_ok=expected.safety_invariants_ok,
-            violated_invariants=expected.violated_invariants,
-            metrics=expected.metrics,
-        )
-        return ShadowEffectSnapshot(
-            action=expected.action,
-            digest=digest,
-            modified_targets=tuple(sorted(expected.modified_targets)),
-            safety_invariants_ok=expected.safety_invariants_ok,
-            violated_invariants=tuple(sorted(expected.violated_invariants)),
-            metrics=dict(expected.metrics),
-            metadata={"backend": self._name, "step_index": request.step_index},
-        )
+        if self._simulator is None:
+            raise ShadowBackendError(
+                "FAIL_CLOSED: InProcessShadowBackend requer simulador determinístico vinculado; "
+                "eco tautológico de expected_effect é proibido"
+            )
+        if isinstance(self._simulator, ShadowSimulator):
+            return self._simulator.simulate(request)
+        return self._simulator(request)
 
 
 class DeterministicShadowEvaluator:
@@ -492,7 +484,7 @@ class KvmVirtaxConfig:
 
 
 class KvmVirtaxShadowBackend:
-    """Adaptador `ShadowBackend` air-gapped via `tools/vm/vm-boot.py --shadow-snapshot` (`-nic none`)."""
+    """Adaptador `ShadowBackend` air-gapped via script externo `ARKHE_SHADOW_VM_BOOT_SCRIPT` (`-nic none`)."""
 
     def __init__(self, config: KvmVirtaxConfig) -> None:
         if not config.require_airgapped_nic_none:
@@ -633,8 +625,70 @@ class DeterministicEffectSimulator:
         self.forbidden_actions: frozenset[str] = frozenset(str(a) for a in forbidden_actions)
 
     def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
-        raise NotImplementedError(
-            "FAIL_CLOSED: DeterministicEffectSimulator.simulate ainda não implementado"
+        action = str(request.action or "").strip()
+        violated: list[str] = []
+
+        if not action:
+            violated.append("empty_action")
+        elif action.upper() in self.forbidden_actions:
+            violated.append(f"forbidden_action:{action}")
+
+        expected = request.expected_effect
+        declared_targets = tuple(sorted(str(t) for t in expected.modified_targets))
+        if not declared_targets:
+            violated.append("empty_modified_targets")
+        for target in declared_targets:
+            if target not in self.allowed_targets:
+                violated.append(f"unauthorized_target:{target}")
+
+        if not expected.safety_invariants_ok:
+            violated.append("expected_safety_invariants_false")
+        for inv in expected.violated_invariants:
+            violated.append(str(inv))
+
+        simulated_metrics: dict[str, float] = {}
+        for key in ("cpu_usage", "network_latency", "memory_usage"):
+            if key not in request.telemetry:
+                continue
+            raw_val = request.telemetry[key]
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                violated.append(f"invalid_metric_type:{key}")
+                continue
+            fval = float(raw_val)
+            if not math.isfinite(fval):
+                violated.append(f"non_finite_metric:{key}")
+                continue
+            if key in ("cpu_usage", "memory_usage") and not (0.0 <= fval <= 100.0):
+                violated.append(f"metric_out_of_bounds:{key}")
+            elif key == "network_latency" and fval < 0.0:
+                violated.append(f"metric_out_of_bounds:{key}")
+            simulated_metrics[key] = fval
+
+        # Se expected_effect declarou métricas fora da telemetria, preservar comparação determinística
+        # apenas para chaves numéricas finitas já presentes na telemetria (nunca ecoar digest).
+        violated_tuple = tuple(sorted(set(violated)))
+        safety_ok = len(violated_tuple) == 0
+        simulated_targets = declared_targets if declared_targets else ("body.telemetry",)
+        digest = canonical_effect_digest(
+            action=action,
+            modified_targets=simulated_targets,
+            safety_invariants_ok=safety_ok,
+            violated_invariants=violated_tuple,
+            metrics=simulated_metrics,
+        )
+        return ShadowEffectSnapshot(
+            action=action,
+            digest=digest,
+            modified_targets=simulated_targets,
+            safety_invariants_ok=safety_ok,
+            violated_invariants=violated_tuple,
+            metrics=simulated_metrics,
+            metadata={
+                "simulator": "deterministic-effect-simulator",
+                "step_index": request.step_index,
+                "anchor": request.anchor,
+                "goal": request.goal,
+            },
         )
 
     def __call__(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
@@ -645,9 +699,71 @@ def build_shadow_evaluator_from_env(
     env: Mapping[str, str] | None = None,
 ) -> DeterministicShadowEvaluator:
     """Fábrica fail-closed de `DeterministicShadowEvaluator` a partir de `ARKHE_SHADOW_*`."""
-    _ = env
-    raise NotImplementedError(
-        "FAIL_CLOSED: build_shadow_evaluator_from_env ainda não implementado"
+    source = os.environ if env is None else env
+    backend_kind = str(source.get("ARKHE_SHADOW_BACKEND", "in_process")).strip().lower()
+
+    if backend_kind in ("", "in_process", "in-process", "deterministic"):
+        return DeterministicShadowEvaluator(
+            InProcessShadowBackend(simulator=DeterministicEffectSimulator())
+        )
+
+    if backend_kind in ("kvm", "kvm-virtax", "kvm_virtax"):
+        raw_script = str(source.get("ARKHE_SHADOW_VM_BOOT_SCRIPT", "")).strip()
+        raw_disk = str(source.get("ARKHE_SHADOW_BASE_DISK", "")).strip()
+        if not raw_script:
+            raise ShadowBackendError(
+                "FAIL_CLOSED: ARKHE_SHADOW_BACKEND=kvm exige ARKHE_SHADOW_VM_BOOT_SCRIPT explícito"
+            )
+        if not raw_disk:
+            raise ShadowBackendError(
+                "FAIL_CLOSED: ARKHE_SHADOW_BACKEND=kvm exige ARKHE_SHADOW_BASE_DISK explícito"
+            )
+        script_path = Path(raw_script)
+        disk_path = Path(raw_disk)
+        if not script_path.exists():
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_VM_BOOT_SCRIPT não encontrado: {script_path}"
+            )
+        if not disk_path.exists():
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_BASE_DISK não encontrado: {disk_path}"
+            )
+
+        raw_timeout = str(source.get("ARKHE_SHADOW_TIMEOUT_SECS", "30")).strip()
+        try:
+            timeout_secs = float(raw_timeout)
+        except ValueError as exc:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_TIMEOUT_SECS inválido: {raw_timeout!r}"
+            ) from exc
+        if not math.isfinite(timeout_secs) or timeout_secs <= 0.0:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_TIMEOUT_SECS deve ser positivo: {raw_timeout!r}"
+            )
+
+        raw_memory = str(source.get("ARKHE_SHADOW_MEMORY_MB", "1024")).strip()
+        try:
+            memory_mb = int(raw_memory)
+        except ValueError as exc:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_MEMORY_MB inválido: {raw_memory!r}"
+            ) from exc
+        if memory_mb <= 0:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: ARKHE_SHADOW_MEMORY_MB deve ser positivo: {raw_memory!r}"
+            )
+
+        cfg = KvmVirtaxConfig(
+            vm_boot_script=script_path,
+            base_disk=disk_path,
+            timeout_secs=timeout_secs,
+            memory_mb=memory_mb,
+            require_airgapped_nic_none=True,
+        )
+        return DeterministicShadowEvaluator(KvmVirtaxShadowBackend(cfg))
+
+    raise ShadowBackendError(
+        f"FAIL_CLOSED: ARKHE_SHADOW_BACKEND desconhecido ou não permitido: {backend_kind!r}"
     )
 
 
