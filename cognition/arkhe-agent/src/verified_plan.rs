@@ -200,6 +200,7 @@ pub struct PlanCandidate {
     pub steps: Vec<VerifiedPlanStep>,
     pub rollback_action: Option<String>,
     pub confidence_bps: u16,
+    pub workload_provenance: WorkloadProvenanceManifest,
 }
 
 /// Esquema JSON canonico para decodificacao restrita por gramatica (`llguidance`) de planos.
@@ -238,9 +239,33 @@ pub fn plan_candidate_schema() -> Value {
                     { "type": "null" }
                 ]
             },
-            "confidence_bps": { "type": "integer", "minimum": 0, "maximum": 10000 }
+            "confidence_bps": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "workload_provenance": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "workload_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "git_commit": { "type": "string", "minLength": 7, "maxLength": 64 },
+                    "rustc_version": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "build_flags_digest": { "type": "string", "minLength": 64, "maxLength": 64 },
+                    "trusted_base_digest": { "type": "string", "minLength": 64, "maxLength": 64 }
+                },
+                "required": [
+                    "workload_id",
+                    "git_commit",
+                    "rustc_version",
+                    "build_flags_digest",
+                    "trusted_base_digest"
+                ]
+            }
         },
-        "required": ["intent_summary", "steps", "rollback_action", "confidence_bps"]
+        "required": [
+            "intent_summary",
+            "steps",
+            "rollback_action",
+            "confidence_bps",
+            "workload_provenance"
+        ]
     })
 }
 
@@ -293,6 +318,7 @@ pub fn plan_verified(
 
     let candidate: PlanCandidate =
         serde_json::from_slice(raw_json).map_err(|_| "plan candidate schema mismatch")?;
+    let _trusted_base_digest = candidate.workload_provenance.verify()?;
     if candidate.intent_summary.trim().is_empty()
         || candidate.steps.is_empty()
         || candidate.confidence_bps > 10_000
@@ -347,9 +373,14 @@ pub fn plan_verified(
     let input_digest = intent.digest();
     let canonical = serde_json::to_vec(&candidate).map_err(|_| "plan encoding failed")?;
     let plan_digest = Digest32::blake3(b"AKG:PLAN:v1\0", &canonical);
-    let uncertainty_bps = 10_000u16.saturating_sub(candidate.confidence_bps);
+    let provenance_json = serde_json::to_string(&candidate.workload_provenance)
+        .map_err(|_| "workload provenance encoding failed")?;
 
-    let plan = Plan { steps, plan_digest };
+    let plan = Plan {
+        steps,
+        plan_digest,
+        workload_provenance: candidate.workload_provenance,
+    };
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
@@ -359,9 +390,7 @@ pub fn plan_verified(
         output_digest: plan_digest,
         evidence_refs: vec![candidate_ref],
         confidence_bps: Some(candidate.confidence_bps),
-        uncertainty_note: Some(format!(
-            "verified plan proposal (preconditions checked, uncertainty_bps={uncertainty_bps}); requires ContainmentGate authorization"
-        )),
+        uncertainty_note: Some(provenance_json),
         execution_id: format!("agent:{}", plan_digest.to_hex()),
         formal_invariant_proof: None,
     };
@@ -392,13 +421,36 @@ mod tests {
     #[test]
     fn accepts_valid_plan_with_satisfied_preconditions_and_rollback() {
         let mut host = HostAdmission::default();
-        let raw = br#"{"intent_summary":"drain and publish","steps":[{"step_id":"s1","action":"drain_node","protected":false,"preconditions":["node_healthy"],"effects":["node_drained"]},{"step_id":"s2","action":"publish_release","protected":true,"preconditions":["node_drained"],"effects":["release_published"]}],"rollback_action":"restore_previous_release","confidence_bps":7800}"#;
+        let manifest = WorkloadProvenanceManifest::current_default();
+        let raw = serde_json::to_vec(&json!({
+            "intent_summary": "drain and publish",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "action": "drain_node",
+                    "protected": false,
+                    "preconditions": ["node_healthy"],
+                    "effects": ["node_drained"]
+                },
+                {
+                    "step_id": "s2",
+                    "action": "publish_release",
+                    "protected": true,
+                    "preconditions": ["node_drained"],
+                    "effects": ["release_published"]
+                }
+            ],
+            "rollback_action": "restore_previous_release",
+            "confidence_bps": 7800,
+            "workload_provenance": manifest
+        }))
+        .unwrap();
         let candidate = UntrustedModelCandidate {
             model_id: "qwen3-pinned".into(),
             model_revision: "rev-2".into(),
             kind: PLAN_CANDIDATE_KIND.into(),
             grammar_schema_digest: plan_schema_digest(),
-            payload_bytes: raw.to_vec(),
+            payload_bytes: raw.clone(),
             causal_parents: vec![],
             policy_digest: None,
         };
@@ -406,48 +458,79 @@ mod tests {
         let (plan, wer) = plan_verified(
             &test_intent(),
             cand_ref,
-            raw,
+            &raw,
             &["node_healthy".into()],
             &reader,
         )
         .unwrap();
         assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.workload_provenance, manifest);
         assert_eq!(wer.confidence_bps, Some(7800));
         assert_eq!(wer.evidence_refs, vec![cand_ref]);
+        let decoded_manifest: WorkloadProvenanceManifest =
+            serde_json::from_str(wer.uncertainty_note.as_deref().unwrap()).unwrap();
+        assert_eq!(decoded_manifest, manifest);
     }
 
     #[test]
     fn rejects_unsatisfied_precondition_and_missing_rollback() {
         let mut host = HostAdmission::default();
-        let raw_bad_pre = br#"{"intent_summary":"bad pre","steps":[{"step_id":"s1","action":"publish","protected":true,"preconditions":["missing_fact"],"effects":["done"]}],"rollback_action":"undo","confidence_bps":7000}"#;
+        let manifest = WorkloadProvenanceManifest::current_default();
+        let raw_bad_pre = serde_json::to_vec(&json!({
+            "intent_summary": "bad pre",
+            "steps": [{
+                "step_id": "s1",
+                "action": "publish",
+                "protected": true,
+                "preconditions": ["missing_fact"],
+                "effects": ["done"]
+            }],
+            "rollback_action": "undo",
+            "confidence_bps": 7000,
+            "workload_provenance": manifest
+        }))
+        .unwrap();
         let cand1 = UntrustedModelCandidate {
             model_id: "qwen3-pinned".into(),
             model_revision: "rev-2".into(),
             kind: PLAN_CANDIDATE_KIND.into(),
             grammar_schema_digest: plan_schema_digest(),
-            payload_bytes: raw_bad_pre.to_vec(),
+            payload_bytes: raw_bad_pre.clone(),
             causal_parents: vec![],
             policy_digest: None,
         };
         let (ref1, reader1) = host.admit_model_candidate(&cand1, b"", b"").unwrap();
         assert_eq!(
-            plan_verified(&test_intent(), ref1, raw_bad_pre, &[], &reader1).unwrap_err(),
+            plan_verified(&test_intent(), ref1, &raw_bad_pre, &[], &reader1).unwrap_err(),
             "plan step precondition not satisfied"
         );
 
-        let raw_no_rb = br#"{"intent_summary":"no rollback","steps":[{"step_id":"s1","action":"publish","protected":true,"preconditions":[],"effects":["done"]}],"rollback_action":null,"confidence_bps":7000}"#;
+        let raw_no_rb = serde_json::to_vec(&json!({
+            "intent_summary": "no rollback",
+            "steps": [{
+                "step_id": "s1",
+                "action": "publish",
+                "protected": true,
+                "preconditions": [],
+                "effects": ["done"]
+            }],
+            "rollback_action": null,
+            "confidence_bps": 7000,
+            "workload_provenance": manifest
+        }))
+        .unwrap();
         let cand2 = UntrustedModelCandidate {
             model_id: "qwen3-pinned".into(),
             model_revision: "rev-2".into(),
             kind: PLAN_CANDIDATE_KIND.into(),
             grammar_schema_digest: plan_schema_digest(),
-            payload_bytes: raw_no_rb.to_vec(),
+            payload_bytes: raw_no_rb.clone(),
             causal_parents: vec![],
             policy_digest: None,
         };
         let (ref2, reader2) = host.admit_model_candidate(&cand2, b"", b"").unwrap();
         assert_eq!(
-            plan_verified(&test_intent(), ref2, raw_no_rb, &[], &reader2).unwrap_err(),
+            plan_verified(&test_intent(), ref2, &raw_no_rb, &[], &reader2).unwrap_err(),
             "protected plan requires non-empty rollback_action"
         );
     }

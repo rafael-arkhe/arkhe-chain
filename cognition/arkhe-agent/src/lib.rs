@@ -19,6 +19,7 @@ pub mod planner;
 pub mod verified_plan;
 
 pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+pub use verified_plan::WorkloadProvenanceManifest;
 
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
@@ -193,6 +194,7 @@ pub struct PlanStep {
 pub struct Plan {
     pub steps: Vec<PlanStep>,
     pub plan_digest: Digest32,
+    pub workload_provenance: WorkloadProvenanceManifest,
 }
 
 /// Resultado observável da execução de primeira ordem ("fazer") em um passo
@@ -368,12 +370,14 @@ pub(crate) fn build_plan_record(
 ) -> (Plan, WorkerExecutionRecord) {
     let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
     let input_digest = intent.digest();
+    let workload_provenance = WorkloadProvenanceManifest::current_default();
     let repr = steps
         .iter()
         .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
         .collect::<Vec<_>>()
         .join("|");
-    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", repr.as_bytes());
+    let digest_input = format!("{repr}|{}", workload_provenance.trusted_base_digest);
+    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", digest_input.as_bytes());
     let capability_e6 = (steps.len() as u64).saturating_mul(10_000).min(1_000_000);
     let formal_invariant_proof = arkhe_cognition_sdk::invariant::AgiInvariantVerifier::check_state(
         &verifier,
@@ -384,7 +388,11 @@ pub(crate) fn build_plan_record(
         },
     )
     .ok();
-    let plan = Plan { steps, plan_digest };
+    let plan = Plan {
+        steps,
+        plan_digest,
+        workload_provenance,
+    };
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
@@ -408,19 +416,25 @@ pub fn plan_with_verifier<V: arkhe_cognition_sdk::invariant::AgiInvariantVerifie
     verifier: &V,
 ) -> Result<(Plan, WorkerExecutionRecord), arkhe_cognition_sdk::invariant::InvariantError> {
     let input_digest = intent.digest();
+    let workload_provenance = WorkloadProvenanceManifest::current_default();
     let repr = steps
         .iter()
         .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
         .collect::<Vec<_>>()
         .join("|");
-    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", repr.as_bytes());
+    let digest_input = format!("{repr}|{}", workload_provenance.trusted_base_digest);
+    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", digest_input.as_bytes());
     let capability_e6 = (steps.len() as u64).saturating_mul(10_000).min(1_000_000);
     let proof = verifier.check_state(&arkhe_cognition_sdk::invariant::AgiStateInput {
         safety_e6: 900_000,
         utility_e6: 800_000,
         capability_e6,
     })?;
-    let plan = Plan { steps, plan_digest };
+    let plan = Plan {
+        steps,
+        plan_digest,
+        workload_provenance,
+    };
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
