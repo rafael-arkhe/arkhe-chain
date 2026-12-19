@@ -4,7 +4,8 @@
 //! Strictly adheres to ADR-001: generated plans are proposals only and carry no
 //! execution or signing authority.
 use crate::{build_plan_record, Plan, PlanStep};
-use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord};
+use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_metacognition::TauEpistemicStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,12 +20,62 @@ pub struct PlanningTask {
     pub protected_nodes: BTreeSet<String>,
 }
 
+/// Intervenção contrafactual (`do(X)`) sobre um nó do DAG causal de planejamento.
+///
+/// Aplica cirurgia de grafo substituindo as dependências de entrada de `do_node`
+/// por `override_dependencies` (vazio para remover dependências de entrada e fixar
+/// o nó sem pré-requisitos causais anteriores).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterfactualIntervention {
+    /// Nó alvo da intervenção `do(X)`.
+    pub do_node: String,
+    /// Novo conjunto de pré-requisitos diretos `(prereq -> do_node)` que substitui
+    /// as arestas de entrada originais de `do_node`.
+    pub override_dependencies: Vec<String>,
+}
+
+/// Relatório determinístico de verificação contrafactual (`do(X)`).
+///
+/// Mantém aderência estrita ao ADR-001 (plano contrafactual é estritamente uma
+/// proposta, sem autoridade de execução ou assinatura) e disciplina epistemológica τ
+/// (`DERIVADO` em simulação determinística em memória).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterfactualCheckReport {
+    /// Identificador da tarefa avaliada.
+    pub task_id: String,
+    /// Nó alvo da intervenção `do(X)`.
+    pub do_node: String,
+    /// Digest criptográfico do plano factual (baseline sem intervenção).
+    pub baseline_plan_digest: Digest32,
+    /// Digest criptográfico do plano contrafactual (pós-intervenção).
+    pub counterfactual_plan_digest: Digest32,
+    /// Nós ancestrais/independentes não afetados pela intervenção `do(X)`
+    /// na ordem topológica do plano baseline.
+    pub unaffected_ancestors: Vec<String>,
+    /// Verdadeiro quando a ordem relativa de todos os nós ancestrais não afetados
+    /// é preservada entre o plano baseline e o plano contrafactual.
+    pub unaffected_order_preserved: bool,
+    /// Verdadeiro quando todos os nós de `protected_nodes` preservam o marcador
+    /// `protected = true` no plano contrafactual.
+    pub protected_invariants_preserved: bool,
+    /// Classificação epistemológica τ (sempre `DerivadoSimulacaoEmMemoria` em simulação).
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual canônico τ (sempre `"DERIVADO"` em simulação determinística).
+    pub tau_label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanningError {
     EmptyTask,
     DuplicateNode(String),
     UnknownDependencyNode(String),
     CycleDetected,
+    /// Intervenção contrafactual tentou alterar ou contornar um nó protegido.
+    ProtectedNodeViolation(String),
+    /// Invariante estrutural do DAG causal foi violado durante a avaliação contrafactual.
+    StructuralInvariantViolation(String),
+    /// Planejador não implementa avaliação contrafactual (fail-closed).
+    CounterfactualNotSupported,
 }
 
 impl fmt::Display for PlanningError {
@@ -36,6 +87,21 @@ impl fmt::Display for PlanningError {
                 write!(f, "dependency references unknown node: {node}")
             }
             Self::CycleDetected => write!(f, "planning dependency graph contains a cycle"),
+            Self::ProtectedNodeViolation(node) => {
+                write!(
+                    f,
+                    "intervenção contrafactual viola invariante de nó protegido: {node}"
+                )
+            }
+            Self::StructuralInvariantViolation(reason) => {
+                write!(
+                    f,
+                    "violação de invariante estrutural contrafactual: {reason}"
+                )
+            }
+            Self::CounterfactualNotSupported => {
+                write!(f, "planejador não suporta avaliação contrafactual")
+            }
         }
     }
 }
@@ -50,6 +116,18 @@ pub trait Planner {
         intent: &WorkIntent,
         task: &PlanningTask,
     ) -> Result<(Plan, WorkerExecutionRecord), PlanningError>;
+
+    /// Avalia uma intervenção contrafactual `do(X)` sobre `task`, retornando a
+    /// proposta de plano contrafactual (ADR-001), o registro de execução do worker
+    /// e o relatório de verificação estrutural rotulado como `DERIVADO`.
+    fn evaluate_counterfactual(
+        &self,
+        _intent: &WorkIntent,
+        _task: &PlanningTask,
+        _intervention: &CounterfactualIntervention,
+    ) -> Result<(Plan, WorkerExecutionRecord, CounterfactualCheckReport), PlanningError> {
+        Err(PlanningError::CounterfactualNotSupported)
+    }
 }
 
 /// Minimal deterministic dependency-DAG planner using lexicographical Kahn
@@ -143,4 +221,150 @@ impl Planner for TopologicalDagPlanner {
 
         Ok(build_plan_record(intent, steps))
     }
+
+    fn evaluate_counterfactual(
+        &self,
+        intent: &WorkIntent,
+        task: &PlanningTask,
+        intervention: &CounterfactualIntervention,
+    ) -> Result<(Plan, WorkerExecutionRecord, CounterfactualCheckReport), PlanningError> {
+        let (baseline_plan, _baseline_record) = self.plan_task(intent, task)?;
+
+        let node_set: BTreeSet<&str> = task.nodes.iter().map(String::as_str).collect();
+        if !node_set.contains(intervention.do_node.as_str()) {
+            return Err(PlanningError::UnknownDependencyNode(
+                intervention.do_node.clone(),
+            ));
+        }
+
+        if task.protected_nodes.contains(&intervention.do_node) {
+            return Err(PlanningError::ProtectedNodeViolation(
+                intervention.do_node.clone(),
+            ));
+        }
+
+        let mut override_set = BTreeSet::new();
+        for prereq in &intervention.override_dependencies {
+            if !node_set.contains(prereq.as_str()) {
+                return Err(PlanningError::UnknownDependencyNode(prereq.clone()));
+            }
+            if prereq == &intervention.do_node {
+                return Err(PlanningError::CycleDetected);
+            }
+            override_set.insert(prereq.as_str());
+        }
+
+        // Impede que a cirurgia de grafo remova um pré-requisito protegido de `do_node`.
+        for (prereq, dep) in &task.dependencies {
+            if dep == &intervention.do_node
+                && task.protected_nodes.contains(prereq)
+                && !override_set.contains(prereq.as_str())
+            {
+                return Err(PlanningError::ProtectedNodeViolation(prereq.clone()));
+            }
+        }
+
+        let mut counterfactual_dependencies: Vec<(String, String)> = task
+            .dependencies
+            .iter()
+            .filter(|(_, dep)| dep != &intervention.do_node)
+            .cloned()
+            .collect();
+        for prereq in override_set {
+            counterfactual_dependencies.push((prereq.to_string(), intervention.do_node.clone()));
+        }
+
+        let counterfactual_task = PlanningTask {
+            task_id: task.task_id.clone(),
+            nodes: task.nodes.clone(),
+            dependencies: counterfactual_dependencies,
+            protected_nodes: task.protected_nodes.clone(),
+        };
+
+        let (cf_plan, mut cf_record) = self.plan_task(intent, &counterfactual_task)?;
+
+        let mut affected = collect_reachable_nodes(&task.dependencies, &intervention.do_node);
+        affected.extend(collect_reachable_nodes(
+            &counterfactual_task.dependencies,
+            &intervention.do_node,
+        ));
+
+        let unaffected_ancestors: Vec<String> = baseline_plan
+            .steps
+            .iter()
+            .filter(|step| !affected.contains(&step.action))
+            .map(|step| step.action.clone())
+            .collect();
+        let cf_unaffected_order: Vec<String> = cf_plan
+            .steps
+            .iter()
+            .filter(|step| !affected.contains(&step.action))
+            .map(|step| step.action.clone())
+            .collect();
+
+        let unaffected_order_preserved = unaffected_ancestors == cf_unaffected_order;
+        if !unaffected_order_preserved {
+            return Err(PlanningError::StructuralInvariantViolation(
+                "ordem relativa dos ancestrais não afetados divergiu após intervenção do(X)".into(),
+            ));
+        }
+
+        for protected_node in &task.protected_nodes {
+            let preserved = cf_plan
+                .steps
+                .iter()
+                .any(|step| step.action == *protected_node && step.protected);
+            if !preserved {
+                return Err(PlanningError::ProtectedNodeViolation(
+                    protected_node.clone(),
+                ));
+            }
+        }
+
+        cf_record.evidence_refs.push(baseline_plan.plan_digest);
+        cf_record.uncertainty_note =
+            Some("counterfactual plan is a proposal (DERIVADO), not authorization".into());
+
+        let tau_status = TauEpistemicStatus::DerivadoSimulacaoEmMemoria;
+        let report = CounterfactualCheckReport {
+            task_id: task.task_id.clone(),
+            do_node: intervention.do_node.clone(),
+            baseline_plan_digest: baseline_plan.plan_digest,
+            counterfactual_plan_digest: cf_plan.plan_digest,
+            unaffected_ancestors,
+            unaffected_order_preserved,
+            protected_invariants_preserved: true,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_string(),
+        };
+
+        Ok((cf_plan, cf_record, report))
+    }
+}
+
+/// Coleta o conjunto de nós alcançáveis a partir de `start` (incluindo o próprio `start`)
+/// percorrendo arestas direcionadas `(prereq, dep)`.
+fn collect_reachable_nodes(dependencies: &[(String, String)], start: &str) -> BTreeSet<String> {
+    let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (prereq, dep) in dependencies {
+        outgoing
+            .entry(prereq.as_str())
+            .or_default()
+            .push(dep.as_str());
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(current) = stack.pop() {
+        if visited.insert(current.to_string()) {
+            if let Some(children) = outgoing.get(current) {
+                for &child in children {
+                    if !visited.contains(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    visited
 }

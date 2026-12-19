@@ -28,6 +28,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -107,7 +108,17 @@ REQUIRED_ONPREM_REHEARSALS = (
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LEDGER_REL = "evidence/release-ledger"
+DEFAULT_SLO_RULES_REL = "ops/prometheus/slo-rules.yml"
+DEFAULT_RUNBOOKS_REL = "ops/runbooks"
 ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+
+SLO_RULES_FILE_MISSING = "SLO_RULES_FILE_MISSING"
+SLO_RUNBOOKS_ROOT_MISSING = "SLO_RUNBOOKS_ROOT_MISSING"
+SLO_RULES_NO_ALERTS_FOUND = "SLO_RULES_NO_ALERTS_FOUND"
+SLO_ALERT_RUNBOOK_MISSING = "SLO_ALERT_RUNBOOK_MISSING"
+SLO_ALERT_RUNBOOK_INVALID_TARGET = "SLO_ALERT_RUNBOOK_INVALID_TARGET"
+SLO_ALERT_RUNBOOK_NOT_FOUND = "SLO_ALERT_RUNBOOK_NOT_FOUND"
+SLO_ALERT_RUNBOOK_ANCHOR_MISSING = "SLO_ALERT_RUNBOOK_ANCHOR_MISSING"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2077,6 +2088,344 @@ def _evaluate_gate_set(
     }
 
 
+_GITHUB_REPO_BLOB_RE = re.compile(r"^/rafael-arkhe/arkhe-chain/blob/[^/]+/(?P<path>.+)$")
+_ALERT_ITEM_RE = re.compile(r"^(\s*)-\s+alert\s*:\s*(.+?)\s*$")
+_YAML_KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_HTML_ANCHOR_RE = re.compile(r"""<a\b[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1].strip()
+    # Em YAML sem aspas, '#' inicia comentário apenas quando precedido por espaço.
+    comment_match = re.search(r"\s+#", value)
+    if comment_match:
+        value = value[: comment_match.start()].rstrip()
+    return value
+
+
+def _parse_slo_alert_rules(text: str) -> list[dict[str, Any]]:
+    """Extrai regras `- alert:` e suas `annotations:` usando apenas a stdlib Python."""
+    lines = text.splitlines()
+    alerts: list[dict[str, Any]] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        match = _ALERT_ITEM_RE.match(lines[idx])
+        if not match:
+            idx += 1
+            continue
+
+        alert_indent = len(match.group(1))
+        alert_name = _strip_yaml_scalar(match.group(2))
+        annotations: dict[str, str] = {}
+        idx += 1
+
+        in_annotations = False
+        annotations_indent = -1
+        annotation_child_indent: int | None = None
+
+        while idx < total:
+            line = lines[idx]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+
+            indent = len(line) - len(line.lstrip(" "))
+            if indent <= alert_indent:
+                break
+
+            if in_annotations:
+                if indent <= annotations_indent:
+                    in_annotations = False
+                    annotation_child_indent = None
+                else:
+                    if annotation_child_indent is None:
+                        annotation_child_indent = indent
+                    if indent == annotation_child_indent:
+                        key_match = _YAML_KEY_RE.match(line)
+                        if key_match:
+                            annotations[key_match.group(2)] = _strip_yaml_scalar(key_match.group(3))
+                    idx += 1
+                    continue
+
+            key_match = _YAML_KEY_RE.match(line)
+            if key_match and key_match.group(2) == "annotations" and not key_match.group(3).strip():
+                in_annotations = True
+                annotations_indent = indent
+                annotation_child_indent = None
+
+            idx += 1
+
+        alerts.append({"alert": alert_name, "annotations": annotations})
+
+    return alerts
+
+
+def _slugify_markdown_heading(heading: str) -> str:
+    cleaned = heading.replace("`", "").strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    return cleaned.replace(" ", "-")
+
+
+def _extract_markdown_anchors(markdown_text: str) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        for html_match in _HTML_ANCHOR_RE.finditer(line):
+            anchors.add(html_match.group(1).strip().lower())
+
+        heading_match = _MD_HEADING_RE.match(stripped)
+        if heading_match:
+            base = _slugify_markdown_heading(heading_match.group(1))
+            if not base:
+                continue
+            seen = counts.get(base, 0)
+            slug = base if seen == 0 else f"{base}-{seen}"
+            counts[base] = seen + 1
+            anchors.add(slug)
+
+    return anchors
+
+
+def _resolve_runbook_target(
+    raw_target: str,
+    runbooks_root: Path,
+) -> tuple[Path | None, str | None, str | None]:
+    target = raw_target.strip()
+    if not target:
+        return None, None, "Destino de runbook vazio"
+
+    anchor: str | None = None
+    rel_path_str: str
+
+    if target.startswith(("http://", "https://")):
+        parsed = urlparse(target)
+        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+            return (
+                None,
+                None,
+                f"URL externa não versionada no repositório não é permitida: {target!r}",
+            )
+        blob_match = _GITHUB_REPO_BLOB_RE.match(parsed.path)
+        if not blob_match:
+            return (
+                None,
+                None,
+                f"URL GitHub deve apontar para um blob versionado de rafael-arkhe/arkhe-chain: {target!r}",
+            )
+        rel_path_str = blob_match.group("path")
+        anchor = parsed.fragment.strip() or None
+    else:
+        if "#" in target:
+            rel_path_str, raw_anchor = target.split("#", 1)
+            anchor = raw_anchor.strip() or None
+        else:
+            rel_path_str = target
+
+    rel_path_str = rel_path_str.strip()
+    if not rel_path_str or rel_path_str.startswith("/"):
+        return None, None, f"Caminho de runbook inválido (vazio ou absoluto): {target!r}"
+
+    rel_parts = Path(rel_path_str).parts
+    if any(part in ("..", "") for part in rel_parts):
+        return None, None, f"Path traversal proibido em destino de runbook: {target!r}"
+
+    resolved_root = runbooks_root.resolve()
+    candidates: list[Path] = []
+
+    stripped_prefixes = (f"{DEFAULT_RUNBOOKS_REL}/", f"{runbooks_root.name}/")
+    for prefix in stripped_prefixes:
+        if rel_path_str.startswith(prefix):
+            sub_rel = rel_path_str[len(prefix) :]
+            if sub_rel:
+                candidates.append((resolved_root / sub_rel).resolve())
+
+    candidates.append((resolved_root / rel_path_str).resolve())
+
+    safe_candidates = [cand for cand in candidates if cand.is_relative_to(resolved_root)]
+    if not safe_candidates:
+        return None, None, f"Destino de runbook escapa de {runbooks_root}: {target!r}"
+
+    for cand in safe_candidates:
+        if cand.is_file():
+            return cand, anchor, None
+
+    return safe_candidates[0], anchor, None
+
+
+def validate_alert_runbook_parity(
+    slo_rules_path: Path,
+    runbooks_root: Path,
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed a paridade entre alertas SLO e runbooks versionados.
+
+    Contrato:
+    - Extrai todos os alertas (`alert:`) definidos em `slo_rules_path`.
+    - Verifica se cada alerta declara `annotations.runbook_url` ou `annotations.runbook_id`.
+    - Resolve o arquivo de runbook dentro de `runbooks_root` (bloqueando path traversal e
+      URLs externas fora do repositório) e valida a existência do arquivo e da âncora `#...`.
+    - Registra violações determinísticas em `errors` via `_add_error(...)`.
+    """
+    if not slo_rules_path.is_file():
+        _add_error(
+            errors,
+            SLO_RULES_FILE_MISSING,
+            "slo_rules_path",
+            f"Arquivo de regras SLO não encontrado: {slo_rules_path}",
+        )
+        return
+
+    if not runbooks_root.is_dir():
+        _add_error(
+            errors,
+            SLO_RUNBOOKS_ROOT_MISSING,
+            "runbooks_root",
+            f"Diretório raiz de runbooks não encontrado: {runbooks_root}",
+        )
+        return
+
+    alerts = _parse_slo_alert_rules(slo_rules_path.read_text(encoding="utf-8"))
+    if not alerts:
+        _add_error(
+            errors,
+            SLO_RULES_NO_ALERTS_FOUND,
+            "slo_rules_path",
+            f"Nenhuma regra `alert:` encontrada em {slo_rules_path}",
+        )
+        return
+
+    anchors_cache: dict[Path, set[str]] = {}
+
+    def _anchors_for(path: Path) -> set[str]:
+        if path not in anchors_cache:
+            anchors_cache[path] = _extract_markdown_anchors(path.read_text(encoding="utf-8"))
+        return anchors_cache[path]
+
+    resolved_root = runbooks_root.resolve()
+
+    for item in alerts:
+        alert_name = item["alert"] or "<unnamed>"
+        annotations: dict[str, str] = item["annotations"]
+        runbook_url = annotations.get("runbook_url", "").strip()
+        runbook_id = annotations.get("runbook_id", "").strip()
+
+        if not runbook_url and not runbook_id:
+            _add_error(
+                errors,
+                SLO_ALERT_RUNBOOK_MISSING,
+                f"alerts.{alert_name}.annotations",
+                f"Alerta SLO {alert_name!r} sem anotação obrigatória `runbook_url` ou `runbook_id`",
+            )
+            continue
+
+        if runbook_url:
+            target_path, anchor, invalid_reason = _resolve_runbook_target(
+                runbook_url, runbooks_root
+            )
+            if invalid_reason is not None or target_path is None:
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    invalid_reason or f"Destino de runbook inválido para {alert_name!r}",
+                )
+                continue
+            if not target_path.is_file():
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_NOT_FOUND,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    f"Runbook não encontrado para alerta {alert_name!r}: {runbook_url!r}",
+                )
+                continue
+            if anchor is not None and anchor.lower() not in _anchors_for(target_path):
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_ANCHOR_MISSING,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    f"Âncora #{anchor} não encontrada em {target_path.name} para alerta {alert_name!r}",
+                )
+            continue
+
+        # Validação quando apenas `runbook_id` é declarado.
+        if "#" in runbook_id:
+            file_part, anchor_part = runbook_id.split("#", 1)
+            file_candidate = file_part.strip()
+            if file_candidate and not file_candidate.endswith(".md"):
+                file_candidate = f"{file_candidate}.md"
+            target_path, anchor, invalid_reason = _resolve_runbook_target(
+                f"{file_candidate}#{anchor_part.strip()}", runbooks_root
+            )
+            if invalid_reason is not None or target_path is None:
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    invalid_reason or f"runbook_id inválido para {alert_name!r}: {runbook_id!r}",
+                )
+                continue
+            if not target_path.is_file():
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_NOT_FOUND,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    f"Runbook não encontrado para runbook_id={runbook_id!r} (alerta {alert_name!r})",
+                )
+                continue
+            if anchor is not None and anchor.lower() not in _anchors_for(target_path):
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_ANCHOR_MISSING,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    f"Âncora #{anchor} não encontrada em {target_path.name} para alerta {alert_name!r}",
+                )
+            continue
+
+        if any(part in ("..", "") for part in Path(runbook_id).parts) or runbook_id.startswith("/"):
+            _add_error(
+                errors,
+                SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                f"alerts.{alert_name}.annotations.runbook_id",
+                f"runbook_id inválido para {alert_name!r}: {runbook_id!r}",
+            )
+            continue
+
+        direct_md = (
+            resolved_root / (runbook_id if runbook_id.endswith(".md") else f"{runbook_id}.md")
+        ).resolve()
+        if direct_md.is_relative_to(resolved_root) and direct_md.is_file():
+            continue
+
+        expected_slug = _slugify_markdown_heading(runbook_id)
+        md_files = sorted(resolved_root.rglob("*.md"))
+        if any(expected_slug in _anchors_for(md_file) for md_file in md_files):
+            continue
+
+        _add_error(
+            errors,
+            SLO_ALERT_RUNBOOK_NOT_FOUND,
+            f"alerts.{alert_name}.annotations.runbook_id",
+            f"Nenhum runbook ou âncora correspondente encontrado para runbook_id={runbook_id!r} (alerta {alert_name!r})",
+        )
+
+
 def evaluate_release_train(
     root: Path = DEFAULT_ROOT,
     *,
@@ -2084,6 +2433,8 @@ def evaluate_release_train(
     ledger_dir: Path | None = None,
     tier: str | None = None,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    slo_rules_path: Path | None = None,
+    runbooks_root: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate required release-train gates offline; fail closed on any missing/invalid gate.
 
@@ -2111,6 +2462,30 @@ def evaluate_release_train(
     tp_eval = _evaluate_gate_set(TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles)
     ga_eval = _evaluate_gate_set(COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles)
 
+    resolved_slo_rules = (
+        slo_rules_path if slo_rules_path is not None else (root / DEFAULT_SLO_RULES_REL)
+    )
+    resolved_runbooks_root = (
+        runbooks_root if runbooks_root is not None else (root / DEFAULT_RUNBOOKS_REL)
+    )
+    should_check_parity = (
+        slo_rules_path is not None
+        or runbooks_root is not None
+        or resolved_slo_rules.exists()
+        or root.resolve() == DEFAULT_ROOT.resolve()
+    )
+    parity_errors: list[dict[str, Any]] = []
+    if should_check_parity:
+        validate_alert_runbook_parity(resolved_slo_rules, resolved_runbooks_root, parity_errors)
+
+    parity_error_codes = list(dict.fromkeys(err["code"] for err in parity_errors))
+    if parity_errors:
+        for eval_block in (active_eval, tp_eval, ga_eval):
+            eval_block["eligible"] = False
+            for code in parity_error_codes:
+                if code not in eval_block["error_codes"]:
+                    eval_block["error_codes"].append(code)
+
     return {
         "schema": EVALUATION_SCHEMA,
         "authority": False,
@@ -2124,6 +2499,14 @@ def evaluate_release_train(
         "tiers": {
             "technical_preview": tp_eval,
             "commercial_ga": ga_eval,
+        },
+        "alert_runbook_parity": {
+            "checked": should_check_parity,
+            "ok": len(parity_errors) == 0,
+            "slo_rules_path": str(resolved_slo_rules),
+            "runbooks_root": str(resolved_runbooks_root),
+            "error_codes": parity_error_codes,
+            "errors": parity_errors,
         },
         "staging_rehearsals": [
             item["relative_path"] for item in valid_by_gate.get("onprem_staging_rehearsal", [])
@@ -2147,6 +2530,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Evaluate required release-train evidence bundles (optionally scoped by --tier).",
     )
     parser.add_argument(
+        "--check-alert-runbook-parity",
+        action="store_true",
+        help="Validate alert-to-runbook parity between ops/prometheus/slo-rules.yml and ops/runbooks.",
+    )
+    parser.add_argument(
         "--tier",
         choices=("technical_preview", "commercial_ga"),
         default=None,
@@ -2154,6 +2542,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
     parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")
+    parser.add_argument("--slo-rules", type=Path, help="Override Prometheus SLO rules YAML path.")
+    parser.add_argument("--runbooks-root", type=Path, help="Override versioned runbooks root dir.")
     parser.add_argument("--tag", default="untagged", help="Candidate release tag being evaluated.")
     parser.add_argument(
         "--report-out", type=Path, help="Optional path to write JSON evaluation report."
@@ -2174,21 +2564,38 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         trusted_pubkeys = loaded_keys
 
+    resolved_root = args.root.resolve()
+    resolved_slo_rules = args.slo_rules.resolve() if args.slo_rules else None
+    resolved_runbooks_root = args.runbooks_root.resolve() if args.runbooks_root else None
+
     if args.bundle:
         result = verify_evidence_file(args.bundle.resolve(), trusted_pubkeys=trusted_pubkeys)
         ok = bool(result["ok"])
     elif args.evaluate_release_train:
         result = evaluate_release_train(
-            args.root.resolve(),
+            resolved_root,
             release_tag=args.tag,
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
             tier=args.tier,
             trusted_pubkeys=trusted_pubkeys,
+            slo_rules_path=resolved_slo_rules,
+            runbooks_root=resolved_runbooks_root,
         )
         ok = bool(result["eligible_for_release"])
     else:
-        parser.error("Specify either --bundle <path> or --evaluate-release-train")
-        return 2
+        slo_path = resolved_slo_rules or (resolved_root / DEFAULT_SLO_RULES_REL)
+        runbooks_dir = resolved_runbooks_root or (resolved_root / DEFAULT_RUNBOOKS_REL)
+        parity_errors: list[dict[str, Any]] = []
+        validate_alert_runbook_parity(slo_path, runbooks_dir, parity_errors)
+        parity_error_codes = list(dict.fromkeys(err["code"] for err in parity_errors))
+        ok = len(parity_errors) == 0
+        result = {
+            "ok": ok,
+            "slo_rules_path": str(slo_path),
+            "runbooks_root": str(runbooks_dir),
+            "error_codes": parity_error_codes,
+            "errors": parity_errors,
+        }
 
     serialized = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.report_out:

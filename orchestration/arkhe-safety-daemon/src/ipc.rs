@@ -239,6 +239,7 @@ pub struct SafetyPlaneEngine {
     audit_journal: AuditJournalHandle,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
+    lease_revocation_signer: Option<(String, SigningKey)>,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -284,6 +285,7 @@ impl SafetyPlaneEngine {
             audit_journal,
             lease_verifier: None,
             lease_bus: None,
+            lease_revocation_signer: None,
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -355,6 +357,18 @@ impl SafetyPlaneEngine {
         self
     }
 
+    /// Configura a credencial Ed25519 (`key_id`, `signing_key`) usada para assinar registros
+    /// de revogação local no [`SharedMemoryLeaseBus`], preservando o erro semântico
+    /// `SafetyLeaseError::LocalEStopRevoked` para processos co-localizados.
+    pub fn with_lease_revocation_signer(
+        mut self,
+        key_id: impl Into<String>,
+        signing_key: SigningKey,
+    ) -> Self {
+        self.lease_revocation_signer = Some((key_id.into(), signing_key));
+        self
+    }
+
     /// Configura a validação fail-closed de heartbeats on-chain assinados pelo bridge (`SO_PEERCRED` + Ed25519).
     pub fn with_onchain_heartbeat_bridge(
         mut self,
@@ -394,12 +408,31 @@ impl SafetyPlaneEngine {
         Ok(())
     }
 
-    /// Immediately invalidates the host-local `SafetyEpochLease` in shared memory so all other
-    /// runtimes on the same host fail closed without waiting for the next on-chain block.
+    /// Revoga imediatamente o `SafetyEpochLease` local em memória compartilhada para que
+    /// todos os runtimes co-localizados falhem fechado sem aguardar o próximo bloco on-chain.
+    ///
+    /// Quando configurado via [`Self::with_lease_revocation_signer`], lê o lease atual do
+    /// barramento, marca `local_estop_revoked = true` e `global_estop = true`, registra
+    /// `revocation_reason`, limpa `signatures`, re-assina com Ed25519 e grava atomicamente via
+    /// [`SharedMemoryLeaseBus::write_lease`]. Sem chave configurada (ou em caso de falha na
+    /// leitura/gravação), cai no fallback fail-closed [`SharedMemoryLeaseBus::invalidate_local`].
     fn invalidate_local_lease(&self, reason: &str) {
-        if let Some(bus) = &self.lease_bus {
-            let _ = bus.invalidate_local(reason);
+        let Some(bus) = &self.lease_bus else {
+            return;
+        };
+        if let Some((key_id, signing_key)) = &self.lease_revocation_signer {
+            if let Ok(mut revoked) = bus.read_lease() {
+                revoked.local_estop_revoked = true;
+                revoked.global_estop = true;
+                revoked.revocation_reason = Some(reason.to_string());
+                revoked.signatures.clear();
+                revoked.sign_with(key_id, signing_key);
+                if bus.write_lease(&revoked).is_ok() {
+                    return;
+                }
+            }
         }
+        let _ = bus.invalidate_local(reason);
     }
     /// Public verifying key corresponding to the engine's signed safety receipts.
     pub fn receipt_verifying_key(&self) -> VerifyingKey {
