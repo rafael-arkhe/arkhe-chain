@@ -70,6 +70,9 @@ pub const ACAL_OTLP_REQUIRED_ATTRIBUTES: [&str; 4] = [
     ACAL_STATUS_ATTR,
 ];
 
+/// Nome canônico do span estruturado de saúde e probes ACAL.
+pub const HEALTH_PROBE_SPAN_NAME: &str = "arkhe.health.probe";
+
 /// Atributo de span para o digest imutável SHA-256 (64 caracteres hexadecimais) do harness.
 pub const REPLICATION_HARNESS_DIGEST_ATTR: &str = "arkhe.replication.harness_digest";
 
@@ -631,6 +634,43 @@ pub fn record_acal_snapshot(service: &'static str, snapshot: &AcalMetricSnapshot
     if let Some(status) = snapshot.tau_status {
         record_acal_tau_decision(service, status);
     }
+}
+
+/// Constrói um span estruturado de saúde/probe anexando obrigatoriamente o [`ReplicationContext`].
+///
+/// Rejeita de forma fail-closed qualquer [`ReplicationContext`] inválido (mesmo quando construído
+/// fora de [`ReplicationContext::new`]) e nunca propaga os atributos de replicação para labels de
+/// métricas Prometheus, preservando baixa cardinalidade e evitando vazamento de PII/segredos.
+pub fn health_probe_span(
+    service: &'static str,
+    probe: &'static str,
+    replication: &ReplicationContext,
+) -> Result<tracing::Span, &'static str> {
+    replication.validate()?;
+    Ok(tracing::info_span!(
+        HEALTH_PROBE_SPAN_NAME,
+        service = service,
+        probe = probe,
+        "arkhe.replication.harness_digest" = replication.harness_digest.as_str(),
+        "arkhe.replication.model_version" = replication.model_version.as_str(),
+        "arkhe.replication.execution_seed" = replication.execution_seed,
+    ))
+}
+
+/// Registra um [`AcalMetricSnapshot`] dentro de um span de saúde com [`ReplicationContext`]
+/// obrigatório.
+///
+/// Os atributos de replicação ficam restritos ao span estruturado; as séries Prometheus/OTLP
+/// preservam apenas os labels de baixa cardinalidade canônicos (`service`, `module`, `status`).
+pub fn record_acal_snapshot_with_replication(
+    service: &'static str,
+    snapshot: &AcalMetricSnapshot,
+    replication: &ReplicationContext,
+) -> Result<(), &'static str> {
+    let span = health_probe_span(service, "acal_snapshot", replication)?;
+    let _guard = span.enter();
+    record_acal_snapshot(service, snapshot);
+    Ok(())
 }
 
 /// Handle to a background synchronous loopback HTTP `/metrics` listener.
