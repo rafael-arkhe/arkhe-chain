@@ -1695,24 +1695,160 @@ impl NovelFailureRecovery {
         self.last_tau_status
     }
 
-    /// Processa uma falha observada e decide deterministicamente entre replanejamento
-    /// limitado (`RecoveryOutcome::Replan`) ou retenção fail-closed (`RecoveryOutcome::SafeHold`).
-    pub fn handle_failure(
+    fn enter_safe_hold(
         &mut self,
-        failure: &NovelFailureMode,
-        _base_tau: TauEpistemicStatus,
+        reason: SafeHoldReason,
+        trigger_failure_code: &str,
+        detail: impl Into<String>,
     ) -> RecoveryOutcome {
         self.state = RecoveryState::SafeHold;
         self.last_tau_status = TauEpistemicStatus::Hold;
         RecoveryOutcome::SafeHold {
-            reason: SafeHoldReason::InvalidFailureOrPolicy,
-            trigger_failure_code: failure.failure_code.trim().to_string(),
+            reason,
+            trigger_failure_code: trigger_failure_code.to_string(),
             attempts_exhausted: self.replan_attempts,
             tau_status: TauEpistemicStatus::Hold,
             tau_label: TauEpistemicStatus::Hold.as_tau_label().to_string(),
-            detail: "interface declarada: implementação de recuperação pendente (fail-closed)"
-                .into(),
+            detail: detail.into(),
             requires_containment_gate: true,
+        }
+    }
+
+    /// Processa uma falha observada e decide deterministicamente entre replanejamento
+    /// limitado (`RecoveryOutcome::Replan`) ou retenção fail-closed (`RecoveryOutcome::SafeHold`).
+    ///
+    /// Garantias fail-closed:
+    /// - Nenhuma ação que já falhou pode ser repetida cegamente após erro desconhecido.
+    /// - O número de replanejamentos é estritamente limitado por `policy.max_replan_attempts`.
+    /// - O estado `SafeHold` é absorvente até intervenção externa sob autoridade do `ContainmentGate`.
+    /// - Em estado de erro inédito, o rótulo epistêmico `τ` é sempre rebaixado e nunca emite `CONFIRMADO`.
+    pub fn handle_failure(
+        &mut self,
+        failure: &NovelFailureMode,
+        base_tau: TauEpistemicStatus,
+    ) -> RecoveryOutcome {
+        let code = failure.failure_code.trim();
+        let action = failure.failed_action.trim();
+
+        if self.state == RecoveryState::SafeHold {
+            return self.enter_safe_hold(
+                SafeHoldReason::AlreadyInSafeHold,
+                code,
+                "máquina já retida em SafeHold; retomada exige autorização exclusiva do ContainmentGate",
+            );
+        }
+
+        if self.policy.validate().is_err() {
+            return self.enter_safe_hold(
+                SafeHoldReason::InvalidFailureOrPolicy,
+                code,
+                "política de recuperação inválida em modo fail-closed",
+            );
+        }
+
+        if code.is_empty() || action.is_empty() {
+            return self.enter_safe_hold(
+                SafeHoldReason::InvalidFailureOrPolicy,
+                code,
+                "evento de falha sem failure_code ou failed_action válido",
+            );
+        }
+
+        let is_novel = self.is_novel_failure_code(code);
+
+        if self.blocked_actions.contains(action) {
+            return self.enter_safe_hold(
+                SafeHoldReason::BlindActionRepetitionBlocked,
+                code,
+                format!("repetição cega da ação '{action}' bloqueada após falha '{code}'"),
+            );
+        }
+
+        self.blocked_actions.insert(action.to_string());
+        self.last_failed_action = Some(action.to_string());
+
+        if is_novel {
+            self.observed_novel_failures.insert(code.to_string());
+            if self.observed_novel_failures.len() as u32 > self.policy.max_distinct_novel_failures {
+                return self.enter_safe_hold(
+                    SafeHoldReason::DistinctNovelFailureBudgetExceeded,
+                    code,
+                    format!(
+                        "limite de falhas inéditas distintas excedido ({}/{})",
+                        self.observed_novel_failures.len(),
+                        self.policy.max_distinct_novel_failures
+                    ),
+                );
+            }
+        }
+
+        if self.replan_attempts >= self.policy.max_replan_attempts {
+            return self.enter_safe_hold(
+                SafeHoldReason::MaxReplanAttemptsExceeded,
+                code,
+                format!(
+                    "limite de tentativas de replanejamento atingido ({}/{})",
+                    self.replan_attempts, self.policy.max_replan_attempts
+                ),
+            );
+        }
+
+        let next_action = self
+            .policy
+            .fallback_actions
+            .iter()
+            .map(|candidate| candidate.trim())
+            .find(|candidate| {
+                !candidate.is_empty()
+                    && !self.blocked_actions.contains(*candidate)
+                    && !self.proposed_actions.contains(*candidate)
+            })
+            .map(ToOwned::to_owned);
+
+        match next_action {
+            Some(next_action) => {
+                self.replan_attempts += 1;
+                self.proposed_actions.insert(next_action.clone());
+                self.state = RecoveryState::Replanning;
+                let tau_status = downgrade_tau_for_replan(base_tau, is_novel);
+                self.last_tau_status = tau_status;
+                RecoveryOutcome::Replan {
+                    next_action,
+                    attempt: self.replan_attempts,
+                    remaining_attempts: self.policy.max_replan_attempts - self.replan_attempts,
+                    is_novel_failure: is_novel,
+                    tau_status,
+                    tau_label: tau_status.as_tau_label().to_string(),
+                    requires_containment_gate: true,
+                }
+            }
+            None => self.enter_safe_hold(
+                SafeHoldReason::NoSafeAlternativeAction,
+                code,
+                format!(
+                    "nenhuma ação alternativa segura disponível após falha '{code}' na ação '{action}'"
+                ),
+            ),
+        }
+    }
+}
+
+fn downgrade_tau_for_replan(
+    base_tau: TauEpistemicStatus,
+    is_novel_failure: bool,
+) -> TauEpistemicStatus {
+    match base_tau {
+        TauEpistemicStatus::Hold => TauEpistemicStatus::Hold,
+        TauEpistemicStatus::NaoEncontrado => TauEpistemicStatus::NaoEncontrado,
+        TauEpistemicStatus::Hipotese => TauEpistemicStatus::Hipotese,
+        TauEpistemicStatus::Reportado
+        | TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+        | TauEpistemicStatus::ConfirmadoRuntimeVerificado => {
+            if is_novel_failure {
+                TauEpistemicStatus::Hipotese
+            } else {
+                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+            }
         }
     }
 }
