@@ -22,9 +22,9 @@ import hashlib
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
@@ -77,6 +77,76 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
         "validation_loss",
         "perplexity",
         "bpb",
+    }
+)
+
+
+class PreregArtifactKind(str, Enum):
+    """Discriminador epistêmico estrito entre veredito pré-registrado e previsão (F0-I08)."""
+
+    PREREG_VERDICT = "prereg_verdict"
+    FORECAST = ArtifactKind.FORECAST.value
+
+
+Forecast = ForecastRecord
+
+ALLOWED_PREREG_DISCRIMINATORS: frozenset[str] = frozenset(
+    {
+        PreregArtifactKind.PREREG_VERDICT.value,
+        ArtifactKind.MEASUREMENT.value,
+        ArtifactKind.VERDICT.value,
+    }
+)
+
+DISCRIMINATOR_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "artifact_kind",
+        "kind",
+        "record_kind",
+        "record_type",
+        "artifact_type",
+        "epistemic_kind",
+        "epistemic_type",
+        "type",
+        "category",
+        "source_kind",
+    }
+)
+
+_CANONICAL_DISCRIMINATOR_KEYS: frozenset[str] = frozenset({"artifact_kind", "kind"})
+
+FORECAST_MARKER_KEYS: frozenset[str] = frozenset(
+    {
+        "forecast",
+        "forecasts",
+        "forecast_id",
+        "forecast_record",
+        "predicted_metric",
+        "predicted_value",
+        "projected_value",
+        "projected_score",
+        "projection",
+        "horizon_label",
+        "confidence_interval",
+    }
+)
+
+FORECAST_MARKER_VALUES: frozenset[str] = frozenset(
+    {
+        ArtifactKind.FORECAST.value,
+        "forecast_record",
+        "projection",
+        "prediction",
+        "optimistic_forecast",
+    }
+)
+
+_FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
+    {
+        "domain_scores",
+        "executor_context_payload",
+        "metrics",
+        "parameters",
     }
 )
 
@@ -528,6 +598,7 @@ class BatteryEvaluationInput:
     executor_visible_seeds: tuple[str, ...] = ()
     executor_context_payload: Mapping[str, Any] = field(default_factory=dict)
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
+    artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
 @dataclass(frozen=True)
@@ -550,6 +621,11 @@ class BatteryVerdict:
     f1_verdict: VerdictRecord
     task_record: TaskRecord
     evaluated_at: int
+    artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
+    kind: Literal["verdict"] = ArtifactKind.VERDICT.value
+
+
+PreregVerdict = BatteryVerdict
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -659,6 +735,205 @@ def _find_forbidden_keys(payload: Any) -> list[str]:
         for item in payload:
             found.extend(_find_forbidden_keys(item))
     return found
+
+
+def _normalize_discriminator_value(value: Any) -> str | None:
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized or None
+
+
+def validate_prereg_epistemic_structure(
+    payload: Any,
+    *,
+    path: str = "input",
+    allow_flat_scalar_mapping: bool = False,
+    _visited: set[int] | None = None,
+) -> None:
+    """Valida recursivamente a discriminação estrita `PreregVerdict` vs. `Forecast` (F0-I08).
+
+    Falha em modo fail-closed lançando `EpistemicTypeViolationError` para qualquer:
+    - instância de `ForecastRecord`/`Forecast` em qualquer profundidade;
+    - discriminador ausente, vazio, inválido, renomeado ou marcado como `forecast`;
+    - chave ou valor característico de previsão disfarçada;
+    - mapeamento aninhado sem discriminador explícito válido;
+    - objeto arbitrário não tipado/disfarçado fora do contrato empírico pré-registrado.
+    """
+    visited = _visited if _visited is not None else set()
+    obj_id = id(payload)
+    if obj_id in visited:
+        return
+
+    if isinstance(payload, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            f"ForecastRecord rejeitado em '{path}': previsões não são evidência empírica pré-registrada (F0-I08).",
+            reason="forecast_artifact_rejected",
+        )
+
+    if isinstance(payload, Enum):
+        norm_enum = _normalize_discriminator_value(payload)
+        if norm_enum in FORECAST_MARKER_VALUES:
+            raise EpistemicTypeViolationError(
+                f"Discriminador de previsão rejeitado em '{path}': {payload!r} (F0-I08).",
+                reason="forecast_discriminator_rejected",
+            )
+        return
+
+    if payload is None or isinstance(payload, (bool, int, float, bytes, bytearray)):
+        return
+
+    if isinstance(payload, str):
+        if payload.strip().lower() in FORECAST_MARKER_VALUES:
+            raise EpistemicTypeViolationError(
+                f"Valor marcador de previsão rejeitado em '{path}': {payload!r} (F0-I08).",
+                reason="forecast_marker_value_rejected",
+            )
+        return
+
+    visited.add(obj_id)
+    try:
+        if isinstance(payload, Mapping):
+            canonical_discriminators: dict[str, str | None] = {}
+            for raw_key, raw_val in payload.items():
+                key_norm = str(raw_key).strip().lower()
+                child_path = f"{path}.{key_norm}"
+
+                if key_norm in FORECAST_MARKER_KEYS:
+                    raise EpistemicTypeViolationError(
+                        f"Chave de previsão proibida detectada em '{child_path}' (F0-I08).",
+                        reason="forecast_signature_key_rejected",
+                    )
+
+                if key_norm in DISCRIMINATOR_FIELD_NAMES:
+                    norm_disc = _normalize_discriminator_value(raw_val)
+                    if norm_disc in FORECAST_MARKER_VALUES:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador '{key_norm}' marcado como forecast em '{child_path}' (F0-I08).",
+                            reason="forecast_discriminator_rejected",
+                        )
+                    if key_norm not in _CANONICAL_DISCRIMINATOR_KEYS:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador renomeado/não canônico '{key_norm}' rejeitado em '{child_path}' (F0-I08).",
+                            reason="renamed_epistemic_discriminator_rejected",
+                        )
+                    if norm_disc not in ALLOWED_PREREG_DISCRIMINATORS:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador epistêmico inválido '{key_norm}={raw_val!r}' em '{child_path}' (F0-I08).",
+                            reason="invalid_epistemic_discriminator",
+                        )
+                    canonical_discriminators[key_norm] = norm_disc
+
+                validate_prereg_epistemic_structure(
+                    raw_val,
+                    path=child_path,
+                    allow_flat_scalar_mapping=False,
+                    _visited=visited,
+                )
+
+            if not allow_flat_scalar_mapping and not canonical_discriminators:
+                raise EpistemicTypeViolationError(
+                    f"Payload/dicionário sem discriminador explícito de artefato pré-registrado em '{path}' (F0-I08).",
+                    reason="missing_epistemic_discriminator",
+                )
+            return
+
+        if isinstance(payload, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(payload):
+                validate_prereg_epistemic_structure(
+                    item,
+                    path=f"{path}[{idx}]",
+                    allow_flat_scalar_mapping=False,
+                    _visited=visited,
+                )
+            return
+
+        # Inspeciona atributos de objetos/dataclasses para detectar discriminadores adulterados ou campos de previsão.
+        for marker_attr in FORECAST_MARKER_KEYS:
+            if hasattr(payload, marker_attr):
+                raise EpistemicTypeViolationError(
+                    f"Objeto com campo de previsão '{marker_attr}' rejeitado em '{path}' (F0-I08).",
+                    reason="forecast_signature_field_rejected",
+                )
+
+        for disc_attr in DISCRIMINATOR_FIELD_NAMES:
+            if hasattr(payload, disc_attr):
+                raw_attr = getattr(payload, disc_attr)
+                norm_attr = _normalize_discriminator_value(raw_attr)
+                if norm_attr in FORECAST_MARKER_VALUES:
+                    raise EpistemicTypeViolationError(
+                        f"Objeto com discriminador '{disc_attr}={raw_attr!r}' marcado como forecast em '{path}' (F0-I08).",
+                        reason="forecast_discriminator_rejected",
+                    )
+                if disc_attr not in _CANONICAL_DISCRIMINATOR_KEYS and not is_dataclass(payload):
+                    raise EpistemicTypeViolationError(
+                        f"Objeto com discriminador renomeado '{disc_attr}' rejeitado em '{path}' (F0-I08).",
+                        reason="renamed_epistemic_discriminator_rejected",
+                    )
+
+        if isinstance(payload, BatteryEvaluationInput):
+            if (
+                _normalize_discriminator_value(payload.artifact_kind)
+                != PreregArtifactKind.PREREG_VERDICT.value
+            ):
+                raise EpistemicTypeViolationError(
+                    f"BatteryEvaluationInput exige artifact_kind='{PreregArtifactKind.PREREG_VERDICT.value}', "
+                    f"recebido {payload.artifact_kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_evaluation_input_discriminator",
+                )
+
+        if isinstance(payload, BatteryVerdict):
+            if (
+                _normalize_discriminator_value(payload.artifact_kind)
+                != PreregArtifactKind.PREREG_VERDICT.value
+            ):
+                raise EpistemicTypeViolationError(
+                    f"PreregVerdict/BatteryVerdict exige artifact_kind='{PreregArtifactKind.PREREG_VERDICT.value}', "
+                    f"recebido {payload.artifact_kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_verdict_discriminator",
+                )
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.VERDICT.value:
+                raise EpistemicTypeViolationError(
+                    f"PreregVerdict/BatteryVerdict exige kind='{ArtifactKind.VERDICT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_verdict_kind",
+                )
+
+        if isinstance(payload, MeasurementRecord):
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.MEASUREMENT.value:
+                raise EpistemicTypeViolationError(
+                    f"MeasurementRecord exige kind='{ArtifactKind.MEASUREMENT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_measurement_kind",
+                )
+
+        if isinstance(payload, VerdictRecord):
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.VERDICT.value:
+                raise EpistemicTypeViolationError(
+                    f"VerdictRecord exige kind='{ArtifactKind.VERDICT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_verdict_kind",
+                )
+
+        if is_dataclass(payload) and not isinstance(payload, type):
+            for field_info in fields(payload):
+                field_val = getattr(payload, field_info.name)
+                validate_prereg_epistemic_structure(
+                    field_val,
+                    path=f"{path}.{field_info.name}",
+                    allow_flat_scalar_mapping=(field_info.name in _FLAT_SCALAR_DATACLASS_FIELDS),
+                    _visited=visited,
+                )
+            return
+
+        raise EpistemicTypeViolationError(
+            f"Objeto não tipado ou disfarçado rejeitado em '{path}': {type(payload).__name__} (F0-I08).",
+            reason="untyped_or_disguised_artifact",
+        )
+    finally:
+        visited.discard(obj_id)
 
 
 def _validate_capability_profile(profile: AgiCapabilityProfile) -> None:
@@ -1633,6 +1908,7 @@ def reject_pretraining_only_eval_bypass(
 
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
+    "ALLOWED_PREREG_DISCRIMINATORS",
     "DEFAULT_ALPHA_BUDGET",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
@@ -1643,7 +1919,10 @@ __all__ = [
     "DEFAULT_MIN_PAIRED_GAIN",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
+    "DISCRIMINATOR_FIELD_NAMES",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
+    "FORECAST_MARKER_KEYS",
+    "FORECAST_MARKER_VALUES",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
@@ -1660,12 +1939,15 @@ __all__ = [
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "Forecast",
     "GeneralityMetric",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
     "InvalidManifestRequirementError",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PreregArtifactKind",
+    "PreregVerdict",
     "PretrainingBypassRejectedError",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
@@ -1681,5 +1963,6 @@ __all__ = [
     "evaluate_agi_battery",
     "exact_binomial_sign_test_p_value",
     "reject_pretraining_only_eval_bypass",
+    "validate_prereg_epistemic_structure",
     "verify_split_custody_and_contamination",
 ]
