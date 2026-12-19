@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
 import subprocess
 import sys
+import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -155,19 +158,260 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def main() -> int:
-    if len(sys.argv) != 3:
-        print("Usage: verify_federation_contract.py <arkhe_repo_dir> <arkhe_chain_repo_dir>")
-        return 2
+def _normalize_repo_url(url: str) -> str:
+    normalized = url.strip().rstrip("/")
+    if normalized.endswith(".git"):
+        normalized = normalized[:-4]
+    return normalized
 
-    arkhe_dir = Path(sys.argv[1]).resolve()
-    chain_dir = Path(sys.argv[2]).resolve()
+
+def _is_git_repo(repo_dir: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def _git_rev_parse_commit(repo_dir: Path, rev: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    resolved = proc.stdout.strip().lower()
+    return resolved if HEX_SHA_RE.match(resolved) else None
+
+
+def _git_is_ancestor(repo_dir: Path, ancestor_sha: str, descendant_sha: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_dir),
+                "merge-base",
+                "--is-ancestor",
+                ancestor_sha,
+                descendant_sha,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+def _shas_equivalent_without_git(sha_a: str, sha_b: str) -> bool:
+    a = sha_a.lower()
+    b = sha_b.lower()
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 7 and longer.startswith(shorter)
+
+
+def extract_federation_proto_deps(cargo_toml: Path) -> list[tuple[str, object]]:
+    """Extrai todas as declarações de `arkhe-federation-proto` em seções de dependências do Cargo.toml."""
+    parsed = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    found: list[tuple[str, object]] = []
+
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        table = parsed.get(section)
+        if isinstance(table, dict) and "arkhe-federation-proto" in table:
+            found.append((section, table["arkhe-federation-proto"]))
+
+    workspace = parsed.get("workspace")
+    if isinstance(workspace, dict):
+        ws_deps = workspace.get("dependencies")
+        if isinstance(ws_deps, dict) and "arkhe-federation-proto" in ws_deps:
+            found.append(("workspace.dependencies", ws_deps["arkhe-federation-proto"]))
+
+    targets = parsed.get("target")
+    if isinstance(targets, dict):
+        for target_cfg, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps = target_table.get(section)
+                if isinstance(deps, dict) and "arkhe-federation-proto" in deps:
+                    found.append((f"target.{target_cfg}.{section}", deps["arkhe-federation-proto"]))
+
+    return found
+
+
+def validate_federation_proto_pins(
+    repo_dirs: Mapping[str, Path],
+    policy: FederationProtoPinPolicy,
+    chain_dir: Path,
+) -> tuple[list[str], dict[str, str]]:
+    """Valida convergência cross-repo e paridade de SHA canônico de `arkhe-federation-proto`."""
+    errors: list[str] = []
+    observed_pins: dict[str, str] = {}
+    expected_url = _normalize_repo_url(policy.expected_repo_url)
+
+    chain_is_git = _is_git_repo(chain_dir)
+    canonical_full_sha = (
+        _git_rev_parse_commit(chain_dir, policy.min_canonical_sha) if chain_is_git else None
+    )
+    canonical_sha = canonical_full_sha or policy.min_canonical_sha.lower()
+
+    for consumer in policy.consumers:
+        repo_root = repo_dirs.get(consumer.repo)
+        if repo_root is None:
+            continue
+
+        manifest_path = repo_root / consumer.manifest_relpath
+        if not manifest_path.is_file():
+            errors.append(f"missing {consumer.label} Cargo.toml: {manifest_path}")
+            continue
+
+        try:
+            deps = extract_federation_proto_deps(manifest_path)
+        except Exception as exc:
+            errors.append(f"invalid TOML in {consumer.label} ({manifest_path}): {exc}")
+            continue
+
+        if not deps:
+            errors.append(
+                f"arkhe-federation-proto dependency missing from {consumer.label} ({manifest_path})"
+            )
+            continue
+
+        for section, spec in deps:
+            dep_id = f"{consumer.label}[{section}]"
+            if not isinstance(spec, dict):
+                errors.append(
+                    f"arkhe-federation-proto must be an inline/table git dependency in {dep_id}: {spec!r}"
+                )
+                continue
+
+            git_url = spec.get("git")
+            if not isinstance(git_url, str) or _normalize_repo_url(git_url) != expected_url:
+                errors.append(
+                    f"arkhe-federation-proto must point to {policy.expected_repo_url} in {dep_id}: {spec!r}"
+                )
+
+            raw_rev = spec.get("rev")
+            if not isinstance(raw_rev, str) or not HEX_SHA_RE.match(raw_rev.strip()):
+                errors.append(
+                    f"arkhe-federation-proto must pin an explicit git commit SHA in {dep_id}: {spec!r}"
+                )
+                continue
+
+            pin_rev = raw_rev.strip().lower()
+            resolved_pin = pin_rev
+            if chain_is_git and canonical_full_sha is not None:
+                resolved_commit = _git_rev_parse_commit(chain_dir, pin_rev)
+                if resolved_commit is None:
+                    errors.append(
+                        f"arkhe-federation-proto rev '{pin_rev}' in {dep_id} does not exist in {chain_dir}"
+                    )
+                    continue
+                resolved_pin = resolved_commit
+                if not _git_is_ancestor(chain_dir, canonical_full_sha, resolved_pin):
+                    errors.append(
+                        f"obsolete arkhe-federation-proto rev '{resolved_pin}' in {dep_id}: "
+                        f"must include canonical proto commit '{canonical_full_sha}'"
+                    )
+            else:
+                if not _shas_equivalent_without_git(pin_rev, canonical_sha):
+                    errors.append(
+                        f"obsolete or mismatched arkhe-federation-proto rev '{pin_rev}' in {dep_id}: "
+                        f"expected canonical proto commit '{canonical_sha}'"
+                    )
+
+            observed_pins[dep_id] = resolved_pin
+
+    if len(observed_pins) > 1:
+        pins_list = list(observed_pins.items())
+        first_label, first_sha = pins_list[0]
+        divergent = False
+        for _, other_sha in pins_list[1:]:
+            if chain_is_git and canonical_full_sha is not None:
+                if other_sha != first_sha:
+                    divergent = True
+                    break
+            elif not _shas_equivalent_without_git(first_sha, other_sha):
+                divergent = True
+                break
+
+        if divergent:
+            summary = ", ".join(f"{label}={sha}" for label, sha in pins_list)
+            errors.append(
+                f"divergent arkhe-federation-proto pins across consumers (expected single converged SHA): {summary}"
+            )
+
+    return errors, observed_pins
+
+
+def _discover_quadratic_agi_dir(arkhe_dir: Path, chain_dir: Path) -> Path | None:
+    for base in (arkhe_dir.parent, chain_dir.parent):
+        candidate = (base / "quadratic-agi").resolve()
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify canonical Protobuf contract parity and cross-repo arkhe-federation-proto "
+            "pin convergence across arkhe, arkhe-chain, and quadratic-agi."
+        )
+    )
+    parser.add_argument("arkhe_repo_dir", help="Path to local rafael-arkhe/arkhe checkout")
+    parser.add_argument(
+        "arkhe_chain_repo_dir", help="Path to local rafael-arkhe/arkhe-chain checkout"
+    )
+    parser.add_argument(
+        "quadratic_agi_repo_dir",
+        nargs="?",
+        default=None,
+        help="Optional path to local rafael-arkhe/quadratic-agi checkout",
+    )
+    parser.add_argument(
+        "--quadratic-agi-dir",
+        dest="quadratic_agi_dir_flag",
+        default=None,
+        help="Explicit path to local rafael-arkhe/quadratic-agi checkout",
+    )
+    parser.add_argument(
+        "--min-canonical-sha",
+        default=None,
+        help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    arkhe_dir = Path(args.arkhe_repo_dir).resolve()
+    chain_dir = Path(args.arkhe_chain_repo_dir).resolve()
+    explicit_quadratic = args.quadratic_agi_dir_flag or args.quadratic_agi_repo_dir
+    quadratic_dir = (
+        Path(explicit_quadratic).resolve()
+        if explicit_quadratic is not None
+        else _discover_quadratic_agi_dir(arkhe_dir, chain_dir)
+    )
 
     chain_proto = (
         chain_dir / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
-    )
-    arkhe_services_cargo = (
-        arkhe_dir / "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml"
     )
 
     errors: list[str] = []
@@ -181,28 +425,30 @@ def main() -> int:
             f"duplicate federation.proto found in arkhe (must live only in arkhe-chain): {dup}"
         )
 
-    # Verify arkhe-federation-services/Cargo.toml pins arkhe-federation-proto to rafael-arkhe/arkhe-chain.
-    if not arkhe_services_cargo.is_file():
-        errors.append(f"missing arkhe-federation-services Cargo.toml: {arkhe_services_cargo}")
-    else:
-        cargo_text = arkhe_services_cargo.read_text(encoding="utf-8")
-        proto_dep_lines = [
-            line.strip()
-            for line in cargo_text.splitlines()
-            if line.strip().startswith("arkhe-federation-proto")
-        ]
-        if not proto_dep_lines:
-            errors.append(f"arkhe-federation-proto dependency missing from {arkhe_services_cargo}")
+    repo_dirs: dict[str, Path] = {"arkhe": arkhe_dir}
+    if quadratic_dir is not None:
+        if not quadratic_dir.is_dir():
+            errors.append(f"missing quadratic-agi repository directory: {quadratic_dir}")
         else:
-            dep_line = proto_dep_lines[0]
-            if "https://github.com/rafael-arkhe/arkhe-chain" not in dep_line:
-                errors.append(
-                    f"arkhe-federation-proto must point to rafael-arkhe/arkhe-chain in {arkhe_services_cargo}: {dep_line}"
-                )
-            if "rev =" not in dep_line and "rev=" not in dep_line:
-                errors.append(
-                    f"arkhe-federation-proto must pin an explicit git rev in {arkhe_services_cargo}: {dep_line}"
-                )
+            repo_dirs["quadratic-agi"] = quadratic_dir
+
+    try:
+        pin_policy = FederationProtoPinPolicy.for_chain_repo(
+            chain_dir,
+            min_canonical_sha=args.min_canonical_sha,
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
+        observed_pins: dict[str, str] = {}
+        min_canonical_sha = args.min_canonical_sha or DEFAULT_MIN_CANONICAL_PROTO_SHA
+    else:
+        pin_errors, observed_pins = validate_federation_proto_pins(
+            repo_dirs=repo_dirs,
+            policy=pin_policy,
+            chain_dir=chain_dir,
+        )
+        errors.extend(pin_errors)
+        min_canonical_sha = pin_policy.min_canonical_sha
 
     if chain_proto.is_file():
         content = chain_proto.read_text(encoding="utf-8")
@@ -260,6 +506,8 @@ def main() -> int:
                 "duplicate_arkhe_protos": 0,
                 "orphan_runtime_reference_removed": True,
                 "compose_manifest": str(compose_path),
+                "min_canonical_proto_sha": min_canonical_sha,
+                "pinned_proto_revs": observed_pins,
             }
         )
     )
