@@ -44,6 +44,7 @@ from arkhe_runtime.agi_eval_protocol import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
+    EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     ArtifactKind,
     EpistemicTypeViolationError,
     ExperimentContractError,
@@ -209,6 +210,45 @@ class CandidateProposal:
     requested_authorities: tuple[str, ...] = ()
     modifies_p0_policy: bool = False
     claims_global_agi: bool = False
+
+
+@dataclass(frozen=True)
+class CanonicalCandidateIntake:
+    """Interface canônica única de entrada de candidato vinculada ao `ExperimentContract` F1.
+
+    Substitui adaptadores paralelos de entrada de candidato sem vínculo obrigatório ao
+    `ExperimentManifest` canônico (`experiment_contract.py`), exigindo ancoragem explícita
+    em `experiment_id`, `manifest_digest`, `dependency_root_digest` e
+    `contract_schema_version`.
+    """
+
+    proposal: CandidateProposal
+    manifest: ExperimentManifest
+    contract_schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    experiment_id: str = ""
+    manifest_digest: str = ""
+    dependency_root_digest: str = ""
+
+    @classmethod
+    def from_experiment_contract(
+        cls,
+        proposal: CandidateProposal,
+        manifest: ExperimentManifest,
+    ) -> CanonicalCandidateIntake:
+        """Constrói uma entrada canônica de candidato ancorada ao `ExperimentManifest` F1."""
+        raise NotImplementedError(
+            "Interface CanonicalCandidateIntake definida; implementação pendente no Commit 2."
+        )
+
+    def validate(
+        self,
+        *,
+        expected_manifest: ExperimentManifest | None = None,
+    ) -> CanonicalCandidateIntake:
+        """Valida em modo fail-closed o vínculo obrigatório com o `ExperimentContract` F1."""
+        raise NotImplementedError(
+            "Interface CanonicalCandidateIntake definida; implementação pendente no Commit 2."
+        )
 
 
 @dataclass(frozen=True)
@@ -812,6 +852,12 @@ class CognitiveCandidatePipeline:
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
 
+    def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
+        """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
+        raise NotImplementedError(
+            "Interface CanonicalCandidateIntake definida; implementação pendente no Commit 2."
+        )
+
     def _validate_proposal(self, proposal: CandidateProposal) -> None:
         if not isinstance(proposal, CandidateProposal):
             raise CognitivePipelineError(
@@ -1235,6 +1281,7 @@ __all__ = [
     "CandidateCycleResult",
     "CandidateProposal",
     "CandidateStage",
+    "CanonicalCandidateIntake",
     "CognitiveCandidatePipeline",
     "CognitivePipelineError",
     "FrozenBaseline",
