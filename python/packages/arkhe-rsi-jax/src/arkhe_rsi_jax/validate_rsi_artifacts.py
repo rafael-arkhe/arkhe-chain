@@ -1191,24 +1191,13 @@ def validate_artifact_bundle(
                     ext_path,
                     bundle=bundle,
                     require_lean_kernel=require_lean_kernel,
-                    require_acal_calibration=False,
-                    require_acal_ipc_calibration=False,
+                    require_acal_calibration=require_acal_calibration,
+                    require_acal_ipc_calibration=require_acal_calibration,
                 )
             except Exception as exc:
                 raise ArtifactValidationError(
                     f"{rel_ev_path}: anexo rsi_extensions.v1 inválido ({ext_path}): {exc}"
                 ) from exc
-            if require_acal_calibration and not (
-                isinstance(extensions_data, dict)
-                and (
-                    isinstance(extensions_data.get("acal_calibration"), dict)
-                    or isinstance(extensions_data.get("acal_ipc_calibration"), dict)
-                )
-            ):
-                raise ArtifactValidationError(
-                    f"{rel_ev_path}: anexo rsi_extensions.v1 ({ext_path}) não contém "
-                    f"acal_calibration nem acal_ipc_calibration obrigatório"
-                )
         elif ext_path.is_file():
             raise ArtifactValidationError(
                 f"{rel_ev_path}: anexo {ext_path} encontrado sem tag ext_digest em nostr_event.tags"
@@ -1259,15 +1248,21 @@ def validate_artifact_bundle(
                 "alignment_metrics": alignment_check,
                 "coupled_trajectory": coupled_check,
                 "acal_calibration": (
+                    extensions_data.get("acal_calibration")
+                    if isinstance(extensions_data, dict)
+                    and isinstance(extensions_data.get("acal_calibration"), dict)
+                    else (
+                        extensions_data.get("acal_ipc_calibration", {}).get("calibration_report")
+                        if isinstance(extensions_data, dict)
+                        and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
+                        else None
+                    )
+                ),
+                "acal_ipc_calibration": (
                     extensions_data.get("acal_ipc_calibration", {}).get("calibration_report")
                     if isinstance(extensions_data, dict)
                     and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
-                    else (
-                        extensions_data.get("acal_calibration")
-                        if isinstance(extensions_data, dict)
-                        and isinstance(extensions_data.get("acal_calibration"), dict)
-                        else None
-                    )
+                    else None
                 ),
                 "agi_trajectory_compliance": trajectory_compliance,
             }
@@ -1389,8 +1384,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--require-acal-calibration",
         action="store_true",
         help=(
-            "Exige bloco acal_calibration ou acal_ipc_calibration (acal-ipc/v2) "
-            "validado em cada anexo rsi_extensions.v1."
+            "Exige blocos acal_calibration e acal_ipc_calibration (acal-ipc/v2) "
+            "validados e consistentes em cada anexo rsi_extensions.v1."
         ),
     )
     parser.add_argument(
