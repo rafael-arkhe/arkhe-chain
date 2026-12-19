@@ -122,6 +122,62 @@ pub struct AcalBenchmarkCase {
     pub tau_status: TauEpistemicStatus,
 }
 
+/// Contabilidade externa de recursos computacionais medida por subprocesso isolado
+/// para uma única seed executada por `arkhe-eval-worker`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeedComputeAccounting {
+    /// Identificador determinístico da seed executada no subprocesso isolado.
+    pub seed: u64,
+    /// Tempo de relógio de parede (wall-clock) da execução isolada, em milissegundos.
+    pub wall_time_ms: f64,
+    /// Tempo total de CPU (usuário + sistema) consumido pelo subprocesso, em milissegundos.
+    pub cpu_time_ms: f64,
+    /// Pico de memória residente (RSS high-water mark) do subprocesso, em KiB.
+    pub peak_rss_kib: u64,
+}
+
+impl SeedComputeAccounting {
+    /// Retorna `true` quando todos os campos medidos externamente são finitos e estritamente positivos.
+    pub fn is_valid(&self) -> bool {
+        self.wall_time_ms.is_finite()
+            && self.wall_time_ms > 0.0
+            && self.cpu_time_ms.is_finite()
+            && self.cpu_time_ms > 0.0
+            && self.peak_rss_kib > 0
+    }
+}
+
+/// Resumo consolidado da contabilidade externa de recursos entre todas as seeds medidas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputeAccountingSummary {
+    /// Quantidade total de seeds executadas e contabilizadas em subprocessos isolados.
+    pub measured_seeds: usize,
+    /// Soma do tempo de relógio de parede (wall-clock) de todas as seeds, em milissegundos.
+    pub total_wall_time_ms: f64,
+    /// Soma do tempo de CPU (usuário + sistema) de todas as seeds, em milissegundos.
+    pub total_cpu_time_ms: f64,
+    /// Maior pico de memória residente (RSS high-water mark) observado entre as seeds, em KiB.
+    pub max_peak_rss_kib: u64,
+}
+
+impl ComputeAccountingSummary {
+    /// Consolida um conjunto não vazio de registros válidos de `SeedComputeAccounting`.
+    pub fn from_records(records: &[SeedComputeAccounting]) -> Option<Self> {
+        if records.is_empty() || !records.iter().all(SeedComputeAccounting::is_valid) {
+            return None;
+        }
+        let total_wall_time_ms = records.iter().map(|r| r.wall_time_ms).sum();
+        let total_cpu_time_ms = records.iter().map(|r| r.cpu_time_ms).sum();
+        let max_peak_rss_kib = records.iter().map(|r| r.peak_rss_kib).max().unwrap_or(0);
+        Some(Self {
+            measured_seeds: records.len(),
+            total_wall_time_ms,
+            total_cpu_time_ms,
+            max_peak_rss_kib,
+        })
+    }
+}
+
 /// Relatório versionado de saída produzido para cada caso do domínio `acal_ablation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AcalCaseReport {
@@ -175,6 +231,10 @@ pub struct AcalCaseReport {
     /// Comparação cabeça-a-cabeça entre `coupled` e o baseline sem automonitoramento sob mesmo orçamento.
     #[serde(default)]
     pub baseline_comparison: Option<AcalBaselineComparison>,
+    /// Contabilidade externa de recursos (tempo de parede, CPU e pico de RSS) por seed
+    /// coletada quando o caso é executado em subprocessos isolados (`--single-seed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seed_compute_accounting: Vec<SeedComputeAccounting>,
     /// Indica se o caso esperava rejeição fail-closed.
     pub expect_fail_closed: bool,
     /// Indica se o modo fail-closed foi efetivamente acionado.
