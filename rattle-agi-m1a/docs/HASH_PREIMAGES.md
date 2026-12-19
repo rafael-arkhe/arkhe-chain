@@ -2,10 +2,10 @@
 
 - **Documento:** `HASH_PREIMAGES.md`
 - **Versão:** `v2.4.0-draft`
-- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft`
-- **Status do Contrato:** `NOT_FROZEN`
+- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft` / `M1-A HOMOLOGATION MASTER MATRIX v1.3-draft`
+- **Status do Contrato:** `NOT_FROZEN` (`SPECIFICATION_REVIEWED`)
 - **Status da Implementação:** `NOT_IMPLEMENTED`
-- **Vetores de Teste Criptográficos:** `POST_FREEZE_VECTOR_PENDING`
+- **Vetores de Teste Criptográficos (`P0-CRYPTO-01`):** `POST_FREEZE_VECTOR_PENDING` (`Execution Status = NOT_RUN`, nunca `VERIFIED`)
 
 ---
 
@@ -38,7 +38,7 @@ Onde `u64_be(n)` é a codificação inteira sem sinal de 64 bits em big-endian (
 | `log_entry_hash` | `log_entry` | `u64_be(log_seq)`, `prev_entry_digest (32B)`, `policy_root (32B)`, `acjp(operation)` |
 | `wal_frame_tag` | `wal_frame` | `u16_be(schema_ver_code)`, `u64_be(wal_seq)`, `prev_frame_tag (32B)`, `acjp(frame_payload)` |
 | `tx_commit_digest` | `tx_commit` | `u64_be(tx_id)`, `u64_be(log_seq)`, `log_entry_hash (32B)`, `belief_state_root (32B)` |
-| `anchor_digest` | `anchor` | `UTF8(schema_version)`, `u64_be(anchor_seq)`, `u64_be(wal_seq)`, `log_head_digest (32B)`, `state_root (32B)`, `policy_root (32B)` |
+| `anchor_digest` | `anchor` | `UTF8(schema_version)`, `u64_be(anchor_seq)`, `u64_be(wal_seq)`, `u64_be(anchor_authority_epoch)`, `log_head_digest (32B)`, `state_root (32B)`, `policy_root (32B)` (**proibido** incluir `sig.timestamp`, `P0-12`) |
 | `checkpoint_digest` | `checkpoint` | `UTF8(schema_version)`, `u64_be(anchor_seq)`, `log_head_digest (32B)`, `state_root (32B)`, `policy_root (32B)`, `acjp(canonical_state)` |
 
 ---

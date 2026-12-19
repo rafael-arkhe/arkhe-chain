@@ -9,7 +9,10 @@
 //! 4. Grafo fechado e acíclico (DAG) dos 9 crates em `rattle-agi-m1a/Cargo.toml` e nos
 //!    manifestos individuais (`ARC-01`..`ARC-10`), via ordenação topológica de Kahn;
 //! 5. Isolamento do workspace em `workspace.exclude` do `Cargo.toml` raiz (`ARC-02`);
-//! 6. Checagem mecânica de pureza zero-I/O e `#![no_std]` em `m1a-projection` (`ARC-03`).
+//! 6. Checagem mecânica de pureza zero-I/O e `#![no_std]` em `m1a-projection` (`ARC-03`);
+//! 7. Fechamentos obrigatórios da auditoria `v1.3-draft` (`P0-10`..`P0-16`, `P1-19`..`P1-25`),
+//!    disciplina de status (proibição de `VERIFIED` em itens `NOT_RUN`), matriz de 9 colunas,
+//!    subsuíte `T-CRASH-01`..`T-CRASH-09` e sufixo `-draft` em todos os artefatos pré-freeze.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -240,7 +243,7 @@ fn t011_test_matrix_covers_t001_to_t164_continuously_without_gaps() {
 
     for line in matrix.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with("| `T-") {
+        if !trimmed.starts_with("| `T-") || trimmed.starts_with("| `T-CRASH-") {
             continue;
         }
         let cols: Vec<&str> = trimmed
@@ -514,4 +517,353 @@ fn phase0_1_crate_interfaces_declare_not_implemented_honestly() {
     assert_eq!(m1a_tx::PHASE_STATUS, "NOT_IMPLEMENTED");
     assert_eq!(m1a_checkpoint::PHASE_STATUS, "NOT_IMPLEMENTED");
     assert_eq!(m1a_log::PHASE_STATUS, "NOT_IMPLEMENTED");
+}
+
+#[test]
+fn p0_10_to_p0_16_and_p1_19_to_p1_25_v1_3_draft_closures_present() {
+    let docs_dir = workspace_root().join("docs");
+    let spec = read_text(&docs_dir.join("SPECIFICATION.md"));
+    let commit = read_text(&docs_dir.join("COMMIT_PROTOCOL.md"));
+    let recovery = read_text(&docs_dir.join("RECOVERY_PROTOCOL.md"));
+    let invariants = read_text(&docs_dir.join("INVARIANTS.md"));
+    let trust = read_text(&docs_dir.join("TRUST_BOUNDARIES.md"));
+    let preimages = read_text(&docs_dir.join("HASH_PREIMAGES.md"));
+
+    // P0-10..P0-16 e P1-19..P1-25 obrigatórios em SPECIFICATION.md
+    for idx in 10..=16 {
+        let id = format!("P0-{idx}");
+        assert!(
+            spec.contains(&id),
+            "SPECIFICATION.md deve conter fechamento normativo {id} (v1.3-draft)"
+        );
+    }
+    for idx in 19..=25 {
+        let id = format!("P1-{idx}");
+        assert!(
+            spec.contains(&id),
+            "SPECIFICATION.md deve conter requisito normativo {id} (v1.3-draft)"
+        );
+    }
+
+    // P0-11: 6 dimensões de independência de quórum autenticadas via M0
+    let six_dimensions = [
+        "identidade",
+        "organização",
+        "operador administrativo",
+        "infraestrutura",
+        "autoridade de emissão de chave",
+        "domínio de controle",
+    ];
+    for (doc_name, content) in [
+        ("SPECIFICATION.md", &spec),
+        ("INVARIANTS.md", &invariants),
+        ("RECOVERY_PROTOCOL.md", &recovery),
+        ("TRUST_BOUNDARIES.md", &trust),
+    ] {
+        for dim in six_dimensions {
+            assert!(
+                content.contains(dim),
+                "{doc_name} deve especificar a dimensão M0 obrigatória '{dim}' (P0-11)"
+            );
+        }
+    }
+
+    // P0-12: revogação via anchor_authority_epoch em M0 histórico, nunca sig.timestamp
+    for (doc_name, content) in [
+        ("SPECIFICATION.md", &spec),
+        ("RECOVERY_PROTOCOL.md", &recovery),
+        ("HASH_PREIMAGES.md", &preimages),
+    ] {
+        assert!(
+            content.contains("anchor_authority_epoch"),
+            "{doc_name} deve especificar 'anchor_authority_epoch' (P0-12)"
+        );
+        assert!(
+            content.contains("sig.timestamp"),
+            "{doc_name} deve proibir explicitamente 'sig.timestamp' autodeclarado (P0-12)"
+        );
+    }
+
+    // P0-13: não-equivocação de witnesses e resolução determinística de fork no mesmo seq
+    for (doc_name, content) in [
+        ("SPECIFICATION.md", &spec),
+        ("COMMIT_PROTOCOL.md", &commit),
+        ("RECOVERY_PROTOCOL.md", &recovery),
+    ] {
+        for token in ["WitnessEquivocation", "ForkDetected"] {
+            assert!(
+                content.contains(token),
+                "{doc_name} deve especificar '{token}' (P0-13)"
+            );
+        }
+    }
+
+    // P0-14: ponto de linearização único + anchor_history.log pós-linearização + ambos estados pré-fsync(dir)
+    for (doc_name, content) in [
+        ("SPECIFICATION.md", &spec),
+        ("COMMIT_PROTOCOL.md", &commit),
+        ("RECOVERY_PROTOCOL.md", &recovery),
+    ] {
+        assert!(
+            content
+                .contains("write temp -> fsync(temp) -> rename(temp, commit.anchor) -> fsync(dir)"),
+            "{doc_name} deve definir o ponto de linearização único em commit.anchor (P0-14)"
+        );
+        assert!(
+            content.contains("anchor_history.log"),
+            "{doc_name} deve tratar anchor_history.log como materialização pós-linearização (P0-14)"
+        );
+        assert!(
+            content.contains("Estado A") && content.contains("Estado B"),
+            "{doc_name} deve cobrir ambos os estados pós-crash pré-fsync(dir) (Estado A e Estado B, P0-14)"
+        );
+    }
+
+    // P0-15: proibição de promoção implícita de órfãos em events.log e distinção de cursores
+    for (doc_name, content) in [
+        ("SPECIFICATION.md", &spec),
+        ("COMMIT_PROTOCOL.md", &commit),
+        ("RECOVERY_PROTOCOL.md", &recovery),
+    ] {
+        for token in [
+            "events.log",
+            "EVENT_SYNCED",
+            "last_committed_seq",
+            "last_valid_frame_seq",
+        ] {
+            assert!(
+                content.contains(token),
+                "{doc_name} deve especificar '{token}' (P0-15)"
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_10_status_discipline_forbids_verified_on_not_run_items() {
+    let ws_root = workspace_root();
+    let required_statuses = [
+        "SPECIFICATION_REVIEWED",
+        "VERIFIED",
+        "INDEPENDENTLY_REPRODUCED",
+    ];
+    let tracked_not_run_items = ["P0-2", "P0-3", "Portão 7", "P0-CRYPTO-01"];
+
+    for rel in ["README.md", "docs/SPECIFICATION.md", "docs/TEST_MATRIX.md"] {
+        let content = read_text(&ws_root.join(rel));
+        for status in required_statuses {
+            assert!(
+                content.contains(status),
+                "{rel} deve separar explicitamente o rótulo de status '{status}' (P0-10)"
+            );
+        }
+
+        // Verifica que cada item crítico aparece como NOT_RUN + SPECIFICATION_REVIEWED e NUNCA VERIFIED
+        for item in tracked_not_run_items {
+            let matching_rows: Vec<&str> = content
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('|') {
+                        return false;
+                    }
+                    let first_col = trimmed
+                        .trim_matches('|')
+                        .split('|')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    first_col == format!("`{item}`") || first_col.starts_with(&format!("`{item}` "))
+                })
+                .collect();
+            assert!(
+                !matching_rows.is_empty(),
+                "{rel} deve listar explicitamente '{item}' na tabela de disciplina de status (P0-10)"
+            );
+            for row in matching_rows {
+                let cols: Vec<&str> = row
+                    .trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| c.trim().trim_matches('`'))
+                    .collect();
+                assert!(
+                    cols.contains(&"NOT_RUN"),
+                    "{rel}: item '{item}' deve declarar Execution Status = NOT_RUN (linha: {row})"
+                );
+                assert!(
+                    cols.contains(&"SPECIFICATION_REVIEWED"),
+                    "{rel}: item '{item}' deve declarar status SPECIFICATION_REVIEWED (linha: {row})"
+                );
+                assert!(
+                    !cols.contains(&"VERIFIED"),
+                    "violação P0-10 em {rel}: item '{item}' com NOT_RUN jamais pode ser marcado VERIFIED (linha: {row})"
+                );
+            }
+        }
+    }
+
+    // Varredura global em README.md e todos os docs/*.md: nenhuma linha de tabela com NOT_RUN pode ter célula de status == VERIFIED
+    let mut all_md_files = vec![ws_root.join("README.md")];
+    for entry in fs::read_dir(ws_root.join("docs")).expect("docs/ deve existir") {
+        let path = entry.expect("entrada válida").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            all_md_files.push(path);
+        }
+    }
+    for path in all_md_files {
+        let content = read_text(&path);
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('|') || !trimmed.contains("NOT_RUN") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().trim_matches('`'))
+                .collect();
+            assert!(
+                !cols.contains(&"VERIFIED"),
+                "violação P0-10 em {}: linha NOT_RUN marcada como VERIFIED: {trimmed}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_16_nine_column_matrix_and_t_crash_01_to_09_integrated() {
+    let docs_dir = workspace_root().join("docs");
+    let expected_header = "| Invariante | Evento | Pré-condição | Transição | Pós-condição | Teste+ | Teste- | Falha | Recovery |";
+
+    for filename in ["INVARIANTS.md", "TEST_MATRIX.md"] {
+        let content = read_text(&docs_dir.join(filename));
+        assert!(
+            content.contains(expected_header),
+            "{filename} deve conter a matriz completa de 9 colunas '{expected_header}' (P0-16)"
+        );
+
+        let mut in_matrix = false;
+        let mut row_count = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed == expected_header {
+                in_matrix = true;
+                continue;
+            }
+            if in_matrix {
+                if !trimmed.starts_with('|') {
+                    break;
+                }
+                if trimmed.starts_with("| ---") {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                assert_eq!(
+                    cols.len(),
+                    9,
+                    "linha da matriz P0-16 em {filename} deve ter exatamente 9 colunas: {trimmed}"
+                );
+                assert!(
+                    cols.iter().all(|c| !c.is_empty()),
+                    "linha da matriz P0-16 em {filename} possui coluna vazia: {trimmed}"
+                );
+                row_count += 1;
+            }
+        }
+        assert!(
+            row_count >= 8,
+            "matriz de 9 colunas em {filename} deve conter cobertura substancial (>= 8 linhas, encontrado {row_count})"
+        );
+    }
+
+    // Verificação contínua de T-CRASH-01 a T-CRASH-09 em TEST_MATRIX.md
+    let matrix = read_text(&docs_dir.join("TEST_MATRIX.md"));
+    let mut found_crash_ids: BTreeSet<u32> = BTreeSet::new();
+
+    for line in matrix.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("| `T-CRASH-") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert!(
+            cols.len() >= 6,
+            "linha T-CRASH malformada em TEST_MATRIX.md: {trimmed}"
+        );
+        let raw_id = cols[0].trim_matches('`');
+        let num_str = raw_id
+            .strip_prefix("T-CRASH-")
+            .unwrap_or_else(|| panic!("ID T-CRASH inválido: {raw_id}"));
+        assert_eq!(
+            num_str.len(),
+            2,
+            "ID T-CRASH deve ter 2 dígitos (T-CRASH-01..09): {raw_id}"
+        );
+        let num: u32 = num_str
+            .parse()
+            .unwrap_or_else(|_| panic!("ID numérico T-CRASH inválido: {raw_id}"));
+        assert!(
+            found_crash_ids.insert(num),
+            "ID T-CRASH duplicado em TEST_MATRIX.md: {raw_id}"
+        );
+        assert!(
+            cols[1].contains("`T-"),
+            "{raw_id} deve vincular-se explicitamente ao inventário T-001..T-164"
+        );
+        assert!(
+            cols[5].contains("NOT_RUN") && !cols[5].contains("VERIFIED"),
+            "{raw_id} deve preservar disciplina P0-10 (NOT_RUN / SPECIFICATION_REVIEWED, nunca VERIFIED)"
+        );
+    }
+
+    let expected_crash: BTreeSet<u32> = (1..=9).collect();
+    assert_eq!(
+        found_crash_ids, expected_crash,
+        "TEST_MATRIX.md deve integrar exatamente T-CRASH-01 a T-CRASH-09 sem lacunas"
+    );
+}
+
+#[test]
+fn p1_19_all_pre_freeze_artifacts_preserve_draft_suffix_and_never_declare_frozen() {
+    let ws_root = workspace_root();
+    let mut files_to_check = vec![("README.md".to_string(), ws_root.join("README.md"))];
+    for entry in fs::read_dir(ws_root.join("docs")).expect("docs/ deve existir") {
+        let path = entry.expect("entrada válida").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            files_to_check.push((format!("docs/{name}"), path));
+        }
+    }
+
+    for (rel, path) in files_to_check {
+        let content = read_text(&path);
+        let first_line = content.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("# ") && first_line.contains("-draft"),
+            "violação P1-19/P0-16: título de {rel} deve preservar sufixo '-draft', encontrado: '{first_line}'"
+        );
+        assert!(
+            !content.contains("M1-A HOMOLOGATION MASTER MATRIX v1.0"),
+            "violação P1-19: {rel} não pode referenciar versão pré-freeze sem '-draft' (usar v1.3-draft)"
+        );
+        assert!(
+            !content.contains("**Status do Contrato:** `FROZEN`")
+                && !content.contains("| `FROZEN` |"),
+            "violação P1-19/P0-16: {rel} não pode declarar FROZEN em fase pré-freeze"
+        );
+    }
 }

@@ -2,8 +2,8 @@
 
 - **Documento:** `ARCHITECTURE.md`
 - **Versão:** `v0.2-draft`
-- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft`
-- **Status do Contrato:** `NOT_FROZEN`
+- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft` / `M1-A HOMOLOGATION MASTER MATRIX v1.3-draft`
+- **Status do Contrato:** `NOT_FROZEN` (`SPECIFICATION_REVIEWED`)
 - **Status da Implementação:** `NOT_IMPLEMENTED`
 - **Portões:** `POST_FREEZE_VECTOR_PENDING` | `RATTLE / AnTT NOT_RUN` | `M1-B / M5: CLOSED` | `EMPIRICAL AGI: NOT_DEMONSTRATED` | `Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION`
 

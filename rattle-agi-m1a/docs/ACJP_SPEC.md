@@ -2,8 +2,8 @@
 
 - **Documento:** `ACJP_SPEC.md`
 - **Versão:** `v2.4.0-draft`
-- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft`
-- **Status:** `NOT_FROZEN` | `NOT_IMPLEMENTED` | `POST_FREEZE_VECTOR_PENDING`
+- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft` / `M1-A HOMOLOGATION MASTER MATRIX v1.3-draft`
+- **Status:** `NOT_FROZEN` | `SPECIFICATION_REVIEWED` | `NOT_IMPLEMENTED` | `POST_FREEZE_VECTOR_PENDING`
 
 ---
 

@@ -2,8 +2,8 @@
 
 - **Documento:** `INVARIANTS.md`
 - **Versão:** `v2.4.0-draft`
-- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft` / `Architecture & Trust Boundary Contract v0.2-draft`
-- **Status:** `NOT_FROZEN` | `NOT_IMPLEMENTED` | `Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION`
+- **Especificação Pareada:** `M1-A BeliefState Core Contract v2.4.0-draft` / `Architecture & Trust Boundary Contract v0.2-draft` / `M1-A HOMOLOGATION MASTER MATRIX v1.3-draft`
+- **Status:** `NOT_FROZEN` | `SPECIFICATION_REVIEWED` | `NOT_IMPLEMENTED` | `Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION`
 
 ---
 
@@ -31,9 +31,9 @@
 | `M1A-I1` | **Fail-Closed Universal** | Qualquer violação de integridade, política, esquema ou I/O impede avanço de estado e aciona `HaltedFailClosed`. |
 | `M1A-I2` | **Monotonicidade Estrita de Sequência** | `LogSeq` e `anchor_seq` avançam estritamente em passo `+1` (`1..=N`) sem lacunas nem rollback. |
 | `M1A-I3` | **Determinismo Canônico de Digests** | Mesma entrada lógica produz exatamente os mesmos bytes ACJP e o mesmo SHA-256 com separação de domínio em qualquer plataforma. |
-| `M1A-I4` | **Atomicidade da Âncora** | A âncora em disco representa sempre um estado consistente completo (`temp -> fsync -> rename -> dir fsync`), nunca escrita parcial. |
+| `M1A-I4` | **Ponto de Linearização Único e Atomicidade da Âncora (`P0-14`)** | A âncora em disco representa sempre um estado consistente completo via ponto de linearização único (`write temp -> fsync(temp) -> rename(temp, commit.anchor) -> fsync(dir)`); `anchor_history.log` é estritamente materialização recuperável pós-linearização. |
 | `M1A-I5` | **Projeção Pura Determinística** | Reaplicar a mesma sequência de entradas `1..=N` a partir do estado inicial vazio produz o mesmo `BeliefState` e `state_root` bit a bit. |
-| `M1A-I6` | **Verificação Integral `1..=N` e `TrustedAnchorCursor`** | A recuperação verifica toda a cadeia `1..=N` antes de emitir `TrustedAnchorCursor` e valida qualquer checkpoint contra o estado recalculado. |
+| `M1A-I6` | **Verificação Integral `1..=N`, `TrustedAnchorCursor` e Não-Promoção de Órfãos (`P0-15`)** | A recuperação verifica toda a cadeia `1..=N` até `last_committed_seq`, distingue formalmente `last_committed_seq` de `last_valid_frame_seq` em `events.log`, proíbe promoção implícita de eventos órfãos (`EVENT_SYNCED` sem âncora) e valida qualquer checkpoint contra o estado recalculado. |
 | `M1A-I7` | **Fronteiras de Tamanho e Caminho** | Entradas acima dos tetos normativos ou caminhos contendo symlinks/`..` são rejeitados antes de qualquer mutação. |
 | `M1A-I8` | **Taxonomia de Erros sem Supressão** | Nenhum erro fatal é convertido silenciosamente em sucesso, valor padrão ou estado degradado. |
 
@@ -49,6 +49,9 @@
 | `M0-I4` | **Vinculação ao Hash de Log** | Cada entrada do log registra o `policy_root` sob o qual foi admitida. |
 | `M0-I5` | **Limites de Escopo M0** | Cotas de tamanho de payload e operações por transação definidas em `M0` são aplicadas antes do WAL. |
 | `M0-I6` | **Zero Bypass de Política** | Nenhuma rota de recuperação, checkpoint ou release pode contornar a verificação `M0`. |
+| `M0-I7` | **Independência de Quórum Autenticada via M0 (`P0-11`)** | Todo quórum de witnesses exige derivação autenticada de `M0` no epoch normativo cobrindo as 6 dimensões (identidade, organização, operador administrativo, infraestrutura, autoridade de emissão de chave, domínio de controle); ausência ou ambiguidade falha fechado. |
+| `M0-I8` | **Revogação via `anchor_authority_epoch` sem `sig.timestamp` (`P0-12`)** | A elegibilidade/revogação de witness é decidida exclusivamente via `anchor_authority_epoch` resolvido em `M0` histórico — nunca via `sig.timestamp` autodeclarado ou relógio local. |
+| `M0-I9` | **Não-Equivocação e Resolução Determinística de Fork (`P0-13`)** | Witness que assina duas âncoras conflitantes no mesmo `seq` incorre em `WitnessEquivocation`; múltiplas âncoras conflitantes admissíveis no mesmo `seq` acionam `HaltedFailClosed` (`ForkDetected`) sem desempate heurístico. |
 
 ---
 
@@ -77,3 +80,21 @@
 | `TX-I4` | **Ordem Estrita WAL -> Âncora** | O frame `Commit` no WAL com `fsync` precede obrigatoriamente a substituição atômica da âncora. |
 | `TX-I5` | **Irreversibilidade Pós-Commit** | Após `Commit` durável, a transação é imutável (`CannotReleaseCommittedTx`) e visível na recuperação. |
 | `TX-I6` | **Isolamento de Leitura Confirmada** | Leituras só enxergam o estado apontado por `TrustedAnchorCursor`, nunca transações `TxOpen` ou `TxPrepared`. |
+
+---
+
+## 6. Matriz Completa (`P0-16`, `P1-22`): `Invariante × Evento × Pré-condição × Transição × Pós-condição × Teste+ × Teste- × Falha × Recovery`
+
+| Invariante | Evento | Pré-condição | Transição | Pós-condição | Teste+ | Teste- | Falha | Recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ARC-01` | Verificação de manifesto/DAG | Workspace `rattle-agi-m1a/` com 9 crates | Ordenação topológica de Kahn sobre `Cargo.toml` | DAG fechado e acíclico comprovado (`9/9`) | `T-013` | `T-014` | Ciclo ou aresta fora do DAG | Corrigir `Cargo.toml` e reexecutar teste consumidor |
+| `ARC-03` | Projeção de `LogEntry` | `m1a-projection` `#![no_std]` zero I/O | `(BeliefState, LogEntry) -> Result<BeliefState, M1aError>` | `state_root` determinístico sem efeito colateral | `T-016`, `T-113` | `T-017`, `T-120` | Dependência de I/O ou relógio | Remover I/O e revalidar pureza |
+| `ARC-10` | Auditoria de portões (`P0-10`, `P0-16`) | Artefatos pré-freeze com sufixo `-draft` | Verificar `SPECIFICATION_REVIEWED` vs `VERIFIED` vs `INDEPENDENTLY_REPRODUCED` | Nenhum item `NOT_RUN` (`P0-2`, `P0-3`, `Portão 7`, `P0-CRYPTO-01`) marcado `VERIFIED` | `T-001`, `T-012` | `T-163` | Promoção prematura `VERIFIED`/`FROZEN` | Rebaixar para `SPECIFICATION_REVIEWED` / `NOT_FROZEN` |
+| `M0-I7` | Validação de quórum (`P0-11`) | `M0` histórico disponível no epoch normativo | Derivar 6 dimensões (identidade, organização, operador administrativo, infraestrutura, autoridade de emissão de chave, domínio de controle) | Quórum independente autenticado | `T-053`, `T-055` | `T-056`, `T-152` | Dimensão ausente, autodeclarada ou ambígua | Rejeição fail-closed (`PolicyViolation`) sem mutar disco |
+| `M0-I8` | Verificação de revogação (`P0-12`) | `anchor_authority_epoch` presente em `commit.anchor` | Resolver status de revogação no `M0` histórico da época | Assinatura aceita somente se não revogada no epoch | `T-054`, `T-059` | `T-062`, `T-152` | Uso de `sig.timestamp` ou witness revogado | Rejeição fail-closed (`PolicyViolation`) |
+| `M0-I9` | Admissão / recuperação de âncora (`P0-13`) | Conjunto de âncoras candidatas no mesmo `seq` | Detectar `WitnessEquivocation` e aplicar resolução determinística de fork | Única âncora válida ou `HaltedFailClosed` (`ForkDetected`) | `T-134` | `T-149`, `T-CRASH-09` | Duas âncoras válidas conflitantes no mesmo `seq` | `HaltedFailClosed` com evidência de equivocação |
+| `M1A-I4` | Commit atômico (`P0-14`) | `exclusive_write_lock` ativo + `events.log` gravado | `write temp -> fsync(temp) -> rename(temp, commit.anchor) -> fsync(dir)` -> materializar `anchor_history.log` | `commit.anchor` aponta atomicamente para `N` ou `N+1` | `T-074`, `T-076`, `T-CRASH-05` | `T-075`, `T-CRASH-04`, `T-CRASH-06` | Crash pré-`fsync(dir)` ou falha em `anchor_history.log` | Estado A (`N`, limpa `.tmp`) ou Estado B (`N+1` + `fsync(dir)` + reconstruir `anchor_history.log`) |
+| `M1A-I6` | Recuperação pós-crash (`P0-15`) | `commit.anchor` em `N` e `events.log` com frame `N+1` (`EVENT_SYNCED`) | Distinguir `last_committed_seq = N` vs `last_valid_frame_seq = N+1` | `TrustedAnchorCursor` emitido estritamente em `N`; órfão não promovido | `T-127`, `T-128`, `T-CRASH-02` | `T-130`, `T-132`, `T-CRASH-03` | Promoção implícita de órfão ou truncamento `< N` | Manter `last_committed_seq = N` (ou `HaltedFailClosed` se `< N`) |
+| `WAL-I4` | Emissão de `Release` | `used_release_ids` reconstruído na recuperação | Verificar ineditismo de `ReleaseId` e gravar frame + `fsync` | `ReleaseId` inserido em `used_release_ids` | `T-090` | `T-088`, `T-089`, `T-150` | Reuso de `ReleaseId` (`DuplicateReleaseId`) | Rejeitar sem gravar; em WAL corrompido -> `HaltedFailClosed` |
+| `WAL-I5` | Tentativa de `Release`/`Abort` pós-`Commit` | `tx_id` já possui `Commit` durável no WAL | Verificar `committed_tx_ids` antes de emitir frame | `Commit` preservado imutavelmente | `T-098` | `T-091`, `T-092`, `T-093`, `T-151` | Tentativa de liberar TX confirmada (`CannotReleaseCommittedTx`) | Rejeitar chamada; no WAL histórico -> `HaltedFailClosed` |
+| `TX-I1` | Abertura de transação | Store íntegro sem symlink (`ARC-07`) | Adquirir `exclusive_write_lock` | Apenas um escritor ativo | `T-067` | `T-065`, `T-066`, `T-156` | Contenção (`LockContention`) | Liberar lock em erro; segundo processo falha fechado |

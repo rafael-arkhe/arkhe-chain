@@ -2,14 +2,29 @@
 
 - **Documento:** `TEST_MATRIX.md`
 - **Versão:** `v2.4.0-draft`
-- **Matriz de Referência:** `M1-A HOMOLOGATION MASTER MATRIX v1.0`
-- **Status do Contrato:** `NOT_FROZEN`
+- **Matriz de Referência:** `M1-A HOMOLOGATION MASTER MATRIX v1.3-draft`
+- **Status do Contrato:** `NOT_FROZEN` (`SPECIFICATION_REVIEWED`)
 - **Status da Implementação de Domínio:** `NOT_IMPLEMENTED`
 - **Vetores Criptográficos:** `POST_FREEZE_VECTOR_PENDING`
 - **RATTLE / AnTT:** `RATTLE / AnTT NOT_RUN`
 - **Portões Subsequentes:** `M1-B / M5: CLOSED`
 - **Alegação Empírica:** `EMPIRICAL AGI: NOT_DEMONSTRATED`
 - **Reprodução Independente:** `Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION`
+
+---
+
+## 0. Disciplina de Status (`P0-10`) — Separação Obrigatória
+
+- `SPECIFICATION_REVIEWED`: revisão contratual/documental pré-freeze (sem execução).
+- `VERIFIED`: **exclusivo** para itens com evidência executável reproduzida; **nunca** atribuído quando `Execution Status = NOT_RUN`.
+- `INDEPENDENTLY_REPRODUCED`: reprodução externa independente (Portão 8.3).
+
+| Item / Portão | Execution Status | Status Normativo | Observação `P0-10` |
+| --- | --- | --- | --- |
+| `P0-2` | `NOT_RUN` | `SPECIFICATION_REVIEWED` | Proibido declarar `VERIFIED` enquanto `NOT_RUN` |
+| `P0-3` | `NOT_RUN` | `SPECIFICATION_REVIEWED` | Proibido declarar `VERIFIED` enquanto `NOT_RUN` |
+| `Portão 7` | `NOT_RUN` | `SPECIFICATION_REVIEWED` | Proibido declarar `VERIFIED` enquanto `NOT_RUN` |
+| `P0-CRYPTO-01` | `NOT_RUN` | `SPECIFICATION_REVIEWED` | Proibido declarar `VERIFIED` enquanto `NOT_RUN` |
 
 ---
 
@@ -183,3 +198,37 @@ Cada linha mapeia um identificador único (`T-001` até `T-164`, sem lacunas) pa
 | `T-162` | `ARC-10` | `m1a-log` | Relatório final omitir estado fechado de `M1-B / M5: CLOSED` ou `EMPIRICAL AGI: NOT_DEMONSTRATED` | Fase 6: NOT_IMPLEMENTED |
 | `T-163` | `ARC-10` | `m1a-log` | Artefato de homologação tentar autoassinar `Portão 8.3` sem reproduzibilidade externa | Fase 6: NOT_IMPLEMENTED |
 | `T-164` | `ARC-10` | `m1a-log` | Reprodução independente externa (`Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION`) falhar na verificação limpa | Fase 6: NOT_IMPLEMENTED |
+
+---
+
+## 2. Subsuíte de Injeção de Crash (`T-CRASH-01` a `T-CRASH-09`) Integrada ao Inventário `T-001..T-164` (`P0-14`, `P0-15`, `P0-16`, `P1-23`)
+
+Cada cenário `T-CRASH-01`..`T-CRASH-09` mapeia deterministicamente um ponto de falha de crash/energia no protocolo de commit e recuperação (`COMMIT_PROTOCOL.md`, `RECOVERY_PROTOCOL.md`) e vincula-se ao inventário `T-001..T-164`.
+
+| Crash ID | Vínculo `T-001..T-164` | Invariante | Ponto de Crash Injetado | Estado Esperado na Recuperação | Execution Status / Status Normativo |
+| --- | --- | --- | --- | --- | --- |
+| `T-CRASH-01` | `T-127`, `T-155` | `WAL-I3`, `TX-I3` | Crash após `WAL Prepare` + `fsync(wal)` antes de escrever em `events.log` | `Prepare` sem âncora é abortado; `last_committed_seq = N`; zero mutação em `BeliefState` | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-02` | `T-128`, `T-155` | `M1A-I6`, `P0-15` | Crash após `events.log` (`EVENT_SYNCED` para `N+1`) antes de `commit.anchor` | **Proibida promoção implícita de órfão (`P0-15`)**: `last_committed_seq = N`, `last_valid_frame_seq = N+1` não promovido | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-03` | `T-128`, `T-130` | `M1A-I6`, `P0-15` | Crash após `WAL Commit` + `events.log` (`EVENT_SYNCED`), antes de `rename(temp, commit.anchor)` | Sem ponto de linearização em `commit.anchor`, órfão `N+1` não é promovido implicitamente; `commit.anchor.tmp` é limpo | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-04` | `T-075`, `T-155` | `M1A-I4`, `P0-14` | Crash durante escrita ou antes de `fsync(commit.anchor.tmp)` | `commit.anchor` original (`N`) permanece intacto; `.tmp` parcial removido na recuperação | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-05` | `T-076`, `T-129`, `T-155` | `M1A-I4`, `P0-14` | Crash pré-`fsync(dir)` — **Estado A** (`rename(temp, commit.anchor)` não persistido pelo FS) | Recuperação remove `.tmp` + `fsync(dir)`, mantém `last_committed_seq = N` e não promove órfão em `events.log` | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-06` | `T-076`, `T-129`, `T-155` | `M1A-I4`, `P0-14` | Crash pré-`fsync(dir)` — **Estado B** (`rename(temp, commit.anchor)` persistido pelo FS) | Recuperação executa `fsync(dir)`, verifica `1..=N+1` + `M0`, e reconstrói `anchor_history.log` para `N+1` | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-07` | `T-135`, `T-155` | `M1A-I4`, `P1-20` | Crash após `fsync(dir)` durante atualização de `anchor_history.log` (cauda rasgada ou atrasada) | `commit.anchor` (`N+1`) é autoritativo; `anchor_history.log` é reconstruído deterministicamente pós-linearização | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-08` | `T-135`, `T-158` | `M1A-I6` | Crashes repetidos durante a própria rotina de recuperação (idempotência multi-crash) | Convergência bit a bit para o mesmo `TrustedAnchorCursor`, `last_committed_seq` e `state_root` | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+| `T-CRASH-09` | `T-134`, `T-149` | `M0-I9`, `P0-13` | Detecção pós-crash de âncoras conflitantes válidas no mesmo `seq` ou `WitnessEquivocation` em `anchor_history.log`/`commit.anchor` | Transição determinística fail-closed para `HaltedFailClosed` (`ForkDetected`) sem desempate heurístico | `NOT_RUN` / `SPECIFICATION_REVIEWED` |
+
+---
+
+## 3. Matriz Completa (`P0-16`, `P1-22`): `Invariante × Evento × Pré-condição × Transição × Pós-condição × Teste+ × Teste- × Falha × Recovery`
+
+| Invariante | Evento | Pré-condição | Transição | Pós-condição | Teste+ | Teste- | Falha | Recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ARC-01` | Verificação de DAG fechado | 9 crates em `rattle-agi-m1a/Cargo.toml` | Ordenação topológica de Kahn | Grafo acíclico fechado (`9/9`) | `T-013` | `T-014` | Ciclo ou aresta proibida | Corrigir dependências no manifesto |
+| `ARC-03` | Projeção pura de crenças | `m1a-projection` `#![no_std]` zero I/O | `(BeliefState, LogEntry) -> Result<BeliefState, M1aError>` | Novo `state_root` determinístico sem I/O | `T-016`, `T-113` | `T-017`, `T-120` | I/O ou relógio em `m1a-projection` | Remover dependência de I/O |
+| `ARC-10` | Checagem de disciplina de status (`P0-10`) | Artefatos pré-freeze com `-draft` | Verificar `SPECIFICATION_REVIEWED` vs `VERIFIED` vs `INDEPENDENTLY_REPRODUCED` | Zero itens `NOT_RUN` marcados `VERIFIED` | `T-001`, `T-012` | `T-163` | `P0-2`/`P0-3`/`Portão 7`/`P0-CRYPTO-01` marcado `VERIFIED` com `NOT_RUN` | Reverter para `SPECIFICATION_REVIEWED` |
+| `M0-I7` | Verificação de independência de quórum (`P0-11`) | Snapshot `M0` autenticado no epoch normativo | Validar 6 dimensões (identidade, organização, operador administrativo, infraestrutura, autoridade de emissão de chave, domínio de controle) | Quórum autenticado sem ambiguidade | `T-053`, `T-055` | `T-056`, `T-152` | Dimensão ausente ou ambígua | Rejeição fail-closed (`PolicyViolation`) |
+| `M0-I8` | Verificação de revogação (`P0-12`) | `anchor_authority_epoch` presente em `commit.anchor` | Resolver revogação via `M0` histórico (sem `sig.timestamp`) | Assinatura válida apenas para witness não revogado na época | `T-054`, `T-059` | `T-062`, `T-152` | Revogação via `sig.timestamp` ou witness revogado | Rejeição fail-closed (`PolicyViolation`) |
+| `M0-I9` | Resolução de não-equivocação e fork (`P0-13`) | Âncoras candidatas no mesmo `seq` | Verificar `WitnessEquivocation` + validação `M0` + `1..=N` | Única âncora válida ou `HaltedFailClosed` (`ForkDetected`) | `T-134` | `T-149`, `T-CRASH-09` | Equivocação ou duas âncoras válidas no mesmo `seq` | `HaltedFailClosed` com evidência auditável |
+| `M1A-I4` | Linearização de commit (`P0-14`) | `exclusive_write_lock` + `events.log` gravado | `write temp -> fsync(temp) -> rename(temp, commit.anchor) -> fsync(dir)` + materializar `anchor_history.log` | Âncora atômica em `N` ou `N+1` | `T-074`, `T-076`, `T-CRASH-05`, `T-CRASH-06` | `T-075`, `T-CRASH-04`, `T-CRASH-07` | Crash pré-`fsync(dir)` ou `anchor_history.log` atrasado | Estado A (`N`, limpa `.tmp`) ou Estado B (`N+1` + `fsync(dir)` + reconstruir `anchor_history.log`) |
+| `M1A-I6` | Recuperação com evento órfão (`P0-15`) | `commit.anchor` em `N` e `events.log` com `N+1` (`EVENT_SYNCED`) | Separar `last_committed_seq = N` de `last_valid_frame_seq = N+1` | Órfão não promovido; `TrustedAnchorCursor` em `N` | `T-127`, `T-128`, `T-CRASH-02` | `T-130`, `T-132`, `T-CRASH-03` | Promoção implícita de órfão ou log `< N` | Permanecer em `N` (ou `HaltedFailClosed` se truncado `< N`) |
+| `WAL-I5` | Proteção `CannotReleaseCommittedTx` | `tx_id` confirmado no WAL | Bloquear `Release`/`Abort` sobre `tx_id` comprometido | Estado comprometido preservado | `T-098` | `T-091`, `T-092`, `T-093`, `T-151` | Tentativa de liberar TX confirmada | Retornar `CannotReleaseCommittedTx`; no WAL -> `HaltedFailClosed` |
