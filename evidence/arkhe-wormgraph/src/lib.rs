@@ -241,6 +241,26 @@ impl EvidenceReader for WormGraph {
     async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
         Ok(self.records.read().await.get(&record_hash).cloned())
     }
+
+    async fn get_batch(
+        &self,
+        hashes: &[Digest32],
+    ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let records = self.records.read().await;
+        let mut results = HashMap::with_capacity(hashes.len());
+        for &hash in hashes {
+            if results.contains_key(&hash) {
+                continue;
+            }
+            if let Some(envelope) = records.get(&hash) {
+                results.insert(hash, envelope.clone());
+            }
+        }
+        Ok(results)
+    }
 }
 
 #[async_trait]
@@ -566,5 +586,38 @@ mod tests {
             assert_eq!(after_peaks, prospective.peaks);
             prev_hash = Some(id);
         }
+    }
+
+    #[tokio::test]
+    async fn get_batch_deduplicates_and_returns_only_present_records() {
+        let graph = WormGraph::new();
+        assert!(graph.get_batch(&[]).await.unwrap().is_empty());
+
+        let env_a = WormGraph::build_canonical_envelope(
+            "BatchTest",
+            Digest32([1; 32]),
+            Digest32([11; 32]),
+            None,
+            vec![],
+        );
+        let env_b = WormGraph::build_canonical_envelope(
+            "BatchTest",
+            Digest32([2; 32]),
+            Digest32([22; 32]),
+            None,
+            vec![env_a.record_hash],
+        );
+        let hash_a = graph.append_verified(env_a.clone()).await.unwrap();
+        let hash_b = graph.append_verified(env_b.clone()).await.unwrap();
+        let missing = Digest32([99; 32]);
+
+        let fetched = graph
+            .get_batch(&[hash_a, hash_b, hash_a, missing, hash_b])
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched.get(&hash_a), Some(&env_a));
+        assert_eq!(fetched.get(&hash_b), Some(&env_b));
+        assert!(!fetched.contains_key(&missing));
     }
 }

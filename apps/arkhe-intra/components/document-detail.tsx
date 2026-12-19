@@ -330,7 +330,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               </div>
 
               {revisionDiff.titleChanged || revisionDiff.departmentChanged ? (
-                <div className="revision-diff-meta" aria-label="Alterações de metadados">
+                <div className="revision-diff-meta" role="group" aria-label="Alterações de metadados">
                   {revisionDiff.titleChanged ? (
                     <div className="revision-diff-meta-group">
                       <span className="revision-diff-meta-label">Título</span>
@@ -860,6 +860,7 @@ function InlineDraftEditor({
   const [hydrated, setHydrated] = useState(false);
   const [recoveredDraft, setRecoveredDraft] = useState<LocalDocumentDraft | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   const dirty = isDraftDirty({ title, department, body }, serverBaseline);
 
@@ -917,6 +918,7 @@ function InlineDraftEditor({
     setBody(doc.body);
     setRecoveredDraft(null);
     setLastSavedAt(null);
+    titleInputRef.current?.focus();
   }
 
   const savedTimeLabel = lastSavedAt ? formatDraftSavedTime(lastSavedAt) : '';
@@ -968,6 +970,7 @@ function InlineDraftEditor({
         <label>
           Título
           <input
+            ref={titleInputRef}
             name="title"
             value={title}
             onChange={event => setTitle(event.target.value)}
@@ -999,7 +1002,7 @@ function InlineDraftEditor({
             disabled={busy}
           />
           <span className="field-help">
-            <span>
+            <span role="status" aria-live="polite">
               {savedTimeLabel
                 ? `Texto simples · Rascunho salvo localmente às ${savedTimeLabel}`
                 : 'Texto simples · alterações locais salvas automaticamente'}

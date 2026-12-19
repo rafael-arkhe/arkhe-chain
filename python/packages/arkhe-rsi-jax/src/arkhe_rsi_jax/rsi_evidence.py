@@ -47,12 +47,40 @@ EXTENSIONS_SCHEMA_VERSION = "rsi_extensions.v1"
 EXTENSIONS_TAG_NAME = "ext_digest"
 EXTENSIONS_ALLOWED_KEYS = frozenset(
     {
+        "acal_calibration",
         "alignment_metrics",
         "coupled_trajectory",
         "neural_abstraction_certificate",
         "schema_version",
     }
 )
+ACAL_CALIBRATION_KEYS_ORDERED = (
+    "ablation_delta_e6",
+    "brier_ppm",
+    "ece_bps",
+    "provenance",
+    "seed_count",
+    "tau_status",
+)
+ACAL_ALLOWED_PROVENANCES = frozenset(
+    {
+        "hardware_attested",
+        "in_memory_simulation",
+    }
+)
+ACAL_ALLOWED_TAU_LABELS = frozenset(
+    {
+        "CONFIRMADO",
+        "DERIVADO",
+        "HIPÓTESE",
+        "NÃO ENCONTRADO",
+        "REPORTADO",
+    }
+)
+ACAL_IN_MEMORY_ALLOWED_TAU_LABELS = frozenset({"DERIVADO", "HIPÓTESE"})
+ACAL_PROMOTION_MIN_SEEDS = 20
+DEFAULT_MAX_ECE_REGRESSION_BPS = 500
+DEFAULT_MAX_ECE_BPS = 5_000
 EVAL_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 EVAL_RECEIPT_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 PROVENANCE_SCHEMA_VERSION = "arkhe.rsi.provenance.v1"
@@ -433,6 +461,298 @@ class AlignmentMetrics:
             "preference_consistency_e6": int(self.preference_consistency_e6),
             "safety_score_e6": int(self.safety_score_e6),
         }
+
+
+def compute_ece_brier_fixed_point(
+    predicted_bps: Sequence[int],
+    observed: Sequence[bool | int],
+) -> tuple[int, int]:
+    """Calcula ECE (bps) e Brier score (ppm) em aritmética inteira determinística.
+
+    Paridade exata com ``cognition/arkhe-metacognition/src/self_model.rs``:
+    - 10 bins de largura 1000 bps (``min(p // 1000, 9)``);
+    - ``ece_bps = sum(|sums[i] - successes[i] * 10_000|) // n``;
+    - ``brier_ppm = sum((p - y_bps)^2) // (n * 100)``.
+    """
+    n = len(predicted_bps)
+    if n == 0 or n != len(observed):
+        raise SchemaValidationError(
+            "predicted_bps e observed devem ser sequências não vazias de mesmo comprimento",
+            reason="invalid_acal_calibration_samples",
+        )
+    counts = [0] * 10
+    successes = [0] * 10
+    sums = [0] * 10
+    squared_error = 0
+    for idx, (pred, obs) in enumerate(zip(predicted_bps, observed)):
+        if not _is_strict_int(pred) or not (0 <= pred <= 10_000):
+            raise SchemaValidationError(
+                f"predicted_bps[{idx}] inválido (esperado inteiro em [0, 10000]): {pred!r}",
+                reason="invalid_predicted_bps",
+            )
+        if isinstance(obs, bool):
+            obs_int = 1 if obs else 0
+        elif _is_strict_int(obs) and obs in (0, 1):
+            obs_int = int(obs)
+        else:
+            raise SchemaValidationError(
+                f"observed[{idx}] inválido (esperado bool ou 0/1): {obs!r}",
+                reason="invalid_observed_outcome",
+            )
+        bin_idx = min(pred // 1000, 9)
+        counts[bin_idx] += 1
+        successes[bin_idx] += obs_int
+        sums[bin_idx] += pred
+        err = pred - (10_000 if obs_int else 0)
+        squared_error += err * err
+
+    gap = sum(abs(sums[i] - successes[i] * 10_000) for i in range(10))
+    ece_bps = gap // n
+    brier_ppm = squared_error // (n * 100)
+    return int(ece_bps), int(brier_ppm)
+
+
+@dataclass(frozen=True)
+class AcalCalibrationMetrics:
+    """Contrato determinístico em ponto fixo para calibração metacognitiva e ablação ACAL.
+
+    Alinhado à disciplina epistemológica ``τ`` de
+    ``cognition/arkhe-cognition-bridge/src/acal.rs``:
+    ``provenance == "in_memory_simulation"`` permite somente ``DERIVADO`` ou ``HIPÓTESE``.
+    """
+
+    ece_bps: int
+    brier_ppm: int
+    ablation_delta_e6: int
+    seed_count: int
+    provenance: str = "in_memory_simulation"
+    tau_status: str = "DERIVADO"
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> AcalCalibrationMetrics:
+        if not isinstance(raw, Mapping):
+            raise SchemaValidationError(
+                "acal_calibration deve ser um objeto JSON",
+                reason="invalid_acal_calibration",
+            )
+        if tuple(sorted(raw.keys())) != ACAL_CALIBRATION_KEYS_ORDERED:
+            raise SchemaValidationError(
+                f"Chaves de acal_calibration incompatíveis: esperado "
+                f"{ACAL_CALIBRATION_KEYS_ORDERED}, obtido {tuple(sorted(raw.keys()))}",
+                reason="invalid_acal_calibration_keys",
+            )
+        metrics = cls(
+            ece_bps=raw["ece_bps"],
+            brier_ppm=raw["brier_ppm"],
+            ablation_delta_e6=raw["ablation_delta_e6"],
+            seed_count=raw["seed_count"],
+            provenance=raw["provenance"],
+            tau_status=raw["tau_status"],
+        )
+        metrics.validate()
+        return metrics
+
+    @classmethod
+    def coerce(
+        cls,
+        value: AcalCalibrationMetrics | Mapping[str, Any],
+    ) -> AcalCalibrationMetrics:
+        if isinstance(value, cls):
+            value.validate()
+            return value
+        if isinstance(value, Mapping):
+            return cls.from_mapping(value)
+        raise SchemaValidationError(
+            f"Tipo não suportado para acal_calibration: {type(value)!r}",
+            reason="invalid_acal_calibration",
+        )
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.ece_bps) or not (0 <= self.ece_bps <= 10_000):
+            raise SchemaValidationError(
+                f"ece_bps inválido (esperado inteiro em [0, 10000]): {self.ece_bps!r}",
+                reason="invalid_acal_ece_bps",
+            )
+        if not _is_strict_int(self.brier_ppm) or not (0 <= self.brier_ppm <= 1_000_000):
+            raise SchemaValidationError(
+                f"brier_ppm inválido (esperado inteiro em [0, 1000000]): {self.brier_ppm!r}",
+                reason="invalid_acal_brier_ppm",
+            )
+        if not _is_strict_int(self.ablation_delta_e6) or not (
+            I64_MIN <= self.ablation_delta_e6 <= I64_MAX
+        ):
+            raise SchemaValidationError(
+                f"ablation_delta_e6 inválido (esperado i64): {self.ablation_delta_e6!r}",
+                reason="invalid_acal_ablation_delta_e6",
+            )
+        if not _is_strict_int(self.seed_count) or not (1 <= self.seed_count <= U64_MAX):
+            raise SchemaValidationError(
+                f"seed_count inválido (esperado inteiro >= 1): {self.seed_count!r}",
+                reason="invalid_acal_seed_count",
+            )
+        if not isinstance(self.provenance, str) or self.provenance not in ACAL_ALLOWED_PROVENANCES:
+            raise SchemaValidationError(
+                f"provenance ACAL inválida: {self.provenance!r}",
+                reason="invalid_acal_provenance",
+            )
+        if not isinstance(self.tau_status, str) or self.tau_status not in ACAL_ALLOWED_TAU_LABELS:
+            raise SchemaValidationError(
+                f"tau_status ACAL inválido: {self.tau_status!r}",
+                reason="invalid_acal_tau_status",
+            )
+        if (
+            self.provenance == "in_memory_simulation"
+            and self.tau_status not in ACAL_IN_MEMORY_ALLOWED_TAU_LABELS
+        ):
+            raise SchemaValidationError(
+                f"Proveniência 'in_memory_simulation' proíbe tau_status={self.tau_status!r} "
+                f"(permitido apenas DERIVADO ou HIPÓTESE)",
+                reason="invalid_provenance_tau",
+            )
+
+    def to_dict(self) -> dict[str, int | str]:
+        self.validate()
+        return {
+            "ablation_delta_e6": int(self.ablation_delta_e6),
+            "brier_ppm": int(self.brier_ppm),
+            "ece_bps": int(self.ece_bps),
+            "provenance": str(self.provenance),
+            "seed_count": int(self.seed_count),
+            "tau_status": str(self.tau_status),
+        }
+
+
+@dataclass(frozen=True)
+class AcalCalibrationGatePolicy:
+    """Política fail-closed do gate de calibração e ablação ACAL."""
+
+    max_ece_regression_bps: int = DEFAULT_MAX_ECE_REGRESSION_BPS
+    max_ece_bps: int = DEFAULT_MAX_ECE_BPS
+    min_seed_count: int = 1
+    min_ablation_delta_e6: int | None = None
+
+    def validate(self) -> None:
+        if not _is_strict_int(self.max_ece_regression_bps) or not (
+            0 <= self.max_ece_regression_bps <= 10_000
+        ):
+            raise SchemaValidationError(
+                f"max_ece_regression_bps inválido: {self.max_ece_regression_bps!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if not _is_strict_int(self.max_ece_bps) or not (0 <= self.max_ece_bps <= 10_000):
+            raise SchemaValidationError(
+                f"max_ece_bps inválido: {self.max_ece_bps!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if not _is_strict_int(self.min_seed_count) or self.min_seed_count < 1:
+            raise SchemaValidationError(
+                f"min_seed_count inválido: {self.min_seed_count!r}",
+                reason="invalid_acal_gate_policy",
+            )
+        if self.min_ablation_delta_e6 is not None and (
+            not _is_strict_int(self.min_ablation_delta_e6)
+            or not (I64_MIN <= self.min_ablation_delta_e6 <= I64_MAX)
+        ):
+            raise SchemaValidationError(
+                f"min_ablation_delta_e6 inválido: {self.min_ablation_delta_e6!r}",
+                reason="invalid_acal_gate_policy",
+            )
+
+
+@dataclass(frozen=True)
+class AcalCalibrationGateVerdict:
+    """Veredito estruturado e fail-closed da avaliação do gate ACAL."""
+
+    accepted: bool
+    aborted: bool
+    reason: str | None
+    ece_delta_bps: int
+    brier_delta_ppm: int
+    baseline_ece_bps: int
+    candidate_ece_bps: int
+    max_ece_regression_bps: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "aborted": bool(self.aborted),
+            "accepted": bool(self.accepted),
+            "baseline_ece_bps": int(self.baseline_ece_bps),
+            "brier_delta_ppm": int(self.brier_delta_ppm),
+            "candidate_ece_bps": int(self.candidate_ece_bps),
+            "ece_delta_bps": int(self.ece_delta_bps),
+            "max_ece_regression_bps": int(self.max_ece_regression_bps),
+            "reason": self.reason,
+        }
+
+
+def evaluate_acal_calibration_gate(
+    baseline: AcalCalibrationMetrics | Mapping[str, Any],
+    candidate: AcalCalibrationMetrics | Mapping[str, Any],
+    *,
+    policy: AcalCalibrationGatePolicy | None = None,
+    max_ece_regression_bps: int | None = None,
+    max_ece_bps: int | None = None,
+    min_seed_count: int | None = None,
+    min_ablation_delta_e6: int | None = None,
+) -> AcalCalibrationGateVerdict:
+    """Avalia o gate fail-closed de calibração metacognitiva e ablação ACAL.
+
+    Rejeita (``accepted=False``, ``aborted=True``) sempre que:
+    - ``candidate.seed_count < min_seed_count``;
+    - ``candidate.ece_bps > baseline.ece_bps + max_ece_regression_bps``;
+    - ``candidate.ece_bps > max_ece_bps``;
+    - ``min_ablation_delta_e6`` for definido e ``candidate.ablation_delta_e6 < min_ablation_delta_e6``.
+
+    Também falha fechado com ``SchemaValidationError`` se ``baseline`` ou ``candidate``
+    violarem o esquema ou a disciplina epistemológica ``τ``.
+    """
+    base_metrics = AcalCalibrationMetrics.coerce(baseline)
+    cand_metrics = AcalCalibrationMetrics.coerce(candidate)
+
+    base_policy = policy if policy is not None else AcalCalibrationGatePolicy()
+    eff_policy = AcalCalibrationGatePolicy(
+        max_ece_regression_bps=(
+            base_policy.max_ece_regression_bps
+            if max_ece_regression_bps is None
+            else max_ece_regression_bps
+        ),
+        max_ece_bps=base_policy.max_ece_bps if max_ece_bps is None else max_ece_bps,
+        min_seed_count=(base_policy.min_seed_count if min_seed_count is None else min_seed_count),
+        min_ablation_delta_e6=(
+            base_policy.min_ablation_delta_e6
+            if min_ablation_delta_e6 is None
+            else min_ablation_delta_e6
+        ),
+    )
+    eff_policy.validate()
+
+    ece_delta = cand_metrics.ece_bps - base_metrics.ece_bps
+    brier_delta = cand_metrics.brier_ppm - base_metrics.brier_ppm
+
+    reason: str | None = None
+    if cand_metrics.seed_count < eff_policy.min_seed_count:
+        reason = "acal_insufficient_seeds"
+    elif cand_metrics.ece_bps > base_metrics.ece_bps + eff_policy.max_ece_regression_bps:
+        reason = "acal_ece_regression_exceeded"
+    elif cand_metrics.ece_bps > eff_policy.max_ece_bps:
+        reason = "acal_ece_ceiling_exceeded"
+    elif (
+        eff_policy.min_ablation_delta_e6 is not None
+        and cand_metrics.ablation_delta_e6 < eff_policy.min_ablation_delta_e6
+    ):
+        reason = "acal_ablation_sensitivity_insufficient"
+
+    rejected = reason is not None
+    return AcalCalibrationGateVerdict(
+        accepted=not rejected,
+        aborted=rejected,
+        reason=reason,
+        ece_delta_bps=ece_delta,
+        brier_delta_ppm=brier_delta,
+        baseline_ece_bps=base_metrics.ece_bps,
+        candidate_ece_bps=cand_metrics.ece_bps,
+        max_ece_regression_bps=eff_policy.max_ece_regression_bps,
+    )
 
 
 def _validate_trajectory_step_list(
@@ -2974,17 +3294,20 @@ def compute_envelope_digest(bundle: Mapping[str, Any]) -> str:
 
 def build_extensions_attachment(
     *,
+    acal_calibration: AcalCalibrationMetrics | Mapping[str, Any] | None = None,
     alignment_metrics: AlignmentMetrics | Mapping[str, Any] | None = None,
     coupled_trajectory: CoupledTrajectoryRecord | Mapping[str, Any] | None = None,
     neural_abstraction_certificate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Constrói um anexo canônico ``rsi_extensions.v1`` separado do núcleo v2.
 
-    Encapsula telemetria de alinhamento, trajetória acoplada e certificado neural
+    Encapsula telemetria ACAL, alinhamento, trajetória acoplada e certificado neural
     fora de ``RsiEvidenceBundle``/``SignedRsiEvidenceEnvelope`` para ancoragem por
     digest BLAKE3 na tag ``ext_digest`` de ``nostr_event.tags``.
     """
     attachment: dict[str, Any] = {"schema_version": EXTENSIONS_SCHEMA_VERSION}
+    if acal_calibration is not None:
+        attachment["acal_calibration"] = AcalCalibrationMetrics.coerce(acal_calibration).to_dict()
     if alignment_metrics is not None:
         attachment["alignment_metrics"] = AlignmentMetrics.coerce(alignment_metrics).to_dict()
     if coupled_trajectory is not None:
@@ -3048,6 +3371,7 @@ def validate_extensions_attachment(
     *,
     bundle: Mapping[str, Any] | None = None,
     expected_digest: str | None = None,
+    require_acal_calibration: bool = False,
     require_neural_certificate: bool = False,
     require_lean_kernel: bool = False,
 ) -> str:
@@ -3070,6 +3394,13 @@ def validate_extensions_attachment(
         raise SchemaValidationError(
             f"schema_version de anexo não suportado: {extensions.get('schema_version')!r}",
             reason="unsupported_extensions_schema_version",
+        )
+    if "acal_calibration" in extensions:
+        AcalCalibrationMetrics.from_mapping(extensions["acal_calibration"])
+    elif require_acal_calibration:
+        raise SchemaValidationError(
+            "Anexo rsi_extensions.v1 não contém acal_calibration obrigatório",
+            reason="missing_acal_calibration",
         )
     if "alignment_metrics" in extensions:
         AlignmentMetrics.from_mapping(extensions["alignment_metrics"])

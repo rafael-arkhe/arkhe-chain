@@ -77,16 +77,6 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "postgres_concurrent_enqueue_and_work_status_e2e",
     ): "Requires dedicated PostgreSQL async dispatch harness; tracked for ci.yml postgres job wiring",
     (
-        "arkhe-spdx-prover",
-        "lib",
-        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
-    ): "Full RISC Zero STARK proof generation in arkhe-spdx-prover is compute-intensive; not a PostgreSQL integration test",
-    (
-        "arkhe-verify-core",
-        "lib",
-        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
-    ): "Full RISC Zero STARK proof generation is compute-intensive; not a PostgreSQL integration test",
-    (
         "omninode-service",
         "lib",
         "bench_concurrent_route_inference_and_chain_status",

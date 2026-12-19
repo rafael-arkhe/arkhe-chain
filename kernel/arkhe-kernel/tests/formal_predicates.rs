@@ -346,6 +346,7 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
     let gov_key = SigningKey::from_bytes(&[51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[52u8; 32]);
     let registry = governance_signed_registry(&gov_key);
+    let image_id = spdx_zk::guest_image_id();
     let spec = LicensePolicy {
         version: 1,
         obligations: registry.obligations.clone(),
@@ -354,7 +355,7 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         trusted_sbom_issuers: BTreeMap::new(),
         sbom_issuer_threshold: 1,
         zk_config: Some(ZkLicenseConfig {
-            pinned_image_id: spdx_zk::guest_image_id(),
+            pinned_image_id: image_id,
             sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
             governance_public_key: gov_key.verifying_key().to_bytes(),
             policy_registry_digest: registry.digest(),
@@ -459,7 +460,7 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
 #[tokio::test]
 async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_unpinned_image() {
     let (i, w, p, s) = zk_license_fixture("MIT AND BSD-2-Clause");
-    // Proof payload discloses no raw SBOM or artifact bytes.
+    // O payload empacotado não expõe bytes brutos de SBOM nem do artefato.
     let Some(ProofCarryingOutput::License(lp)) = &s.proof else {
         unreachable!()
     };
@@ -467,7 +468,7 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     assert!(lp.zk_receipt.is_some());
     assert!(allowed(&i, &w, &p, &s).await);
 
-    // Tampered public inputs are rejected (reusing the real STARK fixture).
+    // Entradas públicas adulteradas são rejeitadas.
     let mut tampered_s = s.clone();
     let Some(ProofCarryingOutput::License(lp)) = &mut tampered_s.proof else {
         unreachable!()
@@ -480,7 +481,7 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
         .0[0] ^= 1;
     assert!(!allowed(&i, &w, &p, &tampered_s).await);
 
-    // Unpinned guest image ID is rejected.
+    // `pinned_image_id` divergente é rejeitado.
     let mut unpinned_p = p.clone();
     let FormalPredicate::License(spec) = &mut unpinned_p.spec else {
         unreachable!()
@@ -488,13 +489,25 @@ async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_u
     spec.zk_config.as_mut().unwrap().pinned_image_id[0] ^= 1;
     assert!(!allowed(&i, &w, &unpinned_p, &s).await);
 
-    // Tampered seal bytes are rejected.
+    // Selo STARK adulterado é rejeitado em modo fail-closed.
     let mut bad_seal_s = s.clone();
     let Some(ProofCarryingOutput::License(lp)) = &mut bad_seal_s.proof else {
         unreachable!()
     };
     lp.zk_receipt.as_mut().unwrap().seal_bytes[0] ^= 0xFF;
     assert!(!allowed(&i, &w, &p, &bad_seal_s).await);
+
+    // Anexar entrada bruta em modo ZK é rejeitado.
+    let mut leaky_s = s.clone();
+    let Some(ProofCarryingOutput::License(lp)) = &mut leaky_s.proof else {
+        unreachable!()
+    };
+    lp.input = Some(LicenseInput {
+        spdx_json: "{}".into(),
+        artifact: b"raw".to_vec(),
+        sbom_signatures: vec![],
+    });
+    assert!(!allowed(&i, &w, &p, &leaky_s).await);
 }
 
 fn sign_ap2_jws(

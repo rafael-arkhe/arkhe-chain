@@ -6,6 +6,7 @@ import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /// @notice Minimal Circle CCTP TokenMessenger interface for USDC burn-and-mint transfers (V1 + V2 hooks).
 interface ITokenMessenger {
@@ -38,6 +39,10 @@ interface IMessageTransmitter {
     function receiveMessage(bytes calldata message, bytes calldata attestation) external returns (bool success);
 
     function usedNonces(bytes32 sourceAndNonce) external view returns (uint256);
+
+    function signatureThreshold() external view returns (uint256);
+
+    function isEnabledAttester(address attester) external view returns (bool);
 }
 
 /// @title ArkheRoyaltyGateway (Circle CCTP)
@@ -112,6 +117,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     mapping(bytes32 => SettlementRecord) public settlements;
 
     mapping(bytes32 => bool) public processedReceipts;
+    mapping(bytes32 => bool) public processedNonces;
     mapping(bytes32 => InboundReceipt) public inboundReceipts;
 
     error ZeroAddress();
@@ -124,10 +130,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error DuplicateClientNonce(address payer, bytes32 clientNonce);
     error SettlementAlreadyProcessed(bytes32 settlementId);
     error ReceiptAlreadyProcessed(bytes32 receiptId);
+    error NonceAlreadyProcessed(bytes32 sourceAndNonce);
     error InvalidSplitsLength(uint256 length);
     error InvalidSplitRecipient(uint256 index);
     error InvalidSplitBps(uint256 totalBps);
     error CctpMessageReceiveFailed();
+    error InvalidCctpAttestation(string reason);
     error InvalidCctpMessage(string reason);
     error CctpSourceDomainMismatch(uint32 expected, uint32 actual);
     error CctpNonceMismatch(bytes32 expected, bytes32 actual);
@@ -281,19 +289,25 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
 
+        bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
         receiptId = computeReceiptId(workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash);
         if (processedReceipts[receiptId]) {
             revert ReceiptAlreadyProcessed(receiptId);
         }
+        if (processedNonces[sourceAndNonce]) {
+            revert NonceAlreadyProcessed(sourceAndNonce);
+        }
 
         processedReceipts[receiptId] = true;
+        processedNonces[sourceAndNonce] = true;
 
-        // If a permissionless third party already delivered this CCTP V2 message on-chain,
-        // skip receiveMessage and record the verified inbound receipt idempotently.
-        bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
         if (messageTransmitter.usedNonces(sourceAndNonce) == 0) {
             bool ok = messageTransmitter.receiveMessage(cctpMessage, attestation);
             if (!ok) revert CctpMessageReceiveFailed();
+        } else {
+            // Even if a permissionless third party already delivered this CCTP V2 message on-chain,
+            // never skip cryptographic verification of Circle's attestation quorum over cctpMessage.
+            _verifyCircleAttestation(cctpMessage, attestation);
         }
 
         inboundReceipts[receiptId] = InboundReceipt({
@@ -372,6 +386,38 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         }
         if (hookWorkId != expectedWorkId || hookProvenanceHash != expectedProvenanceHash) {
             revert CctpProvenanceMismatch(expectedWorkId, hookWorkId, expectedProvenanceHash, hookProvenanceHash);
+        }
+    }
+
+    function _verifyCircleAttestation(bytes calldata cctpMessage, bytes calldata attestation) internal view {
+        uint256 threshold = messageTransmitter.signatureThreshold();
+        if (threshold == 0) {
+            revert InvalidCctpAttestation("signature threshold is zero");
+        }
+        if (attestation.length != threshold * 65) {
+            revert InvalidCctpAttestation("invalid attestation length");
+        }
+
+        bytes32 digest = keccak256(cctpMessage);
+        address latestAttester = address(0);
+
+        for (uint256 i = 0; i < threshold; ++i) {
+            uint256 offset = i * 65;
+            bytes32 r = bytes32(attestation[offset:offset + 32]);
+            bytes32 s = bytes32(attestation[offset + 32:offset + 64]);
+            uint8 v = uint8(attestation[offset + 64]);
+
+            (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, v, r, s);
+            if (err != ECDSA.RecoverError.NoError || recovered == address(0)) {
+                revert InvalidCctpAttestation("invalid attestation signature");
+            }
+            if (recovered <= latestAttester) {
+                revert InvalidCctpAttestation("attesters not strictly increasing");
+            }
+            if (!messageTransmitter.isEnabledAttester(recovered)) {
+                revert InvalidCctpAttestation("signer is not an enabled attester");
+            }
+            latestAttester = recovered;
         }
     }
 
