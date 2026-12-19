@@ -628,11 +628,14 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
                 hex::decode(attestation_digest.trim())
                     .unwrap_or_else(|_| attestation_digest.as_bytes().to_vec())
             }
-            AcalProvenance::InMemorySimulation => Vec::new(),
+            AcalProvenance::InMemorySimulation | AcalProvenance::RuntimeHttpObserved => Vec::new(),
         };
-        let calibration_error_e6 =
-            u64::from(report.actual_focus_share_bps.abs_diff(report.reported_focus_share_bps))
-                .saturating_mul(100);
+        let calibration_error_e6 = u64::from(
+            report
+                .actual_focus_share_bps
+                .abs_diff(report.reported_focus_share_bps),
+        )
+        .saturating_mul(100);
         AcalEpistemicAttestation {
             tau_label: report.tau_status.as_str().to_string(),
             provenance: report.provenance.as_str().to_string(),
