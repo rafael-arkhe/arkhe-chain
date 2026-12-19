@@ -11,7 +11,7 @@ use crate::{
     acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{
-        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthPolicy,
         SCOPE_COGNITION_EXECUTE,
     },
     http_error::{resolve_locale, HttpApiError},
@@ -1235,6 +1235,16 @@ impl CognitiveEndpoint {
         }
     }
 
+    /// Constrói `CognitiveEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(engine: Arc<dyn CognitiveOrchestrationEngine>, auth: HttpAuthPolicy) -> Self {
+        Self {
+            engine,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
+        }
+    }
+
     pub fn with_delegated_auth(
         mut self,
         delegation_key: Option<Vec<u8>>,
@@ -1447,6 +1457,147 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
         require_cognition_auth,
     ))
     .with_state(endpoint)
+}
+
+/// Nome da variável de ambiente que controla a exposição HTTP das rotas cognitivas e de calibração.
+pub const COGNITION_HTTP_MODE_ENV: &str = "ARKHE_COGNITION_HTTP_MODE";
+
+/// Modo de exposição da superfície HTTP cognitiva e de calibração no `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveHttpMode {
+    Enabled,
+    Disabled,
+}
+
+impl CognitiveHttpMode {
+    /// Lê [`COGNITION_HTTP_MODE_ENV`] do ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var(COGNITION_HTTP_MODE_ENV).ok();
+        Self::from_env_value(raw.as_deref())
+    }
+
+    /// Interpreta o valor de `ARKHE_COGNITION_HTTP_MODE` em modo fail-closed.
+    ///
+    /// Valores aceitos: `enabled`, `disabled` ou ausente/vazio (padrão `Disabled`).
+    /// Qualquer outro valor aborta a inicialização em modo fail-closed.
+    pub fn from_env_value(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Disabled);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "FAIL_CLOSED: valor inválido para {COGNITION_HTTP_MODE_ENV} '{other}' (esperado: enabled ou disabled)"
+            )),
+        }
+    }
+}
+
+/// Facade configurável fail-closed que encapsula os endpoints HTTP `/v1/calibration/*`
+/// e `/v1/cognition/*` compartilhando `CalibrationProjectionService` e autenticação unificada.
+pub struct CognitiveHttpSurface {
+    calibration: Arc<crate::calibration::CalibrationEndpoint>,
+    cognition: Arc<CognitiveEndpoint>,
+}
+
+impl CognitiveHttpSurface {
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed.
+    ///
+    /// Em modo [`CognitiveHttpMode::Disabled`], retorna `Ok(None)`.
+    /// Em modo [`CognitiveHttpMode::Enabled`], exige `CalibrationProjectionService` presente
+    /// e ao menos uma credencial válida em [`HttpAuthPolicy`] (`ARKHE_RUNTIME_DELEGATION_KEY`
+    /// ou `allow_static_dev_token=true` com token não vazio), abortando em modo fail-closed
+    /// caso qualquer dependência esteja ausente.
+    pub fn try_from_state<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        Self::try_from_state_with_runtime_deps(
+            mode,
+            calibration_service,
+            gate,
+            store,
+            auth,
+            HashMap::new(),
+            None,
+        )
+    }
+
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed,
+    /// propagando a allowlist de chaves de avaliadores `shadow-rsi` e o `AcalMonitor` compartilhado.
+    pub fn try_from_state_with_runtime_deps<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+        trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+        acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        if mode == CognitiveHttpMode::Disabled {
+            return Ok(None);
+        }
+
+        let Some(calibration_service) = calibration_service else {
+            return Err(format!(
+                "FAIL_CLOSED: CalibrationProjectionService é obrigatório quando {COGNITION_HTTP_MODE_ENV}=enabled"
+            ));
+        };
+
+        if !auth.has_valid_credential() {
+            return Err(format!(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY é obrigatória quando {COGNITION_HTTP_MODE_ENV}=enabled e allow_static_dev_token=false"
+            ));
+        }
+
+        let mut orchestrator = DeterministicCognitiveOrchestrator::new(gate, store)
+            .with_calibration_provider(
+                Arc::clone(&calibration_service) as Arc<dyn CohortCalibrationProvider>
+            )
+            .with_trusted_evaluator_keys(trusted_evaluator_keys);
+        if let Some(monitor) = acal_monitor {
+            orchestrator = orchestrator.with_acal_monitor(monitor);
+        }
+        let orchestrator = Arc::new(orchestrator);
+        let calibration = Arc::new(crate::calibration::CalibrationEndpoint::with_auth(
+            calibration_service,
+            auth.clone(),
+        ));
+        let cognition = Arc::new(CognitiveEndpoint::with_auth(orchestrator, auth));
+
+        Ok(Some(Self {
+            calibration,
+            cognition,
+        }))
+    }
+
+    /// Retorna referência ao endpoint de calibração encapsulado.
+    pub fn calibration_endpoint(&self) -> &Arc<crate::calibration::CalibrationEndpoint> {
+        &self.calibration
+    }
+
+    /// Retorna referência ao endpoint cognitivo encapsulado.
+    pub fn cognitive_endpoint(&self) -> &Arc<CognitiveEndpoint> {
+        &self.cognition
+    }
+
+    /// Monta o roteador combinado das nove rotas `/v1/calibration/*` e `/v1/cognition/*`.
+    pub fn router(&self) -> Router {
+        crate::calibration::router_raw(Arc::clone(&self.calibration))
+            .merge(router_raw(Arc::clone(&self.cognition)))
+    }
 }
 
 #[cfg(test)]

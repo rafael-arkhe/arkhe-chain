@@ -7,11 +7,6 @@ use crate::{
         record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
         AcalMonitorService, AcalMonitorSnapshot,
     },
-    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
-    cognition_orchestrator::{
-        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
-        DeterministicCognitiveOrchestrator,
-    },
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
@@ -27,6 +22,14 @@ use crate::{
     task_admission::{self, TaskEndpoint},
     GovernedPipelineError, ProtectedWorkStore, Runtime, WorkCommitError, KIND_FORMAL_VERDICT,
     KIND_WORK_AUTHORIZATION,
+};
+#[cfg(feature = "cognition-full")]
+use crate::{
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
+    cognition_orchestrator::{
+        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator,
+    },
 };
 use arkhe_cognition_bridge::{PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
@@ -57,8 +60,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(feature = "cognition-full")]
+use std::sync::Weak;
 use std::{
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -478,14 +483,20 @@ pub struct LiveState {
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    #[cfg(feature = "cognition-full")]
+    pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
+    #[cfg(feature = "cognition-full")]
     pub calibration: Option<Arc<CalibrationProjectionService>>,
+    #[cfg(feature = "cognition-full")]
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
+#[cfg(feature = "cognition-full")]
 struct WeakLiveStateGate(Weak<LiveState>);
 
+#[cfg(feature = "cognition-full")]
 impl ContainmentAuthorizer for WeakLiveStateGate {
     fn authorize_cognition(
         &self,
@@ -507,6 +518,7 @@ impl ContainmentAuthorizer for WeakLiveStateGate {
 impl LiveState {
     /// Constrói `Arc<LiveState>` compartilhando `CalibrationProjectionService` e
     /// `DeterministicCognitiveOrchestrator` sobre o mesmo `PgWormGraph` e `ContainmentGate`.
+    #[cfg(feature = "cognition-full")]
     pub fn into_shared_with_cognition(
         self,
         calibration: Arc<CalibrationProjectionService>,
@@ -2290,39 +2302,47 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
-    let calibration_service = state.calibration.clone().unwrap_or_else(|| {
-        Arc::new(
-            CalibrationProjectionService::new(
-                state.store.clone(),
-                arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
-            )
-            .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
-        )
-    });
-    let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
-        state.cognition_orchestrator.clone().unwrap_or_else(|| {
+    #[cfg(feature = "cognition-full")]
+    let cognitive_routes: Option<Router> = if let Some(surface) = state.cognitive_surface.clone() {
+        Some(surface.router())
+    } else if state.calibration.is_some() || state.cognition_orchestrator.is_some() {
+        let calibration_service = state.calibration.clone().unwrap_or_else(|| {
             Arc::new(
-                DeterministicCognitiveOrchestrator::with_authorizer(
-                    WeakLiveStateGate(Arc::downgrade(&state)),
+                CalibrationProjectionService::new(
                     state.store.clone(),
+                    arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
                 )
-                .with_calibration_provider(calibration_service.clone())
-                .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
-                .with_acal_monitor(state.acal_monitor.clone()),
+                .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
             )
         });
-    let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
-        service: calibration_service,
-        token: state.token.clone(),
-        delegation_key: state.delegation_key.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-    }));
-    let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
-        engine: cognition_orchestrator,
-        token: state.token.clone(),
-        delegation_key: state.delegation_key.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-    }));
+        let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
+            state.cognition_orchestrator.clone().unwrap_or_else(|| {
+                Arc::new(
+                    DeterministicCognitiveOrchestrator::with_authorizer(
+                        WeakLiveStateGate(Arc::downgrade(&state)),
+                        state.store.clone(),
+                    )
+                    .with_calibration_provider(calibration_service.clone())
+                    .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
+                    .with_acal_monitor(state.acal_monitor.clone()),
+                )
+            });
+        let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
+            service: calibration_service,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
+            engine: cognition_orchestrator,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        Some(calibration_routes.merge(cognition_routes))
+    } else {
+        None
+    };
     let auth_config = Arc::new(HttpAuthConfig {
         static_token: state.token.clone(),
         static_actor: state.actor.clone(),
@@ -2403,10 +2423,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     let router = protected_routes
         .merge(arkhe_health::axum::router(health_registry))
         .merge(runs)
-        .merge(tasks)
-        .merge(calibration_routes)
-        .merge(cognition_routes)
-        .layer(DefaultBodyLimit::max(262144));
+        .merge(tasks);
+    #[cfg(feature = "cognition-full")]
+    let router = if let Some(cognition_surface) = cognitive_routes {
+        router.merge(cognition_surface)
+    } else {
+        router
+    };
+    let router = router.layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
 
@@ -2825,7 +2849,11 @@ mod probe_tests {
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            #[cfg(feature = "cognition-full")]
+            cognitive_surface: None,
+            #[cfg(feature = "cognition-full")]
             calibration: None,
+            #[cfg(feature = "cognition-full")]
             cognition_orchestrator: None,
             trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),

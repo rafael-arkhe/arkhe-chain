@@ -1381,6 +1381,21 @@ pub struct CalibrationEndpoint {
     pub allow_static_dev_token: bool,
 }
 
+impl CalibrationEndpoint {
+    /// Constrói `CalibrationEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(
+        service: Arc<CalibrationProjectionService>,
+        auth: crate::http_auth::HttpAuthPolicy,
+    ) -> Self {
+        Self {
+            service,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
+        }
+    }
+}
+
 fn map_http_error(err: CalibrationError, locale: Locale) -> HttpApiError {
     match err {
         CalibrationError::InvalidInput(detail) => HttpApiError::new(
