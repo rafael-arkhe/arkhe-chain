@@ -14,12 +14,17 @@ pub mod self_model;
 pub use attention_schema::{
     pearson_correlation, AstDissociationConfig, AstDissociationCriteria, AstDissociationError,
     AstDissociationReport, AttentionLesionReport, AttentionLesionTarget,
-    AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
-    AttentionSchemaStatus, CompetingSignal, ControlTransition, LiveAcalTelemetryAdapter,
-    LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace, ProcessSelfReport, RegimeMetricStats,
-    SeedDissociationMetrics, SelfModelScope, WelchComparison, CANONICAL_AST_SEEDS,
-    CANONICAL_EPISODE_STEPS, PROVISIONAL_MAX_FIRST_ORDER_DRIFT, PROVISIONAL_MIN_CALIBRATION_DROP,
-    PROVISIONAL_MIN_CORRELATION_DROP, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
+    AttentionProcessObservation, AttentionRegimeEnvelope, AttentionRegimeShiftDetector,
+    AttentionRegimeShiftReason, AttentionRegimeVerdict, AttentionSchemaSelfModel,
+    AttentionSchemaSnapshot, AttentionSchemaStatus, CalibratedAttentionRegimeDetector,
+    CompetingSignal, ControlTransition, LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter,
+    LiveAttentionTelemetryTrace, ProcessSelfReport, RegimeMetricStats, SeedDissociationMetrics,
+    SelfModelScope, WelchComparison, CANONICAL_AST_SEEDS, CANONICAL_EPISODE_STEPS,
+    PROVISIONAL_MAX_FIRST_ORDER_DRIFT, PROVISIONAL_MIN_CALIBRATION_DROP,
+    PROVISIONAL_MIN_CORRELATION_DROP, PROVISIONAL_OOD_MAX_COMPETING_SIGNALS,
+    PROVISIONAL_OOD_MAX_COMPETITION_DRIFT_BPS, PROVISIONAL_OOD_MAX_FOCUS_SHARE_DRIFT_BPS,
+    PROVISIONAL_OOD_MAX_SIGNAL_NOISE, PROVISIONAL_OOD_MIN_FOCUS_SHARE_BPS,
+    PROVISIONAL_SCHEMA_TRACKING_ALPHA,
 };
 pub use gate::{
     compute_weights_hash, is_forbidden_scope, targets_protected_authority, AlignmentMetricsE6,

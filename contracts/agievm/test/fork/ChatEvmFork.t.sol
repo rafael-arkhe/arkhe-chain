@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
+import {stdJson} from "forge-std/StdJson.sol";
 import {ActionGate} from "../../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../../src/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "../../src/AgiN1GateFacade.sol";
@@ -11,6 +12,7 @@ import {MockChatModel} from "../../src/MockChatModel.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 import {SafetyPlane} from "../../src/SafetyPlane.sol";
+import {IReplayDifferentialOracle, ReplayDifferentialOracle} from "../ReplayDifferentialOracle.t.sol";
 
 /// @notice Interface mínima do precompile ArbSys (0x64) da Arbitrum para ler o bloco L2.
 interface IArbSys {
@@ -22,17 +24,42 @@ interface IArbSys {
 /// @dev Executa vm.createSelectFork(RPC_URL, PINNED_BLOCK) em modo fail-closed: exige RPC_URL, PINNED_BLOCK > 0
 ///      e CHATEVM_ADDRESS configurados, sem pulo silencioso (`vm.skip`).
 contract ChatEvmForkTest is Test {
+    using stdJson for string;
+
     uint256 private constant ARBITRUM_SEPOLIA_CHAIN_ID = 421614;
     address private constant ARBSYS_ADDRESS = address(0x64);
     uint256 private constant FORK_PROPOSER_PK = 0xA11CE;
     uint256 private constant FORK_GUARDIAN_PK = 0xC0DE;
     bytes private constant DEFAULT_FORK_PROMPT = bytes("arkhe m4");
+    string private constant CANONICAL_REPLAY_VECTOR_PATH = "../golden-vectors/agievm-replay-oracle-v1.json";
 
-    /// @notice Verifica o invariante de compatibilidade de replay() localmente com MockChatModel.
+    /// @notice Verifica o invariante de compatibilidade de replay() localmente com MockChatModel
+    ///         alimentado pelo vetor canônico compartilhado `agievm-replay-oracle-v1.json`.
     function test_replay_compatibility_invariant_local() public {
-        MockChatModel localModel =
-            new MockChatModel("mock-chatevm-m4-local", bytes("resposta-deterministica"), keccak256("m4-local-salt"));
-        _assertChatModelReplayCompatible(IChatModel(address(localModel)), DEFAULT_FORK_PROMPT);
+        string memory rawJson = vm.readFile(CANONICAL_REPLAY_VECTOR_PATH);
+        string memory modelCard = rawJson.readString(".model_card");
+        bytes memory defaultReply = rawJson.readBytes(".default_reply_hex");
+        bytes32 seedSalt = rawJson.readBytes32(".seed_salt");
+        bytes memory canonicalPrompt = rawJson.readBytes(".vectors[0].prompt_hex");
+        bytes32 expectedTranscriptHash = rawJson.readBytes32(".vectors[0].transcript_hash");
+
+        MockChatModel localModel = new MockChatModel(modelCard, defaultReply, seedSalt);
+        ReplayDifferentialOracle oracle = new ReplayDifferentialOracle();
+        _assertChatModelReplayCompatible(IChatModel(address(localModel)), canonicalPrompt);
+
+        IChatModel.Answer memory initialAnswer = localModel.chat(canonicalPrompt);
+        IChatModel.Answer memory replayedAnswer = localModel.replay(canonicalPrompt, initialAnswer.seed);
+        IReplayDifferentialOracle.ReplayVerdict memory verdict = oracle.verifyReplayDifferential(
+            IReplayDifferentialOracle.ReplayExpectation({
+                prompt: canonicalPrompt,
+                expectedSeed: initialAnswer.seed,
+                expectedReplyHash: keccak256(initialAnswer.reply),
+                expectedTranscriptHash: expectedTranscriptHash
+            }),
+            replayedAnswer
+        );
+        assertTrue(verdict.valid, "oraculo diferencial deve validar replay local contra o vetor canonico");
+        assertEq(verdict.transcriptHash, expectedTranscriptHash, "transcript_hash local deve coincidir com o canonico");
     }
 
     /// @notice Teste fork M4 em bloco fixado na Arbitrum Sepolia contra o contrato ChatEVM

@@ -11,7 +11,7 @@ use crate::{
     acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{
-        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthPolicy,
         SCOPE_COGNITION_EXECUTE,
     },
     http_error::{resolve_locale, HttpApiError},
@@ -215,6 +215,13 @@ pub enum CognitiveOrchestrationError {
     ContainmentRejected(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
     EngineRejected(String),
+    #[error(
+        "consolidação Dream-RSI revertida atomicamente para rollback_ref {rollback_ref}: {reason}"
+    )]
+    DreamRsiRollbackTriggered {
+        rollback_ref: String,
+        reason: String,
+    },
     #[error("evidência ausente ou inconsistente no armazenamento: {0}")]
     EvidenceNotFound(String),
     #[error("erro de armazenamento de evidências: {0}")]
@@ -657,6 +664,158 @@ impl CohortCalibrationProvider for InMemoryCalibrationProvider {
     }
 }
 
+/// Política de portão de calibração aplicada antes de persistir uma consolidação Dream-RSI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamRsiCalibrationGatePolicy {
+    /// ECE máximo permitido na coorte calibrada pós-consolidação (bps).
+    pub max_cohort_ece_bps: u16,
+    /// Confiança empírica mínima exigida quando uma coorte calibrada é solicitada (bps).
+    pub min_calibrated_confidence_bps: u16,
+    /// Exige que `tau_label` não esteja rebaixado em `HOLD` (OOD/regime-shift).
+    pub reject_on_tau_hold: bool,
+}
+
+impl Default for DreamRsiCalibrationGatePolicy {
+    fn default() -> Self {
+        Self {
+            max_cohort_ece_bps: 1_500,
+            min_calibrated_confidence_bps: 5_000,
+            reject_on_tau_hold: true,
+        }
+    }
+}
+
+/// Veredito determinístico do portão de calibração e rollback atômico Dream-RSI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use = "veredito de consolidação Dream-RSI deve ser verificado antes de qualquer persistência"]
+pub enum DreamRsiConsolidationVerdict {
+    /// Calibração e veredito pós-consolidação aprovados; seguro para commit atômico.
+    CommitApproved,
+    /// Degradação detectada: rollback atômico acionado sem mutação parcial persistida.
+    RollbackTriggered {
+        rollback_ref: Digest32,
+        reason: String,
+    },
+}
+
+/// Contrato fail-closed que protege a consolidação Dream-RSI antes de qualquer
+/// persistência, exigindo rollback atômico caso a calibração ou o veredito
+/// pós-consolidação degradem.
+pub trait DreamRsiConsolidationGate: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_post_consolidation(
+        &self,
+        rollback_ref: Digest32,
+        candidate_recommended: bool,
+        accuracy_delta_bps: i32,
+        ece_delta_bps: i32,
+        max_ece_regression_bps: i32,
+        cohort_requested: bool,
+        assessment: &MetacognitiveAssessmentSummary,
+        tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict;
+}
+
+/// Implementação padrão do portão de calibração com rollback atômico para Dream-RSI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalibratedDreamRsiGate {
+    policy: DreamRsiCalibrationGatePolicy,
+}
+
+impl CalibratedDreamRsiGate {
+    pub const fn new(policy: DreamRsiCalibrationGatePolicy) -> Self {
+        Self { policy }
+    }
+
+    pub const fn policy(&self) -> DreamRsiCalibrationGatePolicy {
+        self.policy
+    }
+}
+
+impl DreamRsiConsolidationGate for CalibratedDreamRsiGate {
+    fn evaluate_post_consolidation(
+        &self,
+        rollback_ref: Digest32,
+        candidate_recommended: bool,
+        accuracy_delta_bps: i32,
+        ece_delta_bps: i32,
+        max_ece_regression_bps: i32,
+        cohort_requested: bool,
+        assessment: &MetacognitiveAssessmentSummary,
+        tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict {
+        if rollback_ref == Digest32::ZERO {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: "rollback_ref ausente ou zerado impede consolidação segura".into(),
+            };
+        }
+        if self.policy.reject_on_tau_hold && tau_label.trim().eq_ignore_ascii_case("HOLD") {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: "regime-shift / OOD ativo (τ=HOLD): consolidação Dream-RSI bloqueada"
+                    .into(),
+            };
+        }
+        if !candidate_recommended {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: format!(
+                    "veredito pós-consolidação degradou (accuracy_delta_bps={accuracy_delta_bps}, ece_delta_bps={ece_delta_bps})"
+                ),
+            };
+        }
+        if ece_delta_bps > max_ece_regression_bps {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: format!(
+                    "regressão de calibração ECE pós-consolidação ({ece_delta_bps} bps > limite {max_ece_regression_bps} bps)"
+                ),
+            };
+        }
+        if cohort_requested {
+            if assessment.calibration_status != HistoryStatus::DescriptiveMetricsAvailable {
+                return DreamRsiConsolidationVerdict::RollbackTriggered {
+                    rollback_ref,
+                    reason:
+                        "coorte calibrada solicitada sem histórico suficiente para validar consolidação"
+                            .into(),
+                };
+            }
+            if let Some(cohort_ece_bps) = assessment.expected_calibration_error_bps {
+                if cohort_ece_bps > self.policy.max_cohort_ece_bps {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: format!(
+                            "ECE da coorte calibrada ({cohort_ece_bps} bps) excede teto do portão ({} bps)",
+                            self.policy.max_cohort_ece_bps
+                        ),
+                    };
+                }
+            }
+            match assessment.confidence_bps {
+                Some(conf) if conf >= self.policy.min_calibrated_confidence_bps => {}
+                Some(conf) => {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: format!(
+                            "confiança empírica calibrada ({conf} bps) abaixo do piso ({} bps)",
+                            self.policy.min_calibrated_confidence_bps
+                        ),
+                    };
+                }
+                None => {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: "confiança empírica calibrada indisponível para a coorte".into(),
+                    };
+                }
+            }
+        }
+        DreamRsiConsolidationVerdict::CommitApproved
+    }
+}
+
 /// Serviço concreto de orquestração cognitiva determinística do `arkhe-runtime`.
 ///
 /// Hidrata instantâneos imutáveis de evidências, executa `arkhe-perception`,
@@ -676,6 +835,7 @@ where
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
     trusted_evaluator_keys: HashMap<String, [u8; 32]>,
     acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    dream_rsi_gate: Arc<dyn DreamRsiConsolidationGate>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -702,6 +862,7 @@ where
             calibration: None,
             trusted_evaluator_keys: HashMap::new(),
             acal_monitor: None,
+            dream_rsi_gate: Arc::new(CalibratedDreamRsiGate::default()),
         }
     }
 
@@ -726,9 +887,43 @@ where
         self
     }
 
+    /// Conecta o serviço observacional [`AcalMonitor`] compartilhado sem conceder
+    /// autoridade de autorização fora do `ContainmentGate`.
     pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
         self.acal_monitor = Some(monitor);
         self
+    }
+
+    pub fn with_dream_rsi_consolidation_gate(
+        mut self,
+        gate: Arc<dyn DreamRsiConsolidationGate>,
+    ) -> Self {
+        self.dream_rsi_gate = gate;
+        self
+    }
+
+    /// Retorna o monitor ACAL observacional acoplado, se configurado.
+    pub fn acal_monitor(&self) -> Option<&Arc<dyn AcalMonitor>> {
+        self.acal_monitor.as_ref()
+    }
+
+    fn observe_acal_route(&self, route: &str, record: &WorkerExecutionRecord) {
+        if let Some(ref monitor) = self.acal_monitor {
+            let obs = monitor.observe_cognitive_route_step(
+                route,
+                arkhe_core::Digest32(record.digest().0),
+                record.confidence_bps,
+            );
+            tracing::debug!(
+                service = "arkhe-runtime",
+                acal_route = %obs.route,
+                acal_step_index = obs.step_index,
+                acal_monitored_evaluations = obs.monitored_evaluations,
+                acal_tau_label = %obs.tau_label,
+                acal_effective_noise = obs.effective_noise,
+                "observação ACAL registrada na rota cognitiva sem alterar ContainmentGate"
+            );
+        }
     }
 
     fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
@@ -821,6 +1016,8 @@ where
             )
             .await?;
 
+        self.observe_acal_route("/v1/cognition/simulate", &record);
+
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
         } else {
@@ -898,6 +1095,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/plan", &record);
 
         let containment_decision = if requires_containment {
             Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
@@ -1018,6 +1217,39 @@ where
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let rollback_ref = request.rollback_ref;
+
+        // Portão de calibração fail-closed com rollback atômico antes de qualquer persistência:
+        // nenhuma mutação parcial é gravada se a calibração, τ=HOLD ou o veredito degradarem.
+        match self.dream_rsi_gate.evaluate_post_consolidation(
+            rollback_ref,
+            comparison.recommended_for_review,
+            comparison.accuracy_delta_bps,
+            comparison.ece_delta_bps,
+            request.max_ece_regression_bps,
+            request.cohort_id.is_some(),
+            &metacognitive_assessment,
+            &tau_label,
+        ) {
+            DreamRsiConsolidationVerdict::CommitApproved => {}
+            DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason,
+            } => {
+                return Err(CognitiveOrchestrationError::DreamRsiRollbackTriggered {
+                    rollback_ref: rollback_ref.to_hex(),
+                    reason,
+                });
+            }
+        }
+
+        // ContainmentGate avaliado antes do commit no armazenamento para garantir atomicidade.
+        let containment_decision = if let Some(ref intent) = request.protected_intent {
+            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
         let persisted_record_hash = self
             .store
             .persist_worker_record(
@@ -1028,11 +1260,7 @@ where
             )
             .await?;
 
-        let containment_decision = if let Some(ref intent) = request.protected_intent {
-            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
-        } else {
-            None
-        };
+        self.observe_acal_route("/v1/cognition/shadow-rsi", &record);
 
         Ok(ShadowRsiResponse {
             proposal_digest,
@@ -1159,6 +1387,8 @@ where
             )
             .await?;
 
+        self.observe_acal_route("/v1/cognition/rag/ground", &record);
+
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
         } else {
@@ -1198,21 +1428,26 @@ where
 }
 
 fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
-    if let Some(label) = acal_snapshot
+    let snapshot_label = acal_snapshot
         .and_then(|s| s.last_tau_label.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return label.to_string();
+        .filter(|s| !s.is_empty());
+
+    // Rebaixamento fail-closed τ = HOLD prevalece sempre, mesmo sob histórico insuficiente.
+    if snapshot_label == Some(TauEpistemicStatus::Hold.as_tau_label()) {
+        return TauEpistemicStatus::Hold.as_tau_label().to_string();
     }
+
     match status {
-        HistoryStatus::DescriptiveMetricsAvailable => {
-            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
-                .as_tau_label()
-                .to_string()
-        }
         HistoryStatus::InsufficientHistory => {
             TauEpistemicStatus::Hipotese.as_tau_label().to_string()
+        }
+        HistoryStatus::DescriptiveMetricsAvailable => {
+            snapshot_label.map(ToOwned::to_owned).unwrap_or_else(|| {
+                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                    .as_tau_label()
+                    .to_string()
+            })
         }
     }
 }
@@ -1232,6 +1467,16 @@ impl CognitiveEndpoint {
             token: token.into(),
             delegation_key: None,
             allow_static_dev_token: true,
+        }
+    }
+
+    /// Constrói `CognitiveEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(engine: Arc<dyn CognitiveOrchestrationEngine>, auth: HttpAuthPolicy) -> Self {
+        Self {
+            engine,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
         }
     }
 
@@ -1270,6 +1515,10 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         CognitiveOrchestrationError::EngineRejected(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "COGNITION_ENGINE_REJECTED",
+        ),
+        CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. } => (
+            StatusCode::CONFLICT,
+            "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED",
         ),
         CognitiveOrchestrationError::Storage(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "COGNITION_STORAGE_ERROR")
@@ -1449,24 +1698,185 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
     .with_state(endpoint)
 }
 
+/// Nome da variável de ambiente que controla a exposição HTTP das rotas cognitivas e de calibração.
+pub const COGNITION_HTTP_MODE_ENV: &str = "ARKHE_COGNITION_HTTP_MODE";
+
+/// Modo de exposição da superfície HTTP cognitiva e de calibração no `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveHttpMode {
+    Enabled,
+    Disabled,
+}
+
+impl CognitiveHttpMode {
+    /// Lê [`COGNITION_HTTP_MODE_ENV`] do ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var(COGNITION_HTTP_MODE_ENV).ok();
+        Self::from_env_value(raw.as_deref())
+    }
+
+    /// Interpreta o valor de `ARKHE_COGNITION_HTTP_MODE` em modo fail-closed.
+    ///
+    /// Valores aceitos: `enabled`, `disabled` ou ausente/vazio (padrão `Disabled`).
+    /// Qualquer outro valor aborta a inicialização em modo fail-closed.
+    pub fn from_env_value(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Disabled);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "FAIL_CLOSED: valor inválido para {COGNITION_HTTP_MODE_ENV} '{other}' (esperado: enabled ou disabled)"
+            )),
+        }
+    }
+}
+
+/// Facade configurável fail-closed que encapsula os endpoints HTTP `/v1/calibration/*`
+/// e `/v1/cognition/*` compartilhando `CalibrationProjectionService` e autenticação unificada.
+pub struct CognitiveHttpSurface {
+    calibration: Arc<crate::calibration::CalibrationEndpoint>,
+    cognition: Arc<CognitiveEndpoint>,
+}
+
+impl CognitiveHttpSurface {
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed.
+    ///
+    /// Em modo [`CognitiveHttpMode::Disabled`], retorna `Ok(None)`.
+    /// Em modo [`CognitiveHttpMode::Enabled`], exige `CalibrationProjectionService` presente
+    /// e ao menos uma credencial válida em [`HttpAuthPolicy`] (`ARKHE_RUNTIME_DELEGATION_KEY`
+    /// ou `allow_static_dev_token=true` com token não vazio), abortando em modo fail-closed
+    /// caso qualquer dependência esteja ausente.
+    pub fn try_from_state<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        Self::try_from_state_with_runtime_deps(
+            mode,
+            calibration_service,
+            gate,
+            store,
+            auth,
+            HashMap::new(),
+            None,
+        )
+    }
+
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed,
+    /// propagando a allowlist de chaves de avaliadores `shadow-rsi` e o `AcalMonitor` compartilhado.
+    pub fn try_from_state_with_runtime_deps<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+        trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+        acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        if mode == CognitiveHttpMode::Disabled {
+            return Ok(None);
+        }
+
+        let Some(calibration_service) = calibration_service else {
+            return Err(format!(
+                "FAIL_CLOSED: CalibrationProjectionService é obrigatório quando {COGNITION_HTTP_MODE_ENV}=enabled"
+            ));
+        };
+
+        if !auth.has_valid_credential() {
+            return Err(format!(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY é obrigatória quando {COGNITION_HTTP_MODE_ENV}=enabled e allow_static_dev_token=false"
+            ));
+        }
+
+        let mut orchestrator = DeterministicCognitiveOrchestrator::new(gate, store)
+            .with_calibration_provider(
+                Arc::clone(&calibration_service) as Arc<dyn CohortCalibrationProvider>
+            )
+            .with_trusted_evaluator_keys(trusted_evaluator_keys);
+        if let Some(monitor) = acal_monitor {
+            orchestrator = orchestrator.with_acal_monitor(monitor);
+        }
+        let orchestrator = Arc::new(orchestrator);
+        let calibration = Arc::new(crate::calibration::CalibrationEndpoint::with_auth(
+            calibration_service,
+            auth.clone(),
+        ));
+        let cognition = Arc::new(CognitiveEndpoint::with_auth(orchestrator, auth));
+
+        Ok(Some(Self {
+            calibration,
+            cognition,
+        }))
+    }
+
+    /// Retorna referência ao endpoint de calibração encapsulado.
+    pub fn calibration_endpoint(&self) -> &Arc<crate::calibration::CalibrationEndpoint> {
+        &self.calibration
+    }
+
+    /// Retorna referência ao endpoint cognitivo encapsulado.
+    pub fn cognitive_endpoint(&self) -> &Arc<CognitiveEndpoint> {
+        &self.cognition
+    }
+
+    /// Monta o roteador combinado das nove rotas `/v1/calibration/*` e `/v1/cognition/*`.
+    pub fn router(&self) -> Router {
+        crate::calibration::router_raw(Arc::clone(&self.calibration))
+            .merge(router_raw(Arc::clone(&self.cognition)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::evidence::EvidenceCommitter;
+    use arkhe_core::{
+        evidence::EvidenceCommitter,
+        work::{RequestIdentity, WorkIntentType},
+    };
+    use arkhe_governance::PolicyVerdict;
     use arkhe_learning::dream_rsi::{
         host_eval_signing_message, HostShadowTraceAttestationPayload, HOST_TRACE_ATTESTATION_KIND,
         HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
     };
+    use arkhe_runtime_client::{
+        sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_SCOPE_EVIDENCE_READ,
+        RUNTIME_TOKEN_AUDIENCE,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph, Intervention};
     use axum::{
         body::{to_bytes, Body},
         http::{header, Method, Request as HttpRequest, StatusCode},
     };
     use ed25519_dalek::{Signer, SigningKey};
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
+    use std::{
+        collections::{BTreeSet, HashMap},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use tower::ServiceExt;
+
+    struct AllowAllResolver;
+    impl PolicyResolver for AllowAllResolver {
+        fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+            PolicyVerdict::Allow
+        }
+    }
 
     struct AllowAllAuthorizer;
 
@@ -1481,6 +1891,248 @@ mod tests {
                 authorization_ref: record.digest(),
             }
         }
+    }
+
+    struct DelayedMockEvidenceStore {
+        delay: Duration,
+        envelopes: Mutex<HashMap<Digest32, EvidenceEnvelope>>,
+        lookup_counts: Mutex<HashMap<Digest32, usize>>,
+        committed: Mutex<Vec<EvidenceEnvelope>>,
+    }
+
+    impl DelayedMockEvidenceStore {
+        fn new(delay: Duration, initial: Vec<EvidenceEnvelope>) -> Self {
+            let map = initial
+                .into_iter()
+                .map(|env| (env.record_hash, env))
+                .collect();
+            Self {
+                delay,
+                envelopes: Mutex::new(map),
+                lookup_counts: Mutex::new(HashMap::new()),
+                committed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.lookup_counts.lock().unwrap().clear();
+        }
+
+        fn call_count(&self, digest: Digest32) -> usize {
+            *self
+                .lookup_counts
+                .lock()
+                .unwrap()
+                .get(&digest)
+                .unwrap_or(&0)
+        }
+
+        fn total_calls(&self) -> usize {
+            self.lookup_counts.lock().unwrap().values().sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CoreEvidenceReader for DelayedMockEvidenceStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            {
+                let mut counts = self.lookup_counts.lock().unwrap();
+                *counts.entry(record_hash).or_insert(0) += 1;
+            }
+            tokio::time::sleep(self.delay).await;
+            Ok(self.envelopes.lock().unwrap().get(&record_hash).cloned())
+        }
+
+        async fn get_batch(
+            &self,
+            hashes: &[Digest32],
+        ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+            {
+                let mut counts = self.lookup_counts.lock().unwrap();
+                for &hash in hashes {
+                    *counts.entry(hash).or_insert(0) += 1;
+                }
+            }
+            tokio::time::sleep(self.delay).await;
+            let envelopes = self.envelopes.lock().unwrap();
+            let mut results = HashMap::with_capacity(hashes.len());
+            for &hash in hashes {
+                if let Some(envelope) = envelopes.get(&hash) {
+                    results.insert(hash, envelope.clone());
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceCommitter for DelayedMockEvidenceStore {
+        async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+            let hash = evidence.record_hash;
+            self.envelopes
+                .lock()
+                .unwrap()
+                .insert(hash, evidence.clone());
+            self.committed.lock().unwrap().push(evidence);
+            Ok(hash)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CognitiveEvidenceStore for DelayedMockEvidenceStore {
+        async fn hydrate_snapshot(
+            &self,
+            evidence_refs: &[Digest32],
+        ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+            hydrate_from_core_reader(self, evidence_refs).await
+        }
+
+        async fn persist_worker_record(
+            &self,
+            record: &WorkerExecutionRecord,
+            kind: &str,
+            subject: Digest32,
+            policy_digest: Option<Digest32>,
+        ) -> Result<Digest32, CognitiveOrchestrationError> {
+            persist_via_committer(self, record, kind, subject, policy_digest).await
+        }
+    }
+
+    fn sample_envelope(seed: u8) -> EvidenceEnvelope {
+        let hash = Digest32::blake3(b"TEST:CONCURRENT:EVIDENCE:v1\0", &[seed]);
+        EvidenceEnvelope {
+            record_hash: hash,
+            kind: "arkhe/test-evidence/v1".into(),
+            subject: hash,
+            payload_digest: hash,
+            policy_digest: None,
+            causal_parents: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn cognition_route_deduplicates_and_overlaps_evidence_reads() {
+        let envelopes: Vec<EvidenceEnvelope> = (0u8..10).map(sample_envelope).collect();
+        let hashes: Vec<Digest32> = envelopes.iter().map(|e| e.record_hash).collect();
+        let store = Arc::new(DelayedMockEvidenceStore::new(
+            Duration::from_millis(20),
+            envelopes,
+        ));
+
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::with_authorizer(
+            AllowAllAuthorizer,
+            Arc::clone(&store),
+        ));
+        let token = "tok-concurrent-evidence-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        // 10 hashes distintos repetidos (20 referências no total) via rota HTTP /v1/cognition/simulate.
+        let mut duplicate_refs = hashes.clone();
+        duplicate_refs.extend_from_slice(&hashes);
+
+        let scenario = CausalScenario {
+            graph: CausalGraph {
+                nodes: vec!["rain".into(), "wet".into()],
+                edges: vec![CausalEdge {
+                    from: "rain".into(),
+                    to: "wet".into(),
+                    weight_bps: 8_000,
+                }],
+            },
+            initial_values_bps: BTreeMap::from([("rain".into(), 0)]),
+            interventions: vec![Intervention {
+                variable: "wet".into(),
+                value_bps: 10_000,
+            }],
+            target_variable: "wet".into(),
+            intervention_metrics: None,
+        };
+
+        let body = serde_json::to_vec(&CausalSimulationRequest {
+            scenario,
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: duplicate_refs,
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/simulate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let route_elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sim_resp: CausalSimulationResponse =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(
+            route_elapsed < Duration::from_millis(100),
+            "esperado <100ms para 10 hashes distintos em lote, obtido {route_elapsed:?}"
+        );
+        for &h in &hashes {
+            assert_eq!(
+                store.call_count(h),
+                1,
+                "hash duplicado {} deveria ser lido exatamente 1 vez na hidratação",
+                h.to_hex()
+            );
+        }
+
+        // Persistência via committer com 10 pais distintos duplicados (30 referências no total).
+        store.reset_counts();
+        let mut duplicated_parents = hashes.clone();
+        duplicated_parents.extend_from_slice(&hashes);
+        duplicated_parents.extend_from_slice(&hashes);
+
+        let mut record = sim_resp.worker_record;
+        record.evidence_refs = duplicated_parents;
+
+        let persist_started = Instant::now();
+        let persisted_hash = persist_via_committer(
+            store.as_ref(),
+            &record,
+            WORLD_MODEL_ENVELOPE_KIND,
+            record.input_digest,
+            None,
+        )
+        .await
+        .unwrap();
+        let persist_elapsed = persist_started.elapsed();
+
+        assert!(
+            persist_elapsed < Duration::from_millis(100),
+            "esperado <100ms para 10 pais distintos em lote, obtido {persist_elapsed:?}"
+        );
+        assert_eq!(store.total_calls(), hashes.len());
+        for &h in &hashes {
+            assert_eq!(
+                store.call_count(h),
+                1,
+                "pai duplicado {} deveria gerar exatamente 1 consulta",
+                h.to_hex()
+            );
+        }
+
+        let committed = store.committed.lock().unwrap();
+        let persisted_env = committed
+            .iter()
+            .find(|env| env.record_hash == persisted_hash)
+            .expect("envelope persistido deve estar registrado");
+        assert_eq!(
+            persisted_env.causal_parents, hashes,
+            "causal_parents deve preservar ordem determinística de primeira aparição"
+        );
     }
 
     fn make_post_json(uri: &str, token: &str, body: serde_json::Value) -> HttpRequest<Body> {
@@ -1860,6 +2512,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cognition_ground_rejects_mismatched_actor_tenant() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::new(
+            ContainmentGate::new(AllowAllResolver),
+            store,
+        ));
+        let delegation_key = b"cognition-actor-binding-key-32byte".to_vec();
+        let app = router(Arc::new(
+            CognitiveEndpoint::new(orchestrator, "static-dev-unused")
+                .with_delegated_auth(Some(delegation_key.clone()), false),
+        ));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let make_token = |tenant_id: &str, scope: &str, jti: &str| {
+            sign_delegated_runtime_token(
+                &DelegatedRuntimeTokenClaims {
+                    tenant_id: tenant_id.into(),
+                    iss: "arkhe-control-plane".into(),
+                    aud: RUNTIME_TOKEN_AUDIENCE.into(),
+                    scope: scope.into(),
+                    iat: now - 5,
+                    exp: now + 120,
+                    jti: jti.into(),
+                },
+                &delegation_key,
+            )
+            .unwrap()
+        };
+
+        let rag_payload = |tenant: &str| {
+            serde_json::to_vec(&RagGroundRequest {
+                tenant: tenant.into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate exige evidências admitidas".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-1".into(),
+                    tenant: tenant.into(),
+                    text: "Containment gate exige evidências admitidas".into(),
+                }],
+                top_k: Some(1),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap()
+        };
+
+        // 1. Token delegado com escopo `evidence:read` deve ser bloqueado com 403 INSUFFICIENT_SCOPE.
+        let read_only_token = make_token("tenant-alpha", RUNTIME_SCOPE_EVIDENCE_READ, "jti-cog-1");
+        let scope_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_resp.status(), StatusCode::FORBIDDEN);
+        let scope_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(scope_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(scope_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(scope_body["required_scope"], SCOPE_COGNITION_EXECUTE);
+
+        // 2. Token delegado `cognition:execute` de `tenant-alpha` tentando operar em `tenant-beta` -> 403 ACTOR_MISMATCH.
+        let exec_token = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-2");
+        let mismatch_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-beta")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let mismatch_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(mismatch_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 3. Mesmo token tentando `/v1/cognition/plan` com `intent.requested_by` divergente -> 403 ACTOR_MISMATCH.
+        let plan_mismatch_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/plan")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(
+                        serde_json::to_vec(&ConstrainedPlanRequest {
+                            intent: WorkIntent {
+                                requested_by: "tenant-beta".into(),
+                                intent_type: WorkIntentType::DraftDocument,
+                                target: Digest32([0x11; 32]),
+                                parameters_digest: Digest32([0x22; 32]),
+                                context: vec![],
+                                context_refs: vec![],
+                                request_identity: RequestIdentity::new(b"plan-mismatch"),
+                                claimed_created_at: now,
+                            },
+                            task: Some(PlanningTask {
+                                task_id: "dag-1".into(),
+                                nodes: vec!["step-1".into()],
+                                dependencies: vec![],
+                                protected_nodes: BTreeSet::new(),
+                            }),
+                            candidate_plan_json: None,
+                            candidate_evidence_ref: None,
+                            initial_facts: vec![],
+                            evidence_refs: vec![],
+                            policy: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let plan_mismatch_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(plan_mismatch_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 4. Token delegado `cognition:execute` com `tenant` coincidente com `auth.actor` -> 200 OK.
+        let ok_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn cognition_route_lineage_uses_batched_wormgraph_query() {
         let store = Arc::new(CountingEvidenceStore::new());
 
@@ -1985,5 +2796,366 @@ mod tests {
                 seeded_hash.to_hex()
             );
         }
+    }
+
+    struct RejectAllAuthorizer;
+
+    impl ContainmentAuthorizer for RejectAllAuthorizer {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            _record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> AuthorizationDecision {
+            AuthorizationDecision::Reject {
+                reason: "containment_gate_rejected_dream_rsi".into(),
+            }
+        }
+    }
+
+    struct StaticTauAcalMonitor {
+        tau_label: String,
+    }
+
+    impl AcalMonitor for StaticTauAcalMonitor {
+        fn ingest_acal_telemetry(
+            &self,
+            _telemetry: &arkhe_cognition_bridge::AcalTelemetryIpc,
+        ) -> Result<
+            arkhe_cognition_bridge::AcalBridgeIngestReport,
+            arkhe_cognition_bridge::AcalSchemaError,
+        > {
+            Err(arkhe_cognition_bridge::AcalSchemaError::MalformedField(
+                "static test monitor".into(),
+            ))
+        }
+
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: arkhe_core::Digest32,
+            confidence_bps: Option<u16>,
+        ) -> crate::acal_monitor::AcalRouteObservation {
+            crate::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
+                record_digest,
+                effective_noise: 0.9,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 7_500,
+                reported_focus_share_bps: 7_500,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: self.tau_label.clone(),
+                monitoring_authority: "observational_only".into(),
+            }
+        }
+
+        fn snapshot(&self) -> AcalMonitorSnapshot {
+            AcalMonitorSnapshot {
+                step_index: 1,
+                previous_focus: None,
+                monitored_evaluations: 1,
+                last_report: None,
+                last_route_observation: None,
+                last_derived_noise_level: Some(0.9),
+                last_tau_label: Some(self.tau_label.clone()),
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                monitoring_authority: "observational_only".into(),
+            }
+        }
+
+        fn lesion_metacognition(&self) -> bool {
+            false
+        }
+
+        fn lesion_broadcast(&self) -> bool {
+            false
+        }
+
+        fn lesion_attention_schema(&self) -> bool {
+            false
+        }
+
+        fn lesion_process_self_model(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn shadow_rsi_atomic_rollback_prevents_partial_persistence_on_calibration_or_verdict_degradation(
+    ) {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let base_leaf = commit_leaf_envelope("model-baseline", b"rollback-base");
+        let cand_leaf = commit_leaf_envelope("model-candidate", b"rollback-cand");
+        let rollback_leaf = commit_leaf_envelope("rollback-plan", b"rollback-anchor");
+        let trace_ev_leaf = commit_leaf_envelope("trace-evidence", b"rollback-trace-ev");
+        let base_ref = base_leaf.record_hash;
+        let cand_ref = cand_leaf.record_hash;
+        let rollback_ref = rollback_leaf.record_hash;
+        let trace_ev_ref = trace_ev_leaf.record_hash;
+        for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+            store.append_verified(env).await.unwrap();
+        }
+
+        let trusted_sk = SigningKey::from_bytes(&[0x55; 32]);
+        let trusted_key_id = "trusted-rollback-eval".to_string();
+
+        // Traces degradados: baseline acerta (100%), candidato erra (0%) -> candidate_recommended == false.
+        let (deg_base_env, deg_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-deg", true, 9_000);
+        let (deg_cand_env, deg_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-deg", false, 9_000);
+        // Traces válidos: candidato melhora acurácia e calibração.
+        let (ok_base_env, ok_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-ok", false, 6_000);
+        let (ok_cand_env, ok_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-ok", true, 9_500);
+        for env in [deg_base_env, deg_cand_env, ok_base_env, ok_cand_env] {
+            store.append_verified(env).await.unwrap();
+        }
+        let initial_len = store.mmr_len().await;
+
+        let calibration_provider = Arc::new(InMemoryCalibrationProvider::new());
+        let orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                AllowAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )]))
+            .with_calibration_provider(calibration_provider),
+        );
+        let token = "tok-shadow-rsi-rollback-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        // 1. Degradação do veredito pós-consolidação -> HTTP 409 Conflict + zero persistência.
+        let deg_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![deg_base_trace],
+                    candidate_traces: vec![deg_cand_trace],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deg_resp.status(), StatusCode::CONFLICT);
+        let deg_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(deg_resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(deg_body["code"], "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED");
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "veredito degradado não pode persistir mutação parcial no WormGraph"
+        );
+
+        // 2. Coorte calibrada solicitada sem histórico disponível -> HTTP 409 Conflict + zero persistência.
+        let uncal_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![ok_base_trace.clone()],
+                    candidate_traces: vec![ok_cand_trace.clone()],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: Some("missing-cohort".into()),
+                    predicted_bps: Some(8_000),
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(uncal_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "calibração degradada/ausente não pode persistir mutação parcial no WormGraph"
+        );
+
+        // 3. Candidato válido dentro do portão -> HTTP 200 OK e commit atômico (+1).
+        let ok_resp = app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![ok_base_trace],
+                    candidate_traces: vec![ok_cand_trace],
+                    evaluator_key_id: trusted_key_id,
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(store.mmr_len().await, initial_len + 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_rsi_atomic_rollback_triggers_on_tau_hold_and_containment_rejection() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let base_leaf = commit_leaf_envelope("model-baseline", b"hold-base");
+        let cand_leaf = commit_leaf_envelope("model-candidate", b"hold-cand");
+        let rollback_leaf = commit_leaf_envelope("rollback-plan", b"hold-anchor");
+        let trace_ev_leaf = commit_leaf_envelope("trace-evidence", b"hold-trace-ev");
+        let base_ref = base_leaf.record_hash;
+        let cand_ref = cand_leaf.record_hash;
+        let rollback_ref = rollback_leaf.record_hash;
+        let trace_ev_ref = trace_ev_leaf.record_hash;
+        for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+            store.append_verified(env).await.unwrap();
+        }
+
+        let trusted_sk = SigningKey::from_bytes(&[0x66; 32]);
+        let trusted_key_id = "trusted-hold-eval".to_string();
+        let (ok_base_env, ok_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-hold", false, 6_000);
+        let (ok_cand_env, ok_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-hold", true, 9_500);
+        for env in [ok_base_env, ok_cand_env] {
+            store.append_verified(env).await.unwrap();
+        }
+        let initial_len = store.mmr_len().await;
+
+        // 1. Monitor ACAL em τ=HOLD (OOD/regime-shift) -> rollback atômico (HTTP 409) e zero persistência.
+        let hold_orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                AllowAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )]))
+            .with_acal_monitor(Arc::new(StaticTauAcalMonitor {
+                tau_label: "HOLD".into(),
+            })),
+        );
+        let err = hold_orchestrator
+            .evaluate_shadow_rsi(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![ok_base_trace.clone()],
+                candidate_traces: vec![ok_cand_trace.clone()],
+                evaluator_key_id: trusted_key_id.clone(),
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: None,
+                policy: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. }
+        ));
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "τ=HOLD deve acionar rollback atômico sem persistir nada no WormGraph"
+        );
+
+        // 2. Rejeição do ContainmentGate em protected_intent -> zero mutação parcial persistida.
+        let rejecting_orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                RejectAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )])),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let reject_err = rejecting_orchestrator
+            .evaluate_shadow_rsi(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![ok_base_trace],
+                candidate_traces: vec![ok_cand_trace],
+                evaluator_key_id: trusted_key_id,
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: Some(WorkIntent {
+                    requested_by: "cognition-static-dev".into(),
+                    intent_type: WorkIntentType::DraftDocument,
+                    target: cand_ref,
+                    parameters_digest: rollback_ref,
+                    context: vec![],
+                    context_refs: vec![],
+                    request_identity: RequestIdentity::new(b"dream-rsi-containment-reject"),
+                    claimed_created_at: now,
+                }),
+                policy: Some(PolicyBinding {
+                    policy_id: "dream-rsi-test".into(),
+                    version: 1,
+                    policy_digest: Digest32::blake3(b"TEST:POLICY:v1\0", b"p1"),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            reject_err,
+            CognitiveOrchestrationError::ContainmentRejected(_)
+        ));
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "rejeição no ContainmentGate não pode deixar mutação parcial persistida no WormGraph"
+        );
     }
 }

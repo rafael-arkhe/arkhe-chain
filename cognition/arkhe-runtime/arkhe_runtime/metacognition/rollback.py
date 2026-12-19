@@ -157,6 +157,73 @@ def _sync_kill_switch_shm_engaged(shm_path: Path, sqlite_epoch: int, now_ns: int
         os.close(fd)
 
 
+def _read_kill_switch_shm(shm_path: Path) -> tuple[int, int, int] | None:
+    """Lê e valida a página SHM de 64 bytes (magic, versão, estado e CRC32C).
+
+    Retorna ``None`` se o arquivo SHM ainda não existir; lança ``OSError``
+    em qualquer erro de leitura, truncamento ou corrupção (fail-closed).
+    """
+    try:
+        fd = os.open(str(shm_path), os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        last_exc: OSError | None = None
+        for _ in range(3):
+            size = os.fstat(fd).st_size
+            if size < _KS_SHM_PAGE_BYTES:
+                last_exc = OSError("página compartilhada do kill switch truncada (< 64 bytes)")
+                continue
+            raw = os.pread(fd, _KS_SHM_PAGE_BYTES, 0)
+            try:
+                return _decode_ks_shm_page(raw)
+            except OSError as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+    finally:
+        os.close(fd)
+
+
+def _reconcile_kill_switch_status(
+    conn: sqlite3.Connection, shm_path: Path | None
+) -> tuple[bool, str]:
+    """Reconcilia o estado do kill switch L2 entre SQLite e página SHM (fail-closed)."""
+    row = conn.execute(
+        "SELECT engaged, reason, epoch FROM broker_global_kill_switch WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return True, "L2 kill switch singleton row missing (fail-closed)."
+    engaged, reason, raw_epoch = row
+    if engaged == 1:
+        return True, f"L2 kill switch engaged: {reason}"
+    if engaged != 0:
+        return True, f"L2 kill switch state corrupted: {engaged!r}"
+    if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
+        return True, f"L2 kill switch epoch corrupted: {raw_epoch!r}"
+    if shm_path is not None:
+        try:
+            shm_result = _read_kill_switch_shm(shm_path)
+        except OSError as exc:
+            return True, f"L2 kill switch SHM unavailable or corrupted (fail-closed): {exc}"
+        if shm_result is not None:
+            shm_state, shm_epoch, _updated_at_ns = shm_result
+            if shm_epoch >= raw_epoch:
+                if shm_state == _KS_SHM_ENGAGED:
+                    return (
+                        True,
+                        f"L2 kill switch engaged in SHM "
+                        f"(shm_epoch={shm_epoch}, sqlite_epoch={raw_epoch}).",
+                    )
+                if shm_state != _KS_SHM_DISENGAGED:
+                    return (
+                        True,
+                        f"L2 kill switch SHM unavailable "
+                        f"(state={shm_state}, shm_epoch={shm_epoch}, sqlite_epoch={raw_epoch}).",
+                    )
+    return False, ""
+
+
 class RollbackVerificationError(ValueError):
     """Raised when rollback coverage, integrity, or post-restore verification fails."""
 
@@ -506,12 +573,11 @@ class Checkpoint:
 class _RollbackLeaseCoordinator:
     """Single fenced state machine for all PREPARED rollback lease SQL transitions."""
 
-    def containment_status(self, conn: sqlite3.Connection) -> ContainmentStatus:
-        """Reads L2 kill switch and active PREPARED lease atomically in one transaction."""
-        ks_row = conn.execute(
-            "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
-        ).fetchone()
-        ks_engaged = ks_row is None or ks_row[0] != 0
+    def containment_status(
+        self, conn: sqlite3.Connection, shm_path: Path | None = None
+    ) -> ContainmentStatus:
+        """Reads L2 kill switch (SQLite + SHM) and active PREPARED lease atomically."""
+        ks_engaged, _reason = _reconcile_kill_switch_status(conn, shm_path)
         prep_row = conn.execute(
             """
             SELECT rollback_id, owner_id, fencing_epoch
@@ -923,17 +989,11 @@ class _SqliteWalCheckpointBackend:
         return self._db_path
 
     def _assert_kill_switch_disengaged(self, conn: sqlite3.Connection) -> None:
-        row = conn.execute(
-            "SELECT engaged, reason FROM broker_global_kill_switch WHERE id = 1"
-        ).fetchone()
-        if row is None:
-            raise KillSwitchEngagedError("L2 kill switch singleton row missing (fail-closed).")
-        engaged, reason = row
-        if engaged == 0:
-            return
-        if engaged == 1:
-            raise KillSwitchEngagedError(f"L2 kill switch engaged: {reason}")
-        raise KillSwitchEngagedError(f"L2 kill switch state corrupted: {engaged!r}")
+        ks_engaged, reason = _reconcile_kill_switch_status(
+            conn, self._resolve_kill_switch_shm_path()
+        )
+        if ks_engaged:
+            raise KillSwitchEngagedError(reason)
 
     def _assert_no_prepared_rollback(self, conn: sqlite3.Connection) -> None:
         active_prepared = conn.execute(
@@ -950,7 +1010,9 @@ class _SqliteWalCheckpointBackend:
         with self._connect() as conn:
             conn.execute("BEGIN DEFERRED;")
             try:
-                status = self._coordinator.containment_status(conn)
+                status = self._coordinator.containment_status(
+                    conn, shm_path=self._resolve_kill_switch_shm_path()
+                )
                 conn.execute("COMMIT;")
                 return status
             except Exception:
