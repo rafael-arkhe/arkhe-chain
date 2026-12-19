@@ -82,6 +82,7 @@ INDEPENDENT_ASSURANCE_VERSION = "arkhe.f6.independent-assurance.v1"
 ASSURANCE_BUNDLE_HASH_DOMAIN = b"ARKHE:F6:ASSURANCE_BUNDLE:v1\x00"
 EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
+TEMPORAL_PREREG_PROOF_SIGNATURE_DOMAIN = b"ARKHE:F6:TEMPORAL_PREREG_PROOF:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
@@ -648,6 +649,37 @@ class ExternalCriteriaSpec:
             "require_blind_mode": self.require_blind_mode,
             "require_real_external_agi_demonstration": self.require_real_external_agi_demonstration,
             "required_metrics": list(self.required_metrics),
+        }
+
+
+@dataclass(frozen=True)
+class TemporalPreregProof:
+    """Prova criptográfica temporal de que o manifesto pré-registrado foi selado antes da execução."""
+
+    proof_id: str
+    manifest_digest: str
+    prereg_sealed_at: int
+    execution_started_at: int
+    witness_id: str
+    witness_pubkey_hex: str
+    signature_hex: str
+    assurance_version: str = INDEPENDENT_ASSURANCE_VERSION
+
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        return {
+            "assurance_version": self.assurance_version,
+            "execution_started_at": self.execution_started_at,
+            "manifest_digest": self.manifest_digest.strip().lower(),
+            "prereg_sealed_at": self.prereg_sealed_at,
+            "proof_id": self.proof_id.strip(),
+            "witness_id": self.witness_id.strip(),
+            "witness_pubkey_hex": self.witness_pubkey_hex.strip().lower(),
+        }
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            **self.canonical_signing_payload(),
+            "signature_hex": self.signature_hex.strip().lower(),
         }
 
 
