@@ -16,7 +16,9 @@ pub struct InstantiateMsg {
 pub struct TeeAttestationMsg {
     /// Digest de 32 bytes (hex) da ação ou liquidação de bloco.
     pub digest: String,
-    /// `report_data` de 64 bytes (`BLAKE3("ARKHE-TEE" || digest) || 0x00*32`).
+    /// Identificador canônico de 32 bytes (hex) do workload atestado pelo enclave TEE.
+    pub workload_id: String,
+    /// `report_data` de 64 bytes (`BLAKE3("ARKHE-TEE" || digest || workload_id) || 0x00*32`).
     pub report_data: Binary,
     /// Medição `mr_enclave || mr_signer` (64 bytes em hex).
     pub enclave_measurement: String,
@@ -52,10 +54,14 @@ pub enum ExecuteMsg {
     RevokeProofScheme {
         scheme_id: String,
     },
-    /// Verifica simultaneamente prova Groth16 BN254 e atestação TEE WAVS/SGX sobre o mesmo digest.
+    /// Verifica simultaneamente prova Groth16 BN254 e atestação TEE WAVS/SGX vinculadas
+    /// ao mesmo `digest` e ao mesmo `workload_id`.
     VerifyDualFactor {
         scheme_id: String,
         digest: String,
+        /// Identificador canônico de 32 bytes (hex) do workload vinculado simultaneamente
+        /// a `public_inputs[1]` (mod Fr) da prova BN254 e ao envelope TEE WAVS/SGX.
+        workload_id: String,
         proof: Groth16ProofHex,
         public_inputs: [String; 2],
         tee_attestation: Option<TeeAttestationMsg>,
@@ -116,4 +122,5 @@ pub struct VerifyGroth16Response {
 pub struct VerifiedDigestResponse {
     pub verified: bool,
     pub scheme_id: Option<String>,
+    pub workload_id: Option<String>,
 }
