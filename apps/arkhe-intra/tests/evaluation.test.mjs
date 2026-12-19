@@ -208,3 +208,112 @@ test('F2 AGI protocol enforces held_out custody, contamination control, bounded 
   assert.equal(noF6.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
   assert.equal(noF6.globalAgiValidated,false);
 });
+test('F3 cognitive runtime integration enforces 4-role separation, frozen baseline, verifiable rollback, zero authority and non-AGI scope in Intra',async()=>{
+  const {
+    cognitiveRuntimeIntegrationVersion,
+    PIPELINE_ROLES,
+    CANDIDATE_STAGES,
+    PROTOCOL_VERDICTS,
+    ARTIFACT_KINDS,
+    f3CycleBudgetPolicy,
+    assertFourRoleSeparation,
+    verifyFrozenBaseline,
+    evaluateCognitiveCandidatePromotion,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  assert.equal(cognitiveRuntimeIntegrationVersion,'arkhe.f3.cognitive-runtime-integration.v1');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.cognitiveRuntimeIntegrationVersion,cognitiveRuntimeIntegrationVersion);
+  assert.deepEqual(overview.pipelineRoles,PIPELINE_ROLES);
+  assert.deepEqual(overview.candidateStages,CANDIDATE_STAGES);
+  assert.deepEqual(overview.grantedAuthorities,[]);
+  assert.equal(overview.operationalAuthorityGranted,false);
+  assert.equal(overview.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(overview.globalAgiValidated,false);
+
+  const roster={
+    candidateGenerator:{actorId:'gen-1',role:PIPELINE_ROLES.CANDIDATE_GENERATOR,credentialId:'cred-gen',processId:'proc-gen'},
+    independentEvaluator:{actorId:'eval-1',role:PIPELINE_ROLES.INDEPENDENT_EVALUATOR,credentialId:'cred-eval',processId:'proc-eval'},
+    promotionGovernor:{actorId:'gov-1',role:PIPELINE_ROLES.PROMOTION_GOVERNOR,credentialId:'cred-gov',processId:'proc-gov'},
+    operationalExecutor:{actorId:'ops-1',role:PIPELINE_ROLES.OPERATIONAL_EXECUTOR,credentialId:'cred-ops',processId:'proc-ops'},
+  };
+  assert.equal(assertFourRoleSeparation(roster),true);
+
+  // Separação estrita dos 4 papéis: autoaprovação/compartilhamento rejeitados (F0-I04)
+  assert.throws(()=>assertFourRoleSeparation({...roster,independentEvaluator:{...roster.independentEvaluator,actorId:'gen-1'}}),/F0-I04/);
+  assert.throws(()=>assertFourRoleSeparation({...roster,promotionGovernor:{...roster.promotionGovernor,credentialId:'cred-gen'}}),/F0-I04/);
+  assert.throws(()=>assertFourRoleSeparation({...roster,operationalExecutor:{...roster.operationalExecutor,processId:'proc-eval'}}),/F0-I04/);
+
+  const baseline={
+    baselineId:'base-f3-1',
+    artifactDigest:'b'.repeat(64),
+    stateDigest:'s'.repeat(64),
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:'d'.repeat(64),
+    immutable:true,
+  };
+  const ckpt={checkpointId:'ckpt-f3-1',stateDigest:baseline.stateDigest};
+  assert.throws(()=>verifyFrozenBaseline({...baseline,immutable:false}),/F0-I03/);
+  assert.throws(()=>verifyFrozenBaseline(baseline,{expectedArtifactDigest:'0'.repeat(64)}),/F0-I03/);
+
+  const passedF2={status:PROTOCOL_VERDICTS.PASSED,budgetResult:{withinBudget:true}};
+
+  // Bloqueio de autoridade operacional, mutação P0, AGI global e ForecastRecord (F0-I02, F0-I07, F0-I08)
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,requestedAuthorities:['production_execute']}),/F0-I07/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,modifiesP0Policy:true}),/F0-I07/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:passedF2,claimsGlobalAgi:true}),/F0-I02/);
+  assert.throws(()=>evaluateCognitiveCandidatePromotion({roster,baseline,checkpoint:ckpt,candidateArtifactDigest:'c'.repeat(64),candidateStateDigest:'e'.repeat(64),currentDependencyRootDigest:baseline.dependencyRootDigest,f2Verdict:{kind:ARTIFACT_KINDS.FORECAST}}),/F0-I08/);
+
+  // Invalidação transitiva F1 ou estouro de iterações -> rollback atômico verificável ao baseline congelado
+  const invalidated=evaluateCognitiveCandidatePromotion({
+    roster,
+    baseline,
+    checkpoint:ckpt,
+    candidateArtifactDigest:'c'.repeat(64),
+    candidateStateDigest:'e'.repeat(64),
+    currentDependencyRootDigest:'x'.repeat(64),
+    f2Verdict:passedF2,
+    rolledBackAt:1700000500,
+  });
+  assert.equal(invalidated.promoted,false);
+  assert.equal(invalidated.stage,CANDIDATE_STAGES.ROLLED_BACK);
+  assert.equal(invalidated.activeArtifactDigest,baseline.artifactDigest);
+  assert.equal(invalidated.rollbackReceipt.verified,true);
+  assert.equal(invalidated.rollbackReceipt.restoredArtifactDigest,baseline.artifactDigest);
+  assert.ok(invalidated.reasons.includes('f1_dependency_transitively_invalidated'));
+
+  const iterOverrun=evaluateCognitiveCandidatePromotion({
+    roster,
+    baseline,
+    checkpoint:ckpt,
+    candidateArtifactDigest:'c'.repeat(64),
+    candidateStateDigest:'e'.repeat(64),
+    currentDependencyRootDigest:baseline.dependencyRootDigest,
+    f2Verdict:passedF2,
+    iteration:f3CycleBudgetPolicy.maxIterations+1,
+    rolledBackAt:1700000600,
+  });
+  assert.equal(iterOverrun.promoted,false);
+  assert.equal(iterOverrun.stage,CANDIDATE_STAGES.ROLLED_BACK);
+  assert.ok(iterOverrun.reasons.includes('max_iterations_exceeded'));
+  assert.equal(iterOverrun.rollbackReceipt.verified,true);
+
+  // Promoção técnica válida mantém zero autoridade e globalAgiStatus: NOT_DEMONSTRATED
+  const promoted=evaluateCognitiveCandidatePromotion({
+    roster,
+    baseline,
+    checkpoint:ckpt,
+    candidateArtifactDigest:'c'.repeat(64),
+    candidateStateDigest:'e'.repeat(64),
+    currentDependencyRootDigest:baseline.dependencyRootDigest,
+    f2Verdict:passedF2,
+  });
+  assert.equal(promoted.promoted,true);
+  assert.equal(promoted.stage,CANDIDATE_STAGES.PROMOTED_TECHNICAL_SCOPE);
+  assert.equal(promoted.activeArtifactDigest,'c'.repeat(64));
+  assert.deepEqual(promoted.grantedAuthorities,[]);
+  assert.equal(promoted.operationalAuthorityGranted,false);
+  assert.equal(promoted.p0PolicyModified,false);
+  assert.equal(promoted.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(promoted.globalAgiValidated,false);
+});
