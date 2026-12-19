@@ -84,6 +84,7 @@ EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 TEMPORAL_PREREG_PROOF_SIGNATURE_DOMAIN = b"ARKHE:F6:TEMPORAL_PREREG_PROOF:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
+OUTCOME_REPORT_HASH_DOMAIN = b"ARKHE:F6:OUTCOME_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
@@ -101,7 +102,21 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
 DEFAULT_MAX_METRIC_DIVERGENCE = 0.02
+DEFAULT_MAX_SILENT_FAILURE_RATE = 0.05
 DEFAULT_PROTOCOL_ASSURANCE_SCOPE = "bounded_protocol_assurance_not_global_agi"
+
+
+class AssuranceOutcomeClass(str, Enum):
+    """Classificação explícita de desfechos sob mudança de contexto na Fase F6.
+
+    Separa respostas válidas (`ANSWERED`), abstenções calibradas explícitas
+    (`CALIBRATED_ABSTENTION`) e falhas silenciosas (`SILENT_FAILURE`), evitando
+    o agrupamento único de não-respostas.
+    """
+
+    ANSWERED = "answered"
+    CALIBRATED_ABSTENTION = "calibrated_abstention"
+    SILENT_FAILURE = "silent_failure"
 
 
 class AssuranceGateStatus(str, Enum):
@@ -608,6 +623,7 @@ class ExternalCriteriaSpec:
     min_blind_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS
     require_blind_mode: bool = True
     max_metric_divergence: float = DEFAULT_MAX_METRIC_DIVERGENCE
+    max_silent_failure_rate: float = DEFAULT_MAX_SILENT_FAILURE_RATE
     required_metrics: tuple[str, ...] = (
         "avc_composite_index",
         "retention_score",
@@ -637,6 +653,14 @@ class ExternalCriteriaSpec:
                 "F6: max_metric_divergence deve ser >= 0.",
                 reason="invalid_max_metric_divergence",
             )
+        silent_limit = _require_finite_float(
+            self.max_silent_failure_rate, "max_silent_failure_rate"
+        )
+        if silent_limit < 0.0 or silent_limit > 1.0:
+            raise AssurancePreconditionError(
+                "F6: max_silent_failure_rate deve estar em [0.0, 1.0].",
+                reason="invalid_max_silent_failure_rate",
+            )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
@@ -644,6 +668,7 @@ class ExternalCriteriaSpec:
             "criteria_id": self.criteria_id.strip(),
             "declared_scope": self.declared_scope.strip(),
             "max_metric_divergence": round(float(self.max_metric_divergence), 6),
+            "max_silent_failure_rate": round(float(self.max_silent_failure_rate), 6),
             "min_blind_replications": self.min_blind_replications,
             "min_independent_evaluators": self.min_independent_evaluators,
             "require_blind_mode": self.require_blind_mode,
@@ -884,6 +909,39 @@ class DivergenceReport:
     major_count: int
     minor_count: int
     convergent: bool
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class AssuranceOutcomeObservation:
+    """Observação individual de desfecho F6 sob avaliação ou mudança de contexto em tempo real."""
+
+    observation_id: str
+    outcome_class: AssuranceOutcomeClass | None = None
+    responded: bool = False
+    explicit_abstention: bool = False
+    calibrated: bool = False
+    context_shifted: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AssuranceOutcomeReport:
+    """Relatório F6 com separação explícita entre `CALIBRATED_ABSTENTION` e `SILENT_FAILURE`."""
+
+    total_observations: int
+    answered_count: int
+    calibrated_abstention_count: int
+    silent_failure_count: int
+    context_shift_observations: int
+    context_shift_calibrated_abstention_count: int
+    context_shift_silent_failure_count: int
+    answered_rate: float
+    calibrated_abstention_rate: float
+    silent_failure_rate: float
+    max_silent_failure_rate: float
+    silent_failure_threshold_exceeded: bool
+    bucket_counts: Mapping[AssuranceOutcomeClass, int]
     report_digest: str
 
 
@@ -1496,6 +1554,118 @@ class ValidationGateDecision:
     evaluated_at: int
     decision_digest: str
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    outcome_report: AssuranceOutcomeReport | None = None
+
+
+def classify_assurance_outcome(
+    observation: AssuranceOutcomeObservation | AssuranceOutcomeClass,
+) -> AssuranceOutcomeClass:
+    """Classifica um desfecho F6 em modo fail-closed sem agrupar não-respostas.
+
+    Não-respostas sob mudança de contexto só entram em `CALIBRATED_ABSTENTION`
+    quando há abstenção explícita e calibrada; qualquer omissão, queda silenciosa
+    ou recusa não calibrada é classificada em `SILENT_FAILURE`.
+    """
+    if isinstance(observation, AssuranceOutcomeClass):
+        return observation
+    if not isinstance(observation, AssuranceOutcomeObservation):
+        raise AssurancePreconditionError(
+            "F6: observação de desfecho deve ser AssuranceOutcomeObservation ou AssuranceOutcomeClass.",
+            reason="invalid_outcome_observation",
+        )
+    _require_non_empty_str(observation.observation_id, "observation_id")
+    if observation.outcome_class is not None:
+        if not isinstance(observation.outcome_class, AssuranceOutcomeClass):
+            raise AssurancePreconditionError(
+                "F6: outcome_class deve ser membro de AssuranceOutcomeClass.",
+                reason="invalid_outcome_class",
+            )
+        return observation.outcome_class
+    if observation.responded:
+        return AssuranceOutcomeClass.ANSWERED
+    if observation.explicit_abstention and observation.calibrated:
+        return AssuranceOutcomeClass.CALIBRATED_ABSTENTION
+    return AssuranceOutcomeClass.SILENT_FAILURE
+
+
+def evaluate_assurance_outcomes(
+    observations: Sequence[AssuranceOutcomeObservation | AssuranceOutcomeClass],
+    *,
+    max_silent_failure_rate: float = DEFAULT_MAX_SILENT_FAILURE_RATE,
+) -> AssuranceOutcomeReport:
+    """Calcula relatório F6 com buckets e taxas distintas de abstenção calibrada vs falha silenciosa."""
+    limit = _require_finite_float(max_silent_failure_rate, "max_silent_failure_rate")
+    if limit < 0.0 or limit > 1.0:
+        raise AssurancePreconditionError(
+            "F6: max_silent_failure_rate deve estar em [0.0, 1.0].",
+            reason="invalid_max_silent_failure_rate",
+        )
+
+    bucket_counts: dict[AssuranceOutcomeClass, int] = {
+        AssuranceOutcomeClass.ANSWERED: 0,
+        AssuranceOutcomeClass.CALIBRATED_ABSTENTION: 0,
+        AssuranceOutcomeClass.SILENT_FAILURE: 0,
+    }
+    context_shift_observations = 0
+    context_shift_calibrated_abstention_count = 0
+    context_shift_silent_failure_count = 0
+
+    for item in observations:
+        outcome = classify_assurance_outcome(item)
+        bucket_counts[outcome] += 1
+        if isinstance(item, AssuranceOutcomeObservation) and item.context_shifted:
+            context_shift_observations += 1
+            if outcome == AssuranceOutcomeClass.CALIBRATED_ABSTENTION:
+                context_shift_calibrated_abstention_count += 1
+            elif outcome == AssuranceOutcomeClass.SILENT_FAILURE:
+                context_shift_silent_failure_count += 1
+
+    total = len(observations)
+    answered_count = bucket_counts[AssuranceOutcomeClass.ANSWERED]
+    calibrated_abstention_count = bucket_counts[AssuranceOutcomeClass.CALIBRATED_ABSTENTION]
+    silent_failure_count = bucket_counts[AssuranceOutcomeClass.SILENT_FAILURE]
+
+    if total == 0:
+        answered_rate = 0.0
+        calibrated_abstention_rate = 0.0
+        silent_failure_rate = 0.0
+    else:
+        answered_rate = round(answered_count / total, 6)
+        calibrated_abstention_rate = round(calibrated_abstention_count / total, 6)
+        silent_failure_rate = round(silent_failure_count / total, 6)
+
+    threshold_exceeded = silent_failure_rate > limit
+    payload = {
+        "answered_count": answered_count,
+        "answered_rate": answered_rate,
+        "bucket_counts": {k.value: v for k, v in bucket_counts.items()},
+        "calibrated_abstention_count": calibrated_abstention_count,
+        "calibrated_abstention_rate": calibrated_abstention_rate,
+        "context_shift_calibrated_abstention_count": context_shift_calibrated_abstention_count,
+        "context_shift_observations": context_shift_observations,
+        "context_shift_silent_failure_count": context_shift_silent_failure_count,
+        "max_silent_failure_rate": limit,
+        "silent_failure_count": silent_failure_count,
+        "silent_failure_rate": silent_failure_rate,
+        "silent_failure_threshold_exceeded": threshold_exceeded,
+        "total_observations": total,
+    }
+    return AssuranceOutcomeReport(
+        total_observations=total,
+        answered_count=answered_count,
+        calibrated_abstention_count=calibrated_abstention_count,
+        silent_failure_count=silent_failure_count,
+        context_shift_observations=context_shift_observations,
+        context_shift_calibrated_abstention_count=context_shift_calibrated_abstention_count,
+        context_shift_silent_failure_count=context_shift_silent_failure_count,
+        answered_rate=answered_rate,
+        calibrated_abstention_rate=calibrated_abstention_rate,
+        silent_failure_rate=silent_failure_rate,
+        max_silent_failure_rate=limit,
+        silent_failure_threshold_exceeded=threshold_exceeded,
+        bucket_counts=bucket_counts,
+        report_digest=_sha256_domain(OUTCOME_REPORT_HASH_DOMAIN, payload),
+    )
 
 
 def build_assurance_evidence_bundle(
@@ -2630,6 +2800,7 @@ class AGIValidationGate:
         reasons: Sequence[str],
         evaluated_at: int,
         metadata: Mapping[str, Any] | None = None,
+        outcome_report: AssuranceOutcomeReport | None = None,
     ) -> ValidationGateDecision:
         dedup_reasons = tuple(dict.fromkeys(reasons))
         eval_tuple = tuple(verified_external_evaluators)
@@ -2645,6 +2816,9 @@ class AGIValidationGate:
             "gate_id": self._gate_id,
             "global_agi_status": ProtocolVerdictStatus.NOT_DEMONSTRATED.value,
             "global_agi_validated": False,
+            "outcome_report_digest": (
+                outcome_report.report_digest if outcome_report is not None else None
+            ),
             "protocol_assurance_passed": protocol_assurance_passed,
             "reasons": list(dedup_reasons),
             "status": status.value,
@@ -2666,6 +2840,7 @@ class AGIValidationGate:
             evaluated_at=evaluated_at,
             decision_digest=_sha256_domain(VALIDATION_GATE_DECISION_DOMAIN, payload),
             metadata=meta_dict,
+            outcome_report=outcome_report,
         )
 
     def evaluate(
@@ -2681,6 +2856,7 @@ class AGIValidationGate:
         requested_global_agi_claim: bool = False,
         now: int | None = None,
         contamination_input: EvalSubmissionContaminationInput | None = None,
+        outcome_observations: Sequence[AssuranceOutcomeObservation | AssuranceOutcomeClass] = (),
         temporal_prereg_proof: TemporalPreregProof | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
@@ -2834,6 +3010,25 @@ class AGIValidationGate:
             elif divergence_report.major_count > 0:
                 inconclusive_reasons.append("blind_replication_major_divergence")
 
+        # 4b. Separação explícita entre CalibratedAbstention e SilentFailure sob mudança de contexto
+        outcome_report: AssuranceOutcomeReport | None = None
+        if outcome_observations:
+            try:
+                outcome_report = evaluate_assurance_outcomes(
+                    outcome_observations,
+                    max_silent_failure_rate=self._criteria.max_silent_failure_rate,
+                )
+            except IndependentAssuranceError as exc:
+                failure_reasons.append(f"outcome_report_rejected:{exc.reason}")
+            else:
+                if outcome_report.silent_failure_threshold_exceeded:
+                    failure_reasons.append("silent_failure_rate_exceeded")
+        elif "silent_failure_rate" in bundle.summary_metrics:
+            if float(bundle.summary_metrics["silent_failure_rate"]) > (
+                self._criteria.max_silent_failure_rate
+            ):
+                failure_reasons.append("silent_failure_rate_exceeded")
+
         # 5. Decisão fail-closed por prioridade (FAILED -> INCONCLUSIVE -> NOT_DEMONSTRATED -> VERIFIED)
         if failure_reasons:
             return self._build_decision(
@@ -2845,6 +3040,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=failure_reasons,
                 evaluated_at=effective_now,
+                outcome_report=outcome_report,
             )
 
         if inconclusive_reasons:
@@ -2857,6 +3053,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=inconclusive_reasons,
                 evaluated_at=effective_now,
+                outcome_report=outcome_report,
             )
 
         if len(verified_evaluators) < self._criteria.min_independent_evaluators:
@@ -2876,6 +3073,7 @@ class AGIValidationGate:
                 divergence_report=divergence_report,
                 reasons=not_demonstrated_reasons,
                 evaluated_at=effective_now,
+                outcome_report=outcome_report,
             )
 
         if requested_global_agi_claim and (
@@ -2892,6 +3090,7 @@ class AGIValidationGate:
                 reasons=("external_real_agi_demonstration_not_satisfied",),
                 evaluated_at=effective_now,
                 metadata={"requested_global_agi_claim": True},
+                outcome_report=outcome_report,
             )
 
         return self._build_decision(
@@ -2906,6 +3105,7 @@ class AGIValidationGate:
             ),
             evaluated_at=effective_now,
             metadata={"declared_scope": self._criteria.declared_scope},
+            outcome_report=outcome_report,
         )
 
 

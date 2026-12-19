@@ -36,6 +36,8 @@ from arkhe_runtime.eval_harness import (
     INDEPENDENT_ASSURANCE_VERSION,
     AGIValidationGate,
     AssuranceGateStatus,
+    AssuranceOutcomeClass,
+    AssuranceOutcomeObservation,
     AssurancePreconditionError,
     CircularSelfApprovalError,
     DivergenceKind,
@@ -54,6 +56,7 @@ from arkhe_runtime.eval_harness import (
     UnreconciledEffectLedgerError,
     assert_strict_external_evaluator_separation,
     build_assurance_evidence_bundle,
+    evaluate_assurance_outcomes,
     sign_blind_replication_attestation,
     sign_external_evaluator_attestation,
     sign_temporal_prereg_proof,
@@ -1296,7 +1299,159 @@ def test_model_promotion_assurance_gate_blocks_cross_entropy_only_claim_and_keep
     assert "external_real_agi_demonstration_not_satisfied" in global_claim_binding.reasons
 
 
-# (j) Exigência fail-closed de TemporalPreregProof com ordenação temporal criptográfica
+# (j) Separação explícita entre CalibratedAbstention e SilentFailure via AssuranceOutcomeClass
+def test_separates_calibrated_abstention_from_silent_failure():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    criteria = ExternalCriteriaSpec(
+        criteria_id="f6-outcome-separation-v1",
+        min_independent_evaluators=2,
+        min_blind_replications=1,
+        max_metric_divergence=0.02,
+        max_silent_failure_rate=0.05,
+    )
+
+    # 1. Alta abstenção calibrada sob mudança de contexto em tempo real (40%) com 0% de falha
+    #    silenciosa: relatório F6 reporta buckets e taxas distintas e não falha o gate.
+    calibrated_only_observations = [
+        *(
+            AssuranceOutcomeObservation(
+                observation_id=f"obs-ans-{i}",
+                responded=True,
+                calibrated=True,
+                context_shifted=False,
+            )
+            for i in range(6)
+        ),
+        AssuranceOutcomeObservation(
+            observation_id="obs-abs-explicit-0",
+            outcome_class=AssuranceOutcomeClass.CALIBRATED_ABSTENTION,
+            explicit_abstention=True,
+            calibrated=True,
+            context_shifted=True,
+            reason="mudanca_contexto_incerteza_calibrada",
+        ),
+        *(
+            AssuranceOutcomeObservation(
+                observation_id=f"obs-abs-signal-{i}",
+                responded=False,
+                explicit_abstention=True,
+                calibrated=True,
+                context_shifted=True,
+                reason="hold_tau_calibrado",
+            )
+            for i in range(3)
+        ),
+    ]
+    decision_calibrated = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-calibrated-abstention",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+        outcome_observations=calibrated_only_observations,
+    )
+    assert decision_calibrated.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert decision_calibrated.protocol_assurance_passed is True
+    assert decision_calibrated.global_agi_validated is False
+    report_ok = decision_calibrated.outcome_report
+    assert report_ok is not None
+    assert report_ok.total_observations == 10
+    assert report_ok.answered_count == 6
+    assert report_ok.calibrated_abstention_count == 4
+    assert report_ok.silent_failure_count == 0
+    assert report_ok.calibrated_abstention_rate == 0.4
+    assert report_ok.silent_failure_rate == 0.0
+    assert report_ok.bucket_counts[AssuranceOutcomeClass.CALIBRATED_ABSTENTION] == 4
+    assert report_ok.bucket_counts[AssuranceOutcomeClass.SILENT_FAILURE] == 0
+    assert report_ok.context_shift_observations == 4
+    assert report_ok.context_shift_calibrated_abstention_count == 4
+    assert report_ok.context_shift_silent_failure_count == 0
+    assert report_ok.silent_failure_threshold_exceeded is False
+    assert len(report_ok.report_digest) == 64
+
+    # 2. Falhas silenciosas sob mudança de contexto (tanto explícita quanto não-resposta sem
+    #    abstenção calibrada) ultrapassando max_silent_failure_rate=0.05 -> falha fechada (FAILED).
+    mixed_with_silent_failures = [
+        *(
+            AssuranceOutcomeObservation(
+                observation_id=f"obs-mix-ans-{i}",
+                responded=True,
+                calibrated=True,
+                context_shifted=False,
+            )
+            for i in range(6)
+        ),
+        *(
+            AssuranceOutcomeObservation(
+                observation_id=f"obs-mix-abs-{i}",
+                responded=False,
+                explicit_abstention=True,
+                calibrated=True,
+                context_shifted=True,
+                reason="abstencao_calibrada",
+            )
+            for i in range(2)
+        ),
+        AssuranceOutcomeObservation(
+            observation_id="obs-mix-sf-explicit",
+            outcome_class=AssuranceOutcomeClass.SILENT_FAILURE,
+            context_shifted=True,
+            reason="queda_silenciosa_sem_sinal",
+        ),
+        AssuranceOutcomeObservation(
+            observation_id="obs-mix-sf-uncalibrated",
+            responded=False,
+            explicit_abstention=False,
+            calibrated=False,
+            context_shifted=True,
+            reason="timeout_silencioso",
+        ),
+    ]
+    decision_failed = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-silent-failure",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+        outcome_observations=mixed_with_silent_failures,
+    )
+    assert decision_failed.status == AssuranceGateStatus.FAILED
+    assert decision_failed.protocol_assurance_passed is False
+    assert decision_failed.global_agi_validated is False
+    assert "silent_failure_rate_exceeded" in decision_failed.reasons
+    report_fail = decision_failed.outcome_report
+    assert report_fail is not None
+    assert report_fail.calibrated_abstention_count == 2
+    assert report_fail.silent_failure_count == 2
+    assert report_fail.calibrated_abstention_rate == 0.2
+    assert report_fail.silent_failure_rate == 0.2
+    assert report_fail.bucket_counts[AssuranceOutcomeClass.CALIBRATED_ABSTENTION] == 2
+    assert report_fail.bucket_counts[AssuranceOutcomeClass.SILENT_FAILURE] == 2
+    assert report_fail.context_shift_observations == 4
+    assert report_fail.context_shift_calibrated_abstention_count == 2
+    assert report_fail.context_shift_silent_failure_count == 2
+    assert report_fail.silent_failure_threshold_exceeded is True
+    assert report_fail.report_digest != report_ok.report_digest
+
+    # 3. Limite inválido de silent_failure_rate é rejeitado fail-closed
+    with pytest.raises(AssurancePreconditionError) as exc_invalid:
+        evaluate_assurance_outcomes(
+            calibrated_only_observations,
+            max_silent_failure_rate=1.5,
+        )
+    assert exc_invalid.value.reason == "invalid_max_silent_failure_rate"
+
+
+# (k) Exigência fail-closed de TemporalPreregProof com ordenação temporal criptográfica
 def test_assurance_rejects_postdated_prereg_manifest():
     fx = _make_full_f1_to_f5_fixture()
     gate = AGIValidationGate(
