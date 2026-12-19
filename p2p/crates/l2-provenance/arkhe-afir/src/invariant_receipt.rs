@@ -275,6 +275,7 @@ pub fn compute_acal_inference_root(
         AcalTauLabel::Derivado => 3,
         AcalTauLabel::Hipotese => 4,
         AcalTauLabel::NaoEncontrado => 5,
+        AcalTauLabel::Indeterminado => 6,
     };
     hasher.update(&[tau_tag]);
 
