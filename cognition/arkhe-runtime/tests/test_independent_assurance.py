@@ -45,6 +45,9 @@ from arkhe_runtime.eval_harness import (
     ExternalEvaluatorIdentity,
     ExternalEvaluatorRole,
     ForecastEvidenceForbiddenError,
+    PretrainingPromotionBundle,
+    PretrainingPromotionError,
+    PretrainingPromotionGate,
     ReplicationMode,
     TransitiveInvalidationError,
     UnreconciledEffectLedgerError,
@@ -53,6 +56,7 @@ from arkhe_runtime.eval_harness import (
     sign_blind_replication_attestation,
     sign_external_evaluator_attestation,
     verify_assurance_evidence_bundle,
+    verify_pretraining_promotion_eligibility,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -62,6 +66,7 @@ from arkhe_runtime.experiment_contract import (
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
+    ForecastRecord,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
@@ -1050,8 +1055,152 @@ def test_complete_protocol_verification_with_independent_signed_external_replica
     assert "external_real_agi_demonstration_not_satisfied" in global_claim_decision.reasons
 
 
-# (h) Gate de promoção off-chain bloqueia claim só de cross-entropy e mantém global_agi_validated=False
+# (h) Ponte fail-closed PretrainingPromotionGate (F1/F2/F4/F6 -> ModelRegistry)
 def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_false():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-pretraining-bridge",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-pretraining-bridge-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert f6_decision.global_agi_validated is False
+
+    f4_isoflop_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.42,
+        confidence_interval=(1.35, 1.49),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    # 1. Evidência contendo apenas métricas de pré-treino sem veredito F2/F6 -> bloqueado fail-closed
+    ce_only_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_isoflop_forecast.forecast_id,
+        f2_independent_eval_digest="",
+        f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
+        weights_sha256=weights_sha256,
+        external_replication_count=0,
+        evidence_metrics={
+            "cross_entropy_loss": 0.12,
+            "validation_loss": 0.14,
+            "perplexity": 1.15,
+            "bpb": 0.17,
+        },
+        global_agi_validated=True,
+    )
+    dec_ce_only = verify_pretraining_promotion_eligibility(
+        ce_only_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f4_forecast=f4_isoflop_forecast,
+        requested_global_agi_claim=True,
+        now=NOW,
+    )
+    assert dec_ce_only.eligible is False
+    assert dec_ce_only.global_agi_validated is False
+    assert "pretraining_only_metrics_without_f2_f6" in dec_ce_only.reasons
+    assert "pretraining_only_metrics_rejected" in dec_ce_only.reasons
+    assert (
+        "global_agi_validated_locked_false_without_external_replication_and_f6"
+        in dec_ce_only.reasons
+    )
+    with pytest.raises(PretrainingPromotionError):
+        gate.assert_eligible(
+            ce_only_bundle,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+
+    # 2. Mesmo com ganho arbitrário de cross-entropy loss e F1+F2+F4, sem replicação externa (<1)
+    #    a promoção falha e global_agi_validated permanece estritamente False.
+    no_replication_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_isoflop_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=0,
+        evidence_metrics={"cross_entropy_loss": 0.0001, "ood_score": 0.82},
+        global_agi_validated=True,
+    )
+    dec_no_rep = gate.evaluate(
+        no_replication_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_no_rep.eligible is False
+    assert dec_no_rep.global_agi_validated is False
+    assert "insufficient_external_replications" in dec_no_rep.reasons
+
+    # 3. Hash de pesos divergente do ModelRegistry -> bloqueado fail-closed
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_isoflop_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        global_agi_validated=False,
+    )
+    dec_wrong_weights = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=_hex64("8"),
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_wrong_weights.eligible is False
+    assert dec_wrong_weights.global_agi_validated is False
+    assert "weights_sha256_mismatch" in dec_wrong_weights.reasons
+
+    # 4. Promoção liberada SOMENTE com F1 + F4 ForecastRecord + F2 independente + F6 aprovado +
+    #    weights_sha256 consistente + replicação externa >= 1, mantendo global_agi_validated == False.
+    dec_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
+    assert dec_ok.weights_sha256 == weights_sha256
+    assert dec_ok.external_replication_count == 1
+
+
+# (i) Gate de promoção off-chain (`evaluate_model_promotion_assurance_gate`) bloqueia claim só de
+#     cross-entropy e mantém global_agi_validated=False
+def test_model_promotion_assurance_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_false():
     from arkhe_runtime.independent_assurance import evaluate_model_promotion_assurance_gate
 
     fx = _make_full_f1_to_f5_fixture()
