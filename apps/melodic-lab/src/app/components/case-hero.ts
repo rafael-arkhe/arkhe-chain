@@ -73,11 +73,13 @@ import { PipelineService } from '../services/pipeline.service';
                 {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
               </span>
             </div>
-            <span class="text-[10px] text-amber-300/80">
+            <span class="text-[10px]" [class]="pipeline.decisionStatus() === 'uncalibrated' ? 'text-rose-300' : 'text-amber-300/80'">
               @if (pipeline.decisionStatus() === 'above_threshold') {
                 Acima do limiar de exemplo > {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
-              } @else {
+              } @else if (pipeline.decisionStatus() === 'below_threshold') {
                 Abaixo do Limiar
+              } @else {
+                Não calibrado
               }
             </span>
           </div>
@@ -105,8 +107,8 @@ import { PipelineService } from '../services/pipeline.service';
                 &le; {{ (pipeline.alpha() * 100).toFixed(0) }}%
               </span>
             </div>
-            <span class="text-[10px] text-purple-300/80">
-              k={{ mathCeil((pipeline.calibrationResult().n_calibration + 1) * (1 - pipeline.alpha())) }} (Válido)
+            <span class="text-[10px]" [class]="pipeline.calibrationResult().calibration_valid ? 'text-purple-300/80' : 'text-rose-300'">
+              k={{ mathCeil((pipeline.calibrationResult().n_calibration + 1) * (1 - pipeline.alpha())) }} {{ pipeline.calibrationResult().calibration_valid ? '(Válido)' : '(Inválido)' }}
             </span>
           </div>
         </div>
