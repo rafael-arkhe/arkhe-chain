@@ -394,8 +394,14 @@ impl SafetyPlaneEngine {
         Ok(())
     }
 
-    /// Immediately invalidates the host-local `SafetyEpochLease` in shared memory so all other
-    /// runtimes on the same host fail closed without waiting for the next on-chain block.
+    /// Invalida imediatamente o `SafetyEpochLease` local em memória compartilhada para que todos
+    /// os peers co-localizados no mesmo host falhem fechados sem aguardar o próximo bloco on-chain.
+    ///
+    /// A invalidação via `bus.invalidate_local` muta o JSON em SHM sem a chave privada Ed25519 de
+    /// assinatura do lease (evitando expor essa chave ao daemon local); como `verify_lease_at`
+    /// valida as assinaturas Ed25519 antes de inspecionar `local_estop_revoked`, os peers recebem
+    /// `SafetyLeaseError::InvalidSignature` em modo fail-closed (enquanto `LocalEStopRevoked` é
+    /// retornado apenas quando um lease de revogação é assinado pela chave confiável).
     fn invalidate_local_lease(&self, reason: &str) {
         if let Some(bus) = &self.lease_bus {
             let _ = bus.invalidate_local(reason);

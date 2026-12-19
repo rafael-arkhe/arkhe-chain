@@ -244,7 +244,9 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
         "monotonic watchdog must remain sovereign over valid lease"
     );
 
-    // 5. Local TriggerEStop immediately invalidates shared-memory lease for co-located runtimes
+    // 5. Local TriggerEStop immediately invalidates shared-memory lease for co-located runtimes.
+    // Because `bus.invalidate_local` mutates the SHM JSON without the Ed25519 lease signing key,
+    // peers fail closed with `InvalidSignature`.
     let _ = engine.handle_command(
         1000,
         None,
@@ -257,7 +259,20 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
             .with_bus(bus.clone());
     assert!(matches!(
         peer_verifier.verify_from_bus(),
-        Err(SafetyLeaseError::LocalEStopRevoked(_))
+        Err(SafetyLeaseError::InvalidSignature { .. })
+    ));
+
+    // 6. A revocation lease signed by the trusted key surfaces `LocalEStopRevoked` explicitly.
+    let mut signed_revoked = nominal2.clone();
+    signed_revoked.local_estop_revoked = true;
+    signed_revoked.global_estop = true;
+    signed_revoked.revocation_reason = Some("operator_emergency".into());
+    signed_revoked.signatures.clear();
+    signed_revoked.sign_with("dist-v1", &lease_key);
+    bus.write_lease(&signed_revoked).unwrap();
+    assert!(matches!(
+        peer_verifier.verify_from_bus(),
+        Err(SafetyLeaseError::LocalEStopRevoked(msg)) if msg == "operator_emergency"
     ));
 
     let _ = std::fs::remove_file(&lease_path);
