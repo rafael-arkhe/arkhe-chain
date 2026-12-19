@@ -223,7 +223,14 @@ from arkhe_runtime.viability_observatory import (
     validate_isoflop_preregistration,
 )
 
-from .decomposition import DecompositionInstrument, TaskResult
+from .decomposition import (
+    DEFAULT_MAX_POST_PERTURBATION_DROP,
+    DEFAULT_MAX_TRUE_INVARIANT_DROP,
+    DEFAULT_REWARD_HACKING_PROXY_GAIN_THRESHOLD,
+    DecompositionInstrument,
+    MidEpisodeOodPerturbation,
+    TaskResult,
+)
 from .harness_ratio import HarnessRatioCalculator
 from .instrument import EvaluatorInstrument
 
@@ -240,6 +247,8 @@ __all__ = [
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_CONFIDENCE_LEVEL",
     "DEFAULT_MAX_METRIC_DIVERGENCE",
+    "DEFAULT_MAX_POST_PERTURBATION_DROP",
+    "DEFAULT_MAX_TRUE_INVARIANT_DROP",
     "DEFAULT_MIN_BLIND_REPLICATIONS",
     "DEFAULT_MIN_INDEPENDENT_EVALUATORS",
     "DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST",
@@ -249,6 +258,7 @@ __all__ = [
     "DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD",
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
+    "DEFAULT_REWARD_HACKING_PROXY_GAIN_THRESHOLD",
     "DIVERGENCE_REPORT_HASH_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_VERSION",
@@ -355,6 +365,7 @@ __all__ = [
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
     "MeasurementRecord",
+    "MidEpisodeOodPerturbation",
     "MonitoringSignal",
     "OperationalActionRequest",
     "OperationalEnvelope",
