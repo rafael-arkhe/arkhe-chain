@@ -115,8 +115,8 @@ Init
         ├─► [OK] Ready (TrustedAnchorCursor válido)
         │     └─► TxOpen (exclusive_write_lock adquirido)
         │           ├─► TxPrepared (WAL Prepare + fsync)
-        │           │     ├─► Committed (WAL Commit + fsync + âncora atômica) ─► Ready
-        │           │     └─► Aborted (WAL Abort + fsync) ────────────────────► Ready
+        │           │     ├─► Committed (commit.anchor atômico + fsync(dir) + anchor_history.log) ─► Ready
+        │           │     └─► Aborted (WAL Abort + fsync) ────────────────────────────────────────► Ready
         │           └─► Aborted (falha de validação pré-WAL) ─────────────────► Ready
         └─► [ERRO FATAL] HaltedFailClosed (nenhuma escrita ou leitura confiável permitida)
 ```

@@ -39,7 +39,7 @@
 
 ---
 
-## 3. Invariantes da Política Raiz M0 (`M0-I1` a `M0-I6`)
+## 3. Invariantes da Política Raiz M0 (`M0-I1` a `M0-I9`)
 
 | ID | Invariante | Definição Normativa |
 | --- | --- | --- |

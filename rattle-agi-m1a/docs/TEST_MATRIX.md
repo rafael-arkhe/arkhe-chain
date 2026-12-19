@@ -101,16 +101,16 @@ Cada linha mapeia um identificador único (`T-001` até `T-164`, sem lacunas) pa
 | `T-065` | `TX-I1` | `m1a-store` | Segunda instância conseguir adquirir `exclusive_write_lock` simultaneamente | Fase 3: NOT_IMPLEMENTED |
 | `T-066` | `TX-I1` | `m1a-store` | Escrita em disco ocorrer sem `exclusive_write_lock` ativo | Fase 3: NOT_IMPLEMENTED |
 | `T-067` | `ARC-08` | `m1a-store` | Liberação de `exclusive_write_lock` não ocorrer em caso de erro de validação | Fase 3: NOT_IMPLEMENTED |
-| `T-068` | `ARC-07` | `m1a-store` | Abertura de `anchor.json` como symlink ser aceita em vez de `SymlinkRejected` | Fase 3: NOT_IMPLEMENTED |
+| `T-068` | `ARC-07` | `m1a-store` | Abertura de `commit.anchor` como symlink ser aceita em vez de `SymlinkRejected` | Fase 3: NOT_IMPLEMENTED |
 | `T-069` | `ARC-07` | `m1a-store` | Abertura de `wal.log` como symlink ser aceita em vez de `SymlinkRejected` | Fase 3: NOT_IMPLEMENTED |
-| `T-070` | `ARC-07` | `m1a-store` | Abertura de `entries.log` como symlink ser aceita em vez de `SymlinkRejected` | Fase 3: NOT_IMPLEMENTED |
+| `T-070` | `ARC-07` | `m1a-store` | Abertura de `events.log` como symlink ser aceita em vez de `SymlinkRejected` | Fase 3: NOT_IMPLEMENTED |
 | `T-071` | `ARC-07` | `m1a-store` | Diretório raiz ser symlink ou conter componente intermediário symlink e ser aceito | Fase 3: NOT_IMPLEMENTED |
 | `T-072` | `M1A-I7` | `m1a-store` | Caminho relativo contendo `..` escapar da raiz canônica do store | Fase 3: NOT_IMPLEMENTED |
 | `T-073` | `ARC-07` | `m1a-store` | Troca TOCTOU de arquivo sob a raiz entre checagem e abertura não ser bloqueada | Fase 3: NOT_IMPLEMENTED |
-| `T-074` | `M1A-I4` | `m1a-store` | Substituição da âncora sobrescrever `anchor.json` in-place sem arquivo `.tmp` + `rename` | Fase 3: NOT_IMPLEMENTED |
-| `T-075` | `M1A-I4` | `m1a-store` | Falha simulada durante escrita de `anchor.json.tmp` corromper a âncora anterior | Fase 3: NOT_IMPLEMENTED |
+| `T-074` | `M1A-I4` | `m1a-store` | Substituição da âncora sobrescrever `commit.anchor` in-place sem arquivo `.tmp` + `rename` | Fase 3: NOT_IMPLEMENTED |
+| `T-075` | `M1A-I4` | `m1a-store` | Falha simulada durante escrita de `commit.anchor.tmp` corromper a âncora anterior | Fase 3: NOT_IMPLEMENTED |
 | `T-076` | `M1A-I4` | `m1a-store` | Substituição da âncora omitir `sync_all()` no arquivo temporário ou `fsync` no diretório pai | Fase 3: NOT_IMPLEMENTED |
-| `T-077` | `M1A-I4` | `m1a-store` | Arquivo órfão `anchor.json.tmp` impedir inicialização limpa na recuperação | Fase 3: NOT_IMPLEMENTED |
+| `T-077` | `M1A-I4` | `m1a-store` | Arquivo órfão `commit.anchor.tmp` impedir inicialização limpa na recuperação | Fase 3: NOT_IMPLEMENTED |
 | `T-078` | `M1A-I7` | `m1a-store` | Leitura de arquivo acima do teto máximo de bytes provocar alocação ilimitada | Fase 3: NOT_IMPLEMENTED |
 | `T-079` | `WAL-I1` | `m1a-tx` | Primeiro frame WAL iniciar com `wal_seq != 1` | Fase 3: NOT_IMPLEMENTED |
 | `T-080` | `WAL-I1` | `m1a-tx` | Frame WAL subsequente aceitar salto de `wal_seq` (ex.: `1 -> 3`) | Fase 3: NOT_IMPLEMENTED |
@@ -161,13 +161,13 @@ Cada linha mapeia um identificador único (`T-001` até `T-164`, sem lacunas) pa
 | `T-125` | `TX-I4` | `m1a-log` | Commit atualizar âncora antes de `fsync` do frame `Commit` no WAL | Fase 5: NOT_IMPLEMENTED |
 | `T-126` | `TX-I6` | `m1a-log` | Leitura concorrente observar mutação em estado `TxPrepared` antes do commit da âncora | Fase 5: NOT_IMPLEMENTED |
 | `T-127` | `M1A-I4` | `m1a-log` | Crash após `Prepare` (antes de `Commit`) não recuperar exatamente para o estado `N` | Fase 5: NOT_IMPLEMENTED |
-| `T-128` | `M1A-I4` | `m1a-log` | Crash após `entries.log` (antes de `Commit` no WAL) não reconciliar para o estado `N` | Fase 5: NOT_IMPLEMENTED |
-| `T-129` | `M1A-I4` | `m1a-log` | Crash após `Commit` no WAL (antes do `rename` da âncora) não completar atomicamente para `N + 1` | Fase 5: NOT_IMPLEMENTED |
-| `T-130` | `M1A-I1` | `m1a-log` | Crash com `Commit` no WAL mas entrada `N + 1` ausente/corrompida no log não acionar `HaltedFailClosed` | Fase 5: NOT_IMPLEMENTED |
+| `T-128` | `M1A-I4` | `m1a-log` | Crash após `events.log` (`EVENT_SYNCED`, antes de `commit.anchor`) promover implicitamente órfão em vez de manter `last_committed_seq = N` (`P0-15`) | Fase 5: NOT_IMPLEMENTED |
+| `T-129` | `M1A-I4` | `m1a-log` | Crash pré-`fsync(dir)` em `rename(temp, commit.anchor)` não recuperar deterministicamente Estado A (`N`) ou Estado B (`N + 1` + `fsync(dir)` + `anchor_history.log`) (`P0-14`) | Fase 5: NOT_IMPLEMENTED |
+| `T-130` | `M1A-I1` | `m1a-log` | Crash com `commit.anchor` em `N` mas `events.log` truncado/corrompido abaixo de `N` não acionar `HaltedFailClosed` | Fase 5: NOT_IMPLEMENTED |
 | `T-131` | `M1A-I6` | `m1a-log` | Recuperação pular qualquer entrada em `1..=N` ao construir `TrustedAnchorCursor` | Fase 5: NOT_IMPLEMENTED |
 | `T-132` | `M1A-I6` | `m1a-log` | Adulteração na entrada `1` (ou qualquer `k < N`) não ser detectada na recuperação integral `1..=N` | Fase 5: NOT_IMPLEMENTED |
 | `T-133` | `M1A-I6` | `m1a-log` | `TrustedAnchorCursor` ser construído fora da rota de verificação integral `1..=N` | Fase 5: NOT_IMPLEMENTED |
-| `T-134` | `M1A-I2` | `m1a-log` | Substituir `anchor.json` por âncora antiga `N - 1` não ser detectado como rollback | Fase 5: NOT_IMPLEMENTED |
+| `T-134` | `M1A-I2` | `m1a-log` | Substituir `commit.anchor` por âncora antiga `N - 1` ou âncora conflitante no mesmo `seq` não ser detectado como rollback/fork | Fase 5: NOT_IMPLEMENTED |
 | `T-135` | `M1A-I6` | `m1a-log` | Recuperação executada repetidamente não ser idempotente no `TrustedAnchorCursor` e `state_root` | Fase 5: NOT_IMPLEMENTED |
 | `T-136` | `M1A-I1` | `m1a-log` | Instância em `HaltedFailClosed` aceitar nova chamada `append`/`commit` | Fase 5: NOT_IMPLEMENTED |
 | `T-137` | `ARC-09` | `m1a-checkpoint` | Checkpoint criado sem vínculo explícito a `anchor_seq`, `log_head_digest`, `state_root` e `policy_root` | Fase 5: NOT_IMPLEMENTED |

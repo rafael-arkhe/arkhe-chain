@@ -527,7 +527,9 @@ fn p0_10_to_p0_16_and_p1_19_to_p1_25_v1_3_draft_closures_present() {
     let recovery = read_text(&docs_dir.join("RECOVERY_PROTOCOL.md"));
     let invariants = read_text(&docs_dir.join("INVARIANTS.md"));
     let trust = read_text(&docs_dir.join("TRUST_BOUNDARIES.md"));
+    let threat = read_text(&docs_dir.join("THREAT_MODEL.md"));
     let preimages = read_text(&docs_dir.join("HASH_PREIMAGES.md"));
+    let matrix = read_text(&docs_dir.join("TEST_MATRIX.md"));
 
     // P0-10..P0-16 e P1-19..P1-25 obrigatórios em SPECIFICATION.md
     for idx in 10..=16 {
@@ -571,6 +573,9 @@ fn p0_10_to_p0_16_and_p1_19_to_p1_25_v1_3_draft_closures_present() {
     // P0-12: revogação via anchor_authority_epoch em M0 histórico, nunca sig.timestamp
     for (doc_name, content) in [
         ("SPECIFICATION.md", &spec),
+        ("TRUST_BOUNDARIES.md", &trust),
+        ("THREAT_MODEL.md", &threat),
+        ("INVARIANTS.md", &invariants),
         ("RECOVERY_PROTOCOL.md", &recovery),
         ("HASH_PREIMAGES.md", &preimages),
     ] {
@@ -587,6 +592,7 @@ fn p0_10_to_p0_16_and_p1_19_to_p1_25_v1_3_draft_closures_present() {
     // P0-13: não-equivocação de witnesses e resolução determinística de fork no mesmo seq
     for (doc_name, content) in [
         ("SPECIFICATION.md", &spec),
+        ("THREAT_MODEL.md", &threat),
         ("COMMIT_PROTOCOL.md", &commit),
         ("RECOVERY_PROTOCOL.md", &recovery),
     ] {
@@ -637,6 +643,11 @@ fn p0_10_to_p0_16_and_p1_19_to_p1_25_v1_3_draft_closures_present() {
             );
         }
     }
+    // Anti-regressão P0-14/P0-15 em TEST_MATRIX.md: nenhum resíduo de anchor.json/entries.log ou WAL Commit como ponto de linearização
+    assert!(
+        !matrix.contains("anchor.json") && !matrix.contains("entries.log"),
+        "TEST_MATRIX.md deve referenciar exclusivamente commit.anchor e events.log (P0-14/P0-15)"
+    );
 }
 
 #[test]
@@ -649,8 +660,17 @@ fn p0_10_status_discipline_forbids_verified_on_not_run_items() {
     ];
     let tracked_not_run_items = ["P0-2", "P0-3", "Portão 7", "P0-CRYPTO-01"];
 
-    for rel in ["README.md", "docs/SPECIFICATION.md", "docs/TEST_MATRIX.md"] {
+    for rel in [
+        "README.md",
+        "docs/SPECIFICATION.md",
+        "docs/ARCHITECTURE.md",
+        "docs/TEST_MATRIX.md",
+    ] {
         let content = read_text(&ws_root.join(rel));
+        assert!(
+            content.contains("M1-A HOMOLOGATION MASTER MATRIX v1.3-draft"),
+            "{rel} deve referenciar explicitamente 'M1-A HOMOLOGATION MASTER MATRIX v1.3-draft' (P0-10)"
+        );
         for status in required_statuses {
             assert!(
                 content.contains(status),
