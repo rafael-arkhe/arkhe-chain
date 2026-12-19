@@ -10,10 +10,13 @@
 //! - MG-7: decisão imutável `GateDecision` com `proof_hash` SHA-256 canônico.
 
 use crate::attention_schema::{
-    AttentionLesionReport, AttentionLesionTarget, AttentionProcessObservation,
-    AttentionSchemaSelfModel, AttentionSchemaSnapshot, AttentionSchemaStatus, ControlTransition,
-    LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace,
-    ProcessSelfReport, SelfModelScope, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
+    AstDissociationError, AttentionLesionReport, AttentionLesionTarget,
+    AttentionProcessObservation, AttentionRegimeEnvelope, AttentionRegimeShiftDetector,
+    AttentionRegimeShiftReason, AttentionRegimeVerdict, AttentionSchemaSelfModel,
+    AttentionSchemaSnapshot, AttentionSchemaStatus, CalibratedAttentionRegimeDetector,
+    ControlTransition, LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter,
+    LiveAttentionTelemetryTrace, ProcessSelfReport, SelfModelScope,
+    PROVISIONAL_SCHEMA_TRACKING_ALPHA,
 };
 use crate::gwt_hot::{
     AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
@@ -410,6 +413,7 @@ struct AstProcessSelfModelState {
     focus_transitions_tracked: u64,
     estimated_transition: ControlTransition,
     last_process_confidence_bps: Option<u16>,
+    regime_envelope: AttentionRegimeEnvelope,
 }
 
 impl Default for AstProcessSelfModelState {
@@ -426,6 +430,7 @@ impl Default for AstProcessSelfModelState {
             focus_transitions_tracked: 0,
             estimated_transition: ControlTransition::Idle,
             last_process_confidence_bps: None,
+            regime_envelope: AttentionRegimeEnvelope::default(),
         }
     }
 }
@@ -2250,6 +2255,7 @@ impl LiveAstTelemetryAdapter for MetacognitiveGate {
             tau_status,
             tau_label: tau_status.as_tau_label().to_string(),
             criteria_tau_status: TauEpistemicStatus::Hipotese,
+            regime_verdict: None,
         }
     }
 
@@ -2267,6 +2273,43 @@ impl LiveAstTelemetryAdapter for MetacognitiveGate {
 }
 
 impl LiveAcalTelemetryAdapter for MetacognitiveGate {}
+
+impl MetacognitiveGate {
+    /// Atualiza o envelope calibrado de detecção de regime-shift / OOD do Attention Schema.
+    pub fn set_attention_regime_envelope(
+        &mut self,
+        envelope: AttentionRegimeEnvelope,
+    ) -> Result<(), AstDissociationError> {
+        envelope.validate()?;
+        self.ast_self_model.regime_envelope = envelope;
+        Ok(())
+    }
+}
+
+impl AttentionRegimeShiftDetector for MetacognitiveGate {
+    fn regime_envelope(&self) -> AttentionRegimeEnvelope {
+        self.ast_self_model.regime_envelope
+    }
+
+    fn evaluate_regime_shift(
+        &self,
+        observation: &AttentionProcessObservation,
+        snapshot: &AttentionSchemaSnapshot,
+        base_tau: TauEpistemicStatus,
+    ) -> AttentionRegimeVerdict {
+        CalibratedAttentionRegimeDetector::try_new(self.ast_self_model.regime_envelope)
+            .map(|detector| detector.evaluate_regime_shift(observation, snapshot, base_tau))
+            .unwrap_or_else(|_| AttentionRegimeVerdict {
+                within_envelope: false,
+                effective_tau_status: TauEpistemicStatus::Hold,
+                effective_tau_label: TauEpistemicStatus::Hold.as_tau_label().to_string(),
+                breach_reasons: vec![AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope],
+                focus_share_drift_bps: 0,
+                competition_drift_bps: 0,
+                max_observed_signal_noise: f64::NAN,
+            })
+    }
+}
 
 #[cfg(test)]
 mod tests {

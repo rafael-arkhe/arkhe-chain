@@ -1350,6 +1350,7 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
                     .as_tau_label()
                     .into(),
                 criteria_tau_status: TauEpistemicStatus::Hipotese,
+                regime_verdict: None,
             }
         }
 

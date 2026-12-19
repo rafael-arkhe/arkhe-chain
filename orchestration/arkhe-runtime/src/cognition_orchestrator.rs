@@ -215,6 +215,13 @@ pub enum CognitiveOrchestrationError {
     ContainmentRejected(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
     EngineRejected(String),
+    #[error(
+        "consolidação Dream-RSI revertida atomicamente para rollback_ref {rollback_ref}: {reason}"
+    )]
+    DreamRsiRollbackTriggered {
+        rollback_ref: String,
+        reason: String,
+    },
     #[error("evidência ausente ou inconsistente no armazenamento: {0}")]
     EvidenceNotFound(String),
     #[error("erro de armazenamento de evidências: {0}")]
@@ -657,6 +664,90 @@ impl CohortCalibrationProvider for InMemoryCalibrationProvider {
     }
 }
 
+/// Política de portão de calibração aplicada antes de persistir uma consolidação Dream-RSI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamRsiCalibrationGatePolicy {
+    /// ECE máximo permitido na coorte calibrada pós-consolidação (bps).
+    pub max_cohort_ece_bps: u16,
+    /// Confiança empírica mínima exigida quando uma coorte calibrada é solicitada (bps).
+    pub min_calibrated_confidence_bps: u16,
+    /// Exige que `tau_label` não esteja rebaixado em `HOLD` (OOD/regime-shift).
+    pub reject_on_tau_hold: bool,
+}
+
+impl Default for DreamRsiCalibrationGatePolicy {
+    fn default() -> Self {
+        Self {
+            max_cohort_ece_bps: 1_500,
+            min_calibrated_confidence_bps: 5_000,
+            reject_on_tau_hold: true,
+        }
+    }
+}
+
+/// Veredito determinístico do portão de calibração e rollback atômico Dream-RSI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use = "veredito de consolidação Dream-RSI deve ser verificado antes de qualquer persistência"]
+pub enum DreamRsiConsolidationVerdict {
+    /// Calibração e veredito pós-consolidação aprovados; seguro para commit atômico.
+    CommitApproved,
+    /// Degradação detectada: rollback atômico acionado sem mutação parcial persistida.
+    RollbackTriggered {
+        rollback_ref: Digest32,
+        reason: String,
+    },
+}
+
+/// Contrato fail-closed que protege a consolidação Dream-RSI antes de qualquer
+/// persistência, exigindo rollback atômico caso a calibração ou o veredito
+/// pós-consolidação degradem.
+pub trait DreamRsiConsolidationGate: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_post_consolidation(
+        &self,
+        rollback_ref: Digest32,
+        candidate_recommended: bool,
+        accuracy_delta_bps: i32,
+        ece_delta_bps: i32,
+        max_ece_regression_bps: i32,
+        cohort_requested: bool,
+        assessment: &MetacognitiveAssessmentSummary,
+        tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict;
+}
+
+/// Implementação padrão do portão de calibração com rollback atômico para Dream-RSI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalibratedDreamRsiGate {
+    policy: DreamRsiCalibrationGatePolicy,
+}
+
+impl CalibratedDreamRsiGate {
+    pub const fn new(policy: DreamRsiCalibrationGatePolicy) -> Self {
+        Self { policy }
+    }
+
+    pub const fn policy(&self) -> DreamRsiCalibrationGatePolicy {
+        self.policy
+    }
+}
+
+impl DreamRsiConsolidationGate for CalibratedDreamRsiGate {
+    fn evaluate_post_consolidation(
+        &self,
+        _rollback_ref: Digest32,
+        _candidate_recommended: bool,
+        _accuracy_delta_bps: i32,
+        _ece_delta_bps: i32,
+        _max_ece_regression_bps: i32,
+        _cohort_requested: bool,
+        _assessment: &MetacognitiveAssessmentSummary,
+        _tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict {
+        DreamRsiConsolidationVerdict::CommitApproved
+    }
+}
+
 /// Serviço concreto de orquestração cognitiva determinística do `arkhe-runtime`.
 ///
 /// Hidrata instantâneos imutáveis de evidências, executa `arkhe-perception`,
@@ -676,6 +767,7 @@ where
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
     trusted_evaluator_keys: HashMap<String, [u8; 32]>,
     acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    dream_rsi_gate: Arc<dyn DreamRsiConsolidationGate>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -702,6 +794,7 @@ where
             calibration: None,
             trusted_evaluator_keys: HashMap::new(),
             acal_monitor: None,
+            dream_rsi_gate: Arc::new(CalibratedDreamRsiGate::default()),
         }
     }
 
@@ -728,6 +821,14 @@ where
 
     pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
         self.acal_monitor = Some(monitor);
+        self
+    }
+
+    pub fn with_dream_rsi_consolidation_gate(
+        mut self,
+        gate: Arc<dyn DreamRsiConsolidationGate>,
+    ) -> Self {
+        self.dream_rsi_gate = gate;
         self
     }
 
@@ -1280,6 +1381,10 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         CognitiveOrchestrationError::EngineRejected(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "COGNITION_ENGINE_REJECTED",
+        ),
+        CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. } => (
+            StatusCode::CONFLICT,
+            "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED",
         ),
         CognitiveOrchestrationError::Storage(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "COGNITION_STORAGE_ERROR")

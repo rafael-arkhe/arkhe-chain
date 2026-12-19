@@ -114,6 +114,7 @@ pub fn normalize_tau_status_label(raw: &str) -> &'static str {
         "CONFIRMADO" => "CONFIRMADO",
         "REPORTADO" => "REPORTADO",
         "NÃO ENCONTRADO" | "NAO_ENCONTRADO" => "NÃO ENCONTRADO",
+        "HOLD" => "HOLD",
         _ => "DESCONHECIDO",
     }
 }
@@ -628,7 +629,7 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
                 hex::decode(attestation_digest.trim())
                     .unwrap_or_else(|_| attestation_digest.as_bytes().to_vec())
             }
-            AcalProvenance::InMemorySimulation => Vec::new(),
+            AcalProvenance::InMemorySimulation | AcalProvenance::RuntimeHttpObserved => Vec::new(),
         };
         let calibration_error_e6 =
             u64::from(report.actual_focus_share_bps.abs_diff(report.reported_focus_share_bps))
