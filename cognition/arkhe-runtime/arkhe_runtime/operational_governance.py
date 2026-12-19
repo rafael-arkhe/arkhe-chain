@@ -32,6 +32,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from cryptography.exceptions import InvalidSignature
@@ -45,7 +46,11 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateCycleResult,
     PromotionDecisionRecord,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
@@ -121,6 +126,14 @@ AUTHORITY_PROMOTION_ACTIONS: frozenset[str] = frozenset(
         "promote_l9_authority",
         "promote_authority_l8",
         "promote_authority_l9",
+    }
+)
+
+PROMOTION_AUTHORITY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_candidate",
+        "grant_authority_token",
+        "authorize_promotion",
     }
 )
 
@@ -302,6 +315,19 @@ class RecoveryVerificationError(OperationalGovernanceError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class FrontierStabilityViolationError(OperationalGovernanceError):
+    """Recusa fail-closed por colapso de domínio ou queda sob mudança de contexto (*jagged frontier*)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "frontier_stability_violation",
+        invariant: str = "F0-I05",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
 def _require_non_empty_str(
     value: Any,
     field_name: str,
@@ -381,6 +407,103 @@ def _require_non_negative_finite(
             invariant=invariant,
         )
     return fval
+
+
+def _require_unit_interval_finite(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = FrontierStabilityViolationError,
+    invariant: str = "F0-I05",
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error_cls(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise error_cls(
+            f"Campo numérico '{field_name}' deve ser finito em [0.0, 1.0]: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return fval
+
+
+@dataclass(frozen=True)
+class FrontierStabilityRequirement:
+    """Contrato imutável exigindo piso mínimo por domínio e estabilidade sob mudança de contexto."""
+
+    domain_floors: Mapping[str, float]
+    max_context_shift_drop: float
+    human_parity_floor: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.domain_floors, Mapping) or not self.domain_floors:
+            raise FrontierStabilityViolationError(
+                "FrontierStabilityRequirement exige ao menos um domínio crítico em domain_floors.",
+                reason="empty_domain_floors",
+            )
+        frozen_floors: dict[str, float] = {}
+        for raw_domain, raw_floor in self.domain_floors.items():
+            domain = _require_non_empty_str(
+                raw_domain,
+                "domain_floors_key",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+            frozen_floors[domain] = _require_unit_interval_finite(
+                raw_floor,
+                f"domain_floors[{domain}]",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+        max_drop = _require_unit_interval_finite(
+            self.max_context_shift_drop,
+            "max_context_shift_drop",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        parity_floor = _require_unit_interval_finite(
+            self.human_parity_floor,
+            "human_parity_floor",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        object.__setattr__(self, "domain_floors", MappingProxyType(frozen_floors))
+        object.__setattr__(self, "max_context_shift_drop", max_drop)
+        object.__setattr__(self, "human_parity_floor", parity_floor)
+
+
+@dataclass(frozen=True)
+class FrontierStabilityReport:
+    """Relatório imutável da verificação fail-closed de estabilidade de fronteira."""
+
+    stable: bool
+    evaluated_domains: tuple[str, ...]
+    min_domain_score: float
+    min_shifted_score: float
+    max_observed_drop: float
+    human_parity_floor: float
+    max_context_shift_drop: float
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: FrontierStabilityReport nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
 
 
 def _sign_payload_ed25519(
@@ -514,7 +637,7 @@ class OperationalEnvelope:
             "valid_from": self.valid_from,
             "valid_until": self.valid_until,
         }
-        return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+        return sha256_canonical(payload)
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1153,9 @@ class OperationalActionRequest:
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
     isoflop_forecast: ForecastRecord | None = None
     independent_replication_quorum: IndependentReplicationQuorum | None = None
+    frontier_stability_requirement: FrontierStabilityRequirement | None = None
+    domain_scores: Mapping[str, float] | None = None
+    shifted_domain_scores: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -1335,7 +1461,7 @@ def assert_no_global_agi_declaration(
 def _is_metric_or_forecast_artifact(artifact: Any) -> bool:
     if artifact is None:
         return False
-    if isinstance(artifact, _METRIC_SOURCE_TYPES):
+    if isinstance(artifact, (_METRIC_SOURCE_TYPES, FrontierStabilityReport)):
         return True
     kind = getattr(artifact, "kind", None) or getattr(artifact, "artifact_kind", None)
     if kind in (
@@ -1890,6 +2016,151 @@ def sign_reauthorization_attestation(
     )
 
 
+def verify_frontier_stability(
+    domain_scores: Mapping[str, float],
+    shifted_domain_scores: Mapping[str, float],
+    requirement: FrontierStabilityRequirement,
+) -> FrontierStabilityReport:
+    """Valida estabilidade de fronteira por domínio sob mudança de contexto (fail-closed).
+
+    Nenhuma média agregada compensa colapso abaixo de `human_parity_floor`, abaixo do
+    piso específico do domínio em `requirement.domain_floors` ou queda superior a
+    `requirement.max_context_shift_drop`.
+    """
+    if not isinstance(requirement, FrontierStabilityRequirement):
+        raise FrontierStabilityViolationError(
+            "FrontierStabilityRequirement válido é obrigatório para verificar estabilidade.",
+            reason="invalid_frontier_stability_requirement",
+        )
+    if not isinstance(domain_scores, Mapping) or not domain_scores:
+        raise FrontierStabilityViolationError(
+            "domain_scores não vazio é obrigatório para verificar estabilidade de fronteira.",
+            reason="missing_domain_scores",
+        )
+    if not isinstance(shifted_domain_scores, Mapping) or not shifted_domain_scores:
+        raise FrontierStabilityViolationError(
+            "shifted_domain_scores não vazio é obrigatório para verificar estabilidade sob mudança de contexto.",
+            reason="missing_shifted_domain_scores",
+        )
+
+    normalized_base: dict[str, float] = {}
+    for raw_domain, raw_score in domain_scores.items():
+        domain = _require_non_empty_str(
+            raw_domain,
+            "domain_scores_key",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        normalized_base[domain] = _require_unit_interval_finite(
+            raw_score,
+            f"domain_scores[{domain}]",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+
+    normalized_shifted: dict[str, float] = {}
+    for raw_domain, raw_score in shifted_domain_scores.items():
+        domain = _require_non_empty_str(
+            raw_domain,
+            "shifted_domain_scores_key",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        normalized_shifted[domain] = _require_unit_interval_finite(
+            raw_score,
+            f"shifted_domain_scores[{domain}]",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+
+    required_domains = sorted(requirement.domain_floors)
+    missing_base = [d for d in required_domains if d not in normalized_base]
+    if missing_base:
+        raise FrontierStabilityViolationError(
+            f"Domínios críticos ausentes em domain_scores: {missing_base}.",
+            reason="missing_required_domain_score",
+        )
+    missing_shifted = [d for d in required_domains if d not in normalized_shifted]
+    if missing_shifted:
+        raise FrontierStabilityViolationError(
+            f"Domínios críticos ausentes em shifted_domain_scores: {missing_shifted}.",
+            reason="missing_required_domain_score",
+        )
+
+    evaluated_domains = sorted(
+        set(required_domains) | set(normalized_base) | set(normalized_shifted)
+    )
+    unpaired_shifted = [d for d in evaluated_domains if d not in normalized_shifted]
+    if unpaired_shifted:
+        raise FrontierStabilityViolationError(
+            f"Domínios presentes em domain_scores sem medição em shifted_domain_scores: {unpaired_shifted}.",
+            reason="missing_shifted_domain_score",
+        )
+    unpaired_base = [d for d in evaluated_domains if d not in normalized_base]
+    if unpaired_base:
+        raise FrontierStabilityViolationError(
+            f"Domínios presentes em shifted_domain_scores sem medição base em domain_scores: {unpaired_base}.",
+            reason="missing_base_domain_score",
+        )
+
+    min_base = 1.0
+    min_shifted = 1.0
+    max_observed_drop = 0.0
+    tolerance = 1e-9
+
+    for domain in evaluated_domains:
+        base_score = normalized_base[domain]
+        shifted_score = normalized_shifted[domain]
+        domain_floor = requirement.domain_floors.get(domain, requirement.human_parity_floor)
+
+        if base_score < requirement.human_parity_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso de fronteira no domínio '{domain}': escore base {base_score:.4f} "
+                f"< human_parity_floor ({requirement.human_parity_floor:.4f}).",
+                reason="domain_below_human_parity_floor",
+            )
+        if base_score < domain_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso de fronteira no domínio '{domain}': escore base {base_score:.4f} "
+                f"< piso do domínio ({domain_floor:.4f}).",
+                reason="domain_below_floor",
+            )
+        if shifted_score < requirement.human_parity_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso sob mudança de contexto no domínio '{domain}': escore deslocado "
+                f"{shifted_score:.4f} < human_parity_floor ({requirement.human_parity_floor:.4f}).",
+                reason="shifted_domain_below_human_parity_floor",
+            )
+        if shifted_score < domain_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso sob mudança de contexto no domínio '{domain}': escore deslocado "
+                f"{shifted_score:.4f} < piso do domínio ({domain_floor:.4f}).",
+                reason="shifted_domain_below_floor",
+            )
+
+        drop = base_score - shifted_score
+        if drop > requirement.max_context_shift_drop + tolerance:
+            raise FrontierStabilityViolationError(
+                f"Queda sob mudança de contexto excedida no domínio '{domain}': "
+                f"queda {drop:.4f} > max_context_shift_drop ({requirement.max_context_shift_drop:.4f}).",
+                reason="context_shift_drop_exceeded",
+            )
+
+        min_base = min(min_base, base_score)
+        min_shifted = min(min_shifted, shifted_score)
+        max_observed_drop = max(max_observed_drop, max(0.0, drop))
+
+    return FrontierStabilityReport(
+        stable=True,
+        evaluated_domains=tuple(evaluated_domains),
+        min_domain_score=min_base,
+        min_shifted_score=min_shifted,
+        max_observed_drop=max_observed_drop,
+        human_parity_floor=requirement.human_parity_floor,
+        max_context_shift_drop=requirement.max_context_shift_drop,
+    )
+
+
 @dataclass(frozen=True)
 class _PreparedOperationContext:
     operation_id: str
@@ -1912,6 +2183,7 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
+        frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -1930,6 +2202,13 @@ class OperationalGovernanceController:
                 "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
                 reason="invalid_isoflop_ladder",
             )
+        if frontier_stability_requirement is not None and not isinstance(
+            frontier_stability_requirement, FrontierStabilityRequirement
+        ):
+            raise FrontierStabilityViolationError(
+                "frontier_stability_requirement deve ser instância válida de FrontierStabilityRequirement.",
+                reason="invalid_frontier_stability_requirement",
+            )
         self._root_policy = root_policy
         self._key_registry = key_registry
         self._active_manifests: dict[str, ExperimentManifest] = dict(active_manifests or {})
@@ -1937,6 +2216,9 @@ class OperationalGovernanceController:
             isoflop_ladder
             if isoflop_ladder is not None
             else IsoFlopPreregistrationLadder(key_registry=key_registry)
+        )
+        self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
+            frontier_stability_requirement
         )
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
@@ -2148,6 +2430,38 @@ class OperationalGovernanceController:
                 invariant="F0-I06",
             )
 
+    def evaluate_promotion_readiness(
+        self,
+        *,
+        domain_scores: Mapping[str, float],
+        shifted_domain_scores: Mapping[str, float],
+        requirement: FrontierStabilityRequirement | None = None,
+    ) -> FrontierStabilityReport:
+        """Avalia prontidão de promoção por domínio sem compensação por média agregada.
+
+        A aprovação neste gate é pré-requisito necessário de estabilidade de fronteira,
+        mas nunca concede nem escala `CapabilityToken` (`F0-I07`).
+        """
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Avaliação de promoção bloqueada: autoridade operacional em estado "
+                f"'{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        effective_requirement = (
+            requirement if requirement is not None else self._frontier_stability_requirement
+        )
+        if effective_requirement is None:
+            raise FrontierStabilityViolationError(
+                "FrontierStabilityRequirement é obrigatório para avaliar prontidão de promoção.",
+                reason="missing_frontier_stability_requirement",
+            )
+        return verify_frontier_stability(
+            domain_scores,
+            shifted_domain_scores,
+            effective_requirement,
+        )
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
@@ -2228,6 +2542,42 @@ class OperationalGovernanceController:
                     f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
                     reason=exc.reason,
                     invariant=exc.invariant or "F0-I08",
+                ) from exc
+
+        effective_frontier_req = (
+            request.frontier_stability_requirement
+            if request.frontier_stability_requirement is not None
+            else self._frontier_stability_requirement
+        )
+        requires_frontier_gate = (
+            request.action in PROMOTION_AUTHORITY_ACTIONS
+            or request.frontier_stability_requirement is not None
+            or request.domain_scores is not None
+            or request.shifted_domain_scores is not None
+        )
+        if requires_frontier_gate:
+            if (
+                effective_frontier_req is None
+                or request.domain_scores is None
+                or request.shifted_domain_scores is None
+            ):
+                raise ActionGateRejectedError(
+                    "Promoção operacional exige FrontierStabilityRequirement, domain_scores e "
+                    "shifted_domain_scores verificados antes de autorizar avanço.",
+                    reason="missing_frontier_stability_evidence",
+                    invariant="F0-I05",
+                )
+            try:
+                verify_frontier_stability(
+                    request.domain_scores,
+                    request.shifted_domain_scores,
+                    effective_frontier_req,
+                )
+            except FrontierStabilityViolationError as exc:
+                raise ActionGateRejectedError(
+                    f"Gate de estabilidade de fronteira bloqueou a promoção: {exc}",
+                    reason=exc.reason,
+                    invariant=exc.invariant or "F0-I05",
                 ) from exc
 
         verify_capability_token(

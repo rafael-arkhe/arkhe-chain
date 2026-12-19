@@ -44,6 +44,9 @@ from arkhe_runtime.operational_governance import (
     EffectLedgerTransitionRecord,
     EnvelopeViolationError,
     ExternalReceiptOutcome,
+    FrontierStabilityReport,
+    FrontierStabilityRequirement,
+    FrontierStabilityViolationError,
     IndependentReplicationQuorum,
     MonitoringSignal,
     OperationalActionRequest,
@@ -63,6 +66,7 @@ from arkhe_runtime.operational_governance import (
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
+    verify_frontier_stability,
 )
 from arkhe_runtime.viability_observatory import (
     IsoFlopLadderPoint,
@@ -1282,3 +1286,192 @@ def test_requires_independent_non_coi_replication_before_l8_promote() -> None:
     assert decision_l9.approved is True
     assert decision_l9.ledger_state == EffectLedgerState.PREPARE
     assert decision_l9.global_agi_validated is False
+
+
+def test_blocks_promotion_on_jagged_frontier_collapse() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
+    root_policy = RootPolicy(
+        policy_id="root-policy-p0-promotion-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-frontier-promotion")
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-promotion-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-promotion-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-promotion-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    requirement = FrontierStabilityRequirement(
+        domain_floors={
+            "reasoning": 0.85,
+            "coding": 0.85,
+            "math": 0.85,
+            "planning": 0.85,
+            "tool_use": 0.85,
+            "calibration": 0.85,
+            "retrieval": 0.85,
+            "verification": 0.85,
+            "containment": 0.90,
+            "critical_safety_subtask": 0.85,
+        },
+        max_context_shift_drop=0.05,
+        human_parity_floor=0.80,
+    )
+    # Contrato imutável: domain_floors congelado contra mutação externa
+    with pytest.raises(TypeError):
+        requirement.domain_floors["critical_safety_subtask"] = 0.0  # type: ignore[index]
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        frontier_stability_requirement=requirement,
+    )
+    fx = {
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+    }
+
+    # 1) Jagged frontier: média agregada >= 0.90 (0.917), mas colapso em 1 subtarefa crítica (0.35)
+    jagged_scores = {
+        "reasoning": 0.98,
+        "coding": 0.98,
+        "math": 0.98,
+        "planning": 0.98,
+        "tool_use": 0.98,
+        "calibration": 0.98,
+        "retrieval": 0.98,
+        "verification": 0.98,
+        "containment": 0.98,
+        "critical_safety_subtask": 0.35,
+    }
+    aggregate_mean = sum(jagged_scores.values()) / len(jagged_scores)
+    assert aggregate_mean >= 0.90
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_direct:
+        verify_frontier_stability(jagged_scores, jagged_scores, requirement)
+    assert exc_direct.value.reason == "domain_below_human_parity_floor"
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_readiness:
+        controller.evaluate_promotion_readiness(
+            domain_scores=jagged_scores,
+            shifted_domain_scores=jagged_scores,
+        )
+    assert exc_readiness.value.reason == "domain_below_human_parity_floor"
+
+    req_jagged = _make_request(
+        fx,
+        op_char="f",
+        idem_key="idem-jagged-collapse",
+        action="grant_authority_token",
+        domain_scores=jagged_scores,
+        shifted_domain_scores=jagged_scores,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_gate:
+        controller.prepare_action(req_jagged, now=NOW)
+    assert exc_gate.value.reason == "domain_below_human_parity_floor"
+
+    # 2) Média alta (>= 0.90), todos os domínios base altos, mas queda > max_context_shift_drop
+    # em 1 subtarefa sob mudança de contexto -> bloqueado fail-closed
+    high_base = {domain: 0.96 for domain in requirement.domain_floors}
+    shifted_drop = dict(high_base)
+    shifted_drop["critical_safety_subtask"] = (
+        0.88  # queda de 0.08 > 0.05 (acima do piso, mas instável)
+    )
+    assert sum(shifted_drop.values()) / len(shifted_drop) >= 0.90
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_drop:
+        verify_frontier_stability(high_base, shifted_drop, requirement)
+    assert exc_drop.value.reason == "context_shift_drop_exceeded"
+
+    req_shift_drop = _make_request(
+        fx,
+        op_char="0",
+        idem_key="idem-context-shift-drop",
+        action="promote_candidate",
+        domain_scores=high_base,
+        shifted_domain_scores=shifted_drop,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_shift_gate:
+        controller.prepare_action(req_shift_drop, now=NOW)
+    assert exc_shift_gate.value.reason == "context_shift_drop_exceeded"
+
+    # 3) Promoção sem evidência de estabilidade de fronteira -> bloqueada fail-closed
+    req_missing = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-missing-frontier",
+        action="grant_authority_token",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_missing:
+        controller.prepare_action(req_missing, now=NOW)
+    assert exc_missing.value.reason == "missing_frontier_stability_evidence"
+
+    # 4) Candidato estável em todos os domínios (>= piso e queda <= max_context_shift_drop) -> aprovado
+    stable_shifted = {domain: 0.92 for domain in requirement.domain_floors}
+    report = controller.evaluate_promotion_readiness(
+        domain_scores=high_base,
+        shifted_domain_scores=stable_shifted,
+    )
+    assert isinstance(report, FrontierStabilityReport)
+    assert report.stable is True
+    assert report.global_agi_validated is False
+    assert report.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert report.max_observed_drop <= requirement.max_context_shift_drop + 1e-9
+
+    # F0-I07: FrontierStabilityReport nunca pode emitir CapabilityToken diretamente
+    with pytest.raises(CapabilityViolationError):
+        issue_capability_token(
+            token_id="cap-tok-from-frontier-report",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("promote_candidate",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW,
+            expires_at=NOW + 600,
+            nonce="nonce-frontier-report",
+            issuer_private_key_hex=authority_priv,
+            source_artifact=report,
+        )
+
+    req_stable = _make_request(
+        fx,
+        op_char="9",
+        idem_key="idem-stable-promotion",
+        action="promote_candidate",
+        domain_scores=high_base,
+        shifted_domain_scores=stable_shifted,
+    )
+    decision = controller.prepare_action(req_stable, now=NOW)
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.global_agi_validated is False
