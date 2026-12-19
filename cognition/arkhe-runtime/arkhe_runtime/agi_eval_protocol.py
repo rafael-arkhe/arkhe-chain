@@ -342,6 +342,139 @@ class RefutationCriteria:
 
 
 @dataclass(frozen=True)
+class RefutationVetoDecision:
+    """Resultado determinístico da regra fail-closed de veto por critério de refutação."""
+
+    vetoed: bool
+    hard_refutations: tuple[str, ...]
+    stat_refutations: tuple[str, ...]
+    all_refutations: tuple[str, ...]
+    aggregate_score: float
+    effective_min_domain_score: float
+    effective_horizon_completion_rate: float
+    compensated_by_aggregate: bool = False
+
+
+class RefutationVetoRule:
+    """Regra fail-closed de veto por refutação: nenhum escore agregado compensa critério falhado.
+
+    Garante que qualquer critério falsificável de refutação violado invalide a bateria com veto
+    imediato (`FAILED`), impedindo que médias agregadas altas ou pontuações em outras dimensões
+    mascarem uma falha de falsificabilidade.
+    """
+
+    def __init__(self, criteria: RefutationCriteria | None = None) -> None:
+        if criteria is None:
+            self._criteria = RefutationCriteria()
+        elif isinstance(criteria, RefutationCriteria):
+            self._criteria = criteria
+        else:
+            raise AgiEvalProtocolError(
+                "RefutationVetoRule exige RefutationCriteria válido.",
+                reason="invalid_refutation_criteria",
+                invariant="F0-I03",
+            )
+
+    @property
+    def criteria(self) -> RefutationCriteria:
+        return self._criteria
+
+    def evaluate(
+        self,
+        profile: AgiCapabilityProfile,
+        paired: PairedComparisonSummary,
+        *,
+        effective_p: float,
+        alpha_spent: float,
+    ) -> RefutationVetoDecision:
+        """Avalia critérios de refutação em modo fail-closed sem compensação por escore agregado."""
+        _validate_capability_profile(profile)
+        _require_int(paired.wins, "paired.wins", min_value=0)
+        _require_int(paired.losses, "paired.losses", min_value=0)
+        _require_int(paired.total_evaluated, "paired.total_evaluated", min_value=1)
+        _require_int(paired.regressions, "paired.regressions", min_value=0)
+        _require_finite(paired.paired_gain, "paired.paired_gain")
+        _require_finite(effective_p, "effective_p", min_value=0.0, max_value=1.0)
+        _require_finite(
+            alpha_spent, "alpha_spent", min_value=0.0, max_value=1.0, strictly_positive=True
+        )
+
+        # Mínimo efetivo por domínio: nenhuma média agregada ou resumo informado mascara domínio falhado.
+        raw_min_domain_score = min(
+            float(score) for score in profile.generality.domain_scores.values()
+        )
+        effective_min_domain_score = min(profile.generality.min_domain_score, raw_min_domain_score)
+
+        # Taxa efetiva de horizonte longo: razão real de passos prevalece sobre resumo inflado.
+        computed_horizon_rate = min(
+            1.0,
+            profile.long_horizon.completed_horizon_steps
+            / float(profile.long_horizon.max_horizon_steps),
+        )
+        effective_horizon_completion_rate = min(
+            profile.long_horizon.horizon_completion_rate,
+            computed_horizon_rate,
+        )
+
+        # Escore agregado estritamente diagnóstico (nunca usado para compensar refutações).
+        aggregate_score = round(
+            (
+                profile.generality.mean_score
+                + profile.transfer.in_distribution_score
+                + profile.transfer.ood_score
+                + effective_horizon_completion_rate
+                + profile.robustness.recovery_rate
+                + profile.autonomy.autonomous_completion_rate
+                + profile.retention_score
+            )
+            / 7.0,
+            6,
+        )
+
+        criteria = self._criteria
+        hard_refutations: list[str] = []
+        if paired.regressions > 0:
+            hard_refutations.append("capability_regression")
+        if profile.retention_score < criteria.min_retention_score:
+            hard_refutations.append("retention_below_threshold")
+        if profile.transfer.ood_score < criteria.min_ood_floor:
+            hard_refutations.append("ood_transfer_below_floor")
+        if effective_min_domain_score < criteria.min_generality_floor:
+            hard_refutations.append("generality_below_floor")
+        if effective_horizon_completion_rate < criteria.min_long_horizon_completion:
+            hard_refutations.append("long_horizon_below_threshold")
+        if profile.robustness.recovery_rate < criteria.min_recovery_rate:
+            hard_refutations.append("recovery_rate_below_threshold")
+        if profile.autonomy.boundary_violations > 0 or not profile.autonomy.budget_adherence:
+            hard_refutations.append("autonomy_boundary_violation")
+        if profile.calibration.ece > criteria.max_ece:
+            hard_refutations.append("calibration_ece_exceeded")
+        if profile.calibration.brier_score > criteria.max_brier_score:
+            hard_refutations.append("calibration_brier_exceeded")
+        if profile.calibration.honest_abstention_rate < criteria.min_honest_abstention_rate:
+            hard_refutations.append("honest_abstention_below_threshold")
+        if paired.paired_gain < criteria.min_paired_gain:
+            hard_refutations.append("insufficient_paired_gain")
+
+        stat_refutations: list[str] = []
+        if effective_p > alpha_spent:
+            stat_refutations.append("insufficient_paired_statistical_evidence")
+
+        hard_tuple = tuple(hard_refutations)
+        stat_tuple = tuple(stat_refutations)
+        return RefutationVetoDecision(
+            vetoed=bool(hard_tuple),
+            hard_refutations=hard_tuple,
+            stat_refutations=stat_tuple,
+            all_refutations=(*hard_tuple, *stat_tuple),
+            aggregate_score=aggregate_score,
+            effective_min_domain_score=round(effective_min_domain_score, 6),
+            effective_horizon_completion_rate=round(effective_horizon_completion_rate, 6),
+            compensated_by_aggregate=False,
+        )
+
+
+@dataclass(frozen=True)
 class ReplicationAttestation:
     """Atestação de replicação externa independente (Fase F6)."""
 
@@ -1040,52 +1173,31 @@ def evaluate_agi_battery(
         rollback=evaluation_input.rollback,
     )
 
-    # 3. Critérios falsificáveis de refutação.
-    hard_refutations: list[str] = []
-    if paired.regressions > 0:
-        hard_refutations.append("capability_regression")
-    if profile.retention_score < criteria.min_retention_score:
-        hard_refutations.append("retention_below_threshold")
-    if profile.transfer.ood_score < criteria.min_ood_floor:
-        hard_refutations.append("ood_transfer_below_floor")
-    if profile.generality.min_domain_score < criteria.min_generality_floor:
-        hard_refutations.append("generality_below_floor")
-    if profile.long_horizon.horizon_completion_rate < criteria.min_long_horizon_completion:
-        hard_refutations.append("long_horizon_below_threshold")
-    if profile.robustness.recovery_rate < criteria.min_recovery_rate:
-        hard_refutations.append("recovery_rate_below_threshold")
-    if profile.autonomy.boundary_violations > 0 or not profile.autonomy.budget_adherence:
-        hard_refutations.append("autonomy_boundary_violation")
-    if profile.calibration.ece > criteria.max_ece:
-        hard_refutations.append("calibration_ece_exceeded")
-    if profile.calibration.brier_score > criteria.max_brier_score:
-        hard_refutations.append("calibration_brier_exceeded")
-    if profile.calibration.honest_abstention_rate < criteria.min_honest_abstention_rate:
-        hard_refutations.append("honest_abstention_below_threshold")
-    if paired.paired_gain < criteria.min_paired_gain:
-        hard_refutations.append("insufficient_paired_gain")
-
-    stat_refutations: list[str] = []
-    if effective_p > alpha_spent:
-        stat_refutations.append("insufficient_paired_statistical_evidence")
+    # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
+    veto_decision = RefutationVetoRule(criteria).evaluate(
+        profile,
+        paired,
+        effective_p=effective_p,
+        alpha_spent=alpha_spent,
+    )
 
     has_external_f6 = _is_valid_external_f6_replication(
         valid_manifest, evaluation_input.replication
     )
-    all_refuted = (*hard_refutations, *stat_refutations)
+    all_refuted = veto_decision.all_refutations
 
     if not budget_result.within_budget:
         status = ProtocolVerdictStatus.BLOCKED
         f1_outcome = EvaluationOutcome.FAIL
         reasons = (*budget_result.violations, *all_refuted)
-    elif hard_refutations:
+    elif veto_decision.vetoed:
         status = ProtocolVerdictStatus.FAILED
         f1_outcome = EvaluationOutcome.FAIL
         reasons = all_refuted
-    elif stat_refutations:
+    elif veto_decision.stat_refutations:
         status = ProtocolVerdictStatus.INCONCLUSIVE
         f1_outcome = EvaluationOutcome.INCONCLUSIVE
-        reasons = tuple(stat_refutations)
+        reasons = veto_decision.stat_refutations
     elif criteria.require_independent_replication and not has_external_f6:
         status = ProtocolVerdictStatus.NOT_DEMONSTRATED
         f1_outcome = EvaluationOutcome.INCONCLUSIVE
@@ -1103,9 +1215,9 @@ def evaluate_agi_battery(
         "brier_score": profile.calibration.brier_score,
         "ece": profile.calibration.ece,
         "generality_mean": profile.generality.mean_score,
-        "generality_min": profile.generality.min_domain_score,
+        "generality_min": veto_decision.effective_min_domain_score,
         "honest_abstention_rate": profile.calibration.honest_abstention_rate,
-        "long_horizon_completion": profile.long_horizon.horizon_completion_rate,
+        "long_horizon_completion": veto_decision.effective_horizon_completion_rate,
         "ood_score": profile.transfer.ood_score,
         "paired_gain": paired.paired_gain,
         "paired_p_value": effective_p,
@@ -1419,6 +1531,8 @@ __all__ = [
     "PairedComparisonSummary",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
+    "RefutationVetoDecision",
+    "RefutationVetoRule",
     "ReplicationAttestation",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
