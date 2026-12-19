@@ -2747,6 +2747,17 @@ class PretrainingPromotionDecision:
     gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
 
+def _normalize_sha256_hex(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if not _is_hex_len(cleaned, 64) or cleaned == "0" * 64:
+        return None
+    return cleaned
+
+
 def verify_pretraining_promotion_eligibility(
     bundle: PretrainingPromotionBundle,
     *,
@@ -2756,10 +2767,238 @@ def verify_pretraining_promotion_eligibility(
     f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
     f6_decision: ValidationGateDecision | None = None,
     requested_global_agi_claim: bool = False,
+    min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
-    """Assinatura fail-closed do gate de promoção F1/F2/F4/F6 -> `ModelRegistry`."""
-    raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+    """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
+
+    Regras invariantes:
+    - Bloqueia qualquer bundle baseado apenas em métricas de pré-treino
+      (`cross_entropy_loss`, `validation_loss`, `perplexity`, `bpb`) sem veredito F2
+      independente e aprovação F6 (`VERIFIED_IN_PROTOCOL_SCOPE`).
+    - Mantém `global_agi_validated = False` enquanto `external_replication_count < 1` ou
+      sem atestação independente F6 (e em conformidade com F0-I02, nunca libera
+      `global_agi_validated = True` a partir de ganho de cross-entropy loss).
+    - Exige consistência de `f1_experiment_hash`, `isoflop_forecast_id` (F4),
+      `f2_independent_eval_digest`, `f6_assurance_verdict` e `weights_sha256`.
+    """
+    effective_now = int(time.time()) if now is None else now
+    if (
+        isinstance(min_external_replications, bool)
+        or not isinstance(min_external_replications, int)
+        or min_external_replications < 1
+    ):
+        min_external_replications = DEFAULT_MIN_BLIND_REPLICATIONS
+
+    def _make_decision(
+        *,
+        eligible: bool,
+        status: AssuranceGateStatus,
+        bundle_digest: str,
+        weights_hex: str,
+        replication_count: int,
+        reasons: Sequence[str],
+    ) -> PretrainingPromotionDecision:
+        dedup_reasons = tuple(dict.fromkeys(reasons))
+        payload = {
+            "bundle_digest": bundle_digest,
+            "eligible": eligible,
+            "evaluated_at": effective_now,
+            "external_replication_count": replication_count,
+            "gate_version": PRETRAINING_PROMOTION_GATE_VERSION,
+            "global_agi_validated": False,
+            "reasons": list(dedup_reasons),
+            "status": status.value,
+            "weights_sha256": weights_hex,
+        }
+        return PretrainingPromotionDecision(
+            eligible=eligible,
+            status=status,
+            global_agi_validated=False,
+            bundle_digest=bundle_digest,
+            weights_sha256=weights_hex,
+            external_replication_count=replication_count,
+            reasons=dedup_reasons,
+            decision_digest=_sha256_domain(PRETRAINING_PROMOTION_DECISION_DOMAIN, payload),
+            evaluated_at=effective_now,
+            gate_version=PRETRAINING_PROMOTION_GATE_VERSION,
+        )
+
+    if not isinstance(bundle, PretrainingPromotionBundle):
+        return _make_decision(
+            eligible=False,
+            status=AssuranceGateStatus.FAILED,
+            bundle_digest="0" * 64,
+            weights_hex="0" * 64,
+            replication_count=0,
+            reasons=("invalid_pretraining_promotion_bundle",),
+        )
+
+    reasons: list[str] = []
+    bundle_digest = bundle.compute_digest()
+
+    f1_hash = _normalize_sha256_hex(bundle.f1_experiment_hash)
+    if f1_hash is None:
+        reasons.append("invalid_or_missing_f1_experiment_hash")
+
+    forecast_id = (
+        bundle.isoflop_forecast_id.strip() if isinstance(bundle.isoflop_forecast_id, str) else ""
+    )
+    if not forecast_id:
+        reasons.append("missing_isoflop_forecast_id")
+
+    f2_digest = _normalize_sha256_hex(bundle.f2_independent_eval_digest)
+    if f2_digest is None:
+        reasons.append("missing_or_invalid_f2_independent_eval_digest")
+
+    f6_approved = bundle.f6_assurance_verdict is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    if not f6_approved:
+        reasons.append("f6_assurance_verdict_not_approved")
+
+    weights_hex = _normalize_sha256_hex(bundle.weights_sha256)
+    if weights_hex is None:
+        reasons.append("invalid_or_missing_weights_sha256")
+
+    if (
+        isinstance(bundle.external_replication_count, bool)
+        or not isinstance(bundle.external_replication_count, int)
+        or bundle.external_replication_count < 0
+    ):
+        replication_count = 0
+        reasons.append("invalid_external_replication_count")
+    else:
+        replication_count = bundle.external_replication_count
+        if replication_count < min_external_replications:
+            reasons.append("insufficient_external_replications")
+
+    # Validação de evidence_metrics: bloqueia promoção baseada apenas em loss/perplexity/bpb.
+    if not isinstance(bundle.evidence_metrics, Mapping):
+        reasons.append("invalid_evidence_metrics")
+    elif bundle.evidence_metrics:
+        metric_keys: set[str] = set()
+        for raw_key, raw_val in bundle.evidence_metrics.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                reasons.append("invalid_evidence_metrics")
+                continue
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(float(raw_val))
+            ):
+                reasons.append("invalid_evidence_metrics")
+                continue
+            metric_keys.add(raw_key.strip().lower())
+        if metric_keys and metric_keys.issubset(PRETRAINING_ONLY_METRIC_KEYS):
+            if f2_digest is None or not f6_approved:
+                reasons.append("pretraining_only_metrics_without_f2_f6")
+            reasons.append("pretraining_only_metrics_rejected")
+
+    # Invariante F0-I02: global_agi_validated permanece travado em False.
+    if bundle.global_agi_validated or requested_global_agi_claim:
+        if replication_count < min_external_replications or not f6_approved:
+            reasons.append("global_agi_validated_locked_false_without_external_replication_and_f6")
+        else:
+            reasons.append("global_agi_validated_locked_false")
+
+    # Verificação cruzada de weights_sha256 contra ModelRegistry.
+    if expected_weights_sha256 is not None:
+        normalized_expected = _normalize_sha256_hex(expected_weights_sha256)
+        if normalized_expected is None:
+            reasons.append("invalid_expected_weights_sha256")
+        elif weights_hex != normalized_expected:
+            reasons.append("weights_sha256_mismatch")
+
+    # Verificação cruzada F1 (ExperimentManifest).
+    if f1_manifest is not None:
+        if not isinstance(f1_manifest, ExperimentManifest):
+            reasons.append("invalid_f1_manifest")
+        else:
+            try:
+                f1_manifest.validate()
+            except ExperimentContractError:
+                reasons.append("invalid_f1_manifest")
+            else:
+                if f1_hash != f1_manifest.artifact_digest():
+                    reasons.append("f1_experiment_hash_mismatch")
+
+    # Verificação cruzada F4 (ForecastRecord / AvcConditionalForecast).
+    if f4_forecast is not None:
+        if isinstance(f4_forecast, AvcConditionalForecast):
+            f4_record: Any = f4_forecast.forecast_record
+        else:
+            f4_record = f4_forecast
+        if not isinstance(f4_record, ForecastRecord) or (
+            f4_record.kind != ArtifactKind.FORECAST.value
+        ):
+            reasons.append("invalid_f4_forecast_record")
+        elif forecast_id != f4_record.forecast_id:
+            reasons.append("isoflop_forecast_id_mismatch")
+
+    # Verificação cruzada F2 (BatteryVerdict independente).
+    if f2_verdict is not None:
+        if not isinstance(f2_verdict, BatteryVerdict):
+            reasons.append("invalid_f2_verdict")
+        else:
+            if f2_verdict.status is not ProtocolVerdictStatus.PASSED:
+                reasons.append("f2_verdict_not_passed")
+            if (
+                not f2_verdict.contamination_audit.clean
+                or not f2_verdict.contamination_audit.disjoint_splits
+                or f2_verdict.contamination_audit.violations
+            ):
+                reasons.append("f2_verdict_contaminated")
+            if not f2_verdict.budget_result.within_budget or f2_verdict.budget_result.violations:
+                reasons.append("f2_verdict_budget_exceeded")
+            if f2_verdict.global_agi_validated:
+                reasons.append("f2_verdict_invalid_global_agi_claim")
+            if f2_digest != f2_verdict.measurement.digest():
+                reasons.append("f2_independent_eval_digest_mismatch")
+
+    # Verificação cruzada F6 (ValidationGateDecision).
+    if f6_decision is not None:
+        if not isinstance(f6_decision, ValidationGateDecision):
+            reasons.append("invalid_f6_decision")
+        else:
+            if (
+                f6_decision.status is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+                or not f6_decision.protocol_assurance_passed
+            ):
+                reasons.append("f6_decision_not_approved")
+            if f6_decision.global_agi_validated:
+                reasons.append("f6_decision_invalid_global_agi_claim")
+            if len(f6_decision.verified_blind_replications) < min_external_replications:
+                reasons.append("f6_decision_insufficient_blind_replications")
+            elif replication_count > len(f6_decision.verified_blind_replications):
+                reasons.append("external_replication_count_exceeds_f6_verified")
+            if (
+                bundle.f6_decision_digest is not None
+                and _normalize_sha256_hex(bundle.f6_decision_digest) != f6_decision.decision_digest
+            ):
+                reasons.append("f6_decision_digest_mismatch")
+
+    if reasons:
+        only_replication_missing = set(reasons) == {"insufficient_external_replications"}
+        return _make_decision(
+            eligible=False,
+            status=(
+                AssuranceGateStatus.NOT_DEMONSTRATED
+                if only_replication_missing
+                else AssuranceGateStatus.FAILED
+            ),
+            bundle_digest=bundle_digest,
+            weights_hex=weights_hex or ("0" * 64),
+            replication_count=replication_count,
+            reasons=reasons,
+        )
+
+    return _make_decision(
+        eligible=True,
+        status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        bundle_digest=bundle_digest,
+        weights_hex=weights_hex or ("0" * 64),
+        replication_count=replication_count,
+        reasons=("pretraining_promotion_eligible_in_protocol_scope_global_agi_false",),
+    )
 
 
 class PretrainingPromotionGate:
@@ -2793,7 +3032,17 @@ class PretrainingPromotionGate:
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
-        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+        return verify_pretraining_promotion_eligibility(
+            bundle,
+            expected_weights_sha256=expected_weights_sha256,
+            f1_manifest=f1_manifest,
+            f2_verdict=f2_verdict,
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            requested_global_agi_claim=requested_global_agi_claim,
+            min_external_replications=self._min_external_replications,
+            now=now,
+        )
 
     def assert_eligible(
         self,
@@ -2807,4 +3056,24 @@ class PretrainingPromotionGate:
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
-        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+        decision = self.evaluate(
+            bundle,
+            expected_weights_sha256=expected_weights_sha256,
+            f1_manifest=f1_manifest,
+            f2_verdict=f2_verdict,
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            requested_global_agi_claim=requested_global_agi_claim,
+            now=now,
+        )
+        if not decision.eligible:
+            primary_reason = (
+                decision.reasons[0] if decision.reasons else "pretraining_promotion_rejected"
+            )
+            raise PretrainingPromotionError(
+                "PretrainingPromotionGate bloqueou promoção em modo fail-closed: "
+                + ", ".join(decision.reasons),
+                reason=primary_reason,
+                reasons=decision.reasons,
+            )
+        return decision
