@@ -60,7 +60,8 @@ pub use co_attestation::{
     derive_co_attestation_report_data_v2, derive_co_attestation_report_data_with_domain,
     proof_digest_blake3, verify_co_attestation_binding, CoAttestationError, ProofSchemeId,
     ProofSchemePolicy, ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle,
-    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
+    TrustedBaseManifest, CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
+    PQ_STARK_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use collateral_cache::{
