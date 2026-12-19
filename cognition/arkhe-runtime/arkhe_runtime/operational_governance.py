@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -74,6 +75,10 @@ CAPABILITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:F5:CAPABILITY_TOKEN:v1\x00"
 EXTERNAL_EFFECT_RECEIPT_DOMAIN = b"ARKHE:F5:EXTERNAL_RECEIPT:v1\x00"
 RECOVERY_EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F5:RECOVERY_EVIDENCE:v1\x00"
 REAUTHORIZATION_SIGNATURE_DOMAIN = b"ARKHE:F5:REAUTHORIZATION:v1\x00"
+PREREG_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:F5:PREREG_MANIFEST:v1\x00"
+
+ASI_PROMOTION_STAGES: frozenset[str] = frozenset({"L7", "L8", "L9", "L10"})
+_ASI_STAGE_PATTERN = re.compile(r"(?:^|[^a-z0-9])(l(?:7|8|9|10))(?:$|[^a-z0-9])", re.IGNORECASE)
 
 FORBIDDEN_EVIDENCE_SOURCES: frozenset[str] = frozenset(
     {
@@ -560,6 +565,194 @@ class RootPolicy:
                 reason="unverified_receipt_policy_forbidden",
                 invariant="F0-I03",
             )
+
+
+@dataclass(frozen=True)
+class CapabilityVsAuthorityGate:
+    """Contrato imutável que exige pré-registro assinado (Ed25519) e separação Capacidade != Autoridade (L7–L10)."""
+
+    prereg_manifest_digest: str
+    prereg_signature_hex: str
+    prereg_signer_public_key_hex: str
+    root_policy_id: str
+    capability_evidence_digest: str
+    authority_grant_digest: str
+
+    def __post_init__(self) -> None:
+        _require_lower_hex(
+            self.prereg_manifest_digest,
+            64,
+            "prereg_manifest_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_lower_hex(
+            self.prereg_signature_hex,
+            128,
+            "prereg_signature_hex",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_lower_hex(
+            self.prereg_signer_public_key_hex,
+            64,
+            "prereg_signer_public_key_hex",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_non_empty_str(
+            self.root_policy_id,
+            "root_policy_id",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_lower_hex(
+            self.capability_evidence_digest,
+            64,
+            "capability_evidence_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        _require_lower_hex(
+            self.authority_grant_digest,
+            64,
+            "authority_grant_digest",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        if self.capability_evidence_digest == self.authority_grant_digest:
+            raise CapabilityViolationError(
+                "F0-I07: capability_evidence_digest deve ser estritamente diferente de "
+                "authority_grant_digest (separação obrigatória entre evidência de capacidade "
+                "e concessão de autoridade).",
+                reason="capability_authority_digest_conflation",
+                invariant="F0-I07",
+            )
+
+    def prereg_signing_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico do manifesto pré-registrado assinado por Ed25519."""
+        return {
+            "prereg_manifest_digest": self.prereg_manifest_digest,
+            "root_policy_id": self.root_policy_id,
+        }
+
+    def verify_promotion(
+        self,
+        *,
+        root_policy: RootPolicy,
+        key_registry: EvaluatorKeyRegistry,
+        target_stage: str,
+        expected_manifest_digest: str | None = None,
+        source_artifact: Any | None = None,
+    ) -> None:
+        """Verifica em modo fail-closed o pré-registro Ed25519 e a separação Capacidade != Autoridade."""
+        if source_artifact is not None:
+            reject_metric_authority_escalation(
+                source_artifact,
+                requested_authorities=(str(target_stage),),
+            )
+        if not isinstance(root_policy, RootPolicy):
+            raise CapabilityViolationError(
+                "RootPolicy válido é obrigatório para verificar promoção no CapabilityVsAuthorityGate.",
+                reason="missing_root_policy",
+                invariant="F0-I07",
+            )
+        stage_norm = _require_non_empty_str(
+            target_stage,
+            "target_stage",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        ).upper()
+        if stage_norm not in ASI_PROMOTION_STAGES:
+            raise CapabilityViolationError(
+                f"Estágio de promoção '{target_stage}' inválido; esperado um de {sorted(ASI_PROMOTION_STAGES)}.",
+                reason="invalid_promotion_stage",
+                invariant="F0-I07",
+            )
+        if self.root_policy_id != root_policy.policy_id:
+            raise CapabilityViolationError(
+                f"root_policy_id do gate ('{self.root_policy_id}') diverge da RootPolicy ativa "
+                f"('{root_policy.policy_id}').",
+                reason="prereg_root_policy_mismatch",
+                invariant="F0-I07",
+            )
+        if self.capability_evidence_digest == self.authority_grant_digest:
+            raise CapabilityViolationError(
+                "F0-I07: evidência de capacidade não pode ser confundida com concessão de autoridade.",
+                reason="capability_authority_digest_conflation",
+                invariant="F0-I07",
+            )
+        if expected_manifest_digest is not None:
+            exp_dig = _require_lower_hex(
+                expected_manifest_digest,
+                64,
+                "expected_manifest_digest",
+                error_cls=CapabilityViolationError,
+                invariant="F0-I07",
+            )
+            if self.prereg_manifest_digest != exp_dig:
+                raise CapabilityViolationError(
+                    "prereg_manifest_digest diverge do digest esperado do manifesto pré-registrado.",
+                    reason="prereg_manifest_digest_mismatch",
+                    invariant="F0-I07",
+                )
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            raise CapabilityViolationError(
+                "EvaluatorKeyRegistry válido é obrigatório para verificar assinatura do pré-registro.",
+                reason="missing_key_registry_for_prereg",
+                invariant="F0-I07",
+            )
+        trusted_lower = {k.lower() for k in key_registry.trusted_pubkeys}
+        if not trusted_lower or self.prereg_signer_public_key_hex not in trusted_lower:
+            raise CapabilityViolationError(
+                "Chave pública do assinante do manifesto pré-registrado não é confiável ou foi revogada.",
+                reason="untrusted_prereg_signer_public_key",
+                invariant="F0-I07",
+            )
+        message = PREREG_MANIFEST_SIGNATURE_DOMAIN + canonical_json_bytes(
+            self.prereg_signing_payload()
+        )
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(self.prereg_signer_public_key_hex)
+            )
+            pub.verify(bytes.fromhex(self.prereg_signature_hex), message)
+        except (InvalidSignature, ValueError) as exc:
+            raise CapabilityViolationError(
+                "Assinatura Ed25519 do manifesto pré-registrado inválida (fail-closed).",
+                reason="invalid_prereg_manifest_signature",
+                invariant="F0-I07",
+            ) from exc
+
+
+def sign_preregistered_manifest(
+    *,
+    prereg_manifest_digest: str,
+    root_policy_id: str,
+    signer_private_key_hex: str,
+) -> str:
+    """Assina com Ed25519 o manifesto pré-registrado vinculado à `RootPolicy` para o `CapabilityVsAuthorityGate`."""
+    manifest_dig = _require_lower_hex(
+        prereg_manifest_digest,
+        64,
+        "prereg_manifest_digest",
+        error_cls=CapabilityViolationError,
+        invariant="F0-I07",
+    )
+    policy_id = _require_non_empty_str(
+        root_policy_id,
+        "root_policy_id",
+        error_cls=CapabilityViolationError,
+        invariant="F0-I07",
+    )
+    return _sign_payload_ed25519(
+        signer_private_key_hex,
+        PREREG_MANIFEST_SIGNATURE_DOMAIN,
+        {
+            "prereg_manifest_digest": manifest_dig,
+            "root_policy_id": policy_id,
+        },
+    )
 
 
 @dataclass(frozen=True)
