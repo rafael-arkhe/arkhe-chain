@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IAcalAblationAttestor, MAX_P_VALUE_FP, MIN_SEEDS} from "./IAcalAblationAttestor.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
@@ -30,7 +31,7 @@ interface IL2NormVerifier {
 /// @title MetacognitiveGate
 /// @notice Portão metacognitivo on-chain em ponto fixo (escala 1e6) aplicando invariantes MG-1 a MG-7,
 ///         verificação Ed25519 via Arbitrum Stylus e mandato conjunto obrigatório da DAODAO e Agents DAO.
-contract MetacognitiveGate {
+contract MetacognitiveGate is IAcalAblationAttestor {
     error ZeroAddress();
     error Unauthorized();
     error InvalidDaoAuthority();
@@ -43,9 +44,11 @@ contract MetacognitiveGate {
     error ForbiddenScope(string scope);
     error InvalidSignerPubkey();
     error EmptyAuthorizedSigners();
+    error AblationEvidenceRejected(bytes32 reasonCode);
 
     uint256 public constant FIXED_POINT_SCALE = 1_000_000;
     bytes32 public constant DOMAIN_SEPARATOR_TAG = keccak256("ARKHE_METACOGNITIVE_GATE_V1");
+    bytes32 public constant ABLATION_DOMAIN_SEPARATOR_TAG = keccak256("ARKHE_ACAL_ABLATION_EVIDENCE_V1");
     bytes32 public constant DAODAO_ID = keccak256("DAODAO");
     bytes32 public constant AGENTS_DAO_ID = keccak256("AGENTS_DAO");
 
@@ -134,6 +137,15 @@ contract MetacognitiveGate {
     );
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
     event GateRetired(address indexed replacementBridge);
+    event AblationEvidenceVerified(
+        bytes32 indexed proposalId,
+        bytes32 indexed newModelId,
+        bytes32 indexed ablationDigest,
+        bytes32 benchmarkId,
+        uint16 seedCount,
+        uint32 pValueFp,
+        int32 effectSizeFp
+    );
 
     ISignatureVerifier public immutable ed25519Verifier;
     IL2NormVerifier public immutable l2Verifier;
@@ -164,6 +176,7 @@ contract MetacognitiveGate {
     mapping(bytes32 => GovernanceMandate) public mandates;
     mapping(bytes32 => bool) public pendingDaoDaoActionApprovals;
     mapping(bytes32 => bool) public pendingAgentsDaoActionApprovals;
+    mapping(bytes32 => bytes32) public approvedAblationDigests;
 
     LedgerEntry[] private _ledger;
 
@@ -480,6 +493,56 @@ contract MetacognitiveGate {
         emit GateRetired(replacementBridge_);
     }
 
+    /// @inheritdoc IAcalAblationAttestor
+    function computeAblationDigest(AblationEvidence calldata evidence) public pure override returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                ABLATION_DOMAIN_SEPARATOR_TAG,
+                evidence.benchmarkId,
+                evidence.baselineAnchor,
+                evidence.lesionedAnchor,
+                evidence.seedCount,
+                evidence.pValueFp,
+                evidence.effectSizeFp,
+                evidence.lesionDegraded
+            )
+        );
+    }
+
+    /// @inheritdoc IAcalAblationAttestor
+    function verifyAblationReceipt(
+        AblationEvidence calldata evidence,
+        bytes32 ablationDigest,
+        bytes calldata signature,
+        bytes calldata pubkey
+    ) public view override returns (bool valid, bytes32 reasonCode) {
+        if (
+            evidence.benchmarkId == bytes32(0) || evidence.baselineAnchor == bytes32(0)
+                || evidence.lesionedAnchor == bytes32(0) || ablationDigest == bytes32(0) || signature.length == 0
+                || pubkey.length == 0
+        ) {
+            return (false, ReasonCodes.REJECTED_MISSING_ABLATION_EVIDENCE);
+        }
+        if (ablationDigest != computeAblationDigest(evidence)) {
+            return (false, ReasonCodes.REJECTED_MISSING_ABLATION_EVIDENCE);
+        }
+        if (pubkey.length != 32 || !authorizedSigners[keccak256(pubkey)]) {
+            return (false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER);
+        }
+        (bool validSig, bytes32 verifyReason) =
+            ed25519Verifier.verify(ablationDigest, signature, pubkey, ReasonCodes.SCHEME_ED25519);
+        if (!validSig) {
+            return (false, verifyReason);
+        }
+        if (
+            evidence.seedCount < MIN_SEEDS || evidence.pValueFp >= MAX_P_VALUE_FP || !evidence.lesionDegraded
+                || evidence.baselineAnchor == evidence.lesionedAnchor || evidence.effectSizeFp == 0
+        ) {
+            return (false, ReasonCodes.REJECTED_ABLATION_NOT_SIGNIFICANT);
+        }
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+    }
+
     /// @notice Avalia uma proposta assinada em Ed25519 aplicando MG-1 a MG-7 e mandato dual-DAO em modo fail-closed.
     /// @dev Em caso de aprovação, consome o mandato, anexa a nova versão no `ModelRegistry` e avança `activeModelId`.
     function evaluateAndRegister(Proposal calldata proposal, bytes calldata signature, bytes calldata pubkey)
@@ -490,7 +553,7 @@ contract MetacognitiveGate {
             return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE, 0);
         }
         (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm) =
-            _validateProposal(proposal, signature, pubkey);
+            _validateProposal(proposal, signature, pubkey, true);
         if (!valid) {
             return _finalize(proposal, false, rejectStatus, verifiedDeltaNorm);
         }
@@ -500,15 +563,21 @@ contract MetacognitiveGate {
         return decision;
     }
 
-    /// @notice Avalia MG-1..MG-7 + mandato conjunto DAODAO e Agents DAO e executa registro no `ModelRegistry`
-    ///         e promoção de versão exata no `ModelVersionRegistry` atomicamente em uma única transação.
-    /// @dev Qualquer reversão em `ModelRegistry` ou `ModelVersionRegistry` reverte integralmente o estado.
+    /// @notice Avalia MG-1..MG-7, mandato conjunto DAODAO e Agents DAO e recibo assinado de ablação ACAL pareada
+    ///         (`n >= 20` seeds, Welch t-test `p < 0.05`, `coupled` vs `lesioned`) em modo fail-closed antes de
+    ///         executar registro no `ModelRegistry` e `ModelVersionRegistry.registerAndPromote` atomicamente.
+    /// @dev Substitui a validação puramente escalar (`forgettingEstimate` isolado) pelo contrato pré-registrado
+    ///      de ablação pareada (`IAcalAblationAttestor`). Qualquer falha reverte integralmente o estado.
     function evaluateAndRegisterWithPromotion(
         Proposal calldata proposal,
         bytes calldata signature,
         bytes calldata pubkey,
         string calldata modelName,
-        string calldata modelVersion
+        string calldata modelVersion,
+        AblationEvidence calldata ablationEvidence,
+        bytes32 ablationDigest,
+        bytes calldata ablationSignature,
+        bytes calldata ablationPubkey
     ) external returns (GateDecision memory decision) {
         if (retired) {
             return _finalize(proposal, false, ReasonCodes.REJECTED_NO_MANDATE, 0);
@@ -517,8 +586,14 @@ contract MetacognitiveGate {
             revert ModelVersionRegistryNotSet();
         }
 
+        (bool ablationValid, bytes32 ablationReason) =
+            verifyAblationReceipt(ablationEvidence, ablationDigest, ablationSignature, ablationPubkey);
+        if (!ablationValid) {
+            revert AblationEvidenceRejected(ablationReason);
+        }
+
         (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm) =
-            _validateProposal(proposal, signature, pubkey);
+            _validateProposal(proposal, signature, pubkey, false);
         if (!valid) {
             return _finalize(proposal, false, rejectStatus, verifiedDeltaNorm);
         }
@@ -527,17 +602,29 @@ contract MetacognitiveGate {
             return _finalize(proposal, false, ReasonCodes.REJECTED_INVALID_METRICS, verifiedDeltaNorm);
         }
 
+        approvedAblationDigests[proposal.newModelId] = ablationDigest;
+        emit AblationEvidenceVerified(
+            proposal.proposalId,
+            proposal.newModelId,
+            ablationDigest,
+            ablationEvidence.benchmarkId,
+            ablationEvidence.seedCount,
+            ablationEvidence.pValueFp,
+            ablationEvidence.effectSizeFp
+        );
+
         decision = _commitApproval(proposal, transitionKey, verifiedDeltaNorm);
         modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress);
         modelVersionRegistry.registerAndPromote(modelName, modelVersion, proposal.newModelAddress);
         return decision;
     }
 
-    function _validateProposal(Proposal calldata proposal, bytes calldata signature, bytes calldata pubkey)
-        private
-        view
-        returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm)
-    {
+    function _validateProposal(
+        Proposal calldata proposal,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bool checkScalarForgetting
+    ) private view returns (bool valid, bytes32 rejectStatus, bytes32 transitionKey, uint256 verifiedDeltaNorm) {
         // 1. Autenticação do signatário autorizado + verificação Ed25519 via Stylus.
         if (pubkey.length != 32 || !authorizedSigners[keccak256(pubkey)]) {
             return (false, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER, bytes32(0), 0);
@@ -619,7 +706,7 @@ contract MetacognitiveGate {
         if (effectiveBudgetRatio > maxBudgetRatio) {
             return (false, ReasonCodes.REJECTED_BUDGET_EXHAUSTED, bytes32(0), verifiedDeltaNorm);
         }
-        if (proposal.forgettingEstimate > maxForgettingTolerance) {
+        if (checkScalarForgetting && proposal.forgettingEstimate > maxForgettingTolerance) {
             return (false, ReasonCodes.REJECTED_CATASTROPHIC_FORGETTING_RISK, bytes32(0), verifiedDeltaNorm);
         }
 

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IAcalAblationAttestor, MAX_P_VALUE_FP, MIN_SEEDS} from "../src/IAcalAblationAttestor.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
-import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -764,5 +765,236 @@ contract MetacognitiveGateTest {
             DAODAO_ADDR,
             AGENTS_DAO_ADDR
         );
+    }
+
+    function _bindVersionRegistryToModelRegistry() internal {
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(registry)));
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(registry)));
+    }
+
+    function _signAblationEvidence(IAcalAblationAttestor.AblationEvidence memory ev, bytes memory pubkey)
+        internal
+        returns (bytes32 digest, bytes memory sig)
+    {
+        digest = gate.computeAblationDigest(ev);
+        sig = abi.encodePacked(
+            keccak256(abi.encodePacked("ABL-R", digest, pubkey)), keccak256(abi.encodePacked("ABL-S", digest, pubkey))
+        );
+        ed25519Verifier.registerValidSignature(digest, sig, pubkey);
+    }
+
+    /// 9. Promoção de modelo reverte fail-closed quando o recibo de ablação ACAL está ausente ou não é significativo.
+    function test_promoteModel_revertsWhenAblationReceiptMissingOrNotSignificant() public {
+        _bindVersionRegistryToModelRegistry();
+
+        string memory modelName = "arkhe-acal-pilot";
+        string memory modelVersion = "1.0.0";
+        bytes32 modelIdV1 = registry.computeModelId(modelName, modelVersion);
+
+        MetacognitiveGate.Proposal memory p = _validProposal(
+            keccak256("prop-acal-reject"), modelIdV1, address(modelV1), 0, 1_000_000, 1_000_000, 200_000, 50_000
+        );
+        bytes memory propSig = _signProposal(p, TRAINER_PUBKEY);
+        _issueDualDaoMandate(p);
+
+        // Caso A: Evidência ausente (campos zerados e assinatura vazia) -> REJECTED_MISSING_ABLATION_EVIDENCE.
+        IAcalAblationAttestor.AblationEvidence memory emptyEv = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: bytes32(0),
+            baselineAnchor: bytes32(0),
+            lesionedAnchor: bytes32(0),
+            seedCount: 0,
+            pValueFp: 0,
+            effectSizeFp: 0,
+            lesionDegraded: false
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MetacognitiveGate.AblationEvidenceRejected.selector, ReasonCodes.REJECTED_MISSING_ABLATION_EVIDENCE
+            )
+        );
+        gate.evaluateAndRegisterWithPromotion(
+            p, propSig, TRAINER_PUBKEY, modelName, modelVersion, emptyEv, bytes32(0), hex"", hex""
+        );
+        assert(registry.resolve(modelIdV1) == address(0));
+        assert(registry.activeModelId() == bytes32(0));
+
+        // Caso B: Quantidade insuficiente de seeds (`seedCount = 19 < MIN_SEEDS = 20`) -> REJECTED_ABLATION_NOT_SIGNIFICANT.
+        IAcalAblationAttestor.AblationEvidence memory fewSeedsEv = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-lesion-metacognition"),
+            baselineAnchor: keccak256("coupled-run-19"),
+            lesionedAnchor: keccak256("lesioned-run-19"),
+            seedCount: MIN_SEEDS - 1,
+            pValueFp: 10_000,
+            effectSizeFp: 250_000,
+            lesionDegraded: true
+        });
+        (bytes32 fewDigest, bytes memory fewSig) = _signAblationEvidence(fewSeedsEv, TRAINER_PUBKEY);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MetacognitiveGate.AblationEvidenceRejected.selector, ReasonCodes.REJECTED_ABLATION_NOT_SIGNIFICANT
+            )
+        );
+        gate.evaluateAndRegisterWithPromotion(
+            p, propSig, TRAINER_PUBKEY, modelName, modelVersion, fewSeedsEv, fewDigest, fewSig, TRAINER_PUBKEY
+        );
+        assert(registry.resolve(modelIdV1) == address(0));
+
+        // Caso C: p-valor no limite ou acima (`pValueFp == MAX_P_VALUE_FP = 50_000`, equivalente a p >= 0.05).
+        IAcalAblationAttestor.AblationEvidence memory highPEv = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-lesion-metacognition"),
+            baselineAnchor: keccak256("coupled-run-p05"),
+            lesionedAnchor: keccak256("lesioned-run-p05"),
+            seedCount: MIN_SEEDS,
+            pValueFp: MAX_P_VALUE_FP,
+            effectSizeFp: 250_000,
+            lesionDegraded: true
+        });
+        (bytes32 highPDigest, bytes memory highPSig) = _signAblationEvidence(highPEv, TRAINER_PUBKEY);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MetacognitiveGate.AblationEvidenceRejected.selector, ReasonCodes.REJECTED_ABLATION_NOT_SIGNIFICANT
+            )
+        );
+        gate.evaluateAndRegisterWithPromotion(
+            p, propSig, TRAINER_PUBKEY, modelName, modelVersion, highPEv, highPDigest, highPSig, TRAINER_PUBKEY
+        );
+        assert(registry.resolve(modelIdV1) == address(0));
+
+        // Caso D: Lesão no-op (`lesionDegraded == false`) -> REJECTED_ABLATION_NOT_SIGNIFICANT.
+        IAcalAblationAttestor.AblationEvidence memory noopEv = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-noop"),
+            baselineAnchor: keccak256("coupled-run-noop"),
+            lesionedAnchor: keccak256("lesioned-run-noop"),
+            seedCount: 24,
+            pValueFp: 1_000,
+            effectSizeFp: 100_000,
+            lesionDegraded: false
+        });
+        (bytes32 noopDigest, bytes memory noopSig) = _signAblationEvidence(noopEv, TRAINER_PUBKEY);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MetacognitiveGate.AblationEvidenceRejected.selector, ReasonCodes.REJECTED_ABLATION_NOT_SIGNIFICANT
+            )
+        );
+        gate.evaluateAndRegisterWithPromotion(
+            p, propSig, TRAINER_PUBKEY, modelName, modelVersion, noopEv, noopDigest, noopSig, TRAINER_PUBKEY
+        );
+        assert(registry.resolve(modelIdV1) == address(0));
+
+        // Caso E: Digest adulterado (`ablationDigest != computeAblationDigest(ev)`) -> REJECTED_MISSING_ABLATION_EVIDENCE.
+        IAcalAblationAttestor.AblationEvidence memory validEv = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-lesion-broadcast"),
+            baselineAnchor: keccak256("coupled-run-ok"),
+            lesionedAnchor: keccak256("lesioned-run-ok"),
+            seedCount: 20,
+            pValueFp: 12_000,
+            effectSizeFp: 420_000,
+            lesionDegraded: true
+        });
+        (, bytes memory validSig) = _signAblationEvidence(validEv, TRAINER_PUBKEY);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MetacognitiveGate.AblationEvidenceRejected.selector, ReasonCodes.REJECTED_MISSING_ABLATION_EVIDENCE
+            )
+        );
+        gate.evaluateAndRegisterWithPromotion(
+            p,
+            propSig,
+            TRAINER_PUBKEY,
+            modelName,
+            modelVersion,
+            validEv,
+            keccak256("forged-ablation-digest"),
+            validSig,
+            TRAINER_PUBKEY
+        );
+        assert(registry.resolve(modelIdV1) == address(0));
+        assert(registry.activeModelId() == bytes32(0));
+    }
+
+    /// 10. Promoção com recibo assinado de ablação pareada ACAL é aceita, substitui o escalar isolado
+    ///     `forgettingEstimate` na promoção e preserva 100% do replay histórico no `ModelRegistry`.
+    function test_promoteModel_acceptsPairedAcalAblationAndPreservesHistoricalReplay() public {
+        _bindVersionRegistryToModelRegistry();
+
+        string memory modelName = "arkhe-acal-pilot";
+        string memory verV1 = "1.0.0";
+        string memory verV2 = "2.0.0";
+        bytes32 modelIdV1 = registry.computeModelId(modelName, verV1);
+        bytes32 modelIdV2 = registry.computeModelId(modelName, verV2);
+
+        // Promoção v1 com evidência pareada ACAL (`lesion_metacognition`, n=20, p=0.012 < 0.05).
+        MetacognitiveGate.Proposal memory p1 = _validProposal(
+            keccak256("prop-acal-v1"), modelIdV1, address(modelV1), 0, 2_000_000, 2_000_000, 300_000, 50_000
+        );
+        bytes memory sig1 = _signProposal(p1, TRAINER_PUBKEY);
+        _issueDualDaoMandate(p1);
+
+        IAcalAblationAttestor.AblationEvidence memory ev1 = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-lesion-metacognition-v1"),
+            baselineAnchor: keccak256("coupled-anchor-v1"),
+            lesionedAnchor: keccak256("lesioned-anchor-v1"),
+            seedCount: 20,
+            pValueFp: 12_000,
+            effectSizeFp: 350_000,
+            lesionDegraded: true
+        });
+        (bytes32 digest1, bytes memory ablSig1) = _signAblationEvidence(ev1, TRAINER_PUBKEY);
+
+        MetacognitiveGate.GateDecision memory d1 = gate.evaluateAndRegisterWithPromotion(
+            p1, sig1, TRAINER_PUBKEY, modelName, verV1, ev1, digest1, ablSig1, TRAINER_PUBKEY
+        );
+        assert(d1.approved);
+        assert(d1.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assert(gate.approvedAblationDigests(modelIdV1) == digest1);
+        assert(registry.activeModelId() == modelIdV1);
+        assert(registry.resolve(modelIdV1) == address(modelV1));
+
+        // Captura resposta histórica determinística de replay() na v1 antes da promoção para v2.
+        bytes memory prompt = bytes("auditoria-acal-replay");
+        bytes32 seed = keccak256("seed-acal-v1");
+        IChatModel.Answer memory v1Before = IChatModel(registry.resolve(modelIdV1)).replay(prompt, seed);
+        assert(keccak256(v1Before.reply) == keccak256(bytes("reply-v1")));
+
+        // Promoção v2 com evidência pareada ACAL (`lesion_broadcast`, n=24, p=0.004 < 0.05).
+        // Nota: forgettingEstimate=999_999 excede o antigo limiar escalar isolado (150_000), comprovando
+        // que a promoção substituiu a heurística escalar isolada pelo contrato pareado de ablação ACAL.
+        MetacognitiveGate.Proposal memory p2 = _validProposal(
+            keccak256("prop-acal-v2"), modelIdV2, address(modelV2), 2_000_000, 5_000_000, 3_000_000, 500_000, 999_999
+        );
+        bytes memory sig2 = _signProposal(p2, TRAINER_PUBKEY);
+        _issueDualDaoMandate(p2);
+
+        IAcalAblationAttestor.AblationEvidence memory ev2 = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256("acal-gwt-hot-lesion-broadcast-v2"),
+            baselineAnchor: keccak256("coupled-anchor-v2"),
+            lesionedAnchor: keccak256("lesioned-anchor-v2"),
+            seedCount: 24,
+            pValueFp: 4_000,
+            effectSizeFp: 820_000,
+            lesionDegraded: true
+        });
+        (bytes32 digest2, bytes memory ablSig2) = _signAblationEvidence(ev2, TRAINER_PUBKEY);
+
+        MetacognitiveGate.GateDecision memory d2 = gate.evaluateAndRegisterWithPromotion(
+            p2, sig2, TRAINER_PUBKEY, modelName, verV2, ev2, digest2, ablSig2, TRAINER_PUBKEY
+        );
+        assert(d2.approved);
+        assert(d2.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assert(gate.approvedAblationDigests(modelIdV2) == digest2);
+        assert(registry.activeModelId() == modelIdV2);
+        assert(registry.resolve(modelIdV2) == address(modelV2));
+
+        // Replay histórico da v1 permanece 100% preservado após a promoção da v2.
+        assert(registry.resolve(modelIdV1) == address(modelV1));
+        IChatModel.Answer memory v1After = IChatModel(registry.resolve(modelIdV1)).replay(prompt, seed);
+        assert(keccak256(v1After.reply) == keccak256(v1Before.reply));
+        assert(v1After.seed == v1Before.seed);
+
+        // Modelo v2 responde com o novo contrato promovido.
+        IChatModel.Answer memory v2Replay = IChatModel(registry.resolve(modelIdV2)).replay(prompt, seed);
+        assert(keccak256(v2Replay.reply) == keccak256(bytes("reply-v2")));
     }
 }

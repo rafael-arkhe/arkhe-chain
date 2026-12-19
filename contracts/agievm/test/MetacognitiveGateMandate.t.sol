@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {IAcalAblationAttestor} from "../src/IAcalAblationAttestor.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -160,6 +161,24 @@ contract MetacognitiveGateMandateTest is Test {
         verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
     }
 
+    function _signedAblation(bytes32 tag)
+        internal
+        returns (IAcalAblationAttestor.AblationEvidence memory ev, bytes32 digest, bytes memory sig)
+    {
+        ev = IAcalAblationAttestor.AblationEvidence({
+            benchmarkId: keccak256(abi.encodePacked("acal-mandate-bench-", tag)),
+            baselineAnchor: keccak256(abi.encodePacked("acal-baseline-", tag)),
+            lesionedAnchor: keccak256(abi.encodePacked("acal-lesioned-", tag)),
+            seedCount: 20,
+            pValueFp: 10_000,
+            effectSizeFp: 300_000,
+            lesionDegraded: true
+        });
+        digest = gate.computeAblationDigest(ev);
+        sig = abi.encodePacked(keccak256(abi.encodePacked("AR", digest)), keccak256(abi.encodePacked("AS", digest)));
+        verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
+    }
+
     /// 1. Proposta com assinatura Ed25519 válida mas SEM mandato retorna REJECTED_NO_MANDATE e preserva estado.
     function test_missing_mandate_returns_rejected_no_mandate() public {
         bytes32 modelId = keccak256(abi.encode(MODEL_NAME, MODEL_V1));
@@ -292,9 +311,13 @@ contract MetacognitiveGateMandateTest is Test {
 
         MetacognitiveGate.Proposal memory p = _proposal(propId, modelId, hashV1);
         bytes memory sig = _sign(p);
+        (IAcalAblationAttestor.AblationEvidence memory ev, bytes32 ablDigest, bytes memory ablSig) =
+            _signedAblation(propId);
 
         vm.expectRevert(RevertingVersionPromoter.SimulatedVersionRegistryRevert.selector);
-        gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+        gate.evaluateAndRegisterWithPromotion(
+            p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1, ev, ablDigest, ablSig, TRAINER_PUBKEY
+        );
 
         // Nenhuma mutação persiste após o revert atômico.
         assertEq(gate.activeModelHash(), initialHash);
@@ -352,6 +375,8 @@ contract MetacognitiveGateMandateTest is Test {
 
         MetacognitiveGate.Proposal memory p1 = _proposal(propIdV1, modelIdV1, hashV1);
         bytes memory sig1 = _sign(p1);
+        (IAcalAblationAttestor.AblationEvidence memory ev1, bytes32 ablDigest1, bytes memory ablSig1) =
+            _signedAblation(propIdV1);
 
         vm.expectEmit(true, true, false, true, address(registry));
         emit ModelRegistry.ModelVersionRegistered(modelIdV1, MODEL_NAME, MODEL_V1, address(modelV1));
@@ -362,8 +387,9 @@ contract MetacognitiveGateMandateTest is Test {
         vm.expectEmit(true, true, false, true, address(registry));
         emit ModelRegistry.ModelVersionPromoted(modelIdV1, MODEL_NAME, MODEL_V1, address(modelV1));
 
-        MetacognitiveGate.GateDecision memory d1 =
-            gate.evaluateAndRegisterWithPromotion(p1, sig1, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+        MetacognitiveGate.GateDecision memory d1 = gate.evaluateAndRegisterWithPromotion(
+            p1, sig1, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1, ev1, ablDigest1, ablSig1, TRAINER_PUBKEY
+        );
 
         assertTrue(d1.approved);
         assertEq(d1.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
@@ -399,9 +425,12 @@ contract MetacognitiveGateMandateTest is Test {
             weightsAfterPacked: weightsV2
         });
         bytes memory sig2 = _sign(p2);
+        (IAcalAblationAttestor.AblationEvidence memory ev2, bytes32 ablDigest2, bytes memory ablSig2) =
+            _signedAblation(propIdV2);
 
-        MetacognitiveGate.GateDecision memory d2 =
-            gate.evaluateAndRegisterWithPromotion(p2, sig2, TRAINER_PUBKEY, MODEL_NAME, modelV2Ver);
+        MetacognitiveGate.GateDecision memory d2 = gate.evaluateAndRegisterWithPromotion(
+            p2, sig2, TRAINER_PUBKEY, MODEL_NAME, modelV2Ver, ev2, ablDigest2, ablSig2, TRAINER_PUBKEY
+        );
 
         assertTrue(d2.approved);
         assertEq(d2.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
