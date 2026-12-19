@@ -914,7 +914,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         port = _free_port()
         rpc_url = f"http://127.0.0.1:{port}"
         anvil_proc = subprocess.Popen(
-            [anvil_bin, "--port", str(port), "--silent"],
+            [anvil_bin, "--port", str(port), "--code-size-limit", "49152", "--silent"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
@@ -928,6 +928,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                     "--rpc-url",
                     rpc_url,
                     "--broadcast",
+                    "--non-interactive",
                 ],
                 cwd=str(agievm_dir),
                 capture_output=True,

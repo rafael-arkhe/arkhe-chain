@@ -68,12 +68,11 @@ from arkhe_runtime.self_model import (
     SelfModel,
 )
 from arkhe_runtime.shadow_evaluator import (
-    DeterministicShadowEvaluator,
-    InProcessShadowBackend,
     ShadowActionRequest,
     ShadowEffectSnapshot,
     ShadowEvaluator,
     ShadowVerdict,
+    build_shadow_evaluator_from_env,
     canonical_effect_digest,
 )
 from arkhe_runtime.social import TheoryOfMind
@@ -456,9 +455,7 @@ class AgenticCognitiveCycle:
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
         self.shadow_evaluator: ShadowEvaluator = (
-            shadow_evaluator
-            if shadow_evaluator is not None
-            else DeterministicShadowEvaluator(InProcessShadowBackend())
+            shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
         )
         self.strict_onchain_finality = bool(strict_onchain_finality)
 

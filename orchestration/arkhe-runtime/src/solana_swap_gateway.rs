@@ -39,9 +39,13 @@ use arkhe_verify_core::solana_swap::{
     reconcile_solana_confirmation, AddressLookupTableSnapshot, CompiledMessageV0Artifact,
     EvaluationContext, OnChainConfirmationEvidence, OnChainReconciliationReport, Raw0xSwapPayload,
     SolanaSwapEvaluation, SolanaSwapPolicy, RECON_CONFIRMED_WITHIN_POLICY,
-    RECON_INSUFFICIENT_CONFIRMATION, VERDICT_BLOCKED, VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
+    RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, VERDICT_BLOCKED,
+    VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
 };
-use arkhe_verify_core::swap_guard_program::build_guard_bracket_instructions;
+use arkhe_verify_core::swap_guard_program::{
+    build_guard_bracket_instructions, is_trusted_spl_token_program, parse_spl_token_account_full,
+    GuardError,
+};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -185,6 +189,14 @@ pub struct CompileMessageRequest {
     pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplTokenAccountSnapshot {
+    pub pubkey: String,
+    pub program_owner: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WrapWithGuardRequest {
@@ -196,6 +208,8 @@ pub struct WrapWithGuardRequest {
     pub swap_instructions_payload: Option<Value>,
     #[serde(default)]
     pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
+    #[serde(default)]
+    pub spl_token_accounts: Vec<SplTokenAccountSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2697,6 +2711,32 @@ pub fn validate_solana_swap_policy(policy: &SolanaSwapPolicy) -> Result<String, 
                     .to_string(),
             );
         }
+        if guard.allowed_token_programs.is_empty() {
+            return Err(
+                "trustedSwapGuardProgram.allowedTokenPrograms must be non-empty".to_string(),
+            );
+        }
+        for token_prog in &guard.allowed_token_programs {
+            base58_decode_32(token_prog).map_err(|e| {
+                format!(
+                    "trustedSwapGuardProgram.allowedTokenPrograms '{token_prog}' invalid base58: {e}"
+                )
+            })?;
+            if token_prog != TOKEN_PROGRAM_ID && token_prog != TOKEN_2022_PROGRAM_ID {
+                return Err(format!(
+                    "trustedSwapGuardProgram.allowedTokenPrograms contains untrusted program '{token_prog}'"
+                ));
+            }
+        }
+        if !guard.require_taker_authority
+            || !guard.forbid_token_delegate
+            || !guard.forbid_close_authority
+        {
+            return Err(
+                "trustedSwapGuardProgram must enforce requireTakerAuthority, forbidTokenDelegate, and forbidCloseAuthority"
+                    .to_string(),
+            );
+        }
     }
 
     let raw = serde_json::to_vec(policy).map_err(|e| e.to_string())?;
@@ -3430,6 +3470,247 @@ async fn list_pending_reconciliations_http(
     })))
 }
 
+fn validate_spl_token_accounts_before_wrap(
+    policy: &SolanaSwapPolicy,
+    guard: &arkhe_verify_core::solana_swap::SwapGuardProgramProfile,
+    snapshots: &[SplTokenAccountSnapshot],
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    let taker_bytes = base58_decode_32(&policy.taker).map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_INVALID_POLICY_BOUND",
+            "http.error.SWAP_INVALID_POLICY_BOUND",
+        )
+    })?;
+    let input_mint_bytes = base58_decode_32(&policy.input_mint).map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_INVALID_POLICY_BOUND",
+            "http.error.SWAP_INVALID_POLICY_BOUND",
+        )
+    })?;
+    let output_mint_bytes = base58_decode_32(&policy.output_mint).map_err(|_| {
+        swap_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            locale,
+            "SWAP_INVALID_POLICY_BOUND",
+            "http.error.SWAP_INVALID_POLICY_BOUND",
+        )
+    })?;
+
+    let mut by_pubkey: BTreeMap<&str, &SplTokenAccountSnapshot> = BTreeMap::new();
+    for snap in snapshots {
+        if by_pubkey.insert(snap.pubkey.as_str(), snap).is_some() {
+            return Err(swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_INVALID_SPL_ACCOUNT",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Snapshot SPL duplicado para a conta '{}'.",
+                    snap.pubkey
+                )),
+            ));
+        }
+    }
+
+    let check_snapshot = |snap: &SplTokenAccountSnapshot,
+                          expected_mint: Option<&[u8; 32]>|
+     -> Result<(), HttpApiError> {
+        let program_owner_bytes = base58_decode_32(&snap.program_owner).map_err(|_| {
+            swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_UNTRUSTED_TOKEN_PROGRAM",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "programOwner inválido '{}' na conta SPL '{}'.",
+                    snap.program_owner, snap.pubkey
+                )),
+            )
+        })?;
+        if !is_trusted_spl_token_program(&program_owner_bytes)
+            || !guard
+                .allowed_token_programs
+                .iter()
+                .any(|allowed| allowed == &snap.program_owner)
+        {
+            return Err(swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_UNTRUSTED_TOKEN_PROGRAM",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Conta SPL '{}' pertence a programa não confiável '{}'.",
+                    snap.pubkey, snap.program_owner
+                )),
+            ));
+        }
+
+        let raw_data = base64_decode_strict(&snap.data_base64).map_err(|_| {
+            swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_INVALID_SPL_ACCOUNT",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "dataBase64 inválido na conta SPL '{}'.",
+                    snap.pubkey
+                )),
+            )
+        })?;
+        let parsed = parse_spl_token_account_full(&raw_data).map_err(|err| {
+            let detail = match err {
+                GuardError::InvalidSplTokenAccount => format!(
+                    "Layout binário SPL inválido ou truncado na conta '{}'.",
+                    snap.pubkey
+                ),
+                other => format!(
+                    "Falha ao inspecionar conta SPL '{}': {other:?}.",
+                    snap.pubkey
+                ),
+            };
+            swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_INVALID_SPL_ACCOUNT",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field("detail", Value::String(detail))
+        })?;
+
+        if let Some(mint) = expected_mint {
+            if &parsed.mint != mint {
+                return Err(swap_err(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "SWAP_GUARD_SPL_MINT_MISMATCH",
+                    "http.error.SWAP_GUARD_BRACKET_FAILED",
+                )
+                .with_field(
+                    "detail",
+                    Value::String(format!(
+                        "Mint da conta SPL '{}' diverge da política.",
+                        snap.pubkey
+                    )),
+                ));
+            }
+        }
+        if parsed.owner != taker_bytes {
+            return Err(swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_UNTRUSTED_SPL_OWNER",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Autoridade (owner) da conta SPL '{}' diverge do taker '{}'.",
+                    snap.pubkey, policy.taker
+                )),
+            ));
+        }
+        if parsed.delegate.is_some() || parsed.delegated_amount != 0 {
+            return Err(swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_UNTRUSTED_SPL_DELEGATE",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Conta SPL '{}' possui delegate ativo ou delegated_amount não nulo.",
+                    snap.pubkey
+                )),
+            ));
+        }
+        if parsed.close_authority.is_some() {
+            return Err(swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_UNTRUSTED_CLOSE_AUTHORITY",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Conta SPL '{}' possui closeAuthority configurado.",
+                    snap.pubkey
+                )),
+            ));
+        }
+        Ok(())
+    };
+
+    let src_snap = by_pubkey
+        .get(policy.taker_input_token_account.as_str())
+        .copied()
+        .ok_or_else(|| {
+            swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_SPL_ACCOUNT_MISSING",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Snapshot SPL obrigatório ausente para takerInputTokenAccount '{}'.",
+                    policy.taker_input_token_account
+                )),
+            )
+        })?;
+    check_snapshot(src_snap, Some(&input_mint_bytes))?;
+
+    let dst_snap = by_pubkey
+        .get(policy.authorized_destination_token_account.as_str())
+        .copied()
+        .ok_or_else(|| {
+            swap_err(
+                StatusCode::FORBIDDEN,
+                locale,
+                "SWAP_GUARD_SPL_ACCOUNT_MISSING",
+                "http.error.SWAP_GUARD_BRACKET_FAILED",
+            )
+            .with_field(
+                "detail",
+                Value::String(format!(
+                    "Snapshot SPL obrigatório ausente para authorizedDestinationTokenAccount '{}'.",
+                    policy.authorized_destination_token_account
+                )),
+            )
+        })?;
+    check_snapshot(dst_snap, Some(&output_mint_bytes))?;
+
+    for snap in snapshots {
+        if snap.pubkey == policy.taker_input_token_account
+            || snap.pubkey == policy.authorized_destination_token_account
+        {
+            continue;
+        }
+        check_snapshot(snap, None)?;
+    }
+
+    Ok(())
+}
+
 async fn wrap_with_guard_http(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
@@ -3445,6 +3726,11 @@ async fn wrap_with_guard_http(
             "http.error.SWAP_GUARD_NOT_CONFIGURED",
         ));
     };
+
+    // Fail-closed pre-check: reject untrusted SPL program owner, owner != taker,
+    // delegate != None / delegated_amount != 0, or close_authority != None BEFORE
+    // building guard brackets or compiling MessageV0.
+    validate_spl_token_accounts_before_wrap(&state.policy, guard, &req.spl_token_accounts, locale)?;
 
     let raw_json: Value = match (&req.response_body_base64, req.swap_instructions_payload) {
         (Some(b64), _) => {

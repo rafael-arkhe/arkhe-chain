@@ -24,6 +24,20 @@ interface ISeamS7 {
     );
     event AuthorityRevoked(bytes32 indexed bindingKey, bytes32 indexed proposalHash, bytes32 reasonCode);
 
+    /// @notice Emitido quando um atestado de `AuthorityToken` L9 é ancorado para o contexto S7.
+    event AuthorityTokenRegistered(
+        bytes32 indexed authorityDigest,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt
+    );
+
+    /// @notice Emitido quando um atestado ou digest de `AuthorityToken` L9 é revogado em modo fail-closed.
+    event AuthorityTokenRevoked(bytes32 indexed authorityDigest, bytes32 indexed proposalHash);
+
     /// @notice Valida o Seam S7 vinculado ao contexto da proposta antes da transição para `E_EXEC`.
     /// @param proposalHash Hash canônico da proposta em avaliação.
     /// @param modelId Identificador do modelo resolvido em S3.

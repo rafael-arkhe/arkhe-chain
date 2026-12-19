@@ -341,6 +341,19 @@ legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
 ]
 
+[deprecated_duplicates.arkhe-evidence-service]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-evidence-service"
+wave = 2
+target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-03-31"
+sunset_owner = "rafael-arkhe/arkhe"
+consolidation_status = "adiado-pos-migracao-arkhe-evidence-client-em-quadratic-agi"
+tracking_prs = ["rafael-arkhe/quadratic-agi#505"]
+legacy_paths = [
+    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-evidence-service", target_removal_version = "0.3.0-wave2" },
+]
+
 [deprecated_duplicates.arkhe-l10n]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "kernel/arkhe-l10n"

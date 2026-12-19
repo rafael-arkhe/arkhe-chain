@@ -256,6 +256,32 @@ pub extern "C" fn arkhe_agi_validate_causal_trajectory_step(
     )
 }
 
+/// Pure fail-closed ACAL epistemic discipline (`τ`) and lesion validator mirroring
+/// `lean-llm-agi/AcalEpistemic.lean::validateAcalTauC`.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_acal_tau(
+    tau_tag: u32,
+    provenance_tag: u32,
+    has_attestation_digest: u32,
+    lesion_mask: u32,
+) -> u32 {
+    if tau_tag > u32::from(u8::MAX) {
+        return u32::from(arkhe_verify_core::agi_invariants::CODE_ERR_ACAL_INVALID_TAU);
+    }
+    if provenance_tag > u32::from(u8::MAX) || has_attestation_digest > u32::from(u8::MAX) {
+        return u32::from(arkhe_verify_core::agi_invariants::CODE_ERR_ACAL_INVALID_PROVENANCE);
+    }
+    if lesion_mask > u32::from(u8::MAX) {
+        return u32::from(arkhe_verify_core::agi_invariants::CODE_ERR_ACAL_UNKNOWN_LESION_BITS);
+    }
+    u32::from(arkhe_verify_core::agi_invariants::validate_acal_tau(
+        tau_tag as u8,
+        provenance_tag as u8,
+        has_attestation_digest as u8,
+        lesion_mask as u8,
+    ))
+}
+
 /// Pure fail-closed kill-switch reservation decision.
 #[no_mangle]
 pub extern "C" fn arkhe_kill_switch_decide_reserve(

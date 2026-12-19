@@ -28,7 +28,7 @@ pub const EMBEDDED_WASM_BYTES: &[u8] =
 
 /// Pinned SHA-256 digest of `verification/artifacts/arkhe_verify_invariants.wasm`.
 pub const PINNED_WASM_SHA256: &str =
-    "4230974aad5a3060ca677a560381509a3e4cef7a6329913b98fad7aee4bcf553";
+    "ba3d69abe07e6384630395a0bd85b853058671bc821d96f4f51ccb0df9ab663d";
 
 /// Expected ABI version exported by `arkhe_agi_abi_version`.
 pub const EXPECTED_WASM_ABI_VERSION: u64 = ABI_VERSION;
@@ -50,6 +50,7 @@ pub const REQUIRED_WASM_EXPORTS: &[&str] = &[
     "arkhe_agi_validate_coupled_alignment_step",
     "arkhe_agi_validate_meta_regret_step",
     "arkhe_agi_validate_causal_trajectory_step",
+    "arkhe_agi_validate_acal_tau",
     "arkhe_kill_switch_decide_reserve",
     "arkhe_kill_switch_allows_actuation",
 ];
@@ -177,6 +178,13 @@ pub enum AgiInvariantCheck {
     CausalTrajectory {
         steps: Vec<CausalTrajectoryStep>,
     },
+    /// Validação de disciplina epistêmica `τ` e ablação ACAL (`arkhe_agi_validate_acal_tau`).
+    AcalTau {
+        tau_tag: u8,
+        provenance_tag: u8,
+        has_attestation_digest: u8,
+        lesion_mask: u8,
+    },
 }
 
 impl AgiInvariantCheck {
@@ -233,6 +241,11 @@ impl AgiInvariantCheck {
             Self::NeuralCert { .. } => &[
                 ArkheInvariant::InvArkhe09,
                 ArkheInvariant::InvArkhe14,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::AcalTau { .. } => &[
+                ArkheInvariant::InvArkhe09,
                 ArkheInvariant::InvArkhe16,
                 ArkheInvariant::InvArkhe17,
             ],
@@ -577,6 +590,32 @@ impl WasmInvariantVerifier {
             .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
         let raw = func
             .call(&mut store, goal_drift_e6)
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    /// Invoca `arkhe_agi_validate_acal_tau` no módulo WASM isolado.
+    pub fn validate_acal_tau_code(
+        &self,
+        tau_tag: u8,
+        provenance_tag: u8,
+        has_attestation_digest: u8,
+        lesion_mask: u8,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u32, u32, u32, u32), u32>(&store, "arkhe_agi_validate_acal_tau")
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(
+                &mut store,
+                (
+                    u32::from(tau_tag),
+                    u32::from(provenance_tag),
+                    u32::from(has_attestation_digest),
+                    u32::from(lesion_mask),
+                ),
+            )
             .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
@@ -1032,6 +1071,17 @@ impl WasmInvariantVerifier {
             AgiInvariantCheck::CausalTrajectory { steps } => {
                 self.validate_causal_trajectory_code(steps)?
             }
+            AgiInvariantCheck::AcalTau {
+                tau_tag,
+                provenance_tag,
+                has_attestation_digest,
+                lesion_mask,
+            } => self.validate_acal_tau_code(
+                *tau_tag,
+                *provenance_tag,
+                *has_attestation_digest,
+                *lesion_mask,
+            )?,
         };
         if code == CODE_OK {
             Ok(())
