@@ -46,6 +46,7 @@ export class ReportExportStore implements ReportExportStoreContract {
   });
 
   private async exportReport(): Promise<PipelineReport> {
+    await this.pipeline.ensureAllPresetsLoaded();
     const report = this.pipeline.generatedReport();
     const digest = await crypto.subtle.digest(
       'SHA-256',
