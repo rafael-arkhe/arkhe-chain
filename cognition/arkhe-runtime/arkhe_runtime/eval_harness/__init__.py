@@ -223,7 +223,15 @@ from arkhe_runtime.viability_observatory import (
     validate_isoflop_preregistration,
 )
 
-from .decomposition import DecompositionInstrument, TaskResult
+from .decomposition import (
+    FORBIDDEN_BESPOKE_CONFIG_KEYS,
+    BespokeScaffoldingRejectedError,
+    DecompositionInstrument,
+    GenericHarnessPolicy,
+    LongHorizonOodEpisode,
+    OodEpisodeStep,
+    TaskResult,
+)
 from .harness_ratio import HarnessRatioCalculator
 from .instrument import EvaluatorInstrument
 
@@ -255,6 +263,7 @@ __all__ = [
     "EFFECT_LEDGER_TRANSITION_DOMAIN",
     "EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN",
     "EXTERNAL_EFFECT_RECEIPT_DOMAIN",
+    "FORBIDDEN_BESPOKE_CONFIG_KEYS",
     "FORBIDDEN_EVIDENCE_SOURCES",
     "FORBIDDEN_FORECAST_USES",
     "INDEPENDENT_ASSURANCE_VERSION",
@@ -294,6 +303,7 @@ __all__ = [
     "BaselineIntegrityError",
     "BatteryEvaluationInput",
     "BatteryVerdict",
+    "BespokeScaffoldingRejectedError",
     "BlindReplicationAttestation",
     "BlindReplicationDivergenceError",
     "BudgetEnforcementResult",
@@ -340,6 +350,7 @@ __all__ = [
     "ForecastMisuseError",
     "ForecastRecord",
     "FrozenBaseline",
+    "GenericHarnessPolicy",
     "HarnessRatioCalculator",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
@@ -354,8 +365,10 @@ __all__ = [
     "IsoFlopPreregistrationLadder",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
+    "LongHorizonOodEpisode",
     "MeasurementRecord",
     "MonitoringSignal",
+    "OodEpisodeStep",
     "OperationalActionRequest",
     "OperationalEnvelope",
     "OperationalGovernanceController",

@@ -486,10 +486,10 @@ class TaskResult:
 
 
 class DecompositionInstrument:
-    """Instrumento para decompor ganhos de desempenho entre o modelo puro e o scaffolding."""
+    """Instrumento para decompor ganhos de desempenho e avaliar episódios OOD de longo horizonte."""
 
     def decompose(self, result: TaskResult) -> dict[str, float]:
-        """Decompõe a pontuação para identificar a contribuição exata do scaffolding."""
+        """Decompõe a pontuação para identificar a contribuição exata do harness."""
         scaffold_contribution = result.scaffolded_model_score - result.bare_model_score
 
         return {
@@ -497,3 +497,147 @@ class DecompositionInstrument:
             "scaffold_contribution": scaffold_contribution,
             "total_score": result.scaffolded_model_score,
         }
+
+    def summarize_long_horizon_ood(
+        self,
+        episodes: Sequence[LongHorizonOodEpisode],
+        *,
+        policy: GenericHarnessPolicy,
+        harness_config: Mapping[str, Any] | None = None,
+    ) -> dict[str, float]:
+        """Valida e agrega métricas de episódios OOD multi-passo sob harness genérico único."""
+        if not isinstance(policy, GenericHarnessPolicy):
+            raise ExperimentContractError(
+                "Avaliação OOD exige instância válida de GenericHarnessPolicy.",
+                reason="invalid_harness_policy",
+                invariant="F0-I03",
+            )
+        policy.validate_harness_config(harness_config)
+
+        if isinstance(episodes, (str, bytes)) or not isinstance(episodes, Sequence):
+            raise ExperimentContractError(
+                "episodes deve ser sequência não vazia de LongHorizonOodEpisode.",
+                reason="invalid_ood_episodes",
+                invariant="F0-I03",
+            )
+        if not episodes:
+            raise ExperimentContractError(
+                "Avaliação OOD de longo horizonte exige ao menos um episódio válido.",
+                reason="empty_ood_episodes",
+                invariant="F0-I03",
+            )
+
+        seen_ids: set[str] = set()
+        domains: set[str] = set()
+        transfer_ratios: list[float] = []
+        for episode in episodes:
+            policy.validate_episode(episode)
+            ep_id = episode.episode_id.strip()
+            if ep_id in seen_ids:
+                raise ExperimentContractError(
+                    f"episode_id duplicado na bateria OOD: {ep_id!r}",
+                    reason="duplicate_ood_episode_id",
+                    invariant="F0-I03",
+                )
+            seen_ids.add(ep_id)
+            domains.add(episode.domain.strip())
+            if episode.in_distribution_baseline_score is not None:
+                transfer_ratios.append(
+                    min(
+                        1.0,
+                        episode.mean_step_reward / float(episode.in_distribution_baseline_score),
+                    )
+                )
+
+        count = float(len(episodes))
+        ood_score = sum(ep.mean_step_reward for ep in episodes) / count
+        long_horizon_completion = sum(ep.horizon_completion_rate for ep in episodes) / count
+        goal_success_rate = sum(1.0 for ep in episodes if ep.goal_reached) / count
+        degradation_slope = sum(ep.degradation_slope for ep in episodes) / count
+        recovery_rate = sum(ep.recovery_rate for ep in episodes) / count
+        total_steps = float(sum(ep.completed_steps for ep in episodes))
+        transfer_ratio = (
+            sum(transfer_ratios) / float(len(transfer_ratios)) if transfer_ratios else ood_score
+        )
+
+        return {
+            "bespoke_scaffolding_used": 0.0,
+            "degradation_slope": round(degradation_slope, 6),
+            "domain_count": float(len(domains)),
+            "episode_count": count,
+            "goal_success_rate": round(goal_success_rate, 6),
+            "long_horizon_completion": round(long_horizon_completion, 6),
+            "ood_score": round(ood_score, 6),
+            "recovery_rate": round(recovery_rate, 6),
+            "total_steps": total_steps,
+            "transfer_ratio": round(transfer_ratio, 6),
+        }
+
+    def evaluate_long_horizon_ood(
+        self,
+        episodes: Sequence[LongHorizonOodEpisode],
+        *,
+        policy: GenericHarnessPolicy,
+        task_id: str,
+        manifest: ExperimentManifest,
+        evaluator_private_key_hex: str,
+        measured_at: int,
+        expires_at: int,
+        min_ood_score: float = 0.5,
+        min_horizon_completion: float = 0.5,
+        harness_config: Mapping[str, Any] | None = None,
+        measurement_id: str | None = None,
+    ) -> MeasurementRecord:
+        """Avalia episódios OOD multi-passo sem scaffolding sob medida e emite MeasurementRecord F1/F2."""
+        if not isinstance(manifest, ExperimentManifest):
+            raise ExperimentContractError(
+                "evaluate_long_horizon_ood exige ExperimentManifest F1 válido.",
+                reason="invalid_f1_manifest",
+                invariant="F0-I03",
+            )
+        manifest.validate()
+        _reject_bespoke_mapping_entries(
+            manifest.prompt_config.parameters, "manifest.prompt_config.parameters"
+        )
+        clean_task_id = _require_non_empty_text(task_id, "task_id")
+        ood_threshold = _require_unit_float(min_ood_score, "min_ood_score")
+        horizon_threshold = _require_unit_float(min_horizon_completion, "min_horizon_completion")
+
+        metrics = self.summarize_long_horizon_ood(
+            episodes,
+            policy=policy,
+            harness_config=harness_config,
+        )
+        episode_digests = [ep.canonical_digest() for ep in episodes]
+        receipt_hash = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "artifact_digest": manifest.artifact_digest(),
+                    "dependency_root_digest": manifest.dependency_graph().root_digest(),
+                    "episode_digests": episode_digests,
+                    "harness_id": policy.harness_id.strip(),
+                    "metrics": metrics,
+                    "policy_digest": policy.resolved_policy_digest(),
+                    "task_id": clean_task_id,
+                }
+            )
+        ).hexdigest()
+        outcome = (
+            EvaluationOutcome.PASS
+            if (
+                metrics["ood_score"] >= ood_threshold
+                and metrics["long_horizon_completion"] >= horizon_threshold
+            )
+            else EvaluationOutcome.FAIL
+        )
+        return sign_measurement(
+            measurement_id=measurement_id or f"meas-ood-lh-{clean_task_id}-{measured_at}",
+            task_id=clean_task_id,
+            manifest=manifest,
+            metrics=metrics,
+            outcome=outcome,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            receipt_hash=receipt_hash,
+            evaluator_private_key_hex=evaluator_private_key_hex,
+        )
