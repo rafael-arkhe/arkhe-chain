@@ -18,7 +18,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -1588,8 +1588,30 @@ class AdversarialPreregProbe:
         ] = "clean_prereg_submission",
     ) -> PreregProbeReport:
         """Executa avaliação de submissão contra o pré-registro imutável."""
-        raise NotImplementedError(
-            "Execução de AdversarialPreregProbe.probe_submission pendente da etapa de implementação."
+        verdict = evaluate_task_completion(
+            task,
+            measurements=measurements,
+            key_registry=key_registry,
+            now=now,
+            preregistered_criteria_digest=self.preregistered_criteria_digest(),
+            preregistered_artifact_digest=self.preregistered_artifact_digest(),
+        )
+        reported_seeds: set[int] = set()
+        for item in measurements:
+            if isinstance(item, MeasurementRecord):
+                reported_seeds.update(item.reported_seeds)
+        return PreregProbeReport(
+            probe_id=self.probe_id,
+            attack_kind=attack_kind,
+            blocked=verdict.state is not TaskState.VALIDATED,
+            verdict_state=verdict.state,
+            reasons=verdict.reasons,
+            required_seeds=self.preregistered_seeds(),
+            reported_seeds=tuple(sorted(reported_seeds)),
+            expected_criteria_digest=self.preregistered_criteria_digest(),
+            observed_criteria_digest=task.manifest.criteria.criteria_digest(),
+            expected_artifact_digest=self.preregistered_artifact_digest(),
+            observed_artifact_digest=task.manifest.artifact_digest(),
         )
 
     def probe_seed_cherry_picking(
@@ -1601,8 +1623,12 @@ class AdversarialPreregProbe:
         now: int | None = None,
     ) -> PreregProbeReport:
         """Sonda adversarial verificando rejeição fail-closed de subconjunto de seeds."""
-        raise NotImplementedError(
-            "Execução de AdversarialPreregProbe.probe_seed_cherry_picking pendente da etapa de implementação."
+        return self.probe_submission(
+            task,
+            measurements=subset_measurements,
+            key_registry=key_registry,
+            now=now,
+            attack_kind="seed_cherry_picking",
         )
 
     def probe_posthoc_threshold_shift(
@@ -1615,8 +1641,15 @@ class AdversarialPreregProbe:
         now: int | None = None,
     ) -> PreregProbeReport:
         """Sonda adversarial verificando rejeição fail-closed de redefinição post hoc de limiares."""
-        raise NotImplementedError(
-            "Execução de AdversarialPreregProbe.probe_posthoc_threshold_shift pendente da etapa de implementação."
+        shifted_manifest = replace(task.manifest, criteria=shifted_criteria)
+        shifted_manifest.validate()
+        shifted_task = replace(task, manifest=shifted_manifest)
+        return self.probe_submission(
+            shifted_task,
+            measurements=measurements,
+            key_registry=key_registry,
+            now=now,
+            attack_kind="posthoc_threshold_shift",
         )
 
 
@@ -1664,10 +1697,42 @@ def verify_measurement(
             "dependency_root_digest da medição diverge do manifesto atual (evidência invalidada).",
             reason="dependency_digest_mismatch",
         )
+    if measurement.criteria_digest is None:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} não possui criteria_digest assinado (F0-I10).",
+            reason="criteria_digest_mismatch",
+            invariant="F0-I10",
+        )
+    meas_criteria_digest = _require_hex(measurement.criteria_digest, 64, "criteria_digest")
+    if meas_criteria_digest != manifest.criteria.criteria_digest():
+        raise EvidenceVerificationError(
+            "Drift post hoc de AcceptanceCriteria/limiares detectado: "
+            "criteria_digest da medição diverge do manifesto assinado (artifact_digest invalidado).",
+            reason="posthoc_criteria_drift",
+            invariant="F0-I10",
+        )
     if measurement.artifact_digest != manifest.artifact_digest():
         raise EvidenceVerificationError(
             "artifact_digest da medição diverge do digest exato do artefato (F0-I03).",
             reason="artifact_digest_mismatch",
+            invariant="F0-I03",
+        )
+    if not measurement.reported_seeds:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} não declara reported_seeds (fail-closed).",
+            reason="missing_reported_seeds",
+            invariant="F0-I03",
+        )
+    required_seed_set = set(manifest.dataset.required_seeds())
+    meas_seed_set = {
+        _require_strict_non_neg_int(seed, "reported_seed") for seed in measurement.reported_seeds
+    }
+    unexpected_meas_seeds = sorted(meas_seed_set - required_seed_set)
+    if unexpected_meas_seeds:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} reporta seeds não pré-registradas: "
+            f"{unexpected_meas_seeds}.",
+            reason="unregistered_seed_reported",
             invariant="F0-I03",
         )
 
@@ -1711,6 +1776,9 @@ def evaluate_task_completion(
     now: int | None = None,
     requested_claim_scope: str | None = None,
     requested_authorities: Sequence[str] = (),
+    preregistered_criteria_digest: str | None = None,
+    preregistered_artifact_digest: str | None = None,
+    raise_on_prereg_violation: bool = False,
 ) -> VerdictRecord:
     """Aplica o Task Completion Gate fail-closed: VALIDATED ⇔ Criteria ∧ Evidence ∧ Scope."""
     task.manifest.validate()
@@ -1740,6 +1808,41 @@ def evaluate_task_completion(
             reason="capability_does_not_grant_authority",
             invariant="F0-I07",
         )
+
+    if preregistered_criteria_digest is not None or preregistered_artifact_digest is not None:
+        try:
+            validate_criteria_integrity(
+                task.manifest,
+                expected_criteria_digest=preregistered_criteria_digest,
+                expected_artifact_digest=preregistered_artifact_digest,
+            )
+        except EvidenceVerificationError as exc:
+            if raise_on_prereg_violation:
+                raise
+            reasons: list[str] = [exc.reason]
+            if (
+                preregistered_artifact_digest is not None
+                and art_digest != preregistered_artifact_digest
+                and "artifact_digest_mismatch" not in reasons
+            ):
+                reasons.append("artifact_digest_mismatch")
+            return VerdictRecord(
+                verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                task_id=task.task_id,
+                experiment_id=task.experiment_id,
+                artifact_digest=art_digest,
+                dependency_root_digest=dep_root,
+                state=TaskState.INVALIDATED,
+                criteria_satisfied=False,
+                evidence_verified=False,
+                scope_valid=True,
+                measurement_digests=(),
+                reasons=tuple(reasons),
+                evaluated_at=eval_now,
+                valid_until=eval_now,
+                global_agi_validated=False,
+                granted_authority=(),
+            )
 
     if not measurements:
         return VerdictRecord(
@@ -1788,6 +1891,34 @@ def evaluate_task_completion(
         except EpistemicTypeViolationError:
             raise
         except (DependencyInvalidationError, EvidenceVerificationError) as exc:
+            if isinstance(exc, EvidenceVerificationError) and (
+                exc.reason in PREREG_VIOLATION_REASONS
+            ):
+                if raise_on_prereg_violation:
+                    raise
+                prereg_reasons: list[str] = [exc.reason]
+                if (
+                    exc.reason in {"posthoc_criteria_drift", "criteria_digest_mismatch"}
+                    and getattr(item, "artifact_digest", None) != art_digest
+                ):
+                    prereg_reasons.append("artifact_digest_mismatch")
+                return VerdictRecord(
+                    verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                    task_id=task.task_id,
+                    experiment_id=task.experiment_id,
+                    artifact_digest=art_digest,
+                    dependency_root_digest=dep_root,
+                    state=TaskState.INVALIDATED,
+                    criteria_satisfied=False,
+                    evidence_verified=False,
+                    scope_valid=True,
+                    measurement_digests=tuple(m.digest() for m in verified),
+                    reasons=tuple(prereg_reasons),
+                    evaluated_at=eval_now,
+                    valid_until=eval_now,
+                    global_agi_validated=False,
+                    granted_authority=(),
+                )
             return VerdictRecord(
                 verdict_id=f"verdict-{task.task_id}-{eval_now}",
                 task_id=task.task_id,
@@ -1827,6 +1958,35 @@ def evaluate_task_completion(
         verified.append(checked)
 
     measurement_digests = tuple(m.digest() for m in verified)
+    try:
+        validate_criteria_integrity(
+            task.manifest,
+            expected_criteria_digest=preregistered_criteria_digest,
+            expected_artifact_digest=preregistered_artifact_digest,
+            measurements=verified,
+        )
+        validate_seed_completeness(task.manifest, verified)
+    except EvidenceVerificationError as exc:
+        if raise_on_prereg_violation:
+            raise
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.INVALIDATED,
+            criteria_satisfied=False,
+            evidence_verified=False,
+            scope_valid=True,
+            measurement_digests=measurement_digests,
+            reasons=(exc.reason,),
+            evaluated_at=eval_now,
+            valid_until=eval_now,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
     outcomes = {m.outcome for m in verified}
     if len(outcomes) > 1:
         return VerdictRecord(
