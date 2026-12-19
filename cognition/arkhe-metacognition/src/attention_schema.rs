@@ -204,6 +204,7 @@ pub enum AttentionLesionTarget {
 /// [`AttentionSchemaSelfModel::lesion_attention_schema`] e
 /// [`AttentionSchemaSelfModel::lesion_process_self_model`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use = "ACAL ablation/broadcast results must be verified fail-closed"]
 pub struct AttentionLesionReport {
     /// Subsistema alvo da ablação.
     pub target: AttentionLesionTarget,

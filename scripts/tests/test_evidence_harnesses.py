@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -30,6 +31,52 @@ import verify_release_evidence as ev  # noqa: E402
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
 LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+TEST_ED25519_SEED = bytes(range(1, 33))
+
+
+def _ed25519_point_compress(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    z_inv = pow(z, -1, ev._ED25519_P)
+    x_aff = (x * z_inv) % ev._ED25519_P
+    y_aff = (y * z_inv) % ev._ED25519_P
+    return (y_aff | ((x_aff & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_sign_digest(seed: bytes, payload_sha256: str) -> tuple[str, str]:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pubkey = _ed25519_point_compress(ev._ed25519_scalar_mult(a, ev._ED25519_B))
+    message = payload_sha256.encode("ascii")
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % ev._ED25519_L
+    r_bytes = _ed25519_point_compress(ev._ed25519_scalar_mult(r, ev._ED25519_B))
+    k = (
+        int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little")
+        % ev._ED25519_L
+    )
+    s = (r + k * a) % ev._ED25519_L
+    return pubkey.hex(), (r_bytes + s.to_bytes(32, "little")).hex()
+
+
+def _write_cosign_dsse(path: Path, name: str, digest: str) -> None:
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": name, "digest": {"sha256": digest}}],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {},
+    }
+    cosign = {
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
+            "signatures": [],
+        },
+    }
+    path.write_text(json.dumps(cosign), encoding="utf-8")
 
 
 def _load_module(name: str, path: Path):
@@ -172,16 +219,20 @@ class EvidenceHarnessesTests(unittest.TestCase):
             draft_obj = json.loads(m1_draft.read_text(encoding="utf-8"))
             self.assertEqual(draft_obj["schema"], ev.SCHEMA_M1)
             self.assertEqual(draft_obj["verdicts_passed"], 9)
+            payload_sha = ev.compute_canonical_payload_sha256(draft_obj)
+            pubkey_hex, sig_hex = _ed25519_sign_digest(TEST_ED25519_SEED, payload_sha)
             draft_obj["signature"] = {
                 "schema": ev.SIGNATURE_SCHEMA,
                 "signature_scheme": "ed25519-detached-v1",
-                "payload_sha256": ev.compute_canonical_payload_sha256(draft_obj),
+                "payload_sha256": payload_sha,
                 "signer_identity": "auditor@acme.org",
                 "signed_at_utc": "2026-12-13T12:00:00Z",
                 "public_key_id": "acme-audit-key-01",
-                "signature_hex": "ab" * 64,
+                "signature_hex": sig_hex,
             }
-            ev_res = ev.verify_evidence_bundle(draft_obj)
+            ev_res = ev.verify_evidence_bundle(
+                draft_obj, trusted_pubkeys={"acme-audit-key-01": pubkey_hex}
+            )
             self.assertTrue(ev_res["ok"], msg=ev_res["errors"])
 
     def test_verify_release_rejects_author_self_audit_and_database_url(self) -> None:
@@ -323,7 +374,15 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            res = ev.verify_evidence_file(out_bundle)
+            written_bundle = json.loads(out_bundle.read_text(encoding="utf-8"))
+            pubkey_hex, sig_hex = _ed25519_sign_digest(
+                TEST_ED25519_SEED, written_bundle["signature"]["payload_sha256"]
+            )
+            written_bundle["signature"]["signature_hex"] = sig_hex
+            out_bundle.write_text(json.dumps(written_bundle), encoding="utf-8")
+            res = ev.verify_evidence_file(
+                out_bundle, trusted_pubkeys={"acme-ops-kms-01": pubkey_hex}
+            )
             self.assertTrue(res["ok"], msg=res["errors"])
 
     def test_export_ledger_bundle_for_salesforce_windows_and_podman(self) -> None:
@@ -350,6 +409,18 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             sf_out = root / "ledger-sf.json"
+            sf_cosign = root / "ledger-sf.json.sigstore.json"
+            sf_preview = exporter.export_salesforce_bundle(
+                validation_json_path=sf_val,
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887766",
+                signer_identity="github-actions@arkhe-chain",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                cosign_bundle_path=sf_cosign.name,
+                executed_at_utc="2026-12-13T09:00:00Z",
+            )
+            _write_cosign_dsse(sf_cosign, sf_out.name, sf_preview["signature"]["payload_sha256"])
             rc_sf = exporter.main(
                 [
                     "salesforce",
@@ -363,6 +434,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     "github-actions@arkhe-chain",
                     "--certificate-identity",
                     "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--cosign-bundle-path",
+                    sf_cosign.name,
+                    "--executed-at-utc",
+                    "2026-12-13T09:00:00Z",
                     "--out",
                     str(sf_out),
                 ]
@@ -374,6 +449,22 @@ class EvidenceHarnessesTests(unittest.TestCase):
             sums = root / "SHA256SUMS.json"
             sums.write_text('{"files": []}\n', encoding="utf-8")
             win_out = root / "ledger-win.json"
+            win_cosign = root / "ledger-win.json.sigstore.json"
+            win_preview = exporter.export_windows_bundle(
+                sha256sums_path=sums,
+                release_tag="intra-v0.2.0",
+                version="0.2.0",
+                channel="stable",
+                signing_provider="azure-trusted-signing",
+                commit_sha=COMMIT_SHA,
+                ci_run_id="99887767",
+                signer_identity="github-actions@arkhe-chain",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
+                cosign_bundle_path=win_cosign.name,
+                executed_at_utc="2026-12-13T09:05:00Z",
+            )
+            _write_cosign_dsse(win_cosign, win_out.name, win_preview["signature"]["payload_sha256"])
             rc_win = exporter.main(
                 [
                     "windows",
@@ -395,6 +486,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     "github-actions@arkhe-chain",
                     "--certificate-identity",
                     "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
+                    "--cosign-bundle-path",
+                    win_cosign.name,
+                    "--executed-at-utc",
+                    "2026-12-13T09:05:00Z",
                     "--out",
                     str(win_out),
                 ]
@@ -419,6 +514,18 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             pod_out = root / "ledger-podman.json"
+            pod_cosign = root / "ledger-podman.json.sigstore.json"
+            pod_preview = exporter.export_podman_bundle(
+                report_json_path=pod_rep,
+                commit_sha=COMMIT_SHA,
+                host_os_arch="Ubuntu 24.04 x86_64",
+                signer_identity="ops@acme.org",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                cosign_bundle_path=pod_cosign.name,
+                executed_at_utc="2026-12-13T09:10:00Z",
+            )
+            _write_cosign_dsse(pod_cosign, pod_out.name, pod_preview["signature"]["payload_sha256"])
             rc_pod = exporter.main(
                 [
                     "podman",
@@ -432,6 +539,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     "ops@acme.org",
                     "--certificate-identity",
                     "https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                    "--cosign-bundle-path",
+                    pod_cosign.name,
+                    "--executed-at-utc",
+                    "2026-12-13T09:10:00Z",
                     "--out",
                     str(pod_out),
                 ]

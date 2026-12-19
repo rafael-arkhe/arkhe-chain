@@ -575,7 +575,7 @@ impl ReputationStateSnapshot {
                 });
             }
         }
-        let reputation_state_root = Self::compute_reputation_root(&reputations)?;
+        let reputation_state_root = Self::compute_reputation_root(&reputations, min_bond)?;
         let jailed_set_root = Self::compute_jailed_root(&jailed_validators)?;
         Ok(Self {
             reputations,
@@ -593,8 +593,18 @@ impl ReputationStateSnapshot {
 
     fn compute_reputation_root(
         reputations: &BTreeMap<ValidatorPubkey, AgentReputation>,
+        min_bond: u64,
     ) -> Result<Digest32, ReputationSnapshotError> {
-        let encoded = arkhe_core::to_canonical_cbor(reputations)
+        #[derive(Serialize)]
+        struct ReputationRootPayload<'a> {
+            min_bond: u64,
+            reputations: &'a BTreeMap<ValidatorPubkey, AgentReputation>,
+        }
+        let payload = ReputationRootPayload {
+            min_bond,
+            reputations,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
             .map_err(|e| ReputationSnapshotError::SerializationError(e.to_string()))?;
         Ok(arkhe_core::hash_domain(
             REPUTATION_STATE_ROOT_DOMAIN,
@@ -632,7 +642,7 @@ impl ReputationStateSnapshot {
                 });
             }
         }
-        let expected_rep_root = Self::compute_reputation_root(&self.reputations)?;
+        let expected_rep_root = Self::compute_reputation_root(&self.reputations, self.min_bond)?;
         if self.reputation_state_root != expected_rep_root {
             return Err(ReputationSnapshotError::ReputationStateRootMismatch {
                 expected: expected_rep_root,
@@ -949,5 +959,41 @@ mod tests {
             arkhe_core::from_canonical_cbor::<AgentReputation>(&encoded_slashed).is_err(),
             "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
+    }
+
+    #[test]
+    fn test_reputation_state_snapshot_root_covers_min_bond() {
+        let mut tracker = AgentReputationTracker::new();
+        let pk = gen_pubkey();
+        let rep = tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        rep.record_success();
+
+        let snap_a = ReputationStateSnapshot::from_parts_with_min_bond(
+            tracker.reputations().clone(),
+            DEFAULT_MIN_VALIDATOR_BOND,
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let snap_b = ReputationStateSnapshot::from_parts_with_min_bond(
+            tracker.reputations().clone(),
+            DEFAULT_MIN_VALIDATOR_BOND + 1,
+            BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_ne!(
+            snap_a.reputation_state_root(),
+            snap_b.reputation_state_root(),
+            "reputation_state_root deve cobrir min_bond para impedir adulteração de snapshot"
+        );
+
+        let mut tampered = snap_a.clone();
+        tampered.min_bond = 0;
+        assert!(matches!(
+            tampered.validate(),
+            Err(ReputationSnapshotError::ReputationStateRootMismatch { .. })
+        ));
     }
 }

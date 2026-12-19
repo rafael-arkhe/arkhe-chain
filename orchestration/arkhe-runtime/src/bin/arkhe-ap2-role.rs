@@ -17,6 +17,7 @@ use arkhe_runtime::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
     canonical_submission::CanonicalRuntimeSubmissionConfig,
+    http_auth::{HttpAuthConfig, JtiReplayCache},
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use clap::Parser;
@@ -65,6 +66,9 @@ struct Cli {
     /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
     #[arg(long)]
     submit_protected_action: Option<String>,
+    /// Chave secreta HMAC-SHA256 para autenticação delegada na borda HTTP (ou ARKHE_AP2_ROLE_DELEGATION_KEY / ARKHE_RUNTIME_DELEGATION_KEY).
+    #[arg(long)]
+    delegation_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +98,33 @@ fn decode_key_map(
         out.insert(iss, key);
     }
     Ok(out)
+}
+
+const MIN_DELEGATION_KEY_BYTES: usize = 32;
+
+fn load_delegation_auth_config(cli_key: Option<String>) -> Result<Arc<HttpAuthConfig>, String> {
+    let raw = cli_key
+        .or_else(|| std::env::var("ARKHE_AP2_ROLE_DELEGATION_KEY").ok())
+        .or_else(|| std::env::var("ARKHE_RUNTIME_DELEGATION_KEY").ok())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            "FAIL_CLOSED: --delegation-key, ARKHE_AP2_ROLE_DELEGATION_KEY ou ARKHE_RUNTIME_DELEGATION_KEY é obrigatório para autenticar a borda HTTP do arkhe-ap2-role"
+                .to_string()
+        })?;
+    let key_bytes = raw.into_bytes();
+    if key_bytes.len() < MIN_DELEGATION_KEY_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED: chave de delegação HTTP deve ter pelo menos {MIN_DELEGATION_KEY_BYTES} bytes"
+        ));
+    }
+    Ok(Arc::new(HttpAuthConfig {
+        static_token: String::new(),
+        static_actor: String::new(),
+        allow_static_dev_token: false,
+        delegation_key: Some(key_bytes),
+        jti_replay_cache: Arc::new(JtiReplayCache::default()),
+    }))
 }
 
 fn load_kms_role_signer(
@@ -211,6 +242,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let trusted_issuer_keys = decode_key_map(cfg_file.trusted_issuer_keys, "trusted_issuer_keys")?;
     let trusted_checkout_keys =
         decode_key_map(cfg_file.trusted_checkout_keys, "trusted_checkout_keys")?;
+    let auth_config = load_delegation_auth_config(cli.delegation_key)?;
     let role_signer = load_kms_role_signer(
         cli.kms_url,
         cli.kms_key_id,
@@ -234,7 +266,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     let telemetry = arkhe_runtime::telemetry::init("arkhe-ap2-role").await?;
     let role_id = verifier.role_id().to_owned();
     let role_vk_hex = hex::encode(verifier.role_public_key());
-    let app = arkhe_runtime::telemetry::instrument_http(ap2_role_service_router(verifier));
+    let app =
+        arkhe_runtime::telemetry::instrument_http(ap2_role_service_router(verifier, auth_config));
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -272,5 +305,41 @@ async fn main() {
     if let Err(err) = run(cli).await {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_delegation_auth_config;
+
+    #[test]
+    fn delegation_auth_config_fails_closed_when_missing_or_short() {
+        let prev_ap2 = std::env::var("ARKHE_AP2_ROLE_DELEGATION_KEY").ok();
+        let prev_rt = std::env::var("ARKHE_RUNTIME_DELEGATION_KEY").ok();
+        std::env::remove_var("ARKHE_AP2_ROLE_DELEGATION_KEY");
+        std::env::remove_var("ARKHE_RUNTIME_DELEGATION_KEY");
+
+        let missing = load_delegation_auth_config(None)
+            .expect_err("ausência de chave de delegação deve falhar fechado");
+        assert!(missing.contains("FAIL_CLOSED"), "got: {missing}");
+
+        let short = load_delegation_auth_config(Some("chave-curta-123".into()))
+            .expect_err("chave curta deve falhar fechado");
+        assert!(short.contains("FAIL_CLOSED"), "got: {short}");
+
+        let valid =
+            load_delegation_auth_config(Some("chave-delegacao-ap2-producao-32-bytes!".into()))
+                .expect("chave válida >= 32 bytes deve ser aceita");
+        assert!(!valid.allow_static_dev_token);
+        assert!(valid.delegation_key.as_ref().is_some_and(|k| k.len() >= 32));
+
+        match prev_ap2 {
+            Some(v) => std::env::set_var("ARKHE_AP2_ROLE_DELEGATION_KEY", v),
+            None => std::env::remove_var("ARKHE_AP2_ROLE_DELEGATION_KEY"),
+        }
+        match prev_rt {
+            Some(v) => std::env::set_var("ARKHE_RUNTIME_DELEGATION_KEY", v),
+            None => std::env::remove_var("ARKHE_RUNTIME_DELEGATION_KEY"),
+        }
     }
 }

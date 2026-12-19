@@ -950,5 +950,22 @@ class HumanoidSpecManifestLockTests(unittest.TestCase):
             self.assertIn("FAIL_CLOSED", str(ctx.exception))
 
 
+class TestHumanoidConformanceGate(unittest.TestCase):
+    def test_verify_spec_lock_matches_published_spec(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "verify_spec_lock.py")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"scripts/verify_spec_lock.py falhou contra HEAD: stderr={proc.stderr!r}, stdout={proc.stdout!r}",
+        )
+        self.assertIn("OK:", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

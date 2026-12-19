@@ -450,7 +450,11 @@ async function verifyAuditBundleV1(bundle, trust, wasm) {
   const integrity = eventsHashValid ? 'PASS' : 'FAIL';
   const state = chainValid ? 'PASS' : 'FAIL';
   const failed = integrity === 'FAIL' || state === 'FAIL' || signatureVerdict === 'FAIL';
-  const verdict = failed ? 'FAIL' : 'PASS';
+  const verdict = failed
+    ? 'FAIL'
+    : integrity === 'PASS' && state === 'PASS' && signatureVerdict === 'PASS'
+      ? 'PASS'
+      : 'INCONCLUSIVE';
 
   return {
     format: 'arkhe-intra/audit-bundle/v1',

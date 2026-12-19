@@ -17,6 +17,7 @@ import json
 import math
 import os
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
@@ -31,6 +32,11 @@ from typing import Any, NoReturn
 from ..registry import Registry, RestorableLayer
 
 try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None
+
+try:
     import blake3 as _blake3  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - stdlib-only environments
     _blake3 = None
@@ -43,6 +49,112 @@ _DOMAIN_HANDLE = b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0"
 _DEFAULT_LEASE_TTL_SECONDS = 30
 _CHECKPOINT_SCHEMA_V1 = 1
 _CHECKPOINT_SCHEMA_V2 = 2
+
+# Layout binário canônico de 64 bytes compartilhado com `arkhe-kernel::kill_switch_shm`.
+_KS_SHM_MAGIC = b"ARKHKS01"
+_KS_SHM_VERSION = 1
+_KS_SHM_PAGE_BYTES = 64
+_KS_SHM_DISENGAGED = 0
+_KS_SHM_ENGAGED = 1
+_KS_SHM_UNAVAILABLE = 2
+_KS_SHM_PATH_ENV = "ARKHE_KILL_SWITCH_SHM_PATH"
+
+
+def _build_crc32c_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC32C_TABLE = _build_crc32c_table()
+
+
+def _crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = (crc >> 8) ^ _CRC32C_TABLE[(crc ^ byte) & 0xFF]
+    return (~crc) & 0xFFFFFFFF
+
+
+def _encode_ks_shm_page(state: int, epoch: int, updated_at_ns: int) -> bytes:
+    buf = bytearray(_KS_SHM_PAGE_BYTES)
+    buf[0:8] = _KS_SHM_MAGIC
+    struct.pack_into("<I", buf, 8, _KS_SHM_VERSION)
+    buf[12] = state & 0xFF
+    struct.pack_into("<Q", buf, 16, epoch)
+    struct.pack_into("<q", buf, 24, updated_at_ns)
+    checksum = _crc32c(bytes(buf[0:60]))
+    struct.pack_into("<I", buf, 60, checksum)
+    return bytes(buf)
+
+
+def _decode_ks_shm_page(raw: bytes) -> tuple[int, int, int]:
+    if len(raw) != _KS_SHM_PAGE_BYTES:
+        raise OSError("página compartilhada do kill switch truncada (< 64 bytes)")
+    if raw[0:8] != _KS_SHM_MAGIC:
+        raise OSError("magic inválido na página compartilhada do kill switch")
+    version = struct.unpack_from("<I", raw, 8)[0]
+    if version != _KS_SHM_VERSION:
+        raise OSError(f"versão não suportada na página compartilhada do kill switch: {version}")
+    stored_crc = struct.unpack_from("<I", raw, 60)[0]
+    if stored_crc != _crc32c(raw[0:60]):
+        raise OSError("checksum CRC32C inválido na página compartilhada do kill switch")
+    state = raw[12]
+    if state > _KS_SHM_UNAVAILABLE:
+        raise OSError(f"estado inválido na página compartilhada do kill switch: {state}")
+    epoch = struct.unpack_from("<Q", raw, 16)[0]
+    updated_at_ns = struct.unpack_from("<q", raw, 24)[0]
+    return state, epoch, updated_at_ns
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int = 0) -> None:
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.pwrite(fd, data[written:], offset + written)
+        if n <= 0:
+            raise OSError("escrita incompleta na página compartilhada do kill switch")
+        written += n
+
+
+def _sync_kill_switch_shm_engaged(shm_path: Path, sqlite_epoch: int, now_ns: int) -> int:
+    """Grava `KS_SHM_ENGAGED` na página SHM de 64 bytes com incremento monotônico sob `flock`."""
+    shm_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(shm_path), os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            locked = True
+        size = os.fstat(fd).st_size
+        if size == 0:
+            target_epoch = max(int(sqlite_epoch), 1)
+        elif size < _KS_SHM_PAGE_BYTES:
+            raise OSError("página compartilhada do kill switch truncada (< 64 bytes)")
+        else:
+            raw = os.pread(fd, _KS_SHM_PAGE_BYTES, 0)
+            _existing_state, existing_epoch, _ = _decode_ks_shm_page(raw)
+            target_epoch = (
+                int(sqlite_epoch) if int(sqlite_epoch) > existing_epoch else existing_epoch + 1
+            )
+        page = _encode_ks_shm_page(_KS_SHM_ENGAGED, target_epoch, int(now_ns))
+        _pwrite_all(fd, page, 0)
+        if hasattr(os, "fdatasync"):
+            os.fdatasync(fd)
+        else:
+            os.fsync(fd)
+        return target_epoch
+    finally:
+        if locked and _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        os.close(fd)
 
 
 class RollbackVerificationError(ValueError):
@@ -665,13 +777,19 @@ class _SqliteWalCheckpointBackend:
     def _cleanup_temp(self) -> None:
         if not self._owns_temp:
             return
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", ".kill-switch-shm"):
             p = Path(f"{self._db_path}{suffix}")
             try:
                 if p.exists():
                     p.unlink()
             except OSError:
                 pass
+
+    def _resolve_kill_switch_shm_path(self) -> Path:
+        env_path = os.environ.get(_KS_SHM_PATH_ENV, "").strip()
+        if env_path:
+            return Path(env_path)
+        return Path(f"{self._db_path}.kill-switch-shm")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
@@ -885,11 +1003,12 @@ class _SqliteWalCheckpointBackend:
             try:
                 next_epoch = self._engage_kill_switch_in_tx(conn, operator, reason, now_ns)
                 conn.execute("COMMIT;")
-                return next_epoch
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
                 raise
+        _sync_kill_switch_shm_engaged(self._resolve_kill_switch_shm_path(), next_epoch, now_ns)
+        return next_epoch
 
     def active_state_id(self) -> str | None:
         with self._connect() as conn:
