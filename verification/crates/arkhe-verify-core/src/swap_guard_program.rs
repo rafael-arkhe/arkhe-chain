@@ -24,6 +24,23 @@ pub const GUARD_STATE_VERSION: u8 = 1;
 pub const GUARD_STATE_SIZE: usize = 160;
 pub const SPL_TOKEN_ACCOUNT_MIN_LEN: usize = 165;
 
+/// Canonical 32-byte pubkey of SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
+pub const SPL_TOKEN_PROGRAM_ID_BYTES: [u8; 32] = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+/// Canonical 32-byte pubkey of SPL Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`).
+pub const SPL_TOKEN_2022_PROGRAM_ID_BYTES: [u8; 32] = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+];
+
+/// Returns `true` if `owner` is either canonical SPL Token or SPL Token-2022.
+#[must_use]
+pub fn is_trusted_spl_token_program(owner: &[u8; 32]) -> bool {
+    owner == &SPL_TOKEN_PROGRAM_ID_BYTES || owner == &SPL_TOKEN_2022_PROGRAM_ID_BYTES
+}
+
 /// Deterministic 8-byte discriminator for `ArkheSwapGuardV1::PreCheck`.
 pub const DEFAULT_PRE_CHECK_DISCRIMINATOR: [u8; 8] =
     [0x41, 0x52, 0x4b, 0x48, 0x50, 0x52, 0x45, 0x31]; // "ARKHPRE1"
@@ -43,10 +60,24 @@ pub enum GuardError {
     GuardStateMismatch,
     CrossSlotReplay,
     InvalidSplTokenAccount,
+    UntrustedTokenProgramOwner,
     TokenMintMismatch,
+    TokenAuthorityMismatch,
+    UnexpectedTokenDelegate,
+    UnexpectedCloseAuthority,
     InputDebitExceeded { actual: u64, max_allowed: u64 },
     OutputCreditBelowMinimum { actual: u64, min_required: u64 },
     TotalSolDebitExceeded { actual: u64, max_allowed: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSplTokenAccount {
+    pub mint: [u8; 32],
+    pub owner: [u8; 32],
+    pub amount: u64,
+    pub delegate: Option<[u8; 32]>,
+    pub delegated_amount: u64,
+    pub close_authority: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +87,25 @@ pub struct GuardPostCheckOutcome {
     pub actual_sol_debit: u64,
 }
 
-/// Parses `(mint, owner, amount)` from an SPL Token Account's canonical 165-byte layout.
-pub fn parse_spl_token_account(data: &[u8]) -> Result<([u8; 32], [u8; 32], u64), GuardError> {
+fn parse_coption_pubkey(
+    option_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<[u8; 32]>, GuardError> {
+    let disc = u32::from_le_bytes(option_bytes.try_into().unwrap());
+    match disc {
+        0 => Ok(None),
+        1 => {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(pubkey_bytes);
+            Ok(Some(pk))
+        }
+        _ => Err(GuardError::InvalidSplTokenAccount),
+    }
+}
+
+/// Parses the canonical 165-byte SPL Token / Token-2022 base account layout,
+/// including `mint`, `owner`, `amount`, `delegate`, `delegated_amount`, and `close_authority`.
+pub fn parse_spl_token_account_full(data: &[u8]) -> Result<ParsedSplTokenAccount, GuardError> {
     if data.len() < SPL_TOKEN_ACCOUNT_MIN_LEN {
         return Err(GuardError::InvalidSplTokenAccount);
     }
@@ -66,7 +114,23 @@ pub fn parse_spl_token_account(data: &[u8]) -> Result<([u8; 32], [u8; 32], u64),
     mint.copy_from_slice(&data[0..32]);
     owner.copy_from_slice(&data[32..64]);
     let amount = u64::from_le_bytes(data[64..72].try_into().unwrap());
-    Ok((mint, owner, amount))
+    let delegate = parse_coption_pubkey(&data[72..76], &data[76..108])?;
+    let delegated_amount = u64::from_le_bytes(data[121..129].try_into().unwrap());
+    let close_authority = parse_coption_pubkey(&data[129..133], &data[133..165])?;
+    Ok(ParsedSplTokenAccount {
+        mint,
+        owner,
+        amount,
+        delegate,
+        delegated_amount,
+        close_authority,
+    })
+}
+
+/// Parses `(mint, owner, amount)` from an SPL Token Account's canonical 165-byte layout.
+pub fn parse_spl_token_account(data: &[u8]) -> Result<([u8; 32], [u8; 32], u64), GuardError> {
+    let parsed = parse_spl_token_account_full(data)?;
+    Ok((parsed.mint, parsed.owner, parsed.amount))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +142,10 @@ pub struct GuardExecutionAccounts<'a> {
     pub guard_state_owner: &'a [u8; 32],
     pub guard_state_is_writable: bool,
     pub src_token_pubkey: &'a [u8; 32],
+    pub src_token_program_owner: &'a [u8; 32],
     pub src_token_data: &'a [u8],
     pub dst_token_pubkey: &'a [u8; 32],
+    pub dst_token_program_owner: &'a [u8; 32],
     pub dst_token_data: &'a [u8],
     pub input_mint_pubkey: &'a [u8; 32],
     pub output_mint_pubkey: &'a [u8; 32],
@@ -355,8 +421,10 @@ mod tests {
             guard_state_owner: &prog,
             guard_state_is_writable: true,
             src_token_pubkey: &src_pk,
+            src_token_program_owner: &SPL_TOKEN_PROGRAM_ID_BYTES,
             src_token_data: &src_pre,
             dst_token_pubkey: &dst_pk,
+            dst_token_program_owner: &SPL_TOKEN_PROGRAM_ID_BYTES,
             dst_token_data: &dst_pre,
             input_mint_pubkey: &in_mint,
             output_mint_pubkey: &out_mint,

@@ -28,7 +28,8 @@ pub const MAX_CU_LIMIT: u64 = 1_400_000;
 
 const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
-const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+pub const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ASSOCIATED_TOKEN_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const NATIVE_MINT_ID: &str = "So11111111111111111111111111111111111111112";
 pub const ZEROX_SETTLER_PROGRAM_ID: &str = "Sett1erwx2eqT5A8uvu8GBxDFT2W5TNnhirL7hLmb8m";
@@ -422,10 +423,23 @@ pub struct CoveredSwapProgramProfile {
     pub guarantees: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_allowed_spl_token_programs() -> Vec<String> {
+    vec![
+        TOKEN_PROGRAM_ID.to_string(),
+        TOKEN_2022_PROGRAM_ID.to_string(),
+    ]
+}
+
 /// Optional trusted on-chain atomic balance guard (`ArkheSwapGuardV1`) pinned in policy.
 /// When configured, an opaque swap/Settler route can ONLY become `ELEGÍVEL` if strictly
 /// bracketed by `(PreCheck at index 0, PostCheck at last index)` sharing the same writable
-/// guard state PDA and enforcing `maxInputAssetDebit`, `minOutputNetCredit`, and `maxTotalSolDebit`.
+/// guard state PDA and enforcing `maxInputAssetDebit`, `minOutputNetCredit`, `maxTotalSolDebit`,
+/// trusted SPL Token/Token-2022 program ownership, `owner == taker`, and absence of `delegate`
+/// and `closeAuthority`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SwapGuardProgramProfile {
@@ -434,6 +448,14 @@ pub struct SwapGuardProgramProfile {
     pub post_check_discriminator_hex: String,
     #[serde(default)]
     pub guarantees: Vec<String>,
+    #[serde(default = "default_allowed_spl_token_programs")]
+    pub allowed_token_programs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_taker_authority: bool,
+    #[serde(default = "default_true")]
+    pub forbid_token_delegate: bool,
+    #[serde(default = "default_true")]
+    pub forbid_close_authority: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -3477,6 +3499,10 @@ mod tests {
                 pre_check_discriminator_hex: hex::encode(pre_disc),
                 post_check_discriminator_hex: hex::encode(post_disc),
                 guarantees: vec!["Atomic on-chain balance assertion".to_string()],
+                allowed_token_programs: default_allowed_spl_token_programs(),
+                require_taker_authority: true,
+                forbid_token_delegate: true,
+                forbid_close_authority: true,
             }),
         };
 
