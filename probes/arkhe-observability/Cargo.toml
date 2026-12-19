@@ -20,6 +20,6 @@ tokio = { version = "1", features = ["io-util", "net", "rt"], optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1"
-opentelemetry_sdk.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tower = { version = "0.5", features = ["util"] }

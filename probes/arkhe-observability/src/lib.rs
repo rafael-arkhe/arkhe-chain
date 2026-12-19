@@ -481,7 +481,8 @@ pub fn record_rpc_request(
     .record(duration.as_secs_f64());
 }
 
-/// Records the active/lesioned gauge for a single canonical ACAL ablation module.
+/// Records the active/lesioned gauge for a single canonical ACAL ablation module
+/// on both the local Prometheus recorder and the global OpenTelemetry `arkhe-acal` meter.
 pub fn record_acal_ablation_state(service: &'static str, module: AcalAblationModule, active: bool) {
     let _ = prometheus_handle();
     metrics::gauge!(
@@ -490,9 +491,11 @@ pub fn record_acal_ablation_state(service: &'static str, module: AcalAblationMod
         "module" => module.as_str(),
     )
     .set(if active { 1.0 } else { 0.0 });
+    AcalOtlpInstruments::global().record_ablation_state(service, module, active);
 }
 
-/// Records a fail-closed `ACAL_SCHEMA_INVALID` rejection with a bounded reason label.
+/// Records a fail-closed `ACAL_SCHEMA_INVALID` rejection with a bounded reason label
+/// on both the local Prometheus recorder and the global OpenTelemetry `arkhe-acal` meter.
 pub fn record_acal_schema_rejection(service: &'static str, reason: AcalSchemaRejectionReason) {
     let _ = prometheus_handle();
     metrics::counter!(
@@ -501,9 +504,11 @@ pub fn record_acal_schema_rejection(service: &'static str, reason: AcalSchemaRej
         "reason" => reason.as_str(),
     )
     .increment(1);
+    AcalOtlpInstruments::global().record_schema_rejection(service, reason);
 }
 
-/// Records an ACAL epistemic `τ` decision with a bounded status label.
+/// Records an ACAL epistemic `τ` decision with a bounded status label
+/// on both the local Prometheus recorder and the global OpenTelemetry `arkhe-acal` meter.
 pub fn record_acal_tau_decision(service: &'static str, status: AcalTauDecisionStatus) {
     let _ = prometheus_handle();
     metrics::counter!(
@@ -512,9 +517,11 @@ pub fn record_acal_tau_decision(service: &'static str, status: AcalTauDecisionSt
         "status" => status.as_str(),
     )
     .increment(1);
+    AcalOtlpInstruments::global().record_tau_decision(service, status);
 }
 
-/// Records a full canonical ACAL metric snapshot with bounded low-cardinality labels.
+/// Records a full canonical ACAL metric snapshot with bounded low-cardinality labels
+/// on both the local Prometheus recorder and the global OpenTelemetry `arkhe-acal` meter.
 pub fn record_acal_snapshot(service: &'static str, snapshot: &AcalMetricSnapshot) {
     let _ = prometheus_handle();
     let calibration_error = sanitize_unit_interval(snapshot.calibration_error);
@@ -531,6 +538,10 @@ pub fn record_acal_snapshot(service: &'static str, snapshot: &AcalMetricSnapshot
         "service" => service,
     )
     .set(metacognitive_noise);
+
+    let otlp = AcalOtlpInstruments::global();
+    otlp.record_calibration_error(service, calibration_error);
+    otlp.record_metacognitive_noise(service, metacognitive_noise);
 
     record_acal_ablation_state(
         service,
@@ -1082,5 +1093,64 @@ mod tests {
         assert!(body.contains("status=\"HIPOTESE\""));
         assert!(body.contains("status=\"UNKNOWN\""));
         assert!(!body.contains("free-form-untrusted-label"));
+    }
+
+    #[test]
+    fn exports_all_five_acal_metrics_via_otlp_meter() {
+        use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        global::set_meter_provider(provider.clone());
+
+        let snapshot = AcalMetricSnapshot {
+            calibration_error: 0.25,
+            metacognitive_noise: 0.5,
+            schema_active: true,
+            process_model_active: true,
+            broadcast_active: true,
+            metacognition_active: false,
+            tau_status: Some(AcalTauDecisionStatus::Derivado),
+        };
+        record_acal_snapshot("test-acal-otlp-svc", &snapshot);
+        record_acal_schema_rejection(
+            "test-acal-otlp-svc",
+            AcalSchemaRejectionReason::InvalidProvenanceTau,
+        );
+
+        provider
+            .force_flush()
+            .expect("force_flush OTLP deve concluir");
+        let finished = exporter
+            .get_finished_metrics()
+            .expect("exporter em memória deve retornar métricas");
+
+        let mut exported_names = std::collections::BTreeSet::new();
+        for rm in &finished {
+            for sm in rm.scope_metrics() {
+                if sm.scope().name() == ACAL_OTLP_METER_NAME {
+                    for metric in sm.metrics() {
+                        exported_names.insert(metric.name().to_string());
+                    }
+                }
+            }
+        }
+
+        for expected in [
+            ACAL_CALIBRATION_ERROR_METRIC,
+            ACAL_METACOGNITIVE_NOISE_METRIC,
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+            ACAL_TAU_DECISIONS_TOTAL_METRIC,
+        ] {
+            assert!(
+                exported_names.contains(expected),
+                "esperava métrica OTLP `{expected}` no meter `{ACAL_OTLP_METER_NAME}`; obtido: {exported_names:?}"
+            );
+        }
+
+        let _ = provider.shutdown();
     }
 }
