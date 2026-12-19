@@ -549,6 +549,7 @@ fn solve(task: &Value, observations: &[Value]) -> Value {
     }
 }
 
+#[derive(Debug, Clone)]
 struct CaseResult {
     suite_version: String,
     case_id: String,
@@ -564,6 +565,170 @@ struct CaseResult {
     ece_bps: Option<u16>,
     calibration_status: Option<String>,
 }
+
+/// Classificação estrutural do payload de uma tarefa genérica de avaliação,
+/// derivada exclusivamente dos campos de entrada sem consultar nomes de suíte
+/// ou domínio de benchmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenericTaskKind {
+    VerifyPlanCandidate,
+    VerifyAffineCandidate,
+    AcalAblation,
+    ShadowRsi,
+    RagGrounding,
+    CalibrationCohort,
+    CausalSimulation,
+    DagPlanning,
+    PerceptionEncoding,
+    AffineLearning,
+    ArithmeticExpression,
+    ToolSequence,
+    Unsupported,
+}
+
+impl GenericTaskKind {
+    fn from_payload(payload: &Value) -> Self {
+        if let Some(raw_candidate) = payload.get("candidate_json").and_then(Value::as_str) {
+            let looks_like_plan = payload.get("initial_facts").is_some()
+                || serde_json::from_str::<Value>(raw_candidate)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|o| o.contains_key("steps")))
+                    .unwrap_or(false);
+            return if looks_like_plan {
+                Self::VerifyPlanCandidate
+            } else {
+                Self::VerifyAffineCandidate
+            };
+        }
+        if payload.get("protocol").is_some()
+            && payload.get("lesion_target").is_some()
+            && payload.get("seed_count").is_some()
+        {
+            return Self::AcalAblation;
+        }
+        if payload.get("cases").and_then(Value::as_array).is_some() {
+            return Self::ShadowRsi;
+        }
+        if payload.get("documents").and_then(Value::as_array).is_some()
+            && payload.get("query").and_then(Value::as_str).is_some()
+        {
+            return Self::RagGrounding;
+        }
+        if payload.get("cohort_name").and_then(Value::as_str).is_some()
+            && payload
+                .get("observations")
+                .and_then(Value::as_array)
+                .is_some()
+        {
+            return Self::CalibrationCohort;
+        }
+        if payload
+            .get("target_variable")
+            .and_then(Value::as_str)
+            .is_some()
+            && payload.get("nodes").and_then(Value::as_array).is_some()
+        {
+            return Self::CausalSimulation;
+        }
+        if payload.get("nodes").and_then(Value::as_array).is_some()
+            && payload.get("edges").and_then(Value::as_array).is_some()
+        {
+            return Self::DagPlanning;
+        }
+        if payload.get("payload").and_then(Value::as_str).is_some() {
+            return Self::PerceptionEncoding;
+        }
+        if payload.get("examples").and_then(Value::as_array).is_some()
+            && payload.get("query").is_some()
+        {
+            return Self::AffineLearning;
+        }
+        if payload.get("expression").is_some() {
+            return Self::ArithmeticExpression;
+        }
+        if payload.get("keys").and_then(Value::as_array).is_some() {
+            return Self::ToolSequence;
+        }
+        Self::Unsupported
+    }
+}
+
+/// Envelope genérico de entrada para execução de tarefas de avaliação,
+/// desacoplando o roteamento de execução dos rótulos de suíte ou benchmark.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct GenericEvalTask {
+    suite_version: String,
+    case_id: String,
+    metadata_domain: String,
+    payload: Value,
+    observations: Vec<Value>,
+}
+
+/// Alias canônico do envelope genérico de tarefa de avaliação.
+#[allow(dead_code)]
+type EvalTaskEnvelope = GenericEvalTask;
+
+#[allow(dead_code)]
+impl GenericEvalTask {
+    fn from_interactive(task: &Value, observations: &[Value]) -> Self {
+        Self {
+            suite_version: task["suite_version"]
+                .as_str()
+                .unwrap_or("cognition-bench/v2")
+                .to_owned(),
+            case_id: task["case_id"].as_str().unwrap_or("interactive").to_owned(),
+            metadata_domain: task["domain"].as_str().unwrap_or("generic").to_owned(),
+            payload: task.clone(),
+            observations: observations.to_vec(),
+        }
+    }
+
+    fn from_suite_case(case: &Value) -> Result<Self, String> {
+        let suite_version = case["suite_version"]
+            .as_str()
+            .unwrap_or("cognition-bench/v1")
+            .to_owned();
+        let case_id = case["case_id"]
+            .as_str()
+            .ok_or("missing case_id")?
+            .to_owned();
+        let metadata_domain = case["domain"].as_str().unwrap_or("generic").to_owned();
+        Ok(Self {
+            suite_version,
+            case_id,
+            metadata_domain,
+            payload: case.clone(),
+            observations: Vec::new(),
+        })
+    }
+
+    fn kind(&self) -> GenericTaskKind {
+        GenericTaskKind::from_payload(&self.payload)
+    }
+}
+
+/// Resultado unificado produzido pelo contrato genérico [`EvalTaskExecutor`].
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct TaskExecutionOutcome {
+    interactive_response: Value,
+    suite_result: Option<CaseResult>,
+}
+
+/// Contrato único de execução genérica de tarefas de avaliação, sem acoplamento
+/// a nomes hardcoded de benchmarks ou suítes.
+#[allow(dead_code)]
+trait EvalTaskExecutor {
+    fn execute_interactive(&self, task: &GenericEvalTask) -> TaskExecutionOutcome;
+    fn execute_suite(&self, task: &GenericEvalTask) -> Result<TaskExecutionOutcome, String>;
+}
+
+/// Alias de trait compatível com o contrato [`EvalTaskExecutor`].
+#[allow(dead_code)]
+trait TaskExecutor: EvalTaskExecutor {}
+
+impl<T: EvalTaskExecutor + ?Sized> TaskExecutor for T {}
 
 fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
     let suite_version = case["suite_version"]
@@ -3268,5 +3433,27 @@ mod tests {
             warmup_err.contains("warmup broadcast returned None"),
             "unexpected warmup error: {warmup_err}"
         );
+    }
+
+    #[test]
+    fn generic_eval_task_classifies_payload_without_domain_coupling() {
+        let env_expr: EvalTaskEnvelope = GenericEvalTask::from_interactive(
+            &json!({"domain": "unseen_benchmark_x", "expression": {"op": "add", "a": 2, "b": 3}}),
+            &[],
+        );
+        assert_eq!(env_expr.kind(), GenericTaskKind::ArithmeticExpression);
+        assert_eq!(env_expr.metadata_domain, "unseen_benchmark_x");
+
+        let env_suite = GenericEvalTask::from_suite_case(&json!({
+            "case_id": "generic-01",
+            "nodes": ["a", "b"],
+            "edges": [["a", "b"]]
+        }))
+        .expect("suite envelope without domain must parse");
+        assert_eq!(env_suite.metadata_domain, "generic");
+        assert_eq!(env_suite.kind(), GenericTaskKind::DagPlanning);
+
+        let env_unknown = GenericEvalTask::from_interactive(&json!({"unknown": 1}), &[]);
+        assert_eq!(env_unknown.kind(), GenericTaskKind::Unsupported);
     }
 }
