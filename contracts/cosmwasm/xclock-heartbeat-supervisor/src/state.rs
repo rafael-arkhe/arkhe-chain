@@ -2,6 +2,8 @@ use cosmwasm_schema::cw_serde;
 use cosmwasm_std::Addr;
 use cw_storage_plus::Item;
 
+use crate::error::ContractError;
+
 /// Salto máximo nominal de altura entre ticks consecutivos antes de acionar `HOLD` fail-closed.
 pub const DEFAULT_MAX_BLOCK_GAP: u64 = 100;
 
@@ -42,6 +44,89 @@ pub enum GuardDecision {
     Allow,
     /// Salto OOD assimétrico de altura ou tempo detectado: entrar em `HOLD` sem avançar liquidação.
     EnterHold { block_gap: u64, time_gap_secs: u64 },
+}
+
+impl PartitionRecoveryGuard {
+    /// Constrói a guarda com limites nominais validados (> 0).
+    pub fn new(max_block_gap: u64, max_time_gap_secs: u64) -> Result<Self, ContractError> {
+        if max_block_gap == 0 || max_time_gap_secs == 0 {
+            return Err(ContractError::InvalidPartitionGuardWindow {
+                max_block_gap,
+                max_time_gap_secs,
+            });
+        }
+        Ok(Self {
+            max_block_gap,
+            max_time_gap_secs,
+            hold_active: false,
+            last_settled_hash: String::new(),
+        })
+    }
+
+    /// Valida monotonia, janela OOD assimétrica de altura/tempo, estado `HOLD` e deduplicação de hash em `O(1)`.
+    pub fn evaluate_tick(
+        &self,
+        has_previous_tick: bool,
+        ref_height: u64,
+        ref_time_secs: u64,
+        current_height: u64,
+        current_time_secs: u64,
+        hash: &str,
+    ) -> Result<GuardDecision, ContractError> {
+        if self.hold_active {
+            return Err(ContractError::PartitionHoldActive {
+                last_settled_hash: self.last_settled_hash.clone(),
+            });
+        }
+
+        if has_previous_tick {
+            if current_height < ref_height {
+                return Err(ContractError::NonMonotonicBlockHeight {
+                    provided: current_height,
+                    last: ref_height,
+                });
+            }
+            if current_time_secs < ref_time_secs {
+                return Err(ContractError::NonMonotonicBlockTime {
+                    provided: current_time_secs,
+                    last: ref_time_secs,
+                });
+            }
+
+            let block_gap = current_height.saturating_sub(ref_height);
+            let time_gap_secs = current_time_secs.saturating_sub(ref_time_secs);
+            if block_gap > self.max_block_gap || time_gap_secs > self.max_time_gap_secs {
+                return Ok(GuardDecision::EnterHold {
+                    block_gap,
+                    time_gap_secs,
+                });
+            }
+        }
+
+        if !self.last_settled_hash.is_empty() && self.last_settled_hash == hash {
+            return Err(ContractError::DuplicateSettledHash {
+                hash: hash.to_string(),
+            });
+        }
+
+        Ok(GuardDecision::Allow)
+    }
+
+    /// Ativa `HOLD` fail-closed sem alterar `last_settled_hash`.
+    pub fn enter_hold(&mut self) {
+        self.hold_active = true;
+    }
+
+    /// Libera `HOLD` durante recuperação explícita `SudoMsg::Unjail`, preservando `last_settled_hash`.
+    pub fn release_hold(&mut self) {
+        self.hold_active = false;
+    }
+
+    /// Registra liquidação concluída e atualiza o último hash liquidado.
+    pub fn record_settlement(&mut self, hash: String) {
+        self.hold_active = false;
+        self.last_settled_hash = hash;
+    }
 }
 
 /// Estado compacto `O(1)` de vivacidade atualizado no `SudoMsg::ClockEndBlock` e `SudoMsg::Unjail`.
