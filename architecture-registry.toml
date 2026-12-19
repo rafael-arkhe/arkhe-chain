@@ -277,6 +277,11 @@ reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e pon
 ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-winterfell"
+reason = "Contrato Arbitrum Stylus isolado verificador STARK pós-quântico Winterfell (winter-verifier-0.13) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "p2p/crates/common/arkhe-zkvm-guest"
 reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace raiz"
 ci_workflow = ".github/workflows/governance-meta-gate.yml"
@@ -326,19 +331,6 @@ legacy_paths = [
 ]
 
 # --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
-
-[deprecated_duplicates.arkhe-boot]
-owner_repo = "rafael-arkhe/quadratic-agi"
-canonical_path = "arkhe/crates/arkhe-boot"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-03-31"
-sunset_owner = "rafael-arkhe/quadratic-agi"
-consolidation_status = "pendente-consolidacao-em-arkhe-solana"
-tracking_prs = []
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-boot", target_removal_version = "0.3.0-wave2" },
-]
 
 [deprecated_duplicates.arkhe-crypto]
 owner_repo = "rafael-arkhe/arkhe-chain"

@@ -11,7 +11,16 @@ import {
   type DevelopmentRun as Run,
   type User,
 } from '@/lib/types';
-import { PageTitle, Notice, LoadingCards, Digest, LiveStatus, SearchFilterField } from '@/components/ui';
+import {
+  PageTitle,
+  Notice,
+  LoadingCards,
+  Digest,
+  LiveStatus,
+  SearchFilterField,
+  TauBadge,
+  type Tau,
+} from '@/components/ui';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import {
   implementedLayers,
@@ -39,6 +48,22 @@ function buildDevelopmentUrl(runId: string, layerId: string): string {
   if (layerId) params.set('layer', layerId);
   const query = params.toString();
   return query ? `/desenvolvimento?${query}` : '/desenvolvimento';
+}
+
+function resolveRunTau(run: Run, sandboxConfigured: boolean): { tauStatus: Tau; degraded: boolean } {
+  if (run.state === 'approved' && Boolean(run.evidenceDigest) && sandboxConfigured) {
+    return { tauStatus: 'CONFIRMADO', degraded: false };
+  }
+  if (run.state === 'passed' && Boolean(run.evidenceDigest)) {
+    return { tauStatus: 'DERIVADO', degraded: !sandboxConfigured };
+  }
+  if (run.state === 'failed' || run.state === 'halted' || run.state === 'rejected') {
+    return { tauStatus: 'NÃO ENCONTRADO', degraded: true };
+  }
+  if (run.state === 'generating' || run.state === 'testing') {
+    return { tauStatus: 'HIPÓTESE', degraded: !sandboxConfigured };
+  }
+  return { tauStatus: 'REPORTADO', degraded: !sandboxConfigured };
 }
 
 function DevelopmentWorkbench() {
@@ -128,6 +153,9 @@ function DevelopmentWorkbench() {
 
   const selectedSummary = runs.find(row => row.id === effectiveSelected) ?? null;
   const activeRun = detail.data ?? selectedSummary;
+  const activeRunTau = activeRun
+    ? resolveRunTau(activeRun, Boolean(overview.data?.policy.sandboxConfigured))
+    : null;
   const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
   const selectedLayerView = runScreen(activeLayer, benchContext);
 
@@ -337,7 +365,14 @@ function DevelopmentWorkbench() {
                   <>
                     <div className="development-proposal-head">
                       <h2>
-                        {activeRun.moduleId} · {labels[activeRun.state] || activeRun.state}
+                        {activeRun.moduleId} · {labels[activeRun.state] || activeRun.state}{' '}
+                        {activeRunTau && (
+                          <TauBadge
+                            tau={activeRunTau.tauStatus}
+                            degraded={activeRunTau.degraded}
+                            data-testid="development-tau-badge"
+                          />
+                        )}
                       </h2>
                       <code className="development-run-id">ID: {activeRun.id}</code>
                     </div>
