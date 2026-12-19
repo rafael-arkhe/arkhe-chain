@@ -343,8 +343,8 @@ async fn main() {
     };
     let app = if !database_url.trim().is_empty() {
         use arkhe_ask::custody::{
-            run_batch_sealer_worker, BatchSealer, BatchSealerConfig, HttpOtsCalendarClient,
-            OtsCalendarClient,
+            run_batch_sealer_worker, run_ots_upgrader_worker, BatchSealer, BatchSealerConfig,
+            HttpOtsCalendarClient, OtsCalendarClient,
         };
         use arkhe_ask::events::{
             run_outbox_worker, DbPoolConfig, PgKafkaOutboxDriver, PgProofJournal,
@@ -449,19 +449,33 @@ async fn main() {
                 custody_cfg,
                 ots_client,
                 sealer_cfg.batch_max_size,
-            );
+            )
+            .with_ots_concurrency(sealer_cfg.ots_concurrency)
+            .with_ots_upgrade_timeout(sealer_cfg.ots_upgrade_timeout);
             if let Some(rekor) = rekor_submitter {
                 sealer = sealer.with_rekor_submitter(rekor);
             }
             let sealer = Arc::new(sealer);
+            let ots_upgrader = Arc::new(sealer.ots_upgrader());
+            let ots_upgrade_interval = sealer_cfg.ots_upgrade_interval;
             supervisor.spawn("custody_batch_sealer", move |shutdown| async move {
                 run_batch_sealer_worker(sealer, sealer_cfg, BackoffPolicy::default(), shutdown)
                     .await;
             });
+            supervisor.spawn("custody_ots_upgrader", move |shutdown| async move {
+                run_ots_upgrader_worker(
+                    ots_upgrader,
+                    ots_upgrade_interval,
+                    BackoffPolicy::default(),
+                    shutdown,
+                )
+                .await;
+            });
             tracing::info!(
                 service = "arkhe-ask",
                 custody_sealing = "async-batch-sealer",
-                "background custody batch sealer enabled on worker pool"
+                ots_upgrading = "async-ots-upgrader",
+                "background custody batch sealer and OTS upgrader enabled on worker pool"
             );
         }
 

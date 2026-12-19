@@ -605,9 +605,12 @@ def run_training_loop(
     replay_loss_fn=None,
     replay_weight=0.0,
     replay_capacity=0,
+    calibration_evaluator=None,
+    calibration_window=1,
+    max_ece_regression_bps=None,
 ):
     """Executa o loop de treino RSI com guardas de NaN, rollback, clipping,
-    warmup, backtracking e hooks opcionais de EWC/replay.
+    warmup, backtracking e hooks opcionais de EWC/replay e calibração ACAL.
     """
     params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     ewc_enabled = (
@@ -654,6 +657,10 @@ def run_training_loop(
         hist["ewc_penalty"] = []
     if replay_enabled:
         hist["replay_loss"] = []
+    cal_window = max(1, int(calibration_window))
+    if calibration_evaluator is not None:
+        hist["acal_calibration"] = []
+        hist["acal_calibration_summary"] = None
 
     max_purity_delta = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
     max_loss_delta = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
@@ -820,9 +827,52 @@ def run_training_loop(
             hist["ewc_penalty"].append(step_ewc_penalty)
         if replay_enabled:
             hist["replay_loss"].append(step_replay_loss)
+        if calibration_evaluator is not None and (
+            (step + 1) % cal_window == 0 or step == steps - 1
+        ):
+            cal_metrics = rsi_evidence.AcalCalibrationMetrics.coerce(
+                calibration_evaluator(st, step, hist)
+            )
+            window_entry = {
+                "step": int(step),
+                **cal_metrics.to_dict(),
+            }
+            hist["acal_calibration"].append(window_entry)
+            if max_ece_regression_bps is not None and len(hist["acal_calibration"]) >= 2:
+                baseline_entry = {
+                    k: hist["acal_calibration"][0][k]
+                    for k in rsi_evidence.ACAL_CALIBRATION_KEYS_ORDERED
+                }
+                verdict = rsi_evidence.evaluate_acal_calibration_gate(
+                    baseline_entry,
+                    cal_metrics,
+                    max_ece_regression_bps=int(max_ece_regression_bps),
+                    max_ece_bps=10_000,
+                )
+                if verdict.aborted:
+                    hist["aborted"] = True
+                    hist["abort_reason"] = verdict.reason
+                    print(f"    [!] Abortando treino (gate ACAL): {hist['abort_reason']}")
+                    break
 
     if len(hist["states"]) == 0:
         hist["states"].append(state)
+
+    if calibration_evaluator is not None and hist["acal_calibration"]:
+        windows = hist["acal_calibration"]
+        initial_cal = windows[0]
+        final_cal = windows[-1]
+        hist["acal_calibration_summary"] = {
+            "ece_delta_bps": int(final_cal["ece_bps"]) - int(initial_cal["ece_bps"]),
+            "final_ablation_delta_e6": int(final_cal["ablation_delta_e6"]),
+            "final_brier_ppm": int(final_cal["brier_ppm"]),
+            "final_ece_bps": int(final_cal["ece_bps"]),
+            "initial_ece_bps": int(initial_cal["ece_bps"]),
+            "max_ece_bps": max(int(w["ece_bps"]) for w in windows),
+            "provenance": str(final_cal["provenance"]),
+            "tau_status": str(final_cal["tau_status"]),
+            "windows": len(windows),
+        }
 
     if ewc_enabled or replay_enabled or replay_capacity > 0:
         est_fisher = (

@@ -15,6 +15,7 @@ use arkhe_wormgraph::{
     regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -188,6 +189,12 @@ pub const DEFAULT_OTS_CALENDARS: &[&str] = &[
     "https://b.pool.opentimestamps.org",
     "https://a.pool.eternitywall.com",
 ];
+
+/// Limite padrão de concorrência para atualização de compromissos OpenTimestamps.
+pub const DEFAULT_OTS_CONCURRENCY: usize = 8;
+
+/// Tempo limite padrão por requisição de atualização OpenTimestamps.
+pub const DEFAULT_OTS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Live HTTP client for public OpenTimestamps calendar servers.
 ///
@@ -388,6 +395,14 @@ pub trait CustodyReceiptStore: Send + Sync {
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String>;
 
+    /// Marca um lote de recibos pendentes como selados em uma única operação em conjunto.
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<u64, String>;
+
     async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String>;
 
     async fn mark_batch_anchored(
@@ -405,6 +420,8 @@ pub struct BatchSealerConfig {
     pub batch_interval: Duration,
     pub batch_max_size: usize,
     pub ots_upgrade_interval: Duration,
+    pub ots_concurrency: usize,
+    pub ots_upgrade_timeout: Duration,
     pub ots_calendars: Vec<String>,
 }
 
@@ -414,6 +431,8 @@ impl Default for BatchSealerConfig {
             batch_interval: Duration::from_secs(5),
             batch_max_size: 64,
             ots_upgrade_interval: Duration::from_secs(60),
+            ots_concurrency: DEFAULT_OTS_CONCURRENCY,
+            ots_upgrade_timeout: DEFAULT_OTS_UPGRADE_TIMEOUT,
             ots_calendars: DEFAULT_OTS_CALENDARS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -446,6 +465,20 @@ impl BatchSealerConfig {
                 }
             }
         }
+        if let Ok(concurrency) = std::env::var("ARKHE_ASK_OTS_CONCURRENCY") {
+            if let Ok(parsed) = concurrency.trim().parse::<usize>() {
+                if parsed > 0 {
+                    cfg.ots_concurrency = parsed;
+                }
+            }
+        }
+        if let Ok(ms) = std::env::var("ARKHE_ASK_OTS_UPGRADE_TIMEOUT_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.ots_upgrade_timeout = Duration::from_millis(parsed);
+                }
+            }
+        }
         if let Ok(raw) = std::env::var("ARKHE_ASK_OTS_CALENDARS") {
             let parsed: Vec<String> = raw
                 .split(',')
@@ -460,15 +493,214 @@ impl BatchSealerConfig {
     }
 }
 
+/// Service contract for sealing pending custody receipts into local MMR checkpoints.
+#[async_trait]
+pub trait BatchSealerService: Send + Sync {
+    async fn seal_pending_batches(
+        &self,
+        now_unix: u64,
+    ) -> Result<Option<SealedBatchSummary>, String>;
+}
+
+/// Service contract for polling OpenTimestamps calendars and upgrading pending OTS proofs.
+#[async_trait]
+pub trait OtsProofUpgraderService: Send + Sync {
+    async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String>;
+}
+
+/// Dedicated background service that polls OpenTimestamps calendars and upgrades
+/// pending sealed batches with Bitcoin block header attestations.
+pub struct OtsProofUpgrader {
+    store: Arc<dyn CustodyReceiptStore>,
+    ots_client: Option<Arc<dyn OtsCalendarClient>>,
+    ots_concurrency: usize,
+    ots_upgrade_timeout: Duration,
+}
+
+impl OtsProofUpgrader {
+    pub fn new(
+        store: Arc<dyn CustodyReceiptStore>,
+        ots_client: Option<Arc<dyn OtsCalendarClient>>,
+    ) -> Self {
+        Self {
+            store,
+            ots_client,
+            ots_concurrency: DEFAULT_OTS_CONCURRENCY,
+            ots_upgrade_timeout: DEFAULT_OTS_UPGRADE_TIMEOUT,
+        }
+    }
+
+    /// Define o limite máximo de consultas OTS simultâneas durante a atualização de lotes.
+    pub fn with_ots_concurrency(mut self, concurrency: usize) -> Self {
+        self.ots_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Define o tempo limite por requisição de atualização a um calendário OTS.
+    pub fn with_ots_upgrade_timeout(mut self, timeout: Duration) -> Self {
+        self.ots_upgrade_timeout = timeout;
+        self
+    }
+
+    /// Poll pending sealed batches in parallel with bounded concurrency and per-request
+    /// timeouts, upgrading OpenTimestamps proofs with Bitcoin block header attestations
+    /// once confirmed by the calendar server.
+    ///
+    /// Per-batch errors and timeouts are logged and skipped so a single slow, failing,
+    /// or unreachable calendar does not stall or abort upgrades for sibling batches.
+    pub async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String> {
+        let Some(ref ots) = self.ots_client else {
+            return Ok(0);
+        };
+        let batches = self.store.list_pending_ots_batches(32).await?;
+        if batches.is_empty() {
+            return Ok(0);
+        }
+        let concurrency = self.ots_concurrency.max(1);
+        let request_timeout = self.ots_upgrade_timeout;
+        let store = Arc::clone(&self.store);
+        let ots = Arc::clone(ots);
+
+        let upgraded_count = stream::iter(batches)
+            .map(|batch| {
+                let store = Arc::clone(&store);
+                let ots = Arc::clone(&ots);
+                async move {
+                    let commitment = match hex::decode(&batch.ots_pending_commitment_hex) {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            tracing::warn!(
+                                worker = "custody_ots_upgrader",
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                "ots_pending_commitment_hex armazenado inválido; ignorando lote"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgrade_res = match tokio::time::timeout(
+                        request_timeout,
+                        ots.upgrade_commitment(&batch.ots_calendar_url, &commitment),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::warn!(
+                                worker = "custody_ots_upgrader",
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                timeout_ms = request_timeout.as_millis() as u64,
+                                "timeout na atualização OpenTimestamps do lote; lotes irmãos preservados"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgraded_ops = match upgrade_res {
+                        Ok(Some(ops)) => ops,
+                        Ok(None) => return false,
+                        Err(err) => {
+                            tracing::warn!(
+                                worker = "custody_ots_upgrader",
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                error = %err,
+                                "falha na atualização OpenTimestamps do lote; lotes irmãos preservados"
+                            );
+                            return false;
+                        }
+                    };
+                    let existing_ots = match hex::decode(&batch.ots_proof_hex) {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            tracing::warn!(
+                                worker = "custody_ots_upgrader",
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                "ots_proof_hex armazenado inválido; ignorando lote"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgraded_ots =
+                        match upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops) {
+                            Ok(proof) => proof,
+                            Err(err) => {
+                                tracing::warn!(
+                                    worker = "custody_ots_upgrader",
+                                    batch_id = %batch.batch_id,
+                                    calendar_url = %batch.ots_calendar_url,
+                                    error = %err,
+                                    "falha ao compor prova OpenTimestamps atualizada"
+                                );
+                                return false;
+                            }
+                        };
+                    let verified = match verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                worker = "custody_ots_upgrader",
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                error = %err,
+                                "prova OpenTimestamps atualizada falhou na verificação offline"
+                            );
+                            return false;
+                        }
+                    };
+                    let Some((height, merkle_root)) = verified.first_bitcoin() else {
+                        return false;
+                    };
+                    if let Err(err) = store
+                        .mark_batch_anchored(
+                            &batch.batch_id,
+                            &hex::encode(&upgraded_ots),
+                            height,
+                            &hex::encode(merkle_root),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            worker = "custody_ots_upgrader",
+                            batch_id = %batch.batch_id,
+                            error = %err,
+                            "falha ao persistir lote ancorado após atualização OpenTimestamps"
+                        );
+                        return false;
+                    }
+                    true
+                }
+            })
+            .buffer_unordered(concurrency)
+            .fold(0usize, |acc, upgraded| async move {
+                acc + usize::from(upgraded)
+            })
+            .await;
+
+        Ok(upgraded_count)
+    }
+}
+
+#[async_trait]
+impl OtsProofUpgraderService for OtsProofUpgrader {
+    async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String> {
+        OtsProofUpgrader::upgrade_pending_ots_proofs(self).await
+    }
+}
+
 /// Background sealer that groups pending retrieval proofs into a single MMR checkpoint,
-/// signs it through KMS, obtains one RFC 3161 CMS token per batch, submits the 32-byte
-/// imprint to OpenTimestamps calendars, and upgrades pending OTS proofs to Bitcoin blocks.
+/// signs it through KMS, obtains one RFC 3161 CMS token per batch, and submits the 32-byte
+/// imprint to OpenTimestamps calendars.
 pub struct BatchSealer {
     store: Arc<dyn CustodyReceiptStore>,
     custody: Arc<AskCustodyConfig>,
     ots_client: Option<Arc<dyn OtsCalendarClient>>,
     rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     batch_max_size: usize,
+    ots_concurrency: usize,
+    ots_upgrade_timeout: Duration,
 }
 
 impl BatchSealer {
@@ -484,12 +716,34 @@ impl BatchSealer {
             ots_client,
             rekor_submitter: None,
             batch_max_size: batch_max_size.max(1),
+            ots_concurrency: DEFAULT_OTS_CONCURRENCY,
+            ots_upgrade_timeout: DEFAULT_OTS_UPGRADE_TIMEOUT,
         }
     }
 
     pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor_submitter = Some(rekor);
         self
+    }
+
+    /// Define o limite máximo de consultas OTS simultâneas durante a atualização de lotes.
+    pub fn with_ots_concurrency(mut self, concurrency: usize) -> Self {
+        self.ots_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Define o tempo limite por requisição de atualização a um calendário OTS.
+    pub fn with_ots_upgrade_timeout(mut self, timeout: Duration) -> Self {
+        self.ots_upgrade_timeout = timeout;
+        self
+    }
+
+    /// Build a decoupled [`OtsProofUpgrader`] sharing this sealer's store, OTS client,
+    /// concurrency limit, and per-request timeout.
+    pub fn ots_upgrader(&self) -> OtsProofUpgrader {
+        OtsProofUpgrader::new(Arc::clone(&self.store), self.ots_client.clone())
+            .with_ots_concurrency(self.ots_concurrency)
+            .with_ots_upgrade_timeout(self.ots_upgrade_timeout)
     }
 
     /// Seal up to `batch_max_size` pending receipts into a single KMS-signed,
@@ -629,62 +883,43 @@ impl BatchSealer {
         }))
     }
 
-    /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
-    /// Bitcoin block header attestations once confirmed by the calendar server.
+    /// Consulta lotes selados pendentes em paralelo com concorrência limitada e timeout
+    /// por requisição para atualizar provas OpenTimestamps com atestações de blocos Bitcoin.
+    /// Falhas ou timeouts em um calendário são isolados e registrados sem travar lotes irmãos.
     pub async fn upgrade_pending_ots_once(&self) -> Result<usize, String> {
-        let Some(ref ots) = self.ots_client else {
-            return Ok(0);
-        };
-        let batches = self.store.list_pending_ots_batches(32).await?;
-        let mut upgraded_count = 0usize;
-        for batch in batches {
-            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
-                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
-            let Some(upgraded_ops) = ots
-                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
-                .await?
-            else {
-                continue;
-            };
-            let existing_ots = hex::decode(&batch.ots_proof_hex)
-                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
-            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
-            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
-            let Some((height, merkle_root)) = verified.first_bitcoin() else {
-                continue;
-            };
-            self.store
-                .mark_batch_anchored(
-                    &batch.batch_id,
-                    &hex::encode(&upgraded_ots),
-                    height,
-                    &hex::encode(merkle_root),
-                )
-                .await?;
-            upgraded_count += 1;
-        }
-        Ok(upgraded_count)
+        self.ots_upgrader().upgrade_pending_ots_proofs().await
     }
 }
 
-/// Run the background batch sealer and OTS upgrader loop under [`arkhe_supervisor`].
-pub async fn run_batch_sealer_worker(
-    sealer: Arc<BatchSealer>,
+#[async_trait]
+impl BatchSealerService for BatchSealer {
+    async fn seal_pending_batches(
+        &self,
+        now_unix: u64,
+    ) -> Result<Option<SealedBatchSummary>, String> {
+        self.seal_pending_batch(now_unix).await
+    }
+}
+
+/// Run the background local batch sealer loop under [`arkhe_supervisor`].
+///
+/// OpenTimestamps upgrade polling is intentionally decoupled into
+/// [`run_ots_upgrader_worker`] so external calendar latency or timeouts never
+/// stall local batch sealing.
+pub async fn run_batch_sealer_worker<S: BatchSealerService + ?Sized>(
+    sealer: Arc<S>,
     config: BatchSealerConfig,
     backoff: arkhe_supervisor::BackoffPolicy,
     shutdown: arkhe_supervisor::ShutdownToken,
 ) {
     let mut backoff_state = backoff.state();
-    let mut last_ots_check = std::time::Instant::now()
-        .checked_sub(config.ots_upgrade_interval)
-        .unwrap_or_else(std::time::Instant::now);
 
     while !shutdown.is_cancelled() {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1);
-        match sealer.seal_pending_batch(now_unix).await {
+        match sealer.seal_pending_batches(now_unix).await {
             Ok(Some(summary)) => {
                 backoff_state.reset();
                 tracing::info!(
@@ -714,27 +949,6 @@ pub async fn run_batch_sealer_worker(
             }
         }
 
-        if last_ots_check.elapsed() >= config.ots_upgrade_interval {
-            last_ots_check = std::time::Instant::now();
-            match sealer.upgrade_pending_ots_once().await {
-                Ok(upgraded) if upgraded > 0 => {
-                    tracing::info!(
-                        worker = "custody_batch_sealer",
-                        upgraded_batches = upgraded,
-                        "upgraded OpenTimestamps proofs with Bitcoin block attestations"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        worker = "custody_batch_sealer",
-                        error = %err,
-                        "OpenTimestamps upgrade poll failed"
-                    );
-                }
-            }
-        }
-
         if backoff
             .sleep_or_shutdown(config.batch_interval, &shutdown)
             .await
@@ -746,6 +960,61 @@ pub async fn run_batch_sealer_worker(
     tracing::info!(
         worker = "custody_batch_sealer",
         "custody batch sealer drained cleanly"
+    );
+}
+
+/// Run the background OpenTimestamps proof upgrader loop as an independent
+/// supervised task with its own interval and cancellation token.
+pub async fn run_ots_upgrader_worker<U: OtsProofUpgraderService + ?Sized>(
+    upgrader: Arc<U>,
+    interval: Duration,
+    backoff: arkhe_supervisor::BackoffPolicy,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut backoff_state = backoff.state();
+
+    while !shutdown.is_cancelled() {
+        let upgrade_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = upgrader.upgrade_pending_ots_proofs() => res,
+        };
+
+        match upgrade_res {
+            Ok(upgraded) => {
+                backoff_state.reset();
+                if upgraded > 0 {
+                    tracing::info!(
+                        worker = "custody_ots_upgrader",
+                        upgraded_batches = upgraded,
+                        "upgraded OpenTimestamps proofs with Bitcoin block attestations"
+                    );
+                }
+            }
+            Err(err) => {
+                let delay = backoff_state.next_delay();
+                tracing::warn!(
+                    worker = "custody_ots_upgrader",
+                    attempt = backoff_state.attempts(),
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "OpenTimestamps upgrade poll failed; retrying with backoff"
+                );
+                if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if backoff.sleep_or_shutdown(interval, &shutdown).await {
+            break;
+        }
+    }
+
+    tracing::info!(
+        worker = "custody_ots_upgrader",
+        "OpenTimestamps proof upgrader drained cleanly"
     );
 }
 
@@ -899,22 +1168,43 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
         batch: &CustodyBatchRecord,
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String> {
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| "custody store lock poisoned".to_string())?;
+            guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        }
+        self.mark_events_sealed_batch(&batch.batch_id, batch.status, updates)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<u64, String> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| "custody store lock poisoned".to_string())?;
-        guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        let mut updated = 0u64;
         for upd in updates {
             if let Some(row) = guard.receipts.get_mut(&upd.receipt_id) {
-                row.status = batch.status;
-                row.envelope = upd.envelope.clone();
-                row.batch_id = Some(batch.batch_id.clone());
-                row.leaf_index = Some(upd.leaf_index);
-                row.leaf_count = Some(upd.leaf_count);
-                row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                if row.status == ReceiptStatus::Pending {
+                    row.status = status;
+                    row.envelope = upd.envelope.clone();
+                    row.batch_id = Some(batch_id.to_string());
+                    row.leaf_index = Some(upd.leaf_index);
+                    row.leaf_count = Some(upd.leaf_count);
+                    row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                    updated += 1;
+                }
             }
         }
-        Ok(())
+        Ok(updated)
     }
 
     async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String> {

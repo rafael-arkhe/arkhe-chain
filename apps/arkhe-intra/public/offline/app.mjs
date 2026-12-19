@@ -17,7 +17,19 @@ document.querySelector('#form').addEventListener('submit', async event => {
     for (const [label, key] of rows) {
       const row = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd'); dt.textContent = label; dd.textContent = result[key]; dd.dataset.state = result[key]; row.append(dt, dd); checks.append(row);
     }
-    document.querySelector('#details').textContent = JSON.stringify(result, null, 2); document.querySelector('#result').hidden = false; status.dataset.state = 'done'; status.textContent = 'Conferência concluída. Observe o escopo de cada resultado.';
+    document.querySelector('#verdict-guidance')?.remove();
+    let statusMessage = 'Conferência concluída. Observe o escopo de cada resultado.';
+    if (result.verdict === 'INCONCLUSIVE' && result.signatures === 'INCONCLUSIVE') {
+      statusMessage = 'Conferência concluída com veredito INCONCLUSIVE. Observe a orientação abaixo.';
+      const guidance = document.createElement('p');
+      guidance.id = 'verdict-guidance';
+      guidance.className = 'note';
+      guidance.textContent = 'Veredito INCONCLUSIVE: para obter PASS, o pacote precisa de assinatura Ed25519 válida e do arquivo trust.json obtido por canal independente (com chave ativa e autorizada).';
+      checks.after(guidance);
+    } else if (result.verdict === 'INCONCLUSIVE') {
+      statusMessage = 'Conferência concluída com veredito INCONCLUSIVE. Observe o escopo de cada resultado.';
+    }
+    document.querySelector('#details').textContent = JSON.stringify(result, null, 2); document.querySelector('#result').hidden = false; status.dataset.state = 'done'; status.textContent = statusMessage;
   } catch (error) { status.dataset.state = 'error'; status.textContent = 'Não foi possível verificar: ' + error.message; }
   finally { button.disabled = false; }
 });

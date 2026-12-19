@@ -5,7 +5,10 @@ script = "script"
 out = "out"
 libs = ["lib"]
 allow_paths = ["..", "../agi-n1"]
-fs_permissions = [{ access = "read", path = "../../circuits/schemes" }]
+fs_permissions = [
+    { access = "read", path = "../../circuits/schemes" },
+    { access = "read-write", path = "../golden-vectors" },
+]
 solc = "0.8.28"
 evm_version = "prague"
 optimizer = true

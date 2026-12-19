@@ -3224,6 +3224,187 @@ impl ProofJournal for PgProofJournal {
     }
 }
 
+/// Consulta SQL em lote para marcar recibos pendentes como selados em uma única instrução.
+pub const MARK_EVENTS_SEALED_BATCH_SQL: &str = "UPDATE ask_custody_receipts AS r \
+     SET status = $1, \
+         batch_id = $2, \
+         envelope = u.envelope, \
+         leaf_index = u.leaf_index, \
+         leaf_count = u.leaf_count, \
+         mmr_inclusion_steps = u.mmr_inclusion_steps, \
+         sealed_at = now() \
+     FROM UNNEST( \
+         $3::text[], \
+         $4::jsonb[], \
+         $5::bigint[], \
+         $6::bigint[], \
+         $7::jsonb[] \
+     ) AS u(receipt_id, envelope, leaf_index, leaf_count, mmr_inclusion_steps) \
+     WHERE r.receipt_id = u.receipt_id \
+       AND r.receipt_id = ANY($3::text[]) \
+       AND r.status = 'pending'";
+
+/// Contrato de execução SQL para persistência em lote de recibos selados.
+#[async_trait]
+pub trait SealedBatchSqlExecutor: Send {
+    async fn execute_insert_batch(
+        &mut self,
+        sql: &'static str,
+        batch: &crate::custody::CustodyBatchRecord,
+        checkpoint_json: serde_json::Value,
+        rekor_json: Option<serde_json::Value>,
+    ) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_mark_events_sealed_batch(
+        &mut self,
+        sql: &'static str,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        receipt_ids: &[String],
+        envelopes: &[serde_json::Value],
+        leaf_indices: &[i64],
+        leaf_counts: &[i64],
+        mmr_inclusion_steps: &[serde_json::Value],
+    ) -> Result<u64, String>;
+}
+
+/// Consulta SQL para inserção de registro de lote em `ask_custody_batches`.
+const INSERT_CUSTODY_BATCH_SQL: &str = "INSERT INTO ask_custody_batches( \
+        batch_id, status, policy_digest, leaf_count, checkpoint, \
+        ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url, \
+        ots_bitcoin_block_height, ots_bitcoin_merkle_root_hex, rekor_witness, anchored_at \
+     ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+        CASE WHEN $2 = 'anchored' THEN now() ELSE NULL END)";
+
+struct PgTxSealedBatchExecutor<'a>(&'a mut sqlx::PgConnection);
+
+#[async_trait]
+impl SealedBatchSqlExecutor for PgTxSealedBatchExecutor<'_> {
+    async fn execute_insert_batch(
+        &mut self,
+        sql: &'static str,
+        batch: &crate::custody::CustodyBatchRecord,
+        checkpoint_json: serde_json::Value,
+        rekor_json: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        sqlx::query(sql)
+            .bind(&batch.batch_id)
+            .bind(batch.status.as_str())
+            .bind(&batch.policy_digest_hex)
+            .bind(batch.leaf_count as i64)
+            .bind(checkpoint_json)
+            .bind(&batch.ots_proof_hex)
+            .bind(&batch.ots_pending_commitment_hex)
+            .bind(&batch.ots_calendar_url)
+            .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
+            .bind(&batch.ots_bitcoin_merkle_root_hex)
+            .bind(rekor_json)
+            .execute(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn execute_mark_events_sealed_batch(
+        &mut self,
+        sql: &'static str,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        receipt_ids: &[String],
+        envelopes: &[serde_json::Value],
+        leaf_indices: &[i64],
+        leaf_counts: &[i64],
+        mmr_inclusion_steps: &[serde_json::Value],
+    ) -> Result<u64, String> {
+        let res = sqlx::query(sql)
+            .bind(status.as_str())
+            .bind(batch_id)
+            .bind(receipt_ids)
+            .bind(envelopes)
+            .bind(leaf_indices)
+            .bind(leaf_counts)
+            .bind(mmr_inclusion_steps)
+            .execute(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res.rows_affected())
+    }
+}
+
+impl PgProofJournal {
+    /// Executa a atualização em conjunto dos recibos selados usando uma única instrução SQL `UPDATE ... FROM UNNEST`.
+    pub async fn mark_events_sealed_batch_with_executor(
+        executor: &mut dyn SealedBatchSqlExecutor,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        updates: &[crate::custody::SealedReceiptUpdate],
+    ) -> Result<u64, String> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut receipt_ids = Vec::with_capacity(updates.len());
+        let mut envelopes = Vec::with_capacity(updates.len());
+        let mut leaf_indices = Vec::with_capacity(updates.len());
+        let mut leaf_counts = Vec::with_capacity(updates.len());
+        let mut mmr_inclusion_steps = Vec::with_capacity(updates.len());
+
+        for update in updates {
+            receipt_ids.push(update.receipt_id.clone());
+            envelopes.push(serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?);
+            leaf_indices.push(
+                i64::try_from(update.leaf_index)
+                    .map_err(|_| "leaf_index excede i64::MAX".to_string())?,
+            );
+            leaf_counts.push(
+                i64::try_from(update.leaf_count)
+                    .map_err(|_| "leaf_count excede i64::MAX".to_string())?,
+            );
+            mmr_inclusion_steps.push(
+                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?,
+            );
+        }
+
+        executor
+            .execute_mark_events_sealed_batch(
+                MARK_EVENTS_SEALED_BATCH_SQL,
+                batch_id,
+                status,
+                &receipt_ids,
+                &envelopes,
+                &leaf_indices,
+                &leaf_counts,
+                &mmr_inclusion_steps,
+            )
+            .await
+    }
+
+    /// Persiste o registro do lote e atualiza todos os recibos selados em no máximo duas instruções SQL.
+    pub async fn commit_sealed_batch_with_executor(
+        executor: &mut dyn SealedBatchSqlExecutor,
+        batch: &crate::custody::CustodyBatchRecord,
+        updates: &[crate::custody::SealedReceiptUpdate],
+    ) -> Result<u64, String> {
+        let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
+        let rekor_json = batch
+            .rekor_witness
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        executor
+            .execute_insert_batch(INSERT_CUSTODY_BATCH_SQL, batch, checkpoint_json, rekor_json)
+            .await?;
+        Self::mark_events_sealed_batch_with_executor(
+            executor,
+            &batch.batch_id,
+            batch.status,
+            updates,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl crate::custody::CustodyReceiptStore for PgProofJournal {
     async fn get_receipt(
@@ -3382,61 +3563,28 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         updates: &[crate::custody::SealedReceiptUpdate],
     ) -> Result<(), String> {
         let mut tx = self.pool.begin_custody_worker().await?;
-        let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|e| e.to_string())?;
-        let rekor_json = batch
-            .rekor_witness
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        sqlx::query(
-            "INSERT INTO ask_custody_batches( \
-                batch_id, status, policy_digest, leaf_count, checkpoint, \
-                ots_proof_hex, ots_pending_commitment_hex, ots_calendar_url, \
-                ots_bitcoin_block_height, ots_bitcoin_merkle_root_hex, rekor_witness, anchored_at \
-             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
-                CASE WHEN $2 = 'anchored' THEN now() ELSE NULL END)",
-        )
-        .bind(&batch.batch_id)
-        .bind(batch.status.as_str())
-        .bind(&batch.policy_digest_hex)
-        .bind(batch.leaf_count as i64)
-        .bind(checkpoint_json)
-        .bind(&batch.ots_proof_hex)
-        .bind(&batch.ots_pending_commitment_hex)
-        .bind(&batch.ots_calendar_url)
-        .bind(batch.ots_bitcoin_block_height.map(|h| h as i64))
-        .bind(&batch.ots_bitcoin_merkle_root_hex)
-        .bind(rekor_json)
-        .execute(tx.conn())
-        .await
-        .map_err(|e| e.to_string())?;
-
-        for update in updates {
-            let env_json = serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?;
-            let steps_json =
-                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?;
-            sqlx::query(
-                "UPDATE ask_custody_receipts \
-                 SET status = $2, envelope = $3, batch_id = $4, \
-                     leaf_index = $5, leaf_count = $6, mmr_inclusion_steps = $7, \
-                     sealed_at = now() \
-                 WHERE receipt_id = $1 AND status = 'pending'",
-            )
-            .bind(&update.receipt_id)
-            .bind(batch.status.as_str())
-            .bind(env_json)
-            .bind(&batch.batch_id)
-            .bind(update.leaf_index as i64)
-            .bind(update.leaf_count as i64)
-            .bind(steps_json)
-            .execute(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-
+        let mut executor = PgTxSealedBatchExecutor(tx.conn());
+        Self::commit_sealed_batch_with_executor(&mut executor, batch, updates).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        updates: &[crate::custody::SealedReceiptUpdate],
+    ) -> Result<u64, String> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin_custody_worker().await?;
+        let mut executor = PgTxSealedBatchExecutor(tx.conn());
+        let updated =
+            Self::mark_events_sealed_batch_with_executor(&mut executor, batch_id, status, updates)
+                .await?;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn list_pending_ots_batches(

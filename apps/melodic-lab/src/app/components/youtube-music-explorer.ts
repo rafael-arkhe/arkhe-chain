@@ -213,7 +213,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
             {{ session.kind === 'custom' ? 'Guia Auditivo de Comparação Melódica:' : 'Guia Auditivo de Musicologia Forense:' }}
           </p>
           <p class="text-slate-400 text-[11px] leading-relaxed">
-            Ao ouvir <strong class="text-amber-300">{{ session.targetA.title }}</strong> ({{ session.targetA.artist }}@if (session.targetA.year !== null) {, {{ session.targetA.year }}}) e <strong class="text-rose-300">{{ session.targetB.title }}</strong> ({{ session.targetB.artist }}@if (session.targetB.year !== null) {, {{ session.targetB.year }}}), observe a progressão dos saltos de intervalos relativos. O algoritmo de alinhamento Smith-Waterman calcula <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% de similaridade melódica</strong> (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? (session.kind === 'custom' ? 'Acima do limiar conformal' : 'Acima do limiar conformal de infração') : 'Abaixo do limiar conformal' }}).
+            Ao ouvir <strong class="text-amber-300">{{ session.targetA.title }}</strong> ({{ session.targetA.artist }}@if (session.targetA.year !== null) {, {{ session.targetA.year }}}) e <strong class="text-rose-300">{{ session.targetB.title }}</strong> ({{ session.targetB.artist }}@if (session.targetB.year !== null) {, {{ session.targetB.year }}}), observe a progressão dos saltos de intervalos relativos. O algoritmo de alinhamento Smith-Waterman calcula <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% de similaridade melódica</strong> (Status: {{ decisionStatusLabel(session.kind) }}).
           </p>
         </div>
       </div>
@@ -230,6 +230,19 @@ export class YoutubeMusicExplorer {
 
   targetB() {
     return this.pipeline.activeSession().targetB;
+  }
+
+  decisionStatusLabel(kind: 'preset' | 'custom'): string {
+    const status = this.pipeline.decisionStatus();
+    if (status === 'above_threshold') {
+      return kind === 'custom'
+        ? 'Acima do limiar conformal'
+        : 'Acima do limiar conformal de infração';
+    }
+    if (status === 'below_threshold') {
+      return 'Abaixo do limiar conformal';
+    }
+    return 'Não calibrado';
   }
 
   buildSearchQuery(target: TargetMetadata, includeYear = true): string {
