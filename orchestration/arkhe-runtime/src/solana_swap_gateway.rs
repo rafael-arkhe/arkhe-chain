@@ -22,9 +22,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_kernel::solana_swap_sqlite::{
-    AppendedReceipt, AuthConsumeStatus, PendingReconciliationRow, ReceiptSummaryRow,
-    SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats, SqliteSolanaSwapStore,
-    StoredConfirmationRow, StoredReceiptRow,
+    AppendedReceipt, AuthConsumeStatus, IdempotentSettlementUpsert, PendingReconciliationRow,
+    ReceiptSummaryRow, SigningBoundaryEventRow, SolanaSwapMmrSnapshot, SolanaSwapStoreStats,
+    SqliteSolanaSwapStore, StoredConfirmationRow, StoredReceiptRow, SwapSettlementPhase,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::hash::blake3_256;
@@ -173,6 +173,8 @@ pub struct EvaluateSwapRequest {
     pub recent_blockhash: Option<String>,
     #[serde(default)]
     pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,18 +335,24 @@ pub struct ShadowQuoteAndEvaluateRequest {
     pub fetch_alts: Option<bool>,
     #[serde(default)]
     pub address_lookup_tables: Vec<AddressLookupTableSnapshot>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReconcileRpcRequest {
     pub tx_signature: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackTransactionRequest {
     pub tx_signature: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -460,16 +468,19 @@ enum SolanaSwapWriterCmd {
         recorded_at: i64,
         reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
-    EnqueuePendingReconciliation {
+    UpsertIdempotentSettlement {
+        idempotency_key: String,
         receipt_id: String,
         tx_signature: String,
-        enqueued_at: i64,
-        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+        phase: SwapSettlementPhase,
+        last_error: Option<String>,
+        now_unix_seconds: i64,
+        reply: tokio::sync::oneshot::Sender<Result<IdempotentSettlementUpsert, String>>,
     },
     RecordReconciliationAttempt {
         receipt_id: String,
         last_error: Option<String>,
-        completed: bool,
+        phase: SwapSettlementPhase,
         now_unix_seconds: i64,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
@@ -620,30 +631,36 @@ impl SolanaSwapWriterHandle {
                     );
                     let _ = reply.send(res);
                 }
-                SolanaSwapWriterCmd::EnqueuePendingReconciliation {
+                SolanaSwapWriterCmd::UpsertIdempotentSettlement {
+                    idempotency_key,
                     receipt_id,
                     tx_signature,
-                    enqueued_at,
+                    phase,
+                    last_error,
+                    now_unix_seconds,
                     reply,
                 } => {
-                    let res = store.enqueue_pending_reconciliation(
+                    let res = store.upsert_idempotent_settlement(
+                        &idempotency_key,
                         &receipt_id,
                         &tx_signature,
-                        enqueued_at,
+                        phase,
+                        last_error.as_deref(),
+                        now_unix_seconds,
                     );
                     let _ = reply.send(res);
                 }
                 SolanaSwapWriterCmd::RecordReconciliationAttempt {
                     receipt_id,
                     last_error,
-                    completed,
+                    phase,
                     now_unix_seconds,
                     reply,
                 } => {
                     let res = store.record_reconciliation_attempt(
                         &receipt_id,
                         last_error.as_deref(),
-                        completed,
+                        phase,
                         now_unix_seconds,
                     );
                     let _ = reply.send(res);
@@ -917,6 +934,24 @@ impl SolanaSwapGatewayState {
     ) -> Result<Vec<PendingReconciliationRow>, String> {
         self.readers
             .read(move |r| r.list_pending_reconciliations(limit))
+            .await
+    }
+
+    async fn read_settlement_by_idempotency_key(
+        &self,
+        idempotency_key: String,
+    ) -> Result<Option<PendingReconciliationRow>, String> {
+        self.readers
+            .read(move |r| r.get_settlement_by_idempotency_key(&idempotency_key))
+            .await
+    }
+
+    async fn read_settlement_by_receipt_id(
+        &self,
+        receipt_id: String,
+    ) -> Result<Option<PendingReconciliationRow>, String> {
+        self.readers
+            .read(move |r| r.get_settlement_by_receipt_id(&receipt_id))
             .await
     }
 
@@ -1205,6 +1240,71 @@ fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -
     HttpApiError::new(status, locale, code, key)
 }
 
+fn resolve_idempotency_key(
+    headers: &HeaderMap,
+    body_key: Option<&str>,
+    locale: Locale,
+) -> Result<Option<String>, HttpApiError> {
+    let header_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_key = body_key.map(str::trim).filter(|s| !s.is_empty());
+
+    let resolved = match (header_key, body_key) {
+        (Some(h), Some(b)) if h != b => {
+            return Err(swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "SWAP_IDEMPOTENCY_KEY_MISMATCH",
+                "http.error.SWAP_INVALID_TX_SIGNATURE",
+            ));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    if let Some(key) = resolved {
+        if key.len() > 128 {
+            return Err(swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "SWAP_INVALID_IDEMPOTENCY_KEY",
+                "http.error.SWAP_INVALID_TX_SIGNATURE",
+            ));
+        }
+        return Ok(Some(key.to_string()));
+    }
+    Ok(None)
+}
+
+fn settlement_duplicate_err(locale: Locale, row: &PendingReconciliationRow) -> HttpApiError {
+    let base = if row.phase == SwapSettlementPhase::ReconciliationRequired {
+        swap_err(
+            StatusCode::CONFLICT,
+            locale,
+            "RECONCILIATION_REQUIRED",
+            "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+        )
+    } else {
+        HttpApiError::with_args(
+            StatusCode::CONFLICT,
+            locale,
+            "SWAP_RECEIPT_ALREADY_TRACKED",
+            "http.error.SWAP_RECEIPT_ALREADY_TRACKED",
+            &[("receipt_id", &row.receipt_id)],
+        )
+    };
+    base.with_field("phase", json!(row.phase.as_str()))
+        .with_field("idempotencyKey", json!(row.idempotency_key))
+        .with_field("receiptId", json!(row.receipt_id))
+        .with_field("txSignature", json!(row.tx_signature))
+        .with_field("attempts", json!(row.attempts))
+        .with_field("lastError", json!(row.last_error))
+}
+
 fn authenticate(
     headers: &HeaderMap,
     state: &SolanaSwapGatewayState,
@@ -1277,10 +1377,12 @@ async fn health(
 async fn evaluate_swap(
     State(state): State<Arc<SolanaSwapGatewayState>>,
     headers: HeaderMap,
-    Json(req): Json<EvaluateSwapRequest>,
+    Json(mut req): Json<EvaluateSwapRequest>,
 ) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
+    req.idempotency_key =
+        resolve_idempotency_key(&headers, req.idempotency_key.as_deref(), locale)?;
     evaluate_swap_internal(&state, req, locale).await
 }
 
@@ -1296,6 +1398,24 @@ async fn evaluate_swap_internal(
             "SWAP_INVALID_PROVENANCE",
             "http.error.SWAP_INVALID_PROVENANCE",
         ));
+    }
+
+    let idempotency_key = req.idempotency_key.clone();
+    if let Some(ref key) = idempotency_key {
+        if let Some(existing) = state
+            .read_settlement_by_idempotency_key(key.clone())
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "SWAP_STORE_UNAVAILABLE",
+                    "http.error.SWAP_STORE_UNAVAILABLE",
+                )
+            })?
+        {
+            return Err(settlement_duplicate_err(locale, &existing));
+        }
     }
 
     let now = (state.clock)();
@@ -1610,6 +1730,34 @@ async fn evaluate_swap_internal(
                 "http.error.SWAP_RECEIPT_COMMIT_FAILED",
             )
         })?;
+
+    if policy_verdict == VERDICT_ELIGIBLE {
+        if let Some(key) = idempotency_key {
+            let outcome = state
+                .writer
+                .call(|reply| SolanaSwapWriterCmd::UpsertIdempotentSettlement {
+                    idempotency_key: key,
+                    receipt_id: receipt_id.clone(),
+                    tx_signature: String::new(),
+                    phase: SwapSettlementPhase::Prepared,
+                    last_error: None,
+                    now_unix_seconds: now,
+                    reply,
+                })
+                .await
+                .map_err(|_| {
+                    swap_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "SWAP_STORE_UNAVAILABLE",
+                        "http.error.SWAP_STORE_UNAVAILABLE",
+                    )
+                })?;
+            if !outcome.inserted {
+                return Err(settlement_duplicate_err(locale, &outcome.row));
+            }
+        }
+    }
 
     let checkpoint = {
         let state_for_cp = state.clone();
@@ -2341,11 +2489,27 @@ async fn confirm_receipt_internal(
         ));
     }
 
-    let status = if reconciliation.status == RECON_CONFIRMED_WITHIN_POLICY {
-        StatusCode::OK
-    } else {
-        StatusCode::CONFLICT
-    };
+    let (status, terminal_phase, terminal_error) =
+        if reconciliation.status == RECON_CONFIRMED_WITHIN_POLICY {
+            (StatusCode::OK, SwapSettlementPhase::Committed, None)
+        } else {
+            (
+                StatusCode::CONFLICT,
+                SwapSettlementPhase::Compensated,
+                Some(reconciliation.status.clone()),
+            )
+        };
+
+    let _ = state
+        .writer
+        .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
+            receipt_id: receipt_id.clone(),
+            last_error: terminal_error,
+            phase: terminal_phase,
+            now_unix_seconds: now,
+            reply,
+        })
+        .await;
 
     Ok((
         status,
@@ -2406,6 +2570,24 @@ async fn shadow_quote_and_evaluate(
 ) -> Result<(StatusCode, Json<EvaluateSwapResponse>), HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
+    let idempotency_key =
+        resolve_idempotency_key(&headers, req.idempotency_key.as_deref(), locale)?;
+    if let Some(ref key) = idempotency_key {
+        if let Some(existing) = state
+            .read_settlement_by_idempotency_key(key.clone())
+            .await
+            .map_err(|_| {
+                swap_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "SWAP_STORE_UNAVAILABLE",
+                    "http.error.SWAP_STORE_UNAVAILABLE",
+                )
+            })?
+        {
+            return Err(settlement_duplicate_err(locale, &existing));
+        }
+    }
     let Some(zerox) = &state.zerox_client else {
         return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2567,6 +2749,7 @@ async fn shadow_quote_and_evaluate(
             compiled_message_base64: None,
             recent_blockhash,
             address_lookup_tables: alts,
+            idempotency_key,
         },
         locale,
     )
@@ -2581,6 +2764,7 @@ async fn reconcile_rpc_http(
 ) -> Result<(StatusCode, Json<SignedConfirmationReceipt>), HttpApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
+    let explicit_key = resolve_idempotency_key(&headers, req.idempotency_key.as_deref(), locale)?;
     let Some(rpc) = &state.solana_rpc else {
         return Err(swap_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2590,17 +2774,52 @@ async fn reconcile_rpc_http(
         ));
     };
 
-    let evidence = rpc
-        .fetch_transaction_confirmation(&req.tx_signature)
-        .await
-        .map_err(|_| {
-            swap_err(
+    let evidence = match rpc.fetch_transaction_confirmation(&req.tx_signature).await {
+        Ok(ev) => ev,
+        Err(rpc_err) => {
+            let now = (state.clock)();
+            let idempotency_key = match explicit_key {
+                Some(k) => k,
+                None => state
+                    .read_settlement_by_receipt_id(receipt_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|row| row.idempotency_key)
+                    .unwrap_or_else(|| format!("receipt:{receipt_id}")),
+            };
+            let outcome = state
+                .writer
+                .call(|reply| SolanaSwapWriterCmd::UpsertIdempotentSettlement {
+                    idempotency_key: idempotency_key.clone(),
+                    receipt_id: receipt_id.clone(),
+                    tx_signature: req.tx_signature.trim().to_string(),
+                    phase: SwapSettlementPhase::ReconciliationRequired,
+                    last_error: Some(rpc_err),
+                    now_unix_seconds: now,
+                    reply,
+                })
+                .await
+                .map_err(|_| {
+                    swap_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "SWAP_STORE_UNAVAILABLE",
+                        "http.error.SWAP_STORE_UNAVAILABLE",
+                    )
+                })?;
+            return Err(swap_err(
                 StatusCode::BAD_GATEWAY,
                 locale,
-                "SWAP_SOLANA_RPC_TX_FAILED",
+                "RECONCILIATION_REQUIRED",
                 "http.error.SWAP_SOLANA_RPC_TX_FAILED",
             )
-        })?;
+            .with_field("phase", json!(outcome.row.phase.as_str()))
+            .with_field("idempotencyKey", json!(outcome.row.idempotency_key))
+            .with_field("receiptId", json!(outcome.row.receipt_id))
+            .with_field("txSignature", json!(outcome.row.tx_signature)));
+        }
+    };
 
     confirm_receipt_internal(&state, receipt_id, evidence, locale).await
 }
@@ -3194,7 +3413,14 @@ pub async fn reconcile_pending_once(
         });
     };
 
-    let pending = state.read_pending_reconciliations(50).await?;
+    let pending: Vec<PendingReconciliationRow> = state
+        .read_pending_reconciliations(50)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            row.phase != SwapSettlementPhase::Prepared && !row.tx_signature.trim().is_empty()
+        })
+        .collect();
 
     let mut summary = ReconciliationTickSummary {
         checked: pending.len(),
@@ -3251,7 +3477,7 @@ pub async fn reconcile_pending_once(
                             .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
                                 receipt_id: row.receipt_id.clone(),
                                 last_error: Some("CONFIRMATION_NOT_FINALIZED".to_string()),
-                                completed: false,
+                                phase: SwapSettlementPhase::ReconciliationRequired,
                                 now_unix_seconds: now,
                                 reply,
                             })
@@ -3259,13 +3485,18 @@ pub async fn reconcile_pending_once(
                             .map_err(|e| format!("record reconciliation attempt failed: {e:?}"))?;
                         summary.deferred += 1;
                     }
-                    Ok(_) => {
+                    Ok((status, _)) => {
+                        let phase = if status == StatusCode::OK {
+                            SwapSettlementPhase::Committed
+                        } else {
+                            SwapSettlementPhase::Compensated
+                        };
                         state
                             .writer
                             .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
                                 receipt_id: row.receipt_id.clone(),
                                 last_error: None,
-                                completed: true,
+                                phase,
                                 now_unix_seconds: now,
                                 reply,
                             })
@@ -3274,13 +3505,13 @@ pub async fn reconcile_pending_once(
                         summary.completed += 1;
                     }
                     Err(err) if err.status == StatusCode::CONFLICT => {
-                        // Already confirmed or receipt not eligible -> terminal
+                        // Já confirmado ou recibo inelegível -> fase terminal Compensated
                         state
                             .writer
                             .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
                                 receipt_id: row.receipt_id.clone(),
                                 last_error: Some("TERMINAL_CONFLICT".to_string()),
-                                completed: true,
+                                phase: SwapSettlementPhase::Compensated,
                                 now_unix_seconds: now,
                                 reply,
                             })
@@ -3294,7 +3525,7 @@ pub async fn reconcile_pending_once(
                             .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
                                 receipt_id: row.receipt_id.clone(),
                                 last_error: Some(err.message),
-                                completed: false,
+                                phase: SwapSettlementPhase::ReconciliationRequired,
                                 now_unix_seconds: now,
                                 reply,
                             })
@@ -3310,7 +3541,7 @@ pub async fn reconcile_pending_once(
                     .call(|reply| SolanaSwapWriterCmd::RecordReconciliationAttempt {
                         receipt_id: row.receipt_id.clone(),
                         last_error: Some(err),
-                        completed: false,
+                        phase: SwapSettlementPhase::ReconciliationRequired,
                         now_unix_seconds: now,
                         reply,
                     })
@@ -3398,13 +3629,28 @@ async fn track_tx_for_reconciliation(
         ));
     }
 
+    let explicit_key = resolve_idempotency_key(&headers, req.idempotency_key.as_deref(), locale)?;
+    let idempotency_key = match explicit_key {
+        Some(k) => k,
+        None => state
+            .read_settlement_by_receipt_id(receipt_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.idempotency_key)
+            .unwrap_or_else(|| format!("receipt:{receipt_id}")),
+    };
+
     let now = (state.clock)();
-    let inserted = state
+    let outcome = state
         .writer
-        .call(|reply| SolanaSwapWriterCmd::EnqueuePendingReconciliation {
+        .call(|reply| SolanaSwapWriterCmd::UpsertIdempotentSettlement {
+            idempotency_key: idempotency_key.clone(),
             receipt_id: receipt_id.clone(),
             tx_signature: sig.to_string(),
-            enqueued_at: now,
+            phase: SwapSettlementPhase::Dispatched,
+            last_error: None,
+            now_unix_seconds: now,
             reply,
         })
         .await
@@ -3416,23 +3662,19 @@ async fn track_tx_for_reconciliation(
                 "http.error.SWAP_STORE_UNAVAILABLE",
             )
         })?;
-    if !inserted {
-        return Err(HttpApiError::with_args(
-            StatusCode::CONFLICT,
-            locale,
-            "SWAP_RECEIPT_ALREADY_TRACKED",
-            "http.error.SWAP_RECEIPT_ALREADY_TRACKED",
-            &[("receipt_id", &receipt_id)],
-        ));
+    if !outcome.inserted && !outcome.transitioned {
+        return Err(settlement_duplicate_err(locale, &outcome.row));
     }
 
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "tracked": true,
-            "receiptId": receipt_id,
-            "txSignature": sig,
-            "enqueuedAt": now,
+            "receiptId": outcome.row.receipt_id,
+            "idempotencyKey": outcome.row.idempotency_key,
+            "txSignature": outcome.row.tx_signature,
+            "phase": outcome.row.phase.as_str(),
+            "enqueuedAt": outcome.row.enqueued_at,
         })),
     ))
 }
@@ -3456,7 +3698,9 @@ async fn list_pending_reconciliations_http(
         .map(|r| {
             json!({
                 "receiptId": r.receipt_id,
+                "idempotencyKey": r.idempotency_key,
                 "txSignature": r.tx_signature,
+                "phase": r.phase.as_str(),
                 "enqueuedAt": r.enqueued_at,
                 "attempts": r.attempts,
                 "lastError": r.last_error,
@@ -3924,4 +4168,573 @@ pub fn router(state: Arc<SolanaSwapGatewayState>) -> Router {
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state);
     arkhe_observability::apply_http_metrics_layer(app, "arkhe-solana-swap-gateway")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_verify_core::rfc9421::{base64_encode, format_content_digest, sign_0x_http_response};
+    use arkhe_verify_core::solana_swap::{
+        base58_encode, canonical_alt_snapshot_bytes, AltSnapshotAttestation,
+        CoveredSwapProgramProfile, Raw0xAccountMeta, Raw0xInstruction,
+    };
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request as HttpRequest;
+    use std::sync::atomic::AtomicBool;
+    use tower::ServiceExt;
+
+    const TEST_TOKEN: &str = "solana-swap-idempotent-test-token";
+    const TEST_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+    const TEST_0X_KID: &str = "0x-test-idempotency-key-1";
+    const TEST_ALT_KID: &str = "alt-observer-idempotency-1";
+    const TEST_DISC: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x08];
+    const TEST_CREATED: i64 = 1_760_000_000;
+    const TEST_NOW: i64 = 1_760_000_020;
+
+    fn test_key(seed: u8) -> [u8; 32] {
+        let mut out = [seed; 32];
+        out[0] = seed.wrapping_add(1);
+        out
+    }
+
+    fn encode_compact_u16(mut v: u16, out: &mut Vec<u8>) {
+        loop {
+            let mut elem = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(elem);
+                break;
+            }
+            elem |= 0x80;
+            out.push(elem);
+        }
+    }
+
+    fn build_wire_v0(
+        header: (u8, u8, u8),
+        static_keys: &[[u8; 32]],
+        instructions: &[(u8, &[u8], &[u8])],
+        lookups: &[([u8; 32], &[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut buf = vec![0x80, header.0, header.1, header.2];
+        encode_compact_u16(static_keys.len() as u16, &mut buf);
+        for k in static_keys {
+            buf.extend_from_slice(k);
+        }
+        buf.extend_from_slice(&[77u8; 32]);
+        encode_compact_u16(instructions.len() as u16, &mut buf);
+        for (prog, accts, data) in instructions {
+            buf.push(*prog);
+            encode_compact_u16(accts.len() as u16, &mut buf);
+            buf.extend_from_slice(accts);
+            encode_compact_u16(data.len() as u16, &mut buf);
+            buf.extend_from_slice(data);
+        }
+        encode_compact_u16(lookups.len() as u16, &mut buf);
+        for (alt_key, w, r) in lookups {
+            buf.extend_from_slice(alt_key);
+            encode_compact_u16(w.len() as u16, &mut buf);
+            buf.extend_from_slice(w);
+            encode_compact_u16(r.len() as u16, &mut buf);
+            buf.extend_from_slice(r);
+        }
+        buf
+    }
+
+    async fn http_post_json(
+        app: &Router,
+        path: &str,
+        body: &Value,
+        idempotency_key: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .header("content-type", "application/json");
+        if let Some(key) = idempotency_key {
+            builder = builder.header("Idempotency-Key", key);
+        }
+        let req = builder
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        (status, json)
+    }
+
+    async fn http_get_json(app: &Router, path: &str) -> (StatusCode, Value) {
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri(path)
+            .header("authorization", format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn retry_with_same_idempotency_key_after_rpc_timeout_enters_reconciliation_required_without_duplicate_dispatch(
+    ) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-solana-swap-idem-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("solana-swap.sqlite");
+
+        let taker = test_key(11);
+        let taker_in_ata = test_key(12);
+        let auth_recipient = test_key(13);
+        let auth_dest_ata = test_key(14);
+        let input_mint = test_key(21);
+        let output_mint = test_key(22);
+        let swap_program = test_key(31);
+        let pool_in = test_key(41);
+        let pool_out = test_key(42);
+        let alt_key = test_key(51);
+
+        let alt_signer = SigningKey::from_bytes(&[25; 32]);
+        let zerox_signer = SigningKey::from_bytes(&[24; 32]);
+
+        let mut covered = BTreeMap::new();
+        covered.insert(
+            base58_encode(&swap_program),
+            CoveredSwapProgramProfile {
+                name: "CoveredDirectAmmV1".to_string(),
+                discriminator_hex: hex::encode(TEST_DISC),
+                guarantees: vec!["atomic debit <= amountIn and credit >= minAmountOut".to_string()],
+            },
+        );
+        let mut alt_keys = BTreeMap::new();
+        alt_keys.insert(
+            TEST_ALT_KID.to_string(),
+            hex::encode(alt_signer.verifying_key().to_bytes()),
+        );
+
+        let policy = SolanaSwapPolicy {
+            policy_id: "arkhe-http-solana-swap-idem-v1".to_string(),
+            network: "solana-mainnet-beta".to_string(),
+            genesis_hash: Some(TEST_GENESIS.to_string()),
+            taker: base58_encode(&taker),
+            taker_input_token_account: base58_encode(&taker_in_ata),
+            authorized_recipient: base58_encode(&auth_recipient),
+            authorized_destination_token_account: base58_encode(&auth_dest_ata),
+            input_mint: base58_encode(&input_mint),
+            output_mint: base58_encode(&output_mint),
+            max_input_asset_debit: "100000000".to_string(),
+            max_sol_ancillary_debit: "3000000".to_string(),
+            max_total_sol_debit: None,
+            min_output_net_credit: "95000000".to_string(),
+            trusted_alt_attester_keys: alt_keys,
+            covered_swap_programs: covered,
+            trusted_swap_guard_program: None,
+        };
+
+        let alt_addresses = vec![
+            base58_encode(&pool_in),
+            base58_encode(&pool_out),
+            base58_encode(&input_mint),
+            base58_encode(&output_mint),
+            TOKEN_PROGRAM_ID.to_string(),
+        ];
+        let canonical_alt = canonical_alt_snapshot_bytes(
+            "solana-mainnet-beta",
+            TEST_GENESIS,
+            &base58_encode(&alt_key),
+            310_000_000,
+            u64::MAX,
+            &alt_addresses,
+        )
+        .unwrap();
+        let alt_sig = alt_signer.sign(&canonical_alt);
+        let alt_snapshot = AddressLookupTableSnapshot {
+            key: base58_encode(&alt_key),
+            network: Some("solana-mainnet-beta".to_string()),
+            genesis_hash: Some(TEST_GENESIS.to_string()),
+            slot: Some(310_000_000),
+            deactivation_slot: Some(u64::MAX.to_string()),
+            addresses: alt_addresses.clone(),
+            attestation: Some(AltSnapshotAttestation {
+                key_id: TEST_ALT_KID.to_string(),
+                signature_hex: hex::encode(alt_sig.to_bytes()),
+            }),
+        };
+
+        let build_exchange = |nonce: &str| {
+            let amount_in: u64 = 80_000_000;
+            let min_out: u64 = 96_000_000;
+            let mut swap_data = Vec::new();
+            swap_data.extend_from_slice(&TEST_DISC);
+            swap_data.extend_from_slice(&amount_in.to_le_bytes());
+            swap_data.extend_from_slice(&min_out.to_le_bytes());
+            let wire = build_wire_v0(
+                (1, 0, 1),
+                &[taker, taker_in_ata, auth_dest_ata, swap_program],
+                &[(3, &[0, 1, 2, 6, 7, 4, 5, 8], &swap_data)],
+                &[(alt_key, &[0, 1], &[2, 3, 4])],
+            );
+            let payload = Raw0xSwapPayload {
+                network: Some("solana-mainnet-beta".to_string()),
+                genesis_hash: Some(TEST_GENESIS.to_string()),
+                address_lookup_table_addresses: vec![base58_encode(&alt_key)],
+                instructions: vec![Raw0xInstruction {
+                    program_id: base58_encode(&swap_program),
+                    accounts: vec![
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&taker),
+                            is_signer: true,
+                            is_writable: true,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&taker_in_ata),
+                            is_signer: false,
+                            is_writable: true,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&auth_dest_ata),
+                            is_signer: false,
+                            is_writable: true,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&input_mint),
+                            is_signer: false,
+                            is_writable: false,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&output_mint),
+                            is_signer: false,
+                            is_writable: false,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&pool_in),
+                            is_signer: false,
+                            is_writable: true,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: base58_encode(&pool_out),
+                            is_signer: false,
+                            is_writable: true,
+                        },
+                        Raw0xAccountMeta {
+                            pubkey: TOKEN_PROGRAM_ID.to_string(),
+                            is_signer: false,
+                            is_writable: false,
+                        },
+                    ],
+                    data: base64_encode(&swap_data),
+                }],
+            };
+            let req_body = serde_json::to_vec(&json!({
+                "token_in": base58_encode(&input_mint),
+                "token_out": base58_encode(&output_mint),
+                "amount_in": amount_in,
+                "taker": base58_encode(&taker),
+                "nonce": nonce,
+            }))
+            .unwrap();
+            let res_body = serde_json::to_vec(&payload).unwrap();
+            let (req_ev, res_ev) = sign_0x_http_response(
+                HttpRequestEvidence {
+                    method: "POST".to_string(),
+                    authority: "api.0x.org".to_string(),
+                    path: "/solana/swap-instructions".to_string(),
+                    query: None,
+                    headers: BTreeMap::from([(
+                        "content-digest".to_string(),
+                        format_content_digest(&req_body),
+                    )]),
+                    body_base64: base64_encode(&req_body),
+                },
+                HttpResponseEvidence {
+                    status: 200,
+                    headers: BTreeMap::from([(
+                        "content-digest".to_string(),
+                        format_content_digest(&res_body),
+                    )]),
+                    body_base64: base64_encode(&res_body),
+                },
+                &zerox_signer,
+                TEST_0X_KID,
+                TEST_CREATED,
+            )
+            .unwrap();
+            (req_ev, res_ev, wire)
+        };
+
+        let (req_ev_1, res_ev_1, wire_1) = build_exchange("nonce-1");
+        let (req_ev_2, res_ev_2, wire_2) = build_exchange("nonce-2");
+
+        // Mock Solana JSON-RPC: inicialmente simula timeout (HTTP 504), depois finaliza transação.
+        let rpc_finalized = Arc::new(AtomicBool::new(false));
+        let rpc_finalized_srv = Arc::clone(&rpc_finalized);
+        let tx_wire_bytes = {
+            let mut tx = vec![1u8];
+            tx.extend_from_slice(&[9u8; 64]);
+            tx.extend_from_slice(&wire_1);
+            base64_encode(&tx)
+        };
+        let input_mint_b58 = base58_encode(&input_mint);
+        let output_mint_b58 = base58_encode(&output_mint);
+        let taker_b58 = base58_encode(&taker);
+        let recipient_b58 = base58_encode(&auth_recipient);
+        let loaded_w = vec![base58_encode(&pool_in), base58_encode(&pool_out)];
+        let loaded_r = vec![
+            input_mint_b58.clone(),
+            output_mint_b58.clone(),
+            TOKEN_PROGRAM_ID.to_string(),
+        ];
+        let mock_rpc = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let finalized = Arc::clone(&rpc_finalized_srv);
+                let tx_b64 = tx_wire_bytes.clone();
+                let in_mint = input_mint_b58.clone();
+                let out_mint = output_mint_b58.clone();
+                let taker_owner = taker_b58.clone();
+                let rec_owner = recipient_b58.clone();
+                let lw = loaded_w.clone();
+                let lr = loaded_r.clone();
+                async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let id = body["id"].clone();
+                    if method == "getGenesisHash" {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "id": id, "result": TEST_GENESIS })),
+                        );
+                    }
+                    if !finalized.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32005, "message": "RPC request timed out" }
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "slot": 310000123u64,
+                                "blockTime": TEST_NOW,
+                                "confirmationStatus": "finalized",
+                                "transaction": [tx_b64, "base64"],
+                                "meta": {
+                                    "err": null,
+                                    "fee": 5000u64,
+                                    "preBalances": [10_000_000u64, 0, 0, 0, 0, 0, 0, 0, 0],
+                                    "postBalances": [9_995_000u64, 0, 0, 0, 0, 0, 0, 0, 0],
+                                    "loadedAddresses": {
+                                        "writable": lw,
+                                        "readonly": lr,
+                                    },
+                                    "preTokenBalances": [
+                                        {
+                                            "accountIndex": 1,
+                                            "mint": in_mint,
+                                            "owner": taker_owner,
+                                            "uiTokenAmount": { "amount": "100000000" }
+                                        },
+                                        {
+                                            "accountIndex": 2,
+                                            "mint": out_mint,
+                                            "owner": rec_owner,
+                                            "uiTokenAmount": { "amount": "0" }
+                                        }
+                                    ],
+                                    "postTokenBalances": [
+                                        {
+                                            "accountIndex": 1,
+                                            "mint": in_mint,
+                                            "owner": taker_owner,
+                                            "uiTokenAmount": { "amount": "20000000" }
+                                        },
+                                        {
+                                            "accountIndex": 2,
+                                            "mint": out_mint,
+                                            "owner": rec_owner,
+                                            "uiTokenAmount": { "amount": "99000000" }
+                                        }
+                                    ]
+                                }
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc_addr = listener.local_addr().unwrap();
+        let rpc_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_rpc).await;
+        });
+
+        let mut trusted_0x = BTreeMap::new();
+        trusted_0x.insert(
+            TEST_0X_KID.to_string(),
+            zerox_signer.verifying_key().to_bytes(),
+        );
+        let store = SqliteSolanaSwapStore::open(&db_path).unwrap();
+        let state = Arc::new(
+            SolanaSwapGatewayState::new(
+                store,
+                TEST_TOKEN,
+                policy,
+                trusted_0x,
+                "auth-key-idem",
+                SigningKey::from_bytes(&[21; 32]),
+                "receipt-key-idem",
+                SigningKey::from_bytes(&[22; 32]),
+                "checkpoint-key-idem",
+                SigningKey::from_bytes(&[23; 32]),
+                Arc::new(|| TEST_NOW),
+            )
+            .with_solana_rpc(
+                SolanaRpcReadOnlyClient::new(
+                    format!("http://{rpc_addr}"),
+                    "solana-mainnet-beta",
+                    Some(TEST_GENESIS.to_string()),
+                    None,
+                )
+                .unwrap(),
+            ),
+        );
+        let app = router(Arc::clone(&state));
+        let idem_key = "swap-intent-rpc-timeout-001";
+        let tx_sig = "5IdemTimeoutSig1111111111111111111111111111111111111111111111111";
+
+        // 1. Prepare: primeira avaliação com Idempotency-Key emite 1 autorização e registra Prepared
+        let (st1, eval1) = http_post_json(
+            &app,
+            "/v1/solana/swap/evaluate",
+            &json!({
+                "caseId": "idem-case-1",
+                "provenance": "test-fixture",
+                "request": req_ev_1,
+                "response": res_ev_1,
+                "compiledMessageBase64": base64_encode(&wire_1),
+                "addressLookupTables": [alt_snapshot],
+            }),
+            Some(idem_key),
+        )
+        .await;
+        assert_eq!(
+            st1,
+            StatusCode::OK,
+            "primeira avaliação deve aprovar: {eval1}"
+        );
+        let first_receipt_id = eval1["receiptId"].as_str().unwrap().to_string();
+
+        // 2. Execute/Dispatched: track-tx transiciona Prepared -> Dispatched
+        let (tr_st, tr_json) = http_post_json(
+            &app,
+            &format!("/v1/solana/swap/receipts/{first_receipt_id}/track-tx"),
+            &json!({ "txSignature": tx_sig }),
+            Some(idem_key),
+        )
+        .await;
+        assert_eq!(tr_st, StatusCode::ACCEPTED);
+        assert_eq!(tr_json["phase"], "DISPATCHED");
+        assert_eq!(tr_json["idempotencyKey"], idem_key);
+
+        // 3. Timeout de RPC em reconcile-rpc transiciona para RECONCILIATION_REQUIRED
+        let (rec_st, rec_json) = http_post_json(
+            &app,
+            &format!("/v1/solana/swap/receipts/{first_receipt_id}/reconcile-rpc"),
+            &json!({ "txSignature": tx_sig }),
+            Some(idem_key),
+        )
+        .await;
+        assert_eq!(rec_st, StatusCode::BAD_GATEWAY);
+        assert_eq!(rec_json["code"], "RECONCILIATION_REQUIRED");
+        assert_eq!(rec_json["phase"], "RECONCILIATION_REQUIRED");
+        assert_eq!(rec_json["idempotencyKey"], idem_key);
+
+        // 4. Retry #1 (evaluate) com a MESMA idempotency_key retorna RECONCILIATION_REQUIRED sem emitir 2ª autorização
+        let (retry_eval_st, retry_eval_json) = http_post_json(
+            &app,
+            "/v1/solana/swap/evaluate",
+            &json!({
+                "caseId": "idem-case-retry",
+                "provenance": "test-fixture",
+                "request": req_ev_2,
+                "response": res_ev_2,
+                "compiledMessageBase64": base64_encode(&wire_2),
+                "addressLookupTables": [alt_snapshot],
+            }),
+            Some(idem_key),
+        )
+        .await;
+        assert_eq!(retry_eval_st, StatusCode::CONFLICT);
+        assert_eq!(retry_eval_json["code"], "RECONCILIATION_REQUIRED");
+        assert_eq!(retry_eval_json["phase"], "RECONCILIATION_REQUIRED");
+        assert_eq!(retry_eval_json["receiptId"], first_receipt_id);
+        assert_eq!(retry_eval_json["idempotencyKey"], idem_key);
+
+        // 5. Retry #2 (track-tx) com a MESMA idempotency_key também retorna RECONCILIATION_REQUIRED sem re-despacho
+        let (retry_track_st, retry_track_json) = http_post_json(
+            &app,
+            &format!("/v1/solana/swap/receipts/{first_receipt_id}/track-tx"),
+            &json!({ "txSignature": tx_sig }),
+            Some(idem_key),
+        )
+        .await;
+        assert_eq!(retry_track_st, StatusCode::CONFLICT);
+        assert_eq!(retry_track_json["code"], "RECONCILIATION_REQUIRED");
+        assert_eq!(retry_track_json["phase"], "RECONCILIATION_REQUIRED");
+
+        // Confirma via /health que apenas 1 autorização e 1 recibo foram emitidos (sem despacho duplicado)
+        let (h_st, health) = http_get_json(&app, "/v1/solana/swap/health").await;
+        assert_eq!(h_st, StatusCode::OK);
+        assert_eq!(health["issuedAuthorizations"], 1);
+        assert_eq!(health["receiptCount"], 1);
+        assert_eq!(health["pendingReconciliations"], 1);
+
+        // Enquanto não finalizado, permanece listado em pending_reconciliations
+        let (pend_st, pend_json) =
+            http_get_json(&app, "/v1/solana/swap/reconciliations/pending").await;
+        assert_eq!(pend_st, StatusCode::OK);
+        assert_eq!(pend_json["count"], 1);
+        assert_eq!(pend_json["pending"][0]["phase"], "RECONCILIATION_REQUIRED");
+        assert_eq!(pend_json["pending"][0]["idempotencyKey"], idem_key);
+
+        // 6. Após RPC finalizar e reconciliação concluir (Committed), o registro sai de pending_reconciliations
+        rpc_finalized.store(true, Ordering::SeqCst);
+        let tick = reconcile_pending_once(&state).await.unwrap();
+        assert_eq!(tick.checked, 1);
+        assert_eq!(tick.completed, 1);
+        assert_eq!(tick.deferred, 0);
+
+        let (pend2_st, pend2_json) =
+            http_get_json(&app, "/v1/solana/swap/reconciliations/pending").await;
+        assert_eq!(pend2_st, StatusCode::OK);
+        assert_eq!(pend2_json["count"], 0);
+
+        let settled = state
+            .read_settlement_by_idempotency_key(idem_key.to_string())
+            .await
+            .unwrap()
+            .expect("registro Committed deve persistir");
+        assert_eq!(settled.phase, SwapSettlementPhase::Committed);
+        assert!(settled.completed);
+
+        state.shutdown().await;
+        rpc_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

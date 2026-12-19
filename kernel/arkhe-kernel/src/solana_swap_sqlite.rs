@@ -319,17 +319,28 @@ impl SqliteSolanaSwapStore {
             );
 
             CREATE TABLE IF NOT EXISTS pending_reconciliations (
-                receipt_id    TEXT PRIMARY KEY,
-                tx_signature  TEXT NOT NULL,
-                enqueued_at   INTEGER NOT NULL,
-                attempts      INTEGER NOT NULL DEFAULT 0,
-                last_error    TEXT,
-                completed     INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
-                completed_at  INTEGER
+                receipt_id       TEXT PRIMARY KEY,
+                idempotency_key  TEXT NOT NULL,
+                tx_signature     TEXT NOT NULL,
+                phase            TEXT NOT NULL DEFAULT 'DISPATCHED'
+                                 CHECK (phase IN (
+                                     'PREPARED',
+                                     'DISPATCHED',
+                                     'RECONCILIATION_REQUIRED',
+                                     'COMMITTED',
+                                     'COMPENSATED'
+                                 )),
+                enqueued_at      INTEGER NOT NULL,
+                attempts         INTEGER NOT NULL DEFAULT 0,
+                last_error       TEXT,
+                completed        INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+                completed_at     INTEGER
             );
             ",
         )
         .map_err(|e| format!("sqlite schema init failed: {e}"))?;
+
+        ensure_pending_reconciliations_idempotency_schema(&conn)?;
 
         let mut records = Vec::new();
         let mut frontier = Frontier::default();
@@ -744,7 +755,8 @@ impl SqliteSolanaSwapStore {
         let pending_reconciliation_count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM pending_reconciliations WHERE completed = 0",
+                "SELECT COUNT(*) FROM pending_reconciliations
+                 WHERE completed = 0 AND phase NOT IN ('COMMITTED', 'COMPENSATED')",
                 [],
                 |r| r.get(0),
             )
@@ -764,55 +776,169 @@ impl SqliteSolanaSwapStore {
 
     /// Registra ou transiciona de forma idempotente o estado transacional de liquidação
     /// associado a `idempotency_key` no SQLite WAL.
+    ///
+    /// Regras fail-closed:
+    /// - Se `idempotency_key` já existir em `RECONCILIATION_REQUIRED` e a requisição tentar
+    ///   re-despachar (`Prepared` ou `Dispatched`), retorna o registro existente sem mutar
+    ///   (`inserted = false, transitioned = false`).
+    /// - Estados terminais (`Committed` ou `Compensated`) são imutáveis.
+    /// - Somente transições para `Committed` ou `Compensated` marcam `completed = 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_idempotent_settlement(
         &mut self,
-        _idempotency_key: &str,
-        _receipt_id: &str,
-        _tx_signature: &str,
-        _phase: SwapSettlementPhase,
-        _last_error: Option<&str>,
-        _now_unix_seconds: i64,
+        idempotency_key: &str,
+        receipt_id: &str,
+        tx_signature: &str,
+        phase: SwapSettlementPhase,
+        last_error: Option<&str>,
+        now_unix_seconds: i64,
     ) -> Result<IdempotentSettlementUpsert, String> {
-        Err("upsert_idempotent_settlement ainda não implementado".to_string())
+        let key = idempotency_key.trim();
+        if key.is_empty() || key.len() > 128 {
+            return Err("idempotency_key deve ser não vazia e ter no máximo 128 bytes".to_string());
+        }
+        let rcpt = receipt_id.trim();
+        if rcpt.is_empty() {
+            return Err("receipt_id deve ser não vazio".to_string());
+        }
+        let sig = tx_signature.trim();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("sqlite tx begin failed: {e}"))?;
+
+        let existing =
+            query_settlement_by_key(&tx, key)?.or(query_settlement_by_receipt(&tx, rcpt)?);
+
+        if let Some(current) = existing {
+            if current.phase.is_terminal() {
+                tx.rollback().ok();
+                return Ok(IdempotentSettlementUpsert {
+                    inserted: false,
+                    transitioned: false,
+                    row: current,
+                });
+            }
+
+            let is_duplicate_dispatch = matches!(
+                (current.phase, phase),
+                (
+                    SwapSettlementPhase::ReconciliationRequired,
+                    SwapSettlementPhase::Prepared | SwapSettlementPhase::Dispatched
+                ) | (
+                    SwapSettlementPhase::Dispatched,
+                    SwapSettlementPhase::Prepared | SwapSettlementPhase::Dispatched
+                ) | (SwapSettlementPhase::Prepared, SwapSettlementPhase::Prepared)
+            );
+            if is_duplicate_dispatch || !current.phase.can_transition_to(phase) {
+                tx.rollback().ok();
+                return Ok(IdempotentSettlementUpsert {
+                    inserted: false,
+                    transitioned: false,
+                    row: current,
+                });
+            }
+
+            let next_sig = if sig.is_empty() {
+                current.tx_signature.as_str()
+            } else {
+                sig
+            };
+            let next_error = last_error.or(current.last_error.as_deref());
+            let completed = phase.is_terminal();
+            let completed_at = if completed {
+                Some(now_unix_seconds)
+            } else {
+                None
+            };
+            let increment_attempts = i64::from(
+                phase == SwapSettlementPhase::ReconciliationRequired
+                    && current.phase == SwapSettlementPhase::ReconciliationRequired,
+            );
+            tx.execute(
+                "UPDATE pending_reconciliations
+                 SET tx_signature = ?2,
+                     phase = ?3,
+                     attempts = attempts + ?4,
+                     last_error = ?5,
+                     completed = ?6,
+                     completed_at = ?7
+                 WHERE receipt_id = ?1",
+                params![
+                    current.receipt_id,
+                    next_sig,
+                    phase.as_str(),
+                    increment_attempts,
+                    next_error,
+                    i64::from(completed),
+                    completed_at
+                ],
+            )
+            .map_err(|e| format!("sqlite update pending_reconciliations failed: {e}"))?;
+
+            let updated = query_settlement_by_receipt(&tx, &current.receipt_id)?
+                .ok_or_else(|| "registro de liquidação ausente após atualização".to_string())?;
+            tx.commit()
+                .map_err(|e| format!("sqlite tx commit failed: {e}"))?;
+            return Ok(IdempotentSettlementUpsert {
+                inserted: false,
+                transitioned: true,
+                row: updated,
+            });
+        }
+
+        let completed = phase.is_terminal();
+        let completed_at = if completed {
+            Some(now_unix_seconds)
+        } else {
+            None
+        };
+        let initial_attempts: i64 = i64::from(phase == SwapSettlementPhase::ReconciliationRequired);
+        tx.execute(
+            "INSERT INTO pending_reconciliations (
+                receipt_id, idempotency_key, tx_signature, phase,
+                enqueued_at, attempts, last_error, completed, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rcpt,
+                key,
+                sig,
+                phase.as_str(),
+                now_unix_seconds,
+                initial_attempts,
+                last_error,
+                i64::from(completed),
+                completed_at
+            ],
+        )
+        .map_err(|e| format!("sqlite insert pending_reconciliations failed: {e}"))?;
+
+        let row = query_settlement_by_key(&tx, key)?
+            .ok_or_else(|| "registro de liquidação ausente após inserção".to_string())?;
+        tx.commit()
+            .map_err(|e| format!("sqlite tx commit failed: {e}"))?;
+        Ok(IdempotentSettlementUpsert {
+            inserted: true,
+            transitioned: true,
+            row,
+        })
     }
 
     /// Consulta o estado transacional persistido para uma `idempotency_key`.
     pub fn get_settlement_by_idempotency_key(
         &self,
-        _idempotency_key: &str,
+        idempotency_key: &str,
     ) -> Result<Option<PendingReconciliationRow>, String> {
-        Ok(None)
+        query_settlement_by_key(&self.conn, idempotency_key.trim())
     }
 
     /// Consulta o estado transacional persistido para um `receipt_id`.
     pub fn get_settlement_by_receipt_id(
         &self,
-        _receipt_id: &str,
-    ) -> Result<Option<PendingReconciliationRow>, String> {
-        Ok(None)
-    }
-
-    pub fn enqueue_pending_reconciliation(
-        &mut self,
         receipt_id: &str,
-        tx_signature: &str,
-        enqueued_at: i64,
-    ) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("sqlite tx begin failed: {e}"))?;
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO pending_reconciliations (receipt_id, tx_signature, enqueued_at)
-                 VALUES (?1, ?2, ?3)",
-                params![receipt_id, tx_signature, enqueued_at],
-            )
-            .map_err(|e| format!("sqlite insert pending_reconciliations failed: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("sqlite tx commit failed: {e}"))?;
-        Ok(inserted == 1)
+    ) -> Result<Option<PendingReconciliationRow>, String> {
+        query_settlement_by_receipt(&self.conn, receipt_id.trim())
     }
 
     pub fn list_pending_reconciliations(
@@ -823,27 +949,15 @@ impl SqliteSolanaSwapStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT receipt_id, tx_signature, enqueued_at, attempts, last_error, completed, completed_at
+                "SELECT receipt_id, idempotency_key, tx_signature, phase, enqueued_at,
+                        attempts, last_error, completed, completed_at
                  FROM pending_reconciliations
-                 WHERE completed = 0
+                 WHERE completed = 0 AND phase NOT IN ('COMMITTED', 'COMPENSATED')
                  ORDER BY enqueued_at ASC LIMIT ?1",
             )
             .map_err(|e| format!("sqlite prepare pending_reconciliations failed: {e}"))?;
         let rows = stmt
-            .query_map(params![clamped], |r| {
-                let receipt_id: String = r.get(0)?;
-                Ok(PendingReconciliationRow {
-                    idempotency_key: format!("receipt:{receipt_id}"),
-                    receipt_id,
-                    tx_signature: r.get(1)?,
-                    phase: SwapSettlementPhase::Dispatched,
-                    enqueued_at: r.get(2)?,
-                    attempts: r.get::<_, i64>(3)? as u64,
-                    last_error: r.get(4)?,
-                    completed: r.get::<_, i64>(5)? != 0,
-                    completed_at: r.get(6)?,
-                })
-            })
+            .query_map(params![clamped], decode_pending_reconciliation_row)
             .map_err(|e| format!("sqlite query pending_reconciliations failed: {e}"))?;
         let mut out = Vec::new();
         for row in rows {
@@ -856,13 +970,14 @@ impl SqliteSolanaSwapStore {
         &mut self,
         receipt_id: &str,
         last_error: Option<&str>,
-        completed: bool,
+        phase: SwapSettlementPhase,
         now_unix_seconds: i64,
     ) -> Result<(), String> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("sqlite tx begin failed: {e}"))?;
+        let completed = phase.is_terminal();
         let completed_at = if completed {
             Some(now_unix_seconds)
         } else {
@@ -870,9 +985,19 @@ impl SqliteSolanaSwapStore {
         };
         tx.execute(
             "UPDATE pending_reconciliations
-             SET attempts = attempts + 1, last_error = ?2, completed = ?3, completed_at = ?4
+             SET attempts = attempts + 1,
+                 phase = ?2,
+                 last_error = ?3,
+                 completed = ?4,
+                 completed_at = ?5
              WHERE receipt_id = ?1",
-            params![receipt_id, last_error, i64::from(completed), completed_at],
+            params![
+                receipt_id,
+                phase.as_str(),
+                last_error,
+                i64::from(completed),
+                completed_at
+            ],
         )
         .map_err(|e| format!("sqlite update pending_reconciliations failed: {e}"))?;
         tx.commit()
@@ -1110,5 +1235,292 @@ impl SqliteSolanaSwapStore {
             }
         }
         Ok(out)
+    }
+}
+
+fn ensure_pending_reconciliations_idempotency_schema(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(pending_reconciliations)")
+        .map_err(|e| format!("sqlite table_info pending_reconciliations failed: {e}"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("sqlite query table_info failed: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("sqlite decode table_info failed: {e}"))?;
+
+    if !cols.iter().any(|c| c == "idempotency_key") {
+        conn.execute(
+            "ALTER TABLE pending_reconciliations ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("sqlite alter pending_reconciliations add idempotency_key failed: {e}"))?;
+        conn.execute(
+            "UPDATE pending_reconciliations
+             SET idempotency_key = 'receipt:' || receipt_id
+             WHERE idempotency_key = ''",
+            [],
+        )
+        .map_err(|e| format!("sqlite backfill idempotency_key failed: {e}"))?;
+    }
+
+    if !cols.iter().any(|c| c == "phase") {
+        conn.execute(
+            "ALTER TABLE pending_reconciliations ADD COLUMN phase TEXT NOT NULL DEFAULT 'DISPATCHED'",
+            [],
+        )
+        .map_err(|e| format!("sqlite alter pending_reconciliations add phase failed: {e}"))?;
+        conn.execute(
+            "UPDATE pending_reconciliations
+             SET phase = CASE WHEN completed = 1 THEN 'COMMITTED' ELSE 'DISPATCHED' END",
+            [],
+        )
+        .map_err(|e| format!("sqlite backfill phase failed: {e}"))?;
+    }
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_reconciliations_idempotency_key
+         ON pending_reconciliations(idempotency_key)",
+        [],
+    )
+    .map_err(|e| format!("sqlite create unique index idempotency_key failed: {e}"))?;
+    Ok(())
+}
+
+fn decode_pending_reconciliation_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PendingReconciliationRow> {
+    let phase_raw: String = r.get(3)?;
+    let phase = SwapSettlementPhase::from_db_str(&phase_raw).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
+    Ok(PendingReconciliationRow {
+        receipt_id: r.get(0)?,
+        idempotency_key: r.get(1)?,
+        tx_signature: r.get(2)?,
+        phase,
+        enqueued_at: r.get(4)?,
+        attempts: r.get::<_, i64>(5)? as u64,
+        last_error: r.get(6)?,
+        completed: r.get::<_, i64>(7)? != 0,
+        completed_at: r.get(8)?,
+    })
+}
+
+fn query_settlement_by_key(
+    conn: &Connection,
+    idempotency_key: &str,
+) -> Result<Option<PendingReconciliationRow>, String> {
+    conn.query_row(
+        "SELECT receipt_id, idempotency_key, tx_signature, phase, enqueued_at,
+                attempts, last_error, completed, completed_at
+         FROM pending_reconciliations
+         WHERE idempotency_key = ?1",
+        params![idempotency_key],
+        decode_pending_reconciliation_row,
+    )
+    .optional()
+    .map_err(|e| format!("sqlite query pending_reconciliations by idempotency_key failed: {e}"))
+}
+
+fn query_settlement_by_receipt(
+    conn: &Connection,
+    receipt_id: &str,
+) -> Result<Option<PendingReconciliationRow>, String> {
+    conn.query_row(
+        "SELECT receipt_id, idempotency_key, tx_signature, phase, enqueued_at,
+                attempts, last_error, completed, completed_at
+         FROM pending_reconciliations
+         WHERE receipt_id = ?1",
+        params![receipt_id],
+        decode_pending_reconciliation_row,
+    )
+    .optional()
+    .map_err(|e| format!("sqlite query pending_reconciliations by receipt_id failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "arkhe-solana-swap-sqlite-{label}-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn solana_swap_idempotent_settlement_enforces_unique_key_and_reconciliation_required_lifecycle()
+    {
+        let db_path = temp_db_path("lifecycle");
+        let mut store = SqliteSolanaSwapStore::open(&db_path).expect("abrir store WAL");
+
+        // 1. Prepare
+        let prepared = store
+            .upsert_idempotent_settlement(
+                "idem-swap-001",
+                "rcpt-001",
+                "",
+                SwapSettlementPhase::Prepared,
+                None,
+                1_760_000_000,
+            )
+            .expect("inserir Prepared");
+        assert!(prepared.inserted);
+        assert!(prepared.transitioned);
+        assert_eq!(prepared.row.phase, SwapSettlementPhase::Prepared);
+        assert!(!prepared.row.completed);
+
+        // 2. Execute / Dispatched
+        let dispatched = store
+            .upsert_idempotent_settlement(
+                "idem-swap-001",
+                "rcpt-001",
+                "5TxSig001",
+                SwapSettlementPhase::Dispatched,
+                None,
+                1_760_000_005,
+            )
+            .expect("transicionar para Dispatched");
+        assert!(!dispatched.inserted);
+        assert!(dispatched.transitioned);
+        assert_eq!(dispatched.row.phase, SwapSettlementPhase::Dispatched);
+        assert_eq!(dispatched.row.tx_signature, "5TxSig001");
+
+        // 3. Timeout de RPC -> RECONCILIATION_REQUIRED
+        let recon = store
+            .upsert_idempotent_settlement(
+                "idem-swap-001",
+                "rcpt-001",
+                "5TxSig001",
+                SwapSettlementPhase::ReconciliationRequired,
+                Some("RPC_TIMEOUT"),
+                1_760_000_010,
+            )
+            .expect("transicionar para ReconciliationRequired");
+        assert!(!recon.inserted);
+        assert!(recon.transitioned);
+        assert_eq!(recon.row.phase, SwapSettlementPhase::ReconciliationRequired);
+        assert_eq!(recon.row.last_error.as_deref(), Some("RPC_TIMEOUT"));
+        assert!(!recon.row.completed);
+
+        // 4. Retry com mesma idempotency_key NÃO pode voltar a Prepared/Dispatched
+        let retry_prepare = store
+            .upsert_idempotent_settlement(
+                "idem-swap-001",
+                "rcpt-002",
+                "5TxSig002",
+                SwapSettlementPhase::Prepared,
+                None,
+                1_760_000_015,
+            )
+            .expect("retry Prepared deve retornar estado existente");
+        assert!(!retry_prepare.inserted);
+        assert!(!retry_prepare.transitioned);
+        assert_eq!(retry_prepare.row.receipt_id, "rcpt-001");
+        assert_eq!(
+            retry_prepare.row.phase,
+            SwapSettlementPhase::ReconciliationRequired
+        );
+
+        let retry_dispatch = store
+            .upsert_idempotent_settlement(
+                "idem-swap-001",
+                "rcpt-002",
+                "5TxSig002",
+                SwapSettlementPhase::Dispatched,
+                None,
+                1_760_000_016,
+            )
+            .expect("retry Dispatched deve retornar estado existente");
+        assert!(!retry_dispatch.inserted);
+        assert!(!retry_dispatch.transitioned);
+        assert_eq!(
+            retry_dispatch.row.phase,
+            SwapSettlementPhase::ReconciliationRequired
+        );
+
+        // Enquanto não finalizado, permanece em pending_reconciliations (inclusive após reabertura WAL)
+        drop(store);
+        let mut reopened = SqliteSolanaSwapStore::open(&db_path).expect("reabrir store WAL");
+        let pending = reopened
+            .list_pending_reconciliations(50)
+            .expect("listar pendentes");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].idempotency_key, "idem-swap-001");
+        assert_eq!(
+            pending[0].phase,
+            SwapSettlementPhase::ReconciliationRequired
+        );
+
+        // Tentativa não-terminal não remove de pending_reconciliations
+        reopened
+            .record_reconciliation_attempt(
+                "rcpt-001",
+                Some("CONFIRMATION_NOT_FINALIZED"),
+                SwapSettlementPhase::ReconciliationRequired,
+                1_760_000_020,
+            )
+            .expect("registrar tentativa pendente");
+        assert_eq!(reopened.list_pending_reconciliations(50).unwrap().len(), 1);
+
+        // 5. Commit finaliza e remove de pending_reconciliations
+        reopened
+            .record_reconciliation_attempt(
+                "rcpt-001",
+                None,
+                SwapSettlementPhase::Committed,
+                1_760_000_030,
+            )
+            .expect("registrar Commit");
+        assert!(reopened
+            .list_pending_reconciliations(50)
+            .unwrap()
+            .is_empty());
+        let committed = reopened
+            .get_settlement_by_idempotency_key("idem-swap-001")
+            .unwrap()
+            .expect("registro Committed deve existir");
+        assert_eq!(committed.phase, SwapSettlementPhase::Committed);
+        assert!(committed.completed);
+
+        // 6. Compensated também finaliza e remove de pending_reconciliations
+        let comp_start = reopened
+            .upsert_idempotent_settlement(
+                "idem-swap-002",
+                "rcpt-comp-002",
+                "5TxSigComp",
+                SwapSettlementPhase::ReconciliationRequired,
+                Some("RPC_TIMEOUT"),
+                1_760_000_040,
+            )
+            .expect("inserir segundo settlement");
+        assert!(comp_start.inserted);
+        assert_eq!(reopened.list_pending_reconciliations(50).unwrap().len(), 1);
+
+        reopened
+            .record_reconciliation_attempt(
+                "rcpt-comp-002",
+                Some("TERMINAL_CONFLICT"),
+                SwapSettlementPhase::Compensated,
+                1_760_000_050,
+            )
+            .expect("registrar Compensated");
+        assert!(reopened
+            .list_pending_reconciliations(50)
+            .unwrap()
+            .is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }
