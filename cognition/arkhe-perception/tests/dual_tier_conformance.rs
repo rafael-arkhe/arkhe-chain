@@ -519,8 +519,14 @@ finally:
 #[test]
 fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-timeout-test");
+    static SHM_TIMEOUT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHM_TIMEOUT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-trt-timeout-test-{}-{unique_id}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("timeout_test.engine");
     std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
@@ -528,7 +534,7 @@ fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
     std::fs::write(
         &worker_script,
         r#"#!/usr/bin/env python3
-import argparse, sys, time
+import argparse, pathlib, sys, time
 parser = argparse.ArgumentParser()
 parser.add_argument("--engine", required=True)
 parser.add_argument("--shm-name", required=True)
@@ -537,7 +543,10 @@ parser.add_argument("--slot-stride", type=int, required=True)
 parser.add_argument("--slot-count", type=int, default=2)
 parser.add_argument("--confidence-threshold", type=float, default=0.45)
 parser.add_argument("--max-disparity", type=int, default=64)
-parser.parse_known_args()
+args, _ = parser.parse_known_args()
+(pathlib.Path(__file__).resolve().parent / "shm_name.txt").write_text(
+    args.shm_name, encoding="utf-8"
+)
 sys.stdout.buffer.write(b"ARK0")
 sys.stdout.buffer.flush()
 # Lê a requisição e trava propositalmente por 5 segundos para testar timeout.
