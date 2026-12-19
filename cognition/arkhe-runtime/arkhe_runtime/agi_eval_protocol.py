@@ -57,6 +57,9 @@ DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
+DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
+DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
 
 FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
@@ -167,6 +170,31 @@ class GeneralityMetric:
     mean_score: float
     min_domain_score: float
     domain_variance: float
+
+
+@dataclass(frozen=True)
+class JaggedFrontierReport:
+    """Relatório determinístico de *jagged frontier* contra baseline de humanos competentes.
+
+    Substitui comparações baseadas apenas em média agregada por paridade de piso relativo,
+    variância inter-domínio e razão de colapso em tarefas elementares adjacentes.
+    """
+
+    candidate_mean: float
+    human_baseline_mean: float
+    mean_delta: float
+    candidate_min_score: float
+    human_min_score: float
+    relative_floor_ratio: float
+    candidate_domain_variance: float
+    human_domain_variance: float
+    inter_domain_variance_delta: float
+    adjacent_collapse_ratio: float
+    worst_domain: str
+    collapsed_domains: tuple[str, ...]
+    elementary_adjacent_domains: tuple[str, ...]
+    jagged_collapse_detected: bool
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1634,10 +1662,13 @@ def reject_pretraining_only_eval_bypass(
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "DEFAULT_ALPHA_BUDGET",
+    "DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
+    "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
+    "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
@@ -1664,6 +1695,7 @@ __all__ = [
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
     "InvalidManifestRequirementError",
+    "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
     "PretrainingBypassRejectedError",
