@@ -2,9 +2,23 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { sandboxArguments } from './development.mjs';
-import { protocol, policy, correct, toolResult, hash, ThresholdLockGuard } from './evaluation-core.mjs';
+import { protocol, policy, normalizeEpisodeBudget, correct, toolResult, hash, ThresholdLockGuard } from './evaluation-core.mjs';
 const execute=promisify(execFile);
+
+function applyContainerBudget(args,budget) {
+  const runIdx=args.indexOf('run');
+  const memoryFlag=`--memory=${budget.maxMemoryMb}m`;
+  const memoryIdx=args.findIndex(arg=>arg.startsWith('--memory='));
+  if(memoryIdx>=0)args[memoryIdx]=memoryFlag;
+  else args.splice(runIdx+1,0,memoryFlag);
+  const cpusFlag=`--cpus=${budget.maxCpus}`;
+  const cpusIdx=args.findIndex(arg=>arg.startsWith('--cpus='));
+  if(cpusIdx>=0)args[cpusIdx]=cpusFlag;
+  else args.splice(runIdx+1,0,cpusFlag);
+  return args;
+}
 
 function mergeProposedOverride(baseConfig, message) {
   const hasOverride = Object.hasOwn(message, 'thresholds')
@@ -37,9 +51,10 @@ function mergeProposedOverride(baseConfig, message) {
 }
 
 export async function evaluateWorker(image,snapshot,tasks,options={}) {
+  const budget=normalizeEpisodeBudget(options.budget);
   const runtimePolicy = options.policy ?? policy;
   const runtimeStoppingCriteria = options.stoppingCriteria ?? {
-    taskTimeoutMs: runtimePolicy.taskTimeoutMs,
+    taskTimeoutMs: options.budget ? budget.episodeTimeoutMs : runtimePolicy.taskTimeoutMs,
     buildTimeoutMs: runtimePolicy.buildTimeoutMs,
     sessionTimeoutMs: runtimePolicy.sessionTimeoutMs,
     maxToolCalls: runtimePolicy.maxToolCalls,
@@ -57,7 +72,9 @@ export async function evaluateWorker(image,snapshot,tasks,options={}) {
   const lockedStopping = thresholdGuard.lockedThresholds.stoppingCriteria ?? lockedPolicy;
   const sessionTimeoutMs = lockedStopping.sessionTimeoutMs ?? lockedPolicy.sessionTimeoutMs ?? policy.sessionTimeoutMs;
   const buildTimeoutMs = lockedStopping.buildTimeoutMs ?? lockedPolicy.buildTimeoutMs ?? policy.buildTimeoutMs;
-  const taskTimeoutMs = lockedStopping.taskTimeoutMs ?? lockedPolicy.taskTimeoutMs ?? policy.taskTimeoutMs;
+  const episodeTimeoutMs = options.budget
+    ? budget.episodeTimeoutMs
+    : (lockedStopping.taskTimeoutMs ?? lockedPolicy.taskTimeoutMs ?? budget.episodeTimeoutMs);
   const maxToolCalls = lockedStopping.maxToolCalls ?? lockedPolicy.maxToolCalls ?? policy.maxToolCalls;
 
   const assertCheckpoint = (checkpoint, workerMessage = null) => {
@@ -69,51 +86,55 @@ export async function evaluateWorker(image,snapshot,tasks,options={}) {
     }
   };
 
+  const spawnProcess=options.spawn??spawn;
+  const runCleanup=options.execFile??execute;
+  const buildArgs=options.sandboxArguments??sandboxArguments;
+  const now=options.clock??(()=>performance.now());
   const name='arkhe-eval-'+randomUUID();
   let args = null;
   let child;
   if (typeof options.spawnWorker === 'function') {
-    child = options.spawnWorker({ name, image, snapshot, tasks });
+    child = options.spawnWorker({ name, image, snapshot, tasks, budget });
   } else {
-    args = sandboxArguments(image,name,snapshot,{id:'arkhe-agent'});
+    args = applyContainerBudget(buildArgs(image,name,snapshot,{id:'arkhe-agent'}),budget);
     args.splice(args.indexOf('run')+1,0,'--interactive');
     args.splice(args.indexOf('-c')+1,3,'cp -R /input/. /work/ && cargo build --locked --offline -p arkhe-agent --bin arkhe-eval-worker >&2 && exec /work/target/debug/arkhe-eval-worker');
-    child = spawn('podman',args,{windowsHide:true,stdio:['pipe','pipe','pipe']});
+    child = spawnProcess('podman',args,{windowsHide:true,stdio:['pipe','pipe','pipe']});
   }
-  let failure,waiting,queued=[],outputBytes=0,stderr='';
+  let failure,waiting,queued=[],outputBytes=0,stderrBytes=0,stderr='';
   const fail=error=>{failure??=error; if(waiting){const next=waiting;waiting=null;next.reject(failure);} child.kill();};
   child.on('error',()=>fail(Error('sandbox-start-failed')));
   child.on('exit',()=>{failure??=Error('worker-exited');if(waiting){const next=waiting;waiting=null;next.reject(failure);}});
   child.stdin.on('error',()=>fail(Error('worker-input-failed')));
-  child.stdout.on('data',buffer=>{outputBytes+=buffer.length;if(outputBytes>1048576)fail(Error('worker-output-limit'));});
-  child.stderr.on('data',buffer=>{stderr+=buffer.toString();if(Buffer.byteLength(stderr)>1048576)fail(Error('worker-build-output-limit'));});
+  child.stdout.on('data',buffer=>{outputBytes+=buffer.length;if(outputBytes>budget.maxStdoutBytes)fail(Error('episode-budget-exceeded:worker-output-limit'));});
+  child.stderr.on('data',buffer=>{stderrBytes+=buffer.length;if(stderrBytes>budget.maxStdoutBytes)fail(Error('episode-budget-exceeded:worker-build-output-limit'));else stderr+=buffer.toString();});
   const lines=createInterface({input:child.stdout});
   lines.on('line',line=>{
-    if(Buffer.byteLength(line)>65536)return fail(Error('worker-message-limit'));
+    if(Buffer.byteLength(line)>budget.maxLineBytes)return fail(Error('episode-budget-exceeded:worker-message-limit'));
     if(waiting){const next=waiting;waiting=null;next.resolve(line);}else {queued.push(line);if(queued.length>2)fail(Error('unsolicited-worker-output'));}
   });
-  function read(timeout) {
+  function read(timeout,timeoutError='worker-timeout') {
     if(failure)return Promise.reject(failure);
     if(queued.length)return Promise.resolve(queued.shift());
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>fail(Error('worker-timeout')),timeout);
+      const timer=setTimeout(()=>fail(Error(timeoutError)),timeout);
       waiting={resolve:line=>{clearTimeout(timer);resolve(line);},reject:error=>{clearTimeout(timer);reject(error);}};
     });
   }
   const sessionTimer=setTimeout(()=>fail(Error('session-timeout')),sessionTimeoutMs);
-  const outcomes={}; let toolCalls=0;
+  const outcomes={},episodeBudgets={}; let toolCalls=0;
   try {
     const readyMessage = JSON.parse(await read(buildTimeoutMs));
     if(readyMessage.ready!=='arkhe-eval-worker/v1')throw Error('invalid-worker-protocol');
     assertCheckpoint('round_start', readyMessage);
     for(const item of tasks) {
       assertCheckpoint(`task:${item.id}`);
-      const deadline=Date.now()+taskTimeoutMs,observations=[],readKeys=new Set();let calculated=false;
+      const episodeStart=now(),deadline=episodeStart+episodeTimeoutMs,observations=[],readKeys=new Set();let calculated=false;
       for(let call=0;call<=maxToolCalls;call++) {
         const id=item.id+':'+call;
         child.stdin.write(JSON.stringify({id,task:item.task,observations})+'\n');
-        const remaining=deadline-Date.now(); if(remaining<=0)throw Error('task-timeout');
-        const message=JSON.parse(await read(remaining));
+        const remaining=deadline-now(); if(remaining<=0)throw Error('episode-budget-exceeded:episode-timeout');
+        const message=JSON.parse(await read(remaining,'episode-budget-exceeded:episode-timeout'));
         assertCheckpoint(`worker_response:${id}`, message);
         if(message.id!==id||!message.response||typeof message.response!=='object')throw Error('invalid-worker-response');
         const response=message.response;
@@ -127,12 +148,16 @@ export async function evaluateWorker(image,snapshot,tasks,options={}) {
         }
         catch {outcomes[item.id]=false;break;}
       }
+      const elapsedMs=Math.max(0,Math.round((now()-episodeStart)*1000)/1000);
+      if(elapsedMs>episodeTimeoutMs)throw Error('episode-budget-exceeded:episode-timeout');
+      episodeBudgets[item.id]=Object.freeze({budget,elapsedMs,withinBudget:true});
     }
     assertCheckpoint('aggregation');
     return {
       outcomes,
       toolCalls,
       buildLogDigest:hash(stderr),
+      episodeBudgets,
       protocolDigest:thresholdGuard.protocolDigest,
       thresholdLockDigest:thresholdGuard.thresholdsDigest,
     };
@@ -142,7 +167,7 @@ export async function evaluateWorker(image,snapshot,tasks,options={}) {
       await options.cleanupWorker({ name });
     } else if (args) {
       const engine=args.slice(0,args.indexOf('run'));
-      await execute('podman',[...engine,'rm','-f',name],{windowsHide:true,timeout:15000,maxBuffer:65536});
+      await runCleanup('podman',[...engine,'rm','-f',name],{windowsHide:true,timeout:15000,maxBuffer:budget.maxLineBytes});
     }
   }
 }
