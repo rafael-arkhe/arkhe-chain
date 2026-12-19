@@ -15,4 +15,7 @@ pub enum ContractError {
 
     #[error("limite de gás EndBlocker inválido: deve estar entre 1 e {cap} (recebido {provided})")]
     InvalidEndBlockerGasCap { provided: u64, cap: u64 },
+
+    #[error("configuração de envelope de vivacidade inválida: max_heartbeat_ttl_secs deve ser maior que zero (recebido {max_heartbeat_ttl_secs})")]
+    InvalidLivenessEnvelope { max_heartbeat_ttl_secs: u64 },
 }
