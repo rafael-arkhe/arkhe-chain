@@ -10,10 +10,13 @@
 //! - MG-7: decisão imutável `GateDecision` com `proof_hash` SHA-256 canônico.
 
 use crate::attention_schema::{
-    AttentionLesionReport, AttentionLesionTarget, AttentionProcessObservation,
-    AttentionSchemaSelfModel, AttentionSchemaSnapshot, AttentionSchemaStatus, ControlTransition,
-    LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace,
-    ProcessSelfReport, SelfModelScope, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
+    AstDissociationError, AttentionLesionReport, AttentionLesionTarget,
+    AttentionProcessObservation, AttentionRegimeEnvelope, AttentionRegimeShiftDetector,
+    AttentionRegimeShiftReason, AttentionRegimeVerdict, AttentionSchemaSelfModel,
+    AttentionSchemaSnapshot, AttentionSchemaStatus, CalibratedAttentionRegimeDetector,
+    ControlTransition, LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter,
+    LiveAttentionTelemetryTrace, ProcessSelfReport, SelfModelScope,
+    PROVISIONAL_SCHEMA_TRACKING_ALPHA,
 };
 use crate::gwt_hot::{
     AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
@@ -410,6 +413,7 @@ struct AstProcessSelfModelState {
     focus_transitions_tracked: u64,
     estimated_transition: ControlTransition,
     last_process_confidence_bps: Option<u16>,
+    regime_envelope: AttentionRegimeEnvelope,
 }
 
 impl Default for AstProcessSelfModelState {
@@ -426,6 +430,7 @@ impl Default for AstProcessSelfModelState {
             focus_transitions_tracked: 0,
             estimated_transition: ControlTransition::Idle,
             last_process_confidence_bps: None,
+            regime_envelope: AttentionRegimeEnvelope::default(),
         }
     }
 }
@@ -2181,7 +2186,8 @@ impl LiveGwtHotTelemetryAdapter for MetacognitiveGate {
         &mut self,
         signal: &LiveTelemetrySignal,
     ) -> LiveBroadcastTelemetryTrace {
-        let derived_noise_level = derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
+        let derived_noise_level =
+            derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
         let event = BroadcastEvent {
             broadcast_id: signal.signal_id,
             source_module: signal.source_module.clone(),
@@ -2241,15 +2247,21 @@ impl LiveAstTelemetryAdapter for MetacognitiveGate {
         let snapshot = AttentionSchemaSelfModel::update_attention_schema(self, observation);
         let self_report = AttentionSchemaSelfModel::metacognitive_self_report(self);
         let status = AttentionSchemaSelfModel::attention_schema_status(self);
-        let tau_status = self.gwt_hot.live_calibration_tau_status;
+        let verdict = AttentionRegimeShiftDetector::evaluate_regime_shift(
+            self,
+            observation,
+            &snapshot,
+            self.gwt_hot.live_calibration_tau_status,
+        );
 
         LiveAttentionTelemetryTrace {
             snapshot,
             self_report,
             status,
-            tau_status,
-            tau_label: tau_status.as_tau_label().to_string(),
+            tau_status: verdict.effective_tau_status,
+            tau_label: verdict.effective_tau_label.clone(),
             criteria_tau_status: TauEpistemicStatus::Hipotese,
+            regime_verdict: Some(verdict),
         }
     }
 
@@ -2267,6 +2279,43 @@ impl LiveAstTelemetryAdapter for MetacognitiveGate {
 }
 
 impl LiveAcalTelemetryAdapter for MetacognitiveGate {}
+
+impl MetacognitiveGate {
+    /// Atualiza o envelope calibrado de detecção de regime-shift / OOD do Attention Schema.
+    pub fn set_attention_regime_envelope(
+        &mut self,
+        envelope: AttentionRegimeEnvelope,
+    ) -> Result<(), AstDissociationError> {
+        envelope.validate()?;
+        self.ast_self_model.regime_envelope = envelope;
+        Ok(())
+    }
+}
+
+impl AttentionRegimeShiftDetector for MetacognitiveGate {
+    fn regime_envelope(&self) -> AttentionRegimeEnvelope {
+        self.ast_self_model.regime_envelope
+    }
+
+    fn evaluate_regime_shift(
+        &self,
+        observation: &AttentionProcessObservation,
+        snapshot: &AttentionSchemaSnapshot,
+        base_tau: TauEpistemicStatus,
+    ) -> AttentionRegimeVerdict {
+        CalibratedAttentionRegimeDetector::try_new(self.ast_self_model.regime_envelope)
+            .map(|detector| detector.evaluate_regime_shift(observation, snapshot, base_tau))
+            .unwrap_or_else(|_| AttentionRegimeVerdict {
+                within_envelope: false,
+                effective_tau_status: TauEpistemicStatus::Hold,
+                effective_tau_label: TauEpistemicStatus::Hold.as_tau_label().to_string(),
+                breach_reasons: vec![AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope],
+                focus_share_drift_bps: 0,
+                competition_drift_bps: 0,
+                max_observed_signal_noise: f64::NAN,
+            })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2540,5 +2589,71 @@ mod tests {
         assert!(ok_decision.approved);
         assert_eq!(ok_decision.status, AUTHORIZED_FOR_INTEGRATION);
         assert_eq!(ok_decision.invariant_verdict_code, Some(CODE_OK));
+    }
+
+    #[test]
+    fn metacognitive_gate_live_ast_downgrades_confirmed_tau_to_hold_on_regime_shift() {
+        let mut gate = MetacognitiveGate::default();
+        gate.gwt_hot.live_calibration_tau_status = TauEpistemicStatus::ConfirmadoRuntimeVerificado;
+
+        let focus_a = Digest32::blake3(b"TEST:GATE:OOD:FOCUS:v1\0", b"focus-a");
+        let in_envelope = AttentionProcessObservation {
+            step_index: 1,
+            competing_signals: vec![crate::attention_schema::CompetingSignal {
+                signal_id: focus_a,
+                label: "in-envelope".into(),
+                salience_bps: 8_500,
+                noise_level: 0.10,
+            }],
+            attended_focus_id: focus_a,
+            actual_focus_share_bps: 8_000,
+            actual_competition_bps: 1_500,
+            actual_transition: ControlTransition::Acquire,
+            first_order_task_succeeded: true,
+        };
+        let trace_ok = gate.ingest_live_attention_observation(&in_envelope);
+        assert_eq!(
+            trace_ok.tau_status,
+            TauEpistemicStatus::ConfirmadoRuntimeVerificado
+        );
+        assert_eq!(trace_ok.tau_label, "CONFIRMADO");
+        assert!(trace_ok
+            .regime_verdict
+            .as_ref()
+            .is_some_and(|v| v.within_envelope));
+
+        // Regime-shift / OOD: ruído acima do envelope calibrado deve rebaixar CONFIRMADO -> HOLD.
+        let ood_obs = AttentionProcessObservation {
+            step_index: 2,
+            competing_signals: vec![crate::attention_schema::CompetingSignal {
+                signal_id: focus_a,
+                label: "ood-spike".into(),
+                salience_bps: 8_500,
+                noise_level: 0.85,
+            }],
+            attended_focus_id: focus_a,
+            actual_focus_share_bps: 8_000,
+            actual_competition_bps: 1_500,
+            actual_transition: ControlTransition::Maintain,
+            first_order_task_succeeded: true,
+        };
+        let trace_ood = gate.ingest_live_attention_observation(&ood_obs);
+        assert_eq!(trace_ood.tau_status, TauEpistemicStatus::Hold);
+        assert_eq!(trace_ood.tau_label, "HOLD");
+        let verdict = trace_ood
+            .regime_verdict
+            .as_ref()
+            .expect("regime_verdict obrigatório no rastro AST");
+        assert!(!verdict.within_envelope);
+        assert!(verdict
+            .breach_reasons
+            .contains(&AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope));
+
+        // Após lesão do Attention Schema, não pode emitir aprovação silenciosa: deve emitir HOLD.
+        let lesion = LiveAstTelemetryAdapter::lesion_attention_schema(&mut gate);
+        assert!(lesion.applied);
+        let trace_lesioned = gate.ingest_live_attention_observation(&in_envelope);
+        assert_eq!(trace_lesioned.tau_status, TauEpistemicStatus::Hold);
+        assert_eq!(trace_lesioned.tau_label, "HOLD");
     }
 }

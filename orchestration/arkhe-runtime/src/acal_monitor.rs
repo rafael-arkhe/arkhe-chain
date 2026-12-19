@@ -161,6 +161,7 @@ pub fn normalize_tau_status_label(raw: &str) -> &'static str {
         "CONFIRMADO" => "CONFIRMADO",
         "REPORTADO" => "REPORTADO",
         "NÃO ENCONTRADO" | "NAO_ENCONTRADO" => "NÃO ENCONTRADO",
+        "HOLD" => "HOLD",
         _ => "DESCONHECIDO",
     }
 }

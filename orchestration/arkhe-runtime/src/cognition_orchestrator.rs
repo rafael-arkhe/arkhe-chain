@@ -215,6 +215,13 @@ pub enum CognitiveOrchestrationError {
     ContainmentRejected(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
     EngineRejected(String),
+    #[error(
+        "consolidação Dream-RSI revertida atomicamente para rollback_ref {rollback_ref}: {reason}"
+    )]
+    DreamRsiRollbackTriggered {
+        rollback_ref: String,
+        reason: String,
+    },
     #[error("evidência ausente ou inconsistente no armazenamento: {0}")]
     EvidenceNotFound(String),
     #[error("erro de armazenamento de evidências: {0}")]
@@ -657,6 +664,158 @@ impl CohortCalibrationProvider for InMemoryCalibrationProvider {
     }
 }
 
+/// Política de portão de calibração aplicada antes de persistir uma consolidação Dream-RSI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamRsiCalibrationGatePolicy {
+    /// ECE máximo permitido na coorte calibrada pós-consolidação (bps).
+    pub max_cohort_ece_bps: u16,
+    /// Confiança empírica mínima exigida quando uma coorte calibrada é solicitada (bps).
+    pub min_calibrated_confidence_bps: u16,
+    /// Exige que `tau_label` não esteja rebaixado em `HOLD` (OOD/regime-shift).
+    pub reject_on_tau_hold: bool,
+}
+
+impl Default for DreamRsiCalibrationGatePolicy {
+    fn default() -> Self {
+        Self {
+            max_cohort_ece_bps: 1_500,
+            min_calibrated_confidence_bps: 5_000,
+            reject_on_tau_hold: true,
+        }
+    }
+}
+
+/// Veredito determinístico do portão de calibração e rollback atômico Dream-RSI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use = "veredito de consolidação Dream-RSI deve ser verificado antes de qualquer persistência"]
+pub enum DreamRsiConsolidationVerdict {
+    /// Calibração e veredito pós-consolidação aprovados; seguro para commit atômico.
+    CommitApproved,
+    /// Degradação detectada: rollback atômico acionado sem mutação parcial persistida.
+    RollbackTriggered {
+        rollback_ref: Digest32,
+        reason: String,
+    },
+}
+
+/// Contrato fail-closed que protege a consolidação Dream-RSI antes de qualquer
+/// persistência, exigindo rollback atômico caso a calibração ou o veredito
+/// pós-consolidação degradem.
+pub trait DreamRsiConsolidationGate: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_post_consolidation(
+        &self,
+        rollback_ref: Digest32,
+        candidate_recommended: bool,
+        accuracy_delta_bps: i32,
+        ece_delta_bps: i32,
+        max_ece_regression_bps: i32,
+        cohort_requested: bool,
+        assessment: &MetacognitiveAssessmentSummary,
+        tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict;
+}
+
+/// Implementação padrão do portão de calibração com rollback atômico para Dream-RSI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalibratedDreamRsiGate {
+    policy: DreamRsiCalibrationGatePolicy,
+}
+
+impl CalibratedDreamRsiGate {
+    pub const fn new(policy: DreamRsiCalibrationGatePolicy) -> Self {
+        Self { policy }
+    }
+
+    pub const fn policy(&self) -> DreamRsiCalibrationGatePolicy {
+        self.policy
+    }
+}
+
+impl DreamRsiConsolidationGate for CalibratedDreamRsiGate {
+    fn evaluate_post_consolidation(
+        &self,
+        rollback_ref: Digest32,
+        candidate_recommended: bool,
+        accuracy_delta_bps: i32,
+        ece_delta_bps: i32,
+        max_ece_regression_bps: i32,
+        cohort_requested: bool,
+        assessment: &MetacognitiveAssessmentSummary,
+        tau_label: &str,
+    ) -> DreamRsiConsolidationVerdict {
+        if rollback_ref == Digest32::ZERO {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: "rollback_ref ausente ou zerado impede consolidação segura".into(),
+            };
+        }
+        if self.policy.reject_on_tau_hold && tau_label.trim().eq_ignore_ascii_case("HOLD") {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: "regime-shift / OOD ativo (τ=HOLD): consolidação Dream-RSI bloqueada"
+                    .into(),
+            };
+        }
+        if !candidate_recommended {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: format!(
+                    "veredito pós-consolidação degradou (accuracy_delta_bps={accuracy_delta_bps}, ece_delta_bps={ece_delta_bps})"
+                ),
+            };
+        }
+        if ece_delta_bps > max_ece_regression_bps {
+            return DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason: format!(
+                    "regressão de calibração ECE pós-consolidação ({ece_delta_bps} bps > limite {max_ece_regression_bps} bps)"
+                ),
+            };
+        }
+        if cohort_requested {
+            if assessment.calibration_status != HistoryStatus::DescriptiveMetricsAvailable {
+                return DreamRsiConsolidationVerdict::RollbackTriggered {
+                    rollback_ref,
+                    reason:
+                        "coorte calibrada solicitada sem histórico suficiente para validar consolidação"
+                            .into(),
+                };
+            }
+            if let Some(cohort_ece_bps) = assessment.expected_calibration_error_bps {
+                if cohort_ece_bps > self.policy.max_cohort_ece_bps {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: format!(
+                            "ECE da coorte calibrada ({cohort_ece_bps} bps) excede teto do portão ({} bps)",
+                            self.policy.max_cohort_ece_bps
+                        ),
+                    };
+                }
+            }
+            match assessment.confidence_bps {
+                Some(conf) if conf >= self.policy.min_calibrated_confidence_bps => {}
+                Some(conf) => {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: format!(
+                            "confiança empírica calibrada ({conf} bps) abaixo do piso ({} bps)",
+                            self.policy.min_calibrated_confidence_bps
+                        ),
+                    };
+                }
+                None => {
+                    return DreamRsiConsolidationVerdict::RollbackTriggered {
+                        rollback_ref,
+                        reason: "confiança empírica calibrada indisponível para a coorte".into(),
+                    };
+                }
+            }
+        }
+        DreamRsiConsolidationVerdict::CommitApproved
+    }
+}
+
 /// Serviço concreto de orquestração cognitiva determinística do `arkhe-runtime`.
 ///
 /// Hidrata instantâneos imutáveis de evidências, executa `arkhe-perception`,
@@ -676,6 +835,7 @@ where
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
     trusted_evaluator_keys: HashMap<String, [u8; 32]>,
     acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    dream_rsi_gate: Arc<dyn DreamRsiConsolidationGate>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -702,6 +862,7 @@ where
             calibration: None,
             trusted_evaluator_keys: HashMap::new(),
             acal_monitor: None,
+            dream_rsi_gate: Arc::new(CalibratedDreamRsiGate::default()),
         }
     }
 
@@ -730,6 +891,14 @@ where
     /// autoridade de autorização fora do `ContainmentGate`.
     pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
         self.acal_monitor = Some(monitor);
+        self
+    }
+
+    pub fn with_dream_rsi_consolidation_gate(
+        mut self,
+        gate: Arc<dyn DreamRsiConsolidationGate>,
+    ) -> Self {
+        self.dream_rsi_gate = gate;
         self
     }
 
@@ -1048,6 +1217,39 @@ where
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let rollback_ref = request.rollback_ref;
+
+        // Portão de calibração fail-closed com rollback atômico antes de qualquer persistência:
+        // nenhuma mutação parcial é gravada se a calibração, τ=HOLD ou o veredito degradarem.
+        match self.dream_rsi_gate.evaluate_post_consolidation(
+            rollback_ref,
+            comparison.recommended_for_review,
+            comparison.accuracy_delta_bps,
+            comparison.ece_delta_bps,
+            request.max_ece_regression_bps,
+            request.cohort_id.is_some(),
+            &metacognitive_assessment,
+            &tau_label,
+        ) {
+            DreamRsiConsolidationVerdict::CommitApproved => {}
+            DreamRsiConsolidationVerdict::RollbackTriggered {
+                rollback_ref,
+                reason,
+            } => {
+                return Err(CognitiveOrchestrationError::DreamRsiRollbackTriggered {
+                    rollback_ref: rollback_ref.to_hex(),
+                    reason,
+                });
+            }
+        }
+
+        // ContainmentGate avaliado antes do commit no armazenamento para garantir atomicidade.
+        let containment_decision = if let Some(ref intent) = request.protected_intent {
+            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
         let persisted_record_hash = self
             .store
             .persist_worker_record(
@@ -1059,12 +1261,6 @@ where
             .await?;
 
         self.observe_acal_route("/v1/cognition/shadow-rsi", &record);
-
-        let containment_decision = if let Some(ref intent) = request.protected_intent {
-            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
-        } else {
-            None
-        };
 
         Ok(ShadowRsiResponse {
             proposal_digest,
@@ -1232,20 +1428,27 @@ where
 }
 
 fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
+    let snapshot_label = acal_snapshot
+        .and_then(|s| s.last_tau_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Rebaixamento fail-closed τ = HOLD prevalece sempre, mesmo sob histórico insuficiente.
+    if snapshot_label == Some(TauEpistemicStatus::Hold.as_tau_label()) {
+        return TauEpistemicStatus::Hold.as_tau_label().to_string();
+    }
+
     match status {
         HistoryStatus::InsufficientHistory => {
             TauEpistemicStatus::Hipotese.as_tau_label().to_string()
         }
-        HistoryStatus::DescriptiveMetricsAvailable => acal_snapshot
-            .and_then(|s| s.last_tau_label.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
+        HistoryStatus::DescriptiveMetricsAvailable => {
+            snapshot_label.map(ToOwned::to_owned).unwrap_or_else(|| {
                 TauEpistemicStatus::DerivadoSimulacaoEmMemoria
                     .as_tau_label()
                     .to_string()
-            }),
+            })
+        }
     }
 }
 
@@ -1312,6 +1515,10 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         CognitiveOrchestrationError::EngineRejected(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "COGNITION_ENGINE_REJECTED",
+        ),
+        CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. } => (
+            StatusCode::CONFLICT,
+            "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED",
         ),
         CognitiveOrchestrationError::Storage(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "COGNITION_STORAGE_ERROR")
@@ -2589,5 +2796,366 @@ mod tests {
                 seeded_hash.to_hex()
             );
         }
+    }
+
+    struct RejectAllAuthorizer;
+
+    impl ContainmentAuthorizer for RejectAllAuthorizer {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            _record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> AuthorizationDecision {
+            AuthorizationDecision::Reject {
+                reason: "containment_gate_rejected_dream_rsi".into(),
+            }
+        }
+    }
+
+    struct StaticTauAcalMonitor {
+        tau_label: String,
+    }
+
+    impl AcalMonitor for StaticTauAcalMonitor {
+        fn ingest_acal_telemetry(
+            &self,
+            _telemetry: &arkhe_cognition_bridge::AcalTelemetryIpc,
+        ) -> Result<
+            arkhe_cognition_bridge::AcalBridgeIngestReport,
+            arkhe_cognition_bridge::AcalSchemaError,
+        > {
+            Err(arkhe_cognition_bridge::AcalSchemaError::MalformedField(
+                "static test monitor".into(),
+            ))
+        }
+
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: arkhe_core::Digest32,
+            confidence_bps: Option<u16>,
+        ) -> crate::acal_monitor::AcalRouteObservation {
+            crate::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
+                record_digest,
+                effective_noise: 0.9,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 7_500,
+                reported_focus_share_bps: 7_500,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: self.tau_label.clone(),
+                monitoring_authority: "observational_only".into(),
+            }
+        }
+
+        fn snapshot(&self) -> AcalMonitorSnapshot {
+            AcalMonitorSnapshot {
+                step_index: 1,
+                previous_focus: None,
+                monitored_evaluations: 1,
+                last_report: None,
+                last_route_observation: None,
+                last_derived_noise_level: Some(0.9),
+                last_tau_label: Some(self.tau_label.clone()),
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                monitoring_authority: "observational_only".into(),
+            }
+        }
+
+        fn lesion_metacognition(&self) -> bool {
+            false
+        }
+
+        fn lesion_broadcast(&self) -> bool {
+            false
+        }
+
+        fn lesion_attention_schema(&self) -> bool {
+            false
+        }
+
+        fn lesion_process_self_model(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn shadow_rsi_atomic_rollback_prevents_partial_persistence_on_calibration_or_verdict_degradation(
+    ) {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let base_leaf = commit_leaf_envelope("model-baseline", b"rollback-base");
+        let cand_leaf = commit_leaf_envelope("model-candidate", b"rollback-cand");
+        let rollback_leaf = commit_leaf_envelope("rollback-plan", b"rollback-anchor");
+        let trace_ev_leaf = commit_leaf_envelope("trace-evidence", b"rollback-trace-ev");
+        let base_ref = base_leaf.record_hash;
+        let cand_ref = cand_leaf.record_hash;
+        let rollback_ref = rollback_leaf.record_hash;
+        let trace_ev_ref = trace_ev_leaf.record_hash;
+        for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+            store.append_verified(env).await.unwrap();
+        }
+
+        let trusted_sk = SigningKey::from_bytes(&[0x55; 32]);
+        let trusted_key_id = "trusted-rollback-eval".to_string();
+
+        // Traces degradados: baseline acerta (100%), candidato erra (0%) -> candidate_recommended == false.
+        let (deg_base_env, deg_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-deg", true, 9_000);
+        let (deg_cand_env, deg_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-deg", false, 9_000);
+        // Traces válidos: candidato melhora acurácia e calibração.
+        let (ok_base_env, ok_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-ok", false, 6_000);
+        let (ok_cand_env, ok_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-ok", true, 9_500);
+        for env in [deg_base_env, deg_cand_env, ok_base_env, ok_cand_env] {
+            store.append_verified(env).await.unwrap();
+        }
+        let initial_len = store.mmr_len().await;
+
+        let calibration_provider = Arc::new(InMemoryCalibrationProvider::new());
+        let orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                AllowAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )]))
+            .with_calibration_provider(calibration_provider),
+        );
+        let token = "tok-shadow-rsi-rollback-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        // 1. Degradação do veredito pós-consolidação -> HTTP 409 Conflict + zero persistência.
+        let deg_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![deg_base_trace],
+                    candidate_traces: vec![deg_cand_trace],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deg_resp.status(), StatusCode::CONFLICT);
+        let deg_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(deg_resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(deg_body["code"], "COGNITION_DREAM_RSI_ROLLBACK_TRIGGERED");
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "veredito degradado não pode persistir mutação parcial no WormGraph"
+        );
+
+        // 2. Coorte calibrada solicitada sem histórico disponível -> HTTP 409 Conflict + zero persistência.
+        let uncal_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![ok_base_trace.clone()],
+                    candidate_traces: vec![ok_cand_trace.clone()],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: Some("missing-cohort".into()),
+                    predicted_bps: Some(8_000),
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(uncal_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "calibração degradada/ausente não pode persistir mutação parcial no WormGraph"
+        );
+
+        // 3. Candidato válido dentro do portão -> HTTP 200 OK e commit atômico (+1).
+        let ok_resp = app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![ok_base_trace],
+                    candidate_traces: vec![ok_cand_trace],
+                    evaluator_key_id: trusted_key_id,
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(store.mmr_len().await, initial_len + 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_rsi_atomic_rollback_triggers_on_tau_hold_and_containment_rejection() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let base_leaf = commit_leaf_envelope("model-baseline", b"hold-base");
+        let cand_leaf = commit_leaf_envelope("model-candidate", b"hold-cand");
+        let rollback_leaf = commit_leaf_envelope("rollback-plan", b"hold-anchor");
+        let trace_ev_leaf = commit_leaf_envelope("trace-evidence", b"hold-trace-ev");
+        let base_ref = base_leaf.record_hash;
+        let cand_ref = cand_leaf.record_hash;
+        let rollback_ref = rollback_leaf.record_hash;
+        let trace_ev_ref = trace_ev_leaf.record_hash;
+        for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+            store.append_verified(env).await.unwrap();
+        }
+
+        let trusted_sk = SigningKey::from_bytes(&[0x66; 32]);
+        let trusted_key_id = "trusted-hold-eval".to_string();
+        let (ok_base_env, ok_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-hold", false, 6_000);
+        let (ok_cand_env, ok_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-hold", true, 9_500);
+        for env in [ok_base_env, ok_cand_env] {
+            store.append_verified(env).await.unwrap();
+        }
+        let initial_len = store.mmr_len().await;
+
+        // 1. Monitor ACAL em τ=HOLD (OOD/regime-shift) -> rollback atômico (HTTP 409) e zero persistência.
+        let hold_orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                AllowAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )]))
+            .with_acal_monitor(Arc::new(StaticTauAcalMonitor {
+                tau_label: "HOLD".into(),
+            })),
+        );
+        let err = hold_orchestrator
+            .evaluate_shadow_rsi(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![ok_base_trace.clone()],
+                candidate_traces: vec![ok_cand_trace.clone()],
+                evaluator_key_id: trusted_key_id.clone(),
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: None,
+                policy: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CognitiveOrchestrationError::DreamRsiRollbackTriggered { .. }
+        ));
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "τ=HOLD deve acionar rollback atômico sem persistir nada no WormGraph"
+        );
+
+        // 2. Rejeição do ContainmentGate em protected_intent -> zero mutação parcial persistida.
+        let rejecting_orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                RejectAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )])),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let reject_err = rejecting_orchestrator
+            .evaluate_shadow_rsi(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![ok_base_trace],
+                candidate_traces: vec![ok_cand_trace],
+                evaluator_key_id: trusted_key_id,
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: Some(WorkIntent {
+                    requested_by: "cognition-static-dev".into(),
+                    intent_type: WorkIntentType::DraftDocument,
+                    target: cand_ref,
+                    parameters_digest: rollback_ref,
+                    context: vec![],
+                    context_refs: vec![],
+                    request_identity: RequestIdentity::new(b"dream-rsi-containment-reject"),
+                    claimed_created_at: now,
+                }),
+                policy: Some(PolicyBinding {
+                    policy_id: "dream-rsi-test".into(),
+                    version: 1,
+                    policy_digest: Digest32::blake3(b"TEST:POLICY:v1\0", b"p1"),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            reject_err,
+            CognitiveOrchestrationError::ContainmentRejected(_)
+        ));
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "rejeição no ContainmentGate não pode deixar mutação parcial persistida no WormGraph"
+        );
     }
 }
