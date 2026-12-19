@@ -31,30 +31,97 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
         ]
         self.assertEqual(
             sorted(parity.CANONICAL_LEAN_VERDICT_CODES.keys()),
-            list(range(22)),
+            list(range(27)),
         )
-        errors = parity.check_parity(parity.CANONICAL_LEAN_VERDICT_CODES, bridge_paths)
+        errors = parity.check_parity(
+            parity.CANONICAL_LEAN_VERDICT_CODES,
+            bridge_paths,
+            repo_root=REPO_ROOT,
+        )
         self.assertEqual(errors, [])
 
-    def test_missing_verdict_code_fails_parity_check(self) -> None:
-        bridge_path = REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs"
-        original = bridge_path.read_text(encoding="utf-8")
+    def test_duplicate_enum_or_missing_reexport_in_runtime_bridge_fails(self) -> None:
+        runtime_bridge = REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs"
+        original = runtime_bridge.read_text(encoding="utf-8")
 
-        for missing_arm in [
-            "0 => Self::Ok,",
-            "14 => Self::GoalDriftExceeded,",
-            "15 => Self::PreferenceInconsistent,",
-            "16 => Self::MetaGeneralizationGapExceeded,",
-            "17 => Self::CausalInterventionMargin,",
-            "18 => Self::TrajectoryEmpty,",
-            "19 => Self::CoupledAlignmentViolated,",
-            "20 => Self::MetaRegretBoundExceeded,",
-            "21 => Self::CausalTrajectoryDiverged,",
-        ]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dup_rs = Path(tmpdir) / "lean_bridge.rs"
+            dup_rs.write_text(
+                original + "\npub enum AgiVerdictCode { Ok }\n",
+                encoding="utf-8",
+            )
+            errors = parity.check_parity(
+                parity.CANONICAL_LEAN_VERDICT_CODES,
+                [dup_rs],
+                repo_root=REPO_ROOT,
+            )
+            self.assertTrue(
+                any("duplicado" in err for err in errors),
+                f"esperava erro de enum duplicado, obtido: {errors}",
+            )
+
+            no_reexport = original.replace("pub use arkhe_agi_lean_bridge::AgiVerdictCode;", "")
+            no_reexport_rs = Path(tmpdir) / "lean_bridge_no_reexport.rs"
+            no_reexport_rs.write_text(no_reexport, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parity.check_parity(
+                    parity.CANONICAL_LEAN_VERDICT_CODES,
+                    [no_reexport_rs],
+                    repo_root=REPO_ROOT,
+                )
+
+    def test_missing_verdict_code_fails_parity_check(self) -> None:
+        canonical_abi = (
+            REPO_ROOT.parent
+            / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/abi_generated.rs"
+        )
+        if canonical_abi.is_file():
+            original = canonical_abi.read_text(encoding="utf-8")
+        else:
+            # Fixture autossuficiente quando o clone irmão ../arkhe não está presente no CI.
+            arms = "\n".join(
+                f"            {code} => Self::Code{code},"
+                for code in sorted(parity.CANONICAL_LEAN_VERDICT_CODES)
+            )
+            disp = "\n".join(
+                f'            Self::Code{code} => write!(f, "{label}"),'
+                for code, label in sorted(parity.CANONICAL_LEAN_VERDICT_CODES.items())
+            )
+            original = (
+                "impl AgiVerdictCode {\n"
+                "    pub const fn from_raw(code: u8) -> Self {\n"
+                "        match code {\n"
+                f"{arms}\n"
+                "            other => Self::Unknown(other),\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+                "impl fmt::Display for AgiVerdictCode {\n"
+                "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+                "        match self {\n"
+                f"{disp}\n"
+                '            Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),\n'
+                "        }\n"
+                "    }\n"
+                "}\n"
+            )
+
+        arms_map = (
+            parity.parse_rust_from_raw(
+                canonical_abi
+                if canonical_abi.is_file()
+                else Path("/dev/null")  # fallback handled below
+            )
+            if canonical_abi.is_file()
+            else {code: f"Code{code}" for code in parity.CANONICAL_LEAN_VERDICT_CODES}
+        )
+
+        for code in [0, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]:
+            missing_arm = f"{code} => Self::{arms_map[code]},"
             with self.subTest(missing_arm=missing_arm):
                 mutated = original.replace(missing_arm, "")
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    tmp_rs = Path(tmpdir) / "lib.rs"
+                    tmp_rs = Path(tmpdir) / "abi_generated.rs"
                     tmp_rs.write_text(mutated, encoding="utf-8")
                     errors = parity.check_parity(parity.CANONICAL_LEAN_VERDICT_CODES, [tmp_rs])
                     self.assertTrue(
