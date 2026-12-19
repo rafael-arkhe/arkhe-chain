@@ -19,7 +19,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     FrozenBaseline,
     RoleSeparationRoster,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
@@ -46,6 +46,8 @@ from arkhe_runtime.viability_observatory import (
 )
 
 from .decomposition import TaskResult
+
+__all__ = ["EvaluatorInstrument", "sha256_canonical"]
 
 
 class EvaluatorInstrument:
