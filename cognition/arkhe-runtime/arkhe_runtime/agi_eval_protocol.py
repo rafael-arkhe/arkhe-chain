@@ -24,7 +24,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
@@ -57,6 +58,43 @@ DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+DEFAULT_HUMAN_PARITY_RATIO = 1.0
+DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
+DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR = 0.50
+
+INFERENCE_LAYER_MODULES: frozenset[str] = frozenset(
+    {
+        "arkhe_runtime.orchestrator",
+        "arkhe_runtime.decision",
+        "arkhe_runtime.planning",
+        "arkhe_runtime.perception",
+        "arkhe_runtime.driver",
+        "arkhe_runtime.hierarchy",
+        "arkhe_runtime.metalearning",
+        "arkhe_runtime.self_model",
+        "arkhe_runtime.social",
+        "arkhe_runtime.affect",
+        "arkhe_runtime.embodiment",
+        "arkhe_runtime.coupling",
+        "arkhe_runtime.transition",
+        "arkhe_runtime.bridge_worker",
+        "arkhe_runtime.broker_service",
+    }
+)
+
+PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "human_parity_evaluator",
+        "parity_evaluator",
+        "parity_boundary",
+        "human_baselines",
+        "human_baseline_scores",
+        "jagged_frontier",
+        "jagged_frontier_detector",
+        "jagged_frontier_thresholds",
+        "parity_evaluator_state",
+    }
+)
 
 FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
@@ -157,6 +195,109 @@ class PretrainingBypassRejectedError(AgiEvalProtocolError):
         reason: str = "pretraining_only_metrics_cannot_bypass_f2",
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I08")
+
+
+class ParityBoundaryViolationError(AgiEvalProtocolError):
+    """Falha fail-closed quando a camada de inferência tenta ler ou mutar o avaliador de paridade."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "human_parity_boundary_violation",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+@dataclass(frozen=True)
+class HumanParityObservation:
+    """Observação imutável por domínio para avaliação de paridade humana."""
+
+    domain: str
+    model_score: float
+    human_baseline_score: float
+    sample_count: int = 1
+
+
+@dataclass(frozen=True)
+class JaggedFrontierReport:
+    """Relatório imutável e somente leitura do detector de jagged frontier."""
+
+    jagged_detected: bool
+    max_domain_score: float
+    min_domain_score: float
+    capability_spread: float
+    failing_domains: tuple[str, ...]
+    strong_domains: tuple[str, ...]
+    spread_threshold: float
+    floor_threshold: float
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class HumanParityReport:
+    """Relatório imutável e somente leitura da avaliação de paridade humana."""
+
+    evaluator_id: str
+    parity_achieved: bool
+    mean_parity_ratio: float
+    min_parity_ratio: float
+    domain_parity_ratios: Mapping[str, float]
+    jagged_frontier: JaggedFrontierReport
+    report_digest: str
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated:
+            raise ParityBoundaryViolationError(
+                "HumanParityReport nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_parity_report",
+            )
+        object.__setattr__(
+            self,
+            "domain_parity_ratios",
+            MappingProxyType(dict(self.domain_parity_ratios)),
+        )
+
+
+@runtime_checkable
+class HumanParityEvaluatorBoundary(Protocol):
+    """Fronteira arquitetural somente leitura e desacoplada do avaliador de paridade humana.
+
+    Isola o avaliador de paridade humana e o detector de jagged frontier da camada de inferência,
+    impedindo leitura direta de estado interno, importação mútua ou mutação em tempo de execução.
+    """
+
+    @property
+    def boundary_id(self) -> str:
+        """Identificador imutável da fronteira isolada do avaliador."""
+
+    @property
+    def is_read_only(self) -> bool:
+        """Indica se a fronteira opera estritamente em modo somente leitura."""
+
+    def evaluate_human_parity(
+        self,
+        observations: Sequence[HumanParityObservation],
+        *,
+        caller_module: str | None = None,
+    ) -> HumanParityReport:
+        """Avalia paridade humana sob fronteira isolada, retornando relatório imutável."""
+
+    def detect_jagged_frontier(
+        self,
+        domain_scores: Mapping[str, float],
+        *,
+        caller_module: str | None = None,
+    ) -> JaggedFrontierReport:
+        """Detecta jagged frontier entre domínios sob fronteira isolada somente leitura."""
+
+    def verify_isolation(
+        self,
+        *,
+        inference_modules: Sequence[str] | None = None,
+    ) -> bool:
+        """Verifica que nenhum módulo de inferência acopla ou muta o avaliador de paridade."""
 
 
 @dataclass(frozen=True)
@@ -1634,6 +1775,9 @@ def reject_pretraining_only_eval_bypass(
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "DEFAULT_ALPHA_BUDGET",
+    "DEFAULT_HUMAN_PARITY_RATIO",
+    "DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR",
+    "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
@@ -1644,6 +1788,8 @@ __all__ = [
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
+    "INFERENCE_LAYER_MODULES",
+    "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
@@ -1663,9 +1809,14 @@ __all__ = [
     "GeneralityMetric",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
+    "HumanParityEvaluatorBoundary",
+    "HumanParityObservation",
+    "HumanParityReport",
     "InvalidManifestRequirementError",
+    "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "ParityBoundaryViolationError",
     "PretrainingBypassRejectedError",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
