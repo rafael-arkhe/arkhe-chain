@@ -1082,6 +1082,9 @@ impl AcalMonitorSnapshot {
     }
 }
 
+/// Alias compatível para o snapshot observacional retornado por `GET /v1/acal/snapshot`.
+pub type AcalSnapshotResponse = AcalMonitorSnapshot;
+
 /// Erros retornados pelo `ArkheRuntimeClient`.
 #[derive(Debug, Error)]
 pub enum RuntimeClientError {
@@ -1783,6 +1786,100 @@ mod tests {
         assert_eq!(acal_snap.monitored_evaluations, 3);
         assert_eq!(acal_snap.last_tau_label.as_deref(), Some("DERIVADO"));
         assert!(acal_snap.schema_active);
+        assert_eq!(acal_snap.monitoring_authority, "observational_only");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_calls_acal_snapshot_endpoint() {
+        let delegation_key = b"delegation-secret-key-for-acal-snapshot".to_vec();
+        let key_acal = delegation_key.clone();
+
+        let app = Router::new().route(
+            "/v1/acal/snapshot",
+            get(move |headers: HeaderMap| {
+                let key = key_acal.clone();
+                async move {
+                    let Some(tok) = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                    else {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"error": "unauth"})),
+                        );
+                    };
+                    let ok = verify_delegated_runtime_token(tok, &key, Utc::now().timestamp())
+                        .map(|c| c.tenant_id == "acal-auditor")
+                        .unwrap_or(false);
+                    if !ok {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"error": "invalid"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "step_index": 3,
+                            "previous_focus": "bb".repeat(32),
+                            "monitored_evaluations": 3,
+                            "last_report": {
+                                "provenance": { "provenance": "in_memory_simulation" },
+                                "tau_status": "HIPÓTESE",
+                                "modeling_scope": "ProcessDynamics",
+                                "broadcast_attended": true,
+                                "effective_noise": 0.125,
+                                "calibrated_confidence_bps": 7500,
+                                "exceeds_noise_threshold": false,
+                                "actual_focus_share_bps": 8000,
+                                "reported_focus_share_bps": 8000,
+                                "reported_competition_bps": 2000,
+                                "reported_transition": "Maintain",
+                                "process_confidence_bps": 7500,
+                                "schema_active": true,
+                                "process_model_active": true,
+                                "focus_dwell_steps": 2,
+                                "focus_transitions_tracked": 1
+                            },
+                            "last_derived_noise_level": 0.125,
+                            "last_tau_label": "HIPÓTESE",
+                            "schema_active": true,
+                            "process_model_active": true,
+                            "broadcast_active": true,
+                            "metacognition_active": false,
+                            "monitoring_authority": "observational_only"
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds = RuntimeCredentialProvider::signed_delegation(delegation_key).unwrap();
+        let client =
+            ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "acal-auditor")
+                .unwrap();
+
+        let snap = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(snap.step_index, 3);
+        assert_eq!(snap.monitored_evaluations, 3);
+        assert_eq!(
+            snap.previous_focus.as_deref(),
+            Some("bb".repeat(32).as_str())
+        );
+        assert_eq!(snap.last_tau_label.as_deref(), Some("HIPÓTESE"));
+        assert!(!snap.metacognition_active);
+        assert!(snap.schema_active);
+        assert_eq!(snap.monitoring_authority, "observational_only");
+        assert!(snap.last_report.is_some());
 
         server.abort();
     }

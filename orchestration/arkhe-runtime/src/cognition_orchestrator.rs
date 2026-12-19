@@ -31,7 +31,7 @@ use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTr
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
-    CalibrationSnapshotContext,
+    CalibrationSnapshotContext, TauEpistemicStatus,
 };
 use arkhe_rag::{
     ground_retrieved,
@@ -365,6 +365,10 @@ pub struct ShadowRsiResponse {
     pub cases_evaluated: u32,
     pub uncertainty_bps: u16,
     pub metacognitive_assessment: MetacognitiveAssessmentSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
+    #[serde(default)]
+    pub tau_label: String,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -730,7 +734,6 @@ where
     fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
         self.acal_monitor.as_ref().map(|m| m.snapshot())
     }
-
     fn enforce_containment(
         &self,
         intent: &WorkIntent,
@@ -1009,8 +1012,8 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
-            tau_label,
-            acal_snapshot,
+            tau_label: tau_label.clone(),
+            acal_snapshot: acal_snapshot.clone(),
         };
 
         let proposal_digest = record.output_digest;
@@ -1039,6 +1042,8 @@ where
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
             metacognitive_assessment,
+            acal_snapshot,
+            tau_label,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -1201,8 +1206,14 @@ fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSna
         return label.to_string();
     }
     match status {
-        HistoryStatus::DescriptiveMetricsAvailable => "DERIVADO".to_string(),
-        HistoryStatus::InsufficientHistory => "HIPÓTESE".to_string(),
+        HistoryStatus::DescriptiveMetricsAvailable => {
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                .as_tau_label()
+                .to_string()
+        }
+        HistoryStatus::InsufficientHistory => {
+            TauEpistemicStatus::Hipotese.as_tau_label().to_string()
+        }
     }
 }
 
