@@ -92,3 +92,65 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
   assert.match(appSrc, /buildGovTechUrl/);
   assert.doesNotMatch(appSrc, /useState\(\s*['"]overview['"]\s*\)/);
 });
+
+test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // Shell: loading status, fallback alert, and logout error alert
+  assert.match(
+    shellSrc,
+    /<div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">/,
+    'govtech-shell loading state must expose role="status" with aria-live="polite" and aria-atomic="true"',
+  );
+  assert.match(
+    shellSrc,
+    /<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">/,
+    'govtech-shell unauthenticated fallback must expose role="alert" with aria-live="assertive" and aria-atomic="true"',
+  );
+  assert.match(
+    shellSrc,
+    /<div className="gov-message error" role="alert" aria-live="assertive" aria-atomic="true">/,
+    'govtech-shell logout error must expose role="alert" with aria-live="assertive" and aria-atomic="true"',
+  );
+
+  // App: loading status, load error alert, gate live badge, success/error banners, and verification proof
+  assert.match(
+    appSrc,
+    /<div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">/,
+    'govtech-app loading state must expose role="status" with aria-live="polite" and aria-atomic="true"',
+  );
+  assert.match(
+    appSrc,
+    /<div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">/,
+    'govtech-app error fallback must expose role="alert" with aria-live="assertive" and aria-atomic="true"',
+  );
+  assert.match(
+    appSrc,
+    /className=\{`gov-live \$\{data\.config\.stopped \? 'stopped' : ''\}`\} role="status" aria-live="polite" aria-atomic="true"/,
+    'govtech-app live gate badge must expose role="status" with aria-live="polite" and aria-atomic="true"',
+  );
+  assert.match(
+    appSrc,
+    /<div className="gov-message error" role="alert" aria-live="assertive" aria-atomic="true">/,
+    'govtech-app error banner must expose role="alert" with aria-live="assertive" and aria-atomic="true"',
+  );
+  assert.match(
+    appSrc,
+    /<div className="gov-message" role="status" aria-live="polite" aria-atomic="true">/,
+    'govtech-app success banner must expose role="status" with aria-live="polite" and aria-atomic="true"',
+  );
+  assert.match(
+    appSrc,
+    /<div className="gov-proof" role="status" aria-live="polite" aria-atomic="true">/,
+    'govtech-app verification status must expose role="status" with aria-live="polite" and aria-atomic="true"',
+  );
+
+  // Operations: copy feedback live region
+  assert.match(
+    operationsSrc,
+    /<span aria-live="polite">/,
+    'govtech-operations copy feedback must expose aria-live="polite"',
+  );
+});
