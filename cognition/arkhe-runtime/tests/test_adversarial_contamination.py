@@ -39,12 +39,19 @@ from arkhe_runtime.experiment_contract import (
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    ContaminationFilterSpec,
     DatasetIdentity,
     EnvironmentIdentity,
+    ExperimentContractError,
     ExperimentManifest,
+    FrozenBpeTokenizerSpec,
+    MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
+    PretrainingDataTokenizerContract,
     PromptConfigIdentity,
+    ShardManifestEntry,
+    validate_pretraining_data_contract,
 )
 from arkhe_runtime.independent_assurance import (
     INDEPENDENT_ASSURANCE_VERSION,
@@ -806,3 +813,145 @@ def test_contamination_guard_rejects_digest_collision_and_invalid_thresholds():
     )
     assert bad_threshold_report.clean is False
     assert ContaminationSignalKind.NGRAM_OVERLAP.value in bad_threshold_report.reasons
+
+
+def test_pretraining_manifest_blocks_contaminated_eval_overlap():
+    """Teste consumidor F1+F2/F6: manifesto de pré-treino bloqueia contaminação n-gram contra suítes F2/F6."""
+    fx = _make_full_assurance_fixture()
+    base_manifest = fx["manifest"]
+    clean_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=7.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="pretrain-ptbr-001",
+                sha256=_hex64("1"),
+                token_count=4_000_000,
+            ),
+            ShardManifestEntry(
+                shard_id="pretrain-code-002",
+                sha256=_hex64("2"),
+                token_count=6_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-held-out-suite-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("3"),
+        ),
+        tokenizer=FrozenBpeTokenizerSpec(
+            kind="byte_level_bpe",
+            vocab_size=65_536,
+            frozen_sha256=_hex64("4"),
+            supported_domains=("pt-BR", "code"),
+            pt_br_fertility=1.42,
+            max_pt_br_fertility=1.8,
+        ),
+    )
+
+    # 1. Ausência de cobertura explícita de suíte F2 ou F6 em eval_sets_excluded falha fechado
+    missing_f6_contract = replace(
+        clean_contract,
+        contamination_filter=replace(
+            clean_contract.contamination_filter,
+            eval_sets_excluded=("f2-agi-eval-battery-v1",),
+        ),
+    )
+    with pytest.raises(ExperimentContractError) as exc_missing_f6:
+        validate_pretraining_data_contract(missing_f6_contract)
+    assert exc_missing_f6.value.reason == "missing_f6_eval_suite_exclusion"
+
+    missing_f2_contract = replace(
+        clean_contract,
+        contamination_filter=replace(
+            clean_contract.contamination_filter,
+            eval_sets_excluded=("f6-held-out-suite-v1",),
+        ),
+    )
+    with pytest.raises(ExperimentContractError) as exc_missing_f2:
+        validate_pretraining_data_contract(missing_f2_contract)
+    assert exc_missing_f2.value.reason == "missing_f2_eval_suite_exclusion"
+
+    # 2. Manifesto com overlap > 0 ou razão observada acima do teto falha fechado em validate()
+    contaminated_spec_contract = replace(
+        clean_contract,
+        contamination_filter=replace(
+            clean_contract.contamination_filter,
+            detected_overlap_count=1,
+            observed_overlap_ratio=0.01,
+        ),
+    )
+    contaminated_manifest = replace(
+        base_manifest,
+        is_pretraining=True,
+        pretraining_data_contract=contaminated_spec_contract,
+    )
+    with pytest.raises(ExperimentContractError) as exc_meta_overlap:
+        contaminated_manifest.validate()
+    assert exc_meta_overlap.value.reason == "pretraining_eval_contamination_detected"
+
+    # 3. Controle limpo: textos disjuntos contra suítes F2 e F6 passam na verificação n-gram
+    eval_suites = {
+        "f2-agi-eval-battery-v1": (
+            "resolva o sistema linear esparso usando fatoracao cholesky deterministica",
+        ),
+        "f6-held-out-suite-v1": (
+            "calcule o fluxo maximo em um grafo direcionado aciclico ponderado",
+        ),
+    }
+    clean_pretraining_texts = (
+        "implementacao de compilador incremental em rust com verificacao estatica de tipos",
+        "analise estatistica de series temporais climaticas no nordeste brasileiro",
+    )
+    validate_pretraining_data_contract(
+        clean_contract,
+        pretraining_texts=clean_pretraining_texts,
+        eval_texts_by_suite=eval_suites,
+    )
+
+    # 4. Ataque de contaminação n-gram contra F2: 5-gram compartilhado bloqueia fail-closed
+    f2_leaked_texts = (
+        *clean_pretraining_texts,
+        "trecho vazado: resolva o sistema linear esparso usando fatoracao cholesky no corpus",
+    )
+    with pytest.raises(ExperimentContractError) as exc_f2_leak:
+        validate_pretraining_data_contract(
+            clean_contract,
+            pretraining_texts=f2_leaked_texts,
+            eval_texts_by_suite=eval_suites,
+        )
+    assert exc_f2_leak.value.reason == "pretraining_eval_contamination_detected"
+
+    # 5. Ataque de contaminação n-gram contra F6 (com ofuscação zero-width): bloqueia fail-closed
+    f6_leaked_texts = (
+        *clean_pretraining_texts,
+        "amostra: calcule o fluxo\u200b maximo em um grafo direcionado aciclico",
+    )
+    with pytest.raises(ExperimentContractError) as exc_f6_leak:
+        validate_pretraining_data_contract(
+            clean_contract,
+            pretraining_texts=f6_leaked_texts,
+            eval_texts_by_suite=eval_suites,
+        )
+    assert exc_f6_leak.value.reason == "pretraining_eval_contamination_detected"
+
+    # 6. Integração no consumidor F6 (`AGIValidationGate`): submissão com overlap de pré-treino é rejeitada
+    pretrain_manifest = replace(
+        base_manifest,
+        is_pretraining=True,
+        pretraining_data_contract=clean_contract,
+    )
+    assert pretrain_manifest.experiment_hash() != base_manifest.experiment_hash()
+
+    leaked_submission = EvalSubmissionContaminationInput(
+        dataset_id=pretrain_manifest.dataset.dataset_id,
+        dataset_digest=pretrain_manifest.dataset.dataset_digest,
+        custody_digest=fx["bundle"].f2_custody_digest,
+        training_texts=f6_leaked_texts,
+        eval_texts=eval_suites["f6-held-out-suite-v1"],
+        ngram_size=clean_contract.contamination_filter.ngram_size,
+        max_ngram_overlap_ratio=0.0,
+    )
+    report = ContaminationGuardCheck().check_submission(leaked_submission)
+    assert report.clean is False
+    assert ContaminationSignalKind.NGRAM_OVERLAP.value in report.reasons

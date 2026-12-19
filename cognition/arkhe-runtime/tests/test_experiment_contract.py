@@ -23,20 +23,27 @@ from arkhe_runtime.experiment_contract import (
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    ContaminationFilterSpec,
     DatasetIdentity,
     DependencyInvalidationError,
     EnvironmentIdentity,
     EpistemicTypeViolationError,
     EvaluationOutcome,
     EvidenceVerificationError,
+    ExperimentContract,
+    ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    FrozenBpeTokenizerSpec,
     InvalidStateTransitionError,
+    MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
+    PretrainingDataTokenizerContract,
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
     SelfApprovalRejectedError,
+    ShardManifestEntry,
     TaskRecord,
     TaskState,
     assert_independent_evaluator,
@@ -45,6 +52,7 @@ from arkhe_runtime.experiment_contract import (
     measurement_from_eval_receipt,
     sign_measurement,
     transition_task_state,
+    validate_pretraining_data_contract,
 )
 
 HEX_A = "a" * 64
@@ -625,3 +633,238 @@ def test_eval_harness_and_eval_receipt_consumer_integration() -> None:
         transition_task_state(
             requeued_list[0], TaskState.VALIDATED, verdict=verdict, now=1_760_000_300
         )
+
+
+def _build_pretraining_contract(
+    *,
+    model_scale_billions: float = 7.0,
+    vocab_size: int = 64_000,
+    pt_br_fertility: float = 1.38,
+    max_pt_br_fertility: float = 2.0,
+    supported_domains: tuple[str, ...] = ("pt-BR", "code", "en"),
+    tokenizer_kind: str = "byte_level_bpe",
+    frozen_sha256: str = HEX_1,
+    shards: tuple[ShardManifestEntry, ...] | None = None,
+    minhash_lsh: MinHashLshConfig | None = None,
+    contamination_filter: ContaminationFilterSpec | None = None,
+) -> PretrainingDataTokenizerContract:
+    return PretrainingDataTokenizerContract(
+        model_scale_billions=model_scale_billions,
+        shards=(
+            shards
+            if shards is not None
+            else (
+                ShardManifestEntry(
+                    shard_id="shard-ptbr-0001",
+                    sha256=HEX_A,
+                    token_count=1_250_000,
+                ),
+                ShardManifestEntry(
+                    shard_id="shard-code-0002",
+                    sha256=HEX_B,
+                    token_count=2_500_000,
+                ),
+            )
+        ),
+        minhash_lsh=minhash_lsh or MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=contamination_filter
+        or ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=HEX_C,
+        ),
+        tokenizer=FrozenBpeTokenizerSpec(
+            kind=tokenizer_kind,
+            vocab_size=vocab_size,
+            frozen_sha256=frozen_sha256,
+            supported_domains=supported_domains,
+            pt_br_fertility=pt_br_fertility,
+            max_pt_br_fertility=max_pt_br_fertility,
+        ),
+    )
+
+
+def test_pretraining_contract_rejects_unhashed_shard_and_unfrozen_tokenizer() -> None:
+    """Rejeita fail-closed shard sem SHA-256/duplicado, MinHash inválido, tokenizer não congelado e valida sensibilidade de 1 byte no digest F1."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    # 1. Contrato de pré-treino sem subcontrato de dados/tokenizer falha fechado
+    missing_subcontract_manifest = replace(base_manifest, is_pretraining=True)
+    with pytest.raises(ExperimentContractError) as exc_missing:
+        missing_subcontract_manifest.validate()
+    assert exc_missing.value.reason == "missing_pretraining_data_contract"
+
+    # 2. Lista vazia de shards falha fechado
+    with pytest.raises(ExperimentContractError) as exc_empty:
+        validate_pretraining_data_contract(_build_pretraining_contract(shards=()))
+    assert exc_empty.value.reason == "empty_shards"
+
+    # 3. Shard sem SHA-256 válido (vazio / curto / maiúsculo) falha fechado
+    for bad_hash in ("", "abc123", "A" * 64, "g" * 64):
+        bad_shard = ShardManifestEntry(shard_id="shard-bad", sha256=bad_hash, token_count=100)
+        with pytest.raises(ExperimentContractError) as exc_hash:
+            validate_pretraining_data_contract(_build_pretraining_contract(shards=(bad_shard,)))
+        assert exc_hash.value.reason == "invalid_shard_sha256"
+
+    # 4. Shard com token_count <= 0 ou booleano falha fechado
+    for bad_tokens in (0, -10, True):
+        bad_tok_shard = ShardManifestEntry(
+            shard_id="shard-zero",
+            sha256=HEX_A,
+            token_count=bad_tokens,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ExperimentContractError) as exc_tok:
+            validate_pretraining_data_contract(_build_pretraining_contract(shards=(bad_tok_shard,)))
+        assert exc_tok.value.reason == "invalid_token_count"
+
+    # 5. Shards com shard_id duplicado ou sha256 duplicado falham fechado
+    dup_id_shards = (
+        ShardManifestEntry(shard_id="shard-dup", sha256=HEX_A, token_count=100),
+        ShardManifestEntry(shard_id="shard-dup", sha256=HEX_B, token_count=200),
+    )
+    with pytest.raises(ExperimentContractError) as exc_dup_id:
+        validate_pretraining_data_contract(_build_pretraining_contract(shards=dup_id_shards))
+    assert exc_dup_id.value.reason == "duplicate_shard_id"
+
+    dup_hash_shards = (
+        ShardManifestEntry(shard_id="shard-1", sha256=HEX_A, token_count=100),
+        ShardManifestEntry(shard_id="shard-2", sha256=HEX_A, token_count=200),
+    )
+    with pytest.raises(ExperimentContractError) as exc_dup_hash:
+        validate_pretraining_data_contract(_build_pretraining_contract(shards=dup_hash_shards))
+    assert exc_dup_hash.value.reason == "duplicate_shard_sha256"
+
+    # 6. MinHash/LSH fora da faixa auditável falha fechado
+    for bad_minhash in (
+        MinHashLshConfig(num_perm=0, lsh_threshold=0.8, ngram_size=5),
+        MinHashLshConfig(num_perm=128, lsh_threshold=0.0, ngram_size=5),
+        MinHashLshConfig(num_perm=128, lsh_threshold=1.0, ngram_size=5),
+        MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=2),
+    ):
+        with pytest.raises(ExperimentContractError):
+            validate_pretraining_data_contract(_build_pretraining_contract(minhash_lsh=bad_minhash))
+
+    # 7. Tokenizer não congelado (frozen_sha256 ausente/inválido) ou kind inválido falha fechado
+    with pytest.raises(ExperimentContractError) as exc_unfrozen:
+        validate_pretraining_data_contract(_build_pretraining_contract(frozen_sha256=""))
+    assert exc_unfrozen.value.reason == "invalid_frozen_sha256"
+
+    with pytest.raises(ExperimentContractError) as exc_kind:
+        validate_pretraining_data_contract(_build_pretraining_contract(tokenizer_kind="wordpiece"))
+    assert exc_kind.value.reason == "unsupported_tokenizer_kind"
+
+    # 8. Contrato válido integra no experiment_hash() e qualquer mutação de 1 byte altera o digest
+    valid_contract = _build_pretraining_contract()
+    pretrain_manifest = replace(
+        base_manifest,
+        is_pretraining=True,
+        pretraining_data_contract=valid_contract,
+    )
+    assert isinstance(pretrain_manifest, ExperimentContract)
+    base_hash = pretrain_manifest.experiment_hash()
+    base_dep_root = pretrain_manifest.dependency_graph().root_digest()
+    assert base_hash == pretrain_manifest.artifact_digest()
+    assert base_hash != base_manifest.experiment_hash()
+
+    # Mutação de 1 caractere no SHA-256 de shard altera o hash deterministicamente
+    mutated_shard_hash = "0" + HEX_A[1:]
+    shard_mutated_contract = replace(
+        valid_contract,
+        shards=(
+            replace(valid_contract.shards[0], sha256=mutated_shard_hash),
+            valid_contract.shards[1],
+        ),
+    )
+    shard_mutated_manifest = replace(
+        pretrain_manifest, pretraining_data_contract=shard_mutated_contract
+    )
+    assert shard_mutated_manifest.experiment_hash() != base_hash
+    assert shard_mutated_manifest.dependency_graph().root_digest() != base_dep_root
+
+    # Mutação de 1 caractere no frozen_sha256 do tokenizer altera o hash deterministicamente
+    mutated_tok_hash = "0" + HEX_1[1:]
+    tok_mutated_contract = replace(
+        valid_contract,
+        tokenizer=replace(valid_contract.tokenizer, frozen_sha256=mutated_tok_hash),
+    )
+    tok_mutated_manifest = replace(
+        pretrain_manifest, pretraining_data_contract=tok_mutated_contract
+    )
+    assert tok_mutated_manifest.experiment_hash() != base_hash
+    assert tok_mutated_manifest.dependency_graph().root_digest() != base_dep_root
+
+    # Mutação na fertilidade pt-BR altera o hash deterministicamente
+    fert_mutated_contract = replace(
+        valid_contract,
+        tokenizer=replace(valid_contract.tokenizer, pt_br_fertility=1.39),
+    )
+    fert_mutated_manifest = replace(
+        pretrain_manifest, pretraining_data_contract=fert_mutated_contract
+    )
+    assert fert_mutated_manifest.experiment_hash() != base_hash
+    assert fert_mutated_manifest.dependency_graph().root_digest() != base_dep_root
+
+
+def test_pretraining_contract_enforces_vocab_band_by_scale_and_ptbr_code_coverage() -> None:
+    """Impõe faixas de vocabulário por escala (<1B e 1B-70B+), cobertura pt-BR/code e fertilidade pt-BR."""
+    # 1. Modelos < 1B: 32_000 <= vocab_size <= 64_000
+    validate_pretraining_data_contract(
+        _build_pretraining_contract(model_scale_billions=0.5, vocab_size=32_000)
+    )
+    validate_pretraining_data_contract(
+        _build_pretraining_contract(model_scale_billions=0.8, vocab_size=64_000)
+    )
+    for bad_sub1b_vocab in (31_999, 64_001, 128_000):
+        with pytest.raises(ExperimentContractError) as exc_sub1b:
+            validate_pretraining_data_contract(
+                _build_pretraining_contract(model_scale_billions=0.5, vocab_size=bad_sub1b_vocab)
+            )
+        assert exc_sub1b.value.reason == "vocab_size_out_of_scale_band"
+
+    # 2. Modelos 1B-70B+: 64_000 <= vocab_size <= 128_000
+    validate_pretraining_data_contract(
+        _build_pretraining_contract(model_scale_billions=1.0, vocab_size=64_000)
+    )
+    validate_pretraining_data_contract(
+        _build_pretraining_contract(model_scale_billions=70.0, vocab_size=128_000)
+    )
+    for bad_1b_plus_vocab in (32_000, 63_999, 128_001):
+        with pytest.raises(ExperimentContractError) as exc_1b:
+            validate_pretraining_data_contract(
+                _build_pretraining_contract(model_scale_billions=7.0, vocab_size=bad_1b_plus_vocab)
+            )
+        assert exc_1b.value.reason == "vocab_size_out_of_scale_band"
+
+    # 3. Cobertura obrigatória de pt-BR e code
+    with pytest.raises(ExperimentContractError) as exc_no_ptbr:
+        validate_pretraining_data_contract(
+            _build_pretraining_contract(supported_domains=("en", "code"))
+        )
+    assert exc_no_ptbr.value.reason == "missing_required_tokenizer_domain"
+
+    with pytest.raises(ExperimentContractError) as exc_no_code:
+        validate_pretraining_data_contract(
+            _build_pretraining_contract(supported_domains=("pt-BR", "en"))
+        )
+    assert exc_no_code.value.reason == "missing_required_tokenizer_domain"
+
+    # 4. Fertilidade pt-BR: obrigatória, finita, > 0 e <= max_pt_br_fertility
+    for bad_fertility in (0.0, -1.2, float("nan"), float("inf")):
+        with pytest.raises(ExperimentContractError) as exc_bad_fert:
+            validate_pretraining_data_contract(
+                _build_pretraining_contract(pt_br_fertility=bad_fertility)
+            )
+        assert exc_bad_fert.value.reason == "invalid_pt_br_fertility"
+
+    with pytest.raises(ExperimentContractError) as exc_high_fert:
+        validate_pretraining_data_contract(
+            _build_pretraining_contract(pt_br_fertility=2.35, max_pt_br_fertility=2.0)
+        )
+    assert exc_high_fert.value.reason == "pt_br_fertility_exceeded"
+
+    # No limite exato do teto configurável é aceito
+    validate_pretraining_data_contract(
+        _build_pretraining_contract(pt_br_fertility=1.75, max_pt_br_fertility=1.75)
+    )

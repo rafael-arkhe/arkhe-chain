@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -266,6 +268,40 @@ def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
     return int(value)
 
 
+def _require_strict_pos_int(value: Any, field_name: str, *, min_value: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise ExperimentContractError(
+            f"Campo inteiro '{field_name}' deve ser >= {min_value}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
+def _normalize_contamination_tokens(text: Any, field_name: str) -> list[str]:
+    if not isinstance(text, str):
+        raise ExperimentContractError(
+            f"Texto de '{field_name}' deve ser string válida.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    normalized = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf").lower()
+    return re.findall(r"[0-9a-zà-öø-ÿ_]+", cleaned)
+
+
+def _extract_token_ngrams(tokens: Sequence[str], ngram_size: int) -> set[tuple[str, ...]]:
+    if len(tokens) < ngram_size:
+        return set()
+    return {tuple(tokens[i : i + ngram_size]) for i in range(len(tokens) - ngram_size + 1)}
+
+
+def _suite_matches_family(suite_name: str, family: str) -> bool:
+    return (
+        re.search(rf"(^|[^a-z0-9]){re.escape(family)}([^a-z0-9]|$)", suite_name.lower()) is not None
+    )
+
+
 def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
     if not isinstance(metrics, Mapping) or not metrics:
         raise EvidenceVerificationError(
@@ -381,7 +417,11 @@ class ShardManifestEntry:
     token_count: int
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        return {
+            "sha256": _require_hex(self.sha256, 64, "shard_sha256"),
+            "shard_id": _require_non_empty_str(self.shard_id, "shard_id"),
+            "token_count": _require_strict_pos_int(self.token_count, "token_count", min_value=1),
+        }
 
 
 @dataclass(frozen=True)
@@ -393,7 +433,22 @@ class MinHashLshConfig:
     ngram_size: int
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        num_perm = _require_strict_pos_int(self.num_perm, "num_perm", min_value=1)
+        lsh_threshold = _require_finite_number(
+            self.lsh_threshold, "lsh_threshold", strictly_positive=True
+        )
+        if lsh_threshold >= 1.0:
+            raise ExperimentContractError(
+                f"lsh_threshold deve satisfazer 0 < lsh_threshold < 1: {self.lsh_threshold!r}",
+                reason="invalid_lsh_threshold",
+                invariant="F0-I03",
+            )
+        ngram_size = _require_strict_pos_int(self.ngram_size, "minhash_ngram_size", min_value=3)
+        return {
+            "lsh_threshold": round(lsh_threshold, 6),
+            "ngram_size": ngram_size,
+            "num_perm": num_perm,
+        }
 
 
 @dataclass(frozen=True)
@@ -408,7 +463,87 @@ class ContaminationFilterSpec:
     max_overlap_ratio: float = 0.0
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        if isinstance(self.eval_sets_excluded, (str, bytes)) or not isinstance(
+            self.eval_sets_excluded, Sequence
+        ):
+            raise ExperimentContractError(
+                "eval_sets_excluded deve ser sequência não vazia de identificadores de suítes.",
+                reason="invalid_eval_sets_excluded",
+                invariant="F0-I03",
+            )
+        if not self.eval_sets_excluded:
+            raise ExperimentContractError(
+                "eval_sets_excluded não pode ser vazio; exclua explicitamente suítes F2 e F6.",
+                reason="empty_eval_sets_excluded",
+                invariant="F0-I03",
+            )
+        normalized_suites: list[str] = []
+        seen_suites: set[str] = set()
+        for raw_suite in self.eval_sets_excluded:
+            suite = _require_non_empty_str(raw_suite, "eval_set_excluded")
+            key = suite.lower()
+            if key in seen_suites:
+                raise ExperimentContractError(
+                    f"Suíte duplicada em eval_sets_excluded: {suite!r}",
+                    reason="duplicate_eval_set_excluded",
+                    invariant="F0-I03",
+                )
+            seen_suites.add(key)
+            normalized_suites.append(suite)
+
+        for family in REQUIRED_CONTAMINATION_EVAL_FAMILIES:
+            if not any(_suite_matches_family(suite, family) for suite in normalized_suites):
+                raise ExperimentContractError(
+                    f"eval_sets_excluded deve cobrir explicitamente suítes da família {family.upper()}.",
+                    reason=f"missing_{family}_eval_suite_exclusion",
+                    invariant="F0-I03",
+                )
+
+        ngram_size = _require_strict_pos_int(
+            self.ngram_size, "contamination_ngram_size", min_value=3
+        )
+        blocked_index_sha256 = _require_hex(
+            self.blocked_ngrams_index_sha256, 64, "blocked_ngrams_index_sha256"
+        )
+        detected_overlap_count = _require_strict_non_neg_int(
+            self.detected_overlap_count, "detected_overlap_count"
+        )
+        max_overlap_ratio = _require_finite_number(
+            self.max_overlap_ratio, "max_overlap_ratio", min_value=0.0
+        )
+        if max_overlap_ratio > 1.0:
+            raise ExperimentContractError(
+                f"max_overlap_ratio deve estar no intervalo [0, 1]: {self.max_overlap_ratio!r}",
+                reason="invalid_max_overlap_ratio",
+                invariant="F0-I03",
+            )
+        observed_overlap_ratio = _require_finite_number(
+            self.observed_overlap_ratio, "observed_overlap_ratio", min_value=0.0
+        )
+        if observed_overlap_ratio > 1.0:
+            raise ExperimentContractError(
+                f"observed_overlap_ratio deve estar no intervalo [0, 1]: {self.observed_overlap_ratio!r}",
+                reason="invalid_observed_overlap_ratio",
+                invariant="F0-I03",
+            )
+        if detected_overlap_count > 0 or observed_overlap_ratio > max_overlap_ratio:
+            raise ExperimentContractError(
+                "Contaminação detectada contra suítes de avaliação F2/F6 "
+                f"(overlap_count={detected_overlap_count}, "
+                f"observed_ratio={observed_overlap_ratio:.6f}, "
+                f"max_ratio={max_overlap_ratio:.6f}).",
+                reason="pretraining_eval_contamination_detected",
+                invariant="F0-I03",
+            )
+
+        return {
+            "blocked_ngrams_index_sha256": blocked_index_sha256,
+            "detected_overlap_count": detected_overlap_count,
+            "eval_sets_excluded": sorted(normalized_suites),
+            "max_overlap_ratio": round(max_overlap_ratio, 6),
+            "ngram_size": ngram_size,
+            "observed_overlap_ratio": round(observed_overlap_ratio, 6),
+        }
 
 
 @dataclass(frozen=True)
@@ -423,7 +558,58 @@ class FrozenBpeTokenizerSpec:
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        kind = _require_non_empty_str(self.kind, "tokenizer_kind")
+        if kind != REQUIRED_TOKENIZER_KIND:
+            raise ExperimentContractError(
+                f"Tokenizer deve usar kind={REQUIRED_TOKENIZER_KIND!r}, recebido {kind!r}.",
+                reason="unsupported_tokenizer_kind",
+                invariant="F0-I03",
+            )
+        vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
+        frozen_sha256 = _require_hex(self.frozen_sha256, 64, "frozen_sha256")
+        if isinstance(self.supported_domains, (str, bytes)) or not isinstance(
+            self.supported_domains, Sequence
+        ):
+            raise ExperimentContractError(
+                "supported_domains deve ser sequência não vazia de domínios suportados.",
+                reason="invalid_supported_domains",
+                invariant="F0-I03",
+            )
+        normalized_domains = sorted(
+            {
+                _require_non_empty_str(domain, "supported_domain").lower()
+                for domain in self.supported_domains
+            }
+        )
+        missing_domains = sorted(REQUIRED_TOKENIZER_DOMAINS - set(normalized_domains))
+        if missing_domains:
+            raise ExperimentContractError(
+                "Tokenizer congelado deve declarar suporte obrigatório a 'pt-BR' e 'code'; "
+                f"ausentes: {', '.join(missing_domains)}.",
+                reason="missing_required_tokenizer_domain",
+                invariant="F0-I03",
+            )
+        max_fertility = _require_finite_number(
+            self.max_pt_br_fertility, "max_pt_br_fertility", strictly_positive=True
+        )
+        fertility = _require_finite_number(
+            self.pt_br_fertility, "pt_br_fertility", strictly_positive=True
+        )
+        if fertility > max_fertility:
+            raise ExperimentContractError(
+                f"Fertilidade pt-BR ({fertility:.6f}) excede o teto máximo permitido "
+                f"({max_fertility:.6f}).",
+                reason="pt_br_fertility_exceeded",
+                invariant="F0-I03",
+            )
+        return {
+            "frozen_sha256": frozen_sha256,
+            "kind": kind,
+            "max_pt_br_fertility": round(max_fertility, 6),
+            "pt_br_fertility": round(fertility, 6),
+            "supported_domains": normalized_domains,
+            "vocab_size": vocab_size,
+        }
 
 
 @dataclass(frozen=True)
@@ -437,10 +623,99 @@ class PretrainingDataTokenizerContract:
     tokenizer: FrozenBpeTokenizerSpec
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        model_scale = _require_finite_number(
+            self.model_scale_billions, "model_scale_billions", strictly_positive=True
+        )
+        if isinstance(self.shards, (str, bytes)) or not isinstance(self.shards, Sequence):
+            raise ExperimentContractError(
+                "shards deve ser sequência não vazia de ShardManifestEntry.",
+                reason="invalid_shards",
+                invariant="F0-I03",
+            )
+        if not self.shards:
+            raise ExperimentContractError(
+                "Manifesto de pré-treino exige ao menos um shard SHA-256 válido.",
+                reason="empty_shards",
+                invariant="F0-I03",
+            )
+
+        canonical_shards: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_hashes: set[str] = set()
+        total_tokens = 0
+        for entry in self.shards:
+            if not isinstance(entry, ShardManifestEntry):
+                raise ExperimentContractError(
+                    "Cada shard deve ser instância válida de ShardManifestEntry.",
+                    reason="invalid_shard_entry",
+                    invariant="F0-I03",
+                )
+            shard_dict = entry.to_canonical_dict()
+            if shard_dict["shard_id"] in seen_ids:
+                raise ExperimentContractError(
+                    f"shard_id duplicado no manifesto de pré-treino: {shard_dict['shard_id']!r}",
+                    reason="duplicate_shard_id",
+                    invariant="F0-I03",
+                )
+            if shard_dict["sha256"] in seen_hashes:
+                raise ExperimentContractError(
+                    f"SHA-256 de shard duplicado no manifesto de pré-treino: {shard_dict['sha256']}",
+                    reason="duplicate_shard_sha256",
+                    invariant="F0-I03",
+                )
+            seen_ids.add(shard_dict["shard_id"])
+            seen_hashes.add(shard_dict["sha256"])
+            total_tokens += shard_dict["token_count"]
+            canonical_shards.append(shard_dict)
+        canonical_shards.sort(key=lambda item: item["shard_id"])
+
+        if not isinstance(self.minhash_lsh, MinHashLshConfig):
+            raise ExperimentContractError(
+                "PretrainingDataTokenizerContract exige MinHashLshConfig explícito.",
+                reason="missing_minhash_lsh_config",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.contamination_filter, ContaminationFilterSpec):
+            raise ExperimentContractError(
+                "PretrainingDataTokenizerContract exige ContaminationFilterSpec explícito.",
+                reason="missing_contamination_filter",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.tokenizer, FrozenBpeTokenizerSpec):
+            raise ExperimentContractError(
+                "PretrainingDataTokenizerContract exige FrozenBpeTokenizerSpec explícito.",
+                reason="missing_frozen_tokenizer_spec",
+                invariant="F0-I03",
+            )
+
+        minhash_dict = self.minhash_lsh.to_canonical_dict()
+        contamination_dict = self.contamination_filter.to_canonical_dict()
+        tokenizer_dict = self.tokenizer.to_canonical_dict()
+
+        min_vocab, max_vocab = (
+            PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
+        )
+        vocab_size = tokenizer_dict["vocab_size"]
+        if not (min_vocab <= vocab_size <= max_vocab):
+            scale_band = "<1B" if model_scale < 1.0 else "1B-70B+"
+            raise ExperimentContractError(
+                f"vocab_size ({vocab_size}) fora da faixa obrigatória [{min_vocab}, {max_vocab}] "
+                f"para escala {scale_band} ({model_scale}B).",
+                reason="vocab_size_out_of_scale_band",
+                invariant="F0-I03",
+            )
+
+        return {
+            "contamination_filter": contamination_dict,
+            "minhash_lsh": minhash_dict,
+            "model_scale_billions": round(model_scale, 6),
+            "shards": canonical_shards,
+            "tokenizer": tokenizer_dict,
+            "total_token_count": total_tokens,
+        }
 
     def canonical_digest(self) -> str:
-        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 def validate_pretraining_data_contract(
@@ -450,7 +725,87 @@ def validate_pretraining_data_contract(
     eval_texts_by_suite: Mapping[str, Sequence[str]] | None = None,
 ) -> None:
     """Valida fail-closed o subcontrato de dados de pré-treino e tokenizer BPE congelado."""
-    raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+    if not isinstance(contract, PretrainingDataTokenizerContract):
+        raise ExperimentContractError(
+            "Contrato de pré-treino deve ser instância válida de PretrainingDataTokenizerContract.",
+            reason="invalid_pretraining_data_contract",
+            invariant="F0-I03",
+        )
+    canonical = contract.to_canonical_dict()
+
+    if eval_texts_by_suite is None:
+        return
+    if not isinstance(eval_texts_by_suite, Mapping):
+        raise ExperimentContractError(
+            "eval_texts_by_suite deve ser um mapeamento de suíte para textos de avaliação.",
+            reason="invalid_eval_texts_by_suite",
+            invariant="F0-I03",
+        )
+    if isinstance(pretraining_texts, (str, bytes)) or not isinstance(pretraining_texts, Sequence):
+        raise ExperimentContractError(
+            "pretraining_texts deve ser sequência de textos de pré-treino.",
+            reason="invalid_pretraining_texts",
+            invariant="F0-I03",
+        )
+
+    contamination_cfg = canonical["contamination_filter"]
+    excluded_suites = {suite.lower() for suite in contamination_cfg["eval_sets_excluded"]}
+    ngram_size = int(contamination_cfg["ngram_size"])
+    max_overlap_ratio = float(contamination_cfg["max_overlap_ratio"])
+
+    train_ngrams: set[tuple[str, ...]] = set()
+    train_short_texts: set[str] = set()
+    for text in pretraining_texts:
+        tokens = _normalize_contamination_tokens(text, "pretraining_text")
+        if tokens:
+            train_short_texts.add(" ".join(tokens))
+            train_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
+
+    for suite_name, eval_texts in eval_texts_by_suite.items():
+        clean_suite = _require_non_empty_str(suite_name, "eval_suite_name")
+        if clean_suite.lower() not in excluded_suites:
+            raise ExperimentContractError(
+                f"Suíte de avaliação {clean_suite!r} não está coberta em eval_sets_excluded.",
+                reason="uncovered_eval_suite",
+                invariant="F0-I03",
+            )
+        if isinstance(eval_texts, (str, bytes)) or not isinstance(eval_texts, Sequence):
+            raise ExperimentContractError(
+                f"Textos da suíte {clean_suite!r} devem ser sequência de strings.",
+                reason="invalid_eval_suite_texts",
+                invariant="F0-I03",
+            )
+
+        eval_ngrams: set[tuple[str, ...]] = set()
+        short_overlap_hits = 0
+        for eval_text in eval_texts:
+            tokens = _normalize_contamination_tokens(eval_text, f"eval_text[{clean_suite}]")
+            if not tokens:
+                continue
+            if len(tokens) < ngram_size:
+                if " ".join(tokens) in train_short_texts:
+                    short_overlap_hits += 1
+            else:
+                eval_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
+
+        if short_overlap_hits > 0:
+            raise ExperimentContractError(
+                f"Contaminação exata detectada contra a suíte {clean_suite!r} "
+                f"({short_overlap_hits} amostras sobrepostas).",
+                reason="pretraining_eval_contamination_detected",
+                invariant="F0-I03",
+            )
+        if eval_ngrams:
+            shared_ngrams = train_ngrams & eval_ngrams
+            overlap_ratio = len(shared_ngrams) / len(eval_ngrams)
+            if (max_overlap_ratio == 0.0 and shared_ngrams) or overlap_ratio > max_overlap_ratio:
+                raise ExperimentContractError(
+                    f"Contaminação de {ngram_size}-gramas detectada contra a suíte "
+                    f"{clean_suite!r} (shared={len(shared_ngrams)}, "
+                    f"ratio={overlap_ratio:.6f}, max={max_overlap_ratio:.6f}).",
+                    reason="pretraining_eval_contamination_detected",
+                    invariant="F0-I03",
+                )
 
 
 @dataclass(frozen=True)
@@ -662,6 +1017,12 @@ class ExperimentManifest:
                 reason="unsupported_schema_version",
                 invariant="F0-I03",
             )
+        if not isinstance(self.is_pretraining, bool):
+            raise ExperimentContractError(
+                f"is_pretraining deve ser booleano explícito: {self.is_pretraining!r}",
+                reason="invalid_is_pretraining",
+                invariant="F0-I03",
+            )
         _require_non_empty_str(self.experiment_id, "experiment_id")
         _require_strict_non_neg_int(self.created_at, "created_at")
         self.model.to_canonical_dict()
@@ -671,14 +1032,32 @@ class ExperimentManifest:
         self.environment.to_canonical_dict()
         self.criteria.to_canonical_dict()
         assert_independent_evaluator(self.executor, self.evaluator)
+        if self.is_pretraining and self.pretraining_data_contract is None:
+            raise ExperimentContractError(
+                "Experimento de pré-treino exige PretrainingDataTokenizerContract explícito.",
+                reason="missing_pretraining_data_contract",
+                invariant="F0-I03",
+            )
+        if self.pretraining_data_contract is not None:
+            validate_pretraining_data_contract(self.pretraining_data_contract)
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
+        dataset_seed_digest = self.dataset.combined_digest()
+        if self.pretraining_data_contract is not None:
+            dataset_seed_digest = _sha256_canonical(
+                {
+                    "dataset_seed_digest": dataset_seed_digest,
+                    "pretraining_data_contract_digest": (
+                        self.pretraining_data_contract.canonical_digest()
+                    ),
+                }
+            )
         return DependencyGraph(
             model_digest=self.model.model_digest,
             code_digest=self.code.code_digest,
             prompt_config_digest=self.prompt_config.combined_digest(),
-            dataset_seed_digest=self.dataset.combined_digest(),
+            dataset_seed_digest=dataset_seed_digest,
             environment_digest=self.environment.combined_digest(),
             evaluator_digest=self.evaluator.identity_digest(),
         )
@@ -686,7 +1065,7 @@ class ExperimentManifest:
     def to_canonical_dict(self) -> dict[str, Any]:
         self.validate()
         dep_graph = self.dependency_graph()
-        return {
+        canonical: dict[str, Any] = {
             "code": self.code.to_canonical_dict(),
             "created_at": int(self.created_at),
             "criteria": self.criteria.to_canonical_dict(),
@@ -701,13 +1080,22 @@ class ExperimentManifest:
             "prompt_config": self.prompt_config.to_canonical_dict(),
             "schema_version": self.schema_version,
         }
+        if self.pretraining_data_contract is not None:
+            canonical["is_pretraining"] = self.is_pretraining
+            canonical["pretraining_data_contract"] = (
+                self.pretraining_data_contract.to_canonical_dict()
+            )
+            canonical["pretraining_data_contract_digest"] = (
+                self.pretraining_data_contract.canonical_digest()
+            )
+        return canonical
 
     def artifact_digest(self) -> str:
         return _sha256_canonical(self.to_canonical_dict())
 
     def experiment_hash(self) -> str:
         """Retorna o digest canônico SHA-256 do contrato F1 de experimento."""
-        raise NotImplementedError("Implementação pendente do digest experiment_hash().")
+        return self.artifact_digest()
 
 
 ExperimentContract = ExperimentManifest
