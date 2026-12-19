@@ -288,6 +288,9 @@ pub fn compute_acal_inference_root(
             hasher.update(&(attestation_digest.len() as u32).to_be_bytes());
             hasher.update(attestation_digest.as_bytes());
         }
+        AcalProvenance::RuntimeHttpObserved => {
+            hasher.update(&[3u8]);
+        }
     }
 
     hasher.update(&binding.mmr_leaf_hash);

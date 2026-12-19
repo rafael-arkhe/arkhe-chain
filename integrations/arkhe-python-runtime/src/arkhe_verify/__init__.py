@@ -2,14 +2,93 @@
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Mapping
+from typing import Any
+
 from arkhe_attestation.gate import AuthorizationRejected, SignedAttestationGate
 from arkhe_native import AKG_MMR_V2_PROFILE_ID, verify_mmr_v2_inclusion
 
 from .perception import FusedPerceptionSnapshot, ObstacleDetection
 
+FORBIDDEN_PRODUCER_MODULE_PREFIXES: tuple[str, ...] = (
+    "arkhe_runtime",
+    "arkhe",
+    "agi_n1_copilot",
+)
+ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset({"agi_core", "agi_core.receipt_kernel"})
+OBSERVATIONAL_TELEMETRY_KINDS: frozenset[str] = frozenset(
+    {
+        "telemetry",
+        "observational_telemetry",
+        "observational",
+        "metrics",
+        "metric",
+        "trace",
+        "log",
+        "logs",
+        "self_report",
+        "unattested_telemetry",
+    }
+)
+ERR_TCB_ISOLATION_VIOLATION: str = "TCB_ISOLATION_VIOLATION"
+ERR_TELEMETRY_AS_PROOF_REJECTED: str = "TELEMETRY_AS_PROOF_REJECTED"
+_TELEMETRY_KIND_KEYS: tuple[str, ...] = (
+    "evidence_kind",
+    "record_kind",
+    "payload_kind",
+    "kind",
+    "source",
+    "attestation_kind",
+    "proof_kind",
+)
+
 
 class VerificationError(ValueError):
     """Erro determinístico levantado na validação de provas MMR."""
+
+
+def assert_verifier_tcb_isolated(loaded_modules: Mapping[str, Any] | None = None) -> None:
+    """Impõe fail-closed o isolamento de TCB contra módulos do runtime produtor."""
+    modules = sys.modules if loaded_modules is None else loaded_modules
+    leaked: list[str] = []
+    for mod in sorted(modules.keys()):
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in FORBIDDEN_PRODUCER_MODULE_PREFIXES
+        ):
+            leaked.append(mod)
+            continue
+        if (mod == "agi_core" or mod.startswith("agi_core.")) and (
+            mod not in ALLOWED_AGI_CORE_MODULES
+        ):
+            leaked.append(mod)
+    if leaked:
+        raise AssertionError(
+            f"[{ERR_TCB_ISOLATION_VIOLATION}] Violação de fronteira TCB em arkhe_verify: {leaked}"
+        )
+
+
+def reject_observational_telemetry_payload(payload: Mapping[str, Any]) -> None:
+    """Rejeita fail-closed payloads de telemetria observacional tentando se passar por prova."""
+    if not isinstance(payload, Mapping):
+        raise VerificationError(f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] payload inválido")
+    if payload.get("telemetry_only") is True or payload.get("observational_only") is True:
+        raise VerificationError(
+            f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] telemetria observacional não é prova válida"
+        )
+    for key in _TELEMETRY_KIND_KEYS:
+        raw_val = payload.get(key)
+        if isinstance(raw_val, str) and raw_val.strip().lower() in OBSERVATIONAL_TELEMETRY_KINDS:
+            raise VerificationError(
+                f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] campo {key}={raw_val!r} indica telemetria observacional"
+            )
+    for label_key in ("epistemic_label", "tau_label", "epistemic_status"):
+        raw_label = payload.get(label_key)
+        if isinstance(raw_label, str) and raw_label.strip().upper() in {"CONFIRMADO", "CONFIRMED"}:
+            raise VerificationError(
+                f"[{ERR_TELEMETRY_AS_PROOF_REJECTED}] rótulo CONFIRMADO sem prova criptográfica atestada"
+            )
 
 
 def _normalize_hash_hex(item: object) -> str:
@@ -34,6 +113,7 @@ class MmrVerifier:
         pass
 
     def verify(self, leaf: bytes, proof: dict, trusted_root: bytes) -> bool:
+        assert_verifier_tcb_isolated()
         if not isinstance(leaf, (bytes, bytearray)):
             raise VerificationError("leaf must be bytes")
         if len(leaf) > 65536:
@@ -42,6 +122,7 @@ class MmrVerifier:
             raise VerificationError("trusted_root must contain 32 bytes")
         if not isinstance(proof, dict):
             raise VerificationError("proof must be an AKG-MMR-v2 InclusionProof object")
+        reject_observational_telemetry_payload(proof)
         expected_keys = {"profile", "leaf_index", "total_leaves", "hashes", "directions"}
         if set(proof.keys()) != expected_keys:
             raise VerificationError("proof must contain exact AKG-MMR-v2 InclusionProof fields")
@@ -79,10 +160,17 @@ class MmrVerifier:
 
 
 __all__ = [
+    "ALLOWED_AGI_CORE_MODULES",
+    "ERR_TCB_ISOLATION_VIOLATION",
+    "ERR_TELEMETRY_AS_PROOF_REJECTED",
+    "FORBIDDEN_PRODUCER_MODULE_PREFIXES",
+    "OBSERVATIONAL_TELEMETRY_KINDS",
     "MmrVerifier",
     "VerificationError",
     "SignedAttestationGate",
     "AuthorizationRejected",
     "FusedPerceptionSnapshot",
     "ObstacleDetection",
+    "assert_verifier_tcb_isolated",
+    "reject_observational_telemetry_payload",
 ]
