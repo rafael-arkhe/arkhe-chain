@@ -354,6 +354,7 @@ contract AegisPolicyRegistry {
         });
 
         emit PolicyRegistered(policyId, version, modelId, riskLevel, actionScope, expiresAt, metadataHash, msg.sender);
+        _advancePolicyEpoch(policyId);
     }
 
     /// @notice Revoga uma versão de política sem alterar o registro histórico imutável.
@@ -366,6 +367,7 @@ contract AegisPolicyRegistry {
         }
         _revoked[policyId][version] = true;
         emit PolicyRevoked(policyId, version, reasonCode, msg.sender);
+        _advancePolicyEpoch(policyId);
     }
 
     /// @notice Registra uma afirmação tipada imutável vinculada a uma versão de política AEGIS.
@@ -471,6 +473,14 @@ contract AegisPolicyRegistry {
             revert StalePolicyEpoch(expectedPolicyEpoch, currentEpoch);
         }
         return _isPolicyVersionActive(policyId, version);
+    }
+
+    /// @dev Incrementa atomicamente o contador monotônico `policyEpoch` e registra a transição da política.
+    function _advancePolicyEpoch(bytes32 policyId) internal returns (uint64 newEpoch) {
+        newEpoch = policyEpoch + 1;
+        policyEpoch = newEpoch;
+        policyEpochById[policyId] = newEpoch;
+        emit PolicyEpochAdvanced(policyId, newEpoch, block.chainid);
     }
 
     /// @dev Avalia internamente a vigência de uma versão específica de política.
