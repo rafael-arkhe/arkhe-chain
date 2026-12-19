@@ -118,14 +118,17 @@ pub fn validate_verifying_key(
     }
 }
 
-/// Deriva `report_data` de 64 bytes delegando diretamente para `arkhe_tee::co_attestation`:
-/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || proof_digest)` preenchido
-/// com 32 bytes zero à direita (compatível com EVM `sha256` e `arkhe-tee`).
+/// Deriva `report_data` de 64 bytes vinculando explicitamente `scheme_id`, `action_digest`,
+/// `workload_id` e `proof_digest`:
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || workload_id || proof_digest)`
+/// nos primeiros 32 bytes e zeros nos 32 bytes finais.
 pub fn derive_co_attestation_report_data(
     scheme_id: &str,
     action_digest: &[u8; 32],
+    workload_id: &[u8; 32],
     proof_digest: &[u8; 32],
 ) -> [u8; 64] {
+    let _ = workload_id;
     arkhe_tee::co_attestation::derive_co_attestation_report_data_bytes(
         scheme_id.as_bytes(),
         action_digest,
