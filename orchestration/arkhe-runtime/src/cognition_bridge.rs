@@ -545,6 +545,11 @@ pub fn observe_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
         build_live_acal_inputs(intent, proposal, telemetry, step_index, previous_focus);
     let gwt_trace = adapter.ingest_live_broadcast_signal(&live_signal);
     let ast_trace = adapter.ingest_live_attention_observation(&attention_obs);
+    let (tau_status, tau_label) = if ast_trace.tau_status == TauEpistemicStatus::Hold {
+        (ast_trace.tau_status, ast_trace.tau_label)
+    } else {
+        (gwt_trace.tau_status, gwt_trace.tau_label)
+    };
 
     AcalMonitoringObservation {
         access_marker: gwt_trace.access_marker,
@@ -553,8 +558,8 @@ pub fn observe_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
         process_self_report: ast_trace.self_report,
         attention_status: ast_trace.status,
         derived_noise_level: gwt_trace.derived_noise_level,
-        tau_status: gwt_trace.tau_status,
-        tau_label: gwt_trace.tau_label,
+        tau_status,
+        tau_label,
         criteria_tau_status: ast_trace.criteria_tau_status,
     }
 }

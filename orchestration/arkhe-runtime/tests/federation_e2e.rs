@@ -3845,6 +3845,16 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
             self.inner.ingest_acal_telemetry(telemetry)
         }
 
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: arkhe_core::Digest32,
+            confidence_bps: Option<u16>,
+        ) -> arkhe_runtime::acal_monitor::AcalRouteObservation {
+            self.inner
+                .observe_cognitive_route_step(route, record_digest, confidence_bps)
+        }
+
         fn snapshot(&self) -> AcalMonitorSnapshot {
             let mut snap = self.inner.snapshot();
             snap.last_tau_label = self.tau_label.lock().unwrap().clone();

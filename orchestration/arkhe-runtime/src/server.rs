@@ -2,12 +2,15 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
+#[cfg(feature = "cognition-full")]
+use crate::acal_monitor::AcalMonitor;
 use crate::{
     acal_monitor::{
         record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
         AcalMonitorService, AcalMonitorSnapshot,
     },
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
+    effect_ledger::{validate_effect_transition, EffectLedgerState},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
     http_error::{resolve_locale, HttpApiError},
@@ -235,6 +238,11 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
         match executor.probe_status(caller, operation_id, binding).await {
             None => {
                 let reason = "executor lacks idempotent status probe".to_string();
+                validate_effect_transition(
+                    EffectLedgerState::Execute,
+                    EffectLedgerState::ReconciliationRequired,
+                )
+                .map_err(|e| e.to_string())?;
                 journal
                     .escalate_manual_reconciliation(
                         caller,
@@ -247,6 +255,8 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
                 return Ok(ReconciliationOutcome::EscalatedToManual { reason });
             }
             Some(Ok(UpstreamStatus::Completed(receipt))) => {
+                validate_effect_transition(EffectLedgerState::Execute, EffectLedgerState::Commit)
+                    .map_err(|e| e.to_string())?;
                 journal
                     .complete_reconciled(caller, operation_id, binding, expected_fence, &receipt)
                     .await?;
@@ -264,6 +274,11 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
             }
         }
     }
+    validate_effect_transition(
+        EffectLedgerState::Execute,
+        EffectLedgerState::ReconciliationRequired,
+    )
+    .map_err(|e| e.to_string())?;
     journal
         .escalate_manual_reconciliation(caller, operation_id, binding, expected_fence, &last_reason)
         .await?;
@@ -323,65 +338,90 @@ where
             match slot {
                 Some(PgDispatchSlot {
                     status,
-                    receipt: Some(receipt),
-                    ..
-                }) if status == "COMPLETED" => Ok(receipt),
-                Some(PgDispatchSlot {
-                    status,
+                    fence,
+                    receipt,
                     reconciliation_reason,
                     ..
-                }) if status == "RECONCILIATION_REQUIRED" => Err(HttpApiError::new(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                )
-                .with_field(
-                    "reconciliation_status",
-                    Value::String("RECONCILIATION_REQUIRED".into()),
-                )
-                .with_field(
-                    "reconciliation_reason",
-                    Value::String(
-                        reconciliation_reason
-                            .unwrap_or_else(|| "manual reconciliation required".into()),
-                    ),
-                )),
-                Some(PgDispatchSlot { status, fence, .. }) if status == "UNCERTAIN" => {
-                    match reconcile_uncertain_dispatch(
-                        journal,
-                        executor,
-                        &intent.requested_by,
-                        op_id,
-                        binding,
-                        fence,
-                        max_probes,
-                    )
-                    .await
+                }) => {
+                    match EffectLedgerState::from_persisted_slot_status(&status, receipt.is_some())
                     {
-                        Ok(ReconciliationOutcome::Completed(receipt)) => Ok(receipt),
-                        Ok(ReconciliationOutcome::EscalatedToManual { reason }) => {
+                        Ok(EffectLedgerState::Commit) => match receipt {
+                            Some(receipt) => Ok(receipt),
+                            None => Err(HttpApiError::new(
+                                StatusCode::CONFLICT,
+                                locale,
+                                "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            )),
+                        },
+                        Ok(EffectLedgerState::ReconciliationRequired) => Err(HttpApiError::new(
+                            StatusCode::CONFLICT,
+                            locale,
+                            "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                        )
+                        .with_field(
+                            "reconciliation_status",
+                            Value::String(
+                                EffectLedgerState::ReconciliationRequired.as_str().into(),
+                            ),
+                        )
+                        .with_field(
+                            "reconciliation_reason",
+                            Value::String(
+                                reconciliation_reason
+                                    .unwrap_or_else(|| "manual reconciliation required".into()),
+                            ),
+                        )),
+                        Ok(EffectLedgerState::Execute) => {
+                            match reconcile_uncertain_dispatch(
+                                journal,
+                                executor,
+                                &intent.requested_by,
+                                op_id,
+                                binding,
+                                fence,
+                                max_probes,
+                            )
+                            .await
+                            {
+                                Ok(ReconciliationOutcome::Completed(receipt)) => Ok(receipt),
+                                Ok(ReconciliationOutcome::EscalatedToManual { reason }) => {
+                                    Err(HttpApiError::new(
+                                        StatusCode::CONFLICT,
+                                        locale,
+                                        "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                        "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                    )
+                                    .with_field(
+                                        "reconciliation_status",
+                                        Value::String(
+                                            EffectLedgerState::ReconciliationRequired
+                                                .as_str()
+                                                .into(),
+                                        ),
+                                    )
+                                    .with_field("reconciliation_reason", Value::String(reason)))
+                                }
+                                Err(_) => Err(HttpApiError::new(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    locale,
+                                    "DISPATCH_RECEIPT_COMMIT_FAILED",
+                                    "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+                                )),
+                            }
+                        }
+                        Ok(EffectLedgerState::Prepare | EffectLedgerState::Compensate) | Err(_) => {
                             Err(HttpApiError::new(
                                 StatusCode::CONFLICT,
                                 locale,
                                 "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
                                 "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                            )
-                            .with_field(
-                                "reconciliation_status",
-                                Value::String("RECONCILIATION_REQUIRED".into()),
-                            )
-                            .with_field("reconciliation_reason", Value::String(reason)))
+                            ))
                         }
-                        Err(_) => Err(HttpApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "DISPATCH_RECEIPT_COMMIT_FAILED",
-                            "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
-                        )),
                     }
                 }
-                _ => Err(HttpApiError::new(
+                None => Err(HttpApiError::new(
                     StatusCode::CONFLICT,
                     locale,
                     "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
@@ -632,6 +672,7 @@ impl LiveState {
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_state| {
             let store = Arc::clone(&self.store);
+            let acal_monitor: Arc<dyn AcalMonitor> = self.acal_monitor.clone();
             let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
                 DeterministicCognitiveOrchestrator::with_authorizer(
                     WeakLiveStateGate(weak_state.clone()),
@@ -639,7 +680,7 @@ impl LiveState {
                 )
                 .with_calibration_provider(calibration.clone())
                 .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone())
-                .with_acal_monitor(self.acal_monitor.clone()),
+                .with_acal_monitor(acal_monitor),
             );
             Self {
                 calibration: Some(calibration),
@@ -2657,10 +2698,15 @@ mod probe_tests {
                 _binding: Digest32,
             ) -> Result<Reservation, String> {
                 let slot = self.slot.lock().unwrap();
-                match (slot.status.as_str(), slot.receipt.clone()) {
-                    ("COMPLETED", Some(r)) => Ok(Reservation::Replay(r)),
-                    ("UNCERTAIN", None) => Ok(Reservation::Uncertain),
-                    ("RECONCILIATION_REQUIRED", None) => {
+                match EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                ) {
+                    Ok(EffectLedgerState::Commit) => Ok(Reservation::Replay(
+                        slot.receipt.clone().expect("Commit exige receipt"),
+                    )),
+                    Ok(EffectLedgerState::Execute) => Ok(Reservation::Uncertain),
+                    Ok(EffectLedgerState::ReconciliationRequired) => {
                         Err("dispatch requires manual reconciliation".into())
                     }
                     _ => Err("invalid state".into()),
@@ -2686,16 +2732,26 @@ mod probe_tests {
                 receipt: &[u8],
             ) -> Result<(), String> {
                 let mut slot = self.slot.lock().unwrap();
+                let current = EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                )
+                .map_err(|e| e.to_string())?;
                 if slot.caller != caller
                     || slot.operation_id != operation
                     || slot.binding_digest != binding
                     || slot.fence != expected_fence
-                    || slot.status != "UNCERTAIN"
+                    || current != EffectLedgerState::Execute
                 {
                     return Err("fence mismatch".into());
                 }
+                validate_effect_transition(current, EffectLedgerState::Commit)
+                    .map_err(|e| e.to_string())?;
                 slot.fence += 1;
-                slot.status = "COMPLETED".into();
+                slot.status = EffectLedgerState::Commit
+                    .to_pg_slot_status()
+                    .map_err(|e| e.to_string())?
+                    .into();
                 slot.receipt = Some(receipt.to_vec());
                 slot.reconciliation_reason = None;
                 Ok(())
@@ -2710,16 +2766,23 @@ mod probe_tests {
                 reason: &str,
             ) -> Result<(), String> {
                 let mut slot = self.slot.lock().unwrap();
+                let current = EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                )
+                .map_err(|e| e.to_string())?;
                 if slot.caller != caller
                     || slot.operation_id != operation
                     || slot.binding_digest != binding
                     || slot.fence != expected_fence
-                    || slot.status != "UNCERTAIN"
+                    || current != EffectLedgerState::Execute
                 {
                     return Err("fence mismatch".into());
                 }
+                validate_effect_transition(current, EffectLedgerState::ReconciliationRequired)
+                    .map_err(|e| e.to_string())?;
                 slot.fence += 1;
-                slot.status = "RECONCILIATION_REQUIRED".into();
+                slot.status = EffectLedgerState::ReconciliationRequired.as_str().into();
                 slot.reconciliation_reason = Some(reason.to_owned());
                 Ok(())
             }
