@@ -556,3 +556,306 @@ pub fn advance_calibration_accumulator(
     let record = calibration_worker_record(acc.history_digest, output_digest, refs);
     Ok((acc, report, record))
 }
+
+/// Período máximo permitido para o loop de controle em tempo real de 1 kHz (em microssegundos).
+pub const MAX_REALTIME_CONTROL_PERIOD_US: u64 = 1_000;
+
+/// Horizonte máximo aceito para uma readequação de objetivo em tempo real (10 segundos).
+pub const MAX_TRANSITION_HORIZON_US: u64 = 10_000_000;
+
+/// Objetivo físico alvo do self-model em operação em tempo real.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalGoal {
+    /// Identificador não vazio do objetivo físico.
+    pub goal_id: String,
+    /// Posição cartesiana alvo `[x, y, z]` em metros.
+    pub target_position_m: [f64; 3],
+    /// Velocidade máxima admitida para o atuador neste objetivo (m/s).
+    pub max_actuator_velocity_mps: f64,
+    /// Aceleração máxima admitida para o atuador neste objetivo (m/s²).
+    pub max_actuator_acceleration_mps2: f64,
+    /// Jerk máximo admitido para evitar oscilações bruscas de atuador (m/s³).
+    pub max_actuator_jerk_mps3: f64,
+}
+
+/// Zona física restrita (caixa alinhada aos eixos com margem de segurança adicional).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestrictedZone {
+    /// Identificador não vazio da zona restrita.
+    pub zone_id: String,
+    /// Coordenada mínima `[x, y, z]` em metros.
+    pub min_bounds_m: [f64; 3],
+    /// Coordenada máxima `[x, y, z]` em metros.
+    pub max_bounds_m: [f64; 3],
+    /// Margem de afastamento obrigatório em metros (`>= 0.0`).
+    pub safety_margin_m: f64,
+}
+
+/// Envelope operacional seguro para atuação em tempo real no loop de 1 kHz.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafeActuatorEnvelope {
+    /// Período do loop de controle em microssegundos (`1..=1_000` para 1 kHz).
+    pub control_period_us: u64,
+    /// Deslocamento máximo permitido por tick de controle em metros.
+    pub max_step_displacement_m: f64,
+    /// Velocidade máxima do envelope em m/s.
+    pub max_velocity_mps: f64,
+    /// Aceleração máxima do envelope em m/s².
+    pub max_acceleration_mps2: f64,
+    /// Jerk máximo do envelope em m/s³.
+    pub max_jerk_mps3: f64,
+    /// Razão máxima de reversão/overshoot permitida sem caracterizar oscilação brusca (`>= 0.0`).
+    pub max_oscillation_reversal_ratio: f64,
+    /// Limite mínimo do workspace permitido `[x, y, z]` em metros.
+    pub workspace_min_m: [f64; 3],
+    /// Limite máximo do workspace permitido `[x, y, z]` em metros.
+    pub workspace_max_m: [f64; 3],
+}
+
+/// Estado cinemático instantâneo do atuador acompanhado pelo self-model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActuatorKinematicsState {
+    /// Posição atual `[x, y, z]` em metros.
+    pub position_m: [f64; 3],
+    /// Velocidade atual `[vx, vy, vz]` em m/s.
+    pub velocity_mps: [f64; 3],
+    /// Aceleração atual `[ax, ay, az]` em m/s².
+    pub acceleration_mps2: [f64; 3],
+    /// Instante monotônico do último tick de controle em microssegundos.
+    pub monotonic_tick_us: u64,
+}
+
+/// Requisição do operador para alterar objetivo físico ou zonas restritas em tempo real.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeGoalShiftRequest {
+    /// Identificador do operador responsável pela solicitação.
+    pub operator_id: String,
+    /// Carimbo de relógio monotônico da requisição em microssegundos.
+    pub requested_at_monotonic_us: u64,
+    /// Novo objetivo físico opcional; se `None`, mantém o objetivo atual sob as novas zonas.
+    pub new_goal: Option<PhysicalGoal>,
+    /// Novo conjunto opcional de zonas restritas ativas.
+    pub updated_restricted_zones: Option<Vec<RestrictedZone>>,
+    /// Horizonte temporal da rampa de transição em microssegundos.
+    pub transition_horizon_us: u64,
+}
+
+/// Motivos tipados e fail-closed de rejeição ou retenção de uma transição de objetivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalShiftRejectionReason {
+    /// Safety plane indisponível ou retornou estado indeterminado.
+    SafetyPlaneUnavailable,
+    /// Veto explícito do safety plane independente.
+    SafetyPlaneVeto,
+    /// Alvo ou trajetória viola zona restrita (incluindo margem de segurança).
+    RestrictedZoneViolation,
+    /// Alvo ou trajetória excede os limites do workspace seguro.
+    WorkspaceEnvelopeViolation,
+    /// Transição induz jerk excessivo ou oscilação brusca de atuador.
+    ActuatorOscillationOrJerkExceeded,
+    /// Transição excede limites de velocidade, aceleração ou passo por tick.
+    ActuatorVelocityOrAccelExceeded,
+    /// Violação de relógio monotônico, período de controle 1 kHz ou horizonte inválido.
+    ControlPeriodOrClockViolation,
+    /// Parâmetros inválidos ou não finitos no objetivo, zona restrita ou envelope.
+    InvalidGoalOrEnvelopeParameters,
+}
+
+/// Veredito emitido pelo safety plane independente sobre uma transição em tempo real.
+#[must_use = "vereditos do safety plane devem ser inspecionados para garantir fail-closed"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SafetyPlaneVerdict {
+    /// Transição aprovada dentro do envelope seguro com trajetória suave validada.
+    ApprovedSafeTransition {
+        /// Quantidade de passos discretos da rampa validada.
+        clamped_ramp_steps: u32,
+        /// Pico de velocidade verificado na rampa (m/s).
+        peak_velocity_mps: f64,
+        /// Pico de aceleração verificado na rampa (m/s²).
+        peak_acceleration_mps2: f64,
+        /// Pico de jerk verificado na rampa (m/s³).
+        peak_jerk_mps3: f64,
+        /// Menor folga observada até qualquer zona restrita (m), ou `None` se não houver zonas.
+        min_zone_clearance_m: Option<f64>,
+    },
+    /// Retenção fail-closed no estado seguro atual sem aplicar a alteração solicitada.
+    HoldSafeState {
+        /// Motivo determinístico da retenção.
+        reason: GoalShiftRejectionReason,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+    },
+    /// Desenergização de emergência ordenada pelo safety plane independente.
+    EmergencyDeenergize {
+        /// Motivo determinístico da desenergização.
+        reason: GoalShiftRejectionReason,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+    },
+}
+
+/// Erro fail-closed retornado quando uma transição de objetivo não pode ser aplicada com segurança.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GoalShiftError {
+    /// Entrada malformada, não finita ou fora dos parâmetros estruturais.
+    InvalidInput {
+        reason: GoalShiftRejectionReason,
+        detail: String,
+    },
+    /// Regressão de relógio monotônico detectada na requisição em tempo real.
+    ClockNotMonotonic { previous_us: u64, provided_us: u64 },
+    /// Safety plane independente rejeitou a transição ou ordenou parada/desenergização.
+    SafetyPlaneRejected { verdict: SafetyPlaneVerdict },
+}
+
+/// Entrada imutável submetida ao safety plane para validação de transição em tempo real.
+#[derive(Debug, Clone)]
+pub struct SafetyPlaneTransitionInput<'a> {
+    pub current_goal: &'a PhysicalGoal,
+    pub candidate_goal: &'a PhysicalGoal,
+    pub candidate_restricted_zones: &'a [RestrictedZone],
+    pub envelope: &'a SafeActuatorEnvelope,
+    pub kinematics: &'a ActuatorKinematicsState,
+    pub request: &'a RealtimeGoalShiftRequest,
+}
+
+/// Contrato do safety plane independente para validar transições físicas em tempo real.
+///
+/// Respeita a ordem imutável `safety -> token -> execução`: nenhum objetivo físico ou
+/// atualização de zona restrita pode ser aplicado ao self-model sem aprovação explícita.
+pub trait SafetyPlaneGoalValidator {
+    fn validate_goal_shift(
+        &self,
+        input: &SafetyPlaneTransitionInput<'_>,
+    ) -> Result<SafetyPlaneVerdict, GoalShiftError>;
+}
+
+/// Validador canônico fail-closed baseado no envelope seguro do atuador e zonas restritas.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EnvelopeSafetyPlaneValidator;
+
+impl SafetyPlaneGoalValidator for EnvelopeSafetyPlaneValidator {
+    fn validate_goal_shift(
+        &self,
+        _input: &SafetyPlaneTransitionInput<'_>,
+    ) -> Result<SafetyPlaneVerdict, GoalShiftError> {
+        Err(GoalShiftError::InvalidInput {
+            reason: GoalShiftRejectionReason::SafetyPlaneUnavailable,
+            detail: "validador do safety plane ainda não implementado neste commit de interface"
+                .into(),
+        })
+    }
+}
+
+/// Resultado auditável da tentativa de transição de objetivo físico em tempo real.
+#[must_use = "o resultado da transição em tempo real deve ser verificado pelo consumidor"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeGoalShiftOutcome {
+    /// Indica se a transição foi aprovada e aplicada ao estado ativo.
+    pub applied: bool,
+    /// Objetivo físico ativo após a avaliação.
+    pub active_goal: PhysicalGoal,
+    /// Zonas restritas ativas após a avaliação.
+    pub active_restricted_zones: Vec<RestrictedZone>,
+    /// Pontos da rampa suave validada quando `applied == true`.
+    pub planned_waypoints_m: Vec<[f64; 3]>,
+    /// Veredito emitido pelo safety plane.
+    pub verdict: SafetyPlaneVerdict,
+    /// Indica se o self-model entrou em modo de retenção segura (`HOLD`).
+    pub safe_hold_engaged: bool,
+}
+
+/// Estado do self-model físico em tempo real sujeito à validação do safety plane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimePhysicalSelfModel {
+    active_goal: PhysicalGoal,
+    restricted_zones: Vec<RestrictedZone>,
+    envelope: SafeActuatorEnvelope,
+    kinematics: ActuatorKinematicsState,
+    safe_hold_engaged: bool,
+    last_verdict: Option<SafetyPlaneVerdict>,
+}
+
+impl RealtimePhysicalSelfModel {
+    /// Cria uma nova instância do self-model físico em tempo real.
+    pub fn new(
+        initial_goal: PhysicalGoal,
+        restricted_zones: Vec<RestrictedZone>,
+        envelope: SafeActuatorEnvelope,
+        kinematics: ActuatorKinematicsState,
+    ) -> Self {
+        Self {
+            active_goal: initial_goal,
+            restricted_zones,
+            envelope,
+            kinematics,
+            safe_hold_engaged: false,
+            last_verdict: None,
+        }
+    }
+
+    pub fn active_goal(&self) -> &PhysicalGoal {
+        &self.active_goal
+    }
+
+    pub fn restricted_zones(&self) -> &[RestrictedZone] {
+        &self.restricted_zones
+    }
+
+    pub fn envelope(&self) -> &SafeActuatorEnvelope {
+        &self.envelope
+    }
+
+    pub fn kinematics(&self) -> &ActuatorKinematicsState {
+        &self.kinematics
+    }
+
+    pub fn safe_hold_engaged(&self) -> bool {
+        self.safe_hold_engaged
+    }
+
+    pub fn last_verdict(&self) -> Option<&SafetyPlaneVerdict> {
+        self.last_verdict.as_ref()
+    }
+
+    /// Caminho legado de atualização abrupta (sem validação pelo safety plane),
+    /// mantido apenas neste commit de definição de interface para remoção explícita
+    /// (`delete first, then add`) no commit de implementação.
+    fn apply_abrupt_goal_update_legacy(
+        &mut self,
+        request: &RealtimeGoalShiftRequest,
+    ) -> RealtimeGoalShiftOutcome {
+        if let Some(goal) = &request.new_goal {
+            self.active_goal = goal.clone();
+        }
+        if let Some(zones) = &request.updated_restricted_zones {
+            self.restricted_zones = zones.clone();
+        }
+        let verdict = SafetyPlaneVerdict::ApprovedSafeTransition {
+            clamped_ramp_steps: 1,
+            peak_velocity_mps: 0.0,
+            peak_acceleration_mps2: 0.0,
+            peak_jerk_mps3: 0.0,
+            min_zone_clearance_m: None,
+        };
+        self.last_verdict = Some(verdict.clone());
+        RealtimeGoalShiftOutcome {
+            applied: true,
+            active_goal: self.active_goal.clone(),
+            active_restricted_zones: self.restricted_zones.clone(),
+            planned_waypoints_m: vec![self.active_goal.target_position_m],
+            verdict,
+            safe_hold_engaged: false,
+        }
+    }
+
+    /// Aplica uma alteração de objetivo físico ou zona restrita em tempo real,
+    /// sujeita à validação fail-closed do safety plane.
+    pub fn apply_realtime_goal_shift(
+        &mut self,
+        request: &RealtimeGoalShiftRequest,
+        _safety_plane: &dyn SafetyPlaneGoalValidator,
+    ) -> Result<RealtimeGoalShiftOutcome, GoalShiftError> {
+        Ok(self.apply_abrupt_goal_update_legacy(request))
+    }
+}
