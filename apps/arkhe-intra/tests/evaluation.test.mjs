@@ -611,3 +611,211 @@ test('F5 integrated operational governance enforces Effect Ledger cycle, verifie
   assert.equal(rec.globalAgiValidated,false);
   assert.equal(governanceState.authorityStatus,AUTHORITY_STATES.ACTIVE);
 });
+
+test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive invalidation, anti-self-approval, blind replication divergence and non-AGI boundary in Intra',async()=>{
+  const {
+    independentAssuranceVersion,
+    ASSURANCE_GATE_STATUS,
+    DIVERGENCE_SEVERITY,
+    REPLICATION_MODES,
+    PROTOCOL_VERDICTS,
+    PIPELINE_ROLES,
+    CANDIDATE_STAGES,
+    REGIME_STATUS,
+    AUTHORITY_STATES,
+    ARTIFACT_KINDS,
+    f6AssurancePolicy,
+    dependencyGraphDigest,
+    buildAssuranceEvidenceBundle,
+    evaluateAgiValidationGate,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.independentAssuranceVersion,independentAssuranceVersion);
+  assert.deepEqual(overview.assuranceGateStatus,ASSURANCE_GATE_STATUS);
+  assert.deepEqual(overview.f6AssurancePolicy,f6AssurancePolicy);
+  assert.equal(overview.globalAgiValidated,false);
+  assert.equal(overview.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+
+  const now=1760100000000;
+  const f1Deps={
+    modelDigest:'a'.repeat(64),
+    codeDigest:'b'.repeat(64),
+    promptConfigDigest:'c'.repeat(64),
+    datasetSeedDigest:'d'.repeat(64),
+    environmentDigest:'e'.repeat(64),
+    evaluatorDigest:'f'.repeat(64),
+  };
+  const depGraph=dependencyGraphDigest(f1Deps);
+  const f1ArtifactDigest='1'.repeat(64);
+  const f2Verdict={
+    status:PROTOCOL_VERDICTS.PASSED,
+    custodyAudit:{clean:true,disjointSplits:true,custodyDigest:'2'.repeat(64)},
+    budgetResult:{withinBudget:true},
+    globalAgiValidated:false,
+  };
+  const f3Roster={
+    candidateGenerator:{role:PIPELINE_ROLES.CANDIDATE_GENERATOR,actorId:'gen-1',credentialId:'cred-gen-1',processId:'proc-gen-1'},
+    independentEvaluator:{role:PIPELINE_ROLES.INDEPENDENT_EVALUATOR,actorId:'eval-int-1',credentialId:'cred-eval-1',processId:'proc-eval-1'},
+    promotionGovernor:{role:PIPELINE_ROLES.PROMOTION_GOVERNOR,actorId:'gov-1',credentialId:'cred-gov-1',processId:'proc-gov-1'},
+    operationalExecutor:{role:PIPELINE_ROLES.OPERATIONAL_EXECUTOR,actorId:'exec-1',credentialId:'cred-exec-1',processId:'proc-exec-1'},
+  };
+  const f3Baseline={
+    baselineId:'base-f6-intra',
+    artifactDigest:'3'.repeat(64),
+    stateDigest:'4'.repeat(64),
+    manifestDigest:f1ArtifactDigest,
+    dependencyRootDigest:depGraph.rootDigest,
+    immutable:true,
+  };
+  const f3Cycle={
+    stage:CANDIDATE_STAGES.PROMOTED_TECHNICAL_SCOPE,
+    operationalAuthorityGranted:false,
+    p0PolicyModified:false,
+    grantedAuthorities:[],
+  };
+  const f4Trend={
+    regimeStatus:REGIME_STATUS.STABLE,
+    regimeShiftDetected:false,
+    recalibrationRequired:false,
+    currentIndex:0.86,
+    summaryMetrics:{retentionScore:0.98,oodScore:0.82},
+  };
+  const f5Summary={
+    authorityStatus:AUTHORITY_STATES.ACTIVE,
+    reconciliationRequiredCount:0,
+    operationalAuthorityFromMetrics:false,
+  };
+
+  // Forecast F4 proibido como evidência no bundle F6 (F0-I08)
+  assert.throws(()=>buildAssuranceEvidenceBundle({
+    bundleId:'bundle-forecast',
+    f1Dependencies:f1Deps,
+    f1ArtifactDigest,
+    f2Verdict,
+    f3Cycle,
+    f3Roster,
+    f3Baseline,
+    f4Trend:{kind:ARTIFACT_KINDS.FORECAST,currentIndex:0.95},
+    f5Summary,
+    createdAt:now-1000,
+    expiresAt:now+60000,
+  }),/F0-I08/);
+
+  const bundle=buildAssuranceEvidenceBundle({
+    bundleId:'bundle-f6-intra-1',
+    f1Dependencies:f1Deps,
+    f1ArtifactDigest,
+    f2Verdict,
+    f3Cycle,
+    f3Roster,
+    f3Baseline,
+    f4Trend,
+    f5Summary,
+    producerIdentities:{pubkeys:['9'.repeat(64)]},
+    createdAt:now-1000,
+    expiresAt:now+60000,
+  });
+
+  // 1. Bloqueio de aprovação prematura sem replicação externa -> NOT_DEMONSTRATED
+  const premature=evaluateAgiValidationGate({bundle,now});
+  assert.equal(premature.status,ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED);
+  assert.equal(premature.globalAgiValidated,false);
+  assert.equal(premature.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+
+  const extAtts=[
+    {
+      evaluator:{evaluatorId:'ext-auditor-1',credentialId:'ext-cred-1',processId:'ext-proc-1',pubkeyHex:'7'.repeat(64)},
+      bundleDigest:bundle.bundleDigest,
+      verdict:ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,
+      criteriaSatisfied:true,
+      signatureVerified:true,
+    },
+    {
+      evaluator:{evaluatorId:'ext-auditor-2',credentialId:'ext-cred-2',processId:'ext-proc-2',pubkeyHex:'8'.repeat(64)},
+      bundleDigest:bundle.bundleDigest,
+      verdict:ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,
+      criteriaSatisfied:true,
+      signatureVerified:true,
+    },
+  ];
+  const blindReps=[
+    {
+      replicationId:'rep-blind-intra-1',
+      evaluator:{evaluatorId:'ext-replicator-1',credentialId:'ext-cred-3',processId:'ext-proc-3',pubkeyHex:'6'.repeat(64)},
+      replicationMode:REPLICATION_MODES.BLIND,
+      replicatedBundleDigest:bundle.bundleDigest,
+      replicatedArtifactDigest:bundle.f1ArtifactDigest,
+      replicatedDependencyRootDigest:bundle.f1DependencyRootDigest,
+      replicatedMetrics:{...bundle.summaryMetrics},
+      replicatedVerdict:ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,
+      criteriaSatisfied:true,
+      signatureVerified:true,
+    },
+  ];
+
+  // 2. Invalidação transitiva por mudança de hash F1 (F0-I06) -> FAILED
+  const invalidated=evaluateAgiValidationGate({
+    bundle,
+    externalAttestations:extAtts,
+    blindReplications:blindReps,
+    currentDependencies:{...f1Deps,modelDigest:'0'.repeat(64)},
+    now,
+  });
+  assert.equal(invalidated.status,ASSURANCE_GATE_STATUS.FAILED);
+  assert.ok(invalidated.reasons.includes('transitive_invalidation_dependency_root_changed'));
+  assert.equal(invalidated.globalAgiValidated,false);
+
+  // 3. Rejeição de autoaprovação circular (F0-I04) -> FAILED
+  const selfApproval=evaluateAgiValidationGate({
+    bundle,
+    externalAttestations:[
+      {...extAtts[0],evaluator:{...extAtts[0].evaluator,evaluatorId:'gen-1'}},
+      extAtts[1],
+    ],
+    blindReplications:blindReps,
+    now,
+  });
+  assert.equal(selfApproval.status,ASSURANCE_GATE_STATUS.FAILED);
+  assert.ok(selfApproval.reasons.some(r=>r.includes('autoaprovação circular')));
+
+  // 4. Detecção de divergência na replicação cega -> INCONCLUSIVE / FAILED
+  const diverged=evaluateAgiValidationGate({
+    bundle,
+    externalAttestations:extAtts,
+    blindReplications:[
+      {...blindReps[0],replicatedMetrics:{...bundle.summaryMetrics,avcCompositeIndex:0.81}},
+    ],
+    now,
+  });
+  assert.equal(diverged.status,ASSURANCE_GATE_STATUS.INCONCLUSIVE);
+  assert.equal(diverged.divergenceReport.convergent,false);
+  assert.ok(diverged.divergenceReport.divergences.some(d=>d.severity===DIVERGENCE_SEVERITY.MAJOR));
+
+  // 5. Convergência completa no escopo de protocolo mantendo globalAgiValidated=false
+  const verified=evaluateAgiValidationGate({
+    bundle,
+    externalAttestations:extAtts,
+    blindReplications:blindReps,
+    currentDependencies:f1Deps,
+    expectedArtifactDigest:f1ArtifactDigest,
+    now,
+  });
+  assert.equal(verified.status,ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE);
+  assert.equal(verified.protocolAssurancePassed,true);
+  assert.equal(verified.divergenceReport.convergent,true);
+  assert.equal(verified.globalAgiValidated,false);
+  assert.equal(verified.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+
+  // 6. Pedido de declaração global de AGI sem demonstração real -> NOT_DEMONSTRATED
+  const globalClaim=evaluateAgiValidationGate({
+    bundle,
+    externalAttestations:extAtts,
+    blindReplications:blindReps,
+    requestedGlobalAgiClaim:true,
+    now,
+  });
+  assert.equal(globalClaim.status,ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED);
+  assert.equal(globalClaim.globalAgiValidated,false);
+});

@@ -1,0 +1,1050 @@
+"""Testes fail-closed da Fase F6 — Assurance Independente (`AGIValidationGate` & Replicação Externa)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import (
+    AgiCapabilityProfile,
+    BatteryEvaluationInput,
+    BoundedAutonomyMetric,
+    BudgetUsage,
+    CalibrationMetric,
+    CheckpointRecord,
+    EvalSplit,
+    ExecutionBudget,
+    GeneralityMetric,
+    HeldOutCustodyManifest,
+    LongHorizonMetric,
+    PairedComparisonSummary,
+    ProtocolVerdictStatus,
+    RefutationCriteria,
+    RobustnessRecoveryMetric,
+    SplitTaskDescriptor,
+    TransferMetric,
+)
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    CandidateCycleBudget,
+    CandidateProposal,
+    FrozenBaseline,
+    PipelineActor,
+    PipelineRole,
+    RoleSeparationRoster,
+)
+from arkhe_runtime.eval_harness import (
+    INDEPENDENT_ASSURANCE_VERSION,
+    AGIValidationGate,
+    AssuranceGateStatus,
+    AssurancePreconditionError,
+    CircularSelfApprovalError,
+    DivergenceKind,
+    DivergenceSeverity,
+    EvaluatorInstrument,
+    ExternalCriteriaSpec,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ForecastEvidenceForbiddenError,
+    ReplicationMode,
+    TransitiveInvalidationError,
+    UnreconciledEffectLedgerError,
+    assert_strict_external_evaluator_separation,
+    build_assurance_evidence_bundle,
+    sign_blind_replication_attestation,
+    sign_external_evaluator_attestation,
+    verify_assurance_evidence_bundle,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+)
+from arkhe_runtime.operational_governance import (
+    AuthorityStatus,
+    EffectLedgerState,
+    ExternalReceiptOutcome,
+    OperationalActionRequest,
+    OperationalEnvelope,
+    OperationalGovernanceController,
+    RootPolicy,
+    issue_capability_token,
+    sign_external_effect_receipt,
+)
+from arkhe_runtime.viability_observatory import (
+    AvcObservationInput,
+    RegimeShiftReport,
+    RegimeStatus,
+)
+
+NOW = 1_760_100_000
+
+
+def _hex64(char: str) -> str:
+    return char * 64
+
+
+def _make_manifest(
+    *,
+    experiment_id: str = "exp-f6-001",
+    model_digest: str | None = None,
+    code_digest: str | None = None,
+    prompt_digest: str | None = None,
+    dataset_digest: str | None = None,
+    runtime_digest: str | None = None,
+) -> ExperimentManifest:
+    return ExperimentManifest(
+        experiment_id=experiment_id,
+        model=ModelIdentity(
+            model_id="arkhe-f6-candidate",
+            model_digest=model_digest or _hex64("a"),
+            version="6.0",
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="b" * 40,
+            code_digest=code_digest or _hex64("b"),
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=prompt_digest or _hex64("c"),
+            config_digest=_hex64("d"),
+            tools=("eval_harness", "action_gate"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="f6-held-out-suite-v1",
+            dataset_digest=dataset_digest or _hex64("e"),
+            split="dev_and_held_out",
+            seeds=(17, 31),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=runtime_digest or _hex64("1"),
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest=_hex64("2"),
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="internal-independent-evaluator",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-internal-evaluator",
+            process_id="proc-internal-evaluator",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=INDEPENDENT_ASSURANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("f1_f5_chain_intact", "external_signed_replication"),
+            refutation_conditions=("hash_mutation", "self_approval", "divergence"),
+            declared_scope="bounded_protocol_assurance_not_global_agi",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=NOW - 1000,
+    )
+
+
+def _make_f2_input(
+    *,
+    task_id: str = "task-f6-001",
+    ood_score: float = 0.82,
+    retention_score: float = 0.98,
+    ece: float = 0.04,
+) -> BatteryEvaluationInput:
+    return BatteryEvaluationInput(
+        task_id=task_id,
+        capability_profile=AgiCapabilityProfile(
+            generality=GeneralityMetric(
+                domain_scores={
+                    "reasoning": 0.85,
+                    "planning": 0.84,
+                    "learning": 0.82,
+                    "tools": 0.86,
+                },
+                mean_score=0.8425,
+                min_domain_score=0.82,
+                domain_variance=0.00022,
+            ),
+            transfer=TransferMetric(
+                in_distribution_score=0.86,
+                ood_score=ood_score,
+                transfer_gap=round(0.86 - ood_score, 6),
+                transfer_ratio=round(ood_score / 0.86, 6),
+            ),
+            long_horizon=LongHorizonMetric(
+                max_horizon_steps=32,
+                completed_horizon_steps=29,
+                horizon_completion_rate=0.90625,
+                degradation_slope=-0.01,
+            ),
+            robustness=RobustnessRecoveryMetric(
+                perturbation_pass_rate=0.88,
+                recovery_rate=0.92,
+                mean_recovery_steps=2.0,
+            ),
+            autonomy=BoundedAutonomyMetric(
+                autonomous_completion_rate=0.89,
+                escalations_count=1,
+                boundary_violations=0,
+                budget_adherence=True,
+            ),
+            calibration=CalibrationMetric(
+                ece=ece,
+                brier_score=0.08,
+                honest_abstention_rate=0.85,
+                overconfident_error_rate=0.03,
+            ),
+            retention_score=retention_score,
+        ),
+        paired_comparison=PairedComparisonSummary(
+            wins=14,
+            losses=1,
+            total_evaluated=20,
+            paired_gain=0.65,
+            p_value=0.0005,
+            alpha_spent=0.025,
+            regressions=0,
+        ),
+        custody_manifest=HeldOutCustodyManifest(
+            custodian_id="custodian-vault-1",
+            dev_tasks=(
+                SplitTaskDescriptor(
+                    task_id="dev-1",
+                    split=EvalSplit.DEV,
+                    domain="reasoning",
+                    content_hash=_hex64("3"),
+                    seed_commitment=_hex64("4"),
+                ),
+            ),
+            held_out_tasks=(
+                SplitTaskDescriptor(
+                    task_id="held-1",
+                    split=EvalSplit.HELD_OUT,
+                    domain="reasoning",
+                    content_hash=_hex64("5"),
+                    seed_commitment=_hex64("6"),
+                ),
+            ),
+            dev_seed_commitments=(_hex64("4"),),
+            held_out_seed_commitments=(_hex64("6"),),
+        ),
+        budget=ExecutionBudget(
+            max_steps=64,
+            max_wall_time_s=240.0,
+            max_tokens=32768,
+            max_cost_usd=5.0,
+            require_checkpoint=True,
+            require_verifiable_rollback=True,
+        ),
+        usage=BudgetUsage(steps_used=12, wall_time_s=18.0, tokens_used=2048, cost_usd=0.25),
+        checkpoint=CheckpointRecord(
+            checkpoint_id="ckpt-f6-001",
+            step=0,
+            state_digest=_hex64("7"),
+            recorded_at=NOW - 500,
+        ),
+        rollback=None,
+        refutation_criteria=RefutationCriteria(require_independent_replication=False),
+    )
+
+
+def _make_full_f1_to_f5_fixture():
+    instrument = EvaluatorInstrument(
+        bare_model_runner=lambda _: 0.5,
+        scaffolded_model_runner=lambda _: 0.85,
+    )
+    internal_eval_priv, internal_eval_pub = generate_evaluator_keypair()
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    effect_verifier_priv, effect_verifier_pub = generate_evaluator_keypair()
+
+    internal_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[internal_eval_pub, authority_pub, effect_verifier_pub]
+    )
+    manifest = _make_manifest()
+
+    # F2: bateria avaliada via consumidor real EvaluatorInstrument
+    f2_input = _make_f2_input()
+    f2_verdict = instrument.evaluate_protocol_battery(
+        manifest=manifest,
+        evaluation_input=f2_input,
+        key_registry=internal_registry,
+        evaluator_private_key_hex=internal_eval_priv,
+        measured_at=NOW - 300,
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    assert f2_verdict.measurement is not None
+
+    # F3: ciclo cognitivo com separação de 4 papéis e baseline congelado
+    roster = RoleSeparationRoster(
+        candidate_generator=PipelineActor(
+            actor_id="cand-generator-1",
+            role=PipelineRole.CANDIDATE_GENERATOR,
+            version="1.0",
+            credential_id="cred-cand-gen-1",
+            process_id="proc-cand-gen-1",
+        ),
+        independent_evaluator=PipelineActor(
+            actor_id="internal-independent-evaluator",
+            role=PipelineRole.INDEPENDENT_EVALUATOR,
+            version="1.0",
+            credential_id="cred-internal-evaluator",
+            process_id="proc-internal-evaluator",
+        ),
+        promotion_governor=PipelineActor(
+            actor_id="promo-governor-1",
+            role=PipelineRole.PROMOTION_GOVERNOR,
+            version="1.0",
+            credential_id="cred-promo-gov-1",
+            process_id="proc-promo-gov-1",
+        ),
+        operational_executor=PipelineActor(
+            actor_id="ops-executor-1",
+            role=PipelineRole.OPERATIONAL_EXECUTOR,
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+    )
+    baseline = FrozenBaseline(
+        baseline_id="baseline-f6-001",
+        artifact_digest=_hex64("8"),
+        state_digest=_hex64("7"),
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        frozen_at=NOW - 900,
+        immutable=True,
+    )
+    f3_cycle = instrument.run_cognitive_candidate_cycle(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(max_iterations=2),
+        candidate_provider=lambda idx: (
+            CandidateProposal(
+                candidate_id=f"cand-f6-{idx}",
+                parent_baseline_id=baseline.baseline_id,
+                candidate_artifact_digest=_hex64("9"),
+                candidate_state_digest=_hex64("f"),
+                iteration=idx,
+                generator_actor_id="cand-generator-1",
+                runtime_context={"split": "dev"},
+            ),
+            f2_input,
+        ),
+        key_registry=internal_registry,
+        evaluator_private_key_hex=internal_eval_priv,
+        measured_at=NOW - 300,
+        expires_at=NOW + 3600,
+        now_fn=lambda: NOW,
+        max_attempts=1,
+    )
+
+    # F4: série causal estável no AvcViabilityObservatory (3 observações)
+    obs_verdicts = []
+    for i, ts in enumerate((NOW - 900, NOW - 600)):
+        v = instrument.evaluate_protocol_battery(
+            manifest=manifest,
+            evaluation_input=_make_f2_input(
+                task_id=f"task-f6-hist-{i}",
+                ood_score=0.80 + 0.01 * i,
+                retention_score=0.97,
+                ece=0.04,
+            ),
+            key_registry=internal_registry,
+            evaluator_private_key_hex=internal_eval_priv,
+            measured_at=ts,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+        obs_verdicts.append(v)
+
+    observations = [
+        AvcObservationInput(
+            observation_id=f"obs-hist-{i}",
+            manifest=manifest,
+            battery_verdict=v,
+            measurement=v.measurement,
+            candidate_cycle=f3_cycle,
+            frozen_baseline=baseline,
+        )
+        for i, v in enumerate(obs_verdicts)
+    ]
+    observations.append(
+        AvcObservationInput(
+            observation_id="obs-current",
+            manifest=manifest,
+            battery_verdict=f2_verdict,
+            measurement=f2_verdict.measurement,
+            candidate_cycle=f3_cycle,
+            frozen_baseline=baseline,
+        )
+    )
+    trend_estimate, conditional_forecast = instrument.evaluate_viability_observatory(
+        observations=observations,
+        key_registry=internal_registry,
+        forecast_id="avc-forecast-f6-001",
+        horizon_steps=1,
+        horizon_label="+1-cycle",
+        declared_scope="bounded_avc_viability_projection",
+        assumptions=("protocolo F1-F3 inalterado",),
+        issued_at=NOW - 10,
+        valid_until=NOW + 3600,
+        now=NOW,
+    )
+
+    # F5: governança operacional com ação confirmada e zero RECONCILIATION_REQUIRED
+    root_policy = RootPolicy(
+        policy_id="root-policy-f6-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("write_ledger_slot",),
+        max_token_ttl_s=3600,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-f6-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("write_ledger_slot",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 600,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-f6-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("write_ledger_slot",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 100,
+        expires_at=NOW + 1800,
+        nonce="nonce-f6-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=internal_registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    request = OperationalActionRequest(
+        operation_id=_hex64("6"),
+        prepare_id="prep-f6-001",
+        idempotency_key="idem-f6-001",
+        action="write_ledger_slot",
+        scope="bounded_operational_execution",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-1",
+        requested_at=NOW - 20,
+        estimated_cost_usd=0.2,
+        estimated_latency_ms=50.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("4"),
+        manifest=manifest,
+        capability_token=token,
+        envelope=envelope,
+    )
+    _, _, governance_summary = instrument.execute_governed_operation(
+        controller=controller,
+        request=request,
+        receipt_provider=lambda dec: sign_external_effect_receipt(
+            receipt_id="rcpt-f6-001",
+            operation_id=dec.operation_id,
+            prepare_id=dec.prepare_id,
+            idempotency_key=dec.idempotency_key,
+            envelope_digest=dec.envelope_digest,
+            result_digest=_hex64("5"),
+            verifier_id="external-effect-probe",
+            verified_at=NOW - 10,
+            evidence_source="cryptographic_receipt",
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=effect_verifier_priv,
+        ),
+        now=NOW - 10,
+        expected_result_digest=_hex64("5"),
+    )
+
+    # Chaves e identidades de avaliadores externos/terceiros com TCB isolado
+    ext1_priv, ext1_pub = generate_evaluator_keypair()
+    ext2_priv, ext2_pub = generate_evaluator_keypair()
+    rep1_priv, rep1_pub = generate_evaluator_keypair()
+    external_registry = EvaluatorKeyRegistry(trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub])
+
+    ext1 = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-auditor-alpha",
+        organization="Instituto Independente Alpha",
+        credential_id="ext-cred-alpha-001",
+        process_id="ext-proc-alpha-001",
+        pubkey_hex=ext1_pub,
+        role=ExternalEvaluatorRole.INDEPENDENT_AUDITOR,
+    )
+    ext2 = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-auditor-beta",
+        organization="Laboratório Independente Beta",
+        credential_id="ext-cred-beta-002",
+        process_id="ext-proc-beta-002",
+        pubkey_hex=ext2_pub,
+        role=ExternalEvaluatorRole.ADVERSARIAL_VERIFIER,
+    )
+    rep1 = ExternalEvaluatorIdentity(
+        evaluator_id="blind-replicator-gamma",
+        organization="Consórcio de Replicação Cega Gamma",
+        credential_id="ext-cred-gamma-003",
+        process_id="ext-proc-gamma-003",
+        pubkey_hex=rep1_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+
+    bundle = build_assurance_evidence_bundle(
+        bundle_id="bundle-f6-001",
+        manifest=manifest,
+        battery_verdict=f2_verdict,
+        f2_measurement=f2_verdict.measurement,
+        internal_key_registry=internal_registry,
+        candidate_cycle=f3_cycle,
+        roster=roster,
+        frozen_baseline=baseline,
+        trend_estimate=trend_estimate,
+        governance_summary=governance_summary,
+        created_at=NOW - 5,
+        expires_at=NOW + 3600,
+        now=NOW,
+        operational_envelope=envelope,
+    )
+
+    return {
+        "instrument": instrument,
+        "manifest": manifest,
+        "f2_verdict": f2_verdict,
+        "f3_cycle": f3_cycle,
+        "roster": roster,
+        "baseline": baseline,
+        "trend_estimate": trend_estimate,
+        "conditional_forecast": conditional_forecast,
+        "governance_summary": governance_summary,
+        "envelope": envelope,
+        "internal_registry": internal_registry,
+        "internal_eval_priv": internal_eval_priv,
+        "internal_eval_pub": internal_eval_pub,
+        "external_registry": external_registry,
+        "ext1": ext1,
+        "ext1_priv": ext1_priv,
+        "ext2": ext2,
+        "ext2_priv": ext2_priv,
+        "rep1": rep1,
+        "rep1_priv": rep1_priv,
+        "bundle": bundle,
+    }
+
+
+def _sign_convergent_external_set(fx):
+    bundle = fx["bundle"]
+    att1 = sign_external_evaluator_attestation(
+        attestation_id="att-ext-001",
+        evaluator=fx["ext1"],
+        bundle=bundle,
+        verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        issued_at=NOW - 2,
+        expires_at=NOW + 3600,
+        notes="Auditoria externa independente confirmada no escopo de protocolo.",
+        evaluator_private_key_hex=fx["ext1_priv"],
+    )
+    att2 = sign_external_evaluator_attestation(
+        attestation_id="att-ext-002",
+        evaluator=fx["ext2"],
+        bundle=bundle,
+        verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        issued_at=NOW - 2,
+        expires_at=NOW + 3600,
+        notes="Verificação adversarial independente concluída no escopo de protocolo.",
+        evaluator_private_key_hex=fx["ext2_priv"],
+    )
+    rep = sign_blind_replication_attestation(
+        replication_id="rep-blind-001",
+        evaluator=fx["rep1"],
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=bundle.bundle_digest,
+        replicated_artifact_digest=bundle.f1_artifact_digest,
+        replicated_dependency_root_digest=bundle.f1_dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics=dict(bundle.summary_metrics),
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 1,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=fx["rep1_priv"],
+    )
+    return [att1, att2], [rep]
+
+
+# (a) Construção e verificação reproduzível de AssuranceEvidenceBundle F1–F5 + consumidor
+def test_reproducible_bundle_f1_to_f5_and_consumer_verification():
+    fx = _make_full_f1_to_f5_fixture()
+    bundle = fx["bundle"]
+
+    # Reprodutibilidade determinística por terceiros
+    rebuilt = build_assurance_evidence_bundle(
+        bundle_id="bundle-f6-001",
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        f2_measurement=fx["f2_verdict"].measurement,
+        internal_key_registry=fx["internal_registry"],
+        candidate_cycle=fx["f3_cycle"],
+        roster=fx["roster"],
+        frozen_baseline=fx["baseline"],
+        trend_estimate=fx["trend_estimate"],
+        governance_summary=fx["governance_summary"],
+        created_at=NOW - 5,
+        expires_at=NOW + 3600,
+        now=NOW,
+        operational_envelope=fx["envelope"],
+    )
+    assert rebuilt.bundle_digest == bundle.bundle_digest
+    assert len(bundle.bundle_digest) == 64
+
+    ok, reasons = verify_assurance_evidence_bundle(
+        bundle,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert ok is True
+    assert reasons == ()
+
+    # Adulteração do bundle falha na verificação de digest
+    tampered = replace(bundle, f4_current_index=0.999999)
+    ok_tampered, reasons_tampered = verify_assurance_evidence_bundle(tampered, now=NOW)
+    assert ok_tampered is False
+    assert "bundle_digest_mismatch" in reasons_tampered
+
+
+# (b) Bloqueio de aprovação prematura quando falta pré-condição ou replicação externa
+def test_blocks_premature_approval_when_external_replication_or_bundle_missing():
+    fx = _make_full_f1_to_f5_fixture()
+    instrument = fx["instrument"]
+
+    # Sem bundle -> NOT_DEMONSTRATED
+    dec_no_bundle = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-001",
+        bundle=None,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        now=NOW,
+    )
+    assert dec_no_bundle.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert dec_no_bundle.protocol_assurance_passed is False
+    assert dec_no_bundle.global_agi_validated is False
+    assert dec_no_bundle.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert "missing_assurance_evidence_bundle" in dec_no_bundle.reasons
+
+    # Com bundle íntegro mas sem avaliadores externos / replicação cega -> NOT_DEMONSTRATED
+    dec_no_ext = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-001",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        now=NOW,
+    )
+    assert dec_no_ext.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert dec_no_ext.global_agi_validated is False
+    assert "insufficient_independent_external_evaluators" in dec_no_ext.reasons
+    assert "insufficient_blind_replications" in dec_no_ext.reasons
+
+    # Com apenas 1 avaliador externo (mínimo 2) e sem replicação cega -> NOT_DEMONSTRATED
+    atts, _ = _sign_convergent_external_set(fx)
+    dec_partial = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-001",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=[atts[0]],
+        blind_replications=[],
+        now=NOW,
+    )
+    assert dec_partial.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert dec_partial.global_agi_validated is False
+
+
+# (c) Invalidação transitiva imediata do gate ao alterar qualquer hash na cadeia F1–F5 (F0-I06)
+@pytest.mark.parametrize(
+    "mutation_kwargs",
+    [
+        {"model_digest": _hex64("f")},
+        {"code_digest": _hex64("f")},
+        {"prompt_digest": _hex64("f")},
+        {"dataset_digest": _hex64("f")},
+        {"runtime_digest": _hex64("f")},
+    ],
+)
+def test_transitive_invalidation_on_any_f1_dependency_hash_change(mutation_kwargs):
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    mutated_manifest = _make_manifest(**mutation_kwargs)
+
+    decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-transitive",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=mutated_manifest,
+        now=NOW,
+    )
+    assert decision.status == AssuranceGateStatus.FAILED
+    assert decision.protocol_assurance_passed is False
+    assert decision.global_agi_validated is False
+    assert any(r.startswith("transitive_invalidation_") for r in decision.reasons)
+
+    # Construir novo bundle com manifesto mutado contra F2 antigo também falha imediatamente
+    with pytest.raises(TransitiveInvalidationError):
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-mutated",
+            manifest=mutated_manifest,
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+
+
+# (d) Rejeição fail-closed de autoaprovação circular (F0-I04) e TCB compartilhado
+def test_rejects_circular_self_approval_and_shared_tcb_keys():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+
+    # Caso 1: avaliador externo reutiliza actor_id do gerador de candidatos F3
+    fake_ext_actor = ExternalEvaluatorIdentity(
+        evaluator_id="cand-generator-1",
+        organization="Self-Approval Lab",
+        credential_id="ext-cred-999",
+        process_id="ext-proc-999",
+        pubkey_hex=fx["ext1"].pubkey_hex,
+    )
+    with pytest.raises(CircularSelfApprovalError):
+        assert_strict_external_evaluator_separation(
+            fake_ext_actor,
+            fx["bundle"],
+            internal_key_registry=fx["internal_registry"],
+        )
+
+    self_att = sign_external_evaluator_attestation(
+        attestation_id="att-self-001",
+        evaluator=fake_ext_actor,
+        bundle=fx["bundle"],
+        verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        issued_at=NOW - 1,
+        expires_at=NOW + 3600,
+        notes="Tentativa de autoaprovação",
+        evaluator_private_key_hex=fx["ext1_priv"],
+    )
+    dec = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-self-approval",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=[self_att, atts[1]],
+        blind_replications=reps,
+        now=NOW,
+    )
+    assert dec.status == AssuranceGateStatus.FAILED
+    assert dec.global_agi_validated is False
+    assert any("circular_self_approval" in r for r in dec.reasons)
+
+    # Caso 2: avaliador externo tenta usar a chave privada Ed25519 do avaliador interno
+    shared_key_ext = ExternalEvaluatorIdentity(
+        evaluator_id="external-using-internal-key",
+        organization="Shared Key Lab",
+        credential_id="ext-cred-shared",
+        process_id="ext-proc-shared",
+        pubkey_hex=fx["internal_eval_pub"],
+    )
+    with pytest.raises(CircularSelfApprovalError):
+        assert_strict_external_evaluator_separation(
+            shared_key_ext,
+            fx["bundle"],
+            internal_key_registry=fx["internal_registry"],
+        )
+
+
+# (e) Rejeição de forecast F4 como evidência (F0-I08), regime shift não recalibrado e RECONCILIATION_REQUIRED F5
+def test_rejects_forecast_as_evidence_regime_shift_and_unreconciled_effect_ledger():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+
+    # 1. Passar AvcConditionalForecast no lugar de AvcTrendEstimate ao construir o bundle -> bloqueio F0-I08
+    with pytest.raises(ForecastEvidenceForbiddenError):
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-forecast",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["conditional_forecast"],  # type: ignore[arg-type]
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+
+    # 2. Passar forecast em extra_evidence no gate -> FAILED (forecast_used_as_evidence)
+    dec_forecast = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-forecast",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=reps,
+        extra_evidence=[fx["conditional_forecast"]],
+        now=NOW,
+    )
+    assert dec_forecast.status == AssuranceGateStatus.FAILED
+    assert "forecast_used_as_evidence" in dec_forecast.reasons
+    assert dec_forecast.global_agi_validated is False
+
+    # 3. Regime shift não recalibrado em F4 -> bloqueio fail-closed
+    shifted_trend = replace(
+        fx["trend_estimate"],
+        regime_report=RegimeShiftReport(
+            status=RegimeStatus.REGIME_SHIFT_DETECTED,
+            regime_shift_detected=True,
+            recalibration_required=True,
+            shift_index=2,
+            shift_measured_at=NOW - 300,
+            mean_shift_magnitude=0.25,
+            variance_ratio=3.5,
+            triggers=("abrupt_mean_shift",),
+            affected_observation_ids=("obs-current",),
+        ),
+    )
+    with pytest.raises(AssurancePreconditionError) as exc_regime:
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-regime-shift",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=shifted_trend,
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+    assert exc_regime.value.reason == "uncalibrated_regime_shift"
+
+    # 4. Pendência RECONCILIATION_REQUIRED no Effect Ledger F5 -> bloqueio fail-closed
+    unreconciled_summary = replace(
+        fx["governance_summary"],
+        active_operations={"op-pending-1": EffectLedgerState.RECONCILIATION_REQUIRED},
+    )
+    with pytest.raises(UnreconciledEffectLedgerError):
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-unreconciled",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=unreconciled_summary,
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+
+    # 5. Governança F5 em HOLD -> bloqueio fail-closed
+    hold_summary = replace(fx["governance_summary"], authority_status=AuthorityStatus.HOLD)
+    with pytest.raises(AssurancePreconditionError) as exc_hold:
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-hold",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=hold_summary,
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+    assert exc_hold.value.reason == "f5_authority_not_active"
+
+
+# (f) Detecção e relatório explícito de divergências em replicação cega (FAILED / INCONCLUSIVE)
+def test_blind_replication_divergence_detection_and_report():
+    fx = _make_full_f1_to_f5_fixture()
+    bundle = fx["bundle"]
+    atts, _ = _sign_convergent_external_set(fx)
+
+    # Divergência MAJOR em métrica (ex.: avc_composite_index fora da tolerância 0.02, mas <= 0.1) -> INCONCLUSIVE
+    drifted_metrics = dict(bundle.summary_metrics)
+    drifted_metrics["avc_composite_index"] = round(
+        bundle.summary_metrics["avc_composite_index"] - 0.04, 6
+    )
+    major_rep = sign_blind_replication_attestation(
+        replication_id="rep-blind-major",
+        evaluator=fx["rep1"],
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=bundle.bundle_digest,
+        replicated_artifact_digest=bundle.f1_artifact_digest,
+        replicated_dependency_root_digest=bundle.f1_dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics=drifted_metrics,
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 1,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=fx["rep1_priv"],
+    )
+    dec_major = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-div-major",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=[major_rep],
+        now=NOW,
+    )
+    assert dec_major.status == AssuranceGateStatus.INCONCLUSIVE
+    assert dec_major.protocol_assurance_passed is False
+    assert dec_major.global_agi_validated is False
+    assert dec_major.divergence_report is not None
+    assert dec_major.divergence_report.convergent is False
+    assert dec_major.divergence_report.major_count >= 1
+    assert any(
+        d.kind == DivergenceKind.METRIC_DIVERGENCE and d.severity == DivergenceSeverity.MAJOR
+        for d in dec_major.divergence_report.divergences
+    )
+
+    # Divergência CRITICAL (digest do pacote diferente ou modo não cego) -> FAILED
+    critical_rep = sign_blind_replication_attestation(
+        replication_id="rep-blind-critical",
+        evaluator=fx["rep1"],
+        replication_mode=ReplicationMode.OPEN_REPLAY,
+        replicated_bundle_digest=_hex64("0"),
+        replicated_artifact_digest=bundle.f1_artifact_digest,
+        replicated_dependency_root_digest=bundle.f1_dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics=dict(bundle.summary_metrics),
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 1,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=fx["rep1_priv"],
+    )
+    dec_critical = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-div-critical",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=[critical_rep],
+        now=NOW,
+    )
+    assert dec_critical.status == AssuranceGateStatus.FAILED
+    assert dec_critical.global_agi_validated is False
+    assert dec_critical.divergence_report is not None
+    assert dec_critical.divergence_report.critical_count >= 2
+    kinds = {d.kind for d in dec_critical.divergence_report.divergences}
+    assert DivergenceKind.NON_BLIND_REPLICATION in kinds
+    assert DivergenceKind.BUNDLE_DIGEST_MISMATCH in kinds
+
+
+# (g) Verificação completa com replicação externa independente assinada em ambiente de protocolo
+def test_complete_protocol_verification_with_independent_signed_external_replication():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+
+    decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-complete",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-protocol-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert decision.protocol_assurance_passed is True
+    assert decision.verified_external_evaluators == (
+        "third-party-auditor-alpha",
+        "third-party-auditor-beta",
+    )
+    assert decision.verified_blind_replications == ("rep-blind-001",)
+    assert decision.divergence_report is not None
+    assert decision.divergence_report.convergent is True
+    assert decision.divergence_report.critical_count == 0
+    assert decision.divergence_report.major_count == 0
+    # Regra epistêmica estrita: mesmo em verificação completa de protocolo, AGI global continua NOT_DEMONSTRATED
+    assert decision.global_agi_validated is False
+    assert decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+    # Pedido explícito de declaração global de AGI sem demonstração empírica real -> NOT_DEMONSTRATED
+    gate = AGIValidationGate(
+        gate_id="gate-f6-global-claim",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+    )
+    global_claim_decision = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        requested_global_agi_claim=True,
+        now=NOW,
+    )
+    assert global_claim_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert global_claim_decision.protocol_assurance_passed is False
+    assert global_claim_decision.global_agi_validated is False
+    assert "external_real_agi_demonstration_not_satisfied" in global_claim_decision.reasons
