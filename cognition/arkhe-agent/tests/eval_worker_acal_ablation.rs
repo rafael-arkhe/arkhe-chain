@@ -55,6 +55,14 @@ fn eval_worker_acal_domain_fails_on_noop_lesion() {
             "arkhe-eval-worker.rs dropped required ACAL contract symbol: {required_symbol}"
         );
     }
+    for (idx, line) in worker_src.lines().enumerate() {
+        let trimmed = line.trim();
+        assert!(
+            !(trimmed.starts_with("let _ =") && trimmed.contains("lesion_")),
+            "arkhe-eval-worker.rs:{} silently discards a LesionReport via `let _ =`: {trimmed}",
+            idx + 1
+        );
+    }
 
     // 2. Build a deterministic test dataset containing:
     //    - all 5 positive coupled/lesioned ACAL cases (n = 32),
@@ -235,6 +243,25 @@ fn eval_worker_acal_domain_fails_on_noop_lesion() {
         assert_eq!(rec["score_bps"], json!(0));
         assert_eq!(rec["details"]["fail_closed_triggered"], json!(true));
     }
+
+    // No-op controls MUST fail closed inside calibration/error-recovery when LesionReport
+    // does not confirm the requested lesion, before producing baseline_comparison metrics.
+    for (neg_id, expected_lesion) in [
+        ("neg-01-gwt-hot-noop-must-fail", "lesion_metacognition"),
+        ("neg-02-ast-noop-must-fail", "lesion_attention_schema"),
+    ] {
+        let details = &by_id[neg_id]["details"];
+        assert!(
+            details["baseline_comparison"].is_null(),
+            "{neg_id}: unconfirmed LesionReport must fail closed before emitting baseline_comparison: {details}"
+        );
+        let notes = details["notes"].as_str().unwrap_or("");
+        assert!(
+            notes.contains("calibration/error-recovery evaluation failed")
+                && notes.contains(expected_lesion),
+            "{neg_id}: expected fail-closed LesionReport rejection for {expected_lesion}, got notes: {notes}"
+        );
+    }
 }
 
 #[test]
@@ -355,6 +382,20 @@ fn acal_ablation_reports_calibration_and_error_recovery_vs_baseline() {
     let noop = &by_id["rec-03-noop-negative-control"];
     assert_eq!(noop["passed"], json!(true));
     assert_eq!(noop["details"]["fail_closed_triggered"], json!(true));
+    assert!(
+        noop["details"]["baseline_comparison"].is_null(),
+        "no-op LesionReport must fail closed before emitting baseline_comparison: {noop}"
+    );
+    assert!(
+        noop["details"]["brier_score_ppm"].is_null(),
+        "no-op LesionReport must fail closed before emitting brier_score_ppm: {noop}"
+    );
+    let noop_notes = noop["details"]["notes"].as_str().unwrap_or("");
+    assert!(
+        noop_notes.contains("calibration/error-recovery evaluation failed")
+            && noop_notes.contains("lesion_metacognition"),
+        "no-op LesionReport must fail closed with explicit rejection notes, got: {noop_notes}"
+    );
     let noop_cmp = &noop["details"]["baseline_comparison"];
     assert_eq!(
         noop_cmp["coupled_brier_score_ppm"],

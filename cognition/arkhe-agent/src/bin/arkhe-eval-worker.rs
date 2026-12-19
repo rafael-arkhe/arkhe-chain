@@ -1876,25 +1876,36 @@ fn evaluate_acal_calibration_and_recovery(
         match (acal.protocol, acal.lesion_target) {
             (AcalProtocolKind::GwtHot, AcalLesionTarget::None)
             | (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionMetacognition) => {
-                let _ = gwt_baseline.lesion_metacognition();
+                let report = gwt_baseline.lesion_metacognition();
+                validate_lesion_report(&report, "lesion_metacognition")?;
             }
             (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionBroadcast) => {
-                let _ = gwt_baseline.lesion_broadcast();
+                let report = gwt_baseline.lesion_broadcast();
+                validate_lesion_report(&report, "lesion_broadcast")?;
             }
             (AcalProtocolKind::GwtHot, AcalLesionTarget::NoopNegativeControl) => {
-                let _ = noop_baseline.lesion_metacognition();
+                let report = noop_baseline.lesion_metacognition();
+                validate_lesion_report(&report, "lesion_metacognition")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::None)
             | (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionAttentionSchema) => {
-                let _ = ast_baseline.lesion_attention_schema();
+                let report = ast_baseline.lesion_attention_schema();
+                validate_attention_lesion_report(&report, "lesion_attention_schema")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionProcessSelfModel) => {
-                let _ = ast_baseline.lesion_process_self_model();
+                let report = ast_baseline.lesion_process_self_model();
+                validate_attention_lesion_report(&report, "lesion_process_self_model")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::NoopNegativeControl) => {
-                let _ = ast_noop_baseline.lesion_attention_schema();
+                let report = ast_noop_baseline.lesion_attention_schema();
+                validate_attention_lesion_report(&report, "lesion_attention_schema")?;
             }
-            _ => {}
+            (protocol, target) => {
+                return Err(format!(
+                    "fail-closed: unsupported ACAL calibration protocol/lesion_target combination: {:?}/{:?}",
+                    protocol, target
+                ));
+            }
         }
 
         let mut prev_focus_c: Option<Digest32> = None;
@@ -3218,6 +3229,13 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
+        let gwt_cal_err = evaluate_acal_calibration_and_recovery(&gwt_noop_case)
+            .err()
+            .expect("noop GWT+HOT lesion in calibration/recovery must fail closed");
+        assert!(
+            gwt_cal_err.contains("lesion_metacognition"),
+            "unexpected GWT+HOT calibration noop error: {gwt_cal_err}"
+        );
         let gwt_report = evaluate_acal_ablation_case(&gwt_noop_case);
         assert!(gwt_report.fail_closed_triggered);
         assert!(!gwt_report.passed);
@@ -3244,6 +3262,13 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
+        let ast_cal_err = evaluate_acal_calibration_and_recovery(&ast_noop_case)
+            .err()
+            .expect("noop AST lesion in calibration/recovery must fail closed");
+        assert!(
+            ast_cal_err.contains("lesion_attention_schema"),
+            "unexpected AST calibration noop error: {ast_cal_err}"
+        );
         let ast_report = evaluate_acal_ablation_case(&ast_noop_case);
         assert!(ast_report.fail_closed_triggered);
         assert!(!ast_report.passed);
