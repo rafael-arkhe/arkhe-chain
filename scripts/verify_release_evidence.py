@@ -27,7 +27,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -243,6 +243,59 @@ EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
+
+HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
+    "human_baseline_score",
+    "candidate_score_under_rule_shift",
+    "min_parity_floor",
+    "jagged_frontier_worst_slice_score",
+)
+
+
+class ReleaseHumanParityFloor(NamedTuple):
+    """Contrato de piso de paridade humana sob mudança de regra para liberação."""
+
+    human_baseline_score: float
+    candidate_score_under_rule_shift: float
+    min_parity_floor: float
+    jagged_frontier_worst_slice_score: float
+
+    @classmethod
+    def from_mapping(cls, raw: dict[str, Any]) -> ReleaseHumanParityFloor:
+        """Constrói o contrato a partir de um dicionário validando a presença das chaves."""
+        if not isinstance(raw, dict):
+            raise TypeError("human_parity_floor deve ser um objeto JSON")
+        missing = [field for field in HUMAN_PARITY_FLOOR_FIELDS if field not in raw]
+        if missing:
+            raise ValueError(f"Campos obrigatórios ausentes em human_parity_floor: {missing!r}")
+        return cls(
+            human_baseline_score=raw["human_baseline_score"],
+            candidate_score_under_rule_shift=raw["candidate_score_under_rule_shift"],
+            min_parity_floor=raw["min_parity_floor"],
+            jagged_frontier_worst_slice_score=raw["jagged_frontier_worst_slice_score"],
+        )
+
+    def required_score(self) -> float:
+        """Retorna a pontuação mínima absoluta exigida para cumprir o piso de paridade."""
+        return self.human_baseline_score * self.min_parity_floor
+
+    def rule_shift_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana do candidato sob mudança de regra."""
+        return self.candidate_score_under_rule_shift / self.human_baseline_score
+
+    def worst_slice_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana na pior fatia da fronteira irregular."""
+        return self.jagged_frontier_worst_slice_score / self.human_baseline_score
+
+    def to_dict(self) -> dict[str, float]:
+        """Serializa o contrato em dicionário canônico."""
+        return {
+            "human_baseline_score": self.human_baseline_score,
+            "candidate_score_under_rule_shift": self.candidate_score_under_rule_shift,
+            "min_parity_floor": self.min_parity_floor,
+            "jagged_frontier_worst_slice_score": self.jagged_frontier_worst_slice_score,
+        }
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
