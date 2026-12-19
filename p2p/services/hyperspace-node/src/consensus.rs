@@ -4723,4 +4723,57 @@ mod tests {
             .validate_submitter_frame_in_memory(&consensus_frame, now, now)
             .expect("balde autenticado de frames de consenso do validador deve permanecer intacto");
     }
+
+    #[test]
+    fn invalid_handshake_signatures_do_not_exhaust_validator_rate_limit_bucket() {
+        let mut engine = MysticetiConsensusEngine::new("node-handshake-sig-order".into());
+        let burst: u32 = 4;
+        engine.rate_limiter = TokenBucketRateLimiter::new(burst, 0.0);
+
+        let validator_sk = SigningKey::generate(&mut OsRng);
+        let validator_pubkey = validator_sk.verifying_key().to_bytes();
+        engine.submitter_acl.allow_peer(validator_pubkey);
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+
+        // Envia N > burst handshakes forjados reivindicando a chave pública do validador
+        // autorizado com assinatura inválida; nenhum deles deve debitar o balde.
+        for i in 1..=(burst + 4) {
+            let mut forged = P2pHandshakeV2::new_signed(&validator_sk, now, [i as u8; 16]);
+            forged.signature[0] ^= 0xFF;
+            let err = engine
+                .validate_handshake(&forged, now)
+                .expect_err("assinatura forjada deve ser rejeitada");
+            assert!(
+                matches!(err, HandshakeError::InvalidSignature),
+                "handshake forjado #{i} deve falhar por assinatura inválida sem debitar rate_limiter, obteve {err:?}"
+            );
+        }
+
+        // O handshake legítimo subsequente do validador autorizado deve ser aceito.
+        let legit = P2pHandshakeV2::new_signed(&validator_sk, now, [0xAA; 16]);
+        let authenticated = engine
+            .validate_handshake(&legit, now)
+            .expect("handshake legítimo não pode sofrer lockout após pacotes forjados");
+        assert_eq!(authenticated, validator_pubkey);
+
+        // Tráfego autenticado continua sujeito ao limite de taxa após esgotar o burst.
+        for i in 1..burst {
+            let extra = P2pHandshakeV2::new_signed(&validator_sk, now, [(0xB0 + i) as u8; 16]);
+            assert_eq!(
+                engine
+                    .validate_handshake(&extra, now)
+                    .expect("handshake autenticado dentro do burst deve ser aceito"),
+                validator_pubkey
+            );
+        }
+        let over_burst = P2pHandshakeV2::new_signed(&validator_sk, now, [0xFF; 16]);
+        let err = engine
+            .validate_handshake(&over_burst, now)
+            .expect_err("handshake autenticado acima do burst deve ser limitado");
+        assert!(
+            matches!(err, HandshakeError::RateLimited),
+            "esperado HandshakeError::RateLimited após esgotar burst legítimo, obteve {err:?}"
+        );
+    }
 }

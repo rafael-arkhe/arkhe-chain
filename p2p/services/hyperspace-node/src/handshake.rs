@@ -231,7 +231,18 @@ impl P2pHandshakeV2 {
 
 /// Contrato de validação fail-closed para admissão de conexões P2P v2 na borda.
 pub trait P2pHandshakeValidator: Send + Sync {
-    /// Valida ACL, autenticidade e rate limit do quadro [`P2pHandshakeV2`] antes de alocar frames de 4 MiB.
+    /// Valida o quadro [`P2pHandshakeV2`] antes de alocar frames de 4 MiB.
+    ///
+    /// # Pré-condição de ordenação
+    ///
+    /// Implementações devem executar as etapas nesta ordem estrita para impedir
+    /// lockout de validadores autorizados por pacotes forjados não autenticados:
+    /// 1. Verificação da janela temporal (`verify_timestamp`, O(1) sem alocação);
+    /// 2. Verificação de ACL fail-closed para `sender_pubkey` (O(1));
+    /// 3. Verificação da assinatura Ed25519 (`verify_signature`) antes de debitar
+    ///    qualquer estado associado à chave pública;
+    /// 4. Aplicação do limite de taxa (`rate_limiter`), contabilizando apenas
+    ///    tráfego autenticado do próprio peer.
     fn validate_handshake(
         &self,
         handshake: &P2pHandshakeV2,
