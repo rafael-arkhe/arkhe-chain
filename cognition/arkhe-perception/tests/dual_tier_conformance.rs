@@ -556,7 +556,6 @@ time.sleep(5.0)
     )
     .expect("gravar worker travado");
 
-    let pid_marker = format!("arkhe_vis_{}_", std::process::id());
     {
         let cfg = TensorRtYoloV8Config {
             engine_path: fake_engine,
@@ -587,18 +586,21 @@ time.sleep(5.0)
         );
     }
 
-    // Após Drop do pipeline, nenhum segmento SHM deste processo deve permanecer em /dev/shm.
-    if let Ok(entries) = std::fs::read_dir("/dev/shm") {
-        let leftovers: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.starts_with(&pid_marker))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "segmentos /dev/shm vazados após Drop/timeout: {leftovers:?}"
-        );
-    }
+    // Após Drop do pipeline, o segmento SHM exato recebido pelo worker deve ter sido removido de /dev/shm.
+    let shm_name_raw = std::fs::read_to_string(test_dir.join("shm_name.txt"))
+        .expect("ler shm_name.txt gravado pelo worker antes de ARK0");
+    let shm_name = shm_name_raw.trim();
+    assert!(
+        !shm_name.is_empty(),
+        "nome do segmento SHM gravado em shm_name.txt não pode ser vazio"
+    );
+    let shm_path = std::path::Path::new("/dev/shm").join(shm_name.trim_start_matches('/'));
+    assert!(
+        !shm_path.exists(),
+        "segmento /dev/shm vazado após Drop/timeout: {}",
+        shm_path.display()
+    );
+    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
