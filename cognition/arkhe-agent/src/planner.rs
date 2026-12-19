@@ -4,7 +4,8 @@
 //! Strictly adheres to ADR-001: generated plans are proposals only and carry no
 //! execution or signing authority.
 use crate::{build_plan_record, Plan, PlanStep};
-use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord};
+use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_metacognition::TauEpistemicStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,12 +20,62 @@ pub struct PlanningTask {
     pub protected_nodes: BTreeSet<String>,
 }
 
+/// Intervenção contrafactual (`do(X)`) sobre um nó do DAG causal de planejamento.
+///
+/// Aplica cirurgia de grafo substituindo as dependências de entrada de `do_node`
+/// por `override_dependencies` (vazio para remover dependências de entrada e fixar
+/// o nó sem pré-requisitos causais anteriores).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterfactualIntervention {
+    /// Nó alvo da intervenção `do(X)`.
+    pub do_node: String,
+    /// Novo conjunto de pré-requisitos diretos `(prereq -> do_node)` que substitui
+    /// as arestas de entrada originais de `do_node`.
+    pub override_dependencies: Vec<String>,
+}
+
+/// Relatório determinístico de verificação contrafactual (`do(X)`).
+///
+/// Mantém aderência estrita ao ADR-001 (plano contrafactual é estritamente uma
+/// proposta, sem autoridade de execução ou assinatura) e disciplina epistemológica τ
+/// (`DERIVADO` em simulação determinística em memória).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterfactualCheckReport {
+    /// Identificador da tarefa avaliada.
+    pub task_id: String,
+    /// Nó alvo da intervenção `do(X)`.
+    pub do_node: String,
+    /// Digest criptográfico do plano factual (baseline sem intervenção).
+    pub baseline_plan_digest: Digest32,
+    /// Digest criptográfico do plano contrafactual (pós-intervenção).
+    pub counterfactual_plan_digest: Digest32,
+    /// Nós ancestrais/independentes não afetados pela intervenção `do(X)`
+    /// na ordem topológica do plano baseline.
+    pub unaffected_ancestors: Vec<String>,
+    /// Verdadeiro quando a ordem relativa de todos os nós ancestrais não afetados
+    /// é preservada entre o plano baseline e o plano contrafactual.
+    pub unaffected_order_preserved: bool,
+    /// Verdadeiro quando todos os nós de `protected_nodes` preservam o marcador
+    /// `protected = true` no plano contrafactual.
+    pub protected_invariants_preserved: bool,
+    /// Classificação epistemológica τ (sempre `DerivadoSimulacaoEmMemoria` em simulação).
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual canônico τ (sempre `"DERIVADO"` em simulação determinística).
+    pub tau_label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanningError {
     EmptyTask,
     DuplicateNode(String),
     UnknownDependencyNode(String),
     CycleDetected,
+    /// Intervenção contrafactual tentou alterar ou contornar um nó protegido.
+    ProtectedNodeViolation(String),
+    /// Invariante estrutural do DAG causal foi violado durante a avaliação contrafactual.
+    StructuralInvariantViolation(String),
+    /// Planejador não implementa avaliação contrafactual (fail-closed).
+    CounterfactualNotSupported,
 }
 
 impl fmt::Display for PlanningError {
@@ -36,6 +87,21 @@ impl fmt::Display for PlanningError {
                 write!(f, "dependency references unknown node: {node}")
             }
             Self::CycleDetected => write!(f, "planning dependency graph contains a cycle"),
+            Self::ProtectedNodeViolation(node) => {
+                write!(
+                    f,
+                    "intervenção contrafactual viola invariante de nó protegido: {node}"
+                )
+            }
+            Self::StructuralInvariantViolation(reason) => {
+                write!(
+                    f,
+                    "violação de invariante estrutural contrafactual: {reason}"
+                )
+            }
+            Self::CounterfactualNotSupported => {
+                write!(f, "planejador não suporta avaliação contrafactual")
+            }
         }
     }
 }
@@ -50,6 +116,18 @@ pub trait Planner {
         intent: &WorkIntent,
         task: &PlanningTask,
     ) -> Result<(Plan, WorkerExecutionRecord), PlanningError>;
+
+    /// Avalia uma intervenção contrafactual `do(X)` sobre `task`, retornando a
+    /// proposta de plano contrafactual (ADR-001), o registro de execução do worker
+    /// e o relatório de verificação estrutural rotulado como `DERIVADO`.
+    fn evaluate_counterfactual(
+        &self,
+        _intent: &WorkIntent,
+        _task: &PlanningTask,
+        _intervention: &CounterfactualIntervention,
+    ) -> Result<(Plan, WorkerExecutionRecord, CounterfactualCheckReport), PlanningError> {
+        Err(PlanningError::CounterfactualNotSupported)
+    }
 }
 
 /// Minimal deterministic dependency-DAG planner using lexicographical Kahn
