@@ -325,6 +325,7 @@ pub struct EpisodeWindowStats {
     pub max_memory_bytes: usize,
     pub evicted_entries: u64,
     pub max_page_size: usize,
+    pub ood_recovery_edges: usize,
 }
 
 /// Página retornada por consultas paginadas sobre a janela episódica limitada.
@@ -351,10 +352,15 @@ struct WindowEntry {
     record_hash: Digest32,
     metadata: EpisodicReceiptMetadata,
     causal_parents: Vec<Digest32>,
+    ood_recovery_edge: Option<OodRecoveryEdge>,
     estimated_bytes: usize,
 }
 
-fn estimate_entry_bytes(metadata: &EpisodicReceiptMetadata, causal_parents: &[Digest32]) -> usize {
+fn estimate_entry_bytes(
+    metadata: &EpisodicReceiptMetadata,
+    causal_parents: &[Digest32],
+    ood_recovery_edge: Option<&OodRecoveryEdge>,
+) -> usize {
     // Contabiliza a estrutura base, o índice primário (BTreeMap/HashMap) e o custo
     // das chaves nos índices secundários para manter o teto de memória determinístico.
     let base = std::mem::size_of::<WindowEntry>() + std::mem::size_of::<(u64, Digest32)>() + 64;
@@ -367,7 +373,17 @@ fn estimate_entry_bytes(metadata: &EpisodicReceiptMetadata, causal_parents: &[Di
     let outcome_bytes = metadata.outcome.as_ref().map_or(0, String::len);
     let parents_bytes =
         causal_parents.len() * (std::mem::size_of::<Digest32>() * 2 + std::mem::size_of::<u64>());
-    base + goal_bytes + anchor_bytes + action_bytes + outcome_bytes + parents_bytes
+    let edge_index_bytes = if ood_recovery_edge.is_some() {
+        3 * (std::mem::size_of::<Digest32>() + std::mem::size_of::<u64>() + 24)
+    } else {
+        0
+    };
+    base + goal_bytes
+        + anchor_bytes
+        + action_bytes
+        + outcome_bytes
+        + parents_bytes
+        + edge_index_bytes
 }
 
 fn remove_from_posting_map<K: Eq + std::hash::Hash>(
@@ -400,6 +416,9 @@ pub struct BoundedEpisodeWindow {
     by_goal: HashMap<String, BTreeSet<u64>>,
     by_anchor_state: HashMap<String, BTreeSet<u64>>,
     by_causal_parent: HashMap<Digest32, BTreeSet<u64>>,
+    by_ood_fault: HashMap<Digest32, BTreeSet<u64>>,
+    by_recovery_decision: HashMap<Digest32, BTreeSet<u64>>,
+    by_verified_state: HashMap<Digest32, u64>,
     estimated_memory_bytes: usize,
     evicted_entries: u64,
 }
@@ -416,6 +435,9 @@ impl BoundedEpisodeWindow {
             by_goal: HashMap::new(),
             by_anchor_state: HashMap::new(),
             by_causal_parent: HashMap::new(),
+            by_ood_fault: HashMap::new(),
+            by_recovery_decision: HashMap::new(),
+            by_verified_state: HashMap::new(),
             estimated_memory_bytes: 0,
             evicted_entries: 0,
         })
@@ -441,6 +463,7 @@ impl BoundedEpisodeWindow {
             max_memory_bytes: self.config.max_memory_bytes,
             evicted_entries: self.evicted_entries,
             max_page_size: self.config.max_page_size,
+            ood_recovery_edges: self.by_verified_state.len(),
         }
     }
 
@@ -475,6 +498,17 @@ impl BoundedEpisodeWindow {
         for parent in &entry.causal_parents {
             remove_from_posting_map(&mut self.by_causal_parent, parent, entry.sequence);
         }
+        if let Some(edge) = entry.ood_recovery_edge {
+            remove_from_posting_map(&mut self.by_ood_fault, &edge.ood_fault_hash, entry.sequence);
+            remove_from_posting_map(
+                &mut self.by_recovery_decision,
+                &edge.recovery_decision_hash,
+                entry.sequence,
+            );
+            if self.by_verified_state.get(&edge.verified_state_hash) == Some(&entry.sequence) {
+                self.by_verified_state.remove(&edge.verified_state_hash);
+            }
+        }
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
             .saturating_sub(entry.estimated_bytes);
@@ -489,14 +523,22 @@ impl BoundedEpisodeWindow {
         true
     }
 
-    /// Insere ou atualiza um episódio na janela respeitando `max_entries` e `max_memory_bytes`.
-    pub fn insert(
+    fn insert_internal(
         &mut self,
         record_hash: Digest32,
         metadata: EpisodicReceiptMetadata,
         causal_parents: Vec<Digest32>,
+        ood_recovery_edge: Option<OodRecoveryEdge>,
     ) -> Result<u64, String> {
-        let entry_bytes = estimate_entry_bytes(&metadata, &causal_parents);
+        let preserved_edge = match ood_recovery_edge {
+            Some(edge) => Some(edge),
+            None => self
+                .seq_by_hash
+                .get(&record_hash)
+                .and_then(|seq| self.entries_by_seq.get(seq))
+                .and_then(|entry| entry.ood_recovery_edge),
+        };
+        let entry_bytes = estimate_entry_bytes(&metadata, &causal_parents, preserved_edge.as_ref());
         if entry_bytes > self.config.max_memory_bytes {
             return Err(format!(
                 "episódio excede o teto max_memory_bytes da BoundedEpisodeWindow ({} > {})",
@@ -543,18 +585,150 @@ impl BoundedEpisodeWindow {
                 .or_default()
                 .insert(sequence);
         }
+        if let Some(edge) = preserved_edge {
+            self.by_ood_fault
+                .entry(edge.ood_fault_hash)
+                .or_default()
+                .insert(sequence);
+            self.by_recovery_decision
+                .entry(edge.recovery_decision_hash)
+                .or_default()
+                .insert(sequence);
+            self.by_verified_state
+                .insert(edge.verified_state_hash, sequence);
+        }
 
         let entry = WindowEntry {
             sequence,
             record_hash,
             metadata,
             causal_parents,
+            ood_recovery_edge: preserved_edge,
             estimated_bytes: entry_bytes,
         };
         self.entries_by_seq.insert(sequence, entry);
         self.seq_by_hash.insert(record_hash, sequence);
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(entry_bytes);
         Ok(sequence)
+    }
+
+    /// Insere ou atualiza um episódio na janela respeitando `max_entries` e `max_memory_bytes`.
+    pub fn insert(
+        &mut self,
+        record_hash: Digest32,
+        metadata: EpisodicReceiptMetadata,
+        causal_parents: Vec<Digest32>,
+    ) -> Result<u64, String> {
+        self.insert_internal(record_hash, metadata, causal_parents, None)
+    }
+
+    /// Insere ou atualiza um encadeamento tipado `OodRecoveryEdge` na janela limitada,
+    /// indexado pelo `verified_state_hash` e pelos índices secundários de anomalia e decisão.
+    pub fn insert_ood_recovery_edge(
+        &mut self,
+        edge: OodRecoveryEdge,
+        metadata: EpisodicReceiptMetadata,
+        causal_parents: Vec<Digest32>,
+    ) -> Result<u64, String> {
+        edge.validate()?;
+        self.insert_internal(
+            edge.verified_state_hash,
+            metadata,
+            causal_parents,
+            Some(edge),
+        )
+    }
+
+    /// Recupera a aresta `OodRecoveryEdge` associada a `verified_state_hash`, se presente na janela.
+    pub fn get_ood_recovery_edge(&self, verified_state_hash: Digest32) -> Option<OodRecoveryEdge> {
+        let seq = self.by_verified_state.get(&verified_state_hash)?;
+        self.entries_by_seq
+            .get(seq)
+            .and_then(|e| e.ood_recovery_edge)
+    }
+
+    fn matches_ood_edge_filters(edge: &OodRecoveryEdge, query: &OodRecoveryQuery) -> bool {
+        if let Some(want_fault) = query.ood_fault_hash {
+            if edge.ood_fault_hash != want_fault {
+                return false;
+            }
+        }
+        if let Some(want_decision) = query.recovery_decision_hash {
+            if edge.recovery_decision_hash != want_decision {
+                return false;
+            }
+        }
+        if let Some(want_verified) = query.verified_state_hash {
+            if edge.verified_state_hash != want_verified {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Seleciona arestas `OodRecoveryEdge` indexadas na janela em ordem decrescente de sequência.
+    pub fn select_ood_recovery_edges(
+        &self,
+        query: &OodRecoveryQuery,
+        max_candidates: usize,
+    ) -> Vec<OodRecoveryEdge> {
+        if max_candidates == 0 || self.by_verified_state.is_empty() {
+            return Vec::new();
+        }
+
+        if let Some(want_verified) = query.verified_state_hash {
+            return self
+                .get_ood_recovery_edge(want_verified)
+                .filter(|edge| Self::matches_ood_edge_filters(edge, query))
+                .into_iter()
+                .collect();
+        }
+
+        let mut smallest_posting: Option<&BTreeSet<u64>> = None;
+        if let Some(want_fault) = query.ood_fault_hash {
+            let Some(posting) = self.by_ood_fault.get(&want_fault) else {
+                return Vec::new();
+            };
+            smallest_posting = Some(posting);
+        }
+        if let Some(want_decision) = query.recovery_decision_hash {
+            let Some(posting) = self.by_recovery_decision.get(&want_decision) else {
+                return Vec::new();
+            };
+            if smallest_posting.is_none_or(|cur| posting.len() < cur.len()) {
+                smallest_posting = Some(posting);
+            }
+        }
+
+        let mut edges = Vec::with_capacity(max_candidates.min(self.by_verified_state.len()));
+        if let Some(posting) = smallest_posting {
+            for &seq in posting.iter().rev() {
+                if let Some(edge) = self
+                    .entries_by_seq
+                    .get(&seq)
+                    .and_then(|entry| entry.ood_recovery_edge)
+                {
+                    if Self::matches_ood_edge_filters(&edge, query) {
+                        edges.push(edge);
+                        if edges.len() >= max_candidates {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            for entry in self.entries_by_seq.values().rev() {
+                if let Some(edge) = entry.ood_recovery_edge {
+                    if Self::matches_ood_edge_filters(&edge, query) {
+                        edges.push(edge);
+                        if edges.len() >= max_candidates {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        edges
     }
 
     /// Recupera os metadados episódicos associados a `record_hash`, se presentes na janela.
@@ -782,6 +956,169 @@ impl EpisodicReceiptIndex {
     /// Retorna os metadados episódicos associados a `record_hash`, se ainda estiverem na janela.
     pub async fn get_metadata(&self, record_hash: Digest32) -> Option<EpisodicReceiptMetadata> {
         self.window.read().await.get_metadata(record_hash)
+    }
+
+    async fn verify_edge_against_graph(
+        &self,
+        edge: OodRecoveryEdge,
+    ) -> Result<(VerifiedOodRecoveryRecord, Vec<Digest32>), String> {
+        edge.validate()?;
+        let envelopes = self
+            .graph
+            .get_batch(&[
+                edge.ood_fault_hash,
+                edge.recovery_decision_hash,
+                edge.verified_state_hash,
+            ])
+            .await?;
+
+        let fault_env = envelopes.get(&edge.ood_fault_hash).ok_or_else(|| {
+            format!(
+                "nó de anomalia OOD inexistente no WormGraph: {}",
+                edge.ood_fault_hash.to_hex()
+            )
+        })?;
+        if fault_env.kind != OOD_FAULT_ENVELOPE_KIND {
+            return Err(format!(
+                "nó {} não é uma anomalia OOD válida (esperado '{}', obtido '{}')",
+                edge.ood_fault_hash.to_hex(),
+                OOD_FAULT_ENVELOPE_KIND,
+                fault_env.kind
+            ));
+        }
+        if WormGraph::compute_record_hash(fault_env) != fault_env.record_hash {
+            return Err("envelope de anomalia OOD falhou na verificação de digest canônico".into());
+        }
+
+        let decision_env = envelopes.get(&edge.recovery_decision_hash).ok_or_else(|| {
+            format!(
+                "nó de decisão de recuperação inexistente no WormGraph: {}",
+                edge.recovery_decision_hash.to_hex()
+            )
+        })?;
+        if WormGraph::compute_record_hash(decision_env) != decision_env.record_hash {
+            return Err(
+                "envelope de decisão de recuperação falhou na verificação de digest canônico"
+                    .into(),
+            );
+        }
+        if !decision_env.causal_parents.contains(&edge.ood_fault_hash) {
+            return Err(format!(
+                "decisão de recuperação {} sem vínculo causal com o nó de anomalia OOD {}",
+                edge.recovery_decision_hash.to_hex(),
+                edge.ood_fault_hash.to_hex()
+            ));
+        }
+
+        let verified_env = envelopes.get(&edge.verified_state_hash).ok_or_else(|| {
+            format!(
+                "nó de estado verificado inexistente no WormGraph: {}",
+                edge.verified_state_hash.to_hex()
+            )
+        })?;
+        if WormGraph::compute_record_hash(verified_env) != verified_env.record_hash {
+            return Err(
+                "envelope de estado verificado falhou na verificação de digest canônico".into(),
+            );
+        }
+        if !verified_env
+            .causal_parents
+            .contains(&edge.recovery_decision_hash)
+        {
+            return Err(format!(
+                "estado verificado {} sem vínculo causal com a decisão de recuperação {}",
+                edge.verified_state_hash.to_hex(),
+                edge.recovery_decision_hash.to_hex()
+            ));
+        }
+
+        let anchor = self.graph.onchain_anchor(edge.verified_state_hash).await;
+        let finalized_onchain = anchor.is_some();
+        let record = VerifiedOodRecoveryRecord {
+            edge,
+            edge_digest: edge.edge_digest(),
+            ood_fault_kind: fault_env.kind.clone(),
+            recovery_decision_kind: decision_env.kind.clone(),
+            verified_state_kind: verified_env.kind.clone(),
+            mmr_leaf_count: anchor.as_ref().map(|a| a.mmr_leaf_count),
+            mmr_root: anchor.as_ref().map(|a| a.mmr_root.to_hex()),
+            action_gate_receipt_hash: anchor
+                .as_ref()
+                .and_then(|a| a.action_gate_receipt_hash)
+                .map(|d| d.to_hex()),
+            evm_tx_hash: anchor.as_ref().map(|a| a.evm_tx_hash.clone()),
+            evm_block_number: anchor.as_ref().and_then(|a| a.evm_block_number),
+            finalized_onchain,
+        };
+        Ok((record, verified_env.causal_parents.clone()))
+    }
+
+    /// Persiste e indexa um encadeamento causal `OodRecoveryEdge` na `BoundedEpisodeWindow`
+    /// somente após verificar em modo fail-closed que:
+    /// 1. `ood_fault_hash` existe no `WormGraph` com `kind == OOD_FAULT_ENVELOPE_KIND`;
+    /// 2. `recovery_decision_hash` referencia `ood_fault_hash` em `causal_parents`;
+    /// 3. `verified_state_hash` referencia `recovery_decision_hash` em `causal_parents`.
+    pub async fn record_ood_recovery_edge(
+        &self,
+        edge: OodRecoveryEdge,
+        metadata: EpisodicReceiptMetadata,
+    ) -> Result<VerifiedOodRecoveryRecord, String> {
+        let (record, causal_parents) = self.verify_edge_against_graph(edge).await?;
+        self.window
+            .write()
+            .await
+            .insert_ood_recovery_edge(edge, metadata, causal_parents)?;
+        Ok(record)
+    }
+}
+
+#[async_trait]
+impl OodRecoveryProvenanceReader for EpisodicReceiptIndex {
+    async fn query_ood_recoveries(
+        &self,
+        query: &OodRecoveryQuery,
+    ) -> Result<Vec<VerifiedOodRecoveryRecord>, String> {
+        let stats = self.window.read().await.stats();
+        let effective_limit = query.limit.min(stats.max_page_size);
+        if effective_limit == 0 || stats.ood_recovery_edges == 0 {
+            return Ok(Vec::new());
+        }
+
+        let candidates = {
+            let window = self.window.read().await;
+            window.select_ood_recovery_edges(query, stats.ood_recovery_edges)
+        };
+
+        let mut verified_records = Vec::with_capacity(effective_limit.min(candidates.len()));
+        for edge in candidates {
+            let (record, _) = self.verify_edge_against_graph(edge).await?;
+            if query.require_onchain_finality && !record.is_onchain_finalized() {
+                continue;
+            }
+            verified_records.push(record);
+            if verified_records.len() >= effective_limit {
+                break;
+            }
+        }
+        Ok(verified_records)
+    }
+
+    async fn verify_ood_recovery_chain(
+        &self,
+        verified_state_hash: Digest32,
+    ) -> Result<Option<VerifiedOodRecoveryRecord>, String> {
+        let edge = self
+            .window
+            .read()
+            .await
+            .get_ood_recovery_edge(verified_state_hash);
+        match edge {
+            Some(edge) => self
+                .verify_edge_against_graph(edge)
+                .await
+                .map(|(record, _)| Some(record)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1016,5 +1353,76 @@ mod tests {
             .expect("ordem diferente produz digest diferente");
         assert_ne!(edge.edge_digest(), Digest32::ZERO);
         assert_ne!(edge.edge_digest(), swapped.edge_digest());
+    }
+
+    #[test]
+    fn window_evicts_ood_recovery_edges_fifo_and_cleans_secondary_indices() {
+        let cfg = BoundedEpisodeWindowConfig::new(2, 16 * 1024, 4).unwrap();
+        let mut window = BoundedEpisodeWindow::new(cfg).unwrap();
+
+        let edge_1 = OodRecoveryEdge::new(
+            Digest32([0x01; 32]),
+            Digest32([0x02; 32]),
+            Digest32([0x03; 32]),
+        )
+        .unwrap();
+        let edge_2 = OodRecoveryEdge::new(
+            Digest32([0x11; 32]),
+            Digest32([0x12; 32]),
+            Digest32([0x13; 32]),
+        )
+        .unwrap();
+        let edge_3 = OodRecoveryEdge::new(
+            Digest32([0x21; 32]),
+            Digest32([0x22; 32]),
+            Digest32([0x23; 32]),
+        )
+        .unwrap();
+
+        window
+            .insert_ood_recovery_edge(
+                edge_1,
+                EpisodicReceiptMetadata::default(),
+                vec![edge_1.recovery_decision_hash],
+            )
+            .unwrap();
+        window
+            .insert_ood_recovery_edge(
+                edge_2,
+                EpisodicReceiptMetadata::default(),
+                vec![edge_2.recovery_decision_hash],
+            )
+            .unwrap();
+        window
+            .insert_ood_recovery_edge(
+                edge_3,
+                EpisodicReceiptMetadata::default(),
+                vec![edge_3.recovery_decision_hash],
+            )
+            .unwrap();
+
+        assert_eq!(window.len(), 2);
+        assert_eq!(window.stats().ood_recovery_edges, 2);
+        assert!(window
+            .get_ood_recovery_edge(edge_1.verified_state_hash)
+            .is_none());
+        assert_eq!(
+            window.get_ood_recovery_edge(edge_2.verified_state_hash),
+            Some(edge_2)
+        );
+        assert_eq!(
+            window.get_ood_recovery_edge(edge_3.verified_state_hash),
+            Some(edge_3)
+        );
+        assert!(window
+            .select_ood_recovery_edges(
+                &OodRecoveryQuery {
+                    ood_fault_hash: Some(edge_1.ood_fault_hash),
+                    require_onchain_finality: false,
+                    ..Default::default()
+                },
+                4
+            )
+            .is_empty());
     }
 }
