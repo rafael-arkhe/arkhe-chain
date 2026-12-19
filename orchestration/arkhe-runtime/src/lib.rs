@@ -54,6 +54,7 @@ pub mod pg_broker;
 pub mod policy;
 pub mod portable_wer;
 pub mod preview;
+pub mod readiness_barrier;
 pub mod run_report;
 pub mod server;
 #[cfg(feature = "sqlite-activation")]
