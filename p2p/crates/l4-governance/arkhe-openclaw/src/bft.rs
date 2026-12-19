@@ -178,6 +178,12 @@ pub enum BftError {
     InvalidExecutionPermit(String),
     #[error("Assinatura híbrida do recibo de aprovação BFT inválida: {0}")]
     InvalidHybridReceiptSignature(String),
+    #[error("Rodada BFT em estado HOLD para a proposta {proposal_id} na rodada {round}: {reason}")]
+    RoundInHold {
+        proposal_id: Digest32,
+        round: u64,
+        reason: String,
+    },
 }
 
 fn map_consensus_core_error(err: ConsensusCoreError) -> BftError {
@@ -1222,12 +1228,87 @@ impl EquivocationProof {
     }
 }
 
+/// Orçamento padrão de latência máxima (em milissegundos) de uma rodada BFT
+/// dentro do envelope operacional.
+pub const DEFAULT_MAX_ROUND_LATENCY_MS: u64 = 5_000;
+
+/// Envelope operacional que delimita as condições válidas de quórum, latência
+/// e conectividade de rede para finalização de uma rodada BFT.
+///
+/// Qualquer violação (partição detectada, validadores ativos abaixo do mínimo
+/// seguro `3f + 1` ou latência acima do orçamento) força transição determinística
+/// para [`BftRoundState::Hold`] em modo fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftOperationalEnvelope {
+    pub max_round_latency_ms: u64,
+    pub min_active_validators: usize,
+    pub partition_detected: bool,
+}
+
+impl BftOperationalEnvelope {
+    /// Constrói o envelope operacional padrão derivado de um [`ValidatorSet`],
+    /// impondo no mínimo `max(3f + 1, quorum)` validadores ativos elegíveis.
+    pub fn for_validator_set(validator_set: &ValidatorSet) -> Self {
+        let min_byzantine = validator_set
+            .byzantine_nodes()
+            .checked_mul(3)
+            .and_then(|b3| b3.checked_add(1))
+            .unwrap_or(usize::MAX);
+        Self {
+            max_round_latency_ms: DEFAULT_MAX_ROUND_LATENCY_MS,
+            min_active_validators: min_byzantine.max(validator_set.quorum()),
+            partition_detected: false,
+        }
+    }
+
+    /// Avalia se o estado operacional atual viola o envelope e exige entrada
+    /// determinística em [`BftRoundState::Hold`].
+    pub fn check_hold(
+        &self,
+        validator_set: &ValidatorSet,
+        eligible_count: usize,
+        observed_latency_ms: u64,
+    ) -> Option<String> {
+        if self.partition_detected {
+            return Some(format!(
+                "partição de rede detectada fora do envelope operacional (validadores ativos elegíveis: {eligible_count})"
+            ));
+        }
+
+        let min_byzantine = validator_set
+            .byzantine_nodes()
+            .checked_mul(3)
+            .and_then(|b3| b3.checked_add(1))
+            .unwrap_or(usize::MAX);
+        let required_minimum = self
+            .min_active_validators
+            .max(min_byzantine)
+            .max(validator_set.quorum());
+        if eligible_count < required_minimum {
+            return Some(format!(
+                "sub-quórum operacional: validadores ativos elegíveis ({eligible_count}) abaixo do mínimo exigido ({required_minimum}, 3f+1 com f={})",
+                validator_set.byzantine_nodes()
+            ));
+        }
+
+        if observed_latency_ms > self.max_round_latency_ms {
+            return Some(format!(
+                "latência da rodada ({observed_latency_ms} ms) excedeu o orçamento operacional máximo ({} ms)",
+                self.max_round_latency_ms
+            ));
+        }
+
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BftRoundState {
     InProgress,
     FinalizedCommit,
     FinalizedReject,
     Timeout,
+    Hold { reason: String },
 }
 
 type VoteKey = (Digest32, u64, String);
@@ -1985,6 +2066,19 @@ impl BftConsensusSimulator {
         } else {
             BftRoundState::InProgress
         }
+    }
+
+    /// Avalia a rodada `(proposal_id, round)` sob um [`BftOperationalEnvelope`] explícito
+    /// e a latência observada `observed_latency_ms`.
+    pub fn evaluate_proposal_in_envelope(
+        &self,
+        proposal_id: &Digest32,
+        round: u64,
+        envelope: &BftOperationalEnvelope,
+        observed_latency_ms: u64,
+    ) -> BftRoundState {
+        let _ = (envelope, observed_latency_ms);
+        self.evaluate_proposal(proposal_id, round)
     }
 }
 

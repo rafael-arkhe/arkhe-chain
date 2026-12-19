@@ -255,7 +255,9 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             .ok_or(L4PipelineError::ProposalNotAdmitted(*proposal_id))?;
         let state = self.bft.evaluate_proposal(proposal_id, round);
         Ok(match state {
-            BftRoundState::InProgress | BftRoundState::Timeout => ProposalVerdict::Pending,
+            BftRoundState::InProgress | BftRoundState::Timeout | BftRoundState::Hold { .. } => {
+                ProposalVerdict::Pending
+            }
             BftRoundState::FinalizedReject => ProposalVerdict::Rejected,
             BftRoundState::FinalizedCommit => {
                 if proposal.scope.requires_human_quorum() {
