@@ -1745,8 +1745,9 @@ impl BftConsensusSimulator {
 
     /// Verifica e aplica evidência externa de equivocação, encarcerando permanentemente o
     /// validador infrator na época atual, aplicando slashing na reputação e invalidando
-    /// imediatamente qualquer certificado em cache cujo subconjunto remanescente caia abaixo
-    /// de `2f + 1`.
+    /// imediatamente qualquer certificado em cache que dependa do validador punido (ou
+    /// re-selando-o sem votos punidos/inelegíveis apenas se o subconjunto remanescente
+    /// atingir `validator_set.quorum()` e preservar o piso de segurança bizantina `3f + 1`).
     pub fn apply_equivocation_proof(&mut self, proof: EquivocationProof) -> Result<(), BftError> {
         proof.verify(&self.validator_set)?;
         self.jail_validator(proof);
@@ -1754,39 +1755,52 @@ impl BftConsensusSimulator {
     }
 
     fn invalidate_certificates_for_punished_validator(&mut self, voter_id: &str) {
-        let min_bft_quorum = self
+        let quorum = self.validator_set.quorum();
+        let active_safety_ok = self
             .validator_set
-            .byzantine_nodes()
-            .saturating_mul(2)
-            .saturating_add(1);
-        let jailed = &self.jailed_validators;
-        let reputation = &self.reputation;
-        let validator_set = &self.validator_set;
-        let min_reputation_bps = self.min_reputation_bps;
-        self.certificates.retain(|_, cert| {
-            let depends_on_punished = cert.votes.iter().any(|v| v.voter_id == voter_id);
-            if !depends_on_punished {
-                return true;
+            .check_active_byzantine_safety(self.eligible_validator_count())
+            .is_ok();
+        let affected_keys: Vec<(Digest32, u64)> = self
+            .certificates
+            .iter()
+            .filter(|(_, cert)| cert.votes.iter().any(|v| v.voter_id == voter_id))
+            .map(|(k, _)| *k)
+            .collect();
+
+        for key in affected_keys {
+            let Some(cert) = self.certificates.remove(&key) else {
+                continue;
+            };
+            if !active_safety_ok {
+                continue;
             }
-            let remaining_eligible = cert
+            let remaining_votes: Vec<BftVote> = cert
                 .votes
-                .iter()
-                .filter(|v| {
-                    !jailed.contains(&v.voter_id)
-                        && validator_set.pubkey_bytes(&v.voter_id).is_some_and(|pk| {
-                            reputation
-                                .get(&pk)
-                                .is_some_and(|rep| rep.equivocation_slashes() == 0)
-                                && reputation.is_eligible_at_epoch(
-                                    &pk,
-                                    validator_set.epoch(),
-                                    min_reputation_bps,
-                                )
-                        })
-                })
-                .count();
-            remaining_eligible >= min_bft_quorum
-        });
+                .into_iter()
+                .filter(|v| v.voter_id != voter_id && self.is_voter_eligible(&v.voter_id))
+                .collect();
+            if remaining_votes.len() >= quorum {
+                if let Ok(resealed) = QuorumCertificate::seal(
+                    &self.validator_set,
+                    cert.proposal_id,
+                    cert.round,
+                    cert.approve,
+                    remaining_votes,
+                ) {
+                    if resealed
+                        .verify_with_reputation(
+                            &self.validator_set,
+                            &self.reputation,
+                            &self.jailed_validators,
+                            self.min_reputation_bps,
+                        )
+                        .is_ok()
+                    {
+                        self.certificates.insert(key, resealed);
+                    }
+                }
+            }
+        }
     }
 
     fn punish_validator(&mut self, voter_id: &str) -> bool {
@@ -1820,11 +1834,7 @@ impl BftConsensusSimulator {
             return Err(BftError::ProposalNotAdmitted(vote.proposal_id));
         }
 
-        vote.verify_cbor_signature(&self.validator_set)?;
-        if let Err(err) = vote.verify_consensus_core_signature(&self.validator_set) {
-            self.punish_validator(&vote.voter_id);
-            return Err(err);
-        }
+        vote.verify(&self.validator_set)?;
 
         if self.jailed_validators.contains(&vote.voter_id) {
             return Err(BftError::ValidatorJailed {
@@ -2197,8 +2207,18 @@ pub(crate) mod tests {
         let sealed_cert = sim.quorum_certificate(&prop, 1).unwrap().clone();
         sealed_cert.verify(&vset).unwrap();
 
-        // Validator 0 equivocates late in the same round
-        let (equivocator_id, equivocator_key) = &keys[0];
+        // Validator 14 (not a signer of the sealed 14-vote QC) equivocates late in the same round
+        let (equivocator_id, equivocator_key) = &keys[14];
+        let initial_vote = BftVote::new_signed(
+            &vset,
+            equivocator_id.clone(),
+            prop,
+            true,
+            1,
+            equivocator_key,
+        )
+        .unwrap();
+        sim.cast_vote(initial_vote).unwrap();
         let conflicting_vote = BftVote::new_signed(
             &vset,
             equivocator_id.clone(),
@@ -3862,7 +3882,8 @@ pub(crate) mod tests {
         empty_core_sig.consensus_core_signature.clear();
         assert_eq!(empty_core_sig.verify(&vset), Err(BftError::UnsignedVote));
 
-        // cast_vote deve rejeitar o voto envenenado ANTES de inseri-lo em self.votes e punir o remetente.
+        // cast_vote deve rejeitar o voto envenenado ANTES de inseri-lo em self.votes,
+        // sem aplicar jail nem slashing (slashing exige EquivocationProof verificado).
         assert_eq!(
             sim.cast_vote(poisoned.clone()),
             Err(BftError::InvalidSignature {
@@ -3870,21 +3891,21 @@ pub(crate) mod tests {
             })
         );
         assert!(
-            sim.is_jailed(byz_id),
-            "remetente com assinatura CBOR válida e consensus_core_signature corrompida deve sofrer jail"
+            !sim.is_jailed(byz_id),
+            "rejeição de consensus_core_signature inválida não deve aplicar jail sem EquivocationProof"
         );
         let rep = sim.reputation_tracker().get(&byz_pk).unwrap();
-        assert_eq!(rep.equivocation_slashes(), 1);
-        assert_eq!(rep.bonded_stake(), bond_before / 2);
+        assert_eq!(rep.equivocation_slashes(), 0);
+        assert_eq!(rep.bonded_stake(), bond_before);
 
-        // Replay do voto envenenado não pode aplicar slashing duplo.
+        // Replay do voto envenenado continua sendo rejeitado sem aplicar slashing.
         assert!(sim.cast_vote(poisoned).is_err());
         assert_eq!(
             sim.reputation_tracker()
                 .get(&byz_pk)
                 .unwrap()
                 .equivocation_slashes(),
-            1
+            0
         );
 
         // Os 4 validadores honestos restantes devem selar o QuorumCertificate normalmente sem travamento.
@@ -3981,9 +4002,9 @@ pub(crate) mod tests {
         );
 
         // Cenário B: n=20, f=4 (quórum=14, 2f+1=9).
-        // Mesmo quando o subconjunto remanescente (13) permanece >= 2f+1 (9),
-        // issue_approval_receipt DEVE revalidar via verify_with_reputation e falhar fechado
-        // porque um signatário do QC em cache está jailed/slashed.
+        // Após punição de 1 dos 14 signatários, o subconjunto remanescente (13) cai abaixo de
+        // validator_set.quorum() (14), mesmo permanecendo >= 2f+1 (9). O QC em cache deve ser
+        // invalidado imediatamente e issue_approval_receipt deve falhar fechado com ProposalNotCommitted.
         let (vset_20, keys_20) = make_validator_swarm("arkhe-qc-invalidate-20", 1, 20, 4);
         let mut sim_20 =
             BftConsensusSimulator::new_with_rsi_governance(vset_20.clone(), policy).unwrap();
@@ -4025,10 +4046,148 @@ pub(crate) mod tests {
         let proof_20 = EquivocationProof::new(&vset_20, v_yes_20, v_no_20).unwrap();
         sim_20.apply_equivocation_proof(proof_20).unwrap();
 
+        assert!(
+            sim_20.quorum_certificate(&prop.proposal_id, 1).is_none(),
+            "QC sub-quórum (13 < quorum=14) deve ser invalidado imediatamente"
+        );
         assert_eq!(
             sim_20.issue_approval_receipt(&prop.proposal_id, 1, None, &pqc_key, &ed_key),
-            Err(BftError::ValidatorJailed {
-                voter_id: keys_20[0].0.clone(),
+            Err(BftError::ProposalNotCommitted {
+                proposal_id: prop.proposal_id,
+                round: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn tampered_consensus_core_signature_does_not_slash_honest_validator() {
+        let (vset, keys) = make_validator_swarm("arkhe-no-slash-on-tamper", 1, 5, 1);
+        let mut sim = make_enrolled_sim(&vset);
+        let prop = arkhe_core::hash_blake3(b"proposal_tampered_core_sig_no_slash");
+
+        let (honest_id, honest_key) = &keys[0];
+        let honest_pk = honest_key.verifying_key().to_bytes();
+        let bond_before = sim
+            .reputation_tracker()
+            .get(&honest_pk)
+            .unwrap()
+            .bonded_stake();
+
+        let valid_vote =
+            BftVote::new_signed(&vset, honest_id.clone(), prop, true, 1, honest_key).unwrap();
+
+        // Atacante passivo adultera 1 byte de consensus_core_signature (não coberto por VoteSigningPayload).
+        let mut tampered = valid_vote.clone();
+        tampered.consensus_core_signature[0] ^= 0x01;
+
+        assert_eq!(
+            sim.cast_vote(tampered),
+            Err(BftError::InvalidSignature {
+                voter_id: honest_id.clone(),
+            })
+        );
+
+        // Sem EquivocationProof verificado, o validador honesto NÃO pode sofrer jail nem slashing.
+        assert!(
+            !sim.is_jailed(honest_id),
+            "adulteração de consensus_core_signature sem EquivocationProof não pode aplicar jail"
+        );
+        assert!(sim.equivocation_proof(honest_id).is_none());
+        let rep = sim.reputation_tracker().get(&honest_pk).unwrap();
+        assert_eq!(
+            rep.equivocation_slashes(),
+            0,
+            "validador honesto não pode sofrer slashing sem EquivocationProof"
+        );
+        assert_eq!(
+            rep.bonded_stake(),
+            bond_before,
+            "bond do validador honesto deve permanecer intacto"
+        );
+
+        // O validador honesto continua apto a votar legitimamente e selar o QuorumCertificate.
+        sim.cast_vote(valid_vote).unwrap();
+        for (voter_id, signing_key) in &keys[1..4] {
+            let vote =
+                BftVote::new_signed(&vset, voter_id.clone(), prop, true, 1, signing_key).unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            sim.evaluate_proposal(&prop, 1),
+            BftRoundState::FinalizedCommit
+        );
+        assert!(sim.quorum_certificate(&prop, 1).is_some());
+    }
+
+    #[test]
+    fn punishing_validator_invalidates_sub_quorum_certificate_when_n_gt_3f_plus_1() {
+        let trusted_privkey = [0x44u8; 32];
+        let (valid_bundle, acc_hash) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy = RsiVerificationPolicy::with_training_defaults(vec![valid_bundle
+            .nostr_event
+            .pubkey
+            .clone()]);
+        let prop = SelfImprovementProposal::new(
+            "agent-sub-quorum-qc".into(),
+            "test sub-quorum qc invalidation when n > 3f + 1".into(),
+            "bafk2-sub-quorum-qc".into(),
+            acc_hash,
+            1_770_000_300,
+            ProposalScope::Standard,
+        );
+        let pqc_key = MlDsa65KeyPair::generate();
+        let ed_key = SigningKey::from_bytes(&[0x66u8; 32]);
+
+        // n=10, f=1 -> 3f+1=4, 2f+1=3, mas validator_set.quorum() = floor(20/3)+1 = 7.
+        let (vset, keys) = make_validator_swarm("arkhe-sub-quorum-n10-f1", 1, 10, 1);
+        assert_eq!(vset.byzantine_nodes(), 1);
+        assert_eq!(vset.quorum(), 7);
+
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        *sim.reputation_tracker_mut() = make_enrolled_tracker(&vset);
+        sim.admit_proposal(&prop, &valid_bundle).unwrap();
+
+        for (voter_id, signing_key) in &keys[0..7] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert!(sim.quorum_certificate(&prop.proposal_id, 1).is_some());
+        assert_eq!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        // Punição de keys[0] via EquivocationProof reduz os votos elegíveis do QC de 7 para 6 (< quorum=7, embora >= 2f+1=3).
+        let eq_prop = arkhe_core::hash_blake3(b"equivocation-n10-f1");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, true, 2, &keys[0].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, false, 2, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        sim.apply_equivocation_proof(proof).unwrap();
+
+        assert!(
+            sim.quorum_certificate(&prop.proposal_id, 1).is_none(),
+            "QC sub-quórum (6 < quorum=7) deve ser invalidado imediatamente mesmo quando 6 >= 2f+1 (3)"
+        );
+        assert_eq!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::InProgress,
+            "evaluate_proposal não pode retornar FinalizedCommit após invalidação de QC sub-quórum"
+        );
+        assert_eq!(
+            sim.issue_approval_receipt(&prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::ProposalNotCommitted {
+                proposal_id: prop.proposal_id,
+                round: 1,
             })
         );
     }

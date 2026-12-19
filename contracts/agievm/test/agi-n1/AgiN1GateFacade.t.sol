@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {AegisPolicyRegistry} from "../../src/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "../../src/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "../../src/ECDSAVerifier.sol";
@@ -752,10 +753,216 @@ contract AgiN1GateFacadeTest is Test {
         assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
     }
 
+    struct GoldenVectorInput {
+        string caseId;
+        string description;
+        bool expectedApproved;
+        string expectedStage0Decision;
+        bool signatureValid;
+        bool dependencyUnavailable;
+        uint256 evidenceRefsCount;
+        address gateAddress;
+        bytes32 signingDigest;
+        bytes signature;
+        address signer;
+        AgiN1GateFacade.SealedReceipt receipt;
+        Vm.Log sealedEvent;
+    }
+
+    function _findReceiptSealedLog(Vm.Log[] memory logs) internal pure returns (Vm.Log memory) {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics.length > 0 && logs[i].topics[0] == AgiN1GateFacade.AgiN1ReceiptSealed.selector) {
+                return logs[i];
+            }
+        }
+        revert("AgiN1ReceiptSealed log not found");
+    }
+
+    function _jsonBool(bool value) internal pure returns (string memory) {
+        return value ? "true" : "false";
+    }
+
+    function _formatGoldenVectorFieldsJson(address gateAddress, AgiN1GateFacade.SealedReceipt memory r)
+        internal
+        view
+        returns (string memory)
+    {
+        string memory part1 = string.concat(
+            '      "fields": {\n',
+            '        "chain_id": ',
+            vm.toString(block.chainid),
+            ",\n",
+            '        "gate_address": "',
+            vm.toLowercase(vm.toString(gateAddress)),
+            '",\n',
+            '        "proposal_hash": "',
+            vm.toString(r.proposalHash),
+            '",\n',
+            '        "model_id": "',
+            vm.toString(r.modelId),
+            '",\n',
+            '        "model_name": "',
+            r.modelName,
+            '",\n',
+            '        "model_version": "',
+            r.modelVersion,
+            '",\n',
+            '        "policy_id": "',
+            vm.toString(r.policyId),
+            '",\n',
+            '        "policy_version": "',
+            r.policyVersion,
+            '",\n',
+            '        "context_hash": "',
+            vm.toString(r.contextHash),
+            '",\n'
+        );
+        string memory part2 = string.concat(
+            '        "evidence_coverage": ',
+            vm.toString(uint256(r.evidenceCoverage)),
+            ",\n",
+            '        "risk_score": ',
+            vm.toString(uint256(r.riskScore)),
+            ",\n",
+            '        "safety_approved": ',
+            _jsonBool(r.safetyApproved),
+            ",\n",
+            '        "safety_reason_code": "',
+            vm.toString(r.safetyReasonCode),
+            '",\n',
+            '        "safety_veto_hash": "',
+            vm.toString(r.safetyVetoHash),
+            '",\n',
+            '        "decision_code": "',
+            vm.toString(r.decisionCode),
+            '",\n',
+            '        "consent_scope": "',
+            vm.toString(r.consentScope),
+            '",\n',
+            '        "pii_commitment": "',
+            vm.toString(r.piiCommitment),
+            '",\n',
+            '        "regulatory_trail_hash": "',
+            vm.toString(r.regulatoryTrailHash),
+            '",\n',
+            '        "pinned_model_id": "',
+            vm.toString(r.pinnedModelId),
+            '"\n',
+            "      },\n"
+        );
+        return string.concat(part1, part2);
+    }
+
+    function _formatGoldenVectorEventJson(Vm.Log memory ev) internal pure returns (string memory) {
+        return string.concat(
+            '      "event": {\n',
+            '        "address": "',
+            vm.toLowercase(vm.toString(ev.emitter)),
+            '",\n',
+            '        "topics": [\n',
+            '          "',
+            vm.toString(ev.topics[0]),
+            '",\n',
+            '          "',
+            vm.toString(ev.topics[1]),
+            '",\n',
+            '          "',
+            vm.toString(ev.topics[2]),
+            '",\n',
+            '          "',
+            vm.toString(ev.topics[3]),
+            '"\n',
+            "        ],\n",
+            '        "data": "',
+            vm.toString(ev.data),
+            '"\n',
+            "      }\n"
+        );
+    }
+
+    function _formatGoldenVectorJson(GoldenVectorInput memory v) internal view returns (string memory) {
+        return string.concat(
+            "    {\n",
+            '      "case_id": "',
+            v.caseId,
+            '",\n',
+            '      "description": "',
+            v.description,
+            '",\n',
+            '      "expected_approved": ',
+            _jsonBool(v.expectedApproved),
+            ",\n",
+            '      "expected_stage0_decision": "',
+            v.expectedStage0Decision,
+            '",\n',
+            '      "signature_valid": ',
+            _jsonBool(v.signatureValid),
+            ",\n",
+            '      "dependency_unavailable": ',
+            _jsonBool(v.dependencyUnavailable),
+            ",\n",
+            '      "evidence_refs_count": ',
+            vm.toString(v.evidenceRefsCount),
+            ",\n",
+            '      "policy_max_risk_bps": ',
+            vm.toString(uint256(MAX_RISK_SCORE)),
+            ",\n",
+            '      "policy_min_evidence_coverage_bps": ',
+            vm.toString(uint256(MIN_EVIDENCE_COVERAGE)),
+            ",\n",
+            '      "signing_digest": "',
+            vm.toString(v.signingDigest),
+            '",\n',
+            '      "signature": "',
+            vm.toString(v.signature),
+            '",\n',
+            '      "signer": "',
+            vm.toLowercase(vm.toString(v.signer)),
+            '",\n',
+            '      "signature_scheme": "ECDSA_SECP256K1",\n',
+            _formatGoldenVectorFieldsJson(v.gateAddress, v.receipt),
+            '      "expected_receipt_hash": "',
+            vm.toString(v.receipt.receiptHash),
+            '",\n',
+            _formatGoldenVectorEventJson(v.sealedEvent),
+            "    }"
+        );
+    }
+
+    function _verifyGoldenVectorInJson(string memory rawJson, uint256 index, GoldenVectorInput memory v) internal pure {
+        string memory baseKey = string.concat(".vectors[", vm.toString(index), "]");
+        assertEq(
+            vm.parseJsonBytes32(rawJson, string.concat(baseKey, ".expected_receipt_hash")),
+            v.receipt.receiptHash,
+            "golden vector expected_receipt_hash mismatch"
+        );
+        assertEq(
+            vm.parseJsonBytes32(rawJson, string.concat(baseKey, ".signing_digest")),
+            v.signingDigest,
+            "golden vector signing_digest mismatch"
+        );
+        assertEq(
+            vm.parseJsonBytes(rawJson, string.concat(baseKey, ".signature")),
+            v.signature,
+            "golden vector signature mismatch"
+        );
+        assertEq(
+            vm.parseJsonAddress(rawJson, string.concat(baseKey, ".signer")), v.signer, "golden vector signer mismatch"
+        );
+        assertEq(
+            vm.parseJsonString(rawJson, string.concat(baseKey, ".signature_scheme")),
+            "ECDSA_SECP256K1",
+            "golden vector signature_scheme mismatch"
+        );
+    }
+
     /// 13. Vetores dourados canônicos de 19 campos (`contracts/golden-vectors/agi-n1-receipt-v1.json`)
-    ///     cobrindo APPROVED, REJECTED_SAFETY_VETO, REJECTED_INVALID_SIGNATURE e REJECTED_INDETERMINATE.
+    ///     cobrindo APPROVED, REJECTED_SAFETY_VETO, REJECTED_INVALID_SIGNATURE e REJECTED_INDETERMINATE,
+    ///     incluindo metadados criptográficos ECDSA (`signing_digest`, `signature`, `signer`, `signature_scheme`).
     function test_golden_vectors_agi_n1_receipt_v1() public {
         vm.chainId(31_337);
+        string memory goldenPath = "../golden-vectors/agi-n1-receipt-v1.json";
+        bool exportVectors = vm.envOr("EXPORT_AGI_N1_GOLDEN_VECTORS", false);
 
         assertEq(
             AgiN1GateFacade.AgiN1ReceiptSealed.selector,
@@ -811,19 +1018,38 @@ contract AgiN1GateFacadeTest is Test {
         vm.stopPrank();
 
         AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        GoldenVectorInput[] memory vectors = new GoldenVectorInput[](4);
 
         // 1. APPROVED
         {
             AgiN1GateFacade.Proposal memory pApproved = _defaultProposal();
+            bytes32 digestApproved = goldenFacade.computeSigningDigest(pApproved, ctx);
             bytes memory sigApproved = _signProposal(goldenFacade, PROPOSER_PK, pApproved, ctx);
+            vm.recordLogs();
             AgiN1GateFacade.FacadeDecision memory dApproved =
                 goldenFacade.evaluateProposalWithCompliance(pApproved, ctx, sigApproved);
+            Vm.Log memory evApproved = _findReceiptSealedLog(vm.getRecordedLogs());
             assertTrue(dApproved.approved);
             assertEq(dApproved.receipt.decisionCode, ReasonCodes.APPROVED);
             assertEq(
                 dApproved.receipt.receiptHash,
                 bytes32(0x7ca8f08427d97ac3a5edfb761ee7c13b85679453f8cd3b5dacc6ed33adbc68cb)
             );
+            vectors[0] = GoldenVectorInput({
+                caseId: "APPROVED",
+                description: "Proposta valida aprovada em G1->G4 por AgiN1GateFacade",
+                expectedApproved: true,
+                expectedStage0Decision: "APPROVED",
+                signatureValid: true,
+                dependencyUnavailable: false,
+                evidenceRefsCount: pApproved.evidenceRefs.length,
+                gateAddress: address(goldenFacade),
+                signingDigest: digestApproved,
+                signature: sigApproved,
+                signer: proposer,
+                receipt: dApproved.receipt,
+                sealedEvent: evApproved
+            });
         }
 
         // 2. REJECTED_SAFETY_VETO
@@ -842,15 +1068,33 @@ contract AgiN1GateFacadeTest is Test {
             );
             assertEq(vetoHash, bytes32(0xcc9b211dddf4164101275400452308cdd168a8307edbd8f1b80ea1d7a0c76e23));
 
+            bytes32 digestVeto = goldenFacade.computeSigningDigest(pVeto, ctx);
             bytes memory sigVeto = _signProposal(goldenFacade, PROPOSER_PK, pVeto, ctx);
+            vm.recordLogs();
             AgiN1GateFacade.FacadeDecision memory dVeto =
                 goldenFacade.evaluateProposalWithCompliance(pVeto, ctx, sigVeto);
+            Vm.Log memory evVeto = _findReceiptSealedLog(vm.getRecordedLogs());
             assertFalse(dVeto.approved);
             assertEq(dVeto.receipt.decisionCode, ReasonCodes.SAFETY_VETO);
             assertEq(dVeto.receipt.safetyVetoHash, vetoHash);
             assertEq(
                 dVeto.receipt.receiptHash, bytes32(0x2691fb6ce47a95b575baa78648af1e8e01609937ced666fa80a2c570b63e9de1)
             );
+            vectors[1] = GoldenVectorInput({
+                caseId: "REJECTED_SAFETY_VETO",
+                description: "Proposta bloqueada por SAFETY_VETO assinado irreversivel no SafetyPlane (G2)",
+                expectedApproved: false,
+                expectedStage0Decision: "REJECTED_SAFETY_VETO",
+                signatureValid: true,
+                dependencyUnavailable: false,
+                evidenceRefsCount: pVeto.evidenceRefs.length,
+                gateAddress: address(goldenFacade),
+                signingDigest: digestVeto,
+                signature: sigVeto,
+                signer: proposer,
+                receipt: dVeto.receipt,
+                sealedEvent: evVeto
+            });
         }
 
         // 3. REJECTED_INVALID_SIGNATURE
@@ -858,14 +1102,32 @@ contract AgiN1GateFacadeTest is Test {
             AgiN1GateFacade.Proposal memory pBadSig = _defaultProposal();
             pBadSig.proposalHash = keccak256("agi-n1-proposal-bad-sig-golden");
             pBadSig.nonce = 3;
+            bytes32 digestBadSig = goldenFacade.computeSigningDigest(pBadSig, ctx);
             bytes memory wrongSig = _signProposal(goldenFacade, ATTACKER_PK, pBadSig, ctx);
+            vm.recordLogs();
             AgiN1GateFacade.FacadeDecision memory dBadSig =
                 goldenFacade.evaluateProposalWithCompliance(pBadSig, ctx, wrongSig);
+            Vm.Log memory evBadSig = _findReceiptSealedLog(vm.getRecordedLogs());
             assertFalse(dBadSig.approved);
             assertEq(dBadSig.receipt.decisionCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
             assertEq(
                 dBadSig.receipt.receiptHash, bytes32(0x977d190a6b796c7c4ed1c36bc220119caa03c05be05a8e82026752ea7c07bd20)
             );
+            vectors[2] = GoldenVectorInput({
+                caseId: "REJECTED_INVALID_SIGNATURE",
+                description: "Proposta com assinatura invalida rejeitada em G1 antes da resolucao de versao",
+                expectedApproved: false,
+                expectedStage0Decision: "REJECTED_INVALID_SIGNATURE",
+                signatureValid: false,
+                dependencyUnavailable: false,
+                evidenceRefsCount: pBadSig.evidenceRefs.length,
+                gateAddress: address(goldenFacade),
+                signingDigest: digestBadSig,
+                signature: wrongSig,
+                signer: proposer,
+                receipt: dBadSig.receipt,
+                sealedEvent: evBadSig
+            });
         }
 
         // 4. REJECTED_INDETERMINATE
@@ -873,14 +1135,83 @@ contract AgiN1GateFacadeTest is Test {
             AgiN1GateFacade.Proposal memory pIndet = _defaultProposal();
             pIndet.proposalHash = keccak256("agi-n1-proposal-indeterminate-golden");
             pIndet.nonce = 1;
+            bytes32 digestIndet = goldenIndetFacade.computeSigningDigest(pIndet, ctx);
             bytes memory sigIndet = _signProposal(goldenIndetFacade, PROPOSER_PK, pIndet, ctx);
+            vm.recordLogs();
             AgiN1GateFacade.FacadeDecision memory dIndet =
                 goldenIndetFacade.evaluateProposalWithCompliance(pIndet, ctx, sigIndet);
+            Vm.Log memory evIndet = _findReceiptSealedLog(vm.getRecordedLogs());
             assertFalse(dIndet.approved);
             assertEq(dIndet.receipt.decisionCode, ReasonCodes.REJECTED_INDETERMINATE);
             assertEq(
                 dIndet.receipt.receiptHash, bytes32(0x7bc57795c642639007c21a7d49ae68675b00d2cbb60cd58e267faca44792daba)
             );
+            vectors[3] = GoldenVectorInput({
+                caseId: "REJECTED_INDETERMINATE",
+                description: "Proposta rejeitada em modo fail-closed quando SafetyPlane nao possui bytecode",
+                expectedApproved: false,
+                expectedStage0Decision: "REJECTED_INDETERMINATE",
+                signatureValid: true,
+                dependencyUnavailable: true,
+                evidenceRefsCount: pIndet.evidenceRefs.length,
+                gateAddress: address(goldenIndetFacade),
+                signingDigest: digestIndet,
+                signature: sigIndet,
+                signer: proposer,
+                receipt: dIndet.receipt,
+                sealedEvent: evIndet
+            });
+        }
+
+        if (exportVectors) {
+            string memory doc = string.concat(
+                "{\n",
+                '  "schema_version": "agi-n1-receipt-v1",\n',
+                '  "source_contract": "contracts/agievm/src/AgiN1GateFacade.sol",\n',
+                '  "source_test": "contracts/agievm/test/agi-n1/AgiN1GateFacade.t.sol",\n',
+                '  "event_signature": "AgiN1ReceiptSealed(bytes32,bytes32,bytes32,bytes32,string,string,bytes32,string,uint16,uint16,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)",\n',
+                '  "event_topic0": "',
+                vm.toString(AgiN1GateFacade.AgiN1ReceiptSealed.selector),
+                '",\n',
+                '  "deterministic_deployments": {\n',
+                '    "chain_id": ',
+                vm.toString(block.chainid),
+                ",\n",
+                '    "facade_deployer": "',
+                vm.toLowercase(vm.toString(facadeDeployer)),
+                '",\n',
+                '    "facade_address": "',
+                vm.toLowercase(vm.toString(address(goldenFacade))),
+                '",\n',
+                '    "indeterminate_facade_deployer": "',
+                vm.toLowercase(vm.toString(indetDeployer)),
+                '",\n',
+                '    "indeterminate_facade_address": "',
+                vm.toLowercase(vm.toString(address(goldenIndetFacade))),
+                '",\n',
+                '    "safety_plane_deployer": "',
+                vm.toLowercase(vm.toString(safetyDeployer)),
+                '",\n',
+                '    "safety_plane_address": "',
+                vm.toLowercase(vm.toString(address(goldenSafetyPlane))),
+                '"\n',
+                "  },\n",
+                '  "vectors": [\n',
+                _formatGoldenVectorJson(vectors[0]),
+                ",\n",
+                _formatGoldenVectorJson(vectors[1]),
+                ",\n",
+                _formatGoldenVectorJson(vectors[2]),
+                ",\n",
+                _formatGoldenVectorJson(vectors[3]),
+                "\n  ]\n}\n"
+            );
+            vm.writeFile(goldenPath, doc);
+        }
+
+        string memory rawJson = vm.readFile(goldenPath);
+        for (uint256 i = 0; i < vectors.length; i++) {
+            _verifyGoldenVectorInJson(rawJson, i, vectors[i]);
         }
     }
 

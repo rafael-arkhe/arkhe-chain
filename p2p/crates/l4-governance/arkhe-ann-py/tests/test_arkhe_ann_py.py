@@ -185,3 +185,139 @@ def test_verify_rsi_evidence_envelope_json_accepts_real_v2_envelope_and_fails_cl
     tampered["bundle"]["seed"] += 1
     with pytest.raises(arkhe_ann_py.AnnVerificationError, match="envelope_digest_mismatch"):
         arkhe_ann_py.verify_rsi_evidence_envelope_json(json.dumps(tampered), [ed_pub], [nostr_pub])
+
+
+def _sample_acal_ipc(
+    *,
+    schema_version: str = "acal-ipc/v2",
+    provenance: str = "in_memory_simulation",
+    tau_status: str = "DERIVADO",
+    attestation_digest: str | None = None,
+) -> dict:
+    payload: dict = {
+        "schema_version": schema_version,
+        "provenance": provenance,
+        "tau_status": tau_status,
+        "modeling_scope": "ProcessDynamics",
+        "observation": {
+            "step_index": 3,
+            "competing_signals": [
+                {
+                    "signal_id": "sig-dream",
+                    "label": "dream_consolidation",
+                    "salience_bps": 7_500,
+                    "noise_level": 0.08,
+                }
+            ],
+            "attended_focus_id": "sig-dream",
+            "actual_focus_share_bps": 8_000,
+            "actual_competition_bps": 2_000,
+            "actual_transition": "Maintain",
+            "first_order_task_succeeded": True,
+        },
+        "self_report": {
+            "modeling_scope": "ProcessDynamics",
+            "reported_focus_id": "sig-dream",
+            "reported_focus_share_bps": 8_000,
+            "reported_competition_bps": 2_000,
+            "reported_transition": "Maintain",
+            "process_confidence_bps": 9_000,
+            "schema_active": True,
+            "process_model_active": True,
+            "reported_dwell_steps": 3,
+        },
+        "broadcast_event": {
+            "broadcast_id": "dream-step-3",
+            "source_module": "arkhe-rsi-jax.dream_rsi_eval",
+            "salience_bps": 7_500,
+            "noise_level": 0.08,
+            "effective_noise": 0.04,
+            "calibrated_confidence_bps": 9_000,
+            "broadcast_active": True,
+            "metacognition_active": True,
+        },
+        "focus_dwell_steps": 3,
+        "focus_transitions_tracked": 1,
+    }
+    if provenance == "hardware_attested" and attestation_digest is not None:
+        payload["attestation_digest"] = attestation_digest
+    return payload
+
+
+def test_verify_acal_rsi_calibration_and_fail_closed_invariants():
+    assert arkhe_ann_py.ACAL_IPC_SCHEMA_VERSION == "acal-ipc/v2"
+
+    valid_ipc = _sample_acal_ipc()
+    validated = arkhe_ann_py.validate_acal_telemetry_ipc(json.dumps(valid_ipc))
+    assert validated["schema_version"] == "acal-ipc/v2"
+    assert validated["provenance"] == "in_memory_simulation"
+    assert validated["tau_status"] == "DERIVADO"
+
+    # Predições perfeitas: Brier=0 ppm, ECE=0 bps
+    report = arkhe_ann_py.verify_acal_rsi_calibration(
+        json.dumps(valid_ipc),
+        [(0, False), (10_000, True)],
+        cohort_label="test/cohort-v1",
+        minimum_samples=2,
+        baseline_ece_bps=500,
+        max_ece_regression_bps=0,
+    )
+    assert report["status"] == "DescriptiveMetricsAvailable"
+    assert report["brier_ppm"] == 0
+    assert report["ece_bps"] == 0
+    assert report["ece_delta_bps"] == -500
+
+    # Hardware attested + CONFIRMADO sem signer_key_id/assinatura ML-DSA-65 deve falhar fechado
+    hw_unsigned_ipc = _sample_acal_ipc(
+        provenance="hardware_attested",
+        tau_status="CONFIRMADO",
+        attestation_digest="sha256:abcdef0123456789",
+    )
+    with pytest.raises(
+        arkhe_ann_py.AnnVerificationError, match="invalid_acal_attestation_signature"
+    ):
+        arkhe_ann_py.verify_acal_rsi_calibration(
+            json.dumps(hw_unsigned_ipc),
+            [(5_000, True), (5_000, False)],
+            minimum_samples=2,
+        )
+
+    # Hardware attested + CONFIRMADO com digest e metadados ML-DSA-65 completos é aceito
+    hw_ipc = _sample_acal_ipc(
+        provenance="hardware_attested",
+        tau_status="CONFIRMADO",
+        attestation_digest="sha256:abcdef0123456789",
+    )
+    hw_ipc["signer_key_id"] = "tee-attestor-key-1"
+    hw_ipc["nonce"] = 1
+    hw_ipc["fips204_context"] = "arkhe.acal.telemetry.v1"
+    hw_ipc["signature_mldsa65"] = "aa" * 3309
+    hw_report = arkhe_ann_py.verify_acal_rsi_calibration(
+        json.dumps(hw_ipc),
+        [(5_000, True), (5_000, False)],
+        minimum_samples=2,
+    )
+    assert hw_report["provenance"] == "hardware_attested"
+    assert hw_report["tau_status"] == "CONFIRMADO"
+    assert hw_report["brier_ppm"] == 250_000
+    assert hw_report["ece_bps"] == 0
+
+    # Rejeita legado acal-ipc/v1 fail-closed
+    v1_ipc = _sample_acal_ipc(schema_version="acal-ipc/v1")
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="invalid_acal_schema_version"):
+        arkhe_ann_py.verify_acal_rsi_calibration(json.dumps(v1_ipc), [(5_000, True)])
+
+    # Rejeita CONFIRMADO em simulação em memória fail-closed
+    bad_tau_ipc = _sample_acal_ipc(tau_status="CONFIRMADO")
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="invalid_provenance_tau"):
+        arkhe_ann_py.verify_acal_rsi_calibration(json.dumps(bad_tau_ipc), [(5_000, True)])
+
+    # Rejeita regressão de ECE fail-closed
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError, match="ece_regression"):
+        arkhe_ann_py.verify_acal_rsi_calibration(
+            json.dumps(valid_ipc),
+            [(10_000, False), (0, True)],
+            minimum_samples=2,
+            baseline_ece_bps=1_000,
+            max_ece_regression_bps=0,
+        )
