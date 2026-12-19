@@ -16,6 +16,21 @@ SIGNATURE_ALGORITHM_ED25519 = SIG_ALG_ED25519
 
 SUPPORTED_SIGNATURE_ALGORITHMS = ("ed25519", "mldsa65", "ml-dsa-65")
 SIGNED_ATTESTATION_SCHEMA = "arkhe.signed_attestation.v1"
+RFC0002_VERIFICATION_RECORD_V2_SCHEMA = "arkhe.verification_record.v2"
+
+ACAL_TAU_LABELS = ("CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO")
+ACAL_PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
+ACAL_PROVENANCE_HARDWARE_ATTESTED = "hardware_attested"
+ACAL_PROVENANCE_VALUES = (
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+)
+
+_ACAL_OPTIONAL_FIELDS = (
+    "acal_digest",
+    "acal_tau_status",
+    "acal_provenance",
+)
 
 _ATTESTATION_FIELDS = (
     "name",
@@ -65,6 +80,53 @@ class GateDecision:
 
 
 @dataclass(frozen=True)
+class VerificationRecordV2:
+    """
+    Registro RFC-0002 v2 com extensão ACAL versionada e retrocompatível com v1.
+
+    Quando os campos ACAL (`acal_digest`, `acal_tau_status`, `acal_provenance`)
+    estão ausentes, a serialização mantém apenas os 9 campos canônicos da v1.
+    """
+
+    name: str
+    item_count: int
+    falsifier_count: int
+    status: str
+    artifact_hash: str
+    tree_commit: str
+    counterexamples_executed: int = 0
+    counterexamples_survived: int = 0
+    counterexamples_equivalent: int = 0
+    schema_version: int = 2
+    acal_digest: str | None = None
+    acal_tau_status: str | None = None
+    acal_provenance: str | None = None
+
+    def to_rfc0002_dict(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "name": self.name,
+            "item_count": self.item_count,
+            "falsifier_count": self.falsifier_count,
+            "status": self.status,
+            "artifact_hash": self.artifact_hash,
+            "tree_commit": self.tree_commit,
+            "counterexamples_executed": self.counterexamples_executed,
+            "counterexamples_survived": self.counterexamples_survived,
+            "counterexamples_equivalent": self.counterexamples_equivalent,
+        }
+        has_acal = any(
+            getattr(self, field_name) is not None for field_name in _ACAL_OPTIONAL_FIELDS
+        )
+        if has_acal:
+            record["schema_version"] = self.schema_version
+            for field_name in _ACAL_OPTIONAL_FIELDS:
+                value = getattr(self, field_name)
+                if value is not None:
+                    record[field_name] = value
+        return record
+
+
+@dataclass(frozen=True)
 class Attestation:
     """
     Contrato base para atestações verificáveis.
@@ -91,6 +153,9 @@ class Attestation:
     ed25519_signature: bytes | None = None
     mldsa65_public_key: bytes | None = None
     mldsa65_signature: bytes | None = None
+    acal_digest: str | None = None
+    acal_tau_status: str | None = None
+    acal_provenance: str | None = None
 
     @property
     def public_key(self) -> bytes | None:
@@ -99,18 +164,24 @@ class Attestation:
     def compute_record_hash(self) -> str:
         return self.compute_digest()
 
+    def to_verification_record_v2(self) -> VerificationRecordV2:
+        return VerificationRecordV2(
+            name=self.name,
+            item_count=self.item_count,
+            falsifier_count=self.falsifier_count,
+            status=self.status,
+            artifact_hash=self.artifact_hash,
+            tree_commit=self.tree_commit,
+            counterexamples_executed=self.counterexamples_executed,
+            counterexamples_survived=self.counterexamples_survived,
+            counterexamples_equivalent=self.counterexamples_equivalent,
+            acal_digest=self.acal_digest,
+            acal_tau_status=self.acal_tau_status,
+            acal_provenance=self.acal_provenance,
+        )
+
     def to_rfc0002_record(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "item_count": self.item_count,
-            "falsifier_count": self.falsifier_count,
-            "status": self.status,
-            "artifact_hash": self.artifact_hash,
-            "tree_commit": self.tree_commit,
-            "counterexamples_executed": self.counterexamples_executed,
-            "counterexamples_survived": self.counterexamples_survived,
-            "counterexamples_equivalent": self.counterexamples_equivalent,
-        }
+        return self.to_verification_record_v2().to_rfc0002_dict()
 
     def canonicalize_rfc0002(self) -> tuple[bytes, str, bytes]:
         return canonicalize_rfc0002_object(
@@ -138,6 +209,9 @@ class Attestation:
             self.ed25519_signature,
             self.mldsa65_public_key,
             self.mldsa65_signature,
+            self.acal_digest,
+            self.acal_tau_status,
+            self.acal_provenance,
         )
 
     @classmethod
@@ -170,6 +244,13 @@ class Attestation:
             self.signature_algorithm,
             self.signer_public_key,
             self.signature,
+            self.ed25519_public_key,
+            self.ed25519_signature,
+            self.mldsa65_public_key,
+            self.mldsa65_signature,
+            self.acal_digest,
+            self.acal_tau_status,
+            self.acal_provenance,
         )
 
     def signing_message(self) -> bytes:
@@ -188,6 +269,13 @@ class Attestation:
             self.signature_algorithm,
             self.signer_public_key,
             self.signature,
+            self.ed25519_public_key,
+            self.ed25519_signature,
+            self.mldsa65_public_key,
+            self.mldsa65_signature,
+            self.acal_digest,
+            self.acal_tau_status,
+            self.acal_provenance,
         )
 
     def sign_ed25519(self, secret_key: bytes) -> bytes:
@@ -297,6 +385,10 @@ class Attestation:
             value = getattr(self, field_name)
             if value is not None:
                 out[field_name] = value.hex()
+        for field_name in _ACAL_OPTIONAL_FIELDS:
+            value = getattr(self, field_name)
+            if value is not None:
+                out[field_name] = value
         return out
 
 
@@ -380,6 +472,10 @@ class SignedAttestation:
             value = getattr(att, field_name)
             if value is not None:
                 att_dict[field_name] = value.hex()
+        for field_name in _ACAL_OPTIONAL_FIELDS:
+            value = getattr(att, field_name)
+            if value is not None:
+                att_dict[field_name] = value
         return {
             "schema": SIGNED_ATTESTATION_SCHEMA,
             "attestation": att_dict,
@@ -429,7 +525,9 @@ class SignedAttestation:
         if att_missing:
             raise ValueError(f"campos obrigatórios ausentes na atestação: {', '.join(att_missing)}")
 
-        att_allowed = set(_ATTESTATION_FIELDS) | set(_HYBRID_BYTES_FIELDS)
+        att_allowed = (
+            set(_ATTESTATION_FIELDS) | set(_HYBRID_BYTES_FIELDS) | set(_ACAL_OPTIONAL_FIELDS)
+        )
         att_extra = sorted(set(att_data.keys()) - att_allowed)
         if att_extra:
             raise ValueError(f"campos desconhecidos na atestação: {', '.join(att_extra)}")
@@ -445,6 +543,15 @@ class SignedAttestation:
                 hybrid_kwargs[field_name] = bytes.fromhex(raw_val)
             except ValueError as exc:
                 raise ValueError(f"campo '{field_name}' inválido (hex): {exc}") from exc
+
+        acal_kwargs: dict[str, str] = {}
+        for field_name in _ACAL_OPTIONAL_FIELDS:
+            raw_val = att_data.get(field_name)
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(f"campo '{field_name}' da atestação deve ser string não vazia")
+            acal_kwargs[field_name] = raw_val
 
         algorithm = data["algorithm"]
         if not isinstance(algorithm, str) or not algorithm.strip():
@@ -474,6 +581,7 @@ class SignedAttestation:
         attestation = attestation_cls(
             **{f: att_data[f] for f in _ATTESTATION_FIELDS},
             **hybrid_kwargs,
+            **acal_kwargs,
         )
         return cls(
             attestation=attestation,
