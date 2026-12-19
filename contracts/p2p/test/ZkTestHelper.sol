@@ -11,6 +11,8 @@ interface Vm {
     function warp(uint256 newTimestamp) external;
     function expectRevert(bytes4 revertSelector) external;
     function expectRevert() external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function store(address target, bytes32 slot, bytes32 value) external;
 }
 
 /**

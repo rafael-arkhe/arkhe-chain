@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, GatewayKeyProvider, HttpGatewayState, IngestRsiRequest,
     IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, ReplayError,
-    WeightArtifactManifest,
+    SlhDsaContingencyRequest, SlhDsaContingencyResponse, WeightArtifactManifest,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1178,4 +1178,256 @@ async fn test_http_ingest_rejects_unsigned_manifest_scope_downgrade() {
 
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);
+}
+
+#[tokio::test]
+async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("slh_dsa_contingency_http").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-dsa-http"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        "slh-dsa-contingency-token".to_string(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let seed = [0x42u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
+    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
+        .expect("derivação determinística SLH-DSA-128s");
+    let payload = b"arkhe-l4-slh-dsa-contingency-rotation-epoch-2";
+    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let sig = kp
+        .sign_deterministic_with_context(payload, ctx)
+        .expect("assinatura SLH-DSA-128s válida");
+    let commitment = hash_blake3(b"slh-dsa-quorum-root-epoch-2");
+
+    let valid_req = SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 2,
+        payload_hex: hex::encode(payload),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment.to_hex(),
+        new_validator_set_hash: Some(hash_blake3(b"emergency-valset-epoch-2").to_hex()),
+        issuer: Some("constitutional-quorum-l4".to_string()),
+    };
+    let valid_body = serde_json::to_string(&valid_req).unwrap();
+
+    // 1. Sem token Bearer -> 401 UNAUTHORIZED
+    let (status, _) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        None,
+        &valid_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED.as_u16());
+
+    // 2. Contexto FIPS 205 vazio -> 400 BAD_REQUEST
+    let mut empty_ctx_req = valid_req.clone();
+    empty_ctx_req.fips205_context = "".to_string();
+    let (status, _) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-dsa-contingency-token"),
+        &serde_json::to_string(&empty_ctx_req).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+
+    // 3. Assinatura adulterada -> 422 UNPROCESSABLE_ENTITY
+    let mut bad_sig_bytes = sig.sig_bytes.clone();
+    bad_sig_bytes[0] ^= 0xff;
+    let mut bad_sig_req = valid_req.clone();
+    bad_sig_req.signature_hex = hex::encode(&bad_sig_bytes);
+    let (status, _) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-dsa-contingency-token"),
+        &serde_json::to_string(&bad_sig_req).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+
+    // 4. Envelope SLH-DSA-SHA2-128s válido -> 200 OK com persistência WAL e registro de rotação
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-dsa-contingency-token"),
+        &valid_body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK.as_u16(),
+        "envelope SLH-DSA válido deve retornar 200 OK: {body}"
+    );
+    let resp: SlhDsaContingencyResponse = serde_json::from_str(&body).unwrap();
+    assert!(resp.emergency_rotation_recorded);
+    assert_eq!(resp.entry.chain_id, "arkhe-mainnet");
+    assert_eq!(resp.entry.rotation_epoch, 2);
+    assert_eq!(resp.entry.quorum_root_commitment, commitment.to_hex());
+    assert_eq!(
+        resp.entry.signer_pubkey_hex,
+        hex::encode(&kp.public.key_bytes)
+    );
+    assert_eq!(
+        resp.entry.fips205_context,
+        std::str::from_utf8(ctx).unwrap()
+    );
+    assert!(!resp.entry.envelope_hash.is_empty());
+
+    // 5. Reenvio imediato do mesmo envelope pela rota HTTP -> 409 CONFLICT
+    let (replay_status, _) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-dsa-contingency-token"),
+        &valid_body,
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::CONFLICT.as_u16());
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+#[test]
+fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
+    let store_path = temp_store_path("slh_dsa_restart_replay").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let seed = [0x55u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
+    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
+        .expect("derivação determinística SLH-DSA-128s");
+    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let payload_ep1 = b"arkhe-l4-contingency-restart-epoch-1";
+    let sig_ep1 = kp
+        .sign_deterministic_with_context(payload_ep1, ctx)
+        .expect("assinatura SLH-DSA-128s época 1");
+    let commitment_ep1 = hash_blake3(b"slh-dsa-restart-quorum-root-1");
+
+    let req_ep1 = SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        payload_hex: hex::encode(payload_ep1),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig_ep1.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment_ep1.to_hex(),
+        new_validator_set_hash: Some(hash_blake3(b"emergency-valset-restart-1").to_hex()),
+        issuer: Some("constitutional-quorum-restart".to_string()),
+    };
+
+    // Instância 1: verifica FIPS 205 e persiste atomicamente no diário SQLite WAL.
+    let first_hash = {
+        let gw1 = L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-restart-1"),
+            policy.clone(),
+            &store_path,
+        )
+        .unwrap();
+        let resp = gw1
+            .submit_slh_dsa_contingency(req_ep1.clone())
+            .expect("primeiro envelope SLH-DSA deve ser aceito");
+        assert!(resp.emergency_rotation_recorded);
+        resp.entry.envelope_hash
+    };
+
+    // Instância 2 (reinício sobre o mesmo SQLite WAL):
+    let gw2 = L4GatewayService::new(
+        IsolatedGatewayKeystore::generate("gw-slh-restart-2"),
+        policy,
+        &store_path,
+    )
+    .unwrap();
+
+    // 1. Replay exato do mesmo envelope após reinício deve falhar explicitamente.
+    let exact_replay_err = gw2.submit_slh_dsa_contingency(req_ep1);
+    assert!(
+        matches!(
+            exact_replay_err,
+            Err(GatewayError::Replay(
+                ReplayError::DuplicateSlhDsaRotationEpoch { .. }
+                    | ReplayError::DuplicateEnvelopeHash(_)
+            ))
+        ),
+        "replay exato após reinício deve ser bloqueado, obtido: {exact_replay_err:?}"
+    );
+
+    // 2. Envelope distinto para a mesma (chain_id, rotation_epoch) também deve falhar.
+    let payload_ep1_alt = b"arkhe-l4-contingency-restart-epoch-1-alt";
+    let sig_ep1_alt = kp
+        .sign_deterministic_with_context(payload_ep1_alt, ctx)
+        .expect("assinatura SLH-DSA-128s alternativa época 1");
+    let same_epoch_err = gw2.submit_slh_dsa_contingency(SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        payload_hex: hex::encode(payload_ep1_alt),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig_ep1_alt.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment_ep1.to_hex(),
+        new_validator_set_hash: None,
+        issuer: None,
+    });
+    assert!(
+        matches!(
+            same_epoch_err,
+            Err(GatewayError::Replay(
+                ReplayError::DuplicateSlhDsaRotationEpoch {
+                    rotation_epoch: 1,
+                    ..
+                }
+            ))
+        ),
+        "mesma (chain_id, rotation_epoch) após reinício deve falhar, obtido: {same_epoch_err:?}"
+    );
+
+    // 3. Nova época (rotation_epoch = 2) com envelope distinto deve ser aceita normalmente.
+    let payload_ep2 = b"arkhe-l4-contingency-restart-epoch-2";
+    let sig_ep2 = kp
+        .sign_deterministic_with_context(payload_ep2, ctx)
+        .expect("assinatura SLH-DSA-128s época 2");
+    let commitment_ep2 = hash_blake3(b"slh-dsa-restart-quorum-root-2");
+    let resp_ep2 = gw2
+        .submit_slh_dsa_contingency(SlhDsaContingencyRequest {
+            chain_id: "arkhe-mainnet".to_string(),
+            rotation_epoch: 2,
+            payload_hex: hex::encode(payload_ep2),
+            public_key_hex: hex::encode(&kp.public.key_bytes),
+            signature_hex: hex::encode(&sig_ep2.sig_bytes),
+            fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+            quorum_root_commitment_hex: commitment_ep2.to_hex(),
+            new_validator_set_hash: Some(hash_blake3(b"emergency-valset-restart-2").to_hex()),
+            issuer: Some("constitutional-quorum-restart".to_string()),
+        })
+        .expect("nova época SLH-DSA após reinício deve ser aceita");
+    assert!(resp_ep2.emergency_rotation_recorded);
+    assert_ne!(resp_ep2.entry.envelope_hash, first_hash);
+
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
