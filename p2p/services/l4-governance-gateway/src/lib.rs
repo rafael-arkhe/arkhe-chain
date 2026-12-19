@@ -17,6 +17,6 @@ pub use keystore::{
 };
 pub use replay_store::{PersistentReplayStore, ReplayError};
 pub use service::{
-    GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService, WeightArtifactManifest,
-    WEIGHT_MANIFEST_DOMAIN,
+    GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService, SlhDsaContingencyRequest,
+    SlhDsaContingencyResponse, WeightArtifactManifest, WEIGHT_MANIFEST_DOMAIN,
 };

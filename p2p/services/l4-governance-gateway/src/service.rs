@@ -1,5 +1,6 @@
 use crate::journal_actor::{
-    JournalActorError, RecordGatewayEventRequest, ReplayJournalActor, ReplayJournalHandle,
+    JournalActorError, RecordGatewayEventRequest, RecordSlhDsaEmergencyRotationRequest,
+    ReplayJournalActor, ReplayJournalHandle, VerifyAndRecordSlhDsaContingencyRequest,
     DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT, DEFAULT_JOURNAL_CHANNEL_CAPACITY,
 };
 use crate::keystore::GatewayKeyProvider;
@@ -10,6 +11,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
+use arkhe_governance_journal::SlhDsaContingencyEntry;
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use k256::schnorr::{
     signature::hazmat::{PrehashSigner, PrehashVerifier},
@@ -321,6 +323,121 @@ pub struct IngestRsiResponse {
     pub delta_bundle_digest: String,
     pub bundle_header_digest: String,
     pub nostr_event_id: String,
+}
+
+/// Requisição autenticada para verificação FIPS 205 e registro anti-replay de envelope de
+/// contingência `SLH-DSA-SHA2-128s` (Fase 1 de I-WG-06).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlhDsaContingencyRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    /// Payload bruto assinado codificado em hexadecimal.
+    pub payload_hex: String,
+    /// Chave pública SLH-DSA-SHA2-128s codificada em hexadecimal.
+    pub public_key_hex: String,
+    /// Assinatura SLH-DSA-SHA2-128s codificada em hexadecimal.
+    pub signature_hex: String,
+    /// Contexto FIPS 205 não vazio (1..=255 bytes UTF-8).
+    pub fips205_context: String,
+    /// Compromisso de 32 bytes da raiz de quórum SLH-DSA em hexadecimal (64 caracteres).
+    pub quorum_root_commitment_hex: String,
+    /// Opcional: hash do novo conjunto de validadores para também registrar na tabela
+    /// `slh_dsa_emergency_rotations` após validação do envelope.
+    #[serde(default)]
+    pub new_validator_set_hash: Option<String>,
+    /// Opcional: emissor constitucional registrado junto à rotação emergencial.
+    #[serde(default)]
+    pub issuer: Option<String>,
+}
+
+/// Resposta da verificação FIPS 205 e persistência WAL de contingência SLH-DSA-SHA2-128s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaContingencyResponse {
+    pub entry: SlhDsaContingencyEntry,
+    pub emergency_rotation_recorded: bool,
+}
+
+struct ParsedSlhDsaContingency {
+    contingency_request: VerifyAndRecordSlhDsaContingencyRequest,
+    emergency_rotation: Option<(String, String)>,
+}
+
+fn parse_slh_dsa_contingency_request(
+    req: SlhDsaContingencyRequest,
+    default_issuer: &str,
+) -> Result<ParsedSlhDsaContingency, GatewayError> {
+    if req.chain_id.trim().is_empty() {
+        return Err(GatewayError::InvalidRequest(
+            "chain_id é obrigatório".to_string(),
+        ));
+    }
+    if req.fips205_context.trim().is_empty() || req.fips205_context.len() > 255 {
+        return Err(GatewayError::InvalidRequest(
+            "fips205_context deve ser não vazio e ter no máximo 255 bytes".to_string(),
+        ));
+    }
+    let payload = hex::decode(req.payload_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("payload_hex inválido: {e}")))?;
+    let public_key = hex::decode(req.public_key_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("public_key_hex inválido: {e}")))?;
+    let signature = hex::decode(req.signature_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("signature_hex inválido: {e}")))?;
+    let commitment_bytes = hex::decode(req.quorum_root_commitment_hex.trim()).map_err(|e| {
+        GatewayError::InvalidRequest(format!("quorum_root_commitment_hex inválido: {e}"))
+    })?;
+    let quorum_root_commitment: [u8; 32] = commitment_bytes.try_into().map_err(|_| {
+        GatewayError::InvalidRequest(
+            "quorum_root_commitment_hex deve conter exatamente 32 bytes".to_string(),
+        )
+    })?;
+    if quorum_root_commitment == [0u8; 32] {
+        return Err(GatewayError::InvalidRequest(
+            "quorum_root_commitment_hex não pode ser nulo".to_string(),
+        ));
+    }
+
+    let emergency_rotation = if let Some(valset_hash) = req.new_validator_set_hash {
+        let trimmed = valset_hash.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(GatewayError::InvalidRequest(
+                "new_validator_set_hash não pode ser vazio quando informado".to_string(),
+            ));
+        }
+        if req.rotation_epoch == 0 {
+            return Err(GatewayError::InvalidRequest(
+                "rotation_epoch deve ser > 0 para registrar rotação emergencial".to_string(),
+            ));
+        }
+        let issuer = req
+            .issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_issuer)
+            .to_string();
+        Some((trimmed, issuer))
+    } else {
+        None
+    };
+
+    let recorded_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    Ok(ParsedSlhDsaContingency {
+        contingency_request: VerifyAndRecordSlhDsaContingencyRequest {
+            chain_id: req.chain_id,
+            rotation_epoch: req.rotation_epoch,
+            payload,
+            public_key,
+            signature,
+            fips205_context: req.fips205_context.into_bytes(),
+            quorum_root_commitment,
+            recorded_at,
+        },
+        emergency_rotation,
+    })
 }
 
 struct VerifiedIngestStage {
@@ -679,6 +796,102 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             bundle_header_digest: verified.bundle_header_digest.to_hex(),
             nostr_event_id: verified.event_id_hex,
         })
+    }
+
+    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
+    /// SLH-DSA-SHA2-128s no diário SQLite WAL (variante síncrona).
+    pub fn submit_slh_dsa_contingency(
+        &self,
+        req: SlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyResponse, GatewayError> {
+        let parsed = parse_slh_dsa_contingency_request(req, self.gateway_id())?;
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency_blocking(parsed.contingency_request)
+            .map_err(map_journal_error)?;
+
+        let emergency_rotation_recorded = if let Some((new_validator_set_hash, issuer)) =
+            parsed.emergency_rotation
+        {
+            self.journal
+                .record_slh_dsa_emergency_rotation_blocking(RecordSlhDsaEmergencyRotationRequest {
+                    chain_id: entry.chain_id.clone(),
+                    rotation_epoch: entry.rotation_epoch,
+                    envelope_hash: entry.envelope_hash.clone(),
+                    slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
+                    new_validator_set_hash,
+                    recorded_at: entry.recorded_at,
+                    issuer,
+                })
+                .map_err(map_journal_error)?;
+            true
+        } else {
+            false
+        };
+
+        Ok(SlhDsaContingencyResponse {
+            entry,
+            emergency_rotation_recorded,
+        })
+    }
+
+    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
+    /// SLH-DSA-SHA2-128s no diário SQLite WAL (variante assíncrona).
+    pub async fn submit_slh_dsa_contingency_async(
+        &self,
+        req: SlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyResponse, GatewayError> {
+        let parsed = parse_slh_dsa_contingency_request(req, self.gateway_id())?;
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency(parsed.contingency_request)
+            .await
+            .map_err(map_journal_error)?;
+
+        let emergency_rotation_recorded =
+            if let Some((new_validator_set_hash, issuer)) = parsed.emergency_rotation {
+                self.journal
+                    .record_slh_dsa_emergency_rotation(RecordSlhDsaEmergencyRotationRequest {
+                        chain_id: entry.chain_id.clone(),
+                        rotation_epoch: entry.rotation_epoch,
+                        envelope_hash: entry.envelope_hash.clone(),
+                        slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
+                        new_validator_set_hash,
+                        recorded_at: entry.recorded_at,
+                        issuer,
+                    })
+                    .await
+                    .map_err(map_journal_error)?;
+                true
+            } else {
+                false
+            };
+
+        Ok(SlhDsaContingencyResponse {
+            entry,
+            emergency_rotation_recorded,
+        })
+    }
+
+    /// Registra diretamente uma rotação emergencial SLH-DSA no diário SQLite WAL (síncrono).
+    pub fn record_slh_dsa_emergency_rotation(
+        &self,
+        req: RecordSlhDsaEmergencyRotationRequest,
+    ) -> Result<(), GatewayError> {
+        self.journal
+            .record_slh_dsa_emergency_rotation_blocking(req)
+            .map_err(map_journal_error)
+    }
+
+    /// Registra diretamente uma rotação emergencial SLH-DSA no diário SQLite WAL (assíncrono).
+    pub async fn record_slh_dsa_emergency_rotation_async(
+        &self,
+        req: RecordSlhDsaEmergencyRotationRequest,
+    ) -> Result<(), GatewayError> {
+        self.journal
+            .record_slh_dsa_emergency_rotation(req)
+            .await
+            .map_err(map_journal_error)
     }
 }
 

@@ -308,6 +308,7 @@ contract Governance {
         external
     {
         if (!slhDsaStarkVerificationEnabled) revert SlhDsaEmergencyVerificationDisabled();
+        if (address(slhDsaVerifier) == address(0)) revert InvalidSlhDsaVerifier();
         if (slhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
         if (slhDsaEmergencyProgramVKey == bytes32(0)) revert InvalidVKey();
 
@@ -318,6 +319,7 @@ contract Governance {
         if (block.timestamp > p.deadline) revert ProposalExpired();
 
         SlhDsaEmergencyRotationPublicValues memory pv = abi.decode(publicValues, (SlhDsaEmergencyRotationPublicValues));
+        bytes32 publicValuesHash = keccak256(publicValues);
 
         if (pv.chainId != block.chainid) revert InvalidChainId();
         if (pv.governanceContract != address(this)) revert InvalidGovernanceContract();
@@ -342,9 +344,7 @@ contract Governance {
             revert InsufficientBftQuorum();
         }
 
-        if (!verifier.verifyProof(slhDsaEmergencyProgramVKey, publicValues, proofBytes)) {
-            revert InvalidProof();
-        }
+        _verifySlhDsaEmergencyProof(publicValuesHash, proofBytes, pv.envelopeHash);
 
         consumedEmergencyEnvelopeHashes[pv.envelopeHash] = true;
         consumedEmergencyRotationEpochs[pv.rotationEpoch] = true;
@@ -353,6 +353,7 @@ contract Governance {
         p.certificateHash = pv.envelopeHash;
         p.status = Status.Passed;
         p.eta = uint64(block.timestamp + timelockDelay);
+        pendingEmergencyProposalId = proposalId;
 
         emit EmergencySlhDsaRotationRatified(
             proposalId,
@@ -373,7 +374,7 @@ contract Governance {
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Passed) revert ProposalNotPassed();
         if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
-        if (block.timestamp < p.eta) revert TimelockNotElapsed();
+        if (p.eta == 0 || block.timestamp < p.eta) revert TimelockNotElapsed();
         if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
 
         uint64 previousEpoch = epoch;
@@ -382,6 +383,9 @@ contract Governance {
         validatorSetHash = p.nextValidatorSetHash;
         totalValidatorWeight = p.nextTotalWeight;
         p.status = Status.Executed;
+        if (pendingEmergencyProposalId == proposalId) {
+            pendingEmergencyProposalId = bytes32(0);
+        }
 
         emit EpochTransitioned(previousEpoch, epoch, previousHash, validatorSetHash, totalValidatorWeight);
         emit ProposalExecuted(proposalId, address(this));
@@ -395,6 +399,7 @@ contract Governance {
         Proposal storage p = proposals[proposalId];
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Pending) revert ProposalNotPending();
+        if (p.kind == ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
         if (block.timestamp > p.deadline) revert ProposalExpired();
 
         BftQuorumPublicValues memory pv = abi.decode(publicValues, (BftQuorumPublicValues));
@@ -426,6 +431,11 @@ contract Governance {
             if (p.kind == ProposalKind.Action) {
                 p.eta = uint64(block.timestamp + timelockDelay);
             } else if (p.kind == ProposalKind.EpochTransition) {
+                if (pendingEmergencyProposalId != bytes32(0)) {
+                    if (proposals[pendingEmergencyProposalId].status == Status.Passed) {
+                        revert EmergencyRotationPendingTimelock();
+                    }
+                }
                 if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
                 uint64 previousEpoch = epoch;
                 bytes32 previousHash = validatorSetHash;
@@ -507,6 +517,9 @@ contract Governance {
         bool enableStarkVerification
     ) external onlySelf {
         if (enableStarkVerification) {
+            if (address(newSlhDsaVerifier) == address(0) || address(newSlhDsaVerifier).code.length == 0) {
+                revert InvalidSlhDsaVerifier();
+            }
             if (newQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
             if (newProgramVKey == bytes32(0)) revert InvalidVKey();
         }
@@ -530,6 +543,22 @@ contract Governance {
         bytes32 previous = slhDsaQuorumRoot;
         slhDsaQuorumRoot = newSlhDsaQuorumRoot;
         emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
+    }
+
+    function _verifySlhDsaEmergencyProof(bytes32 publicValuesHash, bytes calldata proofBytes, bytes32 envelopeHash)
+        internal
+        view
+    {
+        bytes32[] memory publicInputs = new bytes32[](3);
+        publicInputs[0] = slhDsaEmergencyProgramVKey;
+        publicInputs[1] = publicValuesHash;
+        publicInputs[2] = envelopeHash;
+
+        (bool valid,) =
+            slhDsaVerifier.verifyProofEnvelope(PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK, proofBytes, publicInputs);
+        if (!valid) {
+            revert InvalidProof();
+        }
     }
 
     function _createProposal(
