@@ -1018,6 +1018,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "COGNITION_BRIDGE_UNAVAILABLE",
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
+        GovernedPipelineError::CognitionBridgeTransportFailed(reason) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "COGNITION_BRIDGE_UNAVAILABLE",
+            "http.error.COGNITION_BRIDGE_UNAVAILABLE",
+        )
+        .with_field("reason", Value::String(reason)),
         GovernedPipelineError::AcalSchemaInvalid(err) => {
             let reason = crate::acal_monitor::classify_acal_schema_error(&err);
             arkhe_observability::record_acal_schema_rejection(
@@ -1388,16 +1395,27 @@ async fn commit_proposed_work_inner(
                 s.acal_monitor.as_ref(),
             )
             .await
-            .map_err(|err| {
-                s.acal_monitor.record_schema_rejection(&err);
-                record_acal_schema_invalid(&err);
-                HttpApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
+            .map_err(|err| match err {
+                crate::cognition_bridge::CognitionBridgeTransportError::ProtocolViolation(
+                    schema_err,
+                ) => {
+                    s.acal_monitor.record_schema_rejection(&schema_err);
+                    record_acal_schema_invalid(&schema_err);
+                    HttpApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        locale,
+                        "ACAL_SCHEMA_INVALID",
+                        "http.error.ACAL_SCHEMA_INVALID",
+                    )
+                    .with_field("reason", Value::String(schema_err.to_string()))
+                }
+                other => HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
                     locale,
-                    "ACAL_SCHEMA_INVALID",
-                    "http.error.ACAL_SCHEMA_INVALID",
+                    "COGNITION_BRIDGE_UNAVAILABLE",
+                    "http.error.COGNITION_BRIDGE_UNAVAILABLE",
                 )
-                .with_field("reason", Value::String(err.to_string()))
+                .with_field("reason", Value::String(other.to_string())),
             })?;
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
