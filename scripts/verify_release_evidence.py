@@ -25,6 +25,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -237,12 +238,193 @@ ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
     }
 )
 ACAL_MIN_TAU_FLOOR = 0.05
+ZERO_SHA1 = "0" * 40
 ZERO_SHA256 = "0" * 64
+
+REQUIRED_ENVELOPE_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "git_commit",
+    "workload_id",
+    "trusted_base_manifest_sha256",
+)
 
 EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+EVIDENCE_GIT_COMMIT_INVALID = "EVIDENCE_GIT_COMMIT_INVALID"
+EVIDENCE_GIT_COMMIT_MISMATCH = "EVIDENCE_GIT_COMMIT_MISMATCH"
+EVIDENCE_WORKLOAD_ID_INVALID = "EVIDENCE_WORKLOAD_ID_INVALID"
+EVIDENCE_WORKLOAD_ID_MISMATCH = "EVIDENCE_WORKLOAD_ID_MISMATCH"
+EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID = "EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID"
+EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH = "EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH"
+
+
+@dataclass(frozen=True)
+class SignedEnvelopeProvenance:
+    """Contrato imutável de proveniência obrigatória do envelope assinado."""
+
+    git_commit: str
+    workload_id: str
+    trusted_base_manifest_sha256: str
+
+    def validate(self) -> None:
+        if (
+            not isinstance(self.git_commit, str)
+            or not HEX40_RE.match(self.git_commit)
+            or self.git_commit == ZERO_SHA1
+        ):
+            raise ValueError(
+                "git_commit deve ser um SHA-1 hexadecimal minúsculo não-nulo de 40 caracteres"
+            )
+        if (
+            not isinstance(self.workload_id, str)
+            or not HEX64_RE.match(self.workload_id)
+            or self.workload_id == ZERO_SHA256
+        ):
+            raise ValueError(
+                "workload_id deve ser um digest SHA-256 hexadecimal minúsculo não-nulo de 64 caracteres"
+            )
+        if (
+            not isinstance(self.trusted_base_manifest_sha256, str)
+            or not HEX64_RE.match(self.trusted_base_manifest_sha256)
+            or self.trusted_base_manifest_sha256 == ZERO_SHA256
+        ):
+            raise ValueError(
+                "trusted_base_manifest_sha256 deve ser um digest SHA-256 hexadecimal minúsculo não-nulo de 64 caracteres"
+            )
+
+    def to_envelope_fields(self) -> dict[str, str]:
+        self.validate()
+        return {
+            "git_commit": self.git_commit,
+            "workload_id": self.workload_id,
+            "trusted_base_manifest_sha256": self.trusted_base_manifest_sha256,
+        }
+
+
+def validate_envelope_provenance(
+    bundle: dict[str, Any],
+    signature: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
+) -> None:
+    """Valida fail-closed o vínculo de git_commit, workload_id e trusted_base_manifest_sha256."""
+    git_commit = signature.get("git_commit")
+    git_commit_valid = (
+        isinstance(git_commit, str) and bool(HEX40_RE.match(git_commit)) and git_commit != ZERO_SHA1
+    )
+    if not git_commit_valid:
+        _add_error(
+            errors,
+            EVIDENCE_GIT_COMMIT_INVALID,
+            "signature.git_commit",
+            "signature.git_commit must be a non-zero 40-char lowercase hex SHA-1 digest",
+        )
+    else:
+        for payload_field in ("commit_sha", "target_commit_sha", "git_commit"):
+            payload_commit = bundle.get(payload_field)
+            if isinstance(payload_commit, str) and payload_commit and payload_commit != git_commit:
+                _add_error(
+                    errors,
+                    EVIDENCE_GIT_COMMIT_MISMATCH,
+                    "signature.git_commit",
+                    f"signature.git_commit ({git_commit}) does not match {payload_field} ({payload_commit})",
+                )
+        if expected_git_commit is not None and git_commit != expected_git_commit:
+            _add_error(
+                errors,
+                EVIDENCE_GIT_COMMIT_MISMATCH,
+                "signature.git_commit",
+                f"signature.git_commit ({git_commit}) does not match expected_git_commit ({expected_git_commit})",
+            )
+
+    workload_id = signature.get("workload_id")
+    if workload_id == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "signature.workload_id",
+            "signature.workload_id must not be all-zero SHA-256",
+        )
+    workload_valid = (
+        isinstance(workload_id, str)
+        and bool(HEX64_RE.match(workload_id))
+        and workload_id != ZERO_SHA256
+    )
+    if not workload_valid:
+        _add_error(
+            errors,
+            EVIDENCE_WORKLOAD_ID_INVALID,
+            "signature.workload_id",
+            "signature.workload_id must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    else:
+        payload_workload = bundle.get("workload_id")
+        if (
+            isinstance(payload_workload, str)
+            and payload_workload
+            and payload_workload != workload_id
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_WORKLOAD_ID_MISMATCH,
+                "signature.workload_id",
+                f"signature.workload_id ({workload_id}) does not match payload workload_id ({payload_workload})",
+            )
+        if expected_workload_id is not None and workload_id != expected_workload_id:
+            _add_error(
+                errors,
+                EVIDENCE_WORKLOAD_ID_MISMATCH,
+                "signature.workload_id",
+                f"signature.workload_id ({workload_id}) does not match expected_workload_id ({expected_workload_id})",
+            )
+
+    manifest_sha = signature.get("trusted_base_manifest_sha256")
+    if manifest_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "signature.trusted_base_manifest_sha256",
+            "signature.trusted_base_manifest_sha256 must not be all-zero SHA-256",
+        )
+    manifest_valid = (
+        isinstance(manifest_sha, str)
+        and bool(HEX64_RE.match(manifest_sha))
+        and manifest_sha != ZERO_SHA256
+    )
+    if not manifest_valid:
+        _add_error(
+            errors,
+            EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID,
+            "signature.trusted_base_manifest_sha256",
+            "signature.trusted_base_manifest_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    else:
+        payload_manifest = bundle.get("trusted_base_manifest_sha256")
+        if (
+            isinstance(payload_manifest, str)
+            and payload_manifest
+            and payload_manifest != manifest_sha
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH,
+                "signature.trusted_base_manifest_sha256",
+                f"signature.trusted_base_manifest_sha256 ({manifest_sha}) does not match payload trusted_base_manifest_sha256 ({payload_manifest})",
+            )
+        if (
+            expected_trusted_base_manifest_sha256 is not None
+            and manifest_sha != expected_trusted_base_manifest_sha256
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH,
+                "signature.trusted_base_manifest_sha256",
+                f"signature.trusted_base_manifest_sha256 ({manifest_sha}) does not match expected_trusted_base_manifest_sha256 ({expected_trusted_base_manifest_sha256})",
+            )
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:

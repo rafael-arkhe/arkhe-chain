@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,54 @@ def sha256_file(path: Path) -> str:
 
 def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(frozen=True)
+class SignedLedgerEnvelope:
+    """Schema obrigatório do envelope assinado exportado pelo ledger de release."""
+
+    signer_identity: str
+    oidc_issuer: str
+    certificate_identity: str
+    git_commit: str
+    workload_id: str
+    trusted_base_manifest_sha256: str
+    cosign_bundle_path: str | None = None
+    signed_at_utc: str | None = None
+
+    def validate(self) -> ev.SignedEnvelopeProvenance:
+        provenance = ev.SignedEnvelopeProvenance(
+            git_commit=self.git_commit,
+            workload_id=self.workload_id,
+            trusted_base_manifest_sha256=self.trusted_base_manifest_sha256,
+        )
+        provenance.validate()
+        if not isinstance(self.signer_identity, str) or len(self.signer_identity.strip()) < 3:
+            raise ValueError("signer_identity deve ser uma string não-vazia")
+        if not isinstance(self.oidc_issuer, str) or not self.oidc_issuer.startswith("https://"):
+            raise ValueError("oidc_issuer deve iniciar com https://")
+        if (
+            not isinstance(self.certificate_identity, str)
+            or len(self.certificate_identity.strip()) < 3
+        ):
+            raise ValueError("certificate_identity deve ser uma string não-vazia")
+        return provenance
+
+    def to_signature_dict(self, payload_sha256: str) -> dict[str, Any]:
+        provenance = self.validate()
+        sig: dict[str, Any] = {
+            "schema": ev.SIGNATURE_SCHEMA,
+            "signature_scheme": "cosign-oidc-bundle-v0.3",
+            "payload_sha256": payload_sha256,
+            "signer_identity": self.signer_identity,
+            "signed_at_utc": self.signed_at_utc or _utc_now(),
+            "oidc_issuer": self.oidc_issuer,
+            "certificate_identity": self.certificate_identity,
+            **provenance.to_envelope_fields(),
+        }
+        if self.cosign_bundle_path:
+            sig["cosign_bundle_path"] = self.cosign_bundle_path
+        return sig
 
 
 def _attach_cosign_envelope(
