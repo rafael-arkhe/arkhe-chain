@@ -286,6 +286,11 @@ path = "p2p/crates/common/arkhe-zkvm-guest"
 reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace raiz"
 ci_workflow = ".github/workflows/governance-meta-gate.yml"
 
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "rattle-agi-m1a"
+reason = "Workspace Cargo isolado da homologação Rattle-AGI M1-A (DAG fechado de 9 crates, ARC-02)"
+ci_workflow = ".github/workflows/rattle-agi-m1a.yml"
+
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
 ci_workflows = [

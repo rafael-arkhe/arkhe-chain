@@ -1,0 +1,517 @@
+//! Teste de integração consumidor das Fases 0–1 da Homologação Rattle-AGI M1-A.
+//!
+//! "Se eu deletar isto, qual teste falha?"
+//! Este teste verifica programaticamente:
+//! 1. Existência, não vacuidade e cabeçalhos normativos (`v2.4.0-draft` / `v0.2-draft`)
+//!    dos 11 documentos obrigatórios em `rattle-agi-m1a/docs/`;
+//! 2. Presença obrigatória dos 7 vereditos epistêmicos honestos de portão;
+//! 3. Cobertura contínua sem lacunas nem duplicatas de `T-001` até `T-164` em `TEST_MATRIX.md`;
+//! 4. Grafo fechado e acíclico (DAG) dos 9 crates em `rattle-agi-m1a/Cargo.toml` e nos
+//!    manifestos individuais (`ARC-01`..`ARC-10`), via ordenação topológica de Kahn;
+//! 5. Isolamento do workspace em `workspace.exclude` do `Cargo.toml` raiz (`ARC-02`);
+//! 6. Checagem mecânica de pureza zero-I/O e `#![no_std]` em `m1a-projection` (`ARC-03`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn workspace_root() -> PathBuf {
+    // CARGO_MANIFEST_DIR aponta para rattle-agi-m1a/crates/m1a-log
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("rattle-agi-m1a/crates/m1a-log deve possuir dois diretórios ancestrais")
+        .to_path_buf()
+}
+
+fn repo_root() -> PathBuf {
+    workspace_root()
+        .parent()
+        .expect("rattle-agi-m1a deve estar na raiz de arkhe-chain")
+        .to_path_buf()
+}
+
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|err| {
+        panic!(
+            "falha ao ler arquivo obrigatório {}: {}",
+            path.display(),
+            err
+        )
+    })
+}
+
+/// Extrai os nomes de dependências declaradas sob `[dependencies]` em um `Cargo.toml`.
+fn parse_cargo_dependencies(cargo_toml: &str) -> BTreeSet<String> {
+    let mut in_deps = false;
+    let mut deps = BTreeSet::new();
+
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if in_deps {
+            if let Some((key, _)) = line.split_once('=') {
+                let name = key.trim().trim_matches('"').to_string();
+                if !name.is_empty() {
+                    deps.insert(name);
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Extrai a lista de strings de um array TOML de chave simples (ex.: `members = [...]` ou `exclude = [...]`).
+fn parse_toml_string_array(content: &str, key_name: &str) -> Vec<String> {
+    let mut capturing = false;
+    let mut values = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if !capturing {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == key_name && rhs.trim().starts_with('[') {
+                    capturing = true;
+                    extract_quoted_strings(rhs, &mut values);
+                    if rhs.contains(']') {
+                        break;
+                    }
+                }
+            }
+        } else {
+            extract_quoted_strings(line, &mut values);
+            if line.contains(']') {
+                break;
+            }
+        }
+    }
+
+    values
+}
+
+fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
+    let mut rest = segment;
+    while let Some(start) = rest.find('"') {
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('"') {
+            out.push(after_start[..end].to_string());
+            rest = &after_start[end + 1..];
+        } else {
+            break;
+        }
+    }
+}
+
+#[test]
+fn t001_to_t010_mandatory_normative_docs_exist_and_have_valid_headers() {
+    let docs_dir = workspace_root().join("docs");
+    let required_docs: &[(&str, &str)] = &[
+        ("SPECIFICATION.md", "v2.4.0-draft"),
+        ("ARCHITECTURE.md", "v0.2-draft"),
+        ("TRUST_BOUNDARIES.md", "v0.2-draft"),
+        ("THREAT_MODEL.md", "v2.4.0-draft"),
+        ("INVARIANTS.md", "v2.4.0-draft"),
+        ("COMMIT_PROTOCOL.md", "v2.4.0-draft"),
+        ("RECOVERY_PROTOCOL.md", "v2.4.0-draft"),
+        ("WAL_SPEC.md", "v2.4.0-draft"),
+        ("ACJP_SPEC.md", "v2.4.0-draft"),
+        ("HASH_PREIMAGES.md", "v2.4.0-draft"),
+        ("TEST_MATRIX.md", "v2.4.0-draft"),
+    ];
+
+    assert_eq!(
+        required_docs.len(),
+        11,
+        "devem existir exatamente 11 documentos obrigatórios"
+    );
+
+    for (filename, expected_version) in required_docs {
+        let path = docs_dir.join(filename);
+        assert!(
+            path.is_file(),
+            "documento obrigatório ausente: {}",
+            path.display()
+        );
+        let content = read_text(&path);
+        assert!(
+            content.trim().len() >= 200,
+            "documento obrigatório {} está vazio ou incompleto",
+            filename
+        );
+        let first_line = content.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("# ") && first_line.contains(expected_version),
+            "cabeçalho normativo de {} deve conter '{}', encontrado: '{}'",
+            filename,
+            expected_version,
+            first_line
+        );
+    }
+
+    // Verificação específica de resolução dos 7 P0s e 18 P1s em SPECIFICATION.md
+    let spec = read_text(&docs_dir.join("SPECIFICATION.md"));
+    for idx in 1..=7 {
+        let id = format!("P0-{idx:02}");
+        assert!(
+            spec.contains(&id),
+            "SPECIFICATION.md deve documentar resolução de {id}"
+        );
+    }
+    for idx in 1..=18 {
+        let id = format!("P1-{idx:02}");
+        assert!(
+            spec.contains(&id),
+            "SPECIFICATION.md deve documentar resolução de {id}"
+        );
+    }
+
+    // Verificação de termos obrigatórios nos protocolos e especificações
+    assert!(read_text(&docs_dir.join("COMMIT_PROTOCOL.md")).contains("exclusive_write_lock"));
+    assert!(read_text(&docs_dir.join("RECOVERY_PROTOCOL.md")).contains("TrustedAnchorCursor"));
+    assert!(read_text(&docs_dir.join("RECOVERY_PROTOCOL.md")).contains("1..=N"));
+    let wal_spec = read_text(&docs_dir.join("WAL_SPEC.md"));
+    for token in [
+        "wal_seq",
+        "prev_frame_tag",
+        "used_release_ids",
+        "CannotReleaseCommittedTx",
+    ] {
+        assert!(
+            wal_spec.contains(token),
+            "WAL_SPEC.md deve especificar '{token}'"
+        );
+    }
+    assert!(read_text(&docs_dir.join("HASH_PREIMAGES.md")).contains("POST_FREEZE_VECTOR_PENDING"));
+}
+
+#[test]
+fn t012_honest_epistemic_gate_verdicts_present() {
+    let required_verdicts = [
+        "NOT_FROZEN",
+        "NOT_IMPLEMENTED",
+        "POST_FREEZE_VECTOR_PENDING",
+        "RATTLE / AnTT NOT_RUN",
+        "M1-B / M5: CLOSED",
+        "EMPIRICAL AGI: NOT_DEMONSTRATED",
+        "Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION",
+    ];
+
+    for rel in [
+        "README.md",
+        "docs/SPECIFICATION.md",
+        "docs/ARCHITECTURE.md",
+        "docs/TEST_MATRIX.md",
+    ] {
+        let content = read_text(&workspace_root().join(rel));
+        for verdict in required_verdicts {
+            assert!(
+                content.contains(verdict),
+                "{rel} deve preservar explicitamente o veredito epistêmico honesto '{verdict}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn t011_test_matrix_covers_t001_to_t164_continuously_without_gaps() {
+    let matrix = read_text(&workspace_root().join("docs/TEST_MATRIX.md"));
+    let valid_crates: BTreeSet<&str> = [
+        "m1a-types",
+        "m1a-crypto",
+        "m0-root-policy",
+        "m1a-projection",
+        "m1a-validation",
+        "m1a-store",
+        "m1a-tx",
+        "m1a-checkpoint",
+        "m1a-log",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut found_ids: BTreeSet<u32> = BTreeSet::new();
+
+    for line in matrix.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("| `T-") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert!(
+            cols.len() >= 5,
+            "linha malformada em TEST_MATRIX.md (esperadas >= 5 colunas): {trimmed}"
+        );
+
+        let raw_id = cols[0].trim_matches('`');
+        let num_str = raw_id
+            .strip_prefix("T-")
+            .unwrap_or_else(|| panic!("ID inválido em TEST_MATRIX.md: {raw_id}"));
+        assert_eq!(
+            num_str.len(),
+            3,
+            "ID em TEST_MATRIX.md deve ter 3 dígitos (T-001..T-164): {raw_id}"
+        );
+        let num: u32 = num_str
+            .parse()
+            .unwrap_or_else(|_| panic!("ID numérico inválido em TEST_MATRIX.md: {raw_id}"));
+
+        assert!(
+            found_ids.insert(num),
+            "ID duplicado em TEST_MATRIX.md: {raw_id}"
+        );
+
+        let invariant = cols[1].trim_matches('`');
+        assert!(
+            invariant.starts_with("ARC-")
+                || invariant.starts_with("M1A-I")
+                || invariant.starts_with("M0-I")
+                || invariant.starts_with("WAL-I")
+                || invariant.starts_with("TX-I"),
+            "invariante inválido para {raw_id}: '{invariant}'"
+        );
+
+        let target_crate = cols[2].trim_matches('`');
+        assert!(
+            valid_crates.contains(target_crate),
+            "crate alvo inválido para {raw_id}: '{target_crate}'"
+        );
+
+        let failure_criterion = cols[3];
+        assert!(
+            failure_criterion.len() >= 10,
+            "critério de falha ausente ou curto demais para {raw_id}"
+        );
+    }
+
+    let expected: BTreeSet<u32> = (1..=164).collect();
+    let missing: Vec<String> = expected
+        .difference(&found_ids)
+        .map(|n| format!("T-{n:03}"))
+        .collect();
+    let unexpected: Vec<String> = found_ids
+        .difference(&expected)
+        .map(|n| format!("T-{n:03}"))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "lacunas detectadas em TEST_MATRIX.md (T-001..T-164): {missing:?}"
+    );
+    assert!(
+        unexpected.is_empty(),
+        "IDs fora do intervalo T-001..T-164 em TEST_MATRIX.md: {unexpected:?}"
+    );
+    assert_eq!(found_ids.len(), 164);
+}
+
+#[test]
+fn t013_t014_t018_to_t024_closed_acyclic_nine_crate_dag() {
+    let ws_root = workspace_root();
+    let ws_toml = read_text(&ws_root.join("Cargo.toml"));
+    let declared_members: BTreeSet<String> = parse_toml_string_array(&ws_toml, "members")
+        .into_iter()
+        .collect();
+
+    let expected_dag: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([
+        ("m1a-types", BTreeSet::new()),
+        ("m1a-crypto", BTreeSet::from(["m1a-types"])),
+        (
+            "m0-root-policy",
+            BTreeSet::from(["m1a-types", "m1a-crypto"]),
+        ),
+        (
+            "m1a-projection",
+            BTreeSet::from(["m1a-types", "m1a-crypto"]),
+        ),
+        (
+            "m1a-validation",
+            BTreeSet::from([
+                "m1a-types",
+                "m1a-crypto",
+                "m0-root-policy",
+                "m1a-projection",
+            ]),
+        ),
+        ("m1a-store", BTreeSet::from(["m1a-types", "m1a-crypto"])),
+        (
+            "m1a-tx",
+            BTreeSet::from(["m1a-types", "m1a-crypto", "m1a-store"]),
+        ),
+        (
+            "m1a-checkpoint",
+            BTreeSet::from(["m1a-types", "m1a-crypto", "m1a-projection", "m1a-store"]),
+        ),
+        (
+            "m1a-log",
+            BTreeSet::from([
+                "m1a-types",
+                "m1a-crypto",
+                "m0-root-policy",
+                "m1a-projection",
+                "m1a-validation",
+                "m1a-store",
+                "m1a-tx",
+                "m1a-checkpoint",
+            ]),
+        ),
+    ]);
+
+    assert_eq!(
+        expected_dag.len(),
+        9,
+        "o DAG fechado deve conter exatamente 9 crates"
+    );
+
+    let expected_members: BTreeSet<String> = expected_dag
+        .keys()
+        .map(|name| format!("crates/{name}"))
+        .collect();
+
+    assert_eq!(
+        declared_members, expected_members,
+        "rattle-agi-m1a/Cargo.toml deve declarar exatamente os 9 crates do DAG fechado"
+    );
+
+    // Lê as arestas reais dos 9 manifestos individuais e verifica fechamento/ausência de arestas reversas
+    let mut actual_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let all_crate_names: BTreeSet<String> = expected_dag.keys().map(|s| (*s).to_string()).collect();
+
+    for (crate_name, allowed_deps) in &expected_dag {
+        let crate_toml_path = ws_root.join("crates").join(crate_name).join("Cargo.toml");
+        let crate_toml = read_text(&crate_toml_path);
+        let deps = parse_cargo_dependencies(&crate_toml);
+
+        // Verifica que todas as dependências internas pertencem estritamente às arestas permitidas
+        let internal_deps: BTreeSet<String> = deps
+            .iter()
+            .filter(|dep| all_crate_names.contains(*dep))
+            .cloned()
+            .collect();
+        let allowed_owned: BTreeSet<String> =
+            allowed_deps.iter().map(|s| (*s).to_string()).collect();
+
+        assert_eq!(
+            internal_deps, allowed_owned,
+            "violação de DAG (ARC-01..ARC-09) em {crate_name}/Cargo.toml: esperado {allowed_owned:?}, encontrado {internal_deps:?}"
+        );
+
+        actual_edges.insert((*crate_name).to_string(), internal_deps);
+    }
+
+    // Ordenação topológica de Kahn para provar mecanicamente que o grafo é acíclico (ARC-01)
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (node, deps) in &actual_edges {
+        in_degree.insert(node.clone(), deps.len());
+        for dep in deps {
+            dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(node.clone());
+        }
+    }
+
+    let mut queue: VecDeque<String> = in_degree
+        .iter()
+        .filter_map(|(node, &deg)| if deg == 0 { Some(node.clone()) } else { None })
+        .collect();
+    let mut visited = 0usize;
+
+    while let Some(node) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = dependents.get(&node) {
+            for child in children {
+                let deg = in_degree.get_mut(child).expect("nó conhecido");
+                *deg -= 1;
+                if *deg == 0 {
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        visited, 9,
+        "ciclo detectado no DAG dos 9 crates (visitados {visited}/9)"
+    );
+}
+
+#[test]
+fn t015_root_workspace_excludes_rattle_agi_m1a() {
+    let root_cargo = read_text(&repo_root().join("Cargo.toml"));
+    let excludes = parse_toml_string_array(&root_cargo, "exclude");
+    assert!(
+        excludes.iter().any(|entry| entry == "rattle-agi-m1a"),
+        "Cargo.toml raiz deve listar \"rattle-agi-m1a\" em workspace.exclude (ARC-02)"
+    );
+}
+
+#[test]
+fn t016_t017_projection_has_zero_io_dependencies_and_is_no_std() {
+    let proj_dir = workspace_root().join("crates/m1a-projection");
+    let proj_toml = read_text(&proj_dir.join("Cargo.toml"));
+    let deps = parse_cargo_dependencies(&proj_toml);
+
+    // Somente m1a-types e m1a-crypto são permitidos (zero crates de I/O)
+    let allowed: BTreeSet<String> = ["m1a-types", "m1a-crypto"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        deps, allowed,
+        "m1a-projection/Cargo.toml deve possuir exclusivamente dependências puras {allowed:?} (ARC-03), encontrado {deps:?}"
+    );
+
+    let lib_rs = read_text(&proj_dir.join("src/lib.rs"));
+    assert!(
+        lib_rs.contains("#![no_std]"),
+        "m1a-projection/src/lib.rs deve declarar #![no_std] para garantir pureza zero-I/O (ARC-03)"
+    );
+
+    let forbidden_io_tokens = [
+        "std::fs",
+        "std::net",
+        "std::process",
+        "std::io",
+        "SystemTime",
+        "Instant::now",
+        "TcpStream",
+        "UdpSocket",
+        "File::open",
+        "File::create",
+    ];
+    for token in forbidden_io_tokens {
+        assert!(
+            !lib_rs.contains(token),
+            "m1a-projection/src/lib.rs viola ARC-03 ao referenciar '{token}'"
+        );
+    }
+}
+
+#[test]
+fn phase0_1_crate_interfaces_declare_not_implemented_honestly() {
+    assert_eq!(m1a_types::CONTRACT_VERSION, "v2.4.0-draft");
+    assert_eq!(m1a_types::SCHEMA_VERSION, "m1a.v2.4");
+    assert_eq!(m1a_types::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_crypto::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_crypto::VECTOR_STATUS, "POST_FREEZE_VECTOR_PENDING");
+    assert_eq!(m0_root_policy::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_projection::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_validation::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_store::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_tx::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_checkpoint::PHASE_STATUS, "NOT_IMPLEMENTED");
+    assert_eq!(m1a_log::PHASE_STATUS, "NOT_IMPLEMENTED");
+}
