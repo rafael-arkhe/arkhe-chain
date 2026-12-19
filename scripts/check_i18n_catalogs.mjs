@@ -177,6 +177,18 @@ function main() {
     }
   }
 
+  const stitchCockpitPath = path.join(REPO_ROOT, "i18n", "catalogs", "stitch-cockpit.pt-BR.json");
+  if (fs.existsSync(stitchCockpitPath)) {
+    const raw = fs.readFileSync(stitchCockpitPath, "utf8");
+    for (const forbidden of ["CONSCIÊNCIA: Fail-Closed Estrito", "[CONFIRMED]", "MMR CONFIRMED"]) {
+      if (raw.includes(forbidden)) {
+        errors.push(
+          `[i18n/catalogs/stitch-cockpit.pt-BR.json] Forbidden string "${forbidden}" must not reappear`
+        );
+      }
+    }
+  }
+
   if (errors.length > 0) {
     console.error(`i18n catalog check FAILED with ${errors.length} error(s):`);
     for (const err of errors) {

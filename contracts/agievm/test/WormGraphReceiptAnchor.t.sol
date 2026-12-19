@@ -421,4 +421,134 @@ contract WormGraphReceiptAnchorTest {
             receiptHash
         );
     }
+
+    /// 9. Paridade de replay e ancoragem do `profileDigest` de ablação ACAL (`coupled` vs `lesioned`, `n >= 20`).
+    function test_wormgraph_ablation_checkpoint_replay_parity() public {
+        address submitter = address(0xAB1A7E);
+        anchor.setCheckpointSubmitter(submitter);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        // Executa dois ciclos aprovados via ActionGate para ancorar recibos e validar replay determinístico.
+        bytes memory sig1 = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
+        ActionGate.GateResult memory res1 =
+            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(res1.approved);
+
+        bytes memory sig2 = _signAction(SIGNER_PK, PROPOSAL_2, MODEL_ID, 2, PROMPT_2);
+        ActionGate.GateResult memory res2 =
+            gate.executeAction(PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assert(res2.approved);
+
+        bytes32 coupledMmrRoot = anchor.mmrRoot();
+        bytes32 lastReceiptHash = anchor.latestReceiptHash();
+        assert(anchor.sequence() == 2);
+        assert(coupledMmrRoot != bytes32(0));
+
+        // Deriva `profileDigest` canônico idêntico a `compute_ablation_profile_digest` em `stylus_gate.py`.
+        bytes32 lesionedMmrRoot = keccak256(abi.encodePacked("acal-lesioned-mmr", coupledMmrRoot));
+        assert(lesionedMmrRoot != coupledMmrRoot);
+
+        uint64 seedCount = 20;
+        uint64 mmrSize = 38; // 2 * 20 - popcount(20) = 38
+        uint256 welchPValueFp = 1_250; // p = 0.001250 (< 0.05 = 50_000 em escala 1e6)
+
+        bytes32 profileDigest = keccak256(
+            abi.encode(
+                keccak256("arkhe:agievm:acal-profile-digest:v1"),
+                keccak256(bytes("acal-agievm-gwt-hot-v1")),
+                keccak256(bytes("lesion_attention_schema")),
+                uint256(seedCount),
+                welchPValueFp,
+                coupledMmrRoot,
+                lesionedMmrRoot,
+                keccak256(bytes("DERIVADO"))
+            )
+        );
+
+        bytes32 tenantHash = keccak256(bytes("arkhe-agievm"));
+        bytes32 streamHash = keccak256(bytes("acal-ablation-v1"));
+
+        vm.warp(1_700_000_500);
+        vm.expectEmit(true, true, true, true, address(anchor));
+        emit CheckpointAnchored(
+            tenantHash,
+            streamHash,
+            seedCount,
+            mmrSize,
+            coupledMmrRoot,
+            profileDigest,
+            lesionedMmrRoot,
+            lastReceiptHash,
+            1_700_000_500,
+            submitter
+        );
+
+        vm.prank(submitter);
+        anchor.anchorCheckpoint(
+            tenantHash, streamHash, seedCount, mmrSize, coupledMmrRoot, profileDigest, lesionedMmrRoot, lastReceiptHash
+        );
+
+        // Verifica layout ABI estático de 256 bytes preservando o `profileDigest` de ablação ACAL.
+        (bool ok, bytes memory raw) = address(anchor)
+            .staticcall(
+                abi.encodeWithSignature("getCheckpoint(bytes32,bytes32,uint64)", tenantHash, streamHash, seedCount)
+            );
+        assert(ok);
+        assert(raw.length == 256);
+
+        (
+            uint64 decLeafCount,
+            uint64 decMmrSize,
+            bytes32 decRoot,
+            bytes32 decProfileDigest,
+            bytes32 decCoveredUpTo,
+            bytes32 decReceiptHash,
+            uint64 decAnchoredAt,
+            address decSubmitter
+        ) = abi.decode(raw, (uint64, uint64, bytes32, bytes32, bytes32, bytes32, uint64, address));
+
+        assert(decLeafCount == seedCount);
+        assert(decMmrSize == mmrSize);
+        assert(decRoot == coupledMmrRoot);
+        assert(decProfileDigest == profileDigest);
+        assert(decCoveredUpTo == lesionedMmrRoot);
+        assert(decReceiptHash == lastReceiptHash);
+        assert(decAnchoredAt == 1_700_000_500);
+        assert(decSubmitter == submitter);
+
+        // Paridade de replay determinístico via `IChatModel.replay()` permanece intacta após ancoragem do checkpoint.
+        assert(anchor.sequence() == 2);
+        assert(anchor.mmrRoot() == coupledMmrRoot);
+        WormGraphReceiptAnchor.AnchoredReceipt memory stored1 = anchor.getReceipt(1);
+        WormGraphReceiptAnchor.AnchoredReceipt memory stored2 = anchor.getReceipt(2);
+        IChatModel.Answer memory replayed1 = mockModel.replay(PROMPT_1, stored1.chatSeed);
+        IChatModel.Answer memory replayed2 = mockModel.replay(PROMPT_2, stored2.chatSeed);
+        assert(replayed1.seed == stored1.chatSeed);
+        assert(keccak256(replayed1.reply) == res1.replyHash);
+        assert(replayed2.seed == stored2.chatSeed);
+        assert(keccak256(replayed2.reply) == res2.replyHash);
+
+        // Reenvio idêntico é idempotente; adulteração de `profileDigest` reverte fail-closed.
+        vm.recordLogs();
+        vm.prank(submitter);
+        anchor.anchorCheckpoint(
+            tenantHash, streamHash, seedCount, mmrSize, coupledMmrRoot, profileDigest, lesionedMmrRoot, lastReceiptHash
+        );
+        assert(vm.getRecordedLogs().length == 0);
+
+        bytes32 forgedProfileDigest = keccak256("forged-acal-profile-digest");
+        vm.prank(submitter);
+        vm.expectRevert(WormGraphReceiptAnchor.ConflictingCheckpoint.selector);
+        anchor.anchorCheckpoint(
+            tenantHash,
+            streamHash,
+            seedCount,
+            mmrSize,
+            coupledMmrRoot,
+            forgedProfileDigest,
+            lesionedMmrRoot,
+            lastReceiptHash
+        );
+    }
 }

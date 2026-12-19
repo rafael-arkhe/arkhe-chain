@@ -128,7 +128,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
                 type="button"
                 data-testid="audio-deck-A-download-btn"
                 (click)="downloadAudio.emit('A')"
-                class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
+                class="px-3 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
                 <mat-icon class="text-sm" svgIcon="download"></mat-icon>
                 <span>Baixar {{ resolvedDeckA().formatLabel }}</span>
               </button>
@@ -147,7 +147,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <button
                 type="button"
                 (click)="tamperAudio.emit('A')"
-                class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injetar ruído malicioso">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
@@ -155,7 +155,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <arkhe-icon-button
                 ariaLabel="Restaurar áudio padrão do Deck A"
                 title="Restaurar padrão"
-                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                buttonClass="px-2.5 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                 (pressed)="restoreAudio.emit('A')">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </arkhe-icon-button>
@@ -243,7 +243,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
                 type="button"
                 data-testid="audio-deck-B-download-btn"
                 (click)="downloadAudio.emit('B')"
-                class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
+                class="px-3 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
                 <mat-icon class="text-sm" svgIcon="download"></mat-icon>
                 <span>Baixar {{ resolvedDeckB().formatLabel }}</span>
               </button>
@@ -262,7 +262,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <button
                 type="button"
                 (click)="tamperAudio.emit('B')"
-                class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/40 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                class="px-3 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injetar ruído malicioso">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="bug_report"></mat-icon>
                 <span>Adulterar</span>
@@ -270,7 +270,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <arkhe-icon-button
                 ariaLabel="Restaurar áudio padrão do Deck B"
                 title="Restaurar padrão"
-                buttonClass="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                buttonClass="px-2.5 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                 (pressed)="restoreAudio.emit('B')">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </arkhe-icon-button>
