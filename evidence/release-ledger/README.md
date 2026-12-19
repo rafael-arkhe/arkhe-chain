@@ -12,6 +12,7 @@ Este diretório armazena exclusivamente pacotes de evidências criptograficament
 | `windows/` | `arkhe-evidence-windows-release/v1` | `windows_signed_release` — Assinatura Authenticode + Cosign OIDC (`Commercial GA`) |
 | `podman/` | `arkhe-evidence-podman-containment/v1` | `podman_runtime_containment` — Suíte completa de 22 vetores com `runtime_verified: true` (`Commercial GA`) |
 | `onprem/` | `arkhe-evidence-onprem-rehearsals/v1` | `onprem_production_profile` — 6 aprovações operacionais no host do cliente (`Commercial GA`) |
+| `acal/` | `arkhe-evidence-acal-epistemic-qualification/v1` | `acal_epistemic_qualification` — Qualificação epistêmica ACAL com disciplina `τ` e ablação multi-seed (`Commercial GA`) |
 | `onprem-staging/` | `arkhe-evidence-onprem-rehearsals/v1` (`environment_tier: "ephemeral_staging"`) | Ensaios efêmeros de pré-onboarding (não fecham o portão de produção) |
 
 ## Regras de Ingestão (Fail-Closed)
