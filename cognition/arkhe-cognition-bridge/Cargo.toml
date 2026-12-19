@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 arkhe-agi-lean-bridge.workspace = true
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
+arkhe-pqc-core.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
