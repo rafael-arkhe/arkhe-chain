@@ -5,7 +5,7 @@
 **Repositório canônico:** `rafael-arkhe/arkhe-chain`  
 **Branch de trabalho:** `refactor/agi-observatory-f0-20261219`  
 **Commit-base:** `32cd05002751cf426329ffdff26543ef39eba796`  
-**Tree SHA:** `32cd05002751cf426329ffdff26543ef39eba796`
+**Tree SHA:** `5b23773ad2a2571805b3c7c473e90ee70e19922e`
 
 > Este documento registra uma inspeção estática do repositório e da documentação disponíveis no commit-base. Não representa execução local dos testes, homologação independente, nem validação de AGI. Toda afirmação de implementação precisa ser confirmada por execução reproduzível no artefato exato.
 
