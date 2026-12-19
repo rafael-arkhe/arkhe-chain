@@ -135,6 +135,7 @@ _DISQUALIFYING_F3_REASONS: frozenset[str] = frozenset(
         "max_steps_exceeded",
         "max_tokens_exceeded",
         "max_wall_time_exceeded",
+        "prereg_latency_budget_exceeded",
         "role_separation_violation",
     }
 )
