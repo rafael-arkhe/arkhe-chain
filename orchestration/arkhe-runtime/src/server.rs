@@ -65,7 +65,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(feature = "cognition-full")]
 use std::sync::Weak;
@@ -78,6 +78,128 @@ use std::{
 use std::time::Duration;
 
 pub const DEFAULT_MAX_RECONCILIATION_PROBES: usize = 3;
+
+/// Nome canônico do contador Prometheus de violações do envelope de SLO.
+pub const METRIC_SLO_ENVELOPE_BREACH_TOTAL: &str = "arkhe_slo_envelope_breach_total";
+
+/// Nome canônico do evento JSON estruturado emitido em violações do envelope de SLO.
+pub const SLO_BREACH_EVENT_NAME: &str = "slo_envelope_breach";
+
+/// Cabeçalho HTTP propagado pelo middleware com o estado corrente do envelope de SLO.
+pub const HEADER_SLO_STATE: &str = "x-arkhe-slo-state";
+
+/// Classificação canônica da violação do orçamento de SLO observada na janela deslizante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SloBreachKind {
+    LatencyBudgetExceeded,
+    ErrorRateBudgetExceeded,
+}
+
+impl SloBreachKind {
+    /// Retorna o rótulo Prometheus/JSON de baixa cardinalidade para o tipo de violação.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LatencyBudgetExceeded => "latency_budget_exceeded",
+            Self::ErrorRateBudgetExceeded => "error_rate_budget_exceeded",
+        }
+    }
+}
+
+/// Ação operacional auditável acionada ao violar o envelope de SLO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SloEnvelopeAction {
+    Degraded,
+    Hold,
+}
+
+impl SloEnvelopeAction {
+    /// Retorna o rótulo Prometheus/JSON de baixa cardinalidade para a ação acionada.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Degraded => "degraded",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+/// Estado operacional corrente do envelope de SLO no `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SloEnvelopeState {
+    Nominal,
+    Degraded,
+    Hold,
+}
+
+impl SloEnvelopeState {
+    /// Retorna o identificador canônico do estado operacional do envelope de SLO.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::Degraded => "degraded",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+/// Evento estruturado auditável emitido quando uma janela deslizante viola o envelope de SLO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SloBreachEvent {
+    pub kind: SloBreachKind,
+    pub action: SloEnvelopeAction,
+    pub observed: f64,
+    pub budget: f64,
+    pub monotonic_ms: u64,
+}
+
+impl SloBreachEvent {
+    /// Serializa o evento no formato JSON estruturado canônico `slo_envelope_breach`.
+    pub fn to_structured_json(&self) -> Value {
+        json!({
+            "event": SLO_BREACH_EVENT_NAME,
+            "kind": self.kind.as_str(),
+            "action": self.action.as_str(),
+            "observed": self.observed,
+            "budget": self.budget,
+            "monotonic_ms": self.monotonic_ms,
+        })
+    }
+}
+
+/// Configuração da janela deslizante e dos orçamentos de latência p99 e taxa de erro 5xx.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SloEnvelopeConfig {
+    /// Quantidade máxima de amostras HTTP mantidas na janela deslizante.
+    pub window_size: usize,
+    /// Quantidade mínima de amostras antes de avaliar violações do envelope.
+    pub min_samples: usize,
+    /// Orçamento de latência p99 em milissegundos para sinalizar `Degraded`.
+    pub latency_p99_budget_ms: f64,
+    /// Limiar crítico de latência p99 em milissegundos para sinalizar `Hold`.
+    pub latency_p99_hold_ms: f64,
+    /// Orçamento de taxa de erro HTTP 5xx em `[0.0, 1.0]` para sinalizar `Degraded`.
+    pub error_rate_budget: f64,
+    /// Limiar crítico de taxa de erro HTTP 5xx em `[0.0, 1.0]` para sinalizar `Hold`.
+    pub error_rate_hold: f64,
+    /// Quando `true`, requisições de trabalho recebem `503 Service Unavailable` fail-closed em estado `Hold`.
+    pub enforce_hold_fail_closed: bool,
+}
+
+impl Default for SloEnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            window_size: 128,
+            min_samples: 10,
+            latency_p99_budget_ms: 250.0,
+            latency_p99_hold_ms: 1000.0,
+            error_rate_budget: 0.05,
+            error_rate_hold: 0.25,
+            enforce_hold_fail_closed: false,
+        }
+    }
+}
 
 /// Dispatch execution mode for [`LiveDispatchPipeline`].
 ///
