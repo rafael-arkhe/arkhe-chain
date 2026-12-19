@@ -12,7 +12,8 @@
 
 use crate::acal_monitor::{AcalMonitor, AcalMonitorService};
 pub use crate::effect_ledger::{
-    quarantine_operation_id_hex, EffectLedgerState, QuarantineLedgerEntry, QuarantineLedgerError,
+    quarantine_operation_id_hex, validate_effect_transition, EffectLedgerState,
+    EffectLedgerTransitionRecord, QuarantineLedgerEntry, QuarantineLedgerError,
     QuarantineLedgerStore, QuarantineOrderSnapshot,
 };
 use crate::emergent_aggregator::{
@@ -63,13 +64,15 @@ use arkhe_verify_core::federation::{
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -763,6 +766,428 @@ pub fn quarantine_order_from_snapshot(
     })
 }
 
+/// Deriva o caminho determinístico do WAL durável de quarentena L10 a partir do
+/// `correlated_audit_path` configurado.
+#[must_use]
+pub fn derive_quarantine_ledger_path(audit_path: &Path) -> PathBuf {
+    let mut os = audit_path.as_os_str().to_os_string();
+    os.push(".quarantine.wal.ndjson");
+    PathBuf::from(os)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum QuarantineWalRecord {
+    Prepare {
+        entry: QuarantineLedgerEntry,
+    },
+    Transition {
+        transition: EffectLedgerTransitionRecord,
+        entry: QuarantineLedgerEntry,
+    },
+    ReconciliationProgress {
+        order_id: String,
+        fence: u64,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        updated_at_unix: i64,
+    },
+}
+
+fn normalize_peer_ids(peer_ids: Vec<String>) -> Vec<String> {
+    let set: BTreeSet<String> = peer_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    set.into_iter().collect()
+}
+
+/// Implementação durável em disco/WAL (NDJSON append-only com `flush` + `sync_data` / `fsync`)
+/// da interface [`QuarantineLedgerStore`].
+pub struct WalQuarantineLedgerStore {
+    path: PathBuf,
+    remove_on_drop: bool,
+    entries: Mutex<BTreeMap<String, QuarantineLedgerEntry>>,
+}
+
+impl WalQuarantineLedgerStore {
+    /// Abre (ou cria) o WAL de quarentena L10 em `path` e reidrata todas as entradas
+    /// persistidas em modo estritamente fail-closed.
+    pub fn open(path: PathBuf) -> Result<Self, QuarantineLedgerError> {
+        Self::open_internal(path, false)
+    }
+
+    /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
+    /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    pub fn open_ephemeral() -> Result<Self, QuarantineLedgerError> {
+        let path = env::temp_dir().join(format!(
+            "arkhe-quarantine-wal-{}-{}.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        Self::open_internal(path, true)
+    }
+
+    fn open_internal(path: PathBuf, remove_on_drop: bool) -> Result<Self, QuarantineLedgerError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    QuarantineLedgerError::Persistence(format!(
+                        "falha ao criar diretório do WAL {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| {
+                QuarantineLedgerError::Persistence(format!(
+                    "falha ao abrir WAL {}: {e}",
+                    path.display()
+                ))
+            })?;
+
+        let entries = Self::replay_wal(&path)?;
+        Ok(Self {
+            path,
+            remove_on_drop,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    /// Retorna o caminho do arquivo WAL persistido em disco.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn replay_wal(
+        path: &Path,
+    ) -> Result<BTreeMap<String, QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let file = File::open(path).map_err(|e| {
+            QuarantineLedgerError::Persistence(format!("falha ao ler WAL {}: {e}", path.display()))
+        })?;
+        let reader = BufReader::new(file);
+        let mut entries: BTreeMap<String, QuarantineLedgerEntry> = BTreeMap::new();
+
+        for (idx, line) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let raw = line.map_err(|e| {
+                QuarantineLedgerError::Persistence(format!(
+                    "erro de I/O na linha {line_no} do WAL: {e}"
+                ))
+            })?;
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let record: QuarantineWalRecord = serde_json::from_str(&raw).map_err(|e| {
+                QuarantineLedgerError::CorruptedWal(format!(
+                    "JSON inválido na linha {line_no} do WAL: {e}"
+                ))
+            })?;
+            match record {
+                QuarantineWalRecord::Prepare { entry } => {
+                    if entry.state != EffectLedgerState::Prepare || entry.fence != 1 {
+                        return Err(QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: registro Prepare inválido (state={}, fence={})",
+                            entry.state, entry.fence
+                        )));
+                    }
+                    let expected_op = quarantine_operation_id_hex(&entry.order_id);
+                    if entry.operation_id != expected_op {
+                        return Err(QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: operation_id divergente para order_id '{}'",
+                            entry.order_id
+                        )));
+                    }
+                    if entries.contains_key(&entry.order_id) {
+                        return Err(QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: Prepare duplicado para order_id '{}'",
+                            entry.order_id
+                        )));
+                    }
+                    let _ = quarantine_order_from_snapshot(&entry.order)?;
+                    entries.insert(entry.order_id.clone(), entry);
+                }
+                QuarantineWalRecord::Transition { transition, entry } => {
+                    transition.validate()?;
+                    let existing = entries.get(&entry.order_id).ok_or_else(|| {
+                        QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: Transition sem Prepare prévio para '{}'",
+                            entry.order_id
+                        ))
+                    })?;
+                    if transition.operation_id != existing.operation_id
+                        || transition.from_state != existing.state
+                        || transition.to_state != entry.state
+                        || transition.fence != existing.fence.saturating_add(1)
+                        || entry.fence != transition.fence
+                    {
+                        return Err(QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: sequência de transição/fence inválida para '{}'",
+                            entry.order_id
+                        )));
+                    }
+                    validate_effect_transition(existing.state, entry.state)?;
+                    entries.insert(entry.order_id.clone(), entry);
+                }
+                QuarantineWalRecord::ReconciliationProgress {
+                    order_id,
+                    fence,
+                    pending_peer_hub_ids,
+                    acked_peer_hub_ids,
+                    reason,
+                    updated_at_unix,
+                } => {
+                    let existing = entries.get_mut(&order_id).ok_or_else(|| {
+                        QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: ReconciliationProgress sem entrada para '{order_id}'"
+                        ))
+                    })?;
+                    if existing.state != EffectLedgerState::ReconciliationRequired
+                        || fence != existing.fence.saturating_add(1)
+                        || pending_peer_hub_ids.is_empty()
+                        || reason.trim().is_empty()
+                    {
+                        return Err(QuarantineLedgerError::CorruptedWal(format!(
+                            "linha {line_no}: ReconciliationProgress inválido para '{order_id}'"
+                        )));
+                    }
+                    existing.fence = fence;
+                    existing.pending_peer_hub_ids = normalize_peer_ids(pending_peer_hub_ids);
+                    existing.acked_peer_hub_ids = normalize_peer_ids(acked_peer_hub_ids);
+                    existing.reason = Some(reason);
+                    existing.updated_at_unix = updated_at_unix;
+                }
+            }
+        }
+
+        Ok(entries)
+    }
+
+    fn append_record_fsync(&self, record: &QuarantineWalRecord) -> Result<(), QuarantineLedgerError> {
+        let mut line = serde_json::to_string(record).map_err(|e| {
+            QuarantineLedgerError::Persistence(format!(
+                "falha ao serializar registro WAL de quarentena: {e}"
+            ))
+        })?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| {
+                QuarantineLedgerError::Persistence(format!(
+                    "falha ao abrir WAL {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+        file.write_all(line.as_bytes()).map_err(|e| {
+            QuarantineLedgerError::Persistence(format!("falha ao gravar no WAL: {e}"))
+        })?;
+        file.flush().map_err(|e| {
+            QuarantineLedgerError::Persistence(format!("falha ao executar flush no WAL: {e}"))
+        })?;
+        file.sync_data().map_err(|e| {
+            QuarantineLedgerError::Persistence(format!("falha ao executar fsync no WAL: {e}"))
+        })?;
+        Ok(())
+    }
+}
+
+impl Drop for WalQuarantineLedgerStore {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl QuarantineLedgerStore for WalQuarantineLedgerStore {
+    fn prepare(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        if order.order_id.trim().is_empty() {
+            return Err(QuarantineLedgerError::Contract(
+                crate::effect_ledger::EffectLedgerError::InvalidField {
+                    field: "order_id",
+                    reason: "order_id de quarentena não pode ser vazio".into(),
+                },
+            ));
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        if guard.contains_key(&order.order_id) {
+            return Err(QuarantineLedgerError::DuplicateOrder(order.order_id));
+        }
+
+        let entry = QuarantineLedgerEntry {
+            operation_id: quarantine_operation_id_hex(&order.order_id),
+            order_id: order.order_id.clone(),
+            state: EffectLedgerState::Prepare,
+            fence: 1,
+            pending_peer_hub_ids: normalize_peer_ids(required_peer_hub_ids),
+            acked_peer_hub_ids: Vec::new(),
+            order,
+            receipt_digest: None,
+            reason: None,
+            updated_at_unix: now_unix,
+        };
+        self.append_record_fsync(&QuarantineWalRecord::Prepare {
+            entry: entry.clone(),
+        })?;
+        guard.insert(entry.order_id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    fn transition(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        let current = guard
+            .get(order_id)
+            .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?;
+
+        let pending = normalize_peer_ids(pending_peer_hub_ids);
+        let acked = normalize_peer_ids(acked_peer_hub_ids);
+        if to_state == EffectLedgerState::Commit && !pending.is_empty() {
+            return Err(QuarantineLedgerError::Contract(
+                crate::effect_ledger::EffectLedgerError::InvalidField {
+                    field: "pending_peer_hub_ids",
+                    reason: "transição para Commit exige zero peers pendentes".into(),
+                },
+            ));
+        }
+
+        let next_fence = current.fence.saturating_add(1);
+        let transition = EffectLedgerTransitionRecord::new(
+            current.operation_id.clone(),
+            current.state,
+            to_state,
+            next_fence,
+            receipt_digest.clone(),
+            reason.clone(),
+        )?;
+
+        let updated = QuarantineLedgerEntry {
+            order_id: current.order_id.clone(),
+            operation_id: current.operation_id.clone(),
+            state: to_state,
+            fence: next_fence,
+            pending_peer_hub_ids: pending,
+            acked_peer_hub_ids: acked,
+            order: current.order.clone(),
+            receipt_digest,
+            reason,
+            updated_at_unix: now_unix,
+        };
+
+        self.append_record_fsync(&QuarantineWalRecord::Transition {
+            transition,
+            entry: updated.clone(),
+        })?;
+        guard.insert(updated.order_id.clone(), updated.clone());
+        Ok(updated)
+    }
+
+    fn record_reconciliation_progress(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        let current = guard
+            .get(order_id)
+            .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?;
+        if current.state != EffectLedgerState::ReconciliationRequired {
+            return Err(QuarantineLedgerError::Contract(
+                crate::effect_ledger::EffectLedgerError::InvalidTransition {
+                    from: current.state,
+                    to: EffectLedgerState::ReconciliationRequired,
+                },
+            ));
+        }
+        let pending = normalize_peer_ids(pending_peer_hub_ids);
+        if pending.is_empty() {
+            return Err(QuarantineLedgerError::Contract(
+                crate::effect_ledger::EffectLedgerError::InvalidField {
+                    field: "pending_peer_hub_ids",
+                    reason: "progresso de reconciliação exige ao menos 1 peer pendente; use transition(..., Commit) quando todos confirmarem".into(),
+                },
+            ));
+        }
+        if reason.trim().is_empty() {
+            return Err(QuarantineLedgerError::Contract(
+                crate::effect_ledger::EffectLedgerError::InvalidField {
+                    field: "reason",
+                    reason: "motivo de reconciliação pendente não pode ser vazio".into(),
+                },
+            ));
+        }
+        let acked = normalize_peer_ids(acked_peer_hub_ids);
+        let next_fence = current.fence.saturating_add(1);
+        self.append_record_fsync(&QuarantineWalRecord::ReconciliationProgress {
+            order_id: current.order_id.clone(),
+            fence: next_fence,
+            pending_peer_hub_ids: pending.clone(),
+            acked_peer_hub_ids: acked.clone(),
+            reason: reason.clone(),
+            updated_at_unix: now_unix,
+        })?;
+
+        let mut updated = current.clone();
+        updated.fence = next_fence;
+        updated.pending_peer_hub_ids = pending;
+        updated.acked_peer_hub_ids = acked;
+        updated.reason = Some(reason);
+        updated.updated_at_unix = now_unix;
+        guard.insert(updated.order_id.clone(), updated.clone());
+        Ok(updated)
+    }
+
+    fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        Ok(guard.get(order_id).cloned())
+    }
+
+    fn list_entries(&self) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        Ok(guard.values().cloned().collect())
+    }
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -774,7 +1199,7 @@ pub struct FederationCoordinator {
     max_acal_calibration_error_e6: u64,
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
-    quarantine_state: RwLock<Option<NetworkQuarantineOrder>>,
+    quarantine_ledger: Arc<dyn QuarantineLedgerStore>,
     logical_clock: AtomicU64,
     last_audit_hash: Mutex<[u8; 32]>,
     client_registry: Arc<dyn HubClientRegistry>,
@@ -787,6 +1212,28 @@ impl FederationCoordinator {
     /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
         config.validate()?;
+        let quarantine_ledger: Arc<dyn QuarantineLedgerStore> =
+            if let Some(ref audit_path) = config.correlated_audit_path {
+                Arc::new(
+                    WalQuarantineLedgerStore::open(derive_quarantine_ledger_path(audit_path))
+                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                )
+            } else {
+                Arc::new(
+                    WalQuarantineLedgerStore::open_ephemeral()
+                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                )
+            };
+        let pending_on_boot = quarantine_ledger
+            .pending_reconciliation_entries()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        if !pending_on_boot.is_empty() {
+            tracing::warn!(
+                instance_id = %config.instance_id,
+                pending_count = pending_on_boot.len(),
+                "FAIL_CLOSED: quarentena L10 recarregada no boot com entradas em reconciliação pendente"
+            );
+        }
         let channel_cfg = HubChannelConfig::with_rpc_timeout(config.rpc_timeout);
         let client_registry: Arc<dyn HubClientRegistry> = Arc::new(
             PersistentHubClientRegistry::new(config.mtls.clone(), channel_cfg),
@@ -813,7 +1260,7 @@ impl FederationCoordinator {
             max_cross_instance_calibration_divergence_e6:
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
             effect_profile: EffectProfile::default(),
-            quarantine_state: RwLock::new(None),
+            quarantine_ledger,
             logical_clock: AtomicU64::new(0),
             last_audit_hash: Mutex::new([0u8; 32]),
             client_registry,
@@ -821,6 +1268,33 @@ impl FederationCoordinator {
             hedge_delay,
             max_hedged_attempts: DEFAULT_MAX_HEDGED_ATTEMPTS,
         })
+    }
+
+    /// Injeta um [`QuarantineLedgerStore`] durável explícito para o ciclo de vida da quarentena L10.
+    #[must_use]
+    pub fn with_quarantine_ledger(mut self, ledger: Arc<dyn QuarantineLedgerStore>) -> Self {
+        self.quarantine_ledger = ledger;
+        self
+    }
+
+    /// Retorna referência ao [`QuarantineLedgerStore`] acoplado ao coordenador.
+    #[must_use]
+    pub fn quarantine_ledger(&self) -> &Arc<dyn QuarantineLedgerStore> {
+        &self.quarantine_ledger
+    }
+
+    /// Lista todas as entradas transacionais de quarentena L10 persistidas no ledger.
+    pub fn quarantine_ledger_entries(
+        &self,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        self.quarantine_ledger.list_entries()
+    }
+
+    /// Lista todas as entradas de quarentena L10 em reconciliação pendente (fail-closed).
+    pub fn pending_quarantine_reconciliations(
+        &self,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        self.quarantine_ledger.pending_reconciliation_entries()
     }
 
     /// Attaches a custom [`HubClientRegistry`] for persistent mTLS channel management.
@@ -966,7 +1440,8 @@ impl FederationCoordinator {
     }
 
     /// Limpa a quarentena local disparada por falha ACAL somente após verificação
-    /// fail-closed de que `acal_monitor.is_epistemically_healthy()` voltou a ser `Ok(())`.
+    /// fail-closed de que `acal_monitor.is_epistemically_healthy()` voltou a ser `Ok(())`,
+    /// transicionando as entradas `acal-q-*` pendentes para `EffectLedgerState::Compensate`.
     pub fn clear_acal_quarantine_if_recovered(&self) -> Result<bool, FederationError> {
         self.acal_monitor
             .is_epistemically_healthy()
@@ -974,21 +1449,35 @@ impl FederationCoordinator {
                 stage: "acal_monitor",
                 reason,
             })?;
-        let mut guard =
-            self.quarantine_state
-                .write()
-                .map_err(|_| FederationError::ContractRejected {
-                    stage: "acal_monitor",
-                    reason: "quarantine_state lock poisoned".into(),
-                })?;
-        if guard
-            .as_ref()
-            .is_some_and(|order| order.order_id.starts_with("acal-q-"))
-        {
-            *guard = None;
-            return Ok(true);
+        let pending = self
+            .quarantine_ledger
+            .pending_reconciliation_entries()
+            .map_err(|e| FederationError::ContractRejected {
+                stage: "acal_monitor",
+                reason: e.to_string(),
+            })?;
+        let now_unix = current_unix_secs();
+        let mut cleared = false;
+        for entry in pending {
+            if entry.order_id.starts_with("acal-q-") {
+                self.quarantine_ledger
+                    .transition(
+                        &entry.order_id,
+                        EffectLedgerState::Compensate,
+                        Vec::new(),
+                        entry.acked_peer_hub_ids,
+                        None,
+                        Some("acal_monitor_recovered".into()),
+                        now_unix,
+                    )
+                    .map_err(|e| FederationError::ContractRejected {
+                        stage: "acal_monitor",
+                        reason: e.to_string(),
+                    })?;
+                cleared = true;
+            }
         }
-        Ok(false)
+        Ok(cleared)
     }
 
     /// Configures the effect profile submitted to [`EmergentEffectAggregator`] for each intent.
@@ -1003,16 +1492,221 @@ impl FederationCoordinator {
         &self.config
     }
 
-    /// Returns the currently active, non-expired [`NetworkQuarantineOrder`], if any.
+    /// Returns the currently active [`NetworkQuarantineOrder`] from the durable
+    /// [`QuarantineLedgerStore`] (including any fail-closed `ReconciliationRequired` entry).
     #[must_use]
     pub fn active_quarantine(&self, now_unix: i64) -> Option<NetworkQuarantineOrder> {
-        let guard = self.quarantine_state.read().ok()?;
-        let order = guard.as_ref()?;
-        if order.expires_at_unix > now_unix {
-            Some(order.clone())
-        } else {
-            None
+        let entry = self.quarantine_ledger.latest_active_entry(now_unix).ok()??;
+        quarantine_order_from_snapshot(&entry.order).ok()
+    }
+
+    /// Reconcilia uma entrada de quarentena L10 pendente (`Prepare`, `Execute` ou
+    /// `ReconciliationRequired`) reenviando a ordem assinada aos `pending_peer_hub_ids`
+    /// e avançando para `EffectLedgerState::Commit` somente quando todos confirmarem.
+    pub async fn reconcile_quarantine_order(
+        &self,
+        order_id: &str,
+    ) -> Result<QuarantineLedgerEntry, FederationError> {
+        let mut entry = self
+            .quarantine_ledger
+            .get(order_id)
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?
+            .ok_or_else(|| FederationError::ContractRejected {
+                stage: "network_quarantine_reconciliation",
+                reason: format!("ordem de quarentena '{order_id}' não encontrada no ledger"),
+            })?;
+
+        if !entry.requires_reconciliation() {
+            return Ok(entry);
         }
+
+        let now = current_unix_secs();
+        if entry.state == EffectLedgerState::Prepare {
+            entry = self
+                .quarantine_ledger
+                .transition(
+                    &entry.order_id,
+                    EffectLedgerState::Execute,
+                    entry.pending_peer_hub_ids.clone(),
+                    entry.acked_peer_hub_ids.clone(),
+                    None,
+                    None,
+                    now,
+                )
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        }
+
+        let order = quarantine_order_from_snapshot(&entry.order).map_err(|e| {
+            FederationError::ContractRejected {
+                stage: "network_quarantine_reconciliation",
+                reason: e.to_string(),
+            }
+        })?;
+        let receipt_digest = entry.order.canonical_digest_hex.clone();
+
+        if entry.pending_peer_hub_ids.is_empty() {
+            return self
+                .quarantine_ledger
+                .transition(
+                    &entry.order_id,
+                    EffectLedgerState::Commit,
+                    Vec::new(),
+                    entry.acked_peer_hub_ids,
+                    Some(receipt_digest),
+                    None,
+                    now,
+                )
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()));
+        }
+
+        let mut target_peers: Vec<RegionalHubEndpoint> = Vec::new();
+        let mut missing_config_peers: Vec<String> = Vec::new();
+        for peer_id in &entry.pending_peer_hub_ids {
+            if let Some(peer) = self
+                .config
+                .regional_hubs
+                .iter()
+                .find(|h| &h.hub_id == peer_id && h.quarantine_url.is_some())
+            {
+                target_peers.push(peer.clone());
+            } else {
+                missing_config_peers.push(peer_id.clone());
+            }
+        }
+
+        let mtls = self.config.mtls.clone();
+        let rpc_timeout = self.config.rpc_timeout;
+        let expected_order_id = order.order_id.clone();
+        let fanout_futs = target_peers.iter().map(|peer| {
+            let peer = peer.clone();
+            let order_c = order.clone();
+            let mtls_c = mtls.clone();
+            let expected_id = expected_order_id.clone();
+            async move {
+                let url = peer
+                    .quarantine_url
+                    .as_deref()
+                    .ok_or_else(|| format!("peer {} missing quarantine_url", peer.hub_id))?;
+                let domain = peer.quarantine_server_domain.as_deref().ok_or_else(|| {
+                    format!("peer {} missing quarantine_server_domain", peer.hub_id)
+                })?;
+                let ch = connect_mtls_channel(url, domain, &mtls_c, rpc_timeout)
+                    .await
+                    .map_err(|e| format!("peer {} mTLS connect failed: {e}", peer.hub_id))?;
+                let mut client = FederationQuarantineServiceClient::new(ch);
+                let mut req = tonic::Request::new(order_c);
+                req.set_timeout(rpc_timeout);
+                let ack = client
+                    .propagate_quarantine(req)
+                    .await
+                    .map_err(|s| format!("peer {} propagate_quarantine failed: {s}", peer.hub_id))?
+                    .into_inner();
+                verify_quarantine_ack(&ack, &peer.hub_verifying_key)
+                    .map_err(|e| format!("peer {} invalid QuarantineAck: {e}", peer.hub_id))?;
+                if !ack.quarantine_active {
+                    return Err(format!(
+                        "peer {} returned quarantine_active=false",
+                        peer.hub_id
+                    ));
+                }
+                if ack.order_id != expected_id {
+                    return Err(format!(
+                        "peer {} returned mismatched order_id '{}' (expected '{}')",
+                        peer.hub_id, ack.order_id, expected_id
+                    ));
+                }
+                Ok::<String, String>(peer.hub_id)
+            }
+        });
+
+        let outcome =
+            collect_quorum_concurrently(fanout_futs, target_peers.len(), |_, _| false).await;
+
+        let mut acked_set: BTreeSet<String> = entry.acked_peer_hub_ids.into_iter().collect();
+        for (_, hub_id) in &outcome.successes {
+            acked_set.insert(hub_id.clone());
+        }
+
+        let mut remaining_pending: Vec<String> = missing_config_peers.clone();
+        let mut errors: Vec<String> = missing_config_peers
+            .iter()
+            .map(|id| format!("peer {id} ausente na configuração regional_hubs"))
+            .collect();
+        for (idx, err) in outcome.failures {
+            remaining_pending.push(target_peers[idx].hub_id.clone());
+            errors.push(err);
+        }
+        remaining_pending = normalize_peer_ids(remaining_pending);
+        let acked_list: Vec<String> = acked_set.into_iter().collect();
+
+        if remaining_pending.is_empty() {
+            return self
+                .quarantine_ledger
+                .transition(
+                    &entry.order_id,
+                    EffectLedgerState::Commit,
+                    Vec::new(),
+                    acked_list,
+                    Some(receipt_digest),
+                    None,
+                    now,
+                )
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()));
+        }
+
+        let reason = format!(
+            "reconciliação incompleta para ordem={} (peers_pendentes=[{}]): {}",
+            entry.order_id,
+            remaining_pending.join(","),
+            errors.join("; ")
+        );
+        if entry.state == EffectLedgerState::ReconciliationRequired {
+            self.quarantine_ledger
+                .record_reconciliation_progress(
+                    &entry.order_id,
+                    remaining_pending,
+                    acked_list,
+                    reason.clone(),
+                    now,
+                )
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        } else {
+            self.quarantine_ledger
+                .transition(
+                    &entry.order_id,
+                    EffectLedgerState::ReconciliationRequired,
+                    remaining_pending,
+                    acked_list,
+                    None,
+                    Some(reason.clone()),
+                    now,
+                )
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        }
+
+        Err(FederationError::ServiceUnavailable {
+            stage: "network_quarantine_reconciliation",
+            reason,
+        })
+    }
+
+    /// Reconcilia todas as entradas pendentes de quarentena L10 (exceto quarentenas ACAL
+    /// locais que exigem recuperação via [`Self::clear_acal_quarantine_if_recovered`]).
+    pub async fn reconcile_pending_quarantines(
+        &self,
+    ) -> Result<Vec<QuarantineLedgerEntry>, FederationError> {
+        let pending = self
+            .quarantine_ledger
+            .pending_reconciliation_entries()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+        let mut reconciled = Vec::new();
+        for entry in pending {
+            if entry.order_id.starts_with("acal-q-") {
+                continue;
+            }
+            reconciled.push(self.reconcile_quarantine_order(&entry.order_id).await?);
+        }
+        Ok(reconciled)
     }
 
     /// Verifies and applies a signed [`NetworkQuarantineOrder`] in fail-closed mode.
@@ -1043,14 +1737,39 @@ impl FederationCoordinator {
 
         let active = order.expires_at_unix > now_unix;
         if active {
-            let mut guard =
-                self.quarantine_state
-                    .write()
-                    .map_err(|_| FederationError::ContractRejected {
-                        stage: "network_quarantine",
-                        reason: "quarantine_state lock poisoned".into(),
-                    })?;
-            *guard = Some(order.clone());
+            let existing = self
+                .quarantine_ledger
+                .get(&order.order_id)
+                .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+            if existing.is_none() {
+                let snapshot = quarantine_order_to_snapshot(&order);
+                let digest_hex = hex::encode(order_digest);
+                self.quarantine_ledger
+                    .prepare(snapshot, Vec::new(), now_unix)
+                    .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+                self.quarantine_ledger
+                    .transition(
+                        &order.order_id,
+                        EffectLedgerState::Execute,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        now_unix,
+                    )
+                    .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+                self.quarantine_ledger
+                    .transition(
+                        &order.order_id,
+                        EffectLedgerState::Commit,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(digest_hex),
+                        None,
+                        now_unix,
+                    )
+                    .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
+            }
         }
 
         let _ = self
@@ -1289,25 +2008,57 @@ impl FederationCoordinator {
             format!("corr-{}", Uuid::new_v4())
         };
 
-        // Layer 0: Fail-closed collective network quarantine check.
-        if let Some(order) = self.active_quarantine(now_unix) {
-            let fallback_digest =
-                Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
-            let err = FederationError::NetworkQuarantined {
-                order_id: order.order_id.clone(),
-                reason: order.reason.clone(),
-            };
-            self.record_block(
-                store,
-                &correlation_id,
-                fallback_digest,
-                policy.policy_digest,
-                "network_quarantine",
-                err.error_code(),
-                &err.to_string(),
-            )
-            .await;
-            return Err(err);
+        // Layer 0: Fail-closed collective network quarantine & reconciliation check.
+        match self.quarantine_ledger.latest_active_entry(now_unix) {
+            Ok(Some(entry)) => {
+                let fallback_digest =
+                    Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+                let reason = if entry.requires_reconciliation() {
+                    format!(
+                        "{} [state={}, pending_peers={}]",
+                        entry.order.reason,
+                        entry.state,
+                        entry.pending_peer_hub_ids.join(",")
+                    )
+                } else {
+                    entry.order.reason.clone()
+                };
+                let err = FederationError::NetworkQuarantined {
+                    order_id: entry.order_id.clone(),
+                    reason,
+                };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    fallback_digest,
+                    policy.policy_digest,
+                    "network_quarantine",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+            Ok(None) => {}
+            Err(ledger_err) => {
+                let fallback_digest =
+                    Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+                let err = FederationError::NetworkQuarantined {
+                    order_id: "QUARANTINE_LEDGER_UNAVAILABLE".into(),
+                    reason: ledger_err.to_string(),
+                };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    fallback_digest,
+                    policy.policy_digest,
+                    "network_quarantine",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
         }
 
         // Layer 1: Validate protocol version, canonical BLAKE3 digest, and Ed25519 signature.
@@ -1894,9 +2645,30 @@ impl FederationCoordinator {
                 signature: Vec::new(),
             };
             sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
-            match self.quarantine_state.write() {
-                Ok(mut guard) => *guard = Some(order),
-                Err(poisoned) => *poisoned.into_inner() = Some(order),
+            let snapshot = quarantine_order_to_snapshot(&order);
+            if self
+                .quarantine_ledger
+                .prepare(snapshot, Vec::new(), now_unix)
+                .is_ok()
+            {
+                let _ = self.quarantine_ledger.transition(
+                    &order.order_id,
+                    EffectLedgerState::Execute,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    now_unix,
+                );
+                let _ = self.quarantine_ledger.transition(
+                    &order.order_id,
+                    EffectLedgerState::ReconciliationRequired,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(format!("acal_epistemic_failure:{detail}")),
+                    now_unix,
+                );
             }
             let err = FederationError::ContractRejected {
                 stage: "acal_monitor",
@@ -2669,9 +3441,32 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
             };
             let order_digest =
                 sign_quarantine_order(&mut order, &self.coordinator.config.runtime_signing_key);
-            if let Ok(mut guard) = self.coordinator.quarantine_state.write() {
-                *guard = Some(order.clone());
-            }
+            let order_digest_hex = hex::encode(order_digest);
+
+            // Identifica todos os peers obrigatórios para o fan-out de quarentena L10.
+            let quarantine_peers: Vec<RegionalHubEndpoint> = self
+                .coordinator
+                .config
+                .regional_hubs
+                .iter()
+                .filter(|hub| hub.quarantine_url.is_some())
+                .cloned()
+                .collect();
+            let required_peer_hub_ids: Vec<String> = quarantine_peers
+                .iter()
+                .map(|peer| peer.hub_id.clone())
+                .collect();
+
+            // 1. Prepare durável (fsync) ANTES de disparar qualquer RPC de fan-out.
+            self.coordinator
+                .quarantine_ledger
+                .prepare(
+                    quarantine_order_to_snapshot(&order),
+                    required_peer_hub_ids.clone(),
+                    now,
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
+
             self.coordinator
                 .emit_correlated_audit(
                     &order.order_id,
@@ -2683,23 +3478,44 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
 
-            // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os peers configurados.
-            let quarantine_peers: Vec<RegionalHubEndpoint> = self
-                .coordinator
-                .config
-                .regional_hubs
-                .iter()
-                .filter(|hub| hub.quarantine_url.is_some())
-                .cloned()
-                .collect();
+            // 2. Avança para Execute ao iniciar o despacho / RPCs de propagação.
+            self.coordinator
+                .quarantine_ledger
+                .transition(
+                    &order.order_id,
+                    EffectLedgerState::Execute,
+                    required_peer_hub_ids.clone(),
+                    Vec::new(),
+                    None,
+                    None,
+                    now,
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
 
-            if !quarantine_peers.is_empty() {
+            if quarantine_peers.is_empty() {
+                // Sem peers configurados: confirma Commit local imediatamente.
+                self.coordinator
+                    .quarantine_ledger
+                    .transition(
+                        &order.order_id,
+                        EffectLedgerState::Commit,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(order_digest_hex),
+                        None,
+                        now,
+                    )
+                    .map_err(|e| Status::internal(e.to_string()))?;
+            } else {
+                // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os peers obrigatórios.
                 let mtls = self.coordinator.config.mtls.clone();
                 let rpc_timeout = self.coordinator.config.rpc_timeout;
+                let expected_order_id = order.order_id.clone();
                 let fanout_futs = quarantine_peers.iter().map(|peer| {
                     let peer = peer.clone();
                     let order_c = order.clone();
                     let mtls_c = mtls.clone();
+                    let expected_id = expected_order_id.clone();
                     async move {
                         let url = peer.quarantine_url.as_deref().ok_or_else(|| {
                             format!("peer {} missing quarantine_url", peer.hub_id)
@@ -2731,19 +3547,73 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                                 peer.hub_id
                             ));
                         }
-                        Ok::<QuarantineAck, String>(ack)
+                        if ack.order_id != expected_id {
+                            return Err(format!(
+                                "peer {} returned mismatched order_id '{}' (expected '{}')",
+                                peer.hub_id, ack.order_id, expected_id
+                            ));
+                        }
+                        Ok::<(String, QuarantineAck), String>((peer.hub_id, ack))
                     }
                 });
                 let outcome =
                     collect_quorum_concurrently(fanout_futs, quarantine_peers.len(), |_, _| false)
                         .await;
-                if outcome.successes.is_empty() {
+
+                let acked_peer_hub_ids: Vec<String> = outcome
+                    .successes
+                    .iter()
+                    .map(|(_, (hub_id, _))| hub_id.clone())
+                    .collect();
+                let acked_set: HashSet<&str> =
+                    acked_peer_hub_ids.iter().map(String::as_str).collect();
+                let missing_peer_hub_ids: Vec<String> = quarantine_peers
+                    .iter()
+                    .filter(|peer| !acked_set.contains(peer.hub_id.as_str()))
+                    .map(|peer| peer.hub_id.clone())
+                    .collect();
+
+                if missing_peer_hub_ids.is_empty() {
+                    // 3a. Commit somente com QuarantineAck verificado de TODOS os peers obrigatórios.
+                    self.coordinator
+                        .quarantine_ledger
+                        .transition(
+                            &order.order_id,
+                            EffectLedgerState::Commit,
+                            Vec::new(),
+                            acked_peer_hub_ids,
+                            Some(order_digest_hex),
+                            None,
+                            now,
+                        )
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                } else {
+                    // 3b. Falha parcial ou total: grava RECONCILIATION_REQUIRED duravelmente (fsync)
+                    // com os peers faltantes mantendo a quarentena local ativa (fail-closed).
                     let errors: Vec<String> =
                         outcome.failures.into_iter().map(|(_, err)| err).collect();
-                    return Err(Status::unavailable(format!(
-                        "FAIL_CLOSED: quarantine fan-out failed for all {} peer(s): {}",
+                    let failure_reason = format!(
+                        "quarantine fan-out incomplete for order={} (acked={}/{}, pending_peers=[{}]): {}",
+                        order.order_id,
+                        acked_peer_hub_ids.len(),
                         quarantine_peers.len(),
+                        missing_peer_hub_ids.join(","),
                         errors.join("; ")
+                    );
+                    self.coordinator
+                        .quarantine_ledger
+                        .transition(
+                            &order.order_id,
+                            EffectLedgerState::ReconciliationRequired,
+                            missing_peer_hub_ids,
+                            acked_peer_hub_ids,
+                            None,
+                            Some(failure_reason.clone()),
+                            now,
+                        )
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    return Err(Status::unavailable(format!(
+                        "FAIL_CLOSED: RECONCILIATION_REQUIRED: {failure_reason}"
                     )));
                 }
             }
@@ -2788,6 +3658,16 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
             .await
             .map_err(|e| Status::permission_denied(e.to_string()))?;
         Ok(Response::new(ack))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::readiness_barrier::PostCrashReconciliationSource for FederationCoordinator {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        self.quarantine_ledger
+            .pending_reconciliation_entries()
+            .map(|entries| entries.len())
+            .map_err(|e| e.to_string())
     }
 }
 
