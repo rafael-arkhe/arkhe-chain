@@ -50,6 +50,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    CoiViolation,
     AttestationRejected,
     SerializationError,
 }

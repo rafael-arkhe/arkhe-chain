@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_persistence_and_shutdown,
-    serve_unix_socket_with_shutdown, AttestationIpcCommand, AttestationIpcErrorCode,
-    AttestationLedger, AttestationPersistence, AttestationPersistenceError, AttestationRequest,
-    DurablePersistenceProof, IsolatedAttestationService, PersistedFormalState, DEFAULT_WINDOW_SECS,
+    serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
+    AttestationIpcErrorCode, AttestationLedger, AttestationPersistence,
+    AttestationPersistenceError, AttestationRequest, DurablePersistenceProof,
+    IsolatedAttestationService, PersistedFormalState, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -174,6 +175,7 @@ fn build_valid_request(
     };
     AttestationRequest {
         scope: "default".into(),
+        identity: AttestationIdentity::Internal,
         intent,
         worker,
         policy,

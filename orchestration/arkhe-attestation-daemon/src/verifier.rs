@@ -48,12 +48,46 @@ pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 /// Raio padrão de sonda de perturbação adversarial (em milionésimos = `0.025`).
 pub const DEFAULT_PERTURBATION_RADIUS_E6: u64 = 25_000;
 
+/// Declaração explícita de conflito de interesse (COI) para replicação independente por terceiros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoiDeclaration {
+    /// Indica se existe conflito de interesse declarado (`true` bloqueia em modo fail-closed).
+    pub has_conflict: bool,
+    /// Declaração textual auditável e não vazia confirmando independência do replicador.
+    pub statement: String,
+}
+
+/// Contexto estruturado de identidade e COI da requisição de atestação.
+///
+/// Substitui metadados soltos de identidade na fronteira `verifier.rs`/`ipc.rs`:
+/// fluxos internos declaram explicitamente [`AttestationIdentity::Internal`], enquanto
+/// replicações por terceiros exigem separação criptográfica de chaves Ed25519
+/// (autor vs. replicador) e declaração explícita de ausência de COI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AttestationIdentity {
+    /// Fluxo interno que não envolve replicação independente por terceiros.
+    Internal,
+    /// Replicação independente por terceiros sujeita à separação de chaves e validação de COI.
+    ThirdPartyReplication {
+        /// Chave pública Ed25519 (hexadecimal de 32 bytes) do autor original.
+        author_key_hex: String,
+        /// Chave pública Ed25519 (hexadecimal de 32 bytes) do replicador independente.
+        replicator_key_hex: String,
+        /// Declaração explícita de conflito de interesse (COI).
+        coi: CoiDeclaration,
+    },
+}
+
 /// Requisição imutável enviada pelo `arkhe-runtime` ao serviço verificador isolado.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationRequest {
     /// Escopo lógico do razão `CommittedFormalState` (ex.: `"default"`).
     pub scope: String,
+    /// Identidade estruturada da requisição e contexto opcional de COI para replicação por terceiros.
+    pub identity: AttestationIdentity,
     pub intent: WorkIntent,
     pub worker: WorkerExecutionRecord,
     pub policy: PolicyBinding,
@@ -101,6 +135,12 @@ pub enum VerifierError {
     AgiGateRejected(String),
     #[error("FAIL_CLOSED: violação constitucional detectada: {0}")]
     ConstitutionalViolation(String),
+    #[error("FAIL_CLOSED: chave {role} inválida na declaração de replicação: {reason}")]
+    InvalidReplicationKey { role: &'static str, reason: String },
+    #[error("FAIL_CLOSED: violação de separação autor/replicador — chave do replicador coincide com a chave do autor ({key_hex})")]
+    SameAuthorAndReplicatorKey { key_hex: String },
+    #[error("FAIL_CLOSED: violação de declaração de COI: {0}")]
+    CoiViolation(String),
     #[error("FAIL_CLOSED: erro de assinatura da atestação: {0}")]
     Signing(String),
     #[error(transparent)]
