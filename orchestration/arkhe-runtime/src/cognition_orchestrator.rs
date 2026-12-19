@@ -1616,18 +1616,19 @@ mod tests {
         sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_SCOPE_EVIDENCE_READ,
         RUNTIME_TOKEN_AUDIENCE,
     };
+    use arkhe_world_model::{CausalEdge, CausalGraph, Intervention};
     use axum::{
         body::{to_bytes, Body},
         http::{header, Method, Request as HttpRequest, StatusCode},
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeSet, HashMap},
         sync::{
             atomic::{AtomicUsize, Ordering},
             Mutex,
         },
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use tower::ServiceExt;
 
@@ -1651,6 +1652,248 @@ mod tests {
                 authorization_ref: record.digest(),
             }
         }
+    }
+
+    struct DelayedMockEvidenceStore {
+        delay: Duration,
+        envelopes: Mutex<HashMap<Digest32, EvidenceEnvelope>>,
+        lookup_counts: Mutex<HashMap<Digest32, usize>>,
+        committed: Mutex<Vec<EvidenceEnvelope>>,
+    }
+
+    impl DelayedMockEvidenceStore {
+        fn new(delay: Duration, initial: Vec<EvidenceEnvelope>) -> Self {
+            let map = initial
+                .into_iter()
+                .map(|env| (env.record_hash, env))
+                .collect();
+            Self {
+                delay,
+                envelopes: Mutex::new(map),
+                lookup_counts: Mutex::new(HashMap::new()),
+                committed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.lookup_counts.lock().unwrap().clear();
+        }
+
+        fn call_count(&self, digest: Digest32) -> usize {
+            *self
+                .lookup_counts
+                .lock()
+                .unwrap()
+                .get(&digest)
+                .unwrap_or(&0)
+        }
+
+        fn total_calls(&self) -> usize {
+            self.lookup_counts.lock().unwrap().values().sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CoreEvidenceReader for DelayedMockEvidenceStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            {
+                let mut counts = self.lookup_counts.lock().unwrap();
+                *counts.entry(record_hash).or_insert(0) += 1;
+            }
+            tokio::time::sleep(self.delay).await;
+            Ok(self.envelopes.lock().unwrap().get(&record_hash).cloned())
+        }
+
+        async fn get_batch(
+            &self,
+            hashes: &[Digest32],
+        ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+            {
+                let mut counts = self.lookup_counts.lock().unwrap();
+                for &hash in hashes {
+                    *counts.entry(hash).or_insert(0) += 1;
+                }
+            }
+            tokio::time::sleep(self.delay).await;
+            let envelopes = self.envelopes.lock().unwrap();
+            let mut results = HashMap::with_capacity(hashes.len());
+            for &hash in hashes {
+                if let Some(envelope) = envelopes.get(&hash) {
+                    results.insert(hash, envelope.clone());
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceCommitter for DelayedMockEvidenceStore {
+        async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+            let hash = evidence.record_hash;
+            self.envelopes
+                .lock()
+                .unwrap()
+                .insert(hash, evidence.clone());
+            self.committed.lock().unwrap().push(evidence);
+            Ok(hash)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CognitiveEvidenceStore for DelayedMockEvidenceStore {
+        async fn hydrate_snapshot(
+            &self,
+            evidence_refs: &[Digest32],
+        ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+            hydrate_from_core_reader(self, evidence_refs).await
+        }
+
+        async fn persist_worker_record(
+            &self,
+            record: &WorkerExecutionRecord,
+            kind: &str,
+            subject: Digest32,
+            policy_digest: Option<Digest32>,
+        ) -> Result<Digest32, CognitiveOrchestrationError> {
+            persist_via_committer(self, record, kind, subject, policy_digest).await
+        }
+    }
+
+    fn sample_envelope(seed: u8) -> EvidenceEnvelope {
+        let hash = Digest32::blake3(b"TEST:CONCURRENT:EVIDENCE:v1\0", &[seed]);
+        EvidenceEnvelope {
+            record_hash: hash,
+            kind: "arkhe/test-evidence/v1".into(),
+            subject: hash,
+            payload_digest: hash,
+            policy_digest: None,
+            causal_parents: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn cognition_route_deduplicates_and_overlaps_evidence_reads() {
+        let envelopes: Vec<EvidenceEnvelope> = (0u8..10).map(sample_envelope).collect();
+        let hashes: Vec<Digest32> = envelopes.iter().map(|e| e.record_hash).collect();
+        let store = Arc::new(DelayedMockEvidenceStore::new(
+            Duration::from_millis(20),
+            envelopes,
+        ));
+
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::with_authorizer(
+            AllowAllAuthorizer,
+            Arc::clone(&store),
+        ));
+        let token = "tok-concurrent-evidence-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        // 10 hashes distintos repetidos (20 referências no total) via rota HTTP /v1/cognition/simulate.
+        let mut duplicate_refs = hashes.clone();
+        duplicate_refs.extend_from_slice(&hashes);
+
+        let scenario = CausalScenario {
+            graph: CausalGraph {
+                nodes: vec!["rain".into(), "wet".into()],
+                edges: vec![CausalEdge {
+                    from: "rain".into(),
+                    to: "wet".into(),
+                    weight_bps: 8_000,
+                }],
+            },
+            initial_values_bps: BTreeMap::from([("rain".into(), 0)]),
+            interventions: vec![Intervention {
+                variable: "wet".into(),
+                value_bps: 10_000,
+            }],
+            target_variable: "wet".into(),
+            intervention_metrics: None,
+        };
+
+        let body = serde_json::to_vec(&CausalSimulationRequest {
+            scenario,
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: duplicate_refs,
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/simulate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let route_elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sim_resp: CausalSimulationResponse =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(
+            route_elapsed < Duration::from_millis(100),
+            "esperado <100ms para 10 hashes distintos em lote, obtido {route_elapsed:?}"
+        );
+        for &h in &hashes {
+            assert_eq!(
+                store.call_count(h),
+                1,
+                "hash duplicado {} deveria ser lido exatamente 1 vez na hidratação",
+                h.to_hex()
+            );
+        }
+
+        // Persistência via committer com 10 pais distintos duplicados (30 referências no total).
+        store.reset_counts();
+        let mut duplicated_parents = hashes.clone();
+        duplicated_parents.extend_from_slice(&hashes);
+        duplicated_parents.extend_from_slice(&hashes);
+
+        let mut record = sim_resp.worker_record;
+        record.evidence_refs = duplicated_parents;
+
+        let persist_started = Instant::now();
+        let persisted_hash = persist_via_committer(
+            store.as_ref(),
+            &record,
+            WORLD_MODEL_ENVELOPE_KIND,
+            record.input_digest,
+            None,
+        )
+        .await
+        .unwrap();
+        let persist_elapsed = persist_started.elapsed();
+
+        assert!(
+            persist_elapsed < Duration::from_millis(100),
+            "esperado <100ms para 10 pais distintos em lote, obtido {persist_elapsed:?}"
+        );
+        assert_eq!(store.total_calls(), hashes.len());
+        for &h in &hashes {
+            assert_eq!(
+                store.call_count(h),
+                1,
+                "pai duplicado {} deveria gerar exatamente 1 consulta",
+                h.to_hex()
+            );
+        }
+
+        let committed = store.committed.lock().unwrap();
+        let persisted_env = committed
+            .iter()
+            .find(|env| env.record_hash == persisted_hash)
+            .expect("envelope persistido deve estar registrado");
+        assert_eq!(
+            persisted_env.causal_parents, hashes,
+            "causal_parents deve preservar ordem determinística de primeira aparição"
+        );
     }
 
     fn make_post_json(uri: &str, token: &str, body: serde_json::Value) -> HttpRequest<Body> {
