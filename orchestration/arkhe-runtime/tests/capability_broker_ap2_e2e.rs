@@ -273,6 +273,18 @@ impl Drop for MockHttpsRail {
     }
 }
 
+const TEST_AP2_DELEGATION_KEY: &[u8] = b"test-ap2-role-delegation-key-32b!";
+
+fn test_ap2_auth_config() -> Arc<arkhe_runtime::http_auth::HttpAuthConfig> {
+    Arc::new(arkhe_runtime::http_auth::HttpAuthConfig {
+        static_token: String::new(),
+        static_actor: String::new(),
+        allow_static_dev_token: false,
+        delegation_key: Some(TEST_AP2_DELEGATION_KEY.to_vec()),
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+    })
+}
+
 async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::JoinHandle<()>) {
     let mut trusted_issuer_keys = BTreeMap::new();
     trusted_issuer_keys.insert(
@@ -293,7 +305,7 @@ async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::
         })
         .unwrap(),
     );
-    let app = ap2_role_service_router(verifier);
+    let app = ap2_role_service_router(verifier, test_ap2_auth_config());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -514,7 +526,7 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
     let rail = MockHttpsRail::start().await;
-    let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -730,7 +742,7 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
     let rail = MockHttpsRail::start().await;
-    let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -889,7 +901,7 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
 async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired_kb_nonces() {
     let keys = TestKeys::deterministic();
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
-    let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1018,7 +1030,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     // /v1/ap2/attest to `arkhe-ap2-role` via `HttpAp2RoleConnector` (authenticated with Bearer token).
     let runtime_token = "runtime-api-token-test-0123456789";
     let proxy_app = ap2_role_client_router(
-        HttpAp2RoleConnector::new(&role_url).unwrap(),
+        HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap(),
         runtime_token.into(),
     );
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1146,7 +1158,7 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
     let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
     let rail = MockHttpsRail::start().await;
     rail.fail_transport.store(true, Ordering::SeqCst);
-    let connector = HttpAp2RoleConnector::new(&role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

@@ -17,6 +17,7 @@ use arkhe_runtime::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
     canonical_submission::CanonicalRuntimeSubmissionConfig,
+    http_auth::{HttpAuthConfig, JtiReplayCache},
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use clap::Parser;
@@ -65,6 +66,9 @@ struct Cli {
     /// Submete imediatamente uma ação protegida ao pipeline canônico `POST /v1/work` e encerra.
     #[arg(long)]
     submit_protected_action: Option<String>,
+    /// Chave secreta HMAC-SHA256 para autenticação delegada na borda HTTP (ou ARKHE_AP2_ROLE_DELEGATION_KEY / ARKHE_RUNTIME_DELEGATION_KEY).
+    #[arg(long)]
+    delegation_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,7 +238,20 @@ async fn run(cli: Cli) -> Result<(), String> {
     let telemetry = arkhe_runtime::telemetry::init("arkhe-ap2-role").await?;
     let role_id = verifier.role_id().to_owned();
     let role_vk_hex = hex::encode(verifier.role_public_key());
-    let app = arkhe_runtime::telemetry::instrument_http(ap2_role_service_router(verifier));
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: String::new(),
+        static_actor: String::new(),
+        allow_static_dev_token: false,
+        delegation_key: cli
+            .delegation_key
+            .or_else(|| std::env::var("ARKHE_AP2_ROLE_DELEGATION_KEY").ok())
+            .or_else(|| std::env::var("ARKHE_RUNTIME_DELEGATION_KEY").ok())
+            .map(|v| v.trim().as_bytes().to_vec())
+            .filter(|b| !b.is_empty()),
+        jti_replay_cache: Arc::new(JtiReplayCache::default()),
+    });
+    let app =
+        arkhe_runtime::telemetry::instrument_http(ap2_role_service_router(verifier, auth_config));
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

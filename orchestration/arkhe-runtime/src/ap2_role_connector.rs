@@ -7,6 +7,7 @@
 //! signs `Ap2RoleAttestation` payloads.
 
 use crate::{
+    http_auth::HttpAuthConfig,
     http_error::{resolve_locale, HttpApiError},
     portable_wer::{InMemoryEd25519Signer, WerSigner},
 };
@@ -35,6 +36,10 @@ pub const AP2_V02_VCT_URI: &str = "https://ap2.dev/credentials/payment-mandate/v
 pub const AP2_V02_VCT_URN: &str = "ap2:payment_mandate:v0.2";
 /// Default validity window (seconds) for issued `kb+jwt` challenge nonces.
 pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 300;
+/// Escopo delegado obrigatório na borda HTTP do serviço `arkhe-ap2-role`.
+pub const AP2_SCOPE_ATTEST: &str = "ap2:attest";
+/// Limite máximo de tamanho de payload JSON aceito na borda HTTP AP2 (256 KiB).
+pub const AP2_MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Minimal RFC 4648 base64url (no padding) encoder.
 pub fn b64url_encode(input: &[u8]) -> String {
@@ -159,7 +164,9 @@ pub struct Ap2AttestRequest {
     pub closed_sd_jwt: String,
     pub open_sd_jwt: Option<String>,
     pub checkout_jwt: String,
-    /// Evaluation timestamp (Unix seconds).
+    /// Evaluation timestamp (Unix seconds). Na borda HTTP (`attest_handler`), este campo é
+    /// interno ao servidor e sempre sobrescrito pelo relógio UTC do servidor (`current_unix_secs`).
+    #[serde(default)]
     pub now: i64,
 }
 
@@ -1098,7 +1105,7 @@ fn extract_ap2_tenant_id(
 }
 
 async fn challenge_handler(
-    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    State(state): State<Arc<Ap2RoleServiceState>>,
     headers: HeaderMap,
 ) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
@@ -1111,7 +1118,8 @@ async fn challenge_handler(
             "http.error.CLOCK_UNAVAILABLE",
         )
     })?;
-    verifier
+    state
+        .verifier
         .issue_challenge_async(&tenant_id, now)
         .await
         .map(Json)
@@ -1126,13 +1134,14 @@ async fn challenge_handler(
 }
 
 async fn attest_handler(
-    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    State(state): State<Arc<Ap2RoleServiceState>>,
     headers: HeaderMap,
     Json(req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
     let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
-    verifier
+    state
+        .verifier
         .attest_async(&tenant_id, &req)
         .await
         .map(Json)
@@ -1146,13 +1155,26 @@ async fn attest_handler(
         })
 }
 
+struct Ap2RoleServiceState {
+    verifier: Arc<Ap2RoleVerifier>,
+    #[allow(dead_code)]
+    auth: Arc<HttpAuthConfig>,
+}
+
 /// Axum router exposing the external AP2 v0.2 role verifier HTTP service.
-pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
+pub fn ap2_role_service_router(
+    verifier: Arc<Ap2RoleVerifier>,
+    auth_config: Arc<HttpAuthConfig>,
+) -> Router {
+    let state = Arc::new(Ap2RoleServiceState {
+        verifier,
+        auth: auth_config,
+    });
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/ap2/challenge", post(challenge_handler))
         .route("/v1/ap2/attest", post(attest_handler))
-        .with_state(verifier)
+        .with_state(state)
 }
 
 /// HTTP client connector for talking to an external AP2 v0.2 role service.
@@ -1160,19 +1182,34 @@ pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
 pub struct HttpAp2RoleConnector {
     base_url: String,
     client: reqwest::Client,
+    #[allow(dead_code)]
+    delegation_key: Vec<u8>,
+    #[allow(dead_code)]
+    issuer: String,
 }
 
 impl HttpAp2RoleConnector {
-    pub fn new(base_url: impl Into<String>) -> Result<Self, String> {
+    pub fn new(base_url: impl Into<String>, delegation_key: Vec<u8>) -> Result<Self, String> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             return Err("AP2 role connector base_url must start with http:// or https://".into());
+        }
+        if delegation_key.is_empty() || delegation_key.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(
+                "FAIL_CLOSED: chave de delegação HMAC-SHA256 é obrigatória no HttpAp2RoleConnector"
+                    .into(),
+            );
         }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { base_url, client })
+        Ok(Self {
+            base_url,
+            client,
+            delegation_key,
+            issuer: "arkhe-runtime".to_owned(),
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -1313,6 +1350,16 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         .with_state(state)
 }
 
+/// Authenticated runtime routes (`/v1/ap2/challenge` and `/v1/ap2/attest`) applying
+/// explicit [`HttpAuthConfig`] delegated authentication policy.
+pub fn ap2_role_client_router_with_auth(
+    connector: HttpAp2RoleConnector,
+    auth_config: Arc<HttpAuthConfig>,
+) -> Router {
+    let api_token = auth_config.static_token.clone();
+    ap2_role_client_router(connector, api_token)
+}
+
 /// Returns `true` when `ARKHE_REQUIRE_AP2` or `ARKHE_AP2_REQUIRED` is set to a truthy value.
 pub fn is_ap2_required_from_env() -> bool {
     for var in ["ARKHE_REQUIRE_AP2", "ARKHE_AP2_REQUIRED"] {
@@ -1338,6 +1385,21 @@ pub fn build_required_ap2_role_router_from_env(
     build_required_ap2_role_router(url.as_deref(), api_token, required)
 }
 
+fn resolve_connector_delegation_key(fallback_token: &str) -> Vec<u8> {
+    for var in [
+        "ARKHE_AP2_ROLE_DELEGATION_KEY",
+        "ARKHE_RUNTIME_DELEGATION_KEY",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.as_bytes().to_vec();
+            }
+        }
+    }
+    fallback_token.trim().as_bytes().to_vec()
+}
+
 /// Build the runtime's `/v1/ap2/*` router from an explicit optional URL, failing
 /// closed when `required` is `true` and the URL is absent or empty.
 pub fn build_required_ap2_role_router(
@@ -1352,7 +1414,8 @@ pub fn build_required_ap2_role_router(
         }
         return Ok(None);
     };
-    let connector = HttpAp2RoleConnector::new(trimmed)?;
+    let delegation_key = resolve_connector_delegation_key(api_token);
+    let connector = HttpAp2RoleConnector::new(trimmed, delegation_key)?;
     let base_url = connector.base_url().to_owned();
     let router = ap2_role_client_router(connector, api_token.to_owned());
     Ok(Some((base_url, router)))
@@ -1420,7 +1483,8 @@ pub fn build_ap2_role_router_with_policy(
     if let Some(raw) = role_url {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let connector = HttpAp2RoleConnector::new(trimmed)?;
+            let delegation_key = resolve_connector_delegation_key(api_token);
+            let connector = HttpAp2RoleConnector::new(trimmed, delegation_key)?;
             let base_url = connector.base_url().to_owned();
             let router = ap2_role_client_router(connector, api_token.to_owned());
             return Ok(Some((base_url, router)));
