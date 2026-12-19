@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     invariants::{ArkheInvariant, VerificationOutcome},
-    work::{ContextEntry, WorkIntent, WorkIntentType},
+    work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     Digest32,
 };
@@ -229,16 +229,6 @@ impl ConstitutionalSignals {
     /// Retorna um conjunto de sinais explicitamente não verificados (equivalente a `Self::default()`).
     #[must_use]
     pub fn unverified() -> Self {
-        Self::default()
-    }
-
-    /// Obsoleto: entradas `ContextKind::Named` fornecidas pelo chamador nunca podem marcar
-    /// invariantes como aprovados. Retorna sempre [`ConstitutionalSignals::default()`]
-    /// (estado fail-closed) para impedir qualquer elevação de privilégio por tags do chamador.
-    #[deprecated(
-        note = "entradas de contexto fornecidas pelo chamador não são confiáveis; derive sinais exclusivamente do estado verificado do kernel"
-    )]
-    pub fn from_context_entries(_entries: &[ContextEntry]) -> Self {
         Self::default()
     }
 }

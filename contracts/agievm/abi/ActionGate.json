@@ -233,6 +233,35 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeExpectedProofPublicInputs",
+      "outputs": [
+        {
+          "internalType": "bytes32[]",
+          "name": "expectedInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
         },
@@ -2499,7 +2528,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "aadc9937a17b066bad06901e754ba675e4a0e28bf05b7ddbe507f798233089a3",
+  "abi_sha256": "96d108e2dcc3448427fdc689491d4fb1d07b2cb599e95e07e2e02728fe404b26",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

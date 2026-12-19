@@ -138,7 +138,6 @@ contract DeployLocalSeamTest is Test {
             address(realPlane.policyRegistry()) != address(0),
             "SafetyPlane deve apontar para um AegisPolicyRegistry valido"
         );
-
         // Confirma fiação ativa de SeamS6AxiomaticCore e SeamS7AuthorityVerifier no ActionGate.
         assertTrue(address(gate.seamS6()) != address(0), "DeployLocal deve implantar e configurar SeamS6");
         assertTrue(gate.seamS6Required(), "DeployLocal deve ativar seamS6Required");
@@ -231,32 +230,56 @@ contract DeployLocalSeamTest is Test {
         assertTrue(allowedEval, "evaluateAction deve aprovar o modelo padrao apos DeployLocal");
         assertEq(reasonEval, ReasonCodes.APPROVED, "evaluateAction deve retornar APPROVED");
 
-        bytes memory sig = _signAction(PROPOSAL_OK, modelId, 1);
-        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
-        bytes32 messageHash = gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT);
-
         SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));
         SeamS7AuthorityVerifier seamS7 = SeamS7AuthorityVerifier(address(gate.seamS7()));
-        vm.startPrank(anvilDeployer);
+
+        bytes32 constitutionalRoot = seamS6.constitutionalRoot();
+        vm.prank(anvilDeployer);
         seamS6.recordQuorumDecision(
             PROPOSAL_OK,
             ISeamS6.Verdict.APPROVED,
-            seamS6.CANONICAL_CONSTITUTIONAL_ROOT(),
-            keccak256("deploy-local-quorum-ok"),
+            constitutionalRoot,
+            keccak256("quorum-deploy-local-ok"),
             ReasonCodes.APPROVED
         );
-        seamS7.registerAuthority(
-            PROPOSAL_OK, modelId, messageHash, signerKey, keccak256("deploy-local-authority-ok"), 0
-        );
-        vm.stopPrank();
 
+        bytes memory sig = _signAction(PROPOSAL_OK, modelId, 1);
+        // Sem registro do AuthorityToken L9, o Seam S7 real falha fechado em G_FAIL (nunca REJECTED_SEAM_S7_MISSING).
+        // Ao final do teste (rejeição + aprovação), chat() deve ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.GateResult memory resUnreg =
+            gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assertFalse(resUnreg.approved, "sem AuthorityToken L9 o ActionGate deve rejeitar em fail-closed");
+        assertEq(
+            resUnreg.reasonCode,
+            ReasonCodes.REJECTED_SEAM_S7_FAILED,
+            "DeployLocal nao pode retornar REJECTED_SEAM_S7_MISSING"
+        );
+        assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL, "estado terminal deve ser G_FAIL sem S7");
+
+        bytes32 messageHash = gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
+        vm.prank(anvilDeployer);
+        bytes32 authorityDigest = seamS7.registerAuthorityToken(
+            PROPOSAL_OK,
+            modelId,
+            messageHash,
+            signerKey,
+            keccak256("commit-cert-deploy-local-1"),
+            uint64(block.timestamp + 1 hours)
+        );
+
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved, "ActionGate deve aprovar acao assinada apos DeployLocal");
         assertEq(res.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
         assertTrue(res.receiptHash != bytes32(0), "receiptHash deve ser ancorado");
+        assertEq(
+            gate.receiptSeamS7Digest(res.receiptHash),
+            authorityDigest,
+            "digest S7 ancorado no recibo deve coincidir com o AuthorityToken L9"
+        );
         assertEq(receiptAnchor.sequence(), 1, "sequencia do WormGraphReceiptAnchor deve avancar");
         assertEq(
             receiptAnchor.latestReceiptHash(),

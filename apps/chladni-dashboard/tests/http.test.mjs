@@ -70,3 +70,39 @@ test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrat
   'dashboard.js must not call toLocale*String without locale or with en-US',
  );
 });
+test('test_index_html_exposes_live_stream_filter_and_pause_controls', async (t) => {
+ const server = createDashboardServer();
+ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+ t.after(() => new Promise((resolve) => server.close(resolve)));
+ const url = `http://127.0.0.1:${server.address().port}`;
+
+ const htmlRes = await fetch(url);
+ assert.equal(htmlRes.status, 200);
+ const html = await htmlRes.text();
+
+ // Accessible pt-BR controls for search, event type filter, and pause/resume with pending badge
+ assert.match(html, /role="toolbar"[^>]*aria-label="[^"]*filtro[^"]*pausa[^"]*"/i);
+ assert.match(html, /<label[^>]*for="eventSearch"[^>]*>[^<]*Filtrar eventos por texto[^<]*<\/label>/);
+ assert.match(html, /<input[^>]*id="eventSearch"[^>]*aria-label="[^"]*Filtrar eventos[^"]*"/);
+ assert.match(html, /<label[^>]*for="eventTypeFilter"[^>]*>[^<]*Filtrar por tipo de evento[^<]*<\/label>/);
+ assert.match(html, /<select[^>]*id="eventTypeFilter"[^>]*aria-label="[^"]*Filtrar fluxo ao vivo por tipo de evento[^"]*"/);
+ for (const value of ['all', 'info', 'success', 'warn', 'error']) {
+  assert.match(html, new RegExp(`<option value="${value}">[^<]+</option>`));
+ }
+ assert.match(html, /<button[^>]*id="eventPauseToggle"[^>]*aria-pressed="false"[^>]*aria-label="Pausar fluxo ao vivo de eventos"/);
+ assert.match(html, /<span id="eventPauseLabel">Pausar<\/span>/);
+ assert.match(html, /<span id="eventBufferedBadge"[^>]*aria-live="polite"[^>]*hidden>0<\/span>/);
+
+ // Pure filter module is served as JavaScript and wired into dashboard.js
+ const filterRes = await fetch(`${url}/event-filter.mjs`);
+ assert.equal(filterRes.status, 200);
+ assert.match(filterRes.headers.get('content-type') || '', /text\/javascript/);
+
+ const jsRes = await fetch(`${url}/dashboard.js`);
+ assert.equal(jsRes.status, 200);
+ const js = await jsRes.text();
+ assert.ok(js.includes("from './event-filter.mjs'"));
+ assert.ok(js.includes('new LiveStreamBuffer('));
+ assert.ok(js.includes('filterLiveEvents('));
+ assert.ok(!js.includes('log.appendChild(div)'));
+});

@@ -469,6 +469,7 @@ finally:
         max_disparity_px: 64,
         gpu_device_id: 0,
         ipc_timeout_ms: 200,
+        ..TensorRtYoloV8Config::default()
     };
     let pipeline =
         VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
@@ -561,6 +562,7 @@ time.sleep(5.0)
             engine_path: fake_engine,
             worker_command: worker_script,
             ipc_timeout_ms: 80,
+            shm_prefix: "vis_timeout".to_string(),
             ..TensorRtYoloV8Config::default()
         };
         let pipeline =
@@ -586,7 +588,8 @@ time.sleep(5.0)
         );
     }
 
-    // Após Drop do pipeline, o segmento SHM exato recebido pelo worker deve ter sido removido de /dev/shm.
+    // Após Drop do pipeline, o segmento SHM exato recebido pelo worker deve usar o prefixo
+    // isolado desta instância e ter sido removido de /dev/shm.
     let shm_name_raw = std::fs::read_to_string(test_dir.join("shm_name.txt"))
         .expect("ler shm_name.txt gravado pelo worker antes de ARK0");
     let shm_name = shm_name_raw.trim();
@@ -594,7 +597,13 @@ time.sleep(5.0)
         !shm_name.is_empty(),
         "nome do segmento SHM gravado em shm_name.txt não pode ser vazio"
     );
-    let shm_path = std::path::Path::new("/dev/shm").join(shm_name.trim_start_matches('/'));
+    let expected_prefix = format!("arkhe_vis_timeout_{}_", std::process::id());
+    let shm_leaf = shm_name.trim_start_matches('/');
+    assert!(
+        shm_leaf.starts_with(&expected_prefix),
+        "segmento SHM deve usar o prefixo isolado '{expected_prefix}', obtido: '{shm_name}'"
+    );
+    let shm_path = std::path::Path::new("/dev/shm").join(shm_leaf);
     assert!(
         !shm_path.exists(),
         "segmento /dev/shm vazado após Drop/timeout: {}",

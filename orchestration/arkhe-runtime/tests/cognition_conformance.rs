@@ -1099,10 +1099,24 @@ fn runtime_bridge_acal_ablation_fails_on_unapplied_lesion() {
     ] {
         let mut payload = base_payload();
         match target {
-            "broadcast" => payload.broadcast_event.broadcast_active = false,
-            "metacognition" => payload.broadcast_event.metacognition_active = false,
-            "attention_schema" => payload.self_report.schema_active = false,
-            "process_self_model" => payload.self_report.process_model_active = false,
+            "broadcast" => {
+                payload.broadcast_event.broadcast_active = false;
+                payload.broadcast_event.calibrated_confidence_bps = None;
+            }
+            "metacognition" => {
+                payload.broadcast_event.metacognition_active = false;
+                payload.broadcast_event.calibrated_confidence_bps = None;
+            }
+            "attention_schema" => {
+                payload.self_report.schema_active = false;
+                payload.self_report.process_confidence_bps = None;
+                payload.self_report.modeling_scope = "StaticParametersOnly".into();
+            }
+            "process_self_model" => {
+                payload.self_report.process_model_active = false;
+                payload.self_report.process_confidence_bps = None;
+                payload.self_report.modeling_scope = "StaticParametersOnly".into();
+            }
             _ => unreachable!(),
         }
         let mut noop_gate = NoOpLesionGate::default();
@@ -1122,6 +1136,7 @@ fn runtime_bridge_acal_ablation_fails_on_unapplied_lesion() {
     assert!(adapter.lesion_metacognition());
     let mut lesioned_payload = base_payload();
     lesioned_payload.broadcast_event.metacognition_active = false;
+    lesioned_payload.broadcast_event.calibrated_confidence_bps = None;
     let report = adapter
         .ingest_acal_telemetry(&lesioned_payload)
         .expect("re-lesão idempotente em gate já lesionado deve ser aceita");
@@ -2362,7 +2377,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
             "/v1/cognition/rag/ground",
             Some(token),
             serde_json::to_value(RagGroundRequest {
-                tenant: "tenant-alpha".into(),
+                tenant: "cognition-static-dev".into(),
                 subject: "auditor".into(),
                 query: "containment gate".into(),
                 answer: "ContainmentGate valida evidências".into(),
@@ -2477,13 +2492,15 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     );
 
     // 4b. Planejamento para intent protegida sem evidência admitida no ContainmentGate -> 403 Forbidden.
+    let mut protected_intent = intent();
+    protected_intent.requested_by = "cognition-static-dev".into();
     let protected_plan_resp = app
         .clone()
         .oneshot(post_json(
             "/v1/cognition/plan",
             Some(token),
             serde_json::to_value(ConstrainedPlanRequest {
-                intent: intent(),
+                intent: protected_intent,
                 task: Some(PlanningTask {
                     task_id: "dag-publish".into(),
                     nodes: vec!["prepare".into(), "publish".into()],

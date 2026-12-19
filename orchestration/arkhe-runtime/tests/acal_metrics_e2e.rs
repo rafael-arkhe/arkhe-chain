@@ -211,6 +211,8 @@ fn build_live_state(
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        #[cfg(feature = "cognition-full")]
+        cognitive_surface: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: monitor,
     })

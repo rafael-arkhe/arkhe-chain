@@ -1007,6 +1007,101 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         res_boundary = ev.verify_evidence_bundle(boundary_bundle)
         self.assertTrue(res_boundary["ok"], msg=res_boundary["errors"])
 
+    def test_verifiers_ast_and_sys_modules_tcb_isolation(self) -> None:
+        import ast
+        from types import ModuleType
+        from unittest import mock
+
+        verifier_files = (
+            ROOT / "scripts" / "verify_release_evidence.py",
+            ROOT / "integrations" / "arkhe-python-runtime" / "src" / "arkhe_verify" / "__init__.py",
+            ROOT / "python" / "arkhe-attestation" / "src" / "arkhe_attestation" / "gate.py",
+        )
+        for path in verifier_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module)
+            leaked = [
+                mod
+                for mod in sorted(imported)
+                if any(
+                    mod == prefix or mod.startswith(f"{prefix}.")
+                    for prefix in ev.FORBIDDEN_PRODUCER_MODULE_PREFIXES
+                )
+                or (
+                    (mod == "agi_core" or mod.startswith("agi_core."))
+                    and mod not in ev.ALLOWED_AGI_CORE_MODULES
+                )
+            ]
+            self.assertEqual(leaked, [], msg=f"Forbidden producer imports in {path}: {leaked}")
+
+        for forbidden_mod in ("arkhe_runtime", "arkhe", "agi_core.copilot", "agi_n1_copilot"):
+            with mock.patch.dict(sys.modules, {forbidden_mod: ModuleType(forbidden_mod)}):
+                with self.assertRaisesRegex(AssertionError, ev.EVIDENCE_TCB_ISOLATION_VIOLATION):
+                    ev.verify_evidence_bundle(_sign_bundle(_make_m1_payload()))
+
+    def test_rejects_observational_telemetry_payload_as_signed_proof_or_confirmado(self) -> None:
+        # 1. Explicit observational telemetry marker must be rejected even on signed bundle
+        telemetry_bundle = _sign_bundle(
+            _make_m1_payload(evidence_kind="observational_telemetry"),
+            signer_identity="auditor@acme.org",
+        )
+        res_kind = ev.verify_evidence_bundle(telemetry_bundle)
+        self.assertFalse(res_kind["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_kind["error_codes"])
+
+        # 2. telemetry_only=True must be rejected fail-closed
+        telemetry_only_bundle = _sign_bundle(
+            _make_m1_payload(telemetry_only=True),
+            signer_identity="auditor@acme.org",
+        )
+        res_flag = ev.verify_evidence_bundle(telemetry_only_bundle)
+        self.assertFalse(res_flag["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_flag["error_codes"])
+
+        # 3. Unsigned observational telemetry claiming CONFIRMADO fails closed with both barriers
+        unsigned_telemetry_confirmado = {
+            "schema": ev.SCHEMA_M1,
+            "authority": False,
+            "gate": "M1",
+            "evidence_kind": "telemetry",
+            "epistemic_label": "CONFIRMADO",
+            "packages_cognitive_modules": True,
+        }
+        res_unsigned = ev.verify_evidence_bundle(unsigned_telemetry_confirmado)
+        self.assertFalse(res_unsigned["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_unsigned["error_codes"])
+        self.assertIn("EVIDENCE_ACAL_CONFIRMADO_UNATTESTED", res_unsigned["error_codes"])
+
+        # 4. SignedAttestationGate.verify_receipt rejects observational telemetry fail-closed
+        att_src = str(ROOT / "python" / "arkhe-attestation" / "src")
+        if att_src not in sys.path:
+            sys.path.insert(0, att_src)
+        from arkhe_attestation.gate import SignedAttestationGate
+
+        gate = object.__new__(SignedAttestationGate)
+        gate.public_key = b"\x01" * 32
+        self.assertFalse(
+            gate.verify_receipt(
+                tool="simulate",
+                intent_type="Simulate",
+                arguments_json="{}",
+                request_id="req-telemetry",
+                receipt={
+                    "decision": "Allow",
+                    "evidence_kind": "observational_telemetry",
+                    "epistemic_label": "CONFIRMADO",
+                    "signature_hex": "00" * 64,
+                    "public_key_hex": "01" * 32,
+                },
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
