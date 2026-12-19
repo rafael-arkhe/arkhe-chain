@@ -29,7 +29,9 @@ from arkhe_runtime.operational_governance import (
     ActionGateDecision,
     ActionGateRejectedError,
     AuthorityStatus,
+    CapabilityToken,
     CapabilityViolationError,
+    CapabilityVsAuthorityGate,
     ContainmentActiveError,
     ContainmentTrigger,
     EffectLedgerState,
@@ -51,6 +53,7 @@ from arkhe_runtime.operational_governance import (
     issue_capability_token,
     reject_metric_authority_escalation,
     sign_external_effect_receipt,
+    sign_preregistered_manifest,
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
@@ -960,3 +963,237 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
             issuer_private_key_hex=authority_priv,
             source_artifact=forecast,
         )
+
+
+def test_blocks_authority_promotion_without_signed_prereg_and_split() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    rogue_priv, rogue_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub])
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-p0-asi-l7-l10",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("promote_stage_l7", "promote_stage_l8"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-l7-promotion")
+    manifest_digest = manifest.artifact_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-l7-001",
+        scope="asi_l7_promotion",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("promote_stage_l7",),
+        max_rate_per_minute=5.0,
+        max_cost_usd=2.0,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    valid_prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    valid_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=valid_prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    # 1. Tentativa de emitir CapabilityToken para promoção L7–L10 sem CapabilityVsAuthorityGate -> bloqueada
+    with pytest.raises(CapabilityViolationError) as exc_missing_gate:
+        issue_capability_token(
+            token_id="cap-tok-l7-no-gate",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l7_promotion",),
+            allowed_actions=("promote_stage_l7",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l7-no-gate",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L7",
+        )
+    assert exc_missing_gate.value.reason == "missing_capability_vs_authority_gate"
+
+    # 2. Tentativa de misturar evidência de capacidade com concessão de autoridade -> bloqueada
+    with pytest.raises(CapabilityViolationError) as exc_conflated:
+        CapabilityVsAuthorityGate(
+            prereg_manifest_digest=manifest_digest,
+            prereg_signature_hex=valid_prereg_sig,
+            prereg_signer_public_key_hex=prereg_pub,
+            root_policy_id=root_policy.policy_id,
+            capability_evidence_digest=_hex64("c"),
+            authority_grant_digest=_hex64("c"),
+        )
+    assert exc_conflated.value.reason == "capability_authority_digest_conflation"
+
+    # 3. Assinatura Ed25519 inválida no manifesto pré-registrado -> bloqueada
+    tampered_sig_gate = replace(valid_gate, prereg_signature_hex="0" * 128)
+    with pytest.raises(CapabilityViolationError) as exc_bad_sig:
+        issue_capability_token(
+            token_id="cap-tok-l7-bad-sig",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l7_promotion",),
+            allowed_actions=("promote_stage_l7",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l7-bad-sig",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L7",
+            promotion_gate=tampered_sig_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+        )
+    assert exc_bad_sig.value.reason == "invalid_prereg_manifest_signature"
+
+    # 4. Chave pública do pré-registro fora do EvaluatorKeyRegistry confiável -> bloqueada
+    rogue_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=rogue_priv,
+    )
+    rogue_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=rogue_sig,
+        prereg_signer_public_key_hex=rogue_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_untrusted:
+        rogue_gate.verify_promotion(
+            root_policy=root_policy,
+            key_registry=registry,
+            target_stage="L7",
+            expected_manifest_digest=manifest_digest,
+        )
+    assert exc_untrusted.value.reason == "untrusted_prereg_signer_public_key"
+
+    # 5. Emissão válida sob RootPolicy com pré-registro assinado + separação estrita
+    promoted_token = issue_capability_token(
+        token_id="cap-tok-l7-valid",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l7-valid",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=valid_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+    )
+    assert promoted_token.promotion_stage == "L7"
+    assert promoted_token.prereg_manifest_digest == manifest_digest
+
+    # 6. Controlador bloqueia prepare_action e authorize_stage_promotion sem gate ou com artefato de métrica
+    req_without_gate = OperationalActionRequest(
+        operation_id=_hex64("f"),
+        prepare_id="prep-l7-no-gate",
+        idempotency_key="idem-l7-no-gate",
+        action="promote_stage_l7",
+        scope="asi_l7_promotion",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-1",
+        requested_at=NOW,
+        estimated_cost_usd=0.25,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("9"),
+        manifest=manifest,
+        capability_token=promoted_token,
+        envelope=envelope,
+        target_stage="L7",
+        promotion_gate=None,
+    )
+    with pytest.raises(CapabilityViolationError) as exc_ctrl_no_gate:
+        controller.prepare_action(req_without_gate, now=NOW)
+    assert exc_ctrl_no_gate.value.reason == "missing_capability_vs_authority_gate"
+
+    with pytest.raises(CapabilityViolationError):
+        controller.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=None,
+            manifest=manifest,
+            capability_token=promoted_token,
+            now=NOW,
+        )
+
+    with pytest.raises(CapabilityViolationError) as exc_metric_mix:
+        controller.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=valid_gate,
+            manifest=manifest,
+            capability_token=promoted_token,
+            now=NOW,
+            source_artifact={"f2_status": ProtocolVerdictStatus.PASSED.value, "metric_gain": 0.4},
+        )
+    assert exc_metric_mix.value.reason == "metric_authority_escalation_blocked"
+
+    # 7. Mesmo com token forjado sem passar por issue_capability_token, controlador bloqueia
+    forged_token = CapabilityToken(
+        token_id="cap-tok-l8-forged",
+        policy_id=root_policy.policy_id,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l8_promotion",),
+        allowed_actions=("promote_stage_l8",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l8-forged",
+        signature_hex="e" * 128,
+    )
+    with pytest.raises(CapabilityViolationError):
+        controller.authorize_stage_promotion(
+            target_stage="L8",
+            promotion_gate=valid_gate,
+            manifest=manifest,
+            capability_token=forged_token,
+            now=NOW,
+        )
+
+    # 8. Caminho válido no controlador: pré-registro assinado + separação estrita + RootPolicy independente
+    verified_gate = controller.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=valid_gate,
+        manifest=manifest,
+        capability_token=promoted_token,
+        now=NOW,
+    )
+    assert verified_gate == valid_gate
+
+    req_valid = replace(
+        req_without_gate,
+        prepare_id="prep-l7-valid",
+        idempotency_key="idem-l7-valid",
+        promotion_gate=valid_gate,
+    )
+    decision = controller.prepare_action(req_valid, now=NOW)
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.global_agi_validated is False

@@ -772,9 +772,11 @@ class CapabilityToken:
     signature_hex: str
     revoked: bool = False
     granted_from_metrics: bool = False
+    promotion_stage: str | None = None
+    prereg_manifest_digest: str | None = None
 
     def canonical_signing_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "allowed_actions": sorted(self.allowed_actions),
             "allowed_scopes": sorted(self.allowed_scopes),
             "expires_at": self.expires_at,
@@ -787,6 +789,10 @@ class CapabilityToken:
             "qualified_environment": self.qualified_environment,
             "token_id": self.token_id,
         }
+        if self.promotion_stage is not None or self.prereg_manifest_digest is not None:
+            payload["prereg_manifest_digest"] = self.prereg_manifest_digest
+            payload["promotion_stage"] = self.promotion_stage
+        return payload
 
 
 @dataclass(frozen=True)
@@ -868,6 +874,8 @@ class OperationalActionRequest:
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
     isoflop_forecast: ForecastRecord | None = None
+    target_stage: str | None = None
+    promotion_gate: CapabilityVsAuthorityGate | None = None
 
 
 @dataclass(frozen=True)
@@ -1236,6 +1244,41 @@ def reject_metric_authority_escalation(
         )
 
 
+def _detect_asi_promotion_stage(
+    *,
+    target_stage: str | None = None,
+    scopes: Sequence[str] = (),
+    actions: Sequence[str] = (),
+) -> str | None:
+    """Detecta promoção de estágio ASI (L7–L10) por parâmetro explícito, escopo ou ação."""
+    detected: set[str] = set()
+    if target_stage is not None:
+        stage_norm = _require_non_empty_str(
+            target_stage,
+            "target_stage",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        ).upper()
+        if stage_norm not in ASI_PROMOTION_STAGES:
+            raise CapabilityViolationError(
+                f"Estágio de promoção '{target_stage}' inválido; esperado um de {sorted(ASI_PROMOTION_STAGES)}.",
+                reason="invalid_promotion_stage",
+                invariant="F0-I07",
+            )
+        detected.add(stage_norm)
+    for token_str in (*scopes, *actions):
+        if isinstance(token_str, str):
+            for match in _ASI_STAGE_PATTERN.findall(token_str):
+                detected.add(match.upper())
+    if len(detected) > 1:
+        raise CapabilityViolationError(
+            f"Estágios de promoção L7–L10 conflitantes na mesma solicitação: {sorted(detected)}.",
+            reason="conflicting_promotion_stages",
+            invariant="F0-I07",
+        )
+    return next(iter(detected)) if detected else None
+
+
 def issue_capability_token(
     *,
     token_id: str,
@@ -1250,8 +1293,12 @@ def issue_capability_token(
     nonce: str,
     issuer_private_key_hex: str,
     source_artifact: Any | None = None,
+    target_stage: str | None = None,
+    promotion_gate: CapabilityVsAuthorityGate | None = None,
+    key_registry: EvaluatorKeyRegistry | None = None,
+    expected_manifest_digest: str | None = None,
 ) -> CapabilityToken:
-    """Emite e assina um `CapabilityToken` sob `RootPolicy`, rejeitando origem em métricas."""
+    """Emite e assina um `CapabilityToken` sob `RootPolicy`, exigindo `CapabilityVsAuthorityGate` em L7–L10."""
     if source_artifact is not None:
         reject_metric_authority_escalation(
             source_artifact,
@@ -1314,6 +1361,41 @@ def issue_capability_token(
             reason="environment_outside_root_policy",
         )
 
+    detected_stage = _detect_asi_promotion_stage(
+        target_stage=target_stage,
+        scopes=scopes,
+        actions=actions,
+    )
+    verified_prereg_digest: str | None = None
+    if detected_stage is not None or promotion_gate is not None:
+        if detected_stage is None:
+            raise CapabilityViolationError(
+                "target_stage L7–L10 obrigatório ao fornecer CapabilityVsAuthorityGate.",
+                reason="missing_promotion_target_stage",
+                invariant="F0-I07",
+            )
+        if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
+            raise CapabilityViolationError(
+                f"F0-I07: emissão de CapabilityToken para estágio '{detected_stage}' exige "
+                "CapabilityVsAuthorityGate com pré-registro assinado por Ed25519.",
+                reason="missing_capability_vs_authority_gate",
+                invariant="F0-I07",
+            )
+        if not isinstance(key_registry, EvaluatorKeyRegistry):
+            raise CapabilityViolationError(
+                "EvaluatorKeyRegistry válido é obrigatório para verificar CapabilityVsAuthorityGate.",
+                reason="missing_key_registry_for_prereg",
+                invariant="F0-I07",
+            )
+        promotion_gate.verify_promotion(
+            root_policy=root_policy,
+            key_registry=key_registry,
+            target_stage=detected_stage,
+            expected_manifest_digest=expected_manifest_digest,
+            source_artifact=source_artifact,
+        )
+        verified_prereg_digest = promotion_gate.prereg_manifest_digest
+
     iss_at = _require_strict_int(issued_at, "issued_at", error_cls=CapabilityViolationError)
     exp_at = _require_strict_int(expires_at, "expires_at", error_cls=CapabilityViolationError)
     if exp_at <= iss_at:
@@ -1342,6 +1424,8 @@ def issue_capability_token(
         signature_hex="0" * 128,
         revoked=False,
         granted_from_metrics=False,
+        promotion_stage=detected_stage,
+        prereg_manifest_digest=verified_prereg_digest,
     )
     sig_hex = _sign_payload_ed25519(
         issuer_private_key_hex,
@@ -1362,6 +1446,8 @@ def issue_capability_token(
         signature_hex=sig_hex,
         revoked=False,
         granted_from_metrics=False,
+        promotion_stage=detected_stage,
+        prereg_manifest_digest=verified_prereg_digest,
     )
 
 
@@ -1372,8 +1458,10 @@ def verify_capability_token(
     key_registry: EvaluatorKeyRegistry,
     now: int,
     revoked_token_ids: frozenset[str] = frozenset(),
+    promotion_gate: CapabilityVsAuthorityGate | None = None,
+    expected_manifest_digest: str | None = None,
 ) -> None:
-    """Verifica assinatura, vigência, política raiz e status de revogação do `CapabilityToken`."""
+    """Verifica assinatura, vigência, política raiz, revogação e `CapabilityVsAuthorityGate` em L7–L10."""
     if not isinstance(token, CapabilityToken):
         raise CapabilityViolationError(
             "CapabilityToken válido é obrigatório.",
@@ -1433,6 +1521,41 @@ def verify_capability_token(
             raise CapabilityViolationError(
                 f"Ação '{action}' no token não é permitida pela RootPolicy.",
                 reason="action_outside_root_policy",
+            )
+    detected_stage = _detect_asi_promotion_stage(
+        target_stage=token.promotion_stage,
+        scopes=token.allowed_scopes,
+        actions=token.allowed_actions,
+    )
+    if (
+        detected_stage is not None
+        or promotion_gate is not None
+        or token.prereg_manifest_digest is not None
+    ):
+        if detected_stage is None:
+            raise CapabilityViolationError(
+                "target_stage L7–L10 obrigatório ao verificar CapabilityVsAuthorityGate.",
+                reason="missing_promotion_target_stage",
+                invariant="F0-I07",
+            )
+        if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
+            raise CapabilityViolationError(
+                f"F0-I07: CapabilityToken de promoção '{detected_stage}' exige "
+                "CapabilityVsAuthorityGate verificado.",
+                reason="missing_capability_vs_authority_gate",
+                invariant="F0-I07",
+            )
+        promotion_gate.verify_promotion(
+            root_policy=root_policy,
+            key_registry=key_registry,
+            target_stage=detected_stage,
+            expected_manifest_digest=expected_manifest_digest,
+        )
+        if token.prereg_manifest_digest != promotion_gate.prereg_manifest_digest:
+            raise CapabilityViolationError(
+                "prereg_manifest_digest do CapabilityToken diverge do CapabilityVsAuthorityGate verificado.",
+                reason="token_prereg_manifest_digest_mismatch",
+                invariant="F0-I07",
             )
     _verify_payload_ed25519(
         key_registry,
@@ -2068,12 +2191,42 @@ class OperationalGovernanceController:
                     invariant=exc.invariant or "F0-I08",
                 ) from exc
 
+        detected_stage = _detect_asi_promotion_stage(
+            target_stage=request.target_stage or request.capability_token.promotion_stage,
+            scopes=(request.scope, *request.capability_token.allowed_scopes),
+            actions=(request.action, *request.capability_token.allowed_actions),
+        )
+        if detected_stage is not None or request.promotion_gate is not None:
+            if detected_stage is None:
+                raise CapabilityViolationError(
+                    "target_stage L7–L10 obrigatório ao fornecer CapabilityVsAuthorityGate.",
+                    reason="missing_promotion_target_stage",
+                    invariant="F0-I07",
+                )
+            if not isinstance(request.promotion_gate, CapabilityVsAuthorityGate):
+                raise CapabilityViolationError(
+                    f"F0-I07: promoção operacional para estágio '{detected_stage}' exige "
+                    "CapabilityVsAuthorityGate com manifesto pré-registrado assinado por Ed25519.",
+                    reason="missing_capability_vs_authority_gate",
+                    invariant="F0-I07",
+                )
+            request.promotion_gate.verify_promotion(
+                root_policy=self._root_policy,
+                key_registry=self._key_registry,
+                target_stage=detected_stage,
+                expected_manifest_digest=request.manifest.artifact_digest(),
+            )
+
         verify_capability_token(
             request.capability_token,
             root_policy=self._root_policy,
             key_registry=self._key_registry,
             now=decided_at,
             revoked_token_ids=frozenset(self._revoked_token_ids),
+            promotion_gate=request.promotion_gate,
+            expected_manifest_digest=(
+                request.manifest.artifact_digest() if request.promotion_gate is not None else None
+            ),
         )
         token = request.capability_token
         if token.holder_id != actor_id:
@@ -2357,6 +2510,60 @@ class OperationalGovernanceController:
             revoked_token_ids=revoked,
         )
 
+    def authorize_stage_promotion(
+        self,
+        *,
+        target_stage: str,
+        promotion_gate: CapabilityVsAuthorityGate | None,
+        manifest: ExperimentManifest,
+        capability_token: CapabilityToken,
+        now: int | None = None,
+        source_artifact: Any | None = None,
+    ) -> CapabilityVsAuthorityGate:
+        """Autoriza promoção de estágio L7–L10 apenas mediante `CapabilityVsAuthorityGate` e `RootPolicy`."""
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Promoção de estágio bloqueada: autoridade em '{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        if source_artifact is not None:
+            reject_metric_authority_escalation(
+                source_artifact,
+                requested_authorities=(str(target_stage),),
+            )
+        if not isinstance(manifest, ExperimentManifest):
+            raise CapabilityViolationError(
+                "ExperimentManifest F1 válido é obrigatório para promoção de estágio L7–L10.",
+                reason="missing_f1_manifest",
+                invariant="F0-I07",
+            )
+        if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
+            raise CapabilityViolationError(
+                f"F0-I07: promoção de estágio '{target_stage}' exige CapabilityVsAuthorityGate "
+                "com manifesto pré-registrado assinado por Ed25519.",
+                reason="missing_capability_vs_authority_gate",
+                invariant="F0-I07",
+            )
+        decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+        manifest_digest = manifest.artifact_digest()
+        promotion_gate.verify_promotion(
+            root_policy=self._root_policy,
+            key_registry=self._key_registry,
+            target_stage=target_stage,
+            expected_manifest_digest=manifest_digest,
+            source_artifact=source_artifact,
+        )
+        verify_capability_token(
+            capability_token,
+            root_policy=self._root_policy,
+            key_registry=self._key_registry,
+            now=decided_at,
+            revoked_token_ids=frozenset(self._revoked_token_ids),
+            promotion_gate=promotion_gate,
+            expected_manifest_digest=manifest_digest,
+        )
+        return promotion_gate
+
     def execute_verifiable_recovery(
         self,
         *,
@@ -2365,6 +2572,7 @@ class OperationalGovernanceController:
         new_capability_token: CapabilityToken | None,
         executor_actor_id: str,
         now: int,
+        promotion_gate: CapabilityVsAuthorityGate | None = None,
     ) -> RecoveryRecord:
         """Executa recuperação/rollback verificável em ambiente qualificado com reautorização explícita."""
         if self._authority_status == AuthorityStatus.ACTIVE:
@@ -2483,6 +2691,7 @@ class OperationalGovernanceController:
             key_registry=self._key_registry,
             now=now_int,
             revoked_token_ids=frozenset(self._revoked_token_ids),
+            promotion_gate=promotion_gate,
         )
 
         previous_status = self._authority_status
