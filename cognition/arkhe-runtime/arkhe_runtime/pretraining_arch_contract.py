@@ -11,13 +11,12 @@ Sem acoplamento a PyTorch/JAX e sem replicar acumuladores de `arkhe-rsi-jax`.
 
 from __future__ import annotations
 
-import hashlib
 import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentContractError
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
@@ -356,7 +355,7 @@ class PretrainingArchitectureOptimizerContract:
 
     def contract_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do contrato validado."""
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+        return sha256_canonical(self.to_canonical_dict())
 
 
 def _validate_scale_tier_and_architecture(
