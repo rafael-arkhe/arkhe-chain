@@ -54,6 +54,8 @@ contract InferenceAttestationTest is ZkTestHelper {
     ) internal view returns (bytes memory) {
         return abi.encode(
             InferenceAttestation.InferencePublicValues({
+                workloadId: registry.INFERENCE_CLAIM_WORKLOAD_ID(),
+                abiVersion: registry.ZKVM_JOURNAL_ABI_VERSION(),
                 chainId: block.chainid,
                 verifyingContract: address(registry),
                 inferenceRoot: root,
@@ -158,6 +160,8 @@ contract InferenceAttestationTest is ZkTestHelper {
         // 2. Ratify via BFT quorum SNARK proof
         bytes memory bftPv = abi.encode(
             Governance.BftQuorumPublicValues({
+                workloadId: governance.BFT_QUORUM_WORKLOAD_ID(),
+                abiVersion: governance.ZKVM_JOURNAL_ABI_VERSION(),
                 chainId: block.chainid,
                 governanceContract: address(governance),
                 validatorSetHash: validatorSetHash,

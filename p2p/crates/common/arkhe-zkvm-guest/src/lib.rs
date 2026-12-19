@@ -320,6 +320,7 @@ pub struct SettlementBatchInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettlementPublicValues {
+    pub header: GuestJournalHeader,
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub channel_id: [u8; 32],
@@ -329,9 +330,10 @@ pub struct SettlementPublicValues {
 }
 
 impl SettlementPublicValues {
-    /// Solidity ABI encoding matching `PaymentChannel.SettlementPublicValues` (6 x 32 bytes).
+    /// Codificação Solidity ABI alinhada a `PaymentChannel.SettlementPublicValues` (8 x 32 bytes).
     pub fn abi_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(6 * 32);
+        let mut out = Vec::with_capacity(GUEST_JOURNAL_HEADER_ABI_LEN + 6 * 32);
+        out.extend_from_slice(&self.header.abi_encode());
         out.extend_from_slice(&abi_word_u64(self.chain_id));
         out.extend_from_slice(&abi_word_address(&self.verifying_contract));
         out.extend_from_slice(&self.channel_id);
@@ -441,6 +443,7 @@ pub fn verify_mldsa65_settlement_batch(
     }
 
     Ok(SettlementPublicValues {
+        header: GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID),
         chain_id: input.chain_id,
         verifying_contract: input.verifying_contract,
         channel_id: input.channel_id,
@@ -529,6 +532,7 @@ pub struct BftQuorumInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BftQuorumPublicValues {
+    pub header: GuestJournalHeader,
     pub chain_id: u64,
     pub governance_contract: [u8; 20],
     pub validator_set_hash: [u8; 32],
@@ -542,9 +546,10 @@ pub struct BftQuorumPublicValues {
 }
 
 impl BftQuorumPublicValues {
-    /// Solidity ABI encoding matching `Governance.BftQuorumPublicValues` (10 x 32 bytes).
+    /// Codificação Solidity ABI alinhada a `Governance.BftQuorumPublicValues` (12 x 32 bytes).
     pub fn abi_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10 * 32);
+        let mut out = Vec::with_capacity(GUEST_JOURNAL_HEADER_ABI_LEN + 10 * 32);
+        out.extend_from_slice(&self.header.abi_encode());
         out.extend_from_slice(&abi_word_u64(self.chain_id));
         out.extend_from_slice(&abi_word_address(&self.governance_contract));
         out.extend_from_slice(&self.validator_set_hash);
@@ -721,6 +726,7 @@ pub fn verify_openclaw_bft_quorum(
     }
 
     Ok(BftQuorumPublicValues {
+        header: GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID),
         chain_id: input.evm_chain_id,
         governance_contract: input.governance_contract,
         validator_set_hash: computed_vs_hash,
@@ -803,6 +809,7 @@ pub struct InferenceClaimInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferencePublicValues {
+    pub header: GuestJournalHeader,
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub inference_root: [u8; 32],
@@ -814,9 +821,10 @@ pub struct InferencePublicValues {
 }
 
 impl InferencePublicValues {
-    /// Solidity ABI encoding matching `InferenceAttestation.InferencePublicValues` (8 x 32 bytes).
+    /// Codificação Solidity ABI alinhada a `InferenceAttestation.InferencePublicValues` (10 x 32 bytes).
     pub fn abi_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 * 32);
+        let mut out = Vec::with_capacity(GUEST_JOURNAL_HEADER_ABI_LEN + 8 * 32);
+        out.extend_from_slice(&self.header.abi_encode());
         out.extend_from_slice(&abi_word_u64(self.chain_id));
         out.extend_from_slice(&abi_word_address(&self.verifying_contract));
         out.extend_from_slice(&self.inference_root);
@@ -942,6 +950,7 @@ pub fn verify_inference_claim(
     }
 
     Ok(InferencePublicValues {
+        header: GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID),
         chain_id: input.chain_id,
         verifying_contract: input.verifying_contract,
         inference_root: input.inference_root,
