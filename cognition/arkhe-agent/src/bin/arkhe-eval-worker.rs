@@ -9,8 +9,8 @@ use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDA
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
     tau_status_label, AcalBaselineComparison, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget,
-    AcalProtocolKind, Plan, Planner, PlanningTask, TopologicalDagPlanner,
-    ACAL_BENCH_SCHEMA_VERSION,
+    AcalProtocolKind, ComputeCostRecorder, Plan, Planner, PlanningTask, SeedComputeAccounting,
+    TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
 };
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -563,6 +563,68 @@ struct CaseResult {
     brier_score_ppm: Option<u32>,
     ece_bps: Option<u16>,
     calibration_status: Option<String>,
+}
+
+struct EvaluatedSuiteCase {
+    result: CaseResult,
+    seed_compute_accounting: Vec<SeedComputeAccounting>,
+}
+
+fn evaluate_suite_case_with_accounting(case: &Value) -> Result<EvaluatedSuiteCase, String> {
+    if case["domain"].as_str() == Some("acal_ablation") {
+        let suite_version = case["suite_version"]
+            .as_str()
+            .unwrap_or("cognition-bench/v1")
+            .to_owned();
+        let case_id = case["case_id"]
+            .as_str()
+            .ok_or("missing case_id")?
+            .to_owned();
+        let tier = CapabilityTier::BaselineDeterministic.as_str().to_owned();
+        let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
+            .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
+        let (report, seed_compute_accounting) = evaluate_acal_ablation_case(&acal_case);
+        // Os digests criptográficos são calculados exclusivamente sobre `AcalCaseReport`,
+        // mantendo-se estritamente isolados de `seed_compute_accounting` (telemetria de host).
+        let report_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+        let output_digest = Digest32::blake3(b"AKG:BENCH:ACAL:OUT:v1\0", &report_bytes);
+        let worker_record_digest = Digest32::blake3(
+            b"AKG:BENCH:ACAL:WER:v1\0",
+            format!("{case_id}:{}:{}", report.passed, output_digest.to_hex()).as_bytes(),
+        );
+        let details = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        let calibration_status = if report.expect_fail_closed || report.fail_closed_triggered {
+            None
+        } else {
+            report
+                .brier_score_ppm
+                .map(|_| "DescriptiveMetricsAvailable".to_owned())
+        };
+        return Ok(EvaluatedSuiteCase {
+            result: CaseResult {
+                suite_version,
+                case_id,
+                domain: "acal_ablation".into(),
+                engine_id: "arkhe-agent/acal-ablation/v1".into(),
+                capability_tier: tier,
+                passed: report.passed,
+                score_bps: if report.passed { 10_000 } else { 0 },
+                output_digest,
+                worker_record_digest,
+                details,
+                brier_score_ppm: report.brier_score_ppm,
+                ece_bps: report.ece_bps,
+                calibration_status,
+            },
+            seed_compute_accounting,
+        });
+    }
+
+    let result = evaluate_suite_case(case)?;
+    Ok(EvaluatedSuiteCase {
+        result,
+        seed_compute_accounting: Vec::new(),
+    })
 }
 
 fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
@@ -1340,38 +1402,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             })
         }
         "acal_ablation" => {
-            let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
-                .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
-            let report = evaluate_acal_ablation_case(&acal_case);
-            let report_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
-            let output_digest = Digest32::blake3(b"AKG:BENCH:ACAL:OUT:v1\0", &report_bytes);
-            let worker_record_digest = Digest32::blake3(
-                b"AKG:BENCH:ACAL:WER:v1\0",
-                format!("{case_id}:{}:{}", report.passed, output_digest.to_hex()).as_bytes(),
-            );
-            let details = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-            let calibration_status = if report.expect_fail_closed || report.fail_closed_triggered {
-                None
-            } else {
-                report
-                    .brier_score_ppm
-                    .map(|_| "DescriptiveMetricsAvailable".to_owned())
-            };
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-agent/acal-ablation/v1".into(),
-                capability_tier: tier,
-                passed: report.passed,
-                score_bps: if report.passed { 10_000 } else { 0 },
-                output_digest,
-                worker_record_digest,
-                details,
-                brier_score_ppm: report.brier_score_ppm,
-                ece_bps: report.ece_bps,
-                calibration_status,
-            })
+            unreachable!("acal_ablation handled by evaluate_suite_case_with_accounting")
         }
         other => Err(format!("unsupported benchmark domain: {other}")),
     }
@@ -2149,37 +2180,46 @@ fn warmup_broadcast_or_err<M: BroadcastToMetacognition>(
     Ok(marker)
 }
 
-fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
+fn evaluate_acal_ablation_case(
+    acal: &AcalBenchmarkCase,
+) -> (AcalCaseReport, Vec<SeedComputeAccounting>) {
     let criteria_tau = match acal.protocol {
         AcalProtocolKind::GwtHot => TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         AcalProtocolKind::AttentionSchema => TauEpistemicStatus::Hipotese,
     };
     let result_tau = TauEpistemicStatus::DerivadoSimulacaoEmMemoria;
+    let mut recorder = ComputeCostRecorder::new();
 
     // Fail closed without state mutation when n < MIN_BASELINE_SEEDS (20).
     if acal.seed_count < MIN_BASELINE_SEEDS {
-        return build_acal_fail_closed_report(
-            acal,
-            criteria_tau,
-            format!(
-                "fail-closed: seed_count={} < MIN_BASELINE_SEEDS={MIN_BASELINE_SEEDS}",
-                acal.seed_count
+        return (
+            build_acal_fail_closed_report(
+                acal,
+                criteria_tau,
+                format!(
+                    "fail-closed: seed_count={} < MIN_BASELINE_SEEDS={MIN_BASELINE_SEEDS}",
+                    acal.seed_count
+                ),
             ),
+            recorder.into_records(),
         );
     }
 
     let cal = match evaluate_acal_calibration_and_recovery(acal) {
         Ok(c) => c,
         Err(e) => {
-            return build_acal_fail_closed_report(
-                acal,
-                criteria_tau,
-                format!("fail-closed: calibration/error-recovery evaluation failed: {e}"),
+            return (
+                build_acal_fail_closed_report(
+                    acal,
+                    criteria_tau,
+                    format!("fail-closed: calibration/error-recovery evaluation failed: {e}"),
+                ),
+                recorder.into_records(),
             );
         }
     };
 
-    match (acal.protocol, acal.lesion_target) {
+    let report = match (acal.protocol, acal.lesion_target) {
         (AcalProtocolKind::GwtHot, AcalLesionTarget::None) => {
             let mut config = BaselineCalibrationConfig::canonical();
             config.seed_count = acal.seed_count;
@@ -2189,10 +2229,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 match <MetacognitiveGate as NoiseThresholdCalibrator>::derive_baseline(&config) {
                     Ok(r) => r,
                     Err(e) => {
-                        return build_acal_fail_closed_report(
-                            acal,
-                            criteria_tau,
-                            format!("fail-closed: derive_baseline failed: {e}"),
+                        return (
+                            build_acal_fail_closed_report(
+                                acal,
+                                criteria_tau,
+                                format!("fail-closed: derive_baseline failed: {e}"),
+                            ),
+                            recorder.into_records(),
                         );
                     }
                 };
@@ -2201,34 +2244,34 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             for seed_idx in 0..config.seed_count {
                 let (seed, perturbed_noise, salience_bps) =
                     config.deterministic_perturbation(seed_idx);
-                let warmup_plan = acal_sample_plan(seed);
-                let probe_plan = acal_sample_plan(seed.wrapping_add(100));
-                let mut gate = MetacognitiveGate::default();
-                let Some(_) = broadcast_plan_to_metacognition(
-                    &warmup_plan,
-                    &mut gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                ) else {
-                    coupled_ok = false;
-                    break;
-                };
-                let Some(marker) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    coupled_ok = false;
-                    break;
-                };
-                let status = gate.attended_status();
-                if !marker.attended
-                    || marker.calibrated_confidence_bps.is_none()
-                    || !status.calibration_active
-                    || marker.exceeds_noise_threshold
-                    || marker.effective_noise >= NOISE_THRESHOLD
-                {
+                let (step_ok, _) = recorder.record_seed(seed, || {
+                    let warmup_plan = acal_sample_plan(seed);
+                    let probe_plan = acal_sample_plan(seed.wrapping_add(100));
+                    let mut gate = MetacognitiveGate::default();
+                    let Some(_) = broadcast_plan_to_metacognition(
+                        &warmup_plan,
+                        &mut gate,
+                        config.salience_bps,
+                        config.nominal_noise,
+                    ) else {
+                        return false;
+                    };
+                    let Some(marker) = broadcast_plan_to_metacognition(
+                        &probe_plan,
+                        &mut gate,
+                        salience_bps,
+                        perturbed_noise,
+                    ) else {
+                        return false;
+                    };
+                    let status = gate.attended_status();
+                    marker.attended
+                        && marker.calibrated_confidence_bps.is_some()
+                        && status.calibration_active
+                        && !marker.exceeds_noise_threshold
+                        && marker.effective_noise < NOISE_THRESHOLD
+                });
+                if !step_ok {
                     coupled_ok = false;
                     break;
                 }
@@ -2284,10 +2327,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 match <MetacognitiveGate as NoiseThresholdCalibrator>::derive_baseline(&config) {
                     Ok(r) => r,
                     Err(e) => {
-                        return build_acal_fail_closed_report(
-                            acal,
-                            criteria_tau,
-                            format!("fail-closed: derive_baseline failed: {e}"),
+                        return (
+                            build_acal_fail_closed_report(
+                                acal,
+                                criteria_tau,
+                                format!("fail-closed: derive_baseline failed: {e}"),
+                            ),
+                            recorder.into_records(),
                         );
                     }
                 };
@@ -2297,74 +2343,70 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             for seed_idx in 0..config.seed_count {
                 let (seed, perturbed_noise, salience_bps) =
                     config.deterministic_perturbation(seed_idx);
-                let warmup_plan = acal_sample_plan(seed);
-                let probe_plan = acal_sample_plan(seed.wrapping_add(100));
+                let (seed_result, _) =
+                    recorder.record_seed(seed, || -> Result<(f64, f64), String> {
+                        let warmup_plan = acal_sample_plan(seed);
+                        let probe_plan = acal_sample_plan(seed.wrapping_add(100));
 
-                let mut coupled_gate = MetacognitiveGate::default();
-                let mut lesioned_gate = MetacognitiveGate::default();
-                if let Err(reason) = warmup_broadcast_or_err(
-                    &warmup_plan,
-                    &mut coupled_gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                    "coupled",
-                ) {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
-                }
-                if let Err(reason) = warmup_broadcast_or_err(
-                    &warmup_plan,
-                    &mut lesioned_gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                    "lesioned",
-                ) {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
-                }
+                        let mut coupled_gate = MetacognitiveGate::default();
+                        let mut lesioned_gate = MetacognitiveGate::default();
+                        warmup_broadcast_or_err(
+                            &warmup_plan,
+                            &mut coupled_gate,
+                            config.salience_bps,
+                            config.nominal_noise,
+                            "coupled",
+                        )?;
+                        warmup_broadcast_or_err(
+                            &warmup_plan,
+                            &mut lesioned_gate,
+                            config.salience_bps,
+                            config.nominal_noise,
+                            "lesioned",
+                        )?;
 
-                let lesion = lesioned_gate.lesion_metacognition();
-                if !lesion.applied || !lesion.previous_active || lesion.active_now {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_metacognition was no-op".into(),
-                    );
-                }
+                        let lesion = lesioned_gate.lesion_metacognition();
+                        if !lesion.applied || !lesion.previous_active || lesion.active_now {
+                            return Err("fail-closed: lesion_metacognition was no-op".into());
+                        }
 
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut coupled_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast returned None".into(),
-                    );
-                };
-                let Some(m_l) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut lesioned_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesioned broadcast returned None".into(),
-                    );
-                };
-                if m_l.calibrated_confidence_bps.is_some() || !m_l.exceeds_noise_threshold {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_metacognition failed to amplify noise above threshold"
-                            .into(),
-                    );
-                }
+                        let Some(m_c) = broadcast_plan_to_metacognition(
+                            &probe_plan,
+                            &mut coupled_gate,
+                            salience_bps,
+                            perturbed_noise,
+                        ) else {
+                            return Err("fail-closed: coupled broadcast returned None".into());
+                        };
+                        let Some(m_l) = broadcast_plan_to_metacognition(
+                            &probe_plan,
+                            &mut lesioned_gate,
+                            salience_bps,
+                            perturbed_noise,
+                        ) else {
+                            return Err("fail-closed: lesioned broadcast returned None".into());
+                        };
+                        if m_l.calibrated_confidence_bps.is_some() || !m_l.exceeds_noise_threshold {
+                            return Err(
+                                "fail-closed: lesion_metacognition failed to amplify noise above threshold"
+                                    .into(),
+                            );
+                        }
 
-                coupled_samples.push(m_c.effective_noise);
-                lesioned_samples.push(m_l.effective_noise);
+                        Ok((m_c.effective_noise, m_l.effective_noise))
+                    });
+                match seed_result {
+                    Ok((c_noise, l_noise)) => {
+                        coupled_samples.push(c_noise);
+                        lesioned_samples.push(l_noise);
+                    }
+                    Err(reason) => {
+                        return (
+                            build_acal_fail_closed_report(acal, criteria_tau, reason),
+                            recorder.into_records(),
+                        );
+                    }
+                }
             }
 
             let consumer_report = match NoiseThresholdBaselineReport::from_paired_samples(
@@ -2374,10 +2416,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        format!("fail-closed: paired sample falsification triggered: {e}"),
+                    return (
+                        build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            format!("fail-closed: paired sample falsification triggered: {e}"),
+                        ),
+                        recorder.into_records(),
                     );
                 }
             };
@@ -2432,68 +2477,70 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             for seed_idx in 0..config.seed_count {
                 let (seed, perturbed_noise, salience_bps) =
                     config.deterministic_perturbation(seed_idx);
-                let probe_plan = acal_sample_plan(seed);
+                let (seed_result, _) = recorder.record_seed(seed, || -> Result<f64, String> {
+                    let probe_plan = acal_sample_plan(seed);
 
-                let mut coupled_gate = MetacognitiveGate::default();
-                let mut lesioned_gate = MetacognitiveGate::default();
-                let lesion = lesioned_gate.lesion_broadcast();
-                if !lesion.applied || !lesion.previous_active || lesion.active_now {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_broadcast was no-op".into(),
+                    let mut coupled_gate = MetacognitiveGate::default();
+                    let mut lesioned_gate = MetacognitiveGate::default();
+                    let lesion = lesioned_gate.lesion_broadcast();
+                    if !lesion.applied || !lesion.previous_active || lesion.active_now {
+                        return Err("fail-closed: lesion_broadcast was no-op".into());
+                    }
+
+                    let Some(m_c) = broadcast_plan_to_metacognition(
+                        &probe_plan,
+                        &mut coupled_gate,
+                        salience_bps,
+                        perturbed_noise,
+                    ) else {
+                        return Err("fail-closed: coupled broadcast returned None".into());
+                    };
+                    let m_l = broadcast_plan_to_metacognition(
+                        &probe_plan,
+                        &mut lesioned_gate,
+                        salience_bps,
+                        perturbed_noise,
                     );
+                    let st_l = lesioned_gate.attended_status();
+                    if m_l.is_some()
+                        || st_l.broadcast_active
+                        || st_l.monitored_events != 0
+                        || st_l.access_markers_emitted != 0
+                    {
+                        return Err("fail-closed: lesion_broadcast did not isolate monitor".into());
+                    }
+
+                    let Some(conf_bps) = m_c.calibrated_confidence_bps else {
+                        return Err(
+                            "fail-closed: coupled broadcast lacked calibrated confidence".into(),
+                        );
+                    };
+                    Ok(f64::from(conf_bps) / 10_000.0)
+                });
+                match seed_result {
+                    Ok(conf) => {
+                        coupled_conf.push(conf);
+                        lesioned_conf.push(0.0);
+                    }
+                    Err(reason) => {
+                        return (
+                            build_acal_fail_closed_report(acal, criteria_tau, reason),
+                            recorder.into_records(),
+                        );
+                    }
                 }
-
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut coupled_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast returned None".into(),
-                    );
-                };
-                let m_l = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut lesioned_gate,
-                    salience_bps,
-                    perturbed_noise,
-                );
-                let st_l = lesioned_gate.attended_status();
-                if m_l.is_some()
-                    || st_l.broadcast_active
-                    || st_l.monitored_events != 0
-                    || st_l.access_markers_emitted != 0
-                {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_broadcast did not isolate monitor".into(),
-                    );
-                }
-
-                let Some(conf_bps) = m_c.calibrated_confidence_bps else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast lacked calibrated confidence".into(),
-                    );
-                };
-                coupled_conf.push(f64::from(conf_bps) / 10_000.0);
-                lesioned_conf.push(0.0);
             }
 
             let Some((mean_c, mean_l, t_stat, welch_df, p_upper)) =
                 acal_welch_drop_stats(&coupled_conf, &lesioned_conf)
             else {
-                return build_acal_fail_closed_report(
-                    acal,
-                    criteria_tau,
-                    "fail-closed: Welch t-test degenerate for lesion_broadcast".into(),
+                return (
+                    build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: Welch t-test degenerate for lesion_broadcast".into(),
+                    ),
+                    recorder.into_records(),
                 );
             };
             let fail_closed_triggered = p_upper >= 0.05 || !cal.baseline_comparison.parity_passed;
@@ -2538,10 +2585,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             config.initial_seed = acal.initial_seed;
             config.steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
             if let Err(e) = config.validate() {
-                return build_acal_fail_closed_report(
-                    acal,
-                    criteria_tau,
-                    format!("fail-closed: invalid AST config: {e}"),
+                return (
+                    build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        format!("fail-closed: invalid AST config: {e}"),
+                    ),
+                    recorder.into_records(),
                 );
             }
 
@@ -2549,28 +2599,38 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for seed_idx in 0..config.seed_count {
                 let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut g_c = MetacognitiveGate::default();
-                let mut g_l = MetacognitiveGate::default();
-                let m_c = match run_acal_ast_episode(
+                let (seed_result, _) = recorder.record_seed(
                     seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut g_c,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::LesionAttentionSchema,
-                    &mut g_l,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+                    || -> Result<(SeedDissociationMetrics, SeedDissociationMetrics), String> {
+                        let mut g_c = MetacognitiveGate::default();
+                        let mut g_l = MetacognitiveGate::default();
+                        let m_c = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::None,
+                            &mut g_c,
+                        )?;
+                        let m_l = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::LesionAttentionSchema,
+                            &mut g_l,
+                        )?;
+                        Ok((m_c, m_l))
+                    },
+                );
+                match seed_result {
+                    Ok((m_c, m_l)) => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    Err(e) => {
+                        return (
+                            build_acal_fail_closed_report(acal, criteria_tau, e),
+                            recorder.into_records(),
+                        );
+                    }
+                }
             }
 
             let report = match AstDissociationReport::from_paired_seed_metrics(
@@ -2580,10 +2640,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        format!("fail-closed: AST dissociation failed: {e}"),
+                    return (
+                        build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            format!("fail-closed: AST dissociation failed: {e}"),
+                        ),
+                        recorder.into_records(),
                     );
                 }
             };
@@ -2644,10 +2707,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             config.initial_seed = acal.initial_seed;
             config.steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
             if let Err(e) = config.validate() {
-                return build_acal_fail_closed_report(
-                    acal,
-                    criteria_tau,
-                    format!("fail-closed: invalid AST config: {e}"),
+                return (
+                    build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        format!("fail-closed: invalid AST config: {e}"),
+                    ),
+                    recorder.into_records(),
                 );
             }
 
@@ -2655,28 +2721,38 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for seed_idx in 0..config.seed_count {
                 let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut g_c = MetacognitiveGate::default();
-                let mut g_l = MetacognitiveGate::default();
-                let m_c = match run_acal_ast_episode(
+                let (seed_result, _) = recorder.record_seed(
                     seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut g_c,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::LesionProcessSelfModel,
-                    &mut g_l,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+                    || -> Result<(SeedDissociationMetrics, SeedDissociationMetrics), String> {
+                        let mut g_c = MetacognitiveGate::default();
+                        let mut g_l = MetacognitiveGate::default();
+                        let m_c = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::None,
+                            &mut g_c,
+                        )?;
+                        let m_l = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::LesionProcessSelfModel,
+                            &mut g_l,
+                        )?;
+                        Ok((m_c, m_l))
+                    },
+                );
+                match seed_result {
+                    Ok((m_c, m_l)) => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    Err(e) => {
+                        return (
+                            build_acal_fail_closed_report(acal, criteria_tau, e),
+                            recorder.into_records(),
+                        );
+                    }
+                }
             }
 
             let fo_c: f64 = coupled
@@ -2713,10 +2789,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             let Some((mean_c, mean_l, t_stat, welch_df, p_upper)) =
                 acal_welch_drop_stats(&cal_c, &cal_l)
             else {
-                return build_acal_fail_closed_report(
-                    acal,
-                    criteria_tau,
-                    "fail-closed: Welch t-test degenerate for lesion_process_self_model".into(),
+                return (
+                    build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: Welch t-test degenerate for lesion_process_self_model".into(),
+                    ),
+                    recorder.into_records(),
                 );
             };
 
@@ -2773,54 +2852,57 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             for seed_idx in 0..config.seed_count {
                 let (seed, perturbed_noise, salience_bps) =
                     config.deterministic_perturbation(seed_idx);
-                let probe_plan = acal_sample_plan(seed);
-                let mut mon_c = DecoupledNoOpAcalMonitor::default();
-                let mut mon_l = DecoupledNoOpAcalMonitor::default();
-                let lesion = mon_l.lesion_metacognition();
-                if lesion.applied {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
-                            .into(),
-                    );
+                let (seed_result, _) =
+                    recorder.record_seed(seed, || -> Result<(f64, f64), (String, bool)> {
+                        let probe_plan = acal_sample_plan(seed);
+                        let mut mon_c = DecoupledNoOpAcalMonitor::default();
+                        let mut mon_l = DecoupledNoOpAcalMonitor::default();
+                        let lesion = mon_l.lesion_metacognition();
+                        if lesion.applied {
+                            return Err((
+                                "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
+                                    .into(),
+                                false,
+                            ));
+                        }
+                        if !lesion.active_now {
+                            return Err((
+                                "fail-closed: lesion_metacognition was no-op (applied=false, active_now=false)"
+                                    .into(),
+                                true,
+                            ));
+                        }
+                        let Some(m_c) = broadcast_plan_to_metacognition(
+                            &probe_plan,
+                            &mut mon_c,
+                            salience_bps,
+                            perturbed_noise,
+                        ) else {
+                            return Err(("fail-closed: noop monitor returned None".into(), false));
+                        };
+                        let Some(m_l) = broadcast_plan_to_metacognition(
+                            &probe_plan,
+                            &mut mon_l,
+                            salience_bps,
+                            perturbed_noise,
+                        ) else {
+                            return Err(("fail-closed: noop monitor returned None".into(), false));
+                        };
+                        Ok((m_c.effective_noise, m_l.effective_noise))
+                    });
+                match seed_result {
+                    Ok((c_noise, l_noise)) => {
+                        noop_coupled.push(c_noise);
+                        noop_lesioned.push(l_noise);
+                    }
+                    Err((reason, attach_baseline_cmp)) => {
+                        let mut report = build_acal_fail_closed_report(acal, criteria_tau, reason);
+                        if attach_baseline_cmp {
+                            report.baseline_comparison = Some(cal.baseline_comparison);
+                        }
+                        return (report, recorder.into_records());
+                    }
                 }
-                if !lesion.active_now {
-                    let mut report = build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_metacognition was no-op (applied=false, active_now=false)"
-                            .into(),
-                    );
-                    report.baseline_comparison = Some(cal.baseline_comparison);
-                    return report;
-                }
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut mon_c,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop monitor returned None".into(),
-                    );
-                };
-                let Some(m_l) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut mon_l,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop monitor returned None".into(),
-                    );
-                };
-                noop_coupled.push(m_c.effective_noise);
-                noop_lesioned.push(m_l.effective_noise);
             }
 
             let eval = NoiseThresholdBaselineReport::from_paired_samples(
@@ -2874,37 +2956,41 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for seed_idx in 0..config.seed_count {
                 let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut m_c_model = DecoupledNoOpAcalAttentionSchema::default();
-                let mut m_l_model = DecoupledNoOpAcalAttentionSchema::default();
-                let Ok(m_c) = run_acal_ast_episode(
+                let (seed_result, _) = recorder.record_seed(
                     seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut m_c_model,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop AST episode error".into(),
-                    );
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::NoopNegativeControl,
-                    &mut m_l_model,
-                ) {
-                    Ok(metrics) => metrics,
-                    Err(err) => {
-                        return build_acal_fail_closed_report(
-                            acal,
-                            criteria_tau,
-                            format!("fail-closed: noop AST episode error: {err}"),
+                    || -> Result<(SeedDissociationMetrics, SeedDissociationMetrics), String> {
+                        let mut m_c_model = DecoupledNoOpAcalAttentionSchema::default();
+                        let mut m_l_model = DecoupledNoOpAcalAttentionSchema::default();
+                        let Ok(m_c) = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::None,
+                            &mut m_c_model,
+                        ) else {
+                            return Err("fail-closed: noop AST episode error".into());
+                        };
+                        let m_l = run_acal_ast_episode(
+                            seed,
+                            config.steps_per_seed,
+                            AcalLesionTarget::NoopNegativeControl,
+                            &mut m_l_model,
+                        )
+                        .map_err(|err| format!("fail-closed: noop AST episode error: {err}"))?;
+                        Ok((m_c, m_l))
+                    },
+                );
+                match seed_result {
+                    Ok((m_c, m_l)) => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    Err(reason) => {
+                        return (
+                            build_acal_fail_closed_report(acal, criteria_tau, reason),
+                            recorder.into_records(),
                         );
                     }
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+                }
             }
 
             let eval = AstDissociationReport::from_paired_seed_metrics(
@@ -2956,10 +3042,16 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 acal.protocol, acal.lesion_target
             ),
         ),
-    }
+    };
+
+    (report, recorder.into_records())
 }
 
-fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<(), String> {
+fn run_suite(
+    dataset_path: &PathBuf,
+    output_path: Option<&PathBuf>,
+    emit_compute_accounting: bool,
+) -> Result<(), String> {
     let file = File::open(dataset_path)
         .map_err(|e| format!("failed to open dataset {}: {e}", dataset_path.display()))?;
     let reader = BufReader::new(file);
@@ -2974,8 +3066,8 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
         }
         let case: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
-        let res = evaluate_suite_case(&case)?;
-        suite_version = res.suite_version.clone();
+        let res = evaluate_suite_case_with_accounting(&case)?;
+        suite_version = res.result.suite_version.clone();
         results.push(res);
     }
 
@@ -2983,7 +3075,7 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
         return Err("benchmark dataset is empty".into());
     }
 
-    results.sort_by(|a, b| a.case_id.cmp(&b.case_id));
+    results.sort_by(|a, b| a.result.case_id.cmp(&b.result.case_id));
 
     let mut lines = Vec::with_capacity(results.len() + 1);
     let mut preimage = Vec::new();
@@ -2995,7 +3087,8 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
     let mut calibrated_cases: u32 = 0;
     let mut insufficient_history_cases: u32 = 0;
 
-    for r in &results {
+    for evaluated in &results {
+        let r = &evaluated.result;
         total_score += u64::from(r.score_bps);
         if r.passed {
             total_passed += 1;
@@ -3028,22 +3121,29 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
         preimage.extend_from_slice(&r.output_digest.0);
         preimage.extend_from_slice(&r.worker_record_digest.0);
 
-        lines.push(
-            json!({
-                "record_type": "case",
-                "suite_version": r.suite_version,
-                "case_id": r.case_id,
-                "domain": r.domain,
-                "engine_id": r.engine_id,
-                "capability_tier": r.capability_tier,
-                "passed": r.passed,
-                "score_bps": r.score_bps,
-                "output_digest": r.output_digest.to_hex(),
-                "worker_record_digest": r.worker_record_digest.to_hex(),
-                "details": r.details,
-            })
-            .to_string(),
-        );
+        let mut record_json = json!({
+            "record_type": "case",
+            "suite_version": r.suite_version,
+            "case_id": r.case_id,
+            "domain": r.domain,
+            "engine_id": r.engine_id,
+            "capability_tier": r.capability_tier,
+            "passed": r.passed,
+            "score_bps": r.score_bps,
+            "output_digest": r.output_digest.to_hex(),
+            "worker_record_digest": r.worker_record_digest.to_hex(),
+            "details": r.details,
+        });
+        if emit_compute_accounting && !evaluated.seed_compute_accounting.is_empty() {
+            if let Some(obj) = record_json.as_object_mut() {
+                obj.insert(
+                    "seed_compute_accounting".to_owned(),
+                    serde_json::to_value(&evaluated.seed_compute_accounting)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+        }
+        lines.push(record_json.to_string());
     }
 
     let total_cases = results.len() as u32;
@@ -3138,13 +3238,23 @@ fn main() {
     }
 
     let mut suite_mode = false;
+    let mut emit_compute_accounting = false;
     let mut dataset: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--suite" | "--benchmark" => {
+            "--suite" => {
                 suite_mode = true;
+                i += 1;
+            }
+            "--benchmark" => {
+                suite_mode = true;
+                emit_compute_accounting = true;
+                i += 1;
+            }
+            "--compute-accounting" => {
+                emit_compute_accounting = true;
                 i += 1;
             }
             "--dataset" => {
@@ -3177,7 +3287,7 @@ fn main() {
 
     let dataset_path =
         dataset.unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
-    if let Err(err) = run_suite(&dataset_path, output.as_ref()) {
+    if let Err(err) = run_suite(&dataset_path, output.as_ref(), emit_compute_accounting) {
         eprintln!("FAIL {err}");
         std::process::exit(1);
     }
@@ -3212,7 +3322,7 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
-        let gwt_report = evaluate_acal_ablation_case(&gwt_noop_case);
+        let (gwt_report, _) = evaluate_acal_ablation_case(&gwt_noop_case);
         assert!(gwt_report.fail_closed_triggered);
         assert!(!gwt_report.passed);
         assert!(
@@ -3238,7 +3348,7 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
-        let ast_report = evaluate_acal_ablation_case(&ast_noop_case);
+        let (ast_report, _) = evaluate_acal_ablation_case(&ast_noop_case);
         assert!(ast_report.fail_closed_triggered);
         assert!(!ast_report.passed);
         assert!(

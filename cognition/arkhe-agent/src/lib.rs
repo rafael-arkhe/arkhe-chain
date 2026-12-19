@@ -142,14 +142,41 @@ impl ComputeCostRecorder {
     where
         F: FnOnce() -> T,
     {
+        let started_at = std::time::Instant::now();
+        let cpu_ticks_before = read_proc_self_cpu_ticks();
+
         let output = f();
+
+        let wall_time_ms = duration_to_ceil_ms(started_at.elapsed());
+        let cpu_ticks_after = read_proc_self_cpu_ticks();
+        let observed_rss_kib = read_proc_self_peak_rss_kib();
+
+        let (cpu_time_ms, peak_rss_kib, telemetry_available) =
+            match (cpu_ticks_before, cpu_ticks_after, observed_rss_kib) {
+                (Some(before), Some(after), Some(rss_kib)) => {
+                    let delta_ticks = after.saturating_sub(before);
+                    let cpu_ms = delta_ticks.saturating_mul(1_000) / LINUX_PROC_USER_HZ;
+                    let monotonic_rss = rss_kib.max(self.last_peak_rss_kib);
+                    self.last_peak_rss_kib = monotonic_rss;
+                    (cpu_ms, monotonic_rss, true)
+                }
+                _ => (0, self.last_peak_rss_kib, false),
+            };
+
+        let budget_status = Self::evaluate_budget_status(
+            &self.limits,
+            wall_time_ms,
+            cpu_time_ms,
+            peak_rss_kib,
+            telemetry_available,
+        );
         let entry = SeedComputeAccounting {
             schema_version: SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION.to_owned(),
             seed,
-            wall_time_ms: 0,
-            cpu_time_ms: 0,
-            peak_rss_kib: self.last_peak_rss_kib,
-            budget_status: Self::evaluate_budget_status(&self.limits, 0, 0, 0, false),
+            wall_time_ms,
+            cpu_time_ms,
+            peak_rss_kib,
+            budget_status,
         };
         self.records.push(entry.clone());
         (output, entry)
@@ -166,6 +193,67 @@ impl ComputeCostRecorder {
     pub fn into_records(self) -> Vec<SeedComputeAccounting> {
         self.records
     }
+}
+
+/// Frequência padrão `USER_HZ` do kernel Linux para campos `utime`/`stime` de `/proc/self/stat`.
+const LINUX_PROC_USER_HZ: u64 = 100;
+
+fn duration_to_ceil_ms(duration: std::time::Duration) -> u64 {
+    let nanos = duration.as_nanos();
+    if nanos == 0 {
+        return 0;
+    }
+    let ms = nanos.div_ceil(1_000_000);
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+/// Extrai `utime + stime` (em clock ticks) do conteúdo de `/proc/self/stat`.
+///
+/// Usa a última ocorrência de `')'` para tolerar nomes de processo (`comm`)
+/// contendo espaços ou parênteses sem recorrer a `unsafe`.
+#[must_use]
+pub fn parse_proc_stat_cpu_ticks(stat_content: &str) -> Option<u64> {
+    let after_comm = stat_content.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_ascii_whitespace();
+    // Após `)` em /proc/self/stat (proc(5)):
+    // índice 0 = state (campo 3), ..., índice 11 = utime (campo 14), índice 12 = stime (campo 15).
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Extrai `VmHWM` (pico de memória residente em KiB) do conteúdo de `/proc/self/status`.
+#[must_use]
+pub fn parse_proc_status_vm_hwm_kib(status_content: &str) -> Option<u64> {
+    for line in status_content.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let value_token = rest.split_ascii_whitespace().next()?;
+            return value_token.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_self_cpu_ticks() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat_cpu_ticks(&content)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_self_cpu_ticks() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_self_peak_rss_kib() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_vm_hwm_kib(&content)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_self_peak_rss_kib() -> Option<u64> {
+    None
 }
 
 /// Protocolo ACAL avaliado em um caso do domínio `acal_ablation`.
@@ -582,3 +670,77 @@ pub fn plan_with_verifier<V: arkhe_cognition_sdk::invariant::AgiInvariantVerifie
     Ok((plan, record))
 }
 pub mod license_pco;
+
+#[cfg(test)]
+mod compute_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parentheses_in_comm() {
+        let sample = "4242 (arkhe (eval worker)) R 1 2 3 0 -1 4194304 10 0 20 0 125 37 0 0 20 0";
+        assert_eq!(parse_proc_stat_cpu_ticks(sample), Some(162));
+        assert_eq!(parse_proc_stat_cpu_ticks("malformed"), None);
+    }
+
+    #[test]
+    fn parses_proc_status_vm_hwm_kib() {
+        let sample = "Name:\tarkhe-eval-worker\nVmPeak:\t   65536 kB\nVmHWM:\t   14820 kB\nVmRSS:\t   12000 kB\n";
+        assert_eq!(parse_proc_status_vm_hwm_kib(sample), Some(14_820));
+        assert_eq!(parse_proc_status_vm_hwm_kib("Name:\tno-hwm\n"), None);
+    }
+
+    #[test]
+    fn evaluates_budget_status_deterministically() {
+        let limits = ComputeBudgetLimits {
+            max_wall_time_ms: Some(100),
+            max_cpu_time_ms: Some(50),
+            max_peak_rss_kib: Some(64_000),
+        };
+        assert_eq!(
+            ComputeCostRecorder::evaluate_budget_status(&limits, 25, 10, 32_000, true),
+            ComputeBudgetStatus::WithinBudget
+        );
+        assert_eq!(
+            ComputeCostRecorder::evaluate_budget_status(&limits, 101, 10, 32_000, true),
+            ComputeBudgetStatus::TimeBudgetExceeded
+        );
+        assert_eq!(
+            ComputeCostRecorder::evaluate_budget_status(&limits, 25, 51, 32_000, true),
+            ComputeBudgetStatus::TimeBudgetExceeded
+        );
+        assert_eq!(
+            ComputeCostRecorder::evaluate_budget_status(&limits, 25, 10, 64_001, true),
+            ComputeBudgetStatus::MemoryBudgetExceeded
+        );
+        assert_eq!(
+            ComputeCostRecorder::evaluate_budget_status(&limits, 25, 10, 0, false),
+            ComputeBudgetStatus::TelemetryUnavailable
+        );
+    }
+
+    #[test]
+    fn records_seed_and_preserves_versioned_json_roundtrip() {
+        let mut recorder = ComputeCostRecorder::new();
+        let (val, entry) = recorder.record_seed(7, || {
+            let mut acc = 0u64;
+            for i in 0..1_000u64 {
+                acc = acc.wrapping_add(i);
+            }
+            acc
+        });
+        assert_eq!(val, 499_500);
+        assert_eq!(entry.schema_version, SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION);
+        assert_eq!(entry.seed, 7);
+        assert!(entry.wall_time_ms > 0);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(entry.peak_rss_kib > 0);
+            assert_eq!(entry.budget_status, ComputeBudgetStatus::WithinBudget);
+        }
+
+        let serialized = serde_json::to_string(&entry).expect("serialize SeedComputeAccounting");
+        let parsed: SeedComputeAccounting =
+            serde_json::from_str(&serialized).expect("deserialize SeedComputeAccounting");
+        assert_eq!(parsed, entry);
+    }
+}
