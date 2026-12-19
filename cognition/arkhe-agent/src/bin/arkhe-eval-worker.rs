@@ -1678,6 +1678,29 @@ impl AttentionSchemaSelfModel for DecoupledNoOpAcalAttentionSchema {
     }
 }
 
+fn validate_lesion_report(report: &LesionReport, lesion_name: &str) -> Result<(), String> {
+    if !report.applied || !report.previous_active || report.active_now {
+        return Err(format!(
+            "fail-closed: {lesion_name} was no-op or did not disable subsystem (applied={}, previous_active={}, active_now={})",
+            report.applied, report.previous_active, report.active_now
+        ));
+    }
+    Ok(())
+}
+
+fn validate_attention_lesion_report(
+    report: &AttentionLesionReport,
+    lesion_name: &str,
+) -> Result<(), String> {
+    if !report.applied || !report.previous_active || report.active_now {
+        return Err(format!(
+            "fail-closed: {lesion_name} was no-op or did not disable subsystem (applied={}, previous_active={}, active_now={})",
+            report.applied, report.previous_active, report.active_now
+        ));
+    }
+    Ok(())
+}
+
 fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
     seed: u64,
     steps_per_seed: usize,
@@ -1698,20 +1721,11 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
                 AcalLesionTarget::None => {}
                 AcalLesionTarget::LesionAttentionSchema => {
                     let report = model.lesion_attention_schema();
-                    if !report.applied || !report.previous_active || report.active_now {
-                        return Err(
-                            "lesion_attention_schema was no-op or did not disable schema".into(),
-                        );
-                    }
+                    validate_attention_lesion_report(&report, "lesion_attention_schema")?;
                 }
                 AcalLesionTarget::LesionProcessSelfModel => {
                     let report = model.lesion_process_self_model();
-                    if !report.applied || !report.previous_active || report.active_now {
-                        return Err(
-                            "lesion_process_self_model was no-op or did not disable self-model"
-                                .into(),
-                        );
-                    }
+                    validate_attention_lesion_report(&report, "lesion_process_self_model")?;
                 }
                 AcalLesionTarget::NoopNegativeControl => {
                     let report = model.lesion_attention_schema();
@@ -1893,25 +1907,36 @@ fn evaluate_acal_calibration_and_recovery(
         match (acal.protocol, acal.lesion_target) {
             (AcalProtocolKind::GwtHot, AcalLesionTarget::None)
             | (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionMetacognition) => {
-                let _ = gwt_baseline.lesion_metacognition();
+                let report = gwt_baseline.lesion_metacognition();
+                validate_lesion_report(&report, "lesion_metacognition")?;
             }
             (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionBroadcast) => {
-                let _ = gwt_baseline.lesion_broadcast();
+                let report = gwt_baseline.lesion_broadcast();
+                validate_lesion_report(&report, "lesion_broadcast")?;
             }
             (AcalProtocolKind::GwtHot, AcalLesionTarget::NoopNegativeControl) => {
-                let _ = noop_baseline.lesion_metacognition();
+                let report = noop_baseline.lesion_metacognition();
+                validate_lesion_report(&report, "lesion_metacognition")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::None)
             | (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionAttentionSchema) => {
-                let _ = ast_baseline.lesion_attention_schema();
+                let report = ast_baseline.lesion_attention_schema();
+                validate_attention_lesion_report(&report, "lesion_attention_schema")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionProcessSelfModel) => {
-                let _ = ast_baseline.lesion_process_self_model();
+                let report = ast_baseline.lesion_process_self_model();
+                validate_attention_lesion_report(&report, "lesion_process_self_model")?;
             }
             (AcalProtocolKind::AttentionSchema, AcalLesionTarget::NoopNegativeControl) => {
-                let _ = ast_noop_baseline.lesion_attention_schema();
+                let report = ast_noop_baseline.lesion_attention_schema();
+                validate_attention_lesion_report(&report, "lesion_attention_schema")?;
             }
-            _ => {}
+            (protocol, target) => {
+                return Err(format!(
+                    "fail-closed: unsupported ACAL calibration protocol/lesion_target combination: {:?}/{:?}",
+                    protocol, target
+                ));
+            }
         }
 
         let mut prev_focus_c: Option<Digest32> = None;
@@ -2366,9 +2391,7 @@ fn evaluate_acal_ablation_case(
                         )?;
 
                         let lesion = lesioned_gate.lesion_metacognition();
-                        if !lesion.applied || !lesion.previous_active || lesion.active_now {
-                            return Err("fail-closed: lesion_metacognition was no-op".into());
-                        }
+                        validate_lesion_report(&lesion, "lesion_metacognition")?;
 
                         let Some(m_c) = broadcast_plan_to_metacognition(
                             &probe_plan,
@@ -2483,9 +2506,7 @@ fn evaluate_acal_ablation_case(
                     let mut coupled_gate = MetacognitiveGate::default();
                     let mut lesioned_gate = MetacognitiveGate::default();
                     let lesion = lesioned_gate.lesion_broadcast();
-                    if !lesion.applied || !lesion.previous_active || lesion.active_now {
-                        return Err("fail-closed: lesion_broadcast was no-op".into());
-                    }
+                    validate_lesion_report(&lesion, "lesion_broadcast")?;
 
                     let Some(m_c) = broadcast_plan_to_metacognition(
                         &probe_plan,
@@ -3322,6 +3343,13 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
+        let gwt_cal_err = evaluate_acal_calibration_and_recovery(&gwt_noop_case)
+            .err()
+            .expect("noop GWT+HOT lesion in calibration/recovery must fail closed");
+        assert!(
+            gwt_cal_err.contains("lesion_metacognition"),
+            "unexpected GWT+HOT calibration noop error: {gwt_cal_err}"
+        );
         let (gwt_report, _) = evaluate_acal_ablation_case(&gwt_noop_case);
         assert!(gwt_report.fail_closed_triggered);
         assert!(!gwt_report.passed);
@@ -3348,6 +3376,13 @@ mod tests {
             expect_fail_closed: false,
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         };
+        let ast_cal_err = evaluate_acal_calibration_and_recovery(&ast_noop_case)
+            .err()
+            .expect("noop AST lesion in calibration/recovery must fail closed");
+        assert!(
+            ast_cal_err.contains("lesion_attention_schema"),
+            "unexpected AST calibration noop error: {ast_cal_err}"
+        );
         let (ast_report, _) = evaluate_acal_ablation_case(&ast_noop_case);
         assert!(ast_report.fail_closed_triggered);
         assert!(!ast_report.passed);
@@ -3378,5 +3413,65 @@ mod tests {
             warmup_err.contains("warmup broadcast returned None"),
             "unexpected warmup error: {warmup_err}"
         );
+    }
+
+    #[test]
+    fn validate_lesion_report_contracts_fail_closed_on_unconfirmed_lesion() {
+        let valid_gwt = LesionReport {
+            applied: true,
+            previous_active: true,
+            active_now: false,
+            effective_noise_after: 0.4,
+            monitored_events: 1,
+        };
+        assert!(validate_lesion_report(&valid_gwt, "lesion_metacognition").is_ok());
+
+        for invalid in [
+            LesionReport {
+                applied: false,
+                ..valid_gwt.clone()
+            },
+            LesionReport {
+                previous_active: false,
+                ..valid_gwt.clone()
+            },
+            LesionReport {
+                active_now: true,
+                ..valid_gwt
+            },
+        ] {
+            let err = validate_lesion_report(&invalid, "lesion_metacognition")
+                .expect_err("unconfirmed LesionReport must fail closed");
+            assert!(err.contains("lesion_metacognition"));
+        }
+
+        let valid_ast = AttentionLesionReport {
+            target: AttentionLesionTarget::AttentionSchema,
+            applied: true,
+            previous_active: true,
+            active_now: false,
+            updates_processed: 1,
+            transitions_tracked_before_lesion: 1,
+        };
+        assert!(validate_attention_lesion_report(&valid_ast, "lesion_attention_schema").is_ok());
+
+        for invalid in [
+            AttentionLesionReport {
+                applied: false,
+                ..valid_ast.clone()
+            },
+            AttentionLesionReport {
+                previous_active: false,
+                ..valid_ast.clone()
+            },
+            AttentionLesionReport {
+                active_now: true,
+                ..valid_ast
+            },
+        ] {
+            let err = validate_attention_lesion_report(&invalid, "lesion_attention_schema")
+                .expect_err("unconfirmed AttentionLesionReport must fail closed");
+            assert!(err.contains("lesion_attention_schema"));
+        }
     }
 }
