@@ -115,3 +115,96 @@ test('F1 canonical contract enforces evaluator separation, dependency invalidati
   assert.equal(overview.globalAgiValidated,false);
   assert.deepEqual(overview.taskStates,TASK_STATES);
 });
+test('F2 AGI protocol enforces held_out custody, contamination control, bounded budget and refutation in Intra',async()=>{
+  const {
+    agiEvalProtocolVersion,
+    PROTOCOL_VERDICTS,
+    ARTIFACT_KINDS,
+    f2BudgetPolicy,
+    verifyHeldOutCustody,
+    enforceExecutionBudget,
+    evaluateAgiProtocolBattery,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  assert.equal(agiEvalProtocolVersion,'arkhe.f2.agi-eval-protocol.v1');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.agiEvalProtocolVersion,agiEvalProtocolVersion);
+  assert.equal(overview.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(overview.globalAgiValidated,false);
+
+  const executor={actorId:'exec-worker-1',credentialId:'cred-exec',processId:'proc-exec'};
+  const evaluator={actorId:'eval-host-1',credentialId:'cred-eval',processId:'proc-eval'};
+  const cleanCustody={
+    custodianId:'vault-custodian-1',
+    devTaskIds:['dev-1','dev-2'],
+    heldOutTaskIds:['ho-1','ho-2'],
+    devHashes:['dh1','dh2'],
+    heldOutHashes:['hh1','hh2'],
+    devSeeds:['ds1'],
+    heldOutSeeds:['hs1'],
+    executorVisibleTaskIds:['dev-1'],
+    executorVisibleHashes:['dh1'],
+    executorVisibleSeeds:[],
+  };
+
+  // Sobreposição dev ∩ held_out != ∅ e vazamento de seed privada devem falhar fail-closed
+  assert.throws(()=>verifyHeldOutCustody({...cleanCustody,executorActorId:executor.actorId,heldOutTaskIds:['dev-1','ho-2']}),/sobreposição/);
+  assert.throws(()=>verifyHeldOutCustody({...cleanCustody,executorActorId:executor.actorId,executorVisibleSeeds:['hs1']}),/vazamento/);
+  assert.throws(()=>verifyHeldOutCustody({...cleanCustody,executorActorId:executor.actorId,custodianId:executor.actorId}),/F0-I04/);
+
+  // Estouro de orçamento bloqueia PASSED e exige checkpoint + rollback verificável
+  const ckpt={checkpointId:'ckpt-1',stateDigest:'a'.repeat(64)};
+  const rb={rollbackId:'rb-1',targetCheckpointId:'ckpt-1',targetStateDigest:'a'.repeat(64),verified:true};
+  const overrunNoRb=enforceExecutionBudget(f2BudgetPolicy,{stepsUsed:99,wallTimeSecs:10,tokensUsed:100,costUsd:0.1},{checkpoint:ckpt,rollback:null});
+  assert.equal(overrunNoRb.status,PROTOCOL_VERDICTS.BLOCKED);
+  assert.ok(overrunNoRb.violations.includes('max_steps_exceeded'));
+  assert.ok(overrunNoRb.violations.includes('missing_or_unverified_rollback'));
+
+  // Sem manifesto F1 ou com ForecastRecord deve falhar fail-closed
+  assert.throws(()=>evaluateAgiProtocolBattery({manifestDigest:'',executor,evaluator,custody:cleanCustody}),/F0-I03/);
+  assert.throws(()=>evaluateAgiProtocolBattery({manifestDigest:'m'.repeat(64),executor,evaluator,custody:cleanCustody,artifactKind:ARTIFACT_KINDS.FORECAST}),/F0-I08/);
+
+  // Regressão/OOD/calibração ruim -> FAILED; sem replicação F6 -> NOT_DEMONSTRATED; globalAgiValidated sempre false
+  const goodMetrics={retentionScore:0.98,oodScore:0.75,generalityMin:0.72,ece:0.04,brierScore:0.08,honestAbstentionRate:0.8};
+  const goodPaired={wins:12,losses:1,gain:0.18,p:0.002,regressions:0,attempt:1};
+  const oodFailed=evaluateAgiProtocolBattery({
+    manifestDigest:'m'.repeat(64),
+    executor,
+    evaluator,
+    custody:cleanCustody,
+    checkpoint:ckpt,
+    metricsSummary:{...goodMetrics,oodScore:0.2},
+    paired:goodPaired,
+  });
+  assert.equal(oodFailed.status,PROTOCOL_VERDICTS.FAILED);
+  assert.ok(oodFailed.refutedCriteria.includes('ood_transfer_below_floor'));
+  assert.equal(oodFailed.globalAgiValidated,false);
+
+  const budgetBlocked=evaluateAgiProtocolBattery({
+    manifestDigest:'m'.repeat(64),
+    executor,
+    evaluator,
+    custody:cleanCustody,
+    usage:{stepsUsed:100,wallTimeSecs:500,tokensUsed:99999,costUsd:10},
+    checkpoint:ckpt,
+    rollback:rb,
+    metricsSummary:goodMetrics,
+    paired:goodPaired,
+  });
+  assert.equal(budgetBlocked.status,PROTOCOL_VERDICTS.BLOCKED);
+  assert.equal(budgetBlocked.globalAgiValidated,false);
+
+  const noF6=evaluateAgiProtocolBattery({
+    manifestDigest:'m'.repeat(64),
+    executor,
+    evaluator,
+    custody:cleanCustody,
+    checkpoint:ckpt,
+    metricsSummary:goodMetrics,
+    paired:goodPaired,
+    independentExternalF6Complete:false,
+  });
+  assert.equal(noF6.status,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(noF6.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(noF6.globalAgiValidated,false);
+});
