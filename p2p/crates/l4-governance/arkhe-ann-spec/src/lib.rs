@@ -18,6 +18,27 @@ pub use rsi_evidence::{
 /// integer-only convergence metrics and bounds (AKG-CBOR-v1 / INV-ARKHE-01).
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
 
+/// Limite inferior padrão da faixa de precisão numérica (32 bits / IEEE-754 f32).
+pub const DEFAULT_MIN_PRECISION_BITS: u16 = 32;
+/// Limite superior padrão da faixa de precisão numérica (64 bits / IEEE-754 f64).
+pub const DEFAULT_MAX_PRECISION_BITS: u16 = 64;
+/// Limite padrão do número de condição (10^6, escalado por [`FIXED_POINT_SCALE`]).
+pub const DEFAULT_MAX_CONDITION_NUMBER_FP: u64 = 1_000_000 * FIXED_POINT_SCALE;
+/// Teto padrão de iterações dentro do regime numérico provado.
+pub const DEFAULT_MAX_ITERATIONS: u64 = 1_000_000;
+/// Precisão padrão atribuída a [`StepMetrics`] quando omitida (64 bits / IEEE-754 f64).
+pub const DEFAULT_STEP_PRECISION_BITS: u16 = 64;
+/// Número de condição padrão atribuído a [`StepMetrics`] quando omitido (1.0).
+pub const DEFAULT_STEP_CONDITION_NUMBER_FP: u64 = FIXED_POINT_SCALE;
+
+const fn default_step_precision_bits() -> u16 {
+    DEFAULT_STEP_PRECISION_BITS
+}
+
+const fn default_step_condition_number_fp() -> u64 {
+    DEFAULT_STEP_CONDITION_NUMBER_FP
+}
+
 const CHECKPOINT_DOMAIN: &str = "arkhe-ann-spec:checkpoint:v1";
 const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
 const I64_UPPER_BOUND_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
@@ -39,6 +60,147 @@ pub enum AnnSpecError {
     NonFiniteMetric,
     #[error("capacidade de histórico inválida ou contagem de raízes retidas excede o limite")]
     InvalidHistoryLimit,
+    #[error("HOLD: passo fora do envelope operacional numérico provado")]
+    NumericalEnvelopeHold,
+}
+
+/// Veredito tipado de avaliação do envelope operacional numérico.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvelopeStatus {
+    /// Passo dentro do regime numérico provado.
+    WithinEnvelope,
+    /// Passo fora do regime numérico provado; requer parada fail-closed (`HOLD`).
+    Hold,
+}
+
+impl EnvelopeStatus {
+    /// Retorna a representação textual canônica do veredito.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::WithinEnvelope => "WITHIN_ENVELOPE",
+            Self::Hold => "HOLD",
+        }
+    }
+
+    /// Indica se o veredito exige `HOLD` fail-closed.
+    pub const fn is_hold(&self) -> bool {
+        matches!(self, Self::Hold)
+    }
+
+    /// Indica se o passo permanece dentro do envelope numérico provado.
+    pub const fn is_within_envelope(&self) -> bool {
+        matches!(self, Self::WithinEnvelope)
+    }
+}
+
+/// Envelope operacional numérico determinístico em ponto fixo para passos RSI.
+///
+/// A ordem dos campos é estritamente lexicográfica para preservar serialização JSON
+/// determinística (`AKG-CBOR-v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumericalEnvelope {
+    /// Limite máximo do número de condição (escalado por [`FIXED_POINT_SCALE`]).
+    pub max_condition_number_fp: u64,
+    /// Teto máximo de iterações dentro do regime numérico provado.
+    pub max_iterations: u64,
+    /// Limite superior da faixa de precisão numérica (em bits).
+    pub max_precision_bits: u16,
+    /// Limite inferior da faixa de precisão numérica (em bits).
+    pub min_precision_bits: u16,
+}
+
+impl NumericalEnvelope {
+    /// Constrói e valida um [`NumericalEnvelope`] determinístico.
+    pub fn try_new(
+        min_precision_bits: u16,
+        max_precision_bits: u16,
+        max_condition_number_fp: u64,
+        max_iterations: u64,
+    ) -> Result<Self, AnnSpecError> {
+        let envelope = Self {
+            max_condition_number_fp,
+            max_iterations,
+            max_precision_bits,
+            min_precision_bits,
+        };
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
+    /// Valida a consistência interna dos limites do envelope numérico.
+    pub fn validate(&self) -> Result<(), AnnSpecError> {
+        if self.min_precision_bits == 0
+            || self.min_precision_bits > self.max_precision_bits
+            || self.max_condition_number_fp < FIXED_POINT_SCALE
+            || self.max_iterations == 0
+        {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        Ok(())
+    }
+
+    /// Garante que este envelope não afrouxa a política (`policy`) do nó.
+    pub fn validate_against_policy(&self, policy: &NumericalEnvelope) -> Result<(), AnnSpecError> {
+        self.validate()?;
+        policy.validate()?;
+        if self.min_precision_bits < policy.min_precision_bits
+            || self.max_precision_bits > policy.max_precision_bits
+            || self.max_condition_number_fp > policy.max_condition_number_fp
+            || self.max_iterations > policy.max_iterations
+        {
+            return Err(AnnSpecError::ConvergenceViolation);
+        }
+        Ok(())
+    }
+
+    /// Avalia se os parâmetros numéricos de um passo permanecem no regime provado.
+    pub fn evaluate_step(
+        &self,
+        precision_bits: u16,
+        condition_number_fp: u64,
+        iteration: u64,
+    ) -> EnvelopeStatus {
+        if self.validate().is_err() {
+            return EnvelopeStatus::Hold;
+        }
+        if precision_bits < self.min_precision_bits
+            || precision_bits > self.max_precision_bits
+            || condition_number_fp < FIXED_POINT_SCALE
+            || condition_number_fp > self.max_condition_number_fp
+            || iteration > self.max_iterations
+        {
+            return EnvelopeStatus::Hold;
+        }
+        EnvelopeStatus::WithinEnvelope
+    }
+
+    /// Avalia [`StepMetrics`] contra este envelope, opcionalmente sobrepondo o índice de iteração.
+    pub fn evaluate_metrics(
+        &self,
+        metrics: &StepMetrics,
+        iteration_override: Option<u64>,
+    ) -> EnvelopeStatus {
+        let effective_iteration = match iteration_override {
+            Some(iter) => metrics.iteration.max(iter),
+            None => metrics.iteration,
+        };
+        self.evaluate_step(
+            metrics.precision_bits,
+            metrics.condition_number_fp,
+            effective_iteration,
+        )
+    }
+}
+
+impl Default for NumericalEnvelope {
+    fn default() -> Self {
+        Self {
+            max_condition_number_fp: DEFAULT_MAX_CONDITION_NUMBER_FP,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            max_precision_bits: DEFAULT_MAX_PRECISION_BITS,
+            min_precision_bits: DEFAULT_MIN_PRECISION_BITS,
+        }
+    }
 }
 
 /// Deterministic fixed-point convergence bounds for per-step neural weight updates.
@@ -60,24 +222,65 @@ pub struct ConvergenceBounds {
     pub max_weight_norm_fp: u64,
     /// Minimum permissible entropy (scaled by [`FIXED_POINT_SCALE`]).
     pub min_entropy_fp: u64,
+    /// Envelope operacional numérico (precisão, número de condição e teto de iterações).
+    #[serde(default)]
+    pub numerical_envelope: NumericalEnvelope,
 }
 
 impl ConvergenceBounds {
-    /// Constructs validated fixed-point convergence bounds.
+    /// Constructs validated fixed-point convergence bounds with the default [`NumericalEnvelope`].
     pub fn try_new(
         max_weight_norm_fp: u64,
         max_loss_delta_fp: i64,
         min_entropy_fp: u64,
         max_entropy_fp: u64,
     ) -> Result<Self, AnnSpecError> {
+        Self::try_new_with_envelope(
+            max_weight_norm_fp,
+            max_loss_delta_fp,
+            min_entropy_fp,
+            max_entropy_fp,
+            NumericalEnvelope::default(),
+        )
+    }
+
+    /// Constrói limites de convergência compondo explicitamente um [`NumericalEnvelope`].
+    pub fn try_new_with_envelope(
+        max_weight_norm_fp: u64,
+        max_loss_delta_fp: i64,
+        min_entropy_fp: u64,
+        max_entropy_fp: u64,
+        numerical_envelope: NumericalEnvelope,
+    ) -> Result<Self, AnnSpecError> {
         let bounds = Self {
             max_entropy_fp,
             max_loss_delta_fp,
             max_weight_norm_fp,
             min_entropy_fp,
+            numerical_envelope,
         };
         bounds.validate()?;
         Ok(bounds)
+    }
+
+    /// Retorna uma cópia destes limites composta com o [`NumericalEnvelope`] informado.
+    pub fn with_numerical_envelope(
+        mut self,
+        numerical_envelope: NumericalEnvelope,
+    ) -> Result<Self, AnnSpecError> {
+        self.numerical_envelope = numerical_envelope;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Avalia o veredito de envelope operacional numérico (`WithinEnvelope` | `Hold`).
+    pub fn evaluate_envelope(
+        &self,
+        metrics: &StepMetrics,
+        iteration_override: Option<u64>,
+    ) -> EnvelopeStatus {
+        self.numerical_envelope
+            .evaluate_metrics(metrics, iteration_override)
     }
 
     /// Validates internal consistency of the convergence bounds.
@@ -148,6 +351,7 @@ impl Default for ConvergenceBounds {
             max_loss_delta_fp: 100_000, // +0.100000
             max_weight_norm_fp: 100 * FIXED_POINT_SCALE,
             min_entropy_fp: 0,
+            numerical_envelope: NumericalEnvelope::default(),
         }
     }
 }
@@ -161,6 +365,7 @@ impl ConvergenceBounds {
             max_loss_delta_fp: 100_000, // +0.100000
             min_entropy_fp: 0,
             max_entropy_fp: 100 * FIXED_POINT_SCALE,
+            numerical_envelope: NumericalEnvelope::default(),
         }
     }
 }
@@ -174,6 +379,15 @@ pub struct StepMetrics {
     pub loss_delta_fp: i64,
     /// Entropy scaled by [`FIXED_POINT_SCALE`].
     pub entropy_fp: u64,
+    /// Precisão numérica em bits observada no passo.
+    #[serde(default = "default_step_precision_bits")]
+    pub precision_bits: u16,
+    /// Número de condição observado no passo (escalado por [`FIXED_POINT_SCALE`]).
+    #[serde(default = "default_step_condition_number_fp")]
+    pub condition_number_fp: u64,
+    /// Índice de iteração do passo dentro do regime numérico.
+    #[serde(default)]
+    pub iteration: u64,
 }
 
 impl StepMetrics {
@@ -183,7 +397,23 @@ impl StepMetrics {
             weight_norm_fp,
             loss_delta_fp,
             entropy_fp,
+            precision_bits: DEFAULT_STEP_PRECISION_BITS,
+            condition_number_fp: DEFAULT_STEP_CONDITION_NUMBER_FP,
+            iteration: 0,
         }
+    }
+
+    /// Anexa telemetria de regime numérico (precisão, número de condição e iteração) ao passo.
+    pub const fn with_numerical_state(
+        mut self,
+        precision_bits: u16,
+        condition_number_fp: u64,
+        iteration: u64,
+    ) -> Self {
+        self.precision_bits = precision_bits;
+        self.condition_number_fp = condition_number_fp;
+        self.iteration = iteration;
+        self
     }
 
     /// Converts boundary `f64` observations into deterministic fixed-point integers.
@@ -196,11 +426,25 @@ impl StepMetrics {
         loss_delta: f64,
         entropy: f64,
     ) -> Result<Self, AnnSpecError> {
-        Ok(Self {
-            weight_norm_fp: f64_to_fixed_u64(weight_norm)?,
-            loss_delta_fp: f64_to_fixed_i64(loss_delta)?,
-            entropy_fp: f64_to_fixed_u64(entropy)?,
-        })
+        Ok(Self::new(
+            f64_to_fixed_u64(weight_norm)?,
+            f64_to_fixed_i64(loss_delta)?,
+            f64_to_fixed_u64(entropy)?,
+        ))
+    }
+
+    /// Converte observações `f64` e parâmetros do regime numérico para ponto fixo determinístico.
+    pub fn try_from_f64_with_numerical_state(
+        weight_norm: f64,
+        loss_delta: f64,
+        entropy: f64,
+        precision_bits: u16,
+        condition_number: f64,
+        iteration: u64,
+    ) -> Result<Self, AnnSpecError> {
+        let base = Self::try_from_f64(weight_norm, loss_delta, entropy)?;
+        let condition_number_fp = f64_to_fixed_u64(condition_number)?;
+        Ok(base.with_numerical_state(precision_bits, condition_number_fp, iteration))
     }
 }
 
