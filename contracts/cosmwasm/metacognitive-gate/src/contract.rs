@@ -7,7 +7,7 @@ use arkhe_gate_fp_core::{
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
-    to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdResult,
+    to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdError, StdResult,
 };
 use cw2::set_contract_version;
 use sha2::{Digest, Sha256};
@@ -17,13 +17,13 @@ use crate::msg::{
     ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, GateDecisionMsg, GateLedgerEntry,
     GateLedgerEntryResponse, GatePolicyMsg, GatePolicyResponse, GateProposalMsg, GateStateResponse,
     GovernanceMandateMsg, InstantiateMsg, LedgerEntryResponse, LedgerLengthResponse,
-    MandateResponse, MirrorLedgerEntry, QueryMsg, StateResponse, ValidatorSignature,
-    FIXED_POINT_SCALE,
+    MandateResponse, MirrorLedgerEntry, QueryMsg, RevokedSkillResponse, SkillRevocationEvent,
+    StateResponse, ValidatorSignature, FIXED_POINT_SCALE,
 };
 use crate::state::{
     Config, GateConfig, GateRuntimeState, MirrorState, APPROVED_TRANSITIONS, CONFIG,
     CONSUMED_PROPOSALS, GATE_CONFIG, GATE_LEDGER, GATE_STATE, LEDGER, MANDATES, MIRROR_STATE,
-    REGISTERED_MODELS, SUPERSEDED_HASHES,
+    REGISTERED_MODELS, REVOKED_SKILLS, SUPERSEDED_HASHES,
 };
 
 const CONTRACT_NAME: &str = "crates.io:metacognitive-gate";
@@ -31,6 +31,8 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Separador de domínio canônico para snapshots assinados emitidos pelo hub EVM.
 pub const SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-METACOGNITIVE-SNAPSHOT-V1";
+/// Separador de domínio canônico para eventos de revogação emergencial de skill do hub EVM.
+pub const SKILL_REVOCATION_DOMAIN_PREFIX: &str = "ARKHE-EVM-AEGIS-SKILL-REVOCATION-V1";
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const REJECTED_INVALID_METRICS: &str = "REJECTED_INVALID_METRICS";
@@ -43,6 +45,44 @@ pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGE
 pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
+pub const REJECTED_REVOKED_SKILL: &str = "REJECTED_REVOKED_SKILL";
+
+/// Normaliza um identificador de skill (`bytes32` em hex ou string de escopo) para chave canônica.
+pub fn canonical_skill_key(skill_id: &str) -> String {
+    let trimmed = skill_id.trim();
+    if let Some(bytes) = parse_hash32_hex(trimmed) {
+        format!("0x{}", hex_encode(&bytes))
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Calcula o digest canônico separado por domínio de um `SkillRevocationEvent`
+/// vinculado ao hub EVM e à cadeia CosmWasm destino.
+pub fn compute_skill_revocation_digest(
+    evm_hub_chain_id: u64,
+    evm_hub_contract: &str,
+    target_chain_id: &str,
+    event: &SkillRevocationEvent,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SKILL_REVOCATION_DOMAIN_PREFIX.as_bytes());
+    hasher.update(b"|");
+    hasher.update(evm_hub_chain_id.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(evm_hub_contract.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(target_chain_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(canonical_skill_key(&event.skill_id).as_bytes());
+    hasher.update(b"|");
+    hasher.update(event.revoked_at.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(event.timelock_until.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(event.evm_tx_hash.trim().to_ascii_lowercase().as_bytes());
+    hasher.finalize().into()
+}
 
 fn canonical_hash_key(hash: &str) -> String {
     parse_hash32_hex(hash)
@@ -370,6 +410,11 @@ pub fn execute(
         ),
         ExecuteMsg::RevokeMandate { proposal_id } => {
             execute_revoke_mandate(deps, info, proposal_id)
+        }
+        ExecuteMsg::SyncEmergencySkillRevocation { .. } => {
+            Err(ContractError::Std(StdError::generic_err(
+                "REJECTED_REVOKED_SKILL: sincronização pendente de implementação",
+            )))
         }
         ExecuteMsg::EvaluateAndPromote { proposal } => {
             execute_evaluate_and_promote(deps, env, proposal)
@@ -981,7 +1026,7 @@ fn execute_sync_evm_snapshot(
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
+pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     match msg {
         QueryMsg::GetConfig {} => {
             let cfg = CONFIG.load(deps.storage)?;
@@ -1039,6 +1084,20 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetMandate { proposal_id } => {
             let mandate = MANDATES.may_load(deps.storage, proposal_id.as_str())?;
             to_json_binary(&MandateResponse { mandate })
+        }
+        QueryMsg::GetRevokedSkill { skill_id } => {
+            let key = canonical_skill_key(&skill_id);
+            let revocation = REVOKED_SKILLS.may_load(deps.storage, key.as_str())?;
+            let now = env.block.time.seconds();
+            let (is_revoked, pending_reconciliation) = match &revocation {
+                Some(ev) => (true, now < ev.timelock_until),
+                None => (false, false),
+            };
+            to_json_binary(&RevokedSkillResponse {
+                revocation,
+                is_revoked,
+                pending_reconciliation,
+            })
         }
     }
 }
