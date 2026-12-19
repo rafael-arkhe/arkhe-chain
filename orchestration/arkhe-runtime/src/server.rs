@@ -59,9 +59,13 @@ use arkhe_l10n::Locale;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy, WormGraph};
 use axum::{
-    extract::{DefaultBodyLimit, Extension, Path, State},
-    http::{HeaderMap, StatusCode},
-    middleware::from_fn_with_state,
+    extract::{DefaultBodyLimit, Extension, Path, Request, State},
+    http::{
+        header::{HeaderName, HeaderValue},
+        HeaderMap, StatusCode,
+    },
+    middleware::{from_fn_with_state, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -70,8 +74,9 @@ use serde_json::{json, Value};
 #[cfg(feature = "cognition-full")]
 use std::sync::Weak;
 use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(test)]
@@ -199,6 +204,266 @@ impl Default for SloEnvelopeConfig {
             enforce_hold_fail_closed: false,
         }
     }
+}
+
+const MAX_RETAINED_SLO_BREACH_EVENTS: usize = 256;
+
+struct SloWindowState {
+    samples: VecDeque<(f64, bool)>,
+    state: SloEnvelopeState,
+    recent_breaches: VecDeque<SloBreachEvent>,
+}
+
+/// Emissor estruturado de violações do envelope de SLO em janela deslizante.
+///
+/// Correlaciona latência p99 e taxa de erro HTTP 5xx aos eventos JSON estruturados
+/// `slo_envelope_breach`, incrementa `arkhe_slo_envelope_breach_total{kind,action}`
+/// no coletor Prometheus compartilhado e sinaliza degradação ou `HOLD`.
+pub struct SloEnvelopeGuard {
+    config: SloEnvelopeConfig,
+    started_at: Instant,
+    inner: Mutex<SloWindowState>,
+}
+
+impl SloEnvelopeGuard {
+    /// Cria um novo `SloEnvelopeGuard` com a configuração de janela e orçamentos informada.
+    pub fn new(config: SloEnvelopeConfig) -> Self {
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::describe_counter!(
+            METRIC_SLO_ENVELOPE_BREACH_TOTAL,
+            "Total de violações do envelope de SLO no arkhe-runtime, rotuladas por kind e action."
+        );
+        Self {
+            config,
+            started_at: Instant::now(),
+            inner: Mutex::new(SloWindowState {
+                samples: VecDeque::new(),
+                state: SloEnvelopeState::Nominal,
+                recent_breaches: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Retorna a configuração ativa do envelope de SLO.
+    pub fn config(&self) -> &SloEnvelopeConfig {
+        &self.config
+    }
+
+    /// Retorna o estado operacional corrente (`Nominal`, `Degraded` ou `Hold`).
+    pub fn state(&self) -> SloEnvelopeState {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).state
+    }
+
+    /// Retorna cópia ordenada dos eventos [`SloBreachEvent`] emitidos recentemente.
+    pub fn recent_breaches(&self) -> Vec<SloBreachEvent> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recent_breaches
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Retorna os eventos recentes já serializados no esquema JSON canônico `slo_envelope_breach`.
+    pub fn recent_json_events(&self) -> Vec<Value> {
+        self.recent_breaches()
+            .iter()
+            .map(SloBreachEvent::to_structured_json)
+            .collect()
+    }
+
+    /// Registra uma amostra de resposta HTTP (`latency_ms`, `is_server_error`),
+    /// avalia a janela deslizante e emite eventos estruturados + contador Prometheus
+    /// quando houver violação de latência p99 ou taxa de erro.
+    pub fn record_sample(&self, latency_ms: f64, is_server_error: bool) -> Vec<SloBreachEvent> {
+        let window_cap = self.config.window_size.max(1);
+        let min_samples = self.config.min_samples.max(1);
+        let latency_budget = sanitize_positive_budget(self.config.latency_p99_budget_ms);
+        let latency_hold =
+            sanitize_positive_budget(self.config.latency_p99_hold_ms).max(latency_budget);
+        let error_budget = sanitize_rate_budget(self.config.error_rate_budget);
+        let error_hold = sanitize_rate_budget(self.config.error_rate_hold).max(error_budget);
+
+        let sanitized_latency_ms = if latency_ms.is_finite() && latency_ms >= 0.0 {
+            latency_ms
+        } else {
+            latency_hold + 1.0
+        };
+
+        let monotonic_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut emitted = Vec::new();
+
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.samples.len() >= window_cap {
+                inner.samples.pop_front();
+            }
+            inner
+                .samples
+                .push_back((sanitized_latency_ms, is_server_error));
+
+            if inner.samples.len() >= min_samples {
+                let mut latencies: Vec<f64> = inner.samples.iter().map(|(ms, _)| *ms).collect();
+                latencies.sort_by(|a, b| a.total_cmp(b));
+                let p99_idx = ((latencies.len() as f64 * 0.99).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(latencies.len() - 1);
+                let observed_p99_ms = latencies[p99_idx];
+
+                let server_errors = inner.samples.iter().filter(|(_, err)| *err).count();
+                let observed_error_rate = server_errors as f64 / inner.samples.len() as f64;
+
+                if observed_p99_ms > latency_hold {
+                    emitted.push(SloBreachEvent {
+                        kind: SloBreachKind::LatencyBudgetExceeded,
+                        action: SloEnvelopeAction::Hold,
+                        observed: observed_p99_ms,
+                        budget: latency_hold,
+                        monotonic_ms,
+                    });
+                } else if observed_p99_ms > latency_budget {
+                    emitted.push(SloBreachEvent {
+                        kind: SloBreachKind::LatencyBudgetExceeded,
+                        action: SloEnvelopeAction::Degraded,
+                        observed: observed_p99_ms,
+                        budget: latency_budget,
+                        monotonic_ms,
+                    });
+                }
+
+                if observed_error_rate > error_hold {
+                    emitted.push(SloBreachEvent {
+                        kind: SloBreachKind::ErrorRateBudgetExceeded,
+                        action: SloEnvelopeAction::Hold,
+                        observed: observed_error_rate,
+                        budget: error_hold,
+                        monotonic_ms,
+                    });
+                } else if observed_error_rate > error_budget {
+                    emitted.push(SloBreachEvent {
+                        kind: SloBreachKind::ErrorRateBudgetExceeded,
+                        action: SloEnvelopeAction::Degraded,
+                        observed: observed_error_rate,
+                        budget: error_budget,
+                        monotonic_ms,
+                    });
+                }
+
+                inner.state = if emitted.iter().any(|e| e.action == SloEnvelopeAction::Hold) {
+                    SloEnvelopeState::Hold
+                } else if !emitted.is_empty() {
+                    SloEnvelopeState::Degraded
+                } else {
+                    SloEnvelopeState::Nominal
+                };
+
+                for event in &emitted {
+                    if inner.recent_breaches.len() >= MAX_RETAINED_SLO_BREACH_EVENTS {
+                        inner.recent_breaches.pop_front();
+                    }
+                    inner.recent_breaches.push_back(event.clone());
+                }
+            }
+        }
+
+        if !emitted.is_empty() {
+            let _ = arkhe_observability::prometheus_handle();
+            for event in &emitted {
+                let payload_json = event.to_structured_json().to_string();
+                tracing::warn!(
+                    target: "arkhe_runtime::slo_envelope",
+                    event = SLO_BREACH_EVENT_NAME,
+                    kind = event.kind.as_str(),
+                    action = event.action.as_str(),
+                    observed = event.observed,
+                    budget = event.budget,
+                    monotonic_ms = event.monotonic_ms,
+                    payload = %payload_json,
+                    "slo_envelope_breach"
+                );
+                metrics::counter!(
+                    METRIC_SLO_ENVELOPE_BREACH_TOTAL,
+                    "kind" => event.kind.as_str(),
+                    "action" => event.action.as_str(),
+                )
+                .increment(1);
+            }
+        }
+
+        emitted
+    }
+}
+
+fn sanitize_positive_budget(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_rate_budget(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn is_slo_exempt_probe_path(path: &str) -> bool {
+    matches!(path, "/metrics" | "/healthz" | "/readyz")
+}
+
+/// Middleware Axum que avalia o envelope de SLO em janela deslizante,
+/// emite eventos estruturados `slo_envelope_breach`, incrementa
+/// `arkhe_slo_envelope_breach_total{kind,action}` e propaga `x-arkhe-slo-state`.
+pub async fn slo_envelope_middleware(
+    State(guard): State<Arc<SloEnvelopeGuard>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if is_slo_exempt_probe_path(path) {
+        return next.run(request).await;
+    }
+
+    if guard.config().enforce_hold_fail_closed && guard.state() == SloEnvelopeState::Hold {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error_code": "SLO_ENVELOPE_HOLD",
+                "slo_state": SloEnvelopeState::Hold.as_str(),
+                "message": "Envelope de SLO em estado HOLD (fail-closed): orçamento de latência ou erro esgotado.",
+            })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static(HEADER_SLO_STATE),
+            HeaderValue::from_static(SloEnvelopeState::Hold.as_str()),
+        );
+        return resp;
+    }
+
+    let start = Instant::now();
+    let mut response = next.run(request).await;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let _ = guard.record_sample(elapsed_ms, response.status().is_server_error());
+
+    let state = guard.state();
+    response.headers_mut().insert(
+        HeaderName::from_static(HEADER_SLO_STATE),
+        HeaderValue::from_static(state.as_str()),
+    );
+    response
+}
+
+/// Anexa a camada de proteção e telemetria estruturada de SLO (`SloEnvelopeGuard`) a um `Router`.
+pub fn apply_slo_envelope_layer<S>(router: Router<S>, guard: Arc<SloEnvelopeGuard>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(from_fn_with_state(guard, slo_envelope_middleware))
 }
 
 /// Dispatch execution mode for [`LiveDispatchPipeline`].
@@ -855,35 +1120,12 @@ impl LiveState {
                     journal, executor, ..
                 },
             ) => Ok((journal.as_ref(), executor.as_ref())),
-            None => {
-                tracing::warn!(
-                    service = "arkhe-runtime",
-                    dispatch_mode = "none",
-                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
-                    "fail-closed: executor de despacho síncrono indisponível (dispatch não configurado)"
-                );
-                Err(HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DISPATCH_EXECUTOR_UNAVAILABLE",
-                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
-                ))
-            }
-            Some(LiveDispatchMode::AsyncDaemon { tenant_id, .. }) => {
-                tracing::warn!(
-                    service = "arkhe-runtime",
-                    dispatch_mode = "async_daemon",
-                    tenant_id = %tenant_id,
-                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
-                    "fail-closed: executor de despacho síncrono indisponível em modo AsyncDaemon; habilite DualRollout ou configure federação assíncrona"
-                );
-                Err(HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "DISPATCH_EXECUTOR_UNAVAILABLE",
-                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
-                ))
-            }
+            None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_EXECUTOR_UNAVAILABLE",
+                "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
+            )),
         }
     }
 }
@@ -2586,6 +2828,20 @@ pub fn build_router_with_readiness(
     state: Arc<LiveState>,
     readiness_gate: Arc<RuntimeReadinessGate>,
 ) -> Router {
+    build_router_with_readiness_and_slo_guard(
+        state,
+        readiness_gate,
+        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::default())),
+    )
+}
+
+/// Constrói o router completo do `arkhe-runtime` com [`RuntimeReadinessGate`]
+/// e [`SloEnvelopeGuard`] explícitos.
+pub fn build_router_with_readiness_and_slo_guard(
+    state: Arc<LiveState>,
+    readiness_gate: Arc<RuntimeReadinessGate>,
+    slo_guard: Arc<SloEnvelopeGuard>,
+) -> Router {
     #[cfg(feature = "cognition-full")]
     let cognitive_routes: Option<Router> = if let Some(surface) = state.cognitive_surface.clone() {
         Some(surface.router())
@@ -2702,6 +2958,7 @@ pub fn build_router_with_readiness(
     } else {
         router
     };
+    let router = apply_slo_envelope_layer(router, slo_guard);
     let router = router.layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
