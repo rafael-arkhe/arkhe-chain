@@ -29,6 +29,10 @@ import export_ledger_bundle as exporter  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
+VALID_WORKLOAD_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+VALID_TRUSTED_BASE_MANIFEST_SHA256 = (
+    "b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef012"
+)
 LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
 LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
 TEST_ED25519_SEED = bytes(range(1, 33))
@@ -227,6 +231,9 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 "payload_sha256": payload_sha,
                 "signer_identity": "auditor@acme.org",
                 "signed_at_utc": "2026-12-13T12:00:00Z",
+                "git_commit": draft_obj["commit_sha"],
+                "workload_id": VALID_WORKLOAD_ID,
+                "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
                 "public_key_id": "acme-audit-key-01",
                 "signature_hex": sig_hex,
             }
@@ -339,6 +346,9 @@ class EvidenceHarnessesTests(unittest.TestCase):
                         "signature_scheme": "ed25519-detached-v1",
                         "signer_identity": "ops-lead@acme.org",
                         "signed_at_utc": "2026-12-13T09:20:00Z",
+                        "git_commit": COMMIT_SHA,
+                        "workload_id": VALID_WORKLOAD_ID,
+                        "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
                         "public_key_id": "acme-ops-kms-01",
                         "signature_hex": "cd" * 64,
                     }
@@ -413,6 +423,8 @@ class EvidenceHarnessesTests(unittest.TestCase):
             sf_preview = exporter.export_salesforce_bundle(
                 validation_json_path=sf_val,
                 commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
                 ci_run_id="99887766",
                 signer_identity="github-actions@arkhe-chain",
                 oidc_issuer="https://token.actions.githubusercontent.com",
@@ -428,6 +440,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     str(sf_val),
                     "--commit-sha",
                     COMMIT_SHA,
+                    "--workload-id",
+                    VALID_WORKLOAD_ID,
+                    "--trusted-base-manifest-sha256",
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
                     "--ci-run-id",
                     "99887766",
                     "--signer-identity",
@@ -457,6 +473,8 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 channel="stable",
                 signing_provider="azure-trusted-signing",
                 commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
                 ci_run_id="99887767",
                 signer_identity="github-actions@arkhe-chain",
                 oidc_issuer="https://token.actions.githubusercontent.com",
@@ -480,6 +498,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     "azure-trusted-signing",
                     "--commit-sha",
                     COMMIT_SHA,
+                    "--workload-id",
+                    VALID_WORKLOAD_ID,
+                    "--trusted-base-manifest-sha256",
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
                     "--ci-run-id",
                     "99887767",
                     "--signer-identity",
@@ -518,6 +540,8 @@ class EvidenceHarnessesTests(unittest.TestCase):
             pod_preview = exporter.export_podman_bundle(
                 report_json_path=pod_rep,
                 commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
                 host_os_arch="Ubuntu 24.04 x86_64",
                 signer_identity="ops@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
@@ -535,6 +559,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     "Ubuntu 24.04 x86_64",
                     "--commit-sha",
                     COMMIT_SHA,
+                    "--workload-id",
+                    VALID_WORKLOAD_ID,
+                    "--trusted-base-manifest-sha256",
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
                     "--signer-identity",
                     "ops@acme.org",
                     "--certificate-identity",
@@ -572,6 +600,10 @@ class EvidenceHarnessesTests(unittest.TestCase):
                     str(sf_syn),
                     "--commit-sha",
                     COMMIT_SHA,
+                    "--workload-id",
+                    VALID_WORKLOAD_ID,
+                    "--trusted-base-manifest-sha256",
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
                     "--ci-run-id",
                     "99887766",
                     "--signer-identity",

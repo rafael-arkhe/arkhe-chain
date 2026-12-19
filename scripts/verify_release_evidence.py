@@ -25,7 +25,6 @@ import json
 import math
 import re
 import sys
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -259,13 +258,24 @@ EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID = "EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID
 EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH = "EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH"
 
 
-@dataclass(frozen=True)
 class SignedEnvelopeProvenance:
     """Contrato imutável de proveniência obrigatória do envelope assinado."""
 
-    git_commit: str
-    workload_id: str
-    trusted_base_manifest_sha256: str
+    __slots__ = ("git_commit", "workload_id", "trusted_base_manifest_sha256")
+
+    def __init__(
+        self,
+        *,
+        git_commit: str,
+        workload_id: str,
+        trusted_base_manifest_sha256: str,
+    ) -> None:
+        object.__setattr__(self, "git_commit", git_commit)
+        object.__setattr__(self, "workload_id", workload_id)
+        object.__setattr__(self, "trusted_base_manifest_sha256", trusted_base_manifest_sha256)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"SignedEnvelopeProvenance is immutable (cannot set {name!r})")
 
     def validate(self) -> None:
         if (
@@ -730,6 +740,9 @@ def _verify_signature_envelope(
     require_independent_signer: bool,
     trusted_pubkeys: dict[str, str | bytes] | None,
     errors: list[dict[str, Any]],
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> None:
     sig = bundle.get("signature")
     if not isinstance(sig, dict):
@@ -797,6 +810,15 @@ def _verify_signature_envelope(
             "signature.signed_at_utc",
             "signature.signed_at_utc must be a valid UTC ISO-8601 timestamp",
         )
+
+    validate_envelope_provenance(
+        bundle,
+        sig,
+        errors,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
+    )
 
     if scheme == "cosign-oidc-bundle-v0.3":
         if not isinstance(sig.get("oidc_issuer"), str) or not sig["oidc_issuer"].startswith(
@@ -1854,6 +1876,9 @@ def verify_evidence_bundle(
     *,
     bundle_dir: Path | None = None,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed signed evidence bundle JSON object offline."""
     assert_verifier_tcb_isolated()
@@ -1903,6 +1928,9 @@ def verify_evidence_bundle(
         require_independent_signer=require_independent_signer,
         trusted_pubkeys=trusted_pubkeys,
         errors=errors,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
     )
 
     if schema == SCHEMA_M1:
@@ -1938,6 +1966,9 @@ def verify_evidence_file(
     path: Path,
     *,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read and verify a signed evidence bundle JSON file offline."""
     try:
@@ -1952,7 +1983,14 @@ def verify_evidence_file(
             "error_codes": ["EVIDENCE_PARSE_ERROR"],
             "errors": [{"code": "EVIDENCE_PARSE_ERROR", "field": "$", "message": str(exc)}],
         }
-    res = verify_evidence_bundle(parsed, bundle_dir=path.parent, trusted_pubkeys=trusted_pubkeys)
+    res = verify_evidence_bundle(
+        parsed,
+        bundle_dir=path.parent,
+        trusted_pubkeys=trusted_pubkeys,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
+    )
     res["path"] = str(path)
     return res
 
@@ -2110,6 +2148,21 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Optional JSON file mapping Ed25519 public_key_id to 64-char hex public key.",
     )
+    parser.add_argument(
+        "--expected-git-commit",
+        default=None,
+        help="Optional expected 40-char lowercase hex SHA-1 git_commit for strict envelope matching.",
+    )
+    parser.add_argument(
+        "--expected-workload-id",
+        default=None,
+        help="Optional expected 64-char lowercase hex SHA-256 workload_id for strict envelope matching.",
+    )
+    parser.add_argument(
+        "--expected-trusted-base-manifest-sha256",
+        default=None,
+        help="Optional expected 64-char lowercase hex SHA-256 trusted_base_manifest_sha256.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     args = parser.parse_args(argv)
 
@@ -2122,7 +2175,13 @@ def main(argv: list[str] | None = None) -> int:
         trusted_pubkeys = loaded_keys
 
     if args.bundle:
-        result = verify_evidence_file(args.bundle.resolve(), trusted_pubkeys=trusted_pubkeys)
+        result = verify_evidence_file(
+            args.bundle.resolve(),
+            trusted_pubkeys=trusted_pubkeys,
+            expected_git_commit=args.expected_git_commit,
+            expected_workload_id=args.expected_workload_id,
+            expected_trusted_base_manifest_sha256=args.expected_trusted_base_manifest_sha256,
+        )
         ok = bool(result["ok"])
     elif args.evaluate_release_train:
         result = evaluate_release_train(

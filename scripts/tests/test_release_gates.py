@@ -555,6 +555,11 @@ class ReleaseGatesTests(unittest.TestCase):
                 "payload_sha256": ev.compute_canonical_payload_sha256(bundle),
                 "signer_identity": signer,
                 "signed_at_utc": "2026-12-12T12:00:00Z",
+                "git_commit": bundle.get("commit_sha")
+                or bundle.get("target_commit_sha")
+                or "cebf25e00ac253fb63615bc8073fb97ac382f1a7",
+                "workload_id": valid_digest,
+                "trusted_base_manifest_sha256": valid_digest,
                 "oidc_issuer": "https://token.actions.githubusercontent.com",
                 "certificate_identity": "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
                 "cosign_bundle_path": cosign_name,

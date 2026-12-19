@@ -124,6 +124,9 @@ def _make_signed(
         oidc_issuer="https://token.actions.githubusercontent.com",
         certificate_identity="https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload.get("commit_sha") or payload.get("target_commit_sha") or COMMIT_SHA,
+        workload_id=VALID_SHA256,
+        trusted_base_manifest_sha256=VALID_SHA256,
     )
 
 
@@ -270,6 +273,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             tmp_bundle = _write_bundle_with_cosign(Path(td) / "m1-acme.json", bundle)
 
@@ -341,6 +346,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "m1.json", m1_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])
@@ -377,6 +384,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 ci_run_id="99887766",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "sf.json", sf_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "sf.json", root=repo)["ok"])
@@ -395,6 +404,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 cosign_attestation_verified=True,
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "win.json", win_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "win.json", root=repo)["ok"])
@@ -454,6 +465,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 oci_runtime="crun",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/podman-containment-verify.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "podman.json", good_pod)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "podman.json", root=repo)["ok"])
@@ -467,6 +480,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 target_host_id="github-hosted-ephemeral-staging-9988",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/onprem-staging-rehearsal.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "onprem-staging.json", staging_bundle)
             staging_res = intake.ingest_verified_bundle(tmp / "onprem-staging.json", root=repo)
