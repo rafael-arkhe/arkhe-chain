@@ -21,7 +21,7 @@ impl Stm32h7Tim2Timer {
     pub const fn new_1khz() -> Self {
         Self {
             uptime_ms: 0,
-            prescaler_hz: 1_000_000, // 1 MHz tick
+            prescaler_hz: 1_000_000,  // 1 MHz tick
             auto_reload_ticks: 1_000, // 1000 ticks = 1 ms (1 kHz)
         }
     }

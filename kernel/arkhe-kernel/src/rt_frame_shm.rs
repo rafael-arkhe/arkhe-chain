@@ -7,9 +7,10 @@
 //! (`EMPTY -> WRITING -> READY -> CONSUMING`) e espelhamento opcional em arquivo SHM
 //! protegido por `CRC32C`.
 
-use std::fs::File;
+use crate::authorized_action_executor::crc32c;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use thiserror::Error;
 
 /// Magic de 8 bytes do cabeçalho do ring-buffer SHM em tempo real (`RtFrameShm`).
@@ -83,6 +84,7 @@ pub struct RtFrameRecord {
 
 /// Slot atômico fixo do ring-buffer lock-free (`#![deny(unsafe_code)]`).
 pub struct RtFrameSlot {
+    pub(crate) sequence: AtomicU64,
     pub(crate) state: AtomicU8,
     pub(crate) kind: AtomicU8,
     pub(crate) ticket: AtomicU64,
@@ -90,19 +92,118 @@ pub struct RtFrameSlot {
 }
 
 impl RtFrameSlot {
-    pub(crate) fn new_empty() -> Self {
+    pub(crate) fn new_empty(initial_sequence: u64) -> Self {
         Self {
+            sequence: AtomicU64::new(initial_sequence),
             state: AtomicU8::new(RT_SLOT_EMPTY),
             kind: AtomicU8::new(0),
             ticket: AtomicU64::new(0),
             words: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
+
+    #[inline]
+    fn write_payload(&self, payload: &[u8; RT_FRAME_PAYLOAD_BYTES]) {
+        for (i, slot_word) in self.words.iter().enumerate() {
+            let base = i * 8;
+            let word = u64::from_le_bytes([
+                payload[base],
+                payload[base + 1],
+                payload[base + 2],
+                payload[base + 3],
+                payload[base + 4],
+                payload[base + 5],
+                payload[base + 6],
+                payload[base + 7],
+            ]);
+            slot_word.store(word, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn read_payload(&self) -> [u8; RT_FRAME_PAYLOAD_BYTES] {
+        let mut payload = [0u8; RT_FRAME_PAYLOAD_BYTES];
+        for (i, slot_word) in self.words.iter().enumerate() {
+            let bytes = slot_word.load(Ordering::Relaxed).to_le_bytes();
+            let base = i * 8;
+            payload[base..base + 8].copy_from_slice(&bytes);
+        }
+        payload
+    }
 }
 
 /// Deriva o caminho canônico do arquivo SHM do ring-buffer a partir de `journal_path`.
 pub fn rt_frame_shm_path_for_journal(journal_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.rt-frame-shm", journal_path.display()))
+}
+
+fn encode_shm_header(slot_count: u32, completed_ticket: u64) -> [u8; RT_FRAME_SHM_HEADER_BYTES] {
+    let mut buf = [0u8; RT_FRAME_SHM_HEADER_BYTES];
+    buf[0..8].copy_from_slice(RT_FRAME_SHM_MAGIC);
+    buf[8..12].copy_from_slice(&RT_FRAME_SHM_VERSION.to_le_bytes());
+    buf[12..16].copy_from_slice(&slot_count.to_le_bytes());
+    buf[16..24].copy_from_slice(&completed_ticket.to_le_bytes());
+    let checksum = crc32c(&buf[0..60]);
+    buf[60..64].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_shm_header(buf: &[u8; RT_FRAME_SHM_HEADER_BYTES]) -> Result<(u32, u64), RtFrameShmError> {
+    if &buf[0..8] != RT_FRAME_SHM_MAGIC {
+        return Err(RtFrameShmError::Corrupted(
+            "magic inválido no cabeçalho de RtFrameShm".into(),
+        ));
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if version != RT_FRAME_SHM_VERSION {
+        return Err(RtFrameShmError::Corrupted(format!(
+            "versão não suportada em RtFrameShm: {version}"
+        )));
+    }
+    let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
+    let computed_crc = crc32c(&buf[0..60]);
+    if stored_crc != computed_crc {
+        return Err(RtFrameShmError::Corrupted(
+            "checksum CRC32C inválido no cabeçalho de RtFrameShm".into(),
+        ));
+    }
+    let slot_count = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+    if slot_count as usize != RT_FRAME_SHM_SLOT_COUNT {
+        return Err(RtFrameShmError::Corrupted(format!(
+            "capacidade divergente em RtFrameShm: esperado {RT_FRAME_SHM_SLOT_COUNT}, obtido {slot_count}"
+        )));
+    }
+    let completed_ticket = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    Ok((slot_count, completed_ticket))
+}
+
+#[cfg(unix)]
+fn write_header_at(file: &File, buf: &[u8; RT_FRAME_SHM_HEADER_BYTES]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, 0)
+}
+
+#[cfg(unix)]
+fn read_header_at(file: &File, buf: &mut [u8; RT_FRAME_SHM_HEADER_BYTES]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, 0)
+}
+
+#[cfg(not(unix))]
+fn write_header_at(mut file: &File, buf: &[u8; RT_FRAME_SHM_HEADER_BYTES]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)
+}
+
+#[cfg(not(unix))]
+fn read_header_at(
+    mut file: &File,
+    buf: &mut [u8; RT_FRAME_SHM_HEADER_BYTES],
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(buf)
 }
 
 /// Ring-buffer lock-free em memória compartilhada (`RtFrameShm`) para enfileiramento
@@ -119,13 +220,78 @@ pub struct RtFrameShm {
 impl RtFrameShm {
     /// Cria uma instância em memória de `RtFrameShm` (sem arquivo de respaldo em disco).
     pub fn new_in_memory() -> Self {
-        let _ = RtFrameSlot::new_empty;
-        todo!("implementação no Commit 2")
+        Self {
+            path: None,
+            backing_file: None,
+            slots: Box::new(std::array::from_fn(|idx| {
+                RtFrameSlot::new_empty(idx as u64)
+            })),
+            producer_ticket: AtomicU64::new(0),
+            consumer_ticket: AtomicU64::new(0),
+            completed_ticket: AtomicU64::new(0),
+        }
     }
 
     /// Abre ou inicializa o arquivo SHM de respaldo com cabeçalho `RT_FRAME_SHM_MAGIC` e `CRC32C`.
-    pub fn open_or_init(_path: impl Into<PathBuf>) -> Result<Self, RtFrameShmError> {
-        todo!("implementação no Commit 2")
+    pub fn open_or_init(path: impl Into<PathBuf>) -> Result<Self, RtFrameShmError> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(RtFrameShmError::Io(
+                "caminho do arquivo SHM RtFrameShm vazio".into(),
+            ));
+        }
+        let mut open_opts = OpenOptions::new();
+        open_opts
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts.open(&path).map_err(|e| {
+            RtFrameShmError::Io(format!(
+                "falha ao abrir arquivo SHM RtFrameShm em {}: {e}",
+                path.display()
+            ))
+        })?;
+
+        let meta_len = file
+            .metadata()
+            .map_err(|e| {
+                RtFrameShmError::Io(format!("falha ao inspecionar metadados de RtFrameShm: {e}"))
+            })?
+            .len();
+
+        if meta_len == 0 {
+            let header = encode_shm_header(RT_FRAME_SHM_SLOT_COUNT as u32, 0);
+            write_header_at(&file, &header).map_err(|e| {
+                RtFrameShmError::Io(format!("falha ao gravar cabeçalho de RtFrameShm: {e}"))
+            })?;
+        } else if meta_len < RT_FRAME_SHM_HEADER_BYTES as u64 {
+            return Err(RtFrameShmError::Corrupted(format!(
+                "arquivo SHM RtFrameShm truncado ({meta_len} bytes)"
+            )));
+        } else {
+            let mut header_buf = [0u8; RT_FRAME_SHM_HEADER_BYTES];
+            read_header_at(&file, &mut header_buf).map_err(|e| {
+                RtFrameShmError::Io(format!("falha ao ler cabeçalho de RtFrameShm: {e}"))
+            })?;
+            let _ = decode_shm_header(&header_buf)?;
+        }
+
+        Ok(Self {
+            path: Some(path),
+            backing_file: Some(file),
+            slots: Box::new(std::array::from_fn(|idx| {
+                RtFrameSlot::new_empty(idx as u64)
+            })),
+            producer_ticket: AtomicU64::new(0),
+            consumer_ticket: AtomicU64::new(0),
+            completed_ticket: AtomicU64::new(0),
+        })
     }
 
     /// Retorna o caminho do arquivo SHM de respaldo, quando configurado.
@@ -134,31 +300,116 @@ impl RtFrameShm {
     }
 
     /// Retorna o último ticket confirmado como persistido de forma durável.
+    #[inline]
     pub fn completed_ticket(&self) -> u64 {
-        todo!("implementação no Commit 2")
+        self.completed_ticket.load(Ordering::Acquire)
     }
 
     /// Retorna o próximo ticket já emitido pelos produtores.
+    #[inline]
     pub fn issued_ticket(&self) -> u64 {
-        todo!("implementação no Commit 2")
+        self.producer_ticket.load(Ordering::Acquire)
     }
 
     /// Enfileira um quadro de forma lock-free retornando o ticket monotônico atribuído (`>= 1`).
     pub fn enqueue_lock_free(
         &self,
-        _kind: RtFrameKind,
-        _payload: &[u8; RT_FRAME_PAYLOAD_BYTES],
+        kind: RtFrameKind,
+        payload: &[u8; RT_FRAME_PAYLOAD_BYTES],
     ) -> Result<u64, RtFrameShmError> {
-        todo!("implementação no Commit 2")
+        let pos = self.producer_ticket.fetch_add(1, Ordering::AcqRel);
+        let ticket = pos + 1;
+        let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
+        let slot = &self.slots[idx];
+
+        let mut spins = 0u32;
+        while slot.sequence.load(Ordering::Acquire) != pos {
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+
+        slot.state.store(RT_SLOT_WRITING, Ordering::Relaxed);
+        slot.write_payload(payload);
+        slot.ticket.store(ticket, Ordering::Relaxed);
+        slot.kind.store(kind as u8, Ordering::Relaxed);
+        slot.state.store(RT_SLOT_READY, Ordering::Relaxed);
+        slot.sequence.store(pos + 1, Ordering::Release);
+        Ok(ticket)
     }
 
     /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder.
-    pub fn drain_ready_into(&self, _out: &mut Vec<RtFrameRecord>, _max_items: usize) -> u64 {
-        todo!("implementação no Commit 2")
+    pub fn drain_ready_into(&self, out: &mut Vec<RtFrameRecord>, max_items: usize) -> u64 {
+        let mut next_pos = self.consumer_ticket.load(Ordering::Relaxed);
+        let limit = max_items.min(RT_FRAME_SHM_SLOT_COUNT);
+
+        while out.len() < limit {
+            let idx = (next_pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
+            let slot = &self.slots[idx];
+
+            if slot.sequence.load(Ordering::Acquire) != next_pos + 1 {
+                if self.producer_ticket.load(Ordering::Acquire) <= next_pos {
+                    break;
+                }
+                // Produtor já reivindicou `next_pos` e está concluindo a escrita das 20 palavras.
+                let mut spins = 0u32;
+                while slot.sequence.load(Ordering::Acquire) != next_pos + 1 {
+                    spins = spins.saturating_add(1);
+                    if spins < 128 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            slot.state.store(RT_SLOT_CONSUMING, Ordering::Relaxed);
+            let raw_kind = slot.kind.load(Ordering::Relaxed);
+            let kind = RtFrameKind::from_u8(raw_kind).unwrap_or(RtFrameKind::NonceReserveSync);
+            let payload = slot.read_payload();
+            let ticket = next_pos + 1;
+            slot.state.store(RT_SLOT_EMPTY, Ordering::Relaxed);
+            slot.sequence
+                .store(next_pos + RT_FRAME_SHM_SLOT_COUNT as u64, Ordering::Release);
+
+            out.push(RtFrameRecord {
+                ticket,
+                kind,
+                payload,
+            });
+            next_pos += 1;
+        }
+
+        self.consumer_ticket.store(next_pos, Ordering::Release);
+        next_pos
     }
 
     /// Publica o avanço do último ticket durável (`completed_ticket`) para liberar seguidores.
-    pub fn publish_completed(&self, _ticket: u64) {
-        todo!("implementação no Commit 2")
+    #[inline]
+    pub fn publish_completed(&self, ticket: u64) {
+        self.completed_ticket.store(ticket, Ordering::Release);
+    }
+
+    /// Persiste o cabeçalho SHM com o último `completed_ticket` protegido por `CRC32C`.
+    pub fn sync_header(&self) -> Result<(), RtFrameShmError> {
+        if let Some(file) = &self.backing_file {
+            let header = encode_shm_header(
+                RT_FRAME_SHM_SLOT_COUNT as u32,
+                self.completed_ticket.load(Ordering::Acquire),
+            );
+            write_header_at(file, &header).map_err(|e| {
+                RtFrameShmError::Io(format!("falha ao sincronizar cabeçalho de RtFrameShm: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RtFrameShm {
+    fn drop(&mut self) {
+        let _ = self.sync_header();
     }
 }
