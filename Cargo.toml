@@ -171,6 +171,7 @@ exclude = [
   "contracts/agievm/stylus-metacognitive-gate",
   "contracts/agievm/stylus-winterfell",
   "ops/solana-swap-firewall/programs/arkhe-swap-guard",
+  "rattle-agi-m1a",
 ]
 
 [workspace.package]
