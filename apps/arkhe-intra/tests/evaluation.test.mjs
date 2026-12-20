@@ -1004,6 +1004,127 @@ test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
   assert.doesNotMatch(failedCycle.progress,englishLeakRe);
 });
 
+test('test_summary_includes_normalized_compute_cost_table',async()=>{
+  const {
+    ComputeCostSummary,
+    COMPUTE_COST_NOT_INFORMED,
+    f3CycleBudgetPolicy,
+  }=await import('../lib/evaluation-core.mjs');
+  const {buildEvaluationArtifactSummary}=await import('../lib/evaluation-artifacts.mjs');
+
+  const artifactId='a'.repeat(64);
+  const verdict={status:'PASSED',eligible:true,replications:3};
+  const telemetry={totalTokens:12000,gpuSeconds:42.5,seedCount:3};
+  const summary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict,
+    computeTelemetry:telemetry,
+    budget:f3CycleBudgetPolicy,
+  });
+
+  // 1. Bloco estruturado ComputeCostSummary e tabela normalizada presentes junto ao veredito
+  assert.deepEqual(summary.computeCost,ComputeCostSummary(telemetry,f3CycleBudgetPolicy));
+  assert.equal(summary.computeCost.totalTokens,12000);
+  assert.equal(summary.computeCost.gpuSeconds,42.5);
+  assert.equal(summary.computeCost.seedCount,3);
+  assert.equal(summary.computeCost.normalizedCostUsd,0.0665);
+  assert.equal(summary.computeCost.budgetCompliance.compliant,true);
+  assert.equal(summary.computeCost.budgetCompliance.failClosed,false);
+  assert.equal(summary.computeCost.budgetCompliance.status,'COMPLIANT');
+  assert.equal(summary.failClosed,false);
+  assert.equal(summary.replicationVerdict.eligible,true);
+  assert.equal(summary.replicationVerdict.effectiveStatus,'PASSED');
+
+  assert.deepEqual(
+    summary.computeCostTable.map(row=>row.metric),
+    ['totalTokens','gpuSeconds','seedCount','normalizedCostUsd','budgetCompliance'],
+  );
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='totalTokens').value,12000);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='gpuSeconds').value,42.5);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='seedCount').value,3);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='normalizedCostUsd').value,0.0665);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='budgetCompliance').value,'COMPLIANT');
+
+  // 2. Serialização determinística via canonical() e integridade de digest
+  const expectedCanonical=canonical({
+    artifactId:summary.artifactId,
+    replicationVerdict:summary.replicationVerdict,
+    computeCost:summary.computeCost,
+    computeCostTable:summary.computeCostTable,
+    failClosed:summary.failClosed,
+  });
+  assert.equal(summary.canonicalJson,expectedCanonical);
+  assert.equal(summary.summaryDigest,hash(expectedCanonical));
+
+  const reordered=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{replications:3,eligible:true,status:'PASSED'},
+    computeTelemetry:{seedCount:3,gpuSeconds:42.5,totalTokens:12000},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.equal(reordered.canonicalJson,summary.canonicalJson);
+  assert.equal(reordered.summaryDigest,summary.summaryDigest);
+
+  const modifiedCost=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict,
+    computeTelemetry:{...telemetry,gpuSeconds:43.5},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.notEqual(modifiedCost.summaryDigest,summary.summaryDigest);
+
+  // 3. Telemetria ausente ou parcial -> NÃO INFORMADO explícito (nunca zero silencioso) e fail-closed
+  const missingSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:undefined,
+  });
+  assert.equal(missingSummary.failClosed,true);
+  assert.equal(missingSummary.replicationVerdict.eligible,false);
+  assert.equal(missingSummary.replicationVerdict.effectiveStatus,'BLOCKED_COMPUTE_TELEMETRY');
+  assert.equal(missingSummary.computeCost.totalTokens,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.gpuSeconds,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.seedCount,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.normalizedCostUsd,COMPUTE_COST_NOT_INFORMED);
+  assert.notEqual(missingSummary.computeCost.totalTokens,0);
+  assert.notEqual(missingSummary.computeCost.gpuSeconds,0);
+  assert.notEqual(missingSummary.computeCost.seedCount,0);
+  assert.notEqual(missingSummary.computeCost.normalizedCostUsd,0);
+  assert.equal(missingSummary.computeCost.budgetCompliance.status,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.budgetCompliance.compliant,false);
+  assert.equal(missingSummary.computeCost.budgetCompliance.failClosed,true);
+  assert.ok(missingSummary.computeCost.budgetCompliance.violations.includes('missing_compute_telemetry'));
+  for(const row of missingSummary.computeCostTable) {
+    assert.equal(row.value,COMPUTE_COST_NOT_INFORMED);
+  }
+
+  const partialSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:{totalTokens:2000},
+  });
+  assert.equal(partialSummary.failClosed,true);
+  assert.equal(partialSummary.computeCost.totalTokens,2000);
+  assert.equal(partialSummary.computeCost.gpuSeconds,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(partialSummary.computeCost.seedCount,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(partialSummary.computeCost.normalizedCostUsd,COMPUTE_COST_NOT_INFORMED);
+  assert.deepEqual(partialSummary.computeCost.budgetCompliance.missingFields,['gpuSeconds','seedCount']);
+
+  // 4. Estouro de orçamento f3CycleBudgetPolicy -> BUDGET_EXCEEDED e fail-closed
+  const overrunSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:{totalTokens:f3CycleBudgetPolicy.maxTokens+1,gpuSeconds:10,seedCount:2},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.equal(overrunSummary.failClosed,true);
+  assert.equal(overrunSummary.replicationVerdict.eligible,false);
+  assert.equal(overrunSummary.replicationVerdict.effectiveStatus,'BLOCKED_BUDGET_EXCEEDED');
+  assert.equal(overrunSummary.computeCost.budgetCompliance.compliant,false);
+  assert.equal(overrunSummary.computeCost.budgetCompliance.status,'BUDGET_EXCEEDED');
+  assert.ok(overrunSummary.computeCost.budgetCompliance.violations.includes('max_tokens_exceeded'));
+});
+
 test('test_worker_enforces_deterministic_episode_budget',async()=>{
   const {spawn}=await import('node:child_process');
   const {
