@@ -1,15 +1,17 @@
 //! Motor do `arkhe-evidential-daemon`, servidor Unix `0o600` com `SO_PEERCRED` e cliente com chave fixada.
 
-use crate::anchor::verify_anchor_proof;
 use crate::crypto::{parse_ml_dsa_65_public_key_hex, PinnedMlDsa65Verifier};
+use crate::persistence::{
+    AnchorAndAppendRequest, AsyncPersistenceHandle, PersistenceStageError,
+    DEFAULT_PERSISTENCE_QUEUE_CAPACITY,
+};
 use crate::protocol::{
     AnchorCommitment, DaemonReceiptSigner, EvidenceAnchor, EvidentialError, EvidentialIpcCommand,
     EvidentialIpcResponse, EvidentialPeerCredentials, EvidentialPeerPolicy, EvidentialReceipt,
-    EvidentialWalStore, WalEntry, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_ENVELOPE_REJECTED,
-    CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE, CODE_SIGNING_FAILED,
+    CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_ENVELOPE_REJECTED, CODE_INVALID_REQUEST, CODE_OK,
+    CODE_PEER_CRED_UNAVAILABLE, CODE_PERSISTENCE_OVERLOADED, CODE_SIGNING_FAILED,
     CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WAL_PERSIST_FAILED,
 };
-use crate::wal::SqliteEvidentialWal;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
@@ -24,14 +26,12 @@ use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex};
 
 /// Motor evidencial isolado envolvendo `arkhe_wormgraph::WormGraph` com WAL durável,
-/// assinatura `ML-DSA-65` fixada e ordenação estrita âncora-antes-do-WAL.
+/// assinatura `ML-DSA-65` fixada e ordenação estrita âncora-antes-do-WAL executados
+/// fora das worker threads Tokio pelo actor dedicado de persistência.
 pub struct EvidentialDaemonEngine {
     graph: WormGraph,
-    wal: Arc<SqliteEvidentialWal>,
+    persistence: AsyncPersistenceHandle,
     peer_policy: EvidentialPeerPolicy,
-    signer: Arc<dyn DaemonReceiptSigner>,
-    anchor: Arc<dyn EvidenceAnchor>,
-    pinned_anchor_pk_hex: String,
     receipts: Mutex<HashMap<Digest32, EvidentialReceipt>>,
     append_gate: Mutex<()>,
 }
@@ -45,9 +45,35 @@ impl EvidentialDaemonEngine {
         anchor: Arc<dyn EvidenceAnchor>,
         pinned_anchor_pk_hex: String,
     ) -> Result<Self, EvidentialError> {
+        Self::open_with_queue_capacity(
+            wal_path,
+            peer_policy,
+            signer,
+            anchor,
+            pinned_anchor_pk_hex,
+            DEFAULT_PERSISTENCE_QUEUE_CAPACITY,
+        )
+        .await
+    }
+
+    /// Abre o motor evidencial configurando a capacidade da fila limitada do actor de persistência.
+    pub async fn open_with_queue_capacity(
+        wal_path: &Path,
+        peer_policy: EvidentialPeerPolicy,
+        signer: Arc<dyn DaemonReceiptSigner>,
+        anchor: Arc<dyn EvidenceAnchor>,
+        pinned_anchor_pk_hex: String,
+        persistence_queue_capacity: usize,
+    ) -> Result<Self, EvidentialError> {
         let _ = parse_ml_dsa_65_public_key_hex(&pinned_anchor_pk_hex)?;
-        let (wal, entries) = SqliteEvidentialWal::open_and_load(wal_path)?;
-        let wal = Arc::new(wal);
+        let (persistence, entries) = AsyncPersistenceHandle::spawn_with_capacity(
+            wal_path,
+            anchor,
+            signer,
+            pinned_anchor_pk_hex,
+            persistence_queue_capacity,
+        )
+        .await?;
         let graph = WormGraph::new();
         let mut receipts = HashMap::new();
 
@@ -61,16 +87,10 @@ impl EvidentialDaemonEngine {
             receipts.insert(entry.envelope.record_hash, entry.receipt);
         }
 
-        let wal_tip = wal.wal_tip()?;
-        let _reconciliation = anchor.reconcile_with_wal_tip(&wal_tip).await?;
-
         Ok(Self {
             graph,
-            wal,
+            persistence,
             peer_policy,
-            signer,
-            anchor,
-            pinned_anchor_pk_hex: pinned_anchor_pk_hex.trim().to_ascii_lowercase(),
             receipts: Mutex::new(receipts),
             append_gate: Mutex::new(()),
         })
@@ -78,13 +98,13 @@ impl EvidentialDaemonEngine {
 
     /// Retorna quantas varreduras completas do WAL ocorreram desde a abertura do motor.
     pub fn wal_full_scan_count(&self) -> u64 {
-        self.wal.full_scan_count()
+        self.persistence.wal_full_scan_count()
     }
 
     async fn snapshot_meta(&self) -> (String, usize, u64) {
         let root = self.graph.mmr_root().await.to_hex();
         let mmr_len = self.graph.mmr_len().await;
-        let wal_len = self.wal.len().unwrap_or(mmr_len as u64);
+        let wal_len = self.persistence.wal_len();
         (root, mmr_len, wal_len)
     }
 
@@ -308,20 +328,7 @@ impl EvidentialDaemonEngine {
                             );
                         }
                     };
-                let wal_sequence = match self.wal.len() {
-                    Ok(len) => len.saturating_add(1),
-                    Err(err) => {
-                        let (root, mmr_len, wal_len) = self.snapshot_meta().await;
-                        return Self::error_response(
-                            CODE_WAL_PERSIST_FAILED,
-                            Some(creds),
-                            root,
-                            mmr_len,
-                            wal_len,
-                            err.to_string(),
-                        );
-                    }
-                };
+                let wal_sequence = self.persistence.wal_len().saturating_add(1);
                 let commitment = AnchorCommitment {
                     record_hash: envelope.record_hash,
                     prospective_mmr_root,
@@ -329,50 +336,30 @@ impl EvidentialDaemonEngine {
                     wal_sequence,
                 };
 
-                // 2. Âncora ANTES do WAL: qualquer falha ou prova forjável aborta sem tocar no WAL/WormGraph.
-                let anchor_proof = match self.anchor.anchor_commitment(&commitment).await {
-                    Ok(proof) => proof,
-                    Err(err) => {
-                        let (root, mmr_len, wal_len) = self.snapshot_meta().await;
-                        return Self::error_response(
-                            CODE_ANCHOR_FAILED_WAL_ROLLED_BACK,
-                            Some(creds),
-                            root,
-                            mmr_len,
-                            wal_len,
-                            err.to_string(),
-                        );
-                    }
-                };
-
-                if let Err(err) =
-                    verify_anchor_proof(&commitment, &anchor_proof, &self.pinned_anchor_pk_hex)
+                // 2-4. Offload de ancoragem + verificação + assinatura ML-DSA-65 + commit SQLite WAL
+                // para a thread dedicada do actor de persistência (sem bloquear worker threads Tokio).
+                let outcome = match self
+                    .persistence
+                    .anchor_and_append(AnchorAndAppendRequest {
+                        commitment,
+                        envelope: envelope.clone(),
+                    })
+                    .await
                 {
-                    let (root, mmr_len, wal_len) = self.snapshot_meta().await;
-                    return Self::error_response(
-                        CODE_ANCHOR_FAILED_WAL_ROLLED_BACK,
-                        Some(creds),
-                        root,
-                        mmr_len,
-                        wal_len,
-                        err.to_string(),
-                    );
-                }
-
-                // 3. Assina o recibo evidencial com a chave ML-DSA-65 fixada do daemon.
-                let receipt = match self.signer.sign_receipt(
-                    &envelope.record_hash.to_hex(),
-                    &prospective_mmr_root.to_hex(),
-                    prospective_leaf_count,
-                    wal_sequence,
-                    &anchor_proof.anchor_id,
-                    &anchor_proof.proof_digest_hex,
-                ) {
-                    Ok(r) => r,
+                    Ok(outcome) => outcome,
                     Err(err) => {
+                        let code = match &err {
+                            PersistenceStageError::Overloaded { .. } => CODE_PERSISTENCE_OVERLOADED,
+                            PersistenceStageError::AnchorFailed(_) => {
+                                CODE_ANCHOR_FAILED_WAL_ROLLED_BACK
+                            }
+                            PersistenceStageError::SigningFailed(_) => CODE_SIGNING_FAILED,
+                            PersistenceStageError::WalPersistFailed(_)
+                            | PersistenceStageError::Unavailable(_) => CODE_WAL_PERSIST_FAILED,
+                        };
                         let (root, mmr_len, wal_len) = self.snapshot_meta().await;
                         return Self::error_response(
-                            CODE_SIGNING_FAILED,
+                            code,
                             Some(creds),
                             root,
                             mmr_len,
@@ -381,25 +368,7 @@ impl EvidentialDaemonEngine {
                         );
                     }
                 };
-
-                // 4. Persiste atomicamente no SQLite WAL em transação durável.
-                let wal_entry = WalEntry {
-                    wal_sequence,
-                    envelope: envelope.clone(),
-                    anchor_proof,
-                    receipt: receipt.clone(),
-                };
-                if let Err(err) = self.wal.append_atomic(&wal_entry) {
-                    let (root, mmr_len, wal_len) = self.snapshot_meta().await;
-                    return Self::error_response(
-                        CODE_WAL_PERSIST_FAILED,
-                        Some(creds),
-                        root,
-                        mmr_len,
-                        wal_len,
-                        err.to_string(),
-                    );
-                }
+                let receipt = outcome.receipt;
 
                 // 5. Efetiva no WormGraph em memória (já validado e persistido no WAL).
                 if let Err(err) = self.graph.append_verified(envelope.clone()).await {
@@ -709,5 +678,9 @@ impl EvidentialDaemonClient {
 
     pub async fn status(&self) -> Result<EvidentialIpcResponse, EvidentialError> {
         self.send_command(&EvidentialIpcCommand::Status).await
+    }
+
+    pub async fn health(&self) -> Result<EvidentialIpcResponse, EvidentialError> {
+        self.send_command(&EvidentialIpcCommand::Health).await
     }
 }

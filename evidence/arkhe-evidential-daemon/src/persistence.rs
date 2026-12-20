@@ -5,8 +5,14 @@
 //! `PRAGMA synchronous = FULL`), utilizando fila limitada (`tokio::sync::mpsc::channel`) com
 //! resposta via `tokio::sync::oneshot` e política fail-closed de sobrecarga.
 
-use crate::protocol::{AnchorCommitment, AnchorProof, EvidentialError, EvidentialReceipt};
+use crate::anchor::verify_anchor_proof;
+use crate::protocol::{
+    AnchorCommitment, AnchorProof, DaemonReceiptSigner, EvidenceAnchor, EvidentialError,
+    EvidentialReceipt, WalEntry,
+};
+use crate::wal::SqliteWalConnection;
 use arkhe_core::evidence::EvidenceEnvelope;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
@@ -89,6 +95,138 @@ pub struct AsyncPersistenceHandle {
 }
 
 impl AsyncPersistenceHandle {
+    /// Inicia o actor dedicado de persistência em uma thread SO própria (`std::thread::spawn`)
+    /// com a capacidade padrão de fila limitada (`DEFAULT_PERSISTENCE_QUEUE_CAPACITY`).
+    pub async fn spawn(
+        wal_path: &Path,
+        anchor: Arc<dyn EvidenceAnchor>,
+        signer: Arc<dyn DaemonReceiptSigner>,
+        pinned_anchor_pk_hex: String,
+    ) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
+        Self::spawn_with_capacity(
+            wal_path,
+            anchor,
+            signer,
+            pinned_anchor_pk_hex,
+            DEFAULT_PERSISTENCE_QUEUE_CAPACITY,
+        )
+        .await
+    }
+
+    /// Inicia o actor dedicado de persistência em uma thread SO própria (`std::thread::spawn`)
+    /// com capacidade explícita de fila limitada e política fail-closed de sobrecarga.
+    ///
+    /// A thread dedicada detém a posse exclusiva da conexão SQLite (`SqliteWalConnection`) e
+    /// executa abertura/replay do WAL, reconciliação da âncora, `anchor_commitment`, verificação
+    /// de prova, assinatura `ML-DSA-65` e `wal.append_atomic` fora das worker threads Tokio.
+    pub async fn spawn_with_capacity(
+        wal_path: &Path,
+        anchor: Arc<dyn EvidenceAnchor>,
+        signer: Arc<dyn DaemonReceiptSigner>,
+        pinned_anchor_pk_hex: String,
+        queue_capacity: usize,
+    ) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
+        if queue_capacity == 0 {
+            return Err(EvidentialError::Wal(
+                "capacidade da fila de persistência deve ser maior que zero (fail-closed)".into(),
+            ));
+        }
+
+        let entry_count = Arc::new(AtomicU64::new(0));
+        let full_scan_count = Arc::new(AtomicU64::new(0));
+        let (tx, mut rx) = mpsc::channel::<PersistenceCommand>(queue_capacity);
+        let (init_tx, init_rx) = oneshot::channel::<Result<Vec<WalEntry>, EvidentialError>>();
+
+        let actor_wal_path = wal_path.to_path_buf();
+        let actor_entry_count = Arc::clone(&entry_count);
+        let actor_full_scan_count = Arc::clone(&full_scan_count);
+        let normalized_anchor_pk = pinned_anchor_pk_hex.trim().to_ascii_lowercase();
+
+        std::thread::Builder::new()
+            .name("arkhe-evidential-persistence".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let msg = format!(
+                            "falha ao inicializar runtime isolado do actor de persistência: {err}"
+                        );
+                        let _ = init_tx.send(Err(EvidentialError::PersistenceUnavailable(msg)));
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let (mut wal, entries) = match SqliteWalConnection::open_and_load(
+                        &actor_wal_path,
+                        actor_entry_count,
+                        actor_full_scan_count,
+                    ) {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let wal_tip = match wal.wal_tip() {
+                        Ok(tip) => tip,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    if let Err(err) = anchor.reconcile_with_wal_tip(&wal_tip).await {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+
+                    if init_tx.send(Ok(entries)).is_err() {
+                        return;
+                    }
+
+                    while let Some(cmd) = rx.recv().await {
+                        match cmd {
+                            PersistenceCommand::AnchorAndAppend { request, reply } => {
+                                let outcome = execute_anchor_and_append(
+                                    &mut wal,
+                                    anchor.as_ref(),
+                                    signer.as_ref(),
+                                    &normalized_anchor_pk,
+                                    request,
+                                )
+                                .await;
+                                let _ = reply.send(outcome);
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|e| {
+                EvidentialError::PersistenceUnavailable(format!(
+                    "falha ao iniciar thread dedicada de persistência: {e}"
+                ))
+            })?;
+
+        let entries = init_rx.await.map_err(|_| {
+            EvidentialError::PersistenceUnavailable(
+                "actor de persistência encerrou antes de concluir a inicialização".into(),
+            )
+        })??;
+
+        let handle = Self::from_channel(
+            tx,
+            queue_capacity,
+            PersistenceOverloadPolicy::FailClosedRejectImmediate,
+            entry_count,
+            full_scan_count,
+        )?;
+        Ok((handle, entries))
+    }
+
     /// Constrói um `AsyncPersistenceHandle` a partir de um canal limitado já conectado ao actor.
     pub fn from_channel(
         tx: mpsc::Sender<PersistenceCommand>,
@@ -164,6 +302,54 @@ impl AsyncPersistenceHandle {
             )
         })?
     }
+}
+
+async fn execute_anchor_and_append(
+    wal: &mut SqliteWalConnection,
+    anchor: &dyn EvidenceAnchor,
+    signer: &dyn DaemonReceiptSigner,
+    pinned_anchor_pk_hex: &str,
+    request: AnchorAndAppendRequest,
+) -> Result<AnchorAndAppendOutcome, PersistenceStageError> {
+    let AnchorAndAppendRequest {
+        commitment,
+        envelope,
+    } = request;
+
+    // 1. Âncora ANTES do WAL: qualquer falha ou prova forjável aborta sem tocar no SQLite WAL.
+    let anchor_proof = anchor
+        .anchor_commitment(&commitment)
+        .await
+        .map_err(PersistenceStageError::AnchorFailed)?;
+    verify_anchor_proof(&commitment, &anchor_proof, pinned_anchor_pk_hex)
+        .map_err(PersistenceStageError::AnchorFailed)?;
+
+    // 2. Assina o recibo evidencial com a chave ML-DSA-65 fixada do daemon.
+    let receipt = signer
+        .sign_receipt(
+            &envelope.record_hash.to_hex(),
+            &commitment.prospective_mmr_root.to_hex(),
+            commitment.prospective_leaf_count,
+            commitment.wal_sequence,
+            &anchor_proof.anchor_id,
+            &anchor_proof.proof_digest_hex,
+        )
+        .map_err(PersistenceStageError::SigningFailed)?;
+
+    // 3. Persiste atomicamente no SQLite WAL em transação BEGIN IMMEDIATE com synchronous = FULL.
+    let wal_entry = WalEntry {
+        wal_sequence: commitment.wal_sequence,
+        envelope,
+        anchor_proof: anchor_proof.clone(),
+        receipt: receipt.clone(),
+    };
+    wal.append_atomic(&wal_entry)
+        .map_err(PersistenceStageError::WalPersistFailed)?;
+
+    Ok(AnchorAndAppendOutcome {
+        anchor_proof,
+        receipt,
+    })
 }
 
 #[cfg(test)]
