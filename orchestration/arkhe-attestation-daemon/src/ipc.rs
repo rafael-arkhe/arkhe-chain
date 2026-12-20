@@ -324,6 +324,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    CoiViolation,
     ConflictOfInterestRejected,
     AttestationRejected,
     SerializationError,
@@ -961,6 +962,14 @@ async fn handle_connection(
                                 | VerifierError::Ledger(LedgerError::LockPoisoned)),
                             ) => AttestationIpcResponse::fail_closed(
                                 AttestationIpcErrorCode::LedgerPersistenceIo,
+                                err.to_string(),
+                            ),
+                            Err(
+                                err @ (VerifierError::InvalidReplicationKey { .. }
+                                | VerifierError::SameAuthorAndReplicatorKey { .. }
+                                | VerifierError::CoiViolation(_)),
+                            ) => AttestationIpcResponse::fail_closed(
+                                AttestationIpcErrorCode::CoiViolation,
                                 err.to_string(),
                             ),
                             Err(err) => AttestationIpcResponse::fail_closed(

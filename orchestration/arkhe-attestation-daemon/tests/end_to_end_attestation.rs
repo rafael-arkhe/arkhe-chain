@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arkhe_attestation_daemon::{
-    send_ipc_command, AttestationIpcCommand, AttestationRequest, AuthorIdentity,
-    OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
+    send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationRequest,
+    AuthorIdentity, OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -466,6 +466,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel.clone(),
             worker: worker_rel.clone(),
             policy: pol_rel.clone(),
@@ -573,6 +574,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_agent.clone(),
             worker: worker_agent.clone(),
             policy: pol_agent.clone(),
@@ -677,6 +679,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rsi,
             worker: worker_rsi,
             policy: pol_rsi,
@@ -717,6 +720,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_down,
             worker: worker_down,
             policy: pol_down,
@@ -754,6 +758,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel,
             worker: worker_rel,
             policy: pol_rel,
@@ -785,6 +790,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_next,
             worker: worker_next,
             policy: pol_next,
