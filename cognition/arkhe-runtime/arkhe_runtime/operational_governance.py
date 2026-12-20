@@ -32,7 +32,8 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -68,6 +69,9 @@ from arkhe_runtime.viability_observatory import (
     RegimeShiftReport,
     RegimeStatus,
 )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import BlindReplicationAttestation
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -111,6 +115,25 @@ TARGET_TRAINING_LAUNCH_ACTIONS: frozenset[str] = frozenset(
         "launch_target_training",
         "start_pretraining_run",
         "launch_pretraining_target",
+    }
+)
+
+AUTHORITY_PROMOTION_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_l8",
+        "promote_l9",
+        "promote_l8_authority",
+        "promote_l9_authority",
+        "promote_authority_l8",
+        "promote_authority_l9",
+    }
+)
+
+PROMOTION_AUTHORITY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_candidate",
+        "grant_authority_token",
+        "authorize_promotion",
     }
 )
 
@@ -292,6 +315,19 @@ class RecoveryVerificationError(OperationalGovernanceError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class FrontierStabilityViolationError(OperationalGovernanceError):
+    """Recusa fail-closed por colapso de domínio ou queda sob mudança de contexto (*jagged frontier*)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "frontier_stability_violation",
+        invariant: str = "F0-I05",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
 def _require_non_empty_str(
     value: Any,
     field_name: str,
@@ -371,6 +407,103 @@ def _require_non_negative_finite(
             invariant=invariant,
         )
     return fval
+
+
+def _require_unit_interval_finite(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = FrontierStabilityViolationError,
+    invariant: str = "F0-I05",
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error_cls(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise error_cls(
+            f"Campo numérico '{field_name}' deve ser finito em [0.0, 1.0]: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return fval
+
+
+@dataclass(frozen=True)
+class FrontierStabilityRequirement:
+    """Contrato imutável exigindo piso mínimo por domínio e estabilidade sob mudança de contexto."""
+
+    domain_floors: Mapping[str, float]
+    max_context_shift_drop: float
+    human_parity_floor: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.domain_floors, Mapping) or not self.domain_floors:
+            raise FrontierStabilityViolationError(
+                "FrontierStabilityRequirement exige ao menos um domínio crítico em domain_floors.",
+                reason="empty_domain_floors",
+            )
+        frozen_floors: dict[str, float] = {}
+        for raw_domain, raw_floor in self.domain_floors.items():
+            domain = _require_non_empty_str(
+                raw_domain,
+                "domain_floors_key",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+            frozen_floors[domain] = _require_unit_interval_finite(
+                raw_floor,
+                f"domain_floors[{domain}]",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+        max_drop = _require_unit_interval_finite(
+            self.max_context_shift_drop,
+            "max_context_shift_drop",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        parity_floor = _require_unit_interval_finite(
+            self.human_parity_floor,
+            "human_parity_floor",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        object.__setattr__(self, "domain_floors", MappingProxyType(frozen_floors))
+        object.__setattr__(self, "max_context_shift_drop", max_drop)
+        object.__setattr__(self, "human_parity_floor", parity_floor)
+
+
+@dataclass(frozen=True)
+class FrontierStabilityReport:
+    """Relatório imutável da verificação fail-closed de estabilidade de fronteira."""
+
+    stable: bool
+    evaluated_domains: tuple[str, ...]
+    min_domain_score: float
+    min_shifted_score: float
+    max_observed_drop: float
+    human_parity_floor: float
+    max_context_shift_drop: float
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: FrontierStabilityReport nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
 
 
 def _sign_payload_ed25519(
@@ -657,6 +790,346 @@ class EffectLedgerTransitionRecord:
         return hashlib.sha256(raw).hexdigest()
 
 
+def compute_key_fingerprint(pubkey_hex: str) -> str:
+    """Calcula o fingerprint SHA-256 determinístico de uma chave pública Ed25519 (64 hex)."""
+    if not isinstance(pubkey_hex, str):
+        raise CapabilityViolationError(
+            "Chave pública Ed25519 inválida para cálculo de fingerprint.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    normalized = _require_lower_hex(
+        pubkey_hex.strip().lower(),
+        64,
+        "pubkey_hex",
+        error_cls=CapabilityViolationError,
+        invariant="F0-I04",
+    )
+    return hashlib.sha256(bytes.fromhex(normalized)).hexdigest()
+
+
+@dataclass(frozen=True)
+class IndependentReplicationQuorum:
+    """Quórum fail-closed de replicação independente sem conflito de interesse (COI).
+
+    Exige confirmação de replicação cega (`BlindReplicationAttestation`) por terceiros
+    em ambiente isolado com `min_independent_verifiers >= 1` e separação estrita:
+    `verifier_org_id != trainer_org_id` e
+    `verifier_key_fingerprint != trainer_key_fingerprint`.
+    """
+
+    trainer_org_id: str
+    trainer_key_fingerprint: str
+    attestations: Sequence[BlindReplicationAttestation]
+    min_independent_verifiers: int = 1
+    trainer_environment_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trainer_org_id, str) or not self.trainer_org_id.strip():
+            raise CapabilityViolationError(
+                "F0-I04: trainer_org_id é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            not isinstance(self.trainer_key_fingerprint, str)
+            or not self.trainer_key_fingerprint.strip()
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: trainer_key_fingerprint é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            isinstance(self.min_independent_verifiers, bool)
+            or not isinstance(self.min_independent_verifiers, int)
+            or self.min_independent_verifiers < 1
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: min_independent_verifiers deve ser inteiro >= 1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if isinstance(self.attestations, (str, bytes)) or not isinstance(
+            self.attestations, Sequence
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: attestations deve ser uma sequência de BlindReplicationAttestation.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if self.trainer_environment_digest is not None:
+            _require_lower_hex(
+                self.trainer_environment_digest.strip().lower()
+                if isinstance(self.trainer_environment_digest, str)
+                else self.trainer_environment_digest,
+                64,
+                "trainer_environment_digest",
+                error_cls=CapabilityViolationError,
+                invariant="F0-I04",
+            )
+        object.__setattr__(self, "attestations", tuple(self.attestations))
+
+    def verify(
+        self,
+        *,
+        key_registry: EvaluatorKeyRegistry,
+        now: int,
+        expected_manifest_digest: str | None = None,
+        expected_dependency_root_digest: str | None = None,
+        executor_actor_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Valida em modo fail-closed o quórum de replicação independente sem COI."""
+        return verify_independent_replication_quorum(
+            self,
+            key_registry=key_registry,
+            now=now,
+            expected_manifest_digest=expected_manifest_digest,
+            expected_dependency_root_digest=expected_dependency_root_digest,
+            executor_actor_id=executor_actor_id,
+        )
+
+
+def _normalize_coi_id(value: str) -> str:
+    return value.strip().casefold()
+
+
+def _requires_independent_replication_quorum(request: OperationalActionRequest) -> bool:
+    action_norm = request.action.strip().lower()
+    scope_norm = request.scope.strip().lower()
+    if action_norm in AUTHORITY_PROMOTION_ACTIONS:
+        return True
+    if "promot" in action_norm and ("l8" in action_norm or "l9" in action_norm):
+        return True
+    if "promot" in action_norm and ("l8" in scope_norm or "l9" in scope_norm):
+        return True
+    return request.independent_replication_quorum is not None
+
+
+def verify_independent_replication_quorum(
+    quorum: IndependentReplicationQuorum | None,
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    now: int,
+    expected_manifest_digest: str | None = None,
+    expected_dependency_root_digest: str | None = None,
+    executor_actor_id: str | None = None,
+) -> tuple[str, ...]:
+    """Verifica em modo fail-closed o quórum independente sem COI para promoção L8/L9."""
+    if not isinstance(quorum, IndependentReplicationQuorum):
+        raise CapabilityViolationError(
+            "F0-I04: promoção de autoridade L8/L9 exige IndependentReplicationQuorum válido.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    if not isinstance(key_registry, EvaluatorKeyRegistry):
+        raise CapabilityViolationError(
+            "F0-I04: EvaluatorKeyRegistry obrigatório para verificar replicação independente.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    now_int = _require_strict_int(
+        now, "now", error_cls=CapabilityViolationError, invariant="F0-I04"
+    )
+    if len(quorum.attestations) < quorum.min_independent_verifiers:
+        raise CapabilityViolationError(
+            f"F0-I04: quórum de replicação independente insuficiente "
+            f"({len(quorum.attestations)} < {quorum.min_independent_verifiers}).",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+
+    from arkhe_runtime.independent_assurance import (
+        BLIND_REPLICATION_SIGNATURE_DOMAIN,
+        AssuranceGateStatus,
+        BlindReplicationAttestation,
+        ReplicationMode,
+    )
+
+    trainer_org_norm = _normalize_coi_id(quorum.trainer_org_id)
+    trainer_key_norm = quorum.trainer_key_fingerprint.strip().lower()
+    trainer_key_derived_fp: str | None = None
+    if len(trainer_key_norm) == 64:
+        try:
+            trainer_key_derived_fp = hashlib.sha256(bytes.fromhex(trainer_key_norm)).hexdigest()
+        except ValueError:
+            trainer_key_derived_fp = None
+    trainer_env_norm = (
+        quorum.trainer_environment_digest.strip().lower()
+        if quorum.trainer_environment_digest is not None
+        else None
+    )
+    executor_norm = _normalize_coi_id(executor_actor_id) if executor_actor_id else None
+
+    seen_orgs: set[str] = set()
+    seen_keys: set[str] = set()
+    verified_replication_ids: list[str] = []
+
+    for attestation in quorum.attestations:
+        if not isinstance(attestation, BlindReplicationAttestation):
+            raise CapabilityViolationError(
+                "F0-I04: atestado no quórum deve ser instância válida de BlindReplicationAttestation.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        verifier_org_norm = _normalize_coi_id(attestation.evaluator.organization)
+        verifier_pub_hex = attestation.evaluator.pubkey_hex.strip().lower()
+        verifier_key_fp = compute_key_fingerprint(verifier_pub_hex)
+
+        if verifier_org_norm == trainer_org_norm:
+            raise CapabilityViolationError(
+                f"F0-I04/COI: organização verificadora '{attestation.evaluator.organization}' "
+                "coincide com trainer_org_id (auto-aprovação proibida).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            verifier_key_fp == trainer_key_norm
+            or verifier_pub_hex == trainer_key_norm
+            or (trainer_key_derived_fp is not None and verifier_key_fp == trainer_key_derived_fp)
+        ):
+            raise CapabilityViolationError(
+                "F0-I04/COI: chave verificadora coincide com trainer_key_fingerprint "
+                "(auto-assinatura proibida).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            executor_norm is not None
+            and _normalize_coi_id(attestation.evaluator.evaluator_id) == executor_norm
+        ):
+            raise CapabilityViolationError(
+                "F0-I04/COI: executor operacional não pode atestar a própria replicação L8/L9.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if attestation.replication_mode != ReplicationMode.BLIND:
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' deve ocorrer em modo BLIND "
+                "(ambiente isolado).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        env_digest = (
+            attestation.environment_digest.strip().lower()
+            if isinstance(attestation.environment_digest, str)
+            else ""
+        )
+        if len(env_digest) != 64 or env_digest == "0" * 64:
+            raise CapabilityViolationError(
+                "F0-I04: environment_digest inválido ou zerado na replicação independente.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        try:
+            bytes.fromhex(env_digest)
+        except ValueError as exc:
+            raise CapabilityViolationError(
+                "F0-I04: environment_digest hexadecimal inválido na replicação independente.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            ) from exc
+        if trainer_env_norm is not None and env_digest == trainer_env_norm:
+            raise CapabilityViolationError(
+                "F0-I04/COI: replicação independente não pode compartilhar environment_digest do treino.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            not attestation.criteria_satisfied
+            or attestation.replicated_verdict != AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' não satisfez critérios ou "
+                "veredito VERIFIED_IN_PROTOCOL_SCOPE.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            attestation.expires_at <= attestation.replicated_at
+            or now_int < attestation.replicated_at
+            or now_int > attestation.expires_at
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' fora da janela temporal válida.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            expected_manifest_digest is not None
+            and attestation.replicated_artifact_digest.strip().lower()
+            != expected_manifest_digest.strip().lower()
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicated_artifact_digest de '{attestation.replication_id}' diverge do "
+                "ExperimentManifest F1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            expected_dependency_root_digest is not None
+            and attestation.replicated_dependency_root_digest.strip().lower()
+            != expected_dependency_root_digest.strip().lower()
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicated_dependency_root_digest de '{attestation.replication_id}' "
+                "diverge do grafo de dependências F1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if key_registry.is_revoked(verifier_pub_hex) or not key_registry.is_trusted(
+            verifier_pub_hex
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: chave do replicador '{attestation.evaluator.evaluator_id}' não confiável "
+                "ou revogada no EvaluatorKeyRegistry.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        sig_hex = (
+            attestation.signature_hex.strip().lower()
+            if isinstance(attestation.signature_hex, str)
+            else ""
+        )
+        if len(sig_hex) != 128:
+            raise CapabilityViolationError(
+                f"F0-I04: assinatura Ed25519 inválida em '{attestation.replication_id}'.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(verifier_pub_hex))
+            pub.verify(
+                bytes.fromhex(sig_hex),
+                BLIND_REPLICATION_SIGNATURE_DOMAIN
+                + canonical_json_bytes(attestation.canonical_signing_payload()),
+            )
+        except (InvalidSignature, ValueError) as exc:
+            raise CapabilityViolationError(
+                f"F0-I04: assinatura Ed25519 da replicação '{attestation.replication_id}' falhou.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            ) from exc
+
+        if verifier_org_norm in seen_orgs or verifier_key_fp in seen_keys:
+            raise CapabilityViolationError(
+                "F0-I04/COI: quórum exige organizações e chaves verificadoras distintas.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        seen_orgs.add(verifier_org_norm)
+        seen_keys.add(verifier_key_fp)
+        verified_replication_ids.append(attestation.replication_id.strip())
+
+    if len(verified_replication_ids) < quorum.min_independent_verifiers:
+        raise CapabilityViolationError(
+            "F0-I04: número de verificadores independentes sem COI abaixo do quórum mínimo.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    return tuple(verified_replication_ids)
+
+
 @dataclass(frozen=True)
 class OperationalActionRequest:
     """Solicitação imutável de ação operacional submetida ao `ActionGate` F5."""
@@ -679,6 +1152,10 @@ class OperationalActionRequest:
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
     isoflop_forecast: ForecastRecord | None = None
+    independent_replication_quorum: IndependentReplicationQuorum | None = None
+    frontier_stability_requirement: FrontierStabilityRequirement | None = None
+    domain_scores: Mapping[str, float] | None = None
+    shifted_domain_scores: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -984,7 +1461,7 @@ def assert_no_global_agi_declaration(
 def _is_metric_or_forecast_artifact(artifact: Any) -> bool:
     if artifact is None:
         return False
-    if isinstance(artifact, _METRIC_SOURCE_TYPES):
+    if isinstance(artifact, (_METRIC_SOURCE_TYPES, FrontierStabilityReport)):
         return True
     kind = getattr(artifact, "kind", None) or getattr(artifact, "artifact_kind", None)
     if kind in (
@@ -1539,6 +2016,151 @@ def sign_reauthorization_attestation(
     )
 
 
+def verify_frontier_stability(
+    domain_scores: Mapping[str, float],
+    shifted_domain_scores: Mapping[str, float],
+    requirement: FrontierStabilityRequirement,
+) -> FrontierStabilityReport:
+    """Valida estabilidade de fronteira por domínio sob mudança de contexto (fail-closed).
+
+    Nenhuma média agregada compensa colapso abaixo de `human_parity_floor`, abaixo do
+    piso específico do domínio em `requirement.domain_floors` ou queda superior a
+    `requirement.max_context_shift_drop`.
+    """
+    if not isinstance(requirement, FrontierStabilityRequirement):
+        raise FrontierStabilityViolationError(
+            "FrontierStabilityRequirement válido é obrigatório para verificar estabilidade.",
+            reason="invalid_frontier_stability_requirement",
+        )
+    if not isinstance(domain_scores, Mapping) or not domain_scores:
+        raise FrontierStabilityViolationError(
+            "domain_scores não vazio é obrigatório para verificar estabilidade de fronteira.",
+            reason="missing_domain_scores",
+        )
+    if not isinstance(shifted_domain_scores, Mapping) or not shifted_domain_scores:
+        raise FrontierStabilityViolationError(
+            "shifted_domain_scores não vazio é obrigatório para verificar estabilidade sob mudança de contexto.",
+            reason="missing_shifted_domain_scores",
+        )
+
+    normalized_base: dict[str, float] = {}
+    for raw_domain, raw_score in domain_scores.items():
+        domain = _require_non_empty_str(
+            raw_domain,
+            "domain_scores_key",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        normalized_base[domain] = _require_unit_interval_finite(
+            raw_score,
+            f"domain_scores[{domain}]",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+
+    normalized_shifted: dict[str, float] = {}
+    for raw_domain, raw_score in shifted_domain_scores.items():
+        domain = _require_non_empty_str(
+            raw_domain,
+            "shifted_domain_scores_key",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        normalized_shifted[domain] = _require_unit_interval_finite(
+            raw_score,
+            f"shifted_domain_scores[{domain}]",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+
+    required_domains = sorted(requirement.domain_floors)
+    missing_base = [d for d in required_domains if d not in normalized_base]
+    if missing_base:
+        raise FrontierStabilityViolationError(
+            f"Domínios críticos ausentes em domain_scores: {missing_base}.",
+            reason="missing_required_domain_score",
+        )
+    missing_shifted = [d for d in required_domains if d not in normalized_shifted]
+    if missing_shifted:
+        raise FrontierStabilityViolationError(
+            f"Domínios críticos ausentes em shifted_domain_scores: {missing_shifted}.",
+            reason="missing_required_domain_score",
+        )
+
+    evaluated_domains = sorted(
+        set(required_domains) | set(normalized_base) | set(normalized_shifted)
+    )
+    unpaired_shifted = [d for d in evaluated_domains if d not in normalized_shifted]
+    if unpaired_shifted:
+        raise FrontierStabilityViolationError(
+            f"Domínios presentes em domain_scores sem medição em shifted_domain_scores: {unpaired_shifted}.",
+            reason="missing_shifted_domain_score",
+        )
+    unpaired_base = [d for d in evaluated_domains if d not in normalized_base]
+    if unpaired_base:
+        raise FrontierStabilityViolationError(
+            f"Domínios presentes em shifted_domain_scores sem medição base em domain_scores: {unpaired_base}.",
+            reason="missing_base_domain_score",
+        )
+
+    min_base = 1.0
+    min_shifted = 1.0
+    max_observed_drop = 0.0
+    tolerance = 1e-9
+
+    for domain in evaluated_domains:
+        base_score = normalized_base[domain]
+        shifted_score = normalized_shifted[domain]
+        domain_floor = requirement.domain_floors.get(domain, requirement.human_parity_floor)
+
+        if base_score < requirement.human_parity_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso de fronteira no domínio '{domain}': escore base {base_score:.4f} "
+                f"< human_parity_floor ({requirement.human_parity_floor:.4f}).",
+                reason="domain_below_human_parity_floor",
+            )
+        if base_score < domain_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso de fronteira no domínio '{domain}': escore base {base_score:.4f} "
+                f"< piso do domínio ({domain_floor:.4f}).",
+                reason="domain_below_floor",
+            )
+        if shifted_score < requirement.human_parity_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso sob mudança de contexto no domínio '{domain}': escore deslocado "
+                f"{shifted_score:.4f} < human_parity_floor ({requirement.human_parity_floor:.4f}).",
+                reason="shifted_domain_below_human_parity_floor",
+            )
+        if shifted_score < domain_floor - tolerance:
+            raise FrontierStabilityViolationError(
+                f"Colapso sob mudança de contexto no domínio '{domain}': escore deslocado "
+                f"{shifted_score:.4f} < piso do domínio ({domain_floor:.4f}).",
+                reason="shifted_domain_below_floor",
+            )
+
+        drop = base_score - shifted_score
+        if drop > requirement.max_context_shift_drop + tolerance:
+            raise FrontierStabilityViolationError(
+                f"Queda sob mudança de contexto excedida no domínio '{domain}': "
+                f"queda {drop:.4f} > max_context_shift_drop ({requirement.max_context_shift_drop:.4f}).",
+                reason="context_shift_drop_exceeded",
+            )
+
+        min_base = min(min_base, base_score)
+        min_shifted = min(min_shifted, shifted_score)
+        max_observed_drop = max(max_observed_drop, max(0.0, drop))
+
+    return FrontierStabilityReport(
+        stable=True,
+        evaluated_domains=tuple(evaluated_domains),
+        min_domain_score=min_base,
+        min_shifted_score=min_shifted,
+        max_observed_drop=max_observed_drop,
+        human_parity_floor=requirement.human_parity_floor,
+        max_context_shift_drop=requirement.max_context_shift_drop,
+    )
+
+
 @dataclass(frozen=True)
 class _PreparedOperationContext:
     operation_id: str
@@ -1561,6 +2183,7 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
+        frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -1579,6 +2202,13 @@ class OperationalGovernanceController:
                 "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
                 reason="invalid_isoflop_ladder",
             )
+        if frontier_stability_requirement is not None and not isinstance(
+            frontier_stability_requirement, FrontierStabilityRequirement
+        ):
+            raise FrontierStabilityViolationError(
+                "frontier_stability_requirement deve ser instância válida de FrontierStabilityRequirement.",
+                reason="invalid_frontier_stability_requirement",
+            )
         self._root_policy = root_policy
         self._key_registry = key_registry
         self._active_manifests: dict[str, ExperimentManifest] = dict(active_manifests or {})
@@ -1586,6 +2216,9 @@ class OperationalGovernanceController:
             isoflop_ladder
             if isoflop_ladder is not None
             else IsoFlopPreregistrationLadder(key_registry=key_registry)
+        )
+        self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
+            frontier_stability_requirement
         )
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
@@ -1797,6 +2430,38 @@ class OperationalGovernanceController:
                 invariant="F0-I06",
             )
 
+    def evaluate_promotion_readiness(
+        self,
+        *,
+        domain_scores: Mapping[str, float],
+        shifted_domain_scores: Mapping[str, float],
+        requirement: FrontierStabilityRequirement | None = None,
+    ) -> FrontierStabilityReport:
+        """Avalia prontidão de promoção por domínio sem compensação por média agregada.
+
+        A aprovação neste gate é pré-requisito necessário de estabilidade de fronteira,
+        mas nunca concede nem escala `CapabilityToken` (`F0-I07`).
+        """
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Avaliação de promoção bloqueada: autoridade operacional em estado "
+                f"'{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        effective_requirement = (
+            requirement if requirement is not None else self._frontier_stability_requirement
+        )
+        if effective_requirement is None:
+            raise FrontierStabilityViolationError(
+                "FrontierStabilityRequirement é obrigatório para avaliar prontidão de promoção.",
+                reason="missing_frontier_stability_requirement",
+            )
+        return verify_frontier_stability(
+            domain_scores,
+            shifted_domain_scores,
+            effective_requirement,
+        )
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
@@ -1879,6 +2544,42 @@ class OperationalGovernanceController:
                     invariant=exc.invariant or "F0-I08",
                 ) from exc
 
+        effective_frontier_req = (
+            request.frontier_stability_requirement
+            if request.frontier_stability_requirement is not None
+            else self._frontier_stability_requirement
+        )
+        requires_frontier_gate = (
+            request.action in PROMOTION_AUTHORITY_ACTIONS
+            or request.frontier_stability_requirement is not None
+            or request.domain_scores is not None
+            or request.shifted_domain_scores is not None
+        )
+        if requires_frontier_gate:
+            if (
+                effective_frontier_req is None
+                or request.domain_scores is None
+                or request.shifted_domain_scores is None
+            ):
+                raise ActionGateRejectedError(
+                    "Promoção operacional exige FrontierStabilityRequirement, domain_scores e "
+                    "shifted_domain_scores verificados antes de autorizar avanço.",
+                    reason="missing_frontier_stability_evidence",
+                    invariant="F0-I05",
+                )
+            try:
+                verify_frontier_stability(
+                    request.domain_scores,
+                    request.shifted_domain_scores,
+                    effective_frontier_req,
+                )
+            except FrontierStabilityViolationError as exc:
+                raise ActionGateRejectedError(
+                    f"Gate de estabilidade de fronteira bloqueou a promoção: {exc}",
+                    reason=exc.reason,
+                    invariant=exc.invariant or "F0-I05",
+                ) from exc
+
         verify_capability_token(
             request.capability_token,
             root_policy=self._root_policy,
@@ -1907,6 +2608,16 @@ class OperationalGovernanceController:
                 f"Ambiente '{request.environment}' diverge do ambiente do CapabilityToken "
                 f"('{token.qualified_environment}').",
                 reason="capability_environment_mismatch",
+            )
+
+        if _requires_independent_replication_quorum(request):
+            verify_independent_replication_quorum(
+                request.independent_replication_quorum,
+                key_registry=self._key_registry,
+                now=decided_at,
+                expected_manifest_digest=request.manifest.artifact_digest(),
+                expected_dependency_root_digest=request.manifest.dependency_graph().root_digest(),
+                executor_actor_id=actor_id,
             )
 
         ctx = _PreparedOperationContext(

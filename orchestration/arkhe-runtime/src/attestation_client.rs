@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use arkhe_attestation_daemon::{send_ipc_command, AttestationIpcCommand, AttestationRequest};
+use arkhe_attestation_daemon::{
+    send_ipc_command, AttestationIpcCommand, AttestationRequest, ThirdPartyAttestationHeader,
+};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
@@ -66,11 +68,15 @@ impl AttestationClient {
     pub async fn request_attestation(
         &self,
         request: AttestationRequest,
+        third_party_header: ThirdPartyAttestationHeader,
     ) -> Result<SignedConstitutionalAttestation, AttestationClientError> {
+        let policy_version_digest = request.policy.policy_digest;
         let resp = send_ipc_command(
             &self.socket_path,
             &AttestationIpcCommand::Attest {
                 request: Box::new(request),
+                third_party_header: Some(third_party_header),
+                policy_version_digest,
             },
         )
         .await

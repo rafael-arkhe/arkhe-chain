@@ -7,7 +7,8 @@ use arkhe_gate_fp_core::{
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
-    to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdResult,
+    to_json_binary, Api, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdError,
+    StdResult, Storage,
 };
 use cw2::set_contract_version;
 use sha2::{Digest, Sha256};
@@ -17,13 +18,13 @@ use crate::msg::{
     ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, GateDecisionMsg, GateLedgerEntry,
     GateLedgerEntryResponse, GatePolicyMsg, GatePolicyResponse, GateProposalMsg, GateStateResponse,
     GovernanceMandateMsg, InstantiateMsg, LedgerEntryResponse, LedgerLengthResponse,
-    MandateResponse, MirrorLedgerEntry, QueryMsg, StateResponse, ValidatorSignature,
-    FIXED_POINT_SCALE,
+    MandateResponse, MirrorLedgerEntry, QueryMsg, RevokedSkillResponse, SkillRevocationEvent,
+    StateResponse, ValidatorSignature, EMERGENCY_REVOKE_TIMELOCK_SECS, FIXED_POINT_SCALE,
 };
 use crate::state::{
     Config, GateConfig, GateRuntimeState, MirrorState, APPROVED_TRANSITIONS, CONFIG,
     CONSUMED_PROPOSALS, GATE_CONFIG, GATE_LEDGER, GATE_STATE, LEDGER, MANDATES, MIRROR_STATE,
-    REGISTERED_MODELS, SUPERSEDED_HASHES,
+    REGISTERED_MODELS, REVOKED_SKILLS, SUPERSEDED_HASHES,
 };
 
 const CONTRACT_NAME: &str = "crates.io:metacognitive-gate";
@@ -31,6 +32,8 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Separador de domínio canônico para snapshots assinados emitidos pelo hub EVM.
 pub const SNAPSHOT_DOMAIN_PREFIX: &str = "ARKHE-EVM-HUB-METACOGNITIVE-SNAPSHOT-V1";
+/// Separador de domínio canônico para eventos de revogação emergencial de skill do hub EVM.
+pub const SKILL_REVOCATION_DOMAIN_PREFIX: &str = "ARKHE-EVM-AEGIS-SKILL-REVOCATION-V1";
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const REJECTED_INVALID_METRICS: &str = "REJECTED_INVALID_METRICS";
@@ -43,6 +46,44 @@ pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGE
 pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
+pub const REJECTED_REVOKED_SKILL: &str = "REJECTED_REVOKED_SKILL";
+
+/// Normaliza um identificador de skill (`bytes32` em hex ou string de escopo) para chave canônica.
+pub fn canonical_skill_key(skill_id: &str) -> String {
+    let trimmed = skill_id.trim();
+    if let Some(bytes) = parse_hash32_hex(trimmed) {
+        format!("0x{}", hex_encode(&bytes))
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Calcula o digest canônico separado por domínio de um `SkillRevocationEvent`
+/// vinculado ao hub EVM e à cadeia CosmWasm destino.
+pub fn compute_skill_revocation_digest(
+    evm_hub_chain_id: u64,
+    evm_hub_contract: &str,
+    target_chain_id: &str,
+    event: &SkillRevocationEvent,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SKILL_REVOCATION_DOMAIN_PREFIX.as_bytes());
+    hasher.update(b"|");
+    hasher.update(evm_hub_chain_id.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(evm_hub_contract.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(target_chain_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(canonical_skill_key(&event.skill_id).as_bytes());
+    hasher.update(b"|");
+    hasher.update(event.revoked_at.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(event.timelock_until.to_be_bytes());
+    hasher.update(b"|");
+    hasher.update(event.evm_tx_hash.trim().to_ascii_lowercase().as_bytes());
+    hasher.finalize().into()
+}
 
 fn canonical_hash_key(hash: &str) -> String {
     parse_hash32_hex(hash)
@@ -371,6 +412,9 @@ pub fn execute(
         ExecuteMsg::RevokeMandate { proposal_id } => {
             execute_revoke_mandate(deps, info, proposal_id)
         }
+        ExecuteMsg::SyncEmergencySkillRevocation { event, signatures } => {
+            execute_sync_emergency_skill_revocation(deps, env, event, signatures)
+        }
         ExecuteMsg::EvaluateAndPromote { proposal } => {
             execute_evaluate_and_promote(deps, env, proposal)
         }
@@ -627,6 +671,22 @@ fn execute_evaluate_and_promote(
         );
     }
 
+    // 1b. Paridade fail-closed com AegisPolicyRegistry.sol::emergencyRevokeSkill (timelock 48h):
+    // qualquer ação referenciando skill revogada ou pendente de reconciliação dentro do timelock
+    // é bloqueada deterministicamente com REJECTED_REVOKED_SKILL.
+    if find_revoked_skill_for_proposal(deps.storage, &proposal)?.is_some() {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_REVOKED_SKILL,
+            None,
+        );
+    }
+
     // 2. MG-6: validação de escopo permitido e bloqueio de tokens proibidos.
     if is_forbidden_scope(&proposal.target_scope)
         || !cfg
@@ -844,6 +904,173 @@ fn execute_evaluate_and_promote(
     )
 }
 
+fn verify_quorum_signatures(
+    api: &dyn Api,
+    config: &Config,
+    digest: &[u8; 32],
+    signatures: &[ValidatorSignature],
+) -> Result<(), ContractError> {
+    let mut seen_pubkeys: Vec<&[u8]> = Vec::with_capacity(signatures.len());
+    let mut valid_count: u32 = 0;
+
+    for sig in signatures {
+        if sig.pubkey.len() != 32 {
+            return Err(ContractError::InvalidSignerPubkey {});
+        }
+        let is_authorized = config
+            .validator_pubkeys
+            .iter()
+            .any(|k| k.as_slice() == sig.pubkey.as_slice());
+        if !is_authorized {
+            return Err(ContractError::UnauthorizedSigner {});
+        }
+        if seen_pubkeys
+            .iter()
+            .any(|prev| *prev == sig.pubkey.as_slice())
+        {
+            return Err(ContractError::DuplicateSigner {});
+        }
+        if sig.signature.len() != 64 {
+            return Err(ContractError::InvalidSignature {});
+        }
+        let verified = api
+            .ed25519_verify(digest, sig.signature.as_slice(), sig.pubkey.as_slice())
+            .unwrap_or(false);
+        if !verified {
+            return Err(ContractError::InvalidSignature {});
+        }
+        seen_pubkeys.push(sig.pubkey.as_slice());
+        valid_count = valid_count.saturating_add(1);
+    }
+
+    if valid_count < config.quorum_threshold {
+        return Err(ContractError::InsufficientQuorum {
+            required: config.quorum_threshold,
+            provided: valid_count,
+        });
+    }
+
+    Ok(())
+}
+
+fn lookup_revoked_candidate(
+    storage: &dyn Storage,
+    raw: &str,
+) -> StdResult<Option<SkillRevocationEvent>> {
+    let key = canonical_skill_key(raw);
+    if !key.is_empty() {
+        if let Some(ev) = REVOKED_SKILLS.may_load(storage, key.as_str())? {
+            return Ok(Some(ev));
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("skill:"))
+    {
+        let stripped_key = canonical_skill_key(&trimmed[6..]);
+        if !stripped_key.is_empty() {
+            return REVOKED_SKILLS.may_load(storage, stripped_key.as_str());
+        }
+    }
+    Ok(None)
+}
+
+fn find_revoked_skill_for_proposal(
+    storage: &dyn Storage,
+    proposal: &GateProposalMsg,
+) -> StdResult<Option<SkillRevocationEvent>> {
+    if let Some(ev) = lookup_revoked_candidate(storage, &proposal.target_scope)? {
+        return Ok(Some(ev));
+    }
+    lookup_revoked_candidate(storage, &proposal.new_model_id)
+}
+
+fn execute_sync_emergency_skill_revocation(
+    deps: DepsMut,
+    env: Env,
+    event: SkillRevocationEvent,
+    signatures: Vec<ValidatorSignature>,
+) -> Result<Response, ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+
+    let skill_key = canonical_skill_key(&event.skill_id);
+    if skill_key.is_empty() {
+        return Err(ContractError::Std(StdError::generic_err(
+            "REJECTED_INVALID_SKILL_REVOCATION: skill_id não pode ser vazio",
+        )));
+    }
+
+    let tx_trimmed = event.evm_tx_hash.trim();
+    let Some(tx_hash_bytes) = (tx_trimmed.starts_with("0x") || tx_trimmed.starts_with("0X"))
+        .then(|| parse_hash32_hex(tx_trimmed))
+        .flatten()
+    else {
+        return Err(ContractError::Std(StdError::generic_err(
+            "REJECTED_INVALID_SKILL_REVOCATION: evm_tx_hash deve ser hash hex de 32 bytes com prefixo 0x",
+        )));
+    };
+    let normalized_tx_hash = format!("0x{}", hex_encode(&tx_hash_bytes));
+
+    if event.revoked_at == 0
+        || event.revoked_at.checked_add(EMERGENCY_REVOKE_TIMELOCK_SECS)
+            != Some(event.timelock_until)
+    {
+        return Err(ContractError::Std(StdError::generic_err(
+            "REJECTED_INVALID_SKILL_REVOCATION: timelock_until deve corresponder a revoked_at + 48h (172800s)",
+        )));
+    }
+
+    let normalized_event = SkillRevocationEvent {
+        skill_id: skill_key.clone(),
+        revoked_at: event.revoked_at,
+        timelock_until: event.timelock_until,
+        evm_tx_hash: normalized_tx_hash.clone(),
+    };
+
+    let digest = compute_skill_revocation_digest(
+        config.evm_hub_chain_id,
+        &config.evm_hub_contract,
+        &env.block.chain_id,
+        &normalized_event,
+    );
+    verify_quorum_signatures(deps.api, &config, &digest, &signatures)?;
+
+    if REVOKED_SKILLS
+        .may_load(deps.storage, skill_key.as_str())?
+        .is_some()
+    {
+        return Err(ContractError::Std(StdError::generic_err(
+            "REJECTED_REVOKED_SKILL: revogação emergencial já registrada para esta skill",
+        )));
+    }
+
+    REVOKED_SKILLS.save(deps.storage, skill_key.as_str(), &normalized_event)?;
+
+    let digest_hex = format!("0x{}", hex_encode(&digest));
+    let revoke_event = Event::new("arkhe_evm_skill_revoked")
+        .add_attribute("skill_id", &skill_key)
+        .add_attribute("revoked_at", normalized_event.revoked_at.to_string())
+        .add_attribute(
+            "timelock_until",
+            normalized_event.timelock_until.to_string(),
+        )
+        .add_attribute("evm_tx_hash", &normalized_tx_hash)
+        .add_attribute("revocation_digest", &digest_hex);
+
+    Ok(Response::new()
+        .add_attribute("action", "sync_emergency_skill_revocation")
+        .add_attribute("skill_id", skill_key)
+        .add_attribute("revoked_at", normalized_event.revoked_at.to_string())
+        .add_attribute(
+            "timelock_until",
+            normalized_event.timelock_until.to_string(),
+        )
+        .add_attribute("evm_tx_hash", normalized_tx_hash)
+        .add_attribute("revocation_digest", digest_hex)
+        .add_event(revoke_event))
+}
+
 fn execute_sync_evm_snapshot(
     deps: DepsMut,
     env: Env,
@@ -906,46 +1133,7 @@ fn execute_sync_evm_snapshot(
 
     // 3. Verificação criptográfica Ed25519 em quórum M-de-N sobre o digest canônico.
     let digest = compute_snapshot_digest(&snapshot);
-    let mut seen_pubkeys: Vec<&[u8]> = Vec::with_capacity(signatures.len());
-    let mut valid_count: u32 = 0;
-
-    for sig in &signatures {
-        if sig.pubkey.len() != 32 {
-            return Err(ContractError::InvalidSignerPubkey {});
-        }
-        let is_authorized = config
-            .validator_pubkeys
-            .iter()
-            .any(|k| k.as_slice() == sig.pubkey.as_slice());
-        if !is_authorized {
-            return Err(ContractError::UnauthorizedSigner {});
-        }
-        if seen_pubkeys
-            .iter()
-            .any(|prev| *prev == sig.pubkey.as_slice())
-        {
-            return Err(ContractError::DuplicateSigner {});
-        }
-        if sig.signature.len() != 64 {
-            return Err(ContractError::InvalidSignature {});
-        }
-        let verified = deps
-            .api
-            .ed25519_verify(&digest, sig.signature.as_slice(), sig.pubkey.as_slice())
-            .unwrap_or(false);
-        if !verified {
-            return Err(ContractError::InvalidSignature {});
-        }
-        seen_pubkeys.push(sig.pubkey.as_slice());
-        valid_count = valid_count.saturating_add(1);
-    }
-
-    if valid_count < config.quorum_threshold {
-        return Err(ContractError::InsufficientQuorum {
-            required: config.quorum_threshold,
-            provided: valid_count,
-        });
-    }
+    verify_quorum_signatures(deps.api, &config, &digest, &signatures)?;
 
     // 4. Atualiza estado espelhado e registra entrada append-only no ledger local.
     let seq = state.ledger_length;
@@ -981,7 +1169,7 @@ fn execute_sync_evm_snapshot(
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
+pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     match msg {
         QueryMsg::GetConfig {} => {
             let cfg = CONFIG.load(deps.storage)?;
@@ -1039,6 +1227,20 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetMandate { proposal_id } => {
             let mandate = MANDATES.may_load(deps.storage, proposal_id.as_str())?;
             to_json_binary(&MandateResponse { mandate })
+        }
+        QueryMsg::GetRevokedSkill { skill_id } => {
+            let key = canonical_skill_key(&skill_id);
+            let revocation = REVOKED_SKILLS.may_load(deps.storage, key.as_str())?;
+            let now = env.block.time.seconds();
+            let (is_revoked, pending_reconciliation) = match &revocation {
+                Some(ev) => (true, now < ev.timelock_until),
+                None => (false, false),
+            };
+            to_json_binary(&RevokedSkillResponse {
+                revocation,
+                is_revoked,
+                pending_reconciliation,
+            })
         }
     }
 }

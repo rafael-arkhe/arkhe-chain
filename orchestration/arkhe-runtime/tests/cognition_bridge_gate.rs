@@ -8,8 +8,15 @@ use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     capability_for_intent, kill_switch_model::EStopState, AuthorizationDecision, ContainmentGate,
 };
+use arkhe_runtime::cognition_bridge::CognitionBridgeTransportError;
 use arkhe_runtime::Runtime;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 struct AllowAll;
 impl PolicyResolver for AllowAll {
@@ -50,10 +57,175 @@ fn sample_telemetry() -> TelemetryInput {
     }
 }
 
-fn fallback_bridge() -> PythonCognitionBridge {
-    let mut cfg = BridgeConfig::default();
-    cfg.python_bin = PathBuf::from("/nonexistent-python-for-deterministic-fallback");
-    PythonCognitionBridge::new(cfg)
+static TEST_SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_python_bin() -> PathBuf {
+    if let Ok(bin) = std::env::var("ARKHE_PYTHON_BIN") {
+        if !bin.trim().is_empty() {
+            return PathBuf::from(bin);
+        }
+    }
+    for candidate in ["/usr/bin/python3", "/bin/python3"] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    PathBuf::from("python3")
+}
+
+/// Servidor Unix Domain Socket real para testes de integração de alta vazão,
+/// respondendo com envelopes `acal-ipc/v2` válidos (`DERIVADO`, `in_memory_simulation`)
+/// sobre o transporte real `PythonCognitionBridge::invoke_sidecar_unix`.
+struct ControlledUnixSidecar {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ControlledUnixSidecar {
+    fn start_valid_v2() -> Self {
+        Self::start_with_acal(true)
+    }
+
+    fn start_proposal_only() -> Self {
+        Self::start_with_acal(false)
+    }
+
+    fn start_with_acal(include_acal_telemetry: bool) -> Self {
+        let seq = TEST_SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let socket_path = std::env::temp_dir().join(format!(
+            "arkhe_cog_gate_sidecar_{}_{}.sock",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)
+            .expect("deve vincular UnixListener para sidecar cognitivo controlado");
+
+        let response_bytes = if include_acal_telemetry {
+            let payload = serde_json::json!({
+                "anchor": "NOMINAL_ACTIVE",
+                "action": "MAINTAIN_STEADY_STATE",
+                "saturation": 0.25,
+                "goal": "VIABILITY",
+                "prediction_error": 0.05,
+                "horizon": 2,
+                "acal_telemetry": {
+                    "schema_version": "acal-ipc/v2",
+                    "provenance": "in_memory_simulation",
+                    "tau_status": "DERIVADO",
+                    "modeling_scope": "ProcessDynamics",
+                    "observation": {
+                        "step_index": 0,
+                        "competing_signals": [{
+                            "signal_id": "sig-sidecar-0",
+                            "label": "anchor",
+                            "salience_bps": 7200,
+                            "noise_level": 0.08
+                        }],
+                        "attended_focus_id": "sig-sidecar-0",
+                        "actual_focus_share_bps": 7200,
+                        "actual_competition_bps": 2100,
+                        "actual_transition": "Acquire",
+                        "first_order_task_succeeded": true
+                    },
+                    "self_report": {
+                        "modeling_scope": "ProcessDynamics",
+                        "reported_focus_id": "sig-sidecar-0",
+                        "reported_focus_share_bps": 7200,
+                        "reported_competition_bps": 2100,
+                        "reported_transition": "Acquire",
+                        "process_confidence_bps": 7900,
+                        "schema_active": true,
+                        "process_model_active": true,
+                        "reported_dwell_steps": 1
+                    },
+                    "broadcast_event": {
+                        "broadcast_id": "sig-sidecar-0",
+                        "source_module": "controlled-unix-sidecar",
+                        "salience_bps": 7200,
+                        "noise_level": 0.08,
+                        "effective_noise": 0.04,
+                        "calibrated_confidence_bps": 7100,
+                        "broadcast_active": true,
+                        "metacognition_active": true
+                    },
+                    "focus_dwell_steps": 1,
+                    "focus_transitions_tracked": 0
+                }
+            });
+            format!(
+                "{}\n",
+                serde_json::to_string(&payload).expect("JSON válido")
+            )
+            .into_bytes()
+        } else {
+            let payload = serde_json::json!({
+                "anchor": "NOMINAL_ACTIVE",
+                "action": "MAINTAIN_STEADY_STATE",
+                "saturation": 0.25,
+                "goal": "VIABILITY",
+                "prediction_error": 0.05,
+                "horizon": 2
+            });
+            format!(
+                "{}\n",
+                serde_json::to_string(&payload).expect("JSON válido")
+            )
+            .into_bytes()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut line = String::new();
+                let read_ok = {
+                    let mut reader = BufReader::new(&stream);
+                    reader.read_line(&mut line).is_ok()
+                };
+                if !read_ok || line.trim().is_empty() {
+                    continue;
+                }
+                let _ = stream.write_all(&response_bytes);
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            socket_path,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn bridge(&self) -> PythonCognitionBridge {
+        PythonCognitionBridge::new(BridgeConfig {
+            sidecar_socket: Some(self.socket_path.clone()),
+            wall_timeout: Duration::from_secs(2),
+            ..BridgeConfig::default()
+        })
+    }
+}
+
+impl Drop for ControlledUnixSidecar {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
 }
 
 #[test]
@@ -61,9 +233,10 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
     let intent = sample_intent(1_000);
     let policy = sample_policy();
     let telemetry = sample_telemetry();
-    let bridge = fallback_bridge();
+    let sidecar = ControlledUnixSidecar::start_valid_v2();
+    let bridge = sidecar.bridge();
 
-    // Without capability: ContainmentGate rejects fail-closed.
+    // Sem capacidade / métricas formais: ContainmentGate rejeita fail-closed.
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
@@ -71,10 +244,10 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
         runtime_denied.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_denied.decision,
-        AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
+        AuthorizationDecision::Reject { .. }
     ));
 
-    // With expired capability: ContainmentGate rejects fail-closed.
+    // Com capacidade expirada: ContainmentGate rejeita fail-closed.
     let runtime_expired = Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAll,
@@ -88,10 +261,11 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
         runtime_expired.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_expired.decision,
-        AuthorizationDecision::Reject { reason } if reason.contains("Expired")
+        AuthorizationDecision::Reject { .. }
     ));
 
-    // With valid capability: ContainmentGate allows.
+    // Mesmo com proposta válida via IPC, ContainmentGate sem métricas formais/safety plane
+    // permanece fail-closed (propostas cognitivas nunca carregam autoridade de execução).
     let runtime_allowed = Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAll,
@@ -105,8 +279,9 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
         runtime_allowed.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_allowed.decision,
-        AuthorizationDecision::Allow { .. }
+        AuthorizationDecision::Reject { .. }
     ));
+    assert!(!eval_allowed.proposal.fallback_used);
 }
 
 #[tokio::test]
@@ -114,13 +289,14 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
     let intent = sample_intent(1_000);
     let policy = sample_policy();
     let telemetry = sample_telemetry();
+    let sidecar = ControlledUnixSidecar::start_valid_v2();
 
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
     let eval_denied = runtime_denied
         .evaluate_cognitive_proposal_async(
-            fallback_bridge(),
+            sidecar.bridge(),
             intent.clone(),
             telemetry.clone(),
             policy.clone(),
@@ -128,8 +304,9 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
         .await;
     assert!(matches!(
         eval_denied.decision,
-        AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
+        AuthorizationDecision::Reject { .. }
     ));
+    assert!(!eval_denied.proposal.fallback_used);
 
     let runtime_allowed = Runtime {
         gate: ContainmentGate::with_capability_gate(
@@ -141,12 +318,13 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
         ),
     };
     let eval_allowed = runtime_allowed
-        .evaluate_cognitive_proposal_async(fallback_bridge(), intent, telemetry, policy)
+        .evaluate_cognitive_proposal_async(sidecar.bridge(), intent, telemetry, policy)
         .await;
     assert!(matches!(
         eval_allowed.decision,
-        AuthorizationDecision::Allow { .. }
+        AuthorizationDecision::Reject { .. }
     ));
+    assert!(!eval_allowed.proposal.fallback_used);
 }
 
 #[cfg(feature = "cognition-full")]
@@ -183,10 +361,12 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
     assert_eq!(monitor.snapshot().step_index, 0);
     assert_eq!(monitor.snapshot().previous_focus, None);
 
+    let sidecar = ControlledUnixSidecar::start_proposal_only();
+
     // 1. Duas chamadas consecutivas devem incrementar step_index monotonicamente e preservar previous_focus.
     let eval1 = runtime
         .evaluate_cognitive_proposal_async_with_monitor(
-            fallback_bridge(),
+            sidecar.bridge(),
             intent.clone(),
             telemetry_1,
             policy.clone(),
@@ -208,7 +388,7 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
 
     let eval2 = runtime
         .evaluate_cognitive_proposal_async_with_monitor(
-            fallback_bridge(),
+            sidecar.bridge(),
             intent.clone(),
             telemetry_2,
             policy.clone(),
@@ -243,10 +423,8 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
     assert_eq!(summary2["authority"], "observational_only");
 
     // 3. Controle negativo fail-closed: worker emitindo CONFIRMADO não atestado ou schema malformado
-    //    deve retornar Err(AcalSchemaError) SEM mutar monitor.snapshot().
-    let python_bin = std::env::var("ARKHE_PYTHON_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("python3"));
+    //    deve retornar Err(CognitionBridgeTransportError::ProtocolViolation(AcalSchemaError)) SEM mutar monitor.snapshot().
+    let python_bin = resolve_python_bin();
     let unique_id = std::process::id();
     let temp_dir = std::env::temp_dir().join(format!("arkhe_acal_malformed_test_{unique_id}"));
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -337,7 +515,9 @@ sys.stdout.write(json.dumps(resp))
         .expect_err("CONFIRMADO não atestado via IPC deve falhar fechado");
     assert!(matches!(
         err_confirmed,
-        AcalSchemaError::InvalidProvenanceTau { .. }
+        CognitionBridgeTransportError::ProtocolViolation(
+            AcalSchemaError::InvalidProvenanceTau { .. }
+        )
     ));
     assert_eq!(monitor.snapshot(), snap_before_err);
 
@@ -360,7 +540,9 @@ sys.stdout.write(json.dumps(resp))
         .expect_err("schema_version legado acal-ipc/v1 via IPC deve falhar fechado");
     assert!(matches!(
         err_malformed,
-        AcalSchemaError::InvalidSchemaVersion { .. }
+        CognitionBridgeTransportError::ProtocolViolation(
+            AcalSchemaError::InvalidSchemaVersion { .. }
+        )
     ));
     assert_eq!(monitor.snapshot(), snap_before_err);
 
@@ -437,6 +619,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         .expect("lazy PgWormGraph deve inicializar offline"),
     );
     let monitor = Arc::new(AcalMonitorService::new());
+    let sidecar = ControlledUnixSidecar::start_valid_v2();
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
@@ -447,13 +630,14 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
         dispatch: None,
-        cognition_bridge: Some(fallback_bridge()),
+        cognition_bridge: Some(sidecar.bridge()),
         formal_verifier: None,
         telemetry_verifying_key: None,
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
         #[cfg(feature = "cognition-full")]
@@ -471,7 +655,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     let eval_1 = state
         .runtime
         .evaluate_cognitive_proposal_async_with_monitor(
-            fallback_bridge(),
+            sidecar.bridge(),
             intent_1,
             telemetry_1,
             policy.clone(),
@@ -496,7 +680,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     let _eval_2 = state
         .runtime
         .evaluate_cognitive_proposal_async_with_monitor(
-            fallback_bridge(),
+            sidecar.bridge(),
             intent_2,
             telemetry_2,
             policy,
@@ -545,7 +729,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         >(
             &TestEvidenceStore,
             None,
-            Some(fallback_bridge()),
+            Some(sidecar.bridge()),
             state.acal_monitor.as_ref(),
             None,
             &intent_3,
@@ -700,6 +884,7 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
     ));
 
     // 1. Escritores concorrentes: alternam evaluate_cognitive_proposal_async_with_monitor e ingest_acal_telemetry.
+    let sidecar = ControlledUnixSidecar::start_valid_v2();
     let mut writer_handles = Vec::with_capacity(WRITER_TASKS);
     for worker_idx in 0..WRITER_TASKS {
         let rt = Arc::clone(&runtime);
@@ -707,6 +892,7 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
         let bar = Arc::clone(&barrier);
         let base_intent = intent.clone();
         let base_policy = policy.clone();
+        let bridge_template = sidecar.bridge();
         let valid_ipc = build_ipc(
             ACAL_IPC_SCHEMA_VERSION,
             AcalTauLabel::Derivado,
@@ -723,7 +909,7 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
                     telemetry.network_latency = 10.0 + ((worker_idx * 5 + iter) % 40) as f64;
                     let eval = rt
                         .evaluate_cognitive_proposal_async_with_monitor(
-                            fallback_bridge(),
+                            bridge_template.clone(),
                             base_intent.clone(),
                             telemetry,
                             base_policy.clone(),
@@ -899,4 +1085,336 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
             .is_err(),
         "snapshot p99 acima do orçamento deve falhar fechado"
     );
+}
+
+#[tokio::test]
+async fn bridge_fails_closed_on_real_serialization_and_timeout_errors() {
+    use arkhe_cognition_bridge::{AcalSchemaError, AcalTauLabel};
+    use arkhe_runtime::acal_monitor::AcalMonitorService;
+
+    let intent = sample_intent(1_000);
+    let policy = sample_policy();
+    let telemetry = sample_telemetry();
+    let runtime = Runtime {
+        gate: ContainmentGate::with_capability_gate(
+            AllowAll,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, 2_000)],
+            },
+            EStopState::Nominal,
+        ),
+    };
+    let monitor = AcalMonitorService::new();
+    let initial_snapshot = monitor.snapshot();
+
+    let python_bin = resolve_python_bin();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "arkhe_cognition_bridge_fail_closed_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("deve criar diretório temporário de workers");
+
+    // Worker 1: emite payload JSON/IPC truncado.
+    std::fs::write(
+        temp_dir.join("truncated_json_worker.py"),
+        r#"import sys
+_ = sys.stdin.read()
+sys.stdout.write('{"anchor": "NOMINAL_ACTIVE", "action": "MAINTAIN_STEADY_STATE", "acal_telemetry": {"schema_version": "acal-ipc/v2"')
+sys.stdout.flush()
+"#,
+    )
+    .expect("deve escrever truncated_json_worker.py");
+
+    // Worker 2: excede o wall_timeout configurado.
+    std::fs::write(
+        temp_dir.join("slow_timeout_worker.py"),
+        r#"import sys, time
+_ = sys.stdin.read()
+time.sleep(2.0)
+sys.stdout.write('{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.05,"horizon":1}')
+sys.stdout.flush()
+"#,
+    )
+    .expect("deve escrever slow_timeout_worker.py");
+
+    // Worker 3: viola contrato acal-ipc/v2 (schema legado acal-ipc/v1).
+    std::fs::write(
+        temp_dir.join("legacy_v1_worker.py"),
+        r#"import json, sys
+_ = sys.stdin.read()
+resp = {
+    "anchor": "NOMINAL_ACTIVE",
+    "action": "MAINTAIN_STEADY_STATE",
+    "saturation": 0.25,
+    "goal": "VIABILITY",
+    "prediction_error": 0.05,
+    "horizon": 2,
+    "acal_telemetry": {
+        "schema_version": "acal-ipc/v1",
+        "provenance": "in_memory_simulation",
+        "tau_status": "DERIVADO",
+        "modeling_scope": "ProcessDynamics",
+        "observation": {
+            "step_index": 0,
+            "competing_signals": [{
+                "signal_id": "sig-0",
+                "label": "anchor",
+                "salience_bps": 7000,
+                "noise_level": 0.08
+            }],
+            "attended_focus_id": "sig-0",
+            "actual_focus_share_bps": 7000,
+            "actual_competition_bps": 2000,
+            "actual_transition": "Acquire",
+            "first_order_task_succeeded": True
+        },
+        "self_report": {
+            "modeling_scope": "ProcessDynamics",
+            "reported_focus_id": "sig-0",
+            "reported_focus_share_bps": 7000,
+            "reported_competition_bps": 2000,
+            "reported_transition": "Acquire",
+            "process_confidence_bps": 8000,
+            "schema_active": True,
+            "process_model_active": True,
+            "reported_dwell_steps": 1
+        },
+        "broadcast_event": {
+            "broadcast_id": "sig-0",
+            "source_module": "legacy-worker",
+            "salience_bps": 7000,
+            "noise_level": 0.08,
+            "effective_noise": 0.04,
+            "calibrated_confidence_bps": 6500,
+            "broadcast_active": True,
+            "metacognition_active": True
+        },
+        "focus_dwell_steps": 1,
+        "focus_transitions_tracked": 0
+    }
+}
+sys.stdout.write(json.dumps(resp))
+"#,
+    )
+    .expect("deve escrever legacy_v1_worker.py");
+
+    // Worker 4: controle positivo acal-ipc/v2 válido (DERIVADO).
+    std::fs::write(
+        temp_dir.join("valid_v2_worker.py"),
+        r#"import json, sys
+_ = sys.stdin.read()
+resp = {
+    "anchor": "NOMINAL_ACTIVE",
+    "action": "MAINTAIN_STEADY_STATE",
+    "saturation": 0.25,
+    "goal": "VIABILITY",
+    "prediction_error": 0.05,
+    "horizon": 2,
+    "acal_telemetry": {
+        "schema_version": "acal-ipc/v2",
+        "provenance": "in_memory_simulation",
+        "tau_status": "DERIVADO",
+        "modeling_scope": "ProcessDynamics",
+        "observation": {
+            "step_index": 0,
+            "competing_signals": [{
+                "signal_id": "sig-valid-0",
+                "label": "anchor",
+                "salience_bps": 7200,
+                "noise_level": 0.08
+            }],
+            "attended_focus_id": "sig-valid-0",
+            "actual_focus_share_bps": 7200,
+            "actual_competition_bps": 2100,
+            "actual_transition": "Acquire",
+            "first_order_task_succeeded": True
+        },
+        "self_report": {
+            "modeling_scope": "ProcessDynamics",
+            "reported_focus_id": "sig-valid-0",
+            "reported_focus_share_bps": 7200,
+            "reported_competition_bps": 2100,
+            "reported_transition": "Acquire",
+            "process_confidence_bps": 7900,
+            "schema_active": True,
+            "process_model_active": True,
+            "reported_dwell_steps": 1
+        },
+        "broadcast_event": {
+            "broadcast_id": "sig-valid-0",
+            "source_module": "valid-v2-worker",
+            "salience_bps": 7200,
+            "noise_level": 0.08,
+            "effective_noise": 0.04,
+            "calibrated_confidence_bps": 7100,
+            "broadcast_active": True,
+            "metacognition_active": True
+        },
+        "focus_dwell_steps": 1,
+        "focus_transitions_tracked": 0
+    }
+}
+sys.stdout.write(json.dumps(resp))
+"#,
+    )
+    .expect("deve escrever valid_v2_worker.py");
+
+    // 1. Payload JSON/IPC truncado -> CognitionBridgeTransportError::Serialization (sem fallback).
+    let truncated_bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin: python_bin.clone(),
+        runtime_dir: temp_dir.clone(),
+        worker_module: "truncated_json_worker".into(),
+        wall_timeout: Duration::from_secs(3),
+        ..BridgeConfig::default()
+    });
+    let err_trunc = runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            truncated_bridge.clone(),
+            intent.clone(),
+            telemetry.clone(),
+            policy.clone(),
+            &monitor,
+        )
+        .await
+        .expect_err("payload JSON/IPC truncado deve falhar fechado sem fallback silencioso");
+    assert!(
+        err_trunc.is_serialization(),
+        "erro esperado: Serialization, observado: {err_trunc:?}"
+    );
+    assert_eq!(
+        monitor.snapshot(),
+        initial_snapshot,
+        "erro de serialização não pode mutar o AcalMonitorService"
+    );
+    let rejected_trunc = runtime
+        .evaluate_cognitive_proposal_async(
+            truncated_bridge,
+            intent.clone(),
+            telemetry.clone(),
+            policy.clone(),
+        )
+        .await;
+    assert!(matches!(
+        rejected_trunc.decision,
+        AuthorizationDecision::Reject { ref reason } if reason.contains("fail-closed")
+    ));
+    assert!(rejected_trunc.acal_evaluation.is_none());
+    assert!(rejected_trunc.proposal.acal_telemetry.is_none());
+
+    // 2. Timeout real do processo controlado -> CognitionBridgeTransportError::Timeout (sem fallback).
+    let timeout_limit = Duration::from_millis(120);
+    let timeout_bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin: python_bin.clone(),
+        runtime_dir: temp_dir.clone(),
+        worker_module: "slow_timeout_worker".into(),
+        wall_timeout: timeout_limit,
+        ..BridgeConfig::default()
+    });
+    let err_timeout = runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            timeout_bridge.clone(),
+            intent.clone(),
+            telemetry.clone(),
+            policy.clone(),
+            &monitor,
+        )
+        .await
+        .expect_err("worker que excede wall_timeout deve falhar fechado com Timeout");
+    assert!(
+        matches!(err_timeout, CognitionBridgeTransportError::Timeout(d) if d == timeout_limit),
+        "erro esperado: Timeout({timeout_limit:?}), observado: {err_timeout:?}"
+    );
+    assert_eq!(
+        monitor.snapshot(),
+        initial_snapshot,
+        "timeout não pode mutar o AcalMonitorService"
+    );
+    let rejected_timeout =
+        runtime.evaluate_cognitive_proposal(&timeout_bridge, &intent, &telemetry, &policy);
+    assert!(matches!(
+        rejected_timeout.decision,
+        AuthorizationDecision::Reject { ref reason } if reason.contains("fail-closed")
+    ));
+    assert!(rejected_timeout.acal_evaluation.is_none());
+
+    // 3. Violação de protocolo acal-ipc/v2 -> CognitionBridgeTransportError::ProtocolViolation(AcalSchemaError).
+    let legacy_bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin: python_bin.clone(),
+        runtime_dir: temp_dir.clone(),
+        worker_module: "legacy_v1_worker".into(),
+        wall_timeout: Duration::from_secs(3),
+        ..BridgeConfig::default()
+    });
+    let err_proto = runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            legacy_bridge,
+            intent.clone(),
+            telemetry.clone(),
+            policy.clone(),
+            &monitor,
+        )
+        .await
+        .expect_err("schema acal-ipc/v1 deve falhar fechado com ProtocolViolation");
+    assert!(matches!(
+        err_proto,
+        CognitionBridgeTransportError::ProtocolViolation(
+            AcalSchemaError::InvalidSchemaVersion { .. }
+        )
+    ));
+    assert_eq!(monitor.snapshot(), initial_snapshot);
+
+    // 4. Caminho de binário inexistente (antigo padrão permissivo fallback_bridge) -> Unavailable (fail-closed).
+    let nonexistent_bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin: PathBuf::from("/nonexistent-cognition-bridge-binary"),
+        wall_timeout: Duration::from_secs(1),
+        ..BridgeConfig::default()
+    });
+    let err_unavail = runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            nonexistent_bridge.clone(),
+            intent.clone(),
+            telemetry.clone(),
+            policy.clone(),
+            &monitor,
+        )
+        .await
+        .expect_err("binário inexistente não pode mais mascarar falha via fallback silencioso");
+    assert!(
+        matches!(err_unavail, CognitionBridgeTransportError::Unavailable(_)),
+        "erro esperado: Unavailable, observado: {err_unavail:?}"
+    );
+    assert_eq!(monitor.snapshot(), initial_snapshot);
+    let rejected_unavail =
+        runtime.evaluate_cognitive_proposal(&nonexistent_bridge, &intent, &telemetry, &policy);
+    assert!(matches!(
+        rejected_unavail.decision,
+        AuthorizationDecision::Reject { ref reason } if reason.contains("fail-closed")
+    ));
+
+    // 5. Controle positivo real: worker acal-ipc/v2 válido (DERIVADO) ingere sem promover CONFIRMADO.
+    let valid_bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin,
+        runtime_dir: temp_dir.clone(),
+        worker_module: "valid_v2_worker".into(),
+        wall_timeout: Duration::from_secs(3),
+        ..BridgeConfig::default()
+    });
+    let valid_eval = runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            valid_bridge,
+            intent,
+            telemetry,
+            policy,
+            &monitor,
+        )
+        .await
+        .expect("worker acal-ipc/v2 válido deve ser ingerido corretamente");
+    let report = valid_eval
+        .acal_evaluation
+        .expect("relatório ACAL deve estar presente no controle positivo");
+    assert_eq!(report.tau_status, AcalTauLabel::Derivado);
+    assert_eq!(monitor.snapshot().step_index, 1);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -1,4 +1,16 @@
-import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError,ReplicationDiffPanelState,DEFAULT_MAX_METRIC_DIVERGENCE} from './protocol.js';
+import {
+  parseFrame,
+  mmrPeaks,
+  localizeBusError,
+  localizeFrameError,
+  OOD_RECOVERY_STATUS,
+  normalizeOodRecoveryMetric,
+  StreamConnectionStateMachine,
+  STREAM_STATES,
+  DEFAULT_STALE_THRESHOLD_MS,
+  ReplicationDiffPanelState,
+  DEFAULT_MAX_METRIC_DIVERGENCE,
+} from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
@@ -47,36 +59,140 @@ async function loadI18nBundle() {
 // ═══════════════════════════════════════════════════════════════
 // STATE — centralized, observable, validated
 // ═══════════════════════════════════════════════════════════════
-const state = {
-  connection: 'disconnected', // disconnected | connecting | connected | reconnecting
-  reconnectAttempts: 0,
-  lastMessageAt: 0,
-  messageRate: 0,
-  latencySamples: [],
-  phiHistory: [],
-  dsaHistory: [],
-  confHistory: [],
-  latencyHistory: [],
-  evidence: {
-    count: null,
-    verified: null,
-    pending: null,
-    rejected: null,
-    werCount: null,
-    lastHash: null,
-    linked: null,
-    mmrRoot: null,
-    mmrLeaves: null,
+const hasDom = typeof document !== 'undefined' && typeof window !== 'undefined';
+
+const connectionMachine = new StreamConnectionStateMachine({
+  staleThresholdMs: DEFAULT_STALE_THRESHOLD_MS,
+});
+
+const CHART_ELEMENT_IDS = [
+  'mmr-canvas',
+  'chladniCanvas',
+  'phiSparkline',
+  'dsaSparkline',
+  'confSparkline',
+  'latencySparkline',
+];
+
+export function createDashboardState() {
+  return {
+    messageRate: 0,
+    latencySamples: [],
+    phiHistory: [],
+    dsaHistory: [],
+    confHistory: [],
+    latencyHistory: [],
+    evidence: {
+      count: null,
+      pending: null,
+      rejected: null,
+      werCount: null,
+      lastHash: null,
+      linked: null,
+      mmrRoot: null,
+      mmrLeaves: null,
+    },
+    oodRecovery: normalizeOodRecoveryMetric(null),
+    gate: {
+      status: 'UNKNOWN',
+      reason: '',
+      failClosed: null,
+      authority: 'none',
+      updatedAt: 0,
+    },
+    replicationDiff: new ReplicationDiffPanelState(),
+  };
+}
+
+const state = createDashboardState();
+
+const OOD_STATUS_I18N = {
+  [OOD_RECOVERY_STATUS.NO_EVIDENCE]: {
+    key: 'chladni.runtime.ood_status_no_evidence',
+    fallback: 'Sem evidência OOD',
+    className: 'evidence-value text-warning',
   },
-  gate: {
-    status: 'UNKNOWN',
-    reason: '',
-    failClosed: null,
-    authority: 'none',
-    updatedAt: 0,
+  [OOD_RECOVERY_STATUS.HEALTHY]: {
+    key: 'chladni.runtime.ood_status_healthy',
+    fallback: 'Recuperação OOD estável',
+    className: 'evidence-value text-success',
   },
-  replicationDiff: new ReplicationDiffPanelState(),
+  [OOD_RECOVERY_STATUS.DEGRADED]: {
+    key: 'chladni.runtime.ood_status_degraded',
+    fallback: 'Recuperação OOD degradada',
+    className: 'evidence-value text-warning',
+  },
+  [OOD_RECOVERY_STATUS.CRITICAL]: {
+    key: 'chladni.runtime.ood_status_critical',
+    fallback: 'Regressão crítica OOD',
+    className: 'evidence-value text-danger',
+  },
 };
+
+export function applyOodRecoveryMetric(targetState, rawMetric) {
+  const normalized = normalizeOodRecoveryMetric(rawMetric);
+  targetState.oodRecovery = normalized;
+  return normalized;
+}
+
+export function formatOodRecoveryView(rawMetric, lookup = translateIfLoaded) {
+  const metric = normalizeOodRecoveryMetric(rawMetric);
+  const resolve = (key, fallback) => (typeof lookup === 'function' ? lookup(key) : null) || fallback;
+  const statusMeta = OOD_STATUS_I18N[metric.status] || OOD_STATUS_I18N[OOD_RECOVERY_STATUS.NO_EVIDENCE];
+  const nominalRateText = metric.nominalSuccessRate === null
+    ? '—'
+    : `${(metric.nominalSuccessRate * 100).toFixed(1)}%`;
+  const nominalClassName = metric.nominalSuccessRate === null
+    ? 'evidence-value text-dim'
+    : metric.nominalSuccessRate >= 0.9
+      ? 'evidence-value text-success'
+      : metric.nominalSuccessRate >= 0.7
+        ? 'evidence-value text-warning'
+        : 'evidence-value text-danger';
+  const hasOodEvidence = metric.status !== OOD_RECOVERY_STATUS.NO_EVIDENCE && metric.oodRecoveryRate !== null;
+  const oodRecoveryRateText = hasOodEvidence
+    ? `${(metric.oodRecoveryRate * 100).toFixed(1)}%`
+    : OOD_RECOVERY_STATUS.NO_EVIDENCE;
+  return {
+    metric,
+    nominalRateText,
+    nominalClassName,
+    oodRecoveryRateText,
+    oodRecoveryClassName: statusMeta.className,
+    oodEpisodesText: `${metric.oodRecovered}/${metric.oodEpisodes}`,
+    statusCode: metric.status,
+    statusLabel: resolve(statusMeta.key, statusMeta.fallback),
+    statusClassName: statusMeta.className,
+  };
+}
+
+export function renderOodRecoveryPanel(rawMetric, doc = hasDom ? document : null, lookup = translateIfLoaded) {
+  const view = formatOodRecoveryView(rawMetric, lookup);
+  if (!doc || typeof doc.getElementById !== 'function') return view;
+  const nominalEl = doc.getElementById('nominalSuccessRate');
+  const oodRateEl = doc.getElementById('oodRecoveryRate');
+  const oodEpisodesEl = doc.getElementById('oodRecoveryEpisodes');
+  const oodStatusEl = doc.getElementById('oodRecoveryStatus');
+  if (nominalEl) {
+    nominalEl.textContent = view.nominalRateText;
+    nominalEl.className = view.nominalClassName;
+  }
+  if (oodRateEl) {
+    oodRateEl.textContent = view.oodRecoveryRateText;
+    oodRateEl.className = view.oodRecoveryClassName;
+  }
+  if (oodEpisodesEl) {
+    oodEpisodesEl.textContent = view.oodEpisodesText;
+  }
+  if (oodStatusEl) {
+    oodStatusEl.textContent = view.statusLabel;
+    oodStatusEl.className = view.statusClassName;
+    if (typeof oodStatusEl.setAttribute === 'function') {
+      oodStatusEl.setAttribute('data-ood-status', view.statusCode);
+    }
+  }
+  return view;
+}
 
 const MAX_HISTORY = 60;
 
@@ -115,9 +231,7 @@ function renderSparkline(svgEl, values, options = {}) {
     ? t(meta.titleKey)
     : meta.fallbackTitle;
   const summary = formatSparklineSummary(title, values, { decimals: meta.decimals, unit: meta.unit }, Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.sparkline_summary') ? t : null);
-  svgEl.setAttribute('aria-label', summary);
-  const titleEl = svgEl.querySelector('title');
-  if (titleEl) titleEl.textContent = summary;
+  setChartAccessibleLabel(svgEl, summary);
 
   if (!Array.isArray(values) || values.length < 2) return;
   const w = 100, h = 32, pad = 2;
@@ -169,7 +283,7 @@ function renderMmrTree(canvas, leafCount) {
   // Compute MMR peaks: decompose leafCount into binary
   const peaks = mmrPeaks(leafCount);
   const mmrTranslator = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.mmr_aria_summary') ? t : null;
-  canvas.setAttribute('aria-label', formatMmrSummary(leafCount, peaks.length, mmrTranslator));
+  setChartAccessibleLabel(canvas, formatMmrSummary(leafCount, peaks.length, mmrTranslator));
   const nodeR = 4;
   const levelH = h / (peaks.length + 1);
   peaks.forEach((p, i) => {
@@ -214,7 +328,7 @@ function drawTree(ctx, x0, x1, y, levelH, r) {
 // ═══════════════════════════════════════════════════════════════
 // CHLADNI VISUALIZER — Three.js with particle flow + 2D fallback
 // ═══════════════════════════════════════════════════════════════
-const canvas = typeof document !== 'undefined' ? document.getElementById('chladniCanvas') : null;
+const canvas = hasDom ? document.getElementById('chladniCanvas') : null;
 let ctx2d = null;
 let animFrame;
 const viz = { time: 0, r: 0.5, phi: 0.8, threat: 0, mode: '2d' };
@@ -471,7 +585,7 @@ function drawChladni(t, r) {
   ctx2d.putImageData(imageData, 0, 0);
 }
 
-if (typeof document !== 'undefined' && typeof window !== 'undefined' && canvas) {
+if (hasDom && canvas) {
   initVisualizer();
   onResize();
   window.addEventListener('resize', onResize);
@@ -509,7 +623,7 @@ function updateSubstrateInspector(index, { showTip = true } = {}) {
     const ariaText = Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.chladni_aria_active')
       ? t('chladni.a11y.chladni_aria_active', { index: displayIndex, total, name: item.name })
       : `Placa Chladni 3D: substrato ${displayIndex} de ${total}, ${item.name} (mapa ilustrativo). Use setas esquerda e direita para navegar.`;
-    canvas.setAttribute('aria-label', ariaText);
+    setChartAccessibleLabel(canvas, ariaText);
   }
 
   if (tip) {
@@ -568,7 +682,7 @@ function initSubstrateInspector() {
   }
 }
 
-if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+if (hasDom) {
   initSubstrateInspector();
   if (viz.mode === 'three') initHover();
 }
@@ -607,9 +721,9 @@ function initHover() {
 // ═══════════════════════════════════════════════════════════════
 let ws = null;
 let reconnectTimer = null;
-let intentionalClose=false, probeStartedAt=null, probeTimer=null, staleTimer=null, connectDeadline=null, openedAt=0;
+let probeStartedAt=null, probeTimer=null, staleTimer=null, connectDeadline=null;
 const replayedTopics=new Set();
-const log = typeof document !== 'undefined' ? document.getElementById('event-log') : null;
+const log = hasDom ? document.getElementById('event-log') : null;
 const MAX_LOG_ENTRIES = 100;
 const streamBuffer = new LiveStreamBuffer({ maxSize: MAX_LOG_ENTRIES });
 const streamFilterState = {
@@ -749,9 +863,58 @@ function escapeHtml(s) {
   }[c]));
 }
 
+function formatBrClock(timestampMs) {
+  return new Intl.DateTimeFormat('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(new Date(timestampMs));
+}
+
+function staleChartAriaSuffix() {
+  return translateIfLoaded('chladni.degradation.chart_aria_suffix') || 'DADOS CONGELADOS / DEGRADADO';
+}
+
+function setChartAccessibleLabel(el, baseLabel) {
+  if (!el) return;
+  const normalizedBase = String(baseLabel || '').trim();
+  if (el.dataset) el.dataset.baseAriaLabel = normalizedBase;
+  const stale = connectionMachine.isStale();
+  const suffix = staleChartAriaSuffix();
+  const label = stale
+    ? (normalizedBase ? `${normalizedBase} — ${suffix}` : suffix)
+    : normalizedBase;
+  el.setAttribute('aria-label', label);
+  const titleEl = typeof el.querySelector === 'function' ? el.querySelector('title') : null;
+  if (titleEl) titleEl.textContent = label;
+}
+
+function applyChartStaleState() {
+  const stale = connectionMachine.isStale();
+  const staleValue = stale ? 'true' : 'false';
+  for (const id of CHART_ELEMENT_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const baseLabel = (el.dataset && el.dataset.baseAriaLabel)
+      || el.getAttribute('aria-label')
+      || '';
+    el.setAttribute('data-stale', staleValue);
+    el.classList?.toggle('chart-stale', stale);
+    setChartAccessibleLabel(el, baseLabel);
+    const card = typeof el.closest === 'function' ? el.closest('.card') : el.parentElement;
+    if (card && typeof card.setAttribute === 'function') {
+      card.setAttribute('data-stale', staleValue);
+    }
+  }
+}
+
 function sendControl(metric, value) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    toast('Não conectado — não é possível enviar comando', 'error');
+  if (!connectionMachine.canMutate() || !ws || ws.readyState !== WebSocket.OPEN) {
+    toast(
+      translateIfLoaded('chladni.runtime.control_blocked_degraded')
+        || 'Controles mutáveis desabilitados — aguardando reconexão verificada',
+      'error',
+    );
     return;
   }
   try {
@@ -777,7 +940,7 @@ function sendControl(metric, value) {
 function connect() {
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   clearTimeout(reconnectTimer);
-  state.connection = state.reconnectAttempts > 0 ? 'reconnecting' : 'connecting';
+  connectionMachine.transition({ type: 'CONNECT_START', now: Date.now() });
   updateConnectionUI();
   addLog('Conectando ao Telegraph...');
 
@@ -794,8 +957,8 @@ function connect() {
   clearTimeout(connectDeadline);connectDeadline=setTimeout(()=>{if(socket===ws && socket.readyState===WebSocket.CONNECTING)socket.close();},15000);
   ws.onopen = () => {
     if(socket!==ws)return;
-    clearTimeout(connectDeadline);openedAt=Date.now();replayedTopics.clear();
-    state.connection = 'connected';
+    clearTimeout(connectDeadline);replayedTopics.clear();
+    connectionMachine.transition({ type: 'SOCKET_OPEN', now: Date.now(), verified: false });
 
     updateConnectionUI();
     addLog(t('chladni.runtime.log_connected'), 'success');
@@ -833,12 +996,26 @@ function connect() {
     if(socket!==ws)return;
     try {
       const msg = parseFrame(evt.data);
-      state.lastMessageAt = Date.now();
-      if(Date.now()-openedAt>10000)state.reconnectAttempts=0;
+      const prevState = connectionMachine.state;
+      const now = Date.now();
+      const frameMeta = msg.type === 'signal' && msg.data
+        ? { topic: msg.data.topic, metric: msg.data.metric, timestamp: msg.data.timestamp || null }
+        : { topic: null, metric: null, timestamp: null };
+      connectionMachine.transition({
+        type: 'FRAME_RECEIVED',
+        now,
+        frameType: msg.type,
+        ...frameMeta,
+      });
       if(msg.type==='status'&&probeStartedAt!==null){
         const rtt=performance.now()-probeStartedAt;probeStartedAt=null;
         state.latencySamples.push(rtt);if(state.latencySamples.length>60)state.latencySamples.shift();
-        document.getElementById('connLatency').textContent=`· RTT ${Math.round(rtt)}ms`;
+        const connLatencyEl = document.getElementById('connLatency');
+        if (connLatencyEl) connLatencyEl.textContent=`· RTT ${Math.round(rtt)}ms`;
+      }
+      if (prevState !== connectionMachine.state) {
+        updateConnectionUI();
+        renderGateObservation();
       }
       if (msg.type === 'status') updateStatus(msg);
       else if (msg.type === 'signal') updateSignal(msg.data);
@@ -858,35 +1035,95 @@ function connect() {
   ws.onclose = (evt) => {
     if(socket!==ws)return;
     clearTimeout(connectDeadline);clearInterval(probeTimer);probeStartedAt=null;
-    state.connection = 'disconnected';updateConnectionUI();renderGateObservation();
-    if(!intentionalClose){addLog(t('chladni.runtime.log_disconnected', { code: evt.code }), 'warn');scheduleReconnect();}
+    const code = evt && typeof evt.code === 'number' ? evt.code : null;
+    connectionMachine.transition({ type: 'SOCKET_CLOSE', now: Date.now(), code });
+    updateConnectionUI();renderGateObservation();
+    if(!connectionMachine.intentionalClose){addLog(t('chladni.runtime.log_disconnected', { code }), 'warn');scheduleReconnect();}
   };
 }
 
 function scheduleReconnect(reason) {
-  state.reconnectAttempts++;
   clearTimeout(reconnectTimer);
-  const delay = reconnectDelay(state.reconnectAttempts);
-  state.connection = 'reconnecting';
+  const snapshot = connectionMachine.transition({ type: 'SCHEDULE_RECONNECT', now: Date.now(), reason });
   updateConnectionUI();
-  if (reason) addLog(t('chladni.runtime.log_reconnect_in', { seconds: delay / 1000, reason }), 'warn');
-  reconnectTimer = setTimeout(connect, delay);
+  if (snapshot.intentionalClose || snapshot.nextRetryDelayMs === null) return;
+  if (reason) addLog(t('chladni.runtime.log_reconnect_in', { seconds: snapshot.nextRetryDelayMs / 1000, reason }), 'warn');
+  reconnectTimer = setTimeout(connect, snapshot.nextRetryDelayMs);
 }
 
 let lastAnnouncedConnText = '';
+function updateDegradationBanner(snapshot) {
+  const banner = document.getElementById('degradationBanner');
+  if (!banner) return;
+  const degraded = StreamConnectionStateMachine.isDegraded(snapshot);
+  banner.hidden = !degraded;
+  banner.setAttribute('data-connection-state', snapshot.state);
+  banner.setAttribute('data-degraded', degraded ? 'true' : 'false');
+
+  const titleEl = document.getElementById('degradationBannerTitle');
+  const detailEl = document.getElementById('degradationBannerDetail');
+  const titleText = translateIfLoaded('chladni.degradation.banner_title') || 'DADOS CONGELADOS / DEGRADADO';
+  if (titleEl) titleEl.textContent = titleText;
+
+  if (!degraded) {
+    if (detailEl) detailEl.textContent = '';
+    return;
+  }
+
+  const lastFrame = snapshot.lastValidFrame
+    ? (translateIfLoaded('chladni.degradation.last_frame_at', { time: formatBrClock(snapshot.lastValidFrame.receivedAt) })
+      || `Último quadro válido às ${formatBrClock(snapshot.lastValidFrame.receivedAt)}.`)
+    : (translateIfLoaded('chladni.degradation.last_frame_none') || 'Nenhum quadro válido recebido ainda.');
+
+  let detailText = '';
+  if (snapshot.state === STREAM_STATES.STALE) {
+    detailText = translateIfLoaded('chladni.degradation.detail_stale', { lastFrame })
+      || `Telemetria sem atualização recente (prazo de frescor expirado). ${lastFrame} Controles mutáveis desabilitados até retomada verificada.`;
+  } else if (snapshot.state === STREAM_STATES.RECONNECTING) {
+    const attempts = Math.max(1, snapshot.reconnectAttempts);
+    detailText = translateIfLoaded('chladni.degradation.detail_reconnecting', { attempts, lastFrame })
+      || `Reconectando ao barramento Telegraph (tentativa ${attempts}). ${lastFrame} Controles mutáveis desabilitados até reconexão verificada.`;
+  } else {
+    detailText = translateIfLoaded('chladni.degradation.detail_disconnected', { lastFrame })
+      || `Fluxo Telegraph desconectado — modo degradado. ${lastFrame} Controles mutáveis desabilitados até reconexão verificada.`;
+  }
+  if (detailEl) detailEl.textContent = detailText;
+}
+
 function updateConnectionUI() {
+  const snapshot = connectionMachine.getSnapshot();
+  const canMutate = StreamConnectionStateMachine.canMutate(snapshot);
+  document.querySelectorAll('[data-control]').forEach((button) => {
+    button.disabled = !canMutate;
+    button.setAttribute('aria-disabled', canMutate ? 'false' : 'true');
+  });
+  updateDegradationBanner(snapshot);
+  applyChartStaleState();
+
   const dot = document.getElementById('connDot');
   const label = document.getElementById('connLabel');
+  const latencyEl = document.getElementById('connLatency');
+  if (latencyEl) {
+    if (snapshot.state === STREAM_STATES.STALE) {
+      latencyEl.textContent = translateIfLoaded('chladni.runtime.stale_data') || '· dados antigos';
+    } else if (snapshot.state !== STREAM_STATES.CONNECTED) {
+      latencyEl.textContent = '';
+    }
+  }
   if (!dot || !label) return;
-  document.querySelectorAll('[data-control]').forEach(button=>{button.disabled=state.connection!=='connected';});
-  dot.className = 'status-dot ' + (state.connection === 'connected' ? 'active' :
-    state.connection === 'reconnecting' ? 'reconnecting' : 'inactive');
+  dot.className = 'status-dot ' + (
+    snapshot.state === STREAM_STATES.CONNECTED ? 'active'
+      : snapshot.state === STREAM_STATES.STALE ? 'stale'
+        : snapshot.state === STREAM_STATES.RECONNECTING ? 'reconnecting'
+          : 'degraded'
+  );
   const nextLabel = {
-    connected: t('common.connected'),
-    connecting: t('common.connecting'),
-    reconnecting: t('chladni.runtime.conn_reconnecting', { attempts: state.reconnectAttempts }),
-    disconnected: t('common.disconnected'),
-  }[state.connection] || state.connection;
+    [STREAM_STATES.CONNECTED]: translateIfLoaded('common.connected') || 'Conectado',
+    [STREAM_STATES.STALE]: translateIfLoaded('chladni.runtime.conn_stale') || 'Dados congelados (obsoleto)',
+    [STREAM_STATES.RECONNECTING]: translateIfLoaded('chladni.runtime.conn_reconnecting', { attempts: snapshot.reconnectAttempts })
+      || `Reconectando (${snapshot.reconnectAttempts})`,
+    [STREAM_STATES.DISCONNECTED_DEGRADED]: translateIfLoaded('chladni.runtime.conn_degraded') || 'Desconectado (degradado)',
+  }[snapshot.state] || snapshot.state;
   if (nextLabel !== lastAnnouncedConnText) {
     lastAnnouncedConnText = nextLabel;
     label.textContent = nextLabel;
@@ -1065,6 +1302,11 @@ function handleCathedralStats(data) {
     case 'contingency_status':
       renderStats({ contingency_status: v });
       break;
+    case 'ood_recovery':
+    case 'oodRecovery':
+      applyOodRecoveryMetric(state, v);
+      renderOodRecoveryPanel(state.oodRecovery);
+      break;
   }
 }
 
@@ -1077,8 +1319,18 @@ function handleEvidenceSignal(data) {
       el('evidenceCount').textContent = v;
       break;
     case 'evidence_verified':
-      state.evidence.verified = v;
-      el('evidenceVerified').textContent = v;
+      if (Number.isSafeInteger(state.evidence.count) && state.evidence.count > 0 && v <= state.evidence.count) {
+        applyOodRecoveryMetric(state, {
+          ...state.oodRecovery,
+          nominalSuccessRate: v / state.evidence.count,
+        });
+        renderOodRecoveryPanel(state.oodRecovery);
+      }
+      break;
+    case 'ood_recovery':
+    case 'oodRecovery':
+      applyOodRecoveryMetric(state, v);
+      renderOodRecoveryPanel(state.oodRecovery);
       break;
     case 'evidence_pending':
       state.evidence.pending = v;
@@ -1123,7 +1375,7 @@ function handleEvidenceSignal(data) {
 }
 
 function renderGateObservation(){
-  const fresh=state.connection==='connected' && state.gate.updatedAt>0 && Date.now()-state.gate.updatedAt<30000;
+  const fresh=connectionMachine.state===STREAM_STATES.CONNECTED && state.gate.updatedAt>0 && Date.now()-state.gate.updatedAt<30000;
   const indicator=document.getElementById('failClosedIndicator');indicator.classList.toggle('fail-closed',!fresh || ['FAIL_CLOSED','REJECTED','DENIED'].includes(state.gate.status));
   document.getElementById('gateStatus').textContent=fresh?t('chladni.runtime.gate_reported', { status: state.gate.status }):t('chladni.runtime.gate_unknown');
   indicator.querySelector('span:last-child').textContent=fresh?t('chladni.runtime.gate_fresh_indicator'):t('chladni.runtime.gate_stale_indicator');
@@ -1564,6 +1816,10 @@ function renderStats(s) {
     el('cathStatus').textContent = s.orchestrator_status;
     el('cathStatus').className = 'value ' + (s.orchestrator_status === 'NOMINAL' ? 'green' : s.orchestrator_status === 'DEGRADED' ? 'red' : 'yellow');
   }
+  if (Object.prototype.hasOwnProperty.call(s, 'ood_recovery') || Object.prototype.hasOwnProperty.call(s, 'oodRecovery')) {
+    applyOodRecoveryMetric(state, Object.prototype.hasOwnProperty.call(s, 'ood_recovery') ? s.ood_recovery : s.oodRecovery);
+    renderOodRecoveryPanel(state.oodRecovery);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1605,8 +1861,12 @@ function animate() {
   if (now - fpsLast >= 1000) {
     const el = document.getElementById('sceneFps');
     if (el) el.textContent = `| ${fpsAcc} fps`;
+    const prevState = connectionMachine.state;
+    connectionMachine.transition({ type: 'CHECK_FRESHNESS', now: Date.now() });
+    if (prevState !== connectionMachine.state) {
+      updateConnectionUI();
+    }
     renderGateObservation();
-    if(state.connection==='connected' && state.lastMessageAt && Date.now()-state.lastMessageAt>20000){document.getElementById('connLatency').textContent=t('chladni.runtime.stale_data');}
     fpsAcc = 0;
     fpsLast = now;
   }
@@ -1651,7 +1911,8 @@ function toggleShortcuts() {
   syncShortcutToggleUI();
 }
 
-if (typeof document !== 'undefined') document.addEventListener('keydown', (e) => {
+if (hasDom) {
+document.addEventListener('keydown', (e) => {
   // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
   if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
   const key = (e.key === ' ' || e.code === 'Space')
@@ -1694,6 +1955,7 @@ if (typeof document !== 'undefined') document.addEventListener('keydown', (e) =>
       break;
   }
 });
+}
 
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
@@ -1704,8 +1966,10 @@ function exportState() {
     authority: 'none',
     verification: 'not_performed',
     exported_at: new Date().toISOString(),
-    connection: state.connection,
+    connection: connectionMachine.state,
+    connection_snapshot: connectionMachine.getSnapshot(),
     evidence: state.evidence,
+    oodRecovery: state.oodRecovery,
     gate: state.gate,
     replication_diff: state.replicationDiff.toJSON(),
     history: {
@@ -1740,7 +2004,7 @@ function toggleTheme() {
 }
 
 // Restore theme preference & boot dashboard in browser context
-if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+if (hasDom) {
   try {
     if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
   } catch (e) {}
@@ -1751,6 +2015,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   renderSubstratesList();
   renderReplicationDiffPanel(state.replicationDiff);
   initEventStreamControls();
+  renderOodRecoveryPanel(state.oodRecovery);
   window.__arkheReplicationDiff = {
     updateReplicationDiff,
     renderReplicationDiffPanel,
@@ -1764,7 +2029,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   syncShortcutToggleUI();
   document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
   document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
-  window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
+  window.addEventListener('pagehide',()=>{connectionMachine.transition({ type: 'INTENTIONAL_CLOSE', now: Date.now() });clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
   async function refreshIntegration(){
     try{
       const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
@@ -1773,12 +2038,15 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
     }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
   }
+  updateConnectionUI();
   loadI18nBundle().finally(() => {
     document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
     syncShortcutToggleUI();
     syncEventStreamControls();
+    renderOodRecoveryPanel(state.oodRecovery);
     renderReplicationDiffPanel(state.replicationDiff);
     updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
+    updateConnectionUI();
     refreshIntegration();
     staleTimer=setInterval(refreshIntegration,15000);
     connect();

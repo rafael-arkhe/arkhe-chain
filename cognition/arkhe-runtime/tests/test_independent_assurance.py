@@ -68,6 +68,8 @@ from arkhe_runtime.eval_harness import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -78,6 +80,7 @@ from arkhe_runtime.experiment_contract import (
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sign_cognitive_prereg_contract,
 )
 from arkhe_runtime.operational_governance import (
     AuthorityStatus,
@@ -369,6 +372,14 @@ def _make_full_f1_to_f5_fixture():
         expires_at=NOW + 3600,
         now_fn=lambda: NOW,
         max_attempts=1,
+        prereg_contract=sign_cognitive_prereg_contract(
+            contract_id=f"prereg-{manifest.experiment_id}",
+            experiment_id=manifest.experiment_id,
+            metric_names=DEFAULT_F2_PREREG_METRICS,
+            thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+            registered_at=NOW - 900,
+            signer_private_key_hex=internal_eval_priv,
+        ),
     )
 
     # F4: série causal estável no AvcViabilityObservatory (3 observações)

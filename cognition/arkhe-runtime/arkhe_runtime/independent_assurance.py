@@ -27,6 +27,7 @@ alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F0-I
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import re
 import time
@@ -62,6 +63,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ForecastRecord,
     MeasurementRecord,
+    ShardVerificationReport,
     verify_measurement,
 )
 from arkhe_runtime.operational_governance import (
@@ -87,6 +89,7 @@ OUTCOME_REPORT_HASH_DOMAIN = b"ARKHE:F6:OUTCOME_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
 REPLICATION_INTEGRITY_BUNDLE_DOMAIN = b"ARKHE:F6:REPLICATION_INTEGRITY_BUNDLE:v1\x00"
+REPLICATOR_INDEPENDENCE_AUDIT_DOMAIN = b"ARKHE:F6:REPLICATOR_INDEPENDENCE_AUDIT:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
 PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
 PRETRAINING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_DECISION:v1\x00"
@@ -181,6 +184,23 @@ class ContaminationSignalKind(str, Enum):
     MISSING_REPLICATION_INTEGRITY = "missing_replication_integrity"
     INVALID_SEED_HASHES = "invalid_seed_hashes"
     INVALID_COMPUTE_COST = "invalid_compute_cost"
+    SHARD_VERIFICATION_FAILURE = "shard_verification_failure"
+
+
+class CollusionSignalKind(str, Enum):
+    """Categorias canônicas de sinal de colusão COI/Sybil entre produtor e replicadores."""
+
+    MISSING_ENVIRONMENT_FINGERPRINT = "missing_environment_fingerprint"
+    NOMINAL_NON_COI_WITHOUT_PROOF = "nominal_non_coi_without_proof"
+    SHARED_ENVIRONMENT_FINGERPRINT = "shared_environment_fingerprint"
+    SHARED_HOST_FINGERPRINT = "shared_host_fingerprint"
+    SHARED_TCB_FINGERPRINT = "shared_tcb_fingerprint"
+    SHARED_INFRASTRUCTURE = "shared_infrastructure"
+    SHARED_ORGANIZATION = "shared_organization"
+    SHARED_KEY_DERIVATION = "shared_key_derivation"
+    SHARED_PROCESS_OR_CREDENTIAL = "shared_process_or_credential"
+    PRODUCER_ENVIRONMENT_COLLUSION = "producer_environment_collusion"
+    HOMOGLYPH_IDENTITY_SPOOFING = "homoglyph_identity_spoofing"
 
 
 class IndependentAssuranceError(ExperimentContractError):
@@ -246,6 +266,22 @@ class ContaminationDetectedError(IndependentAssuranceError):
 
     def __init__(self, message: str, *, reason: str = "contamination_detected") -> None:
         super().__init__(message, reason=reason)
+
+
+class CoiSybilCollusionError(IndependentAssuranceError):
+    """Rejeição fail-closed quando a auditoria detecta colusão COI/Sybil entre replicadores."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "coi_sybil_collusion_detected",
+        reasons: tuple[str, ...] = (),
+        audit_report: ReplicatorIndependenceAuditReport | None = None,
+    ) -> None:
+        super().__init__(message, reason=reason)
+        self.reasons = reasons or (reason,)
+        self.audit_report = audit_report
 
 
 class PretrainingPromotionError(IndependentAssuranceError):
@@ -446,6 +482,30 @@ _SUBMISSION_MAPPING_KEYS = frozenset(
 )
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_NOMINAL_NON_COI_KEYS = frozenset(
+    {
+        "declared_no_coi",
+        "no_coi",
+        "coi_free",
+        "non_coi_declaration",
+        "self_attested_independence",
+        "independent_declaration",
+    }
+)
+_PLACEHOLDER_FINGERPRINTS = frozenset(
+    {
+        "",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "unknown",
+        "default",
+        "placeholder",
+        "0" * 64,
+    }
+)
 
 
 def _has_invisible_or_bidi(value: str) -> bool:
@@ -464,6 +524,86 @@ def _strip_invisible_and_fold_confusables(value: str) -> str:
 
 def _has_non_ascii_or_homoglyph(value: str) -> bool:
     return any(ord(ch) > 127 or ch in _HOMOGLYPH_CONFUSABLES for ch in value)
+
+
+def _has_homoglyph_confusable(value: str) -> bool:
+    return any(ch in _HOMOGLYPH_CONFUSABLES for ch in value)
+
+
+def _normalize_organization(value: str) -> str:
+    folded = _strip_invisible_and_fold_confusables(value)
+    decomposed = unicodedata.normalize("NFKD", folded)
+    ascii_folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return _NON_ALNUM_RE.sub(" ", ascii_folded.casefold()).strip()
+
+
+def _normalize_fingerprint(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = _strip_invisible_and_fold_confusables(value).strip().lower()
+    return cleaned if cleaned else None
+
+
+def _is_valid_distinct_fingerprint(value: Any) -> bool:
+    norm = _normalize_fingerprint(value)
+    return norm is not None and norm not in _PLACEHOLDER_FINGERPRINTS
+
+
+def _extract_producer_environment_digests(
+    bundle: AssuranceEvidenceBundle,
+    current_manifest: ExperimentManifest | None = None,
+) -> set[str]:
+    digests: set[str] = set()
+    for key in ("runtime_digest", "hardware_digest", "environment_digest", "env_digest"):
+        val = bundle.f1_dependency_digests.get(key)
+        norm = _normalize_fingerprint(val)
+        if norm and norm not in _PLACEHOLDER_FINGERPRINTS:
+            digests.add(norm)
+    if current_manifest is not None:
+        for val in (
+            current_manifest.environment.runtime_digest,
+            current_manifest.environment.hardware_digest,
+        ):
+            norm = _normalize_fingerprint(val)
+            if norm and norm not in _PLACEHOLDER_FINGERPRINTS:
+                digests.add(norm)
+    return digests
+
+
+def _build_independence_audit_report(
+    *,
+    audited_evaluators: Sequence[str],
+    audited_replications: Sequence[str],
+    findings: Sequence[CollusionFinding],
+) -> ReplicatorIndependenceAuditReport:
+    finding_tuple = tuple(findings)
+    reasons = tuple(dict.fromkeys(f.kind.value for f in finding_tuple))
+    independent = len(finding_tuple) == 0
+    eval_tuple = tuple(dict.fromkeys(audited_evaluators))
+    rep_tuple = tuple(dict.fromkeys(audited_replications))
+    payload = {
+        "audited_evaluators": list(eval_tuple),
+        "audited_replications": list(rep_tuple),
+        "findings": [
+            {
+                "actors": list(f.actors),
+                "detail": f.detail,
+                "field_name": f.field_name,
+                "kind": f.kind.value,
+            }
+            for f in finding_tuple
+        ],
+        "independent": independent,
+        "reasons": list(reasons),
+    }
+    return ReplicatorIndependenceAuditReport(
+        independent=independent,
+        audited_evaluators=eval_tuple,
+        audited_replications=rep_tuple,
+        findings=finding_tuple,
+        reasons=reasons,
+        report_digest=_sha256_domain(REPLICATOR_INDEPENDENCE_AUDIT_DOMAIN, payload),
+    )
 
 
 def _normalize_adversarial_text(text: str) -> str:
@@ -534,11 +674,12 @@ def _build_contamination_report(
     dataset_id: str,
     custody_digest: str,
     signals: Sequence[ContaminationEvidence],
+    shard_report_digest: str | None = None,
 ) -> ContaminationGuardReport:
     signal_tuple = tuple(signals)
     reasons = tuple(dict.fromkeys(sig.kind.value for sig in signal_tuple))
     clean = len(signal_tuple) == 0
-    payload = {
+    payload: dict[str, Any] = {
         "clean": clean,
         "custody_digest": custody_digest,
         "dataset_id": dataset_id,
@@ -555,6 +696,8 @@ def _build_contamination_report(
             for sig in signal_tuple
         ],
     }
+    if shard_report_digest is not None:
+        payload["shard_report_digest"] = shard_report_digest
     return ContaminationGuardReport(
         clean=clean,
         dataset_id=dataset_id,
@@ -562,6 +705,7 @@ def _build_contamination_report(
         signals=signal_tuple,
         reasons=reasons,
         report_digest=_sha256_domain(CONTAMINATION_GUARD_REPORT_DOMAIN, payload),
+        shard_report_digest=shard_report_digest,
     )
 
 
@@ -588,6 +732,11 @@ class ExternalEvaluatorIdentity:
     process_id: str
     pubkey_hex: str
     role: ExternalEvaluatorRole = ExternalEvaluatorRole.INDEPENDENT_AUDITOR
+    environment_fingerprint: str | None = None
+    host_fingerprint: str | None = None
+    tcb_fingerprint: str | None = None
+    infrastructure_id: str | None = None
+    key_derivation_root: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.evaluator_id, "evaluator_id")
@@ -604,9 +753,24 @@ class ExternalEvaluatorIdentity:
                 "F6: role do avaliador externo deve ser ExternalEvaluatorRole.",
                 reason="invalid_external_role",
             )
+        for field_name in (
+            "environment_fingerprint",
+            "host_fingerprint",
+            "tcb_fingerprint",
+            "infrastructure_id",
+            "key_derivation_root",
+        ):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                cleaned = _require_non_empty_str(raw_val, field_name)
+                if cleaned.lower() == "0" * 64:
+                    raise AssurancePreconditionError(
+                        f"F6: campo '{field_name}' não pode ser placeholder zeroed.",
+                        reason=f"invalid_{field_name}",
+                    )
 
     def to_canonical_dict(self) -> dict[str, str]:
-        return {
+        data: dict[str, str] = {
             "credential_id": self.credential_id.strip(),
             "evaluator_id": self.evaluator_id.strip(),
             "organization": self.organization.strip(),
@@ -614,6 +778,660 @@ class ExternalEvaluatorIdentity:
             "pubkey_hex": self.pubkey_hex.strip().lower(),
             "role": self.role.value,
         }
+        if self.environment_fingerprint is not None:
+            data["environment_fingerprint"] = self.environment_fingerprint.strip().lower()
+        if self.host_fingerprint is not None:
+            data["host_fingerprint"] = self.host_fingerprint.strip().lower()
+        if self.tcb_fingerprint is not None:
+            data["tcb_fingerprint"] = self.tcb_fingerprint.strip().lower()
+        if self.infrastructure_id is not None:
+            data["infrastructure_id"] = self.infrastructure_id.strip().lower()
+        if self.key_derivation_root is not None:
+            data["key_derivation_root"] = self.key_derivation_root.strip().lower()
+        return data
+
+
+@dataclass(frozen=True)
+class EnvironmentFingerprintProof:
+    """Prova imutável de fingerprint de ambiente, host e TCB para independência de replicação."""
+
+    environment_digest: str
+    host_fingerprint: str
+    tcb_fingerprint: str
+    infrastructure_id: str | None = None
+    key_derivation_root: str | None = None
+
+    def __post_init__(self) -> None:
+        env_clean = _require_non_empty_str(self.environment_digest, "environment_digest").lower()
+        if not _is_hex_len(env_clean, 64) or env_clean == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: environment_digest deve ser SHA-256 válido e não-zeroed (64 hex).",
+                reason="invalid_environment_digest",
+            )
+        host_clean = _require_non_empty_str(self.host_fingerprint, "host_fingerprint")
+        tcb_clean = _require_non_empty_str(self.tcb_fingerprint, "tcb_fingerprint")
+        if host_clean.lower() == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: host_fingerprint não pode ser placeholder zeroed.",
+                reason="invalid_host_fingerprint",
+            )
+        if tcb_clean.lower() == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: tcb_fingerprint não pode ser placeholder zeroed.",
+                reason="invalid_tcb_fingerprint",
+            )
+        if self.infrastructure_id is not None:
+            _require_non_empty_str(self.infrastructure_id, "infrastructure_id")
+        if self.key_derivation_root is not None:
+            _require_non_empty_str(self.key_derivation_root, "key_derivation_root")
+
+    def to_canonical_dict(self) -> dict[str, str]:
+        data: dict[str, str] = {
+            "environment_digest": self.environment_digest.strip().lower(),
+            "host_fingerprint": self.host_fingerprint.strip().lower(),
+            "tcb_fingerprint": self.tcb_fingerprint.strip().lower(),
+        }
+        if self.infrastructure_id is not None:
+            data["infrastructure_id"] = self.infrastructure_id.strip().lower()
+        if self.key_derivation_root is not None:
+            data["key_derivation_root"] = self.key_derivation_root.strip().lower()
+        return data
+
+
+@dataclass(frozen=True)
+class CollusionFinding:
+    """Achado estruturado de colusão COI/Sybil ou ausência de prova de ambiente distinto."""
+
+    kind: CollusionSignalKind
+    actors: tuple[str, ...]
+    field_name: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ReplicatorIndependenceAuditReport:
+    """Relatório determinístico e fail-closed emitido por `ReplicatorIndependenceAudit`."""
+
+    independent: bool
+    audited_evaluators: tuple[str, ...]
+    audited_replications: tuple[str, ...]
+    findings: tuple[CollusionFinding, ...]
+    reasons: tuple[str, ...]
+    report_digest: str
+
+
+class ReplicatorIndependenceAudit:
+    """Contrato fail-closed de auditoria anti-colusão COI/Sybil para replicadores F6.
+
+    Exige prova verificável de fingerprint de ambiente/host/TCB distinto, remove a
+    aceitação de declarações meramente nominais de não-COI e bloqueia colusão entre
+    executor/produtor e replicadores ou entre múltiplos replicadores/avaliadores.
+    """
+
+    def __init__(
+        self,
+        *,
+        producer_environment_fingerprints: Sequence[str] = (),
+        producer_host_fingerprints: Sequence[str] = (),
+        producer_tcb_fingerprints: Sequence[str] = (),
+        producer_infrastructure_ids: Sequence[str] = (),
+        producer_organizations: Sequence[str] = (),
+        producer_key_derivation_roots: Sequence[str] = (),
+        require_explicit_environment_proof: bool = False,
+    ) -> None:
+        self._producer_environment_fingerprints = tuple(
+            v.strip().lower()
+            for v in producer_environment_fingerprints
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_host_fingerprints = tuple(
+            v.strip().lower()
+            for v in producer_host_fingerprints
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_tcb_fingerprints = tuple(
+            v.strip().lower() for v in producer_tcb_fingerprints if isinstance(v, str) and v.strip()
+        )
+        self._producer_infrastructure_ids = tuple(
+            v.strip().lower()
+            for v in producer_infrastructure_ids
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_organizations = tuple(
+            v.strip() for v in producer_organizations if isinstance(v, str) and v.strip()
+        )
+        self._producer_key_derivation_roots = tuple(
+            v.strip().lower()
+            for v in producer_key_derivation_roots
+            if isinstance(v, str) and v.strip()
+        )
+        self._require_explicit_environment_proof = bool(require_explicit_environment_proof)
+
+    def audit_evaluator(
+        self,
+        evaluator: ExternalEvaluatorIdentity,
+        *,
+        bundle: AssuranceEvidenceBundle,
+        environment_digest: str | None = None,
+        current_manifest: ExperimentManifest | None = None,
+        declared_no_coi: bool | None = None,
+        require_environment_proof: bool = False,
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita independência de ambiente/host/TCB de um avaliador contra o produtor."""
+        if not isinstance(evaluator, ExternalEvaluatorIdentity):
+            return _build_independence_audit_report(
+                audited_evaluators=(),
+                audited_replications=(),
+                findings=(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=("<invalido>",),
+                        field_name="evaluator",
+                        detail="ExternalEvaluatorIdentity inválida na auditoria anti-colusão (fail-closed).",
+                    ),
+                ),
+            )
+
+        actor_label = evaluator.evaluator_id.strip()
+        findings: list[CollusionFinding] = []
+
+        if _has_invisible_or_bidi(evaluator.organization) or _has_homoglyph_confusable(
+            evaluator.organization
+        ):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                    actors=(actor_label,),
+                    field_name="organization",
+                    detail=(
+                        f"Organização '{evaluator.organization}' contém caracteres invisíveis/bidi "
+                        "ou homógrafos confusáveis (spoofing de identidade)."
+                    ),
+                )
+            )
+        if _has_invisible_or_bidi(evaluator.evaluator_id) or _has_homoglyph_confusable(
+            evaluator.evaluator_id
+        ):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                    actors=(actor_label,),
+                    field_name="evaluator_id",
+                    detail="evaluator_id contém caracteres invisíveis/bidi ou homógrafos confusáveis.",
+                )
+            )
+
+        producer_envs = _extract_producer_environment_digests(bundle, current_manifest) | set(
+            self._producer_environment_fingerprints
+        )
+        producer_orgs = {_normalize_organization(org) for org in self._producer_organizations}
+
+        effective_envs: set[str] = set()
+        if environment_digest is not None:
+            norm_env_digest = _normalize_fingerprint(environment_digest)
+            if (
+                norm_env_digest is None
+                or not _is_hex_len(norm_env_digest, 64)
+                or norm_env_digest == "0" * 64
+            ):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=(actor_label,),
+                        field_name="environment_digest",
+                        detail="environment_digest ausente, inválido ou placeholder zeroed (fail-closed).",
+                    )
+                )
+            else:
+                effective_envs.add(norm_env_digest)
+
+        if evaluator.environment_fingerprint is not None:
+            norm_eval_env = _normalize_fingerprint(evaluator.environment_fingerprint)
+            if not _is_valid_distinct_fingerprint(norm_eval_env):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=(actor_label,),
+                        field_name="environment_fingerprint",
+                        detail="environment_fingerprint do avaliador é inválido ou placeholder.",
+                    )
+                )
+            elif norm_eval_env is not None:
+                effective_envs.add(norm_eval_env)
+
+        must_have_proof = require_environment_proof or self._require_explicit_environment_proof
+        if declared_no_coi is not None:
+            if declared_no_coi is not True or not effective_envs:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.NOMINAL_NON_COI_WITHOUT_PROOF,
+                        actors=(actor_label,),
+                        field_name="declared_no_coi",
+                        detail=(
+                            "Declaração meramente nominal de não-COI rejeitada sem prova "
+                            "verificável de fingerprint de ambiente distinto."
+                        ),
+                    )
+                )
+        elif must_have_proof and not effective_envs:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                    actors=(actor_label,),
+                    field_name="environment_fingerprint",
+                    detail=(
+                        "Avaliador/replicador sem prova verificável de fingerprint de ambiente "
+                        "(rejeição fail-closed)."
+                    ),
+                )
+            )
+
+        for env_fp in sorted(effective_envs):
+            if env_fp in producer_envs:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="environment_digest",
+                        detail=(
+                            f"Replicador '{actor_label}' compartilha fingerprint de ambiente "
+                            "com o executor/produtor."
+                        ),
+                    )
+                )
+
+        norm_host = _normalize_fingerprint(evaluator.host_fingerprint)
+        if norm_host and norm_host in self._producer_host_fingerprints:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                    actors=(actor_label, "producer"),
+                    field_name="host_fingerprint",
+                    detail=f"Avaliador '{actor_label}' compartilha host_fingerprint com o produtor.",
+                )
+            )
+
+        norm_tcb = _normalize_fingerprint(evaluator.tcb_fingerprint)
+        if norm_tcb and norm_tcb in self._producer_tcb_fingerprints:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                    actors=(actor_label, "producer"),
+                    field_name="tcb_fingerprint",
+                    detail=f"Avaliador '{actor_label}' compartilha tcb_fingerprint com o produtor.",
+                )
+            )
+
+        norm_infra = _normalize_fingerprint(evaluator.infrastructure_id)
+        if norm_infra and norm_infra in self._producer_infrastructure_ids:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_INFRASTRUCTURE,
+                    actors=(actor_label, "producer"),
+                    field_name="infrastructure_id",
+                    detail=(
+                        f"Avaliador '{actor_label}' compartilha infraestrutura de execução "
+                        "com o produtor."
+                    ),
+                )
+            )
+
+        norm_org = _normalize_organization(evaluator.organization)
+        if norm_org and norm_org in producer_orgs:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_ORGANIZATION,
+                    actors=(actor_label, "producer"),
+                    field_name="organization",
+                    detail=(
+                        f"Avaliador '{actor_label}' pertence à mesma organização normalizada "
+                        "do produtor."
+                    ),
+                )
+            )
+
+        norm_kdr = _normalize_fingerprint(evaluator.key_derivation_root)
+        if norm_kdr and norm_kdr in self._producer_key_derivation_roots:
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                    actors=(actor_label, "producer"),
+                    field_name="key_derivation_root",
+                    detail=(
+                        f"Avaliador '{actor_label}' compartilha raiz de derivação de chave "
+                        "com o produtor."
+                    ),
+                )
+            )
+
+        if _normalize_id(evaluator.evaluator_id) in set(bundle.producer_actor_ids):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                    actors=(actor_label, "producer"),
+                    field_name="evaluator_id",
+                    detail=f"evaluator_id '{actor_label}' pertence à cadeia produtora.",
+                )
+            )
+        if _normalize_id(evaluator.credential_id) in set(bundle.producer_credential_ids):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                    actors=(actor_label, "producer"),
+                    field_name="credential_id",
+                    detail=f"credential_id de '{actor_label}' compartilhada com a cadeia produtora.",
+                )
+            )
+        if _normalize_id(evaluator.process_id) in set(bundle.producer_process_ids):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                    actors=(actor_label, "producer"),
+                    field_name="process_id",
+                    detail=f"process_id de '{actor_label}' compartilhado com a cadeia produtora.",
+                )
+            )
+        if _normalize_id(evaluator.pubkey_hex) in set(bundle.producer_pubkeys):
+            findings.append(
+                CollusionFinding(
+                    kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                    actors=(actor_label, "producer"),
+                    field_name="pubkey_hex",
+                    detail=f"pubkey_hex de '{actor_label}' compartilhada com a cadeia produtora.",
+                )
+            )
+
+        return _build_independence_audit_report(
+            audited_evaluators=(actor_label,),
+            audited_replications=(),
+            findings=findings,
+        )
+
+    def _audit_peer_group(
+        self,
+        entries: Sequence[tuple[str, ExternalEvaluatorIdentity, str | None]],
+    ) -> list[CollusionFinding]:
+        findings: list[CollusionFinding] = []
+        seen_envs: dict[str, str] = {}
+        seen_orgs: dict[str, str] = {}
+        seen_hosts: dict[str, str] = {}
+        seen_tcbs: dict[str, str] = {}
+        seen_infras: dict[str, str] = {}
+        seen_kdrs: dict[str, str] = {}
+        seen_actors: dict[str, str] = {}
+        seen_creds: dict[str, str] = {}
+        seen_procs: dict[str, str] = {}
+        seen_keys: dict[str, str] = {}
+
+        for label, evaluator, env_digest in entries:
+            actor_key = _normalize_id(evaluator.evaluator_id)
+            if actor_key in seen_actors:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                        actors=(seen_actors[actor_key], label),
+                        field_name="evaluator_id",
+                        detail=f"Colusão Sybil: evaluator_id duplicado entre '{seen_actors[actor_key]}' e '{label}'.",
+                    )
+                )
+            else:
+                seen_actors[actor_key] = label
+
+            cred_key = _normalize_id(evaluator.credential_id)
+            if cred_key in seen_creds:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                        actors=(seen_creds[cred_key], label),
+                        field_name="credential_id",
+                        detail=f"Colusão Sybil: credential_id compartilhada entre '{seen_creds[cred_key]}' e '{label}'.",
+                    )
+                )
+            else:
+                seen_creds[cred_key] = label
+
+            proc_key = _normalize_id(evaluator.process_id)
+            if proc_key in seen_procs:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                        actors=(seen_procs[proc_key], label),
+                        field_name="process_id",
+                        detail=f"Colusão Sybil: process_id compartilhado entre '{seen_procs[proc_key]}' e '{label}'.",
+                    )
+                )
+            else:
+                seen_procs[proc_key] = label
+
+            pub_key = _normalize_id(evaluator.pubkey_hex)
+            if pub_key in seen_keys:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                        actors=(seen_keys[pub_key], label),
+                        field_name="pubkey_hex",
+                        detail=f"Colusão Sybil: chave Ed25519 compartilhada entre '{seen_keys[pub_key]}' e '{label}'.",
+                    )
+                )
+            else:
+                seen_keys[pub_key] = label
+
+            org_key = _normalize_organization(evaluator.organization)
+            if org_key:
+                if org_key in seen_orgs:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_ORGANIZATION,
+                            actors=(seen_orgs[org_key], label),
+                            field_name="organization",
+                            detail=(
+                                f"Colusão COI/Sybil: organização normalizada '{org_key}' "
+                                f"compartilhada entre '{seen_orgs[org_key]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_orgs[org_key] = label
+
+            peer_envs: set[str] = set()
+            for candidate_env in (env_digest, evaluator.environment_fingerprint):
+                norm_env = _normalize_fingerprint(candidate_env)
+                if norm_env and norm_env not in _PLACEHOLDER_FINGERPRINTS:
+                    peer_envs.add(norm_env)
+            for norm_env in sorted(peer_envs):
+                if norm_env in seen_envs:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_ENVIRONMENT_FINGERPRINT,
+                            actors=(seen_envs[norm_env], label),
+                            field_name="environment_digest",
+                            detail=(
+                                f"Colusão Sybil: fingerprint de ambiente compartilhado entre "
+                                f"'{seen_envs[norm_env]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_envs[norm_env] = label
+
+            norm_host = _normalize_fingerprint(evaluator.host_fingerprint)
+            if norm_host and norm_host not in _PLACEHOLDER_FINGERPRINTS:
+                if norm_host in seen_hosts:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_HOST_FINGERPRINT,
+                            actors=(seen_hosts[norm_host], label),
+                            field_name="host_fingerprint",
+                            detail=(
+                                f"Colusão Sybil: host_fingerprint compartilhado entre "
+                                f"'{seen_hosts[norm_host]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_hosts[norm_host] = label
+
+            norm_tcb = _normalize_fingerprint(evaluator.tcb_fingerprint)
+            if norm_tcb and norm_tcb not in _PLACEHOLDER_FINGERPRINTS:
+                if norm_tcb in seen_tcbs:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_TCB_FINGERPRINT,
+                            actors=(seen_tcbs[norm_tcb], label),
+                            field_name="tcb_fingerprint",
+                            detail=(
+                                f"Colusão Sybil: tcb_fingerprint compartilhado entre "
+                                f"'{seen_tcbs[norm_tcb]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_tcbs[norm_tcb] = label
+
+            norm_infra = _normalize_fingerprint(evaluator.infrastructure_id)
+            if norm_infra and norm_infra not in _PLACEHOLDER_FINGERPRINTS:
+                if norm_infra in seen_infras:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_INFRASTRUCTURE,
+                            actors=(seen_infras[norm_infra], label),
+                            field_name="infrastructure_id",
+                            detail=(
+                                f"Colusão Sybil: infraestrutura de execução compartilhada entre "
+                                f"'{seen_infras[norm_infra]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_infras[norm_infra] = label
+
+            norm_kdr = _normalize_fingerprint(evaluator.key_derivation_root)
+            if norm_kdr and norm_kdr not in _PLACEHOLDER_FINGERPRINTS:
+                if norm_kdr in seen_kdrs:
+                    findings.append(
+                        CollusionFinding(
+                            kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                            actors=(seen_kdrs[norm_kdr], label),
+                            field_name="key_derivation_root",
+                            detail=(
+                                f"Colusão Sybil: raiz de derivação de chave compartilhada entre "
+                                f"'{seen_kdrs[norm_kdr]}' e '{label}'."
+                            ),
+                        )
+                    )
+                else:
+                    seen_kdrs[norm_kdr] = label
+
+        return findings
+
+    def audit_replications(
+        self,
+        replications: Sequence[BlindReplicationAttestation],
+        *,
+        bundle: AssuranceEvidenceBundle,
+        external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
+        current_manifest: ExperimentManifest | None = None,
+        extra_declarations: Sequence[Mapping[str, Any]] = (),
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita colusão COI/Sybil entre executor/produtor, replicadores e avaliadores."""
+        findings: list[CollusionFinding] = []
+        audited_evaluators: list[str] = []
+        audited_replications: list[str] = []
+        rep_entries: list[tuple[str, ExternalEvaluatorIdentity, str | None]] = []
+        ext_entries: list[tuple[str, ExternalEvaluatorIdentity, str | None]] = []
+
+        for rep in replications:
+            audited_replications.append(rep.replication_id)
+            audited_evaluators.append(rep.evaluator.evaluator_id)
+            single_report = self.audit_evaluator(
+                rep.evaluator,
+                bundle=bundle,
+                environment_digest=rep.environment_digest,
+                current_manifest=current_manifest,
+                require_environment_proof=True,
+            )
+            findings.extend(single_report.findings)
+            rep_entries.append((rep.replication_id, rep.evaluator, rep.environment_digest))
+
+        for att in external_attestations:
+            audited_evaluators.append(att.evaluator.evaluator_id)
+            single_report = self.audit_evaluator(
+                att.evaluator,
+                bundle=bundle,
+                current_manifest=current_manifest,
+                require_environment_proof=self._require_explicit_environment_proof,
+            )
+            findings.extend(single_report.findings)
+            ext_entries.append((att.evaluator.evaluator_id, att.evaluator, None))
+
+        findings.extend(self._audit_peer_group(rep_entries))
+        findings.extend(self._audit_peer_group(ext_entries))
+
+        producer_envs = _extract_producer_environment_digests(bundle, current_manifest) | set(
+            self._producer_environment_fingerprints
+        )
+        for idx, decl in enumerate(extra_declarations):
+            if not isinstance(decl, Mapping):
+                continue
+            lower_keys = {str(k).strip().lower() for k in decl.keys()}
+            if not (lower_keys & _NOMINAL_NON_COI_KEYS):
+                continue
+            decl_actor = str(
+                decl.get("evaluator_id") or decl.get("replicator_id") or f"declaration[{idx}]"
+            ).strip()
+            raw_env = decl.get("environment_digest") or decl.get("environment_fingerprint")
+            norm_env = _normalize_fingerprint(raw_env)
+            has_valid_env = (
+                norm_env is not None
+                and _is_hex_len(norm_env, 64)
+                and norm_env not in _PLACEHOLDER_FINGERPRINTS
+                and norm_env not in producer_envs
+            )
+            if not has_valid_env:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.NOMINAL_NON_COI_WITHOUT_PROOF,
+                        actors=(decl_actor,),
+                        field_name="declared_no_coi",
+                        detail=(
+                            f"Declaração nominal de não-COI em '{decl_actor}' rejeitada "
+                            "sem prova de fingerprint de ambiente distinto do produtor."
+                        ),
+                    )
+                )
+
+        return _build_independence_audit_report(
+            audited_evaluators=audited_evaluators,
+            audited_replications=audited_replications,
+            findings=findings,
+        )
+
+    def assert_independent(
+        self,
+        replications: Sequence[BlindReplicationAttestation],
+        *,
+        bundle: AssuranceEvidenceBundle,
+        external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
+        current_manifest: ExperimentManifest | None = None,
+        extra_declarations: Sequence[Mapping[str, Any]] = (),
+    ) -> ReplicatorIndependenceAuditReport:
+        """Exige independência verificada; levanta `CoiSybilCollusionError` em modo fail-closed."""
+        report = self.audit_replications(
+            replications,
+            bundle=bundle,
+            external_attestations=external_attestations,
+            current_manifest=current_manifest,
+            extra_declarations=extra_declarations,
+        )
+        if not report.independent:
+            raise CoiSybilCollusionError(
+                "F6: colusão COI/Sybil ou ausência de prova de ambiente distinto detectada "
+                f"({', '.join(report.reasons)}).",
+                reason=report.reasons[0],
+                reasons=report.reasons,
+                audit_report=report,
+            )
+        return report
 
 
 @dataclass(frozen=True)
@@ -937,6 +1755,7 @@ class ContaminationGuardReport:
     signals: tuple[ContaminationEvidence, ...]
     reasons: tuple[str, ...]
     report_digest: str
+    shard_report_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1017,6 +1836,8 @@ class EvalSubmissionContaminationInput:
     expected_dataset_id: str | None = None
     ngram_size: int = 5
     max_ngram_overlap_ratio: float = 0.05
+    shard_verification_report: ShardVerificationReport | None = None
+    expected_shard_report_digest: str | None = None
 
 
 class ContaminationGuardCheck:
@@ -1137,6 +1958,115 @@ class ContaminationGuardCheck:
                     )
                 )
         return signals
+
+    def _check_shard_verification_report(
+        self,
+        report: Any,
+        *,
+        expected_report_digest: str | None = None,
+    ) -> tuple[str | None, list[ContaminationEvidence]]:
+        signals: list[ContaminationEvidence] = []
+        if not isinstance(report, ShardVerificationReport):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail="Relatório de verificação de shards em disco com tipo inválido (fail-closed).",
+                )
+            )
+            return None, signals
+
+        norm_digest = (
+            report.report_digest.strip().lower() if isinstance(report.report_digest, str) else ""
+        )
+        if not _is_hex_len(norm_digest, 64) or norm_digest == "0" * 64:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.report_digest",
+                    detail="report_digest de verificação de shards ausente, inválido ou zeroed (fail-closed).",
+                )
+            )
+            return None, signals
+
+        try:
+            recomputed_digest = report.compute_digest()
+        except ExperimentContractError as exc:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail=f"Relatório de verificação de shards inválido: {exc}",
+                )
+            )
+            return norm_digest, signals
+
+        if not hmac.compare_digest(norm_digest, recomputed_digest):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.report_digest",
+                    detail=(
+                        "report_digest de verificação de shards diverge do digest canônico "
+                        "recomputado (possível adulteração)."
+                    ),
+                )
+            )
+
+        if expected_report_digest is not None:
+            norm_expected = (
+                expected_report_digest.strip().lower()
+                if isinstance(expected_report_digest, str)
+                else ""
+            )
+            if not _is_hex_len(norm_expected, 64) or not hmac.compare_digest(
+                norm_digest, norm_expected
+            ):
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                        field_name="expected_shard_report_digest",
+                        detail="report_digest de verificação de shards não corresponde ao digest esperado.",
+                    )
+                )
+
+        if not report.verified_shards:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.verified_shards",
+                    detail="Relatório de verificação de shards sem shards verificados (fail-closed).",
+                )
+            )
+
+        rate_pct = report.eval_contamination_rate_pct
+        if (
+            isinstance(rate_pct, bool)
+            or not isinstance(rate_pct, (int, float))
+            or not math.isfinite(float(rate_pct))
+            or float(rate_pct) < 0.0
+        ):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.eval_contamination_rate_pct",
+                    detail="eval_contamination_rate_pct inválido no relatório de shards (fail-closed).",
+                )
+            )
+        elif float(rate_pct) > 0.0:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.NGRAM_OVERLAP,
+                    field_name="shard_verification_report.eval_contamination_rate_pct",
+                    detail=(
+                        f"Verificador offline de shards reportou contaminação de avaliação "
+                        f"({float(rate_pct):.6f}%)."
+                    ),
+                    overlap_ratio=round(float(rate_pct) / 100.0, 6),
+                )
+            )
+
+        return norm_digest, signals
 
     def check_submission(
         self,
@@ -1351,10 +2281,30 @@ class ContaminationGuardCheck:
         if submission.submission_payload is not None:
             signals.extend(_scan_payload_for_contamination(submission.submission_payload))
 
+        shard_report_digest: str | None = None
+        if submission.shard_verification_report is not None:
+            shard_report_digest, shard_signals = self._check_shard_verification_report(
+                submission.shard_verification_report,
+                expected_report_digest=submission.expected_shard_report_digest,
+            )
+            signals.extend(shard_signals)
+        elif submission.expected_shard_report_digest is not None:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail=(
+                        "expected_shard_report_digest informado sem ShardVerificationReport "
+                        "correspondente (fail-closed)."
+                    ),
+                )
+            )
+
         return _build_contamination_report(
             dataset_id=str(submission.dataset_id).strip(),
             custody_digest=str(submission.custody_digest).strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
     def check_manifest_and_audit(
@@ -1394,6 +2344,7 @@ class ContaminationGuardCheck:
             )
         )
 
+        shard_report_digest: str | None = None
         if submission is not None:
             sub_with_expected = EvalSubmissionContaminationInput(
                 dataset_id=submission.dataset_id,
@@ -1413,14 +2364,18 @@ class ContaminationGuardCheck:
                 expected_dataset_id=(submission.expected_dataset_id or manifest.dataset.dataset_id),
                 ngram_size=submission.ngram_size,
                 max_ngram_overlap_ratio=submission.max_ngram_overlap_ratio,
+                shard_verification_report=submission.shard_verification_report,
+                expected_shard_report_digest=submission.expected_shard_report_digest,
             )
             sub_report = self.check_submission(sub_with_expected)
             signals.extend(sub_report.signals)
+            shard_report_digest = sub_report.shard_report_digest
 
         return _build_contamination_report(
             dataset_id=manifest.dataset.dataset_id.strip(),
             custody_digest=audit.custody_digest.strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
     def _check_replication_integrity(
@@ -1669,6 +2624,7 @@ class ContaminationGuardCheck:
                 )
             )
 
+        shard_report_digest: str | None = None
         if submission is not None:
             effective_sub = (
                 EvalSubmissionContaminationInput(
@@ -1682,7 +2638,10 @@ class ContaminationGuardCheck:
                 if current_manifest is not None
                 else submission
             )
-            signals.extend(self.check_submission(effective_sub).signals)
+            sub_report = self.check_submission(effective_sub)
+            signals.extend(sub_report.signals)
+            if sub_report.shard_report_digest is not None:
+                shard_report_digest = sub_report.shard_report_digest
 
         for item in extra_evidence:
             if isinstance(item, EvalSubmissionContaminationInput):
@@ -1698,10 +2657,20 @@ class ContaminationGuardCheck:
                     if current_manifest is not None
                     else item
                 )
-                signals.extend(self.check_submission(effective_item).signals)
+                item_report = self.check_submission(effective_item)
+                signals.extend(item_report.signals)
+                if item_report.shard_report_digest is not None:
+                    shard_report_digest = item_report.shard_report_digest
+            elif isinstance(item, ShardVerificationReport):
+                item_digest, shard_signals = self._check_shard_verification_report(item)
+                signals.extend(shard_signals)
+                if item_digest is not None:
+                    shard_report_digest = item_digest
             elif isinstance(item, ContaminationGuardReport):
                 if not item.clean:
                     signals.extend(item.signals)
+                if item.shard_report_digest is not None:
+                    shard_report_digest = item.shard_report_digest
             elif isinstance(item, Mapping):
                 lower_keys = {str(k).strip().lower() for k in item.keys()}
                 if lower_keys & _SUBMISSION_MAPPING_KEYS:
@@ -1716,6 +2685,7 @@ class ContaminationGuardCheck:
             dataset_id=dataset_id,
             custody_digest=bundle.f2_custody_digest.strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
 
@@ -2362,6 +3332,11 @@ def assert_strict_external_evaluator_separation(
     bundle: AssuranceEvidenceBundle,
     *,
     internal_key_registry: EvaluatorKeyRegistry | None = None,
+    environment_digest: str | None = None,
+    current_manifest: ExperimentManifest | None = None,
+    declared_no_coi: bool | None = None,
+    require_environment_proof: bool = False,
+    independence_audit: ReplicatorIndependenceAudit | None = None,
 ) -> None:
     """Garante separação estrita entre avaliador externo e toda cadeia produtora (`F0-I04`)."""
     if not isinstance(external_evaluator, ExternalEvaluatorIdentity):
@@ -2401,6 +3376,24 @@ def assert_strict_external_evaluator_separation(
         raise CircularSelfApprovalError(
             "F6/F0-I04: TCB não isolado — chave externa presente no registro confiável interno.",
             reason="tcb_key_registry_overlap",
+        )
+
+    audit = independence_audit or ReplicatorIndependenceAudit()
+    audit_report = audit.audit_evaluator(
+        external_evaluator,
+        bundle=bundle,
+        environment_digest=environment_digest,
+        current_manifest=current_manifest,
+        declared_no_coi=declared_no_coi,
+        require_environment_proof=require_environment_proof,
+    )
+    if not audit_report.independent:
+        raise CoiSybilCollusionError(
+            "F6/F0-I04: auditoria anti-colusão COI/Sybil bloqueou avaliador externo "
+            f"({', '.join(audit_report.reasons)}).",
+            reason=audit_report.reasons[0],
+            reasons=audit_report.reasons,
+            audit_report=audit_report,
         )
 
 
@@ -2539,9 +3532,10 @@ def sign_blind_replication_attestation(
             "F6: expires_at da replicação cega deve ser maior que replicated_at.",
             reason="invalid_replication_window",
         )
-    if not _is_hex_len(environment_digest.strip().lower(), 64):
+    norm_env_digest = environment_digest.strip().lower()
+    if not _is_hex_len(norm_env_digest, 64) or norm_env_digest == "0" * 64:
         raise AssurancePreconditionError(
-            "F6: environment_digest da replicação deve ser SHA-256 (64 hex).",
+            "F6: environment_digest da replicação deve ser SHA-256 válido e não-zeroed (64 hex).",
             reason="invalid_environment_digest",
         )
     derived_pub = pubkey_hex_from_private_hex(evaluator_private_key_hex)
@@ -2581,8 +3575,10 @@ def verify_blind_replication_attestation(
     external_key_registry: EvaluatorKeyRegistry,
     internal_key_registry: EvaluatorKeyRegistry | None = None,
     now: int | None = None,
+    current_manifest: ExperimentManifest | None = None,
+    independence_audit: ReplicatorIndependenceAudit | None = None,
 ) -> None:
-    """Verifica assinatura Ed25519, TCB isolado, validade temporal e separação da replicação."""
+    """Verifica assinatura Ed25519, TCB isolado, validade temporal e independência de ambiente."""
     if not isinstance(replication, BlindReplicationAttestation):
         raise ExternalSignatureVerificationError(
             "F6: BlindReplicationAttestation inválida.",
@@ -2592,6 +3588,10 @@ def verify_blind_replication_attestation(
         replication.evaluator,
         bundle,
         internal_key_registry=internal_key_registry,
+        environment_digest=replication.environment_digest,
+        current_manifest=current_manifest,
+        require_environment_proof=True,
+        independence_audit=independence_audit,
     )
     pub_hex = replication.evaluator.pubkey_hex.strip().lower()
     if external_key_registry.is_revoked(pub_hex):
@@ -2851,6 +3851,7 @@ class AGIValidationGate:
         internal_key_registry: EvaluatorKeyRegistry | None = None,
         criteria: ExternalCriteriaSpec | None = None,
         contamination_guard: ContaminationGuardCheck | None = None,
+        independence_audit: ReplicatorIndependenceAudit | None = None,
     ) -> None:
         self._gate_id = _require_non_empty_str(gate_id, "gate_id")
         self._external_key_registry = external_key_registry
@@ -2859,6 +3860,7 @@ class AGIValidationGate:
             criteria_id="arkhe-f6-default-protocol-criteria"
         )
         self._contamination_guard = contamination_guard or ContaminationGuardCheck()
+        self._independence_audit = independence_audit or ReplicatorIndependenceAudit()
 
     @property
     def gate_id(self) -> str:
@@ -2998,6 +4000,7 @@ class AGIValidationGate:
         not_demonstrated_reasons: list[str] = []
 
         verified_evaluators: list[str] = []
+        verified_attestations: list[ExternalEvaluatorAttestation] = []
         seen_eval_actors: set[str] = set()
         seen_eval_creds: set[str] = set()
         seen_eval_procs: set[str] = set()
@@ -3034,6 +4037,7 @@ class AGIValidationGate:
             seen_eval_procs.add(proc_key)
             seen_eval_keys.add(pub_key)
             verified_evaluators.append(att.evaluator.evaluator_id)
+            verified_attestations.append(att)
 
             if att.verdict == AssuranceGateStatus.FAILED or not att.criteria_satisfied:
                 failure_reasons.append(f"external_evaluator_failed:{att.evaluator.evaluator_id}")
@@ -3046,9 +4050,8 @@ class AGIValidationGate:
                     f"external_evaluator_not_demonstrated:{att.evaluator.evaluator_id}"
                 )
 
-        # 4. Verificação das replicações cegas externas e relatório de divergências
+        # 4. Verificação das replicações cegas externas, auditoria anti-colusão COI/Sybil e divergências
         valid_replications: list[BlindReplicationAttestation] = []
-        seen_rep_actors: set[str] = set()
         for rep in blind_replications:
             try:
                 verify_blind_replication_attestation(
@@ -3057,17 +4060,25 @@ class AGIValidationGate:
                     external_key_registry=self._external_key_registry,
                     internal_key_registry=self._internal_key_registry,
                     now=effective_now,
+                    current_manifest=current_manifest,
+                    independence_audit=self._independence_audit,
                 )
             except IndependentAssuranceError as exc:
                 failure_reasons.append(f"blind_replication_rejected:{exc.reason}")
                 continue
 
-            rep_actor_key = _normalize_id(rep.evaluator.evaluator_id)
-            if rep_actor_key in seen_rep_actors:
-                failure_reasons.append("duplicate_blind_replicator_identity")
-                continue
-            seen_rep_actors.add(rep_actor_key)
             valid_replications.append(rep)
+
+        independence_report = self._independence_audit.audit_replications(
+            valid_replications,
+            bundle=bundle,
+            external_attestations=verified_attestations,
+            current_manifest=current_manifest,
+            extra_declarations=[item for item in extra_evidence if isinstance(item, Mapping)],
+        )
+        if not independence_report.independent:
+            for reason in independence_report.reasons:
+                failure_reasons.append(f"coi_sybil_collusion:{reason}")
 
         divergence_report = (
             compare_bundle_against_replications(

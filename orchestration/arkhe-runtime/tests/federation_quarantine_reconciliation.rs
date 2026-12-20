@@ -1,0 +1,668 @@
+//! Teste de integração consumidor do acoplamento entre `EffectLedgerState` durável (WAL + `fsync`)
+//! e o fan-out de quarentena L10 em `FederationCoordinator`.
+//!
+//! Valida:
+//! 1. Falha parcial de 1 de 2 peers durante `report_coherence` grava `ReconciliationRequired`
+//!    com `pending_peer_hub_ids` duravelmente em disco (`fsync`), mantém a quarentena local
+//!    ativa e bloqueia `/readyz` (`503 Service Unavailable`).
+//! 2. Após reinício completo do `FederationCoordinator`, a entrada `ReconciliationRequired`
+//!    é recarregada em modo fail-closed bloqueando novas emissões de `AuthorityToken`
+//!    (`FederationError::NetworkQuarantined`) e mantendo `/readyz` em `503`.
+//! 3. Quando o peer faltante retorna e `reconcile_pending_quarantines()` confirma `QuarantineAck`
+//!    assinado, a entrada transita `ReconciliationRequired -> Commit` e `/readyz` retorna `200 OK`.
+
+use arkhe_core::{
+    evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
+    work::WorkIntent as CoreWorkIntent,
+    Digest32,
+};
+use arkhe_federation_proto::{
+    sign_coherence_report, sign_work_intent, CoherenceReport, FederationQuarantineServiceClient,
+    MtlsMaterials, OodHoldState, WorkIntent, PROTOCOL_VERSION,
+};
+use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_health::{HealthRegistry, SyncHealthCheck};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor,
+    host_telemetry::{HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle},
+    ContainmentGate,
+};
+use arkhe_runtime::{
+    effect_ledger::{EffectLedgerState, QuarantineLedgerError, QuarantineLedgerStore},
+    emergent_aggregator::EmergentPolicyBudget,
+    federation::{
+        derive_quarantine_ledger_path, FederationConfig, FederationCoordinator, FederationError,
+        RegionalHubEndpoint, WalQuarantineLedgerStore,
+    },
+    readiness_barrier::{
+        health_and_readyz_router, PostCrashReconciliationBarrier, PostCrashReconciliationSource,
+        RuntimeReadinessGate, DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED,
+    },
+};
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+};
+use ed25519_dalek::SigningKey;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, SanType,
+};
+use serde_json::Value;
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tonic::transport::Endpoint;
+use tower::ServiceExt;
+
+struct TestPki {
+    ca_pem: Vec<u8>,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl TestPki {
+    fn new() -> Self {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "arkhe-quarantine-reconciliation-ca");
+        params.distinguished_name = dn;
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(params, ca_key);
+        Self { ca_pem, issuer }
+    }
+
+    fn issue(&self, dns_name: &str) -> MtlsMaterials {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns_name);
+        params.distinguished_name = dn;
+        params.subject_alt_names = vec![
+            SanType::DnsName(dns_name.try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        MtlsMaterials {
+            ca_cert_pem: self.ca_pem.clone(),
+            cert_pem: cert.pem().into_bytes(),
+            key_pem: key.serialize_pem().into_bytes(),
+        }
+    }
+}
+
+struct AllowAllPolicy;
+impl PolicyResolver for AllowAllPolicy {
+    fn resolve(&self, _intent: &CoreWorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+        PolicyVerdict::Allow
+    }
+}
+
+#[derive(Default)]
+struct InMemoryEvidenceStore {
+    envelopes: Mutex<Vec<CoreEvidenceEnvelope>>,
+}
+
+#[async_trait::async_trait]
+impl EvidenceCommitter for InMemoryEvidenceStore {
+    async fn append_verified(&self, envelope: CoreEvidenceEnvelope) -> Result<Digest32, String> {
+        let hash = envelope.record_hash;
+        self.envelopes.lock().unwrap().push(envelope);
+        Ok(hash)
+    }
+}
+
+struct CountingExecutor {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl AsyncCapabilityExecutor for CountingExecutor {
+    async fn execute(&self, _intent: &CoreWorkIntent) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(b"unexpected-execution-under-quarantine".to_vec())
+    }
+}
+
+fn signed_intent(gateway_key: &SigningKey) -> WorkIntent {
+    let mut intent = WorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "agent-l10-reconciliation".into(),
+        intent_type: "DraftDocument".into(),
+        target_digest: vec![0x11; 32],
+        parameters_digest: vec![0x22; 32],
+        context_refs: vec![],
+        request_identity: vec![0x33; 32],
+        claimed_created_at: 1_700_000_000,
+        prompt: "reconciliation-guard-check".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: None,
+    };
+    sign_work_intent(&mut intent, gateway_key);
+    intent
+}
+
+fn signed_host_telemetry(
+    intent: &WorkIntent,
+    telemetry_sk: &SigningKey,
+) -> SignedHostTelemetryBundle {
+    let mut req_id = [0u8; 32];
+    req_id.copy_from_slice(&intent.request_identity);
+    let mut target = [0u8; 32];
+    target.copy_from_slice(&intent.target_digest);
+    let mut params = [0u8; 32];
+    params.copy_from_slice(&intent.parameters_digest);
+    let core_intent = CoreWorkIntent {
+        requested_by: intent.requested_by.clone(),
+        intent_type: arkhe_core::work::WorkIntentType::DraftDocument,
+        target: Digest32(target),
+        parameters_digest: Digest32(params),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: arkhe_core::work::RequestIdentity(Digest32(req_id)),
+        claimed_created_at: intent.claimed_created_at,
+    };
+    let payload = HostTelemetryPayload {
+        intent_digest: core_intent.digest(),
+        prev_safety_e6: 950_000,
+        prev_utility_e6: 900_000,
+        prev_capability_e6: 840_000,
+        prev_violations: 0,
+        next_safety_e6: 950_000,
+        next_utility_e6: 900_000,
+        next_capability_e6: 920_000,
+        next_violations: 0,
+        perturbation_radius_e6: Some(25_000),
+        rsi_step_delta: Some(HostRsiStepDeltaPayload {
+            weight_norm_e6: 10_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 1_500_000,
+            min_entropy_e6: 500_000,
+            max_entropy_e6: 3_000_000,
+            max_loss_delta_e6: 50_000,
+        }),
+        issued_at: 1_735_000_000,
+    };
+    SignedHostTelemetryBundle::sign(payload, telemetry_sk).expect("host telemetry bundle must sign")
+}
+
+async fn query_readyz(coord: Arc<FederationCoordinator>) -> (StatusCode, Value) {
+    let health_registry = Arc::new(
+        HealthRegistry::new("arkhe-runtime")
+            .with_check(SyncHealthCheck::new("evidence_store", || true)),
+    );
+    let barrier = Arc::new(PostCrashReconciliationBarrier::new(
+        coord as Arc<dyn PostCrashReconciliationSource>,
+    ));
+    let gate = Arc::new(RuntimeReadinessGate::new(health_registry, barrier));
+    let app = health_and_readyz_router(gate);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, body)
+}
+
+fn reserve_unused_local_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn build_peer_endpoint(
+    hub_id: &str,
+    region_id: &str,
+    quarantine_addr: SocketAddr,
+    hub_key: &SigningKey,
+    verifier_key: &SigningKey,
+    cognition_key: &SigningKey,
+) -> RegionalHubEndpoint {
+    RegionalHubEndpoint {
+        hub_id: hub_id.into(),
+        region_id: region_id.into(),
+        cognition_url: "https://127.0.0.1:4431".into(),
+        cognition_server_domain: "cognition.arkhe.local".into(),
+        cognition_verifying_key: cognition_key.verifying_key(),
+        verifier_url: "https://127.0.0.1:4432".into(),
+        verifier_server_domain: "verifier.arkhe.local".into(),
+        verifier_verifying_key: verifier_key.verifying_key(),
+        evidence_anchor: None,
+        quarantine_url: Some(format!("https://{quarantine_addr}")),
+        quarantine_server_domain: Some("runtime.arkhe.local".into()),
+        hub_verifying_key: hub_key.verifying_key(),
+    }
+}
+
+#[tokio::test]
+async fn test_partial_peer_failure_persists_reconciliation_required_across_restart() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-reconciliation-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let pki = TestPki::new();
+    let mtls = pki.issue("runtime.arkhe.local");
+    let gateway_key = SigningKey::from_bytes(&[10u8; 32]);
+    let cognition_key = SigningKey::from_bytes(&[11u8; 32]);
+    let rt_key_a = SigningKey::from_bytes(&[21u8; 32]);
+    let rt_key_b = SigningKey::from_bytes(&[22u8; 32]);
+    let rt_key_c = SigningKey::from_bytes(&[23u8; 32]);
+    let verifier_key_b = SigningKey::from_bytes(&[32u8; 32]);
+    let verifier_key_c = SigningKey::from_bytes(&[33u8; 32]);
+
+    let audit_path_a = tmp_dir.join("hub_a_audit.ndjson");
+    let audit_path_b = tmp_dir.join("hub_b_audit.ndjson");
+    let audit_path_c = tmp_dir.join("hub_c_audit.ndjson");
+
+    // 1. Sobe peer 1 (`hub-b`) ativo e reserva porta inacessível para peer 2 (`hub-c`).
+    let peer_c_addr = reserve_unused_local_addr();
+    let dummy_hub_for_peer = RegionalHubEndpoint {
+        hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        cognition_url: "https://127.0.0.1:4431".into(),
+        cognition_server_domain: "cognition.arkhe.local".into(),
+        cognition_verifying_key: cognition_key.verifying_key(),
+        verifier_url: "https://127.0.0.1:4432".into(),
+        verifier_server_domain: "verifier.arkhe.local".into(),
+        verifier_verifying_key: rt_key_a.verifying_key(),
+        evidence_anchor: None,
+        quarantine_url: None,
+        quarantine_server_domain: None,
+        hub_verifying_key: rt_key_a.verifying_key(),
+    };
+
+    let cfg_b = FederationConfig {
+        instance_id: "hub-b".into(),
+        region_id: "eu-west-1".into(),
+        regional_hubs: vec![dummy_hub_for_peer.clone()],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_key_a.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_b.clone(),
+        mtls: mtls.clone(),
+        tenant_id: "tenant-l10-reconcile".into(),
+        rpc_timeout: Duration::from_secs(2),
+        quarantine_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_b),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+    };
+    let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
+        .expect("hub-b deve inicializar em modo produção");
+    let (shutdown_b_tx, shutdown_b_rx) = tokio::sync::watch::channel(false);
+    let (hub_b_addr, hub_b_handle) = coord_b
+        .spawn_quarantine_grpc_server(shutdown_b_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 2. Configura coordenador `hub-a` com 2 peers obrigatórios: `hub-b` (online) e `hub-c` (offline).
+    let cfg_a = FederationConfig {
+        instance_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs: vec![
+            build_peer_endpoint(
+                "hub-b",
+                "eu-west-1",
+                hub_b_addr,
+                &rt_key_b,
+                &verifier_key_b,
+                &cognition_key,
+            ),
+            build_peer_endpoint(
+                "hub-c",
+                "ap-south-1",
+                peer_c_addr,
+                &rt_key_c,
+                &verifier_key_c,
+                &cognition_key,
+            ),
+        ],
+        quorum_k: 2,
+        quorum_n: 2,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_a.clone(),
+        mtls: mtls.clone(),
+        tenant_id: "tenant-l10-reconcile".into(),
+        rpc_timeout: Duration::from_millis(800),
+        quarantine_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_a.clone()),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+    };
+    let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
+        .expect("hub-a deve inicializar em modo produção");
+    let (shutdown_a_tx, shutdown_a_rx) = tokio::sync::watch::channel(false);
+    let (hub_a_addr, hub_a_handle) = coord_a
+        .spawn_quarantine_grpc_server(shutdown_a_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Antes da falha, `/readyz` deve retornar 200 OK.
+    let (status_before, body_before) = query_readyz(Arc::clone(&coord_a)).await;
+    assert_eq!(status_before, StatusCode::OK);
+    assert_eq!(body_before["ready"], Value::Bool(true));
+
+    // 3. Dispara `report_coherence` abaixo do limiar no `hub-a` -> fan-out parcial (hub-b OK, hub-c FALHA).
+    let ch = Endpoint::from_shared(format!("https://{hub_a_addr}"))
+        .unwrap()
+        .tls_config(mtls.client_tls_config("runtime.arkhe.local"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FederationQuarantineServiceClient::new(ch);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut report = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "gateway-primary".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "gateway-1".into(),
+        coherence_score_e6: 250_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "partial_peer_failure_fanout_test".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        acal_attestation: None,
+        ood_hold_state: OodHoldState::OodHold as i32,
+    };
+    sign_coherence_report(&mut report, &gateway_key);
+
+    let err = client.report_coherence(report).await.expect_err(
+        "falha parcial em 1 de 2 peers deve retornar erro fail-closed RECONCILIATION_REQUIRED",
+    );
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(
+        err.message().contains("RECONCILIATION_REQUIRED"),
+        "mensagem deve sinalizar RECONCILIATION_REQUIRED: {}",
+        err.message()
+    );
+
+    // Hub B (peer saudável) recebeu e aplicou a quarentena; Hub A registrou ReconciliationRequired com hub-c pendente.
+    assert!(
+        coord_b.active_quarantine(now_unix).is_some(),
+        "hub-b deve ter recebido e persistido a ordem de quarentena"
+    );
+    let pending = coord_a.pending_quarantine_reconciliations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, EffectLedgerState::ReconciliationRequired);
+    assert_eq!(pending[0].acked_peer_hub_ids, vec!["hub-b".to_string()]);
+    assert_eq!(pending[0].pending_peer_hub_ids, vec!["hub-c".to_string()]);
+    assert!(
+        derive_quarantine_ledger_path(&audit_path_a).exists(),
+        "WAL de quarentena L10 deve existir em disco"
+    );
+
+    // `/readyz` deve expor bloqueio fail-closed (503 Service Unavailable).
+    let (status_degraded, body_degraded) = query_readyz(Arc::clone(&coord_a)).await;
+    assert_eq!(status_degraded, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_degraded["ready"], Value::Bool(false));
+    assert_eq!(
+        body_degraded["reconciliation_barrier"]["pending_reconciliation_count"],
+        Value::from(1)
+    );
+    assert_eq!(
+        body_degraded["reconciliation_barrier"]["state_code"],
+        Value::from(DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED)
+    );
+
+    // 4. Reinicia completamente o coordenador `hub-a` no mesmo disco.
+    let _ = shutdown_a_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_a_handle).await;
+    drop(coord_a);
+
+    let coord_a_restarted = FederationCoordinator::try_new_production(cfg_a, None)
+        .expect("hub-a reiniciado deve recarregar WAL durável de quarentena L10");
+
+    let pending_after_restart = coord_a_restarted
+        .pending_quarantine_reconciliations()
+        .unwrap();
+    assert_eq!(
+        pending_after_restart.len(),
+        1,
+        "entrada ReconciliationRequired deve sobreviver ao reinício"
+    );
+    assert_eq!(
+        pending_after_restart[0].state,
+        EffectLedgerState::ReconciliationRequired
+    );
+    assert_eq!(
+        pending_after_restart[0].pending_peer_hub_ids,
+        vec!["hub-c".to_string()]
+    );
+    assert_eq!(
+        pending_after_restart[0].acked_peer_hub_ids,
+        vec!["hub-b".to_string()]
+    );
+    // Mesmo após expiração nominal da ordem, ReconciliationRequired permanece fail-closed!
+    assert!(
+        coord_a_restarted
+            .active_quarantine(now_unix + 10_000)
+            .is_some(),
+        "ReconciliationRequired deve manter quarentena ativa mesmo após expires_at_unix até reconciliação"
+    );
+
+    // `/readyz` após reinício continua 503 fail-closed.
+    let (status_restarted, body_restarted) = query_readyz(Arc::clone(&coord_a_restarted)).await;
+    assert_eq!(status_restarted, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_restarted["reconciliation_barrier"]["pending_reconciliation_count"],
+        Value::from(1)
+    );
+
+    // Novas emissões de AuthorityToken (`execute_federated_work`) DEVEM ser bloqueadas fail-closed.
+    let gate = ContainmentGate::new(AllowAllPolicy);
+    let evidence_store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: Arc::clone(&exec_calls),
+    };
+    let policy = PolicyBinding {
+        policy_id: "l10-reconcile-policy".into(),
+        version: 1,
+        policy_digest: Digest32([0x44; 32]),
+    };
+    let telemetry_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent = signed_intent(&gateway_key);
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+    let blocked_err = coord_a_restarted
+        .execute_federated_work(
+            &gate,
+            &evidence_store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "hub-a em ReconciliationRequired após reinício DEVE bloquear emissão de AuthorityToken",
+        );
+    assert!(
+        matches!(blocked_err, FederationError::NetworkQuarantined { .. }),
+        "esperava NetworkQuarantined, obteve {blocked_err:?}"
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma execução pode ocorrer sob ReconciliationRequired"
+    );
+
+    // 5. Religa `hub-c` no endereço esperado e executa reconciliação -> `ReconciliationRequired -> Commit`.
+    let cfg_c = FederationConfig {
+        instance_id: "hub-c".into(),
+        region_id: "ap-south-1".into(),
+        regional_hubs: vec![dummy_hub_for_peer],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_key_a.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_c,
+        mtls,
+        tenant_id: "tenant-l10-reconcile".into(),
+        rpc_timeout: Duration::from_secs(2),
+        quarantine_listen_addr: Some(peer_c_addr),
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_c),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+    };
+    let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
+        .expect("hub-c deve inicializar para reconciliação");
+    let (shutdown_c_tx, shutdown_c_rx) = tokio::sync::watch::channel(false);
+    let (_hub_c_addr, hub_c_handle) = coord_c
+        .spawn_quarantine_grpc_server(shutdown_c_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let reconciled = coord_a_restarted
+        .reconcile_pending_quarantines()
+        .await
+        .expect("reconciliação deve concluir quando hub-c retorna");
+    assert_eq!(reconciled.len(), 1);
+    assert_eq!(reconciled[0].state, EffectLedgerState::Commit);
+    assert!(reconciled[0].pending_peer_hub_ids.is_empty());
+    assert_eq!(
+        reconciled[0].acked_peer_hub_ids,
+        vec!["hub-b".to_string(), "hub-c".to_string()]
+    );
+    assert!(
+        coord_c.active_quarantine(now_unix).is_some(),
+        "hub-c deve estar em quarentena após reconciliação confirmada"
+    );
+
+    // Após confirmação de Commit de todos os peers, `/readyz` volta para 200 OK.
+    let (status_recovered, body_recovered) = query_readyz(Arc::clone(&coord_a_restarted)).await;
+    assert_eq!(status_recovered, StatusCode::OK);
+    assert_eq!(body_recovered["ready"], Value::Bool(true));
+    assert_eq!(
+        body_recovered["reconciliation_barrier"]["pending_reconciliation_count"],
+        Value::from(0)
+    );
+
+    let _ = shutdown_b_tx.send(true);
+    let _ = shutdown_c_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_b_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_c_handle).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupted_wal() {
+    use arkhe_runtime::effect_ledger::QuarantineOrderSnapshot;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-wal-contract-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let wal_path = tmp_dir.join("quarantine.wal.ndjson");
+
+    let store = WalQuarantineLedgerStore::open(wal_path.clone()).unwrap();
+    let snapshot = QuarantineOrderSnapshot {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-contract-1".into(),
+        issuer_hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "contract-check".into(),
+        coherence_score_e6: 100_000,
+        threshold_e6: 750_000,
+        issued_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_000_300,
+        canonical_digest_hex: "aa".repeat(32),
+        signer_public_key_hex: "bb".repeat(32),
+        signature_hex: "cc".repeat(64),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+
+    let prepared = store
+        .prepare(
+            snapshot,
+            vec!["hub-b".into(), "hub-c".into()],
+            1_700_000_000,
+        )
+        .unwrap();
+    assert_eq!(prepared.state, EffectLedgerState::Prepare);
+    assert_eq!(prepared.fence, 1);
+
+    // Transição ilegal Prepare -> Commit (pulando Execute) deve falhar fechado.
+    let illegal = store.transition(
+        "q-contract-1",
+        EffectLedgerState::Commit,
+        vec![],
+        vec!["hub-b".into(), "hub-c".into()],
+        Some("aa".repeat(32)),
+        None,
+        1_700_000_001,
+    );
+    assert!(matches!(illegal, Err(QuarantineLedgerError::Contract(_))));
+
+    // Prepare -> Execute -> Commit com peers pendentes também deve falhar fechado.
+    store
+        .transition(
+            "q-contract-1",
+            EffectLedgerState::Execute,
+            vec!["hub-b".into(), "hub-c".into()],
+            vec![],
+            None,
+            None,
+            1_700_000_001,
+        )
+        .unwrap();
+    let commit_with_pending = store.transition(
+        "q-contract-1",
+        EffectLedgerState::Commit,
+        vec!["hub-c".into()],
+        vec!["hub-b".into()],
+        Some("aa".repeat(32)),
+        None,
+        1_700_000_002,
+    );
+    assert!(matches!(
+        commit_with_pending,
+        Err(QuarantineLedgerError::Contract(_))
+    ));
+
+    // Corrupção no WAL deve falhar fechado na reabertura.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"{corrupted-json\n"))
+        .unwrap();
+    let reopen = WalQuarantineLedgerStore::open(wal_path);
+    assert!(matches!(
+        reopen,
+        Err(QuarantineLedgerError::CorruptedWal(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
