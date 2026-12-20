@@ -61,10 +61,13 @@ from arkhe_runtime.experiment_contract import (
     VerdictRecord,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
+    AllocationRegime,
     IsoFlopGateDecision,
     IsoFlopRungSpec,
+    IsoFlopScalingError,
     IsoFlopScalingForecast,
     IsoFlopTargetSpec,
+    evaluate_isoflop_f4_gate,
 )
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
@@ -2510,6 +2513,77 @@ class OperationalGovernanceController:
             effective_requirement,
         )
 
+    def _evaluate_isoflop_f4_gate_for_request(
+        self,
+        *,
+        request: OperationalActionRequest,
+        effective_forecast: ForecastRecord | IsoFlopScalingForecast | None,
+        effective_rungs: Sequence[IsoFlopRungSpec] | None,
+        effective_target: IsoFlopTargetSpec | None,
+        decided_at: int,
+    ) -> IsoFlopGateDecision:
+        """Delega a validação da escada IsoFLOP e do forecast congelado a `evaluate_isoflop_f4_gate`."""
+        if effective_forecast is not None and not isinstance(
+            effective_forecast, IsoFlopScalingForecast
+        ):
+            raise ActionGateRejectedError(
+                "Gate F4 IsoFLOP rejeitou forecast não ajustado: é obrigatório fornecer "
+                "IsoFlopScalingForecast congelado emitido pelo fitter IsoFLOP.",
+                reason="unfitted_isoflop_forecast_rejected",
+                invariant="F0-I08",
+            )
+
+        resolved_target = effective_target
+        if resolved_target is None:
+            if isinstance(effective_forecast, IsoFlopScalingForecast):
+                alloc = effective_forecast.target_allocation
+                resolved_target = IsoFlopTargetSpec(
+                    target_params=alloc.target_params,
+                    allocation_regime=alloc.allocation_regime,
+                    target_tokens_per_param=(
+                        alloc.target_tokens_per_param
+                        if alloc.allocation_regime is AllocationRegime.INFERENCE_OPTIMAL
+                        else None
+                    ),
+                    target_scale_label=alloc.target_scale_label,
+                )
+            elif request.isoflop_ladder_spec is not None:
+                spec = request.isoflop_ladder_spec
+                is_inf_opt = spec.target_tokens_per_param >= 100.0
+                resolved_target = IsoFlopTargetSpec(
+                    target_params=spec.target_total_params,
+                    allocation_regime=(
+                        AllocationRegime.INFERENCE_OPTIMAL
+                        if is_inf_opt
+                        else AllocationRegime.COMPUTE_OPTIMAL
+                    ),
+                    target_tokens_per_param=spec.target_tokens_per_param if is_inf_opt else None,
+                )
+            else:
+                raise ActionGateRejectedError(
+                    "Gate F4 IsoFLOP exige IsoFlopTargetSpec válido para avaliar o run-alvo.",
+                    reason="missing_isoflop_target_spec",
+                    invariant="F0-I03",
+                )
+
+        rungs_to_check: Sequence[IsoFlopRungSpec] = (
+            effective_rungs if effective_rungs is not None else ()
+        )
+        try:
+            return evaluate_isoflop_f4_gate(
+                manifest=request.manifest,
+                target=resolved_target,
+                ladder_rungs=rungs_to_check,
+                frozen_forecast=effective_forecast,
+                target_run_started_at=decided_at,
+            )
+        except IsoFlopScalingError as exc:
+            raise ActionGateRejectedError(
+                f"Gate F4 IsoFLOP bloqueou o treino alvo: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "F0-I08",
+            ) from exc
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
@@ -2564,33 +2638,89 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
 
+        effective_isoflop_forecast = (
+            request.isoflop_forecast
+            if request.isoflop_forecast is not None
+            else self._isoflop_forecast
+        )
+        effective_isoflop_rungs = (
+            request.isoflop_ladder_rungs
+            if request.isoflop_ladder_rungs is not None
+            else self._isoflop_ladder_rungs
+        )
+        effective_isoflop_target = (
+            request.isoflop_target if request.isoflop_target is not None else self._isoflop_target
+        )
+
         requires_isoflop_gate = (
             request.action in TARGET_TRAINING_LAUNCH_ACTIONS
             or request.manifest.is_pretraining
             or request.isoflop_ladder_spec is not None
-            or request.isoflop_forecast is not None
+            or effective_isoflop_forecast is not None
+            or effective_isoflop_rungs is not None
+            or effective_isoflop_target is not None
         )
+        isoflop_gate_decision: IsoFlopGateDecision | None = None
         if requires_isoflop_gate:
-            if request.isoflop_ladder_spec is None or request.isoflop_forecast is None:
+            use_fitter_f4_gate = (
+                isinstance(effective_isoflop_forecast, IsoFlopScalingForecast)
+                or effective_isoflop_rungs is not None
+                or effective_isoflop_target is not None
+            )
+            if use_fitter_f4_gate:
+                isoflop_gate_decision = self._evaluate_isoflop_f4_gate_for_request(
+                    request=request,
+                    effective_forecast=effective_isoflop_forecast,
+                    effective_rungs=effective_isoflop_rungs,
+                    effective_target=effective_isoflop_target,
+                    decided_at=decided_at,
+                )
+                if request.isoflop_ladder_spec is not None and isinstance(
+                    effective_isoflop_forecast, IsoFlopScalingForecast
+                ):
+                    try:
+                        self._isoflop_ladder.authorize_target_launch(
+                            request.isoflop_ladder_spec,
+                            effective_isoflop_forecast.forecast_record,
+                            launch_at=decided_at,
+                            manifest=request.manifest,
+                        )
+                    except IsoFlopPreregistrationError as exc:
+                        raise ActionGateRejectedError(
+                            f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
+                            reason=exc.reason,
+                            invariant=exc.invariant or "F0-I08",
+                        ) from exc
+            elif request.isoflop_ladder_spec is not None and isinstance(
+                effective_isoflop_forecast, ForecastRecord
+            ):
+                try:
+                    self._isoflop_ladder.authorize_target_launch(
+                        request.isoflop_ladder_spec,
+                        effective_isoflop_forecast,
+                        launch_at=decided_at,
+                        manifest=request.manifest,
+                    )
+                except IsoFlopPreregistrationError as exc:
+                    raise ActionGateRejectedError(
+                        f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
+                        reason=exc.reason,
+                        invariant=exc.invariant or "F0-I08",
+                    ) from exc
+            elif isinstance(effective_isoflop_forecast, ForecastRecord):
+                raise ActionGateRejectedError(
+                    "Lançamento de treino alvo rejeitado: ForecastRecord bruto sem ajuste "
+                    "IsoFLOP F4 (IsoFlopScalingForecast) não é aceito pelo Gate F4.",
+                    reason="unfitted_isoflop_forecast_rejected",
+                    invariant="F0-I08",
+                )
+            else:
                 raise ActionGateRejectedError(
                     "Lançamento de treino alvo exige escada IsoFLOP e ForecastRecord F4 "
                     "pré-registrados e congelados antes da execução.",
                     reason="missing_preregistered_isoflop_forecast",
                     invariant="F0-I08",
                 )
-            try:
-                self._isoflop_ladder.authorize_target_launch(
-                    request.isoflop_ladder_spec,
-                    request.isoflop_forecast,
-                    launch_at=decided_at,
-                    manifest=request.manifest,
-                )
-            except IsoFlopPreregistrationError as exc:
-                raise ActionGateRejectedError(
-                    f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
-                    reason=exc.reason,
-                    invariant=exc.invariant or "F0-I08",
-                ) from exc
 
         effective_frontier_req = (
             request.frontier_stability_requirement
@@ -2694,6 +2824,7 @@ class OperationalGovernanceController:
             ledger_state=EffectLedgerState.PREPARE,
             reason="approved_prepare",
             decided_at=decided_at,
+            isoflop_gate_decision=isoflop_gate_decision,
         )
 
     def begin_execute(
