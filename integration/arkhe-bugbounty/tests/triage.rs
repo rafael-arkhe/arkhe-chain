@@ -172,13 +172,17 @@ impl HackenProofMcpClient for ScopeRejectClient {
     }
 }
 struct NeverAnalyze;
-#[async_trait]
-impl LlmAnalyzer for NeverAnalyze {
-    async fn analyze(
-        &self,
-        _: &ReportDetails,
-        _: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
+impl ModelProvider for NeverAnalyze {
+    fn model_family(&self) -> &str {
+        "never-analyze"
+    }
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(Digest32([1; 32]))
+    }
+    fn propose<'a>(
+        &'a self,
+        _: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
         panic!("out-of-scope must not analyze")
     }
 }
@@ -202,14 +206,29 @@ async fn out_of_scope_stops_before_analysis_admission_and_dispatch() {
     assert!(e.kernel.records.lock().unwrap().is_empty());
     assert!(e.operational_log.0.lock().unwrap()[0].contains("out_of_scope"));
 }
-#[async_trait]
-impl LlmAnalyzer for Analyzer {
-    async fn analyze(
-        &self,
-        _: &ReportDetails,
-        _: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
-        Ok(worker())
+impl ModelProvider for Analyzer {
+    fn model_family(&self) -> &str {
+        "test-analyzer"
+    }
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(Digest32([2; 32]))
+    }
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let result = parse_triage_model_request(request).map(|payload| {
+            triage_proposal_from_record(
+                self.model_family(),
+                "1",
+                self.weight_pin(),
+                payload.params,
+                None,
+                true,
+                worker(),
+            )
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 #[derive(Clone)]
