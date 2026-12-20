@@ -85,6 +85,14 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function currentPolicyEpoch() external pure override returns (AtomicPolicyEpoch memory) {
+        revert("safety-plane-unavailable");
+    }
+
     function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("safety-plane-unavailable");
     }
@@ -201,7 +209,9 @@ contract AgiN1GateFacadeTest is Test {
         verifier = new ECDSAVerifier();
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel("mock-agi-n1", bytes("ok"), keccak256("salt-agi-n1"));
-        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, address(mockModel));
+        modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, address(mockModel), keccak256("agi-n1-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         policyRegistry = new AegisPolicyRegistry();
@@ -215,7 +225,17 @@ contract AgiN1GateFacadeTest is Test {
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(POLICY_ID, policyVer);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVer,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-policy-doc-v1"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
@@ -729,7 +749,17 @@ contract AgiN1GateFacadeTest is Test {
             uint64(block.timestamp + 1 days),
             keccak256("agi-n1-policy-doc-versioned")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, v1PolicyVer);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: v1PolicyVer,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-policy-doc-versioned"),
+                activatedAt: 0
+            })
+        );
 
         // A. Versão pinada com modelId correspondente aprova.
         AgiN1GateFacade.Proposal memory pValid = _defaultProposal();
@@ -1246,7 +1276,17 @@ contract AgiN1GateFacadeTest is Test {
         vm.setNonce(safetyDeployer, 0);
         vm.startPrank(safetyDeployer);
         SafetyPlane goldenSafetyPlane = new SafetyPlane(policyRegistry);
-        goldenSafetyPlane.setActivePolicy(POLICY_ID, 1);
+        goldenSafetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-policy-doc-v1"),
+                activatedAt: 0
+            })
+        );
         goldenSafetyPlane.setModelAllowed(modelId, true);
         goldenSafetyPlane.setWindowConfig(3600, 100);
         goldenSafetyPlane.setSignatureVerifier(verifier);

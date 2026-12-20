@@ -4,6 +4,7 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{BigInteger, PrimeField};
 
 use crate::error::ContractError;
+use crate::msg::PUBLIC_INPUTS_LEN;
 use crate::state::{G1PointHex, G2PointHex, VerifyingKeyHex};
 
 /// Custo estimado em gás na Juno mainnet v30/v31 para o pré-compilado/hostcall BN254:
@@ -123,7 +124,7 @@ pub fn validate_verifying_key(vk: &VerifyingKeyHex) -> Result<(), ContractError>
 pub fn verify_groth16(
     vk: &VerifyingKeyHex,
     proof: &Groth16ProofHex,
-    public_inputs: &[String; 2],
+    public_inputs: &[String; PUBLIC_INPUTS_LEN],
 ) -> Result<bool, ContractError> {
     let alpha1 =
         parse_g1(&vk.alpha1).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
@@ -139,6 +140,10 @@ pub fn verify_groth16(
         parse_g1(&vk.ic[1]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
     let ic2 =
         parse_g1(&vk.ic[2]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let ic3 =
+        parse_g1(&vk.ic[3]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
+    let ic4 =
+        parse_g1(&vk.ic[4]).map_err(|reason| ContractError::InvalidVerifyingKey { reason })?;
 
     let a = match parse_g1(&proof.a) {
         Ok(pt) => pt,
@@ -161,8 +166,16 @@ pub fn verify_groth16(
         Ok(v) => v,
         Err(_) => return Ok(false),
     };
+    let in2 = match parse_fr(&public_inputs[2]) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let in3 = match parse_fr(&public_inputs[3]) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
 
-    let vk_x_proj = G1Projective::from(ic0) + ic1 * in0 + ic2 * in1;
+    let vk_x_proj = G1Projective::from(ic0) + ic1 * in0 + ic2 * in1 + ic3 * in2 + ic4 * in3;
     let vk_x = vk_x_proj.into_affine();
 
     let neg_a = -a;

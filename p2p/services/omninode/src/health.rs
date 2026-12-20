@@ -61,8 +61,9 @@ impl OmniNodeHealthMonitor {
                     "accept_loop",
                     Arc::clone(&accept_loop_lease),
                 ))
-                .with_check(SyncHealthCheck::new("chunk_storage", move || {
-                    storage.is_healthy()
+                .with_check(AsyncHealthCheck::new("chunk_storage", move || {
+                    let storage = storage.clone();
+                    async move { ComponentStatus::from_ready(storage.is_healthy_async().await) }
                 }))
                 .with_check(AsyncHealthCheck::new("inference_router", move || {
                     let server = router_server.clone();

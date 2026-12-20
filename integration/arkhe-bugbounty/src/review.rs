@@ -1,5 +1,8 @@
 //! Deterministic risk routing. No threshold here is a calibrated probability or authority.
-use crate::{LlmAnalyzer, ReportDetails, Severity, TriageParams};
+use crate::{
+    parse_triage_model_request, triage_proposal_from_record, ModelFuture, ModelProposal,
+    ModelProvider, ModelProviderError, ModelRequest, Severity, WeightPin,
+};
 pub use arkhe_core::review::{
     HumanReviewEvidence, HumanReviewRecord, HumanVerdict, ReviewDecision, ReviewReason,
     ReviewVerdict,
@@ -395,22 +398,39 @@ impl FileReviewQueue {
 }
 
 pub(crate) struct CapturedReviewAnalysis(pub WorkerExecutionRecord);
-#[async_trait::async_trait]
-impl LlmAnalyzer for CapturedReviewAnalysis {
+impl ModelProvider for CapturedReviewAnalysis {
+    fn model_family(&self) -> &str {
+        "captured-review-analysis"
+    }
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(self.0.digest())
+    }
     fn classification_evidence(&self) -> Option<arkhe_core::worker::ClassificationBinding> {
         self.0.classification
     }
-    async fn analyze(
-        &self,
-        report: &ReportDetails,
-        params: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
-        if self.0.input_digest != report.digest()
-            || self.0.output_digest != params.digest_for(self.0.classification)
-        {
-            return Err("reviewed analysis snapshot changed".into());
-        }
-        Ok(self.0.clone())
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let result = parse_triage_model_request(request).and_then(|payload| {
+            if self.0.input_digest != payload.report.digest()
+                || self.0.output_digest != payload.params.digest_for(self.0.classification)
+            {
+                return Err(ModelProviderError::Rejected(
+                    "reviewed analysis snapshot changed".into(),
+                ));
+            }
+            Ok(triage_proposal_from_record(
+                self.model_family(),
+                &self.0.module_version,
+                self.weight_pin(),
+                payload.params,
+                self.0.classification,
+                true,
+                self.0.clone(),
+            ))
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 

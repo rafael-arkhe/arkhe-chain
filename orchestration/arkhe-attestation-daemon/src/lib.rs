@@ -10,8 +10,8 @@ pub use evidential::{
     send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_shutdown,
     AnchorPersistence, EvidentialError, EvidentialIpcCommand, EvidentialIpcResponse,
     EvidentialService, EvidentialSigningKey, FileAnchorStore, PeerAuthPolicy,
-    SignedEvidentialReceipt, EVIDENTIAL_MLDSA65_CONTEXT, EVIDENTIAL_MLDSA65_PK_LEN,
-    EVIDENTIAL_MLDSA65_SIG_LEN, EVIDENTIAL_MLDSA65_SK_LEN,
+    SignedEvidentialReceipt, WorkloadIdentity, EVIDENTIAL_MLDSA65_CONTEXT,
+    EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN, EVIDENTIAL_MLDSA65_SK_LEN,
 };
 
 pub use ipc::{
@@ -26,7 +26,10 @@ pub use ipc::{
     RequestPolicyBindingProvider, SignedCoiDeclaration, ThirdPartyAttestationHeader,
     COI_DECLARATION_DOMAIN, DEFAULT_SHUTDOWN_TIMEOUT,
 };
-pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
+pub use ledger::{
+    AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilityPolicy,
+    SqliteDurabilitySnapshot,
+};
 pub use verifier::{
     AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
     VerifiedHostTelemetry, VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
