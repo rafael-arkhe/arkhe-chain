@@ -984,3 +984,17 @@
   color: var(--arkhe-ink, #0f172a);
   cursor: pointer;
 }
+
+.query-panel-loading[data-loading-state='loading'] {
+  border-radius: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .billing-page *,
+  .billing-page *::before,
+  .billing-page *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

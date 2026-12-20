@@ -122,7 +122,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
             <section
               aria-label="Aviso de leitura estrutural JUMBF"
               [attr.data-testid]="'jumbf-notice-' + notice.target"
-              class="rounded-2xl border border-amber-500/40 bg-amber-500/10 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              class="rounded-2xl border border-amber-500/60 bg-amber-950/40 px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div class="flex items-start lg:items-center gap-3 min-w-0">
                 <mat-icon class="text-[20px] text-amber-400 mt-0.5 lg:mt-0 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
                 <div class="space-y-0.5 min-w-0">
@@ -170,7 +170,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
             <section
               aria-label="Aviso de manifesto C2PA ausente"
               [attr.data-testid]="'jumbf-missing-' + notice.target"
-              class="rounded-2xl border border-rose-500/40 bg-rose-950/30 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              class="rounded-2xl border border-rose-500/60 bg-rose-950/40 px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div class="flex items-start lg:items-center gap-3 min-w-0">
                 <mat-icon class="text-[20px] text-rose-400 mt-0.5 lg:mt-0 shrink-0" aria-hidden="true" svgIcon="error_outline"></mat-icon>
                 <div class="space-y-0.5 min-w-0">
@@ -258,7 +258,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
             <div class="flex flex-wrap items-start justify-between gap-4">
               <div class="flex items-start gap-4">
                 <div
-                  class="w-14 h-14 rounded-2xl flex items-center justify-center text-3xl shadow-lg border"
+                  class="w-14 h-14 rounded-2xl flex items-center justify-center text-3xl border"
                   [class.bg-emerald-500/20]="rep.overallStatus === 'PASS'"
                   [class.text-emerald-400]="rep.overallStatus === 'PASS'"
                   [class.border-emerald-500/30]="rep.overallStatus === 'PASS'"
@@ -281,7 +281,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                       {{ rep.overallStatus }} ({{ rep.mode }})
                     </span>
                   </div>
-                  <p class="text-sm text-slate-300 mt-1">
+                  <p class="craft-tabular text-sm text-slate-300 mt-1">
                     @if (rep.overallStatus === 'PASS') {
                       Todos os contratos criptográficos, integridade de áudio, inclusão MMR e ancoragem foram validados com sucesso em {{ rep.executionTimeMs.toFixed(2) }} ms.
                     } @else {
@@ -404,43 +404,43 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
       <!-- 4-Column Metric Cards -->
       <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
         <!-- Card 1: Check Matrix -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
-          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+        <div class="craft-surface rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Total de Verificações</span>
             <mat-icon class="text-cyan-400 text-sm" aria-hidden="true" svgIcon="fact_check"></mat-icon>
           </div>
-          <div class="text-2xl font-bold text-white" data-testid="cockpit-total-checks">{{ totalChecksCount() }}</div>
-          <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-400 font-mono">
-            <span class="text-emerald-400">✓ {{ passCount() }} pass</span>
-            <span class="text-rose-400">✗ {{ failCount() }} fail</span>
-            <span class="text-amber-400">⚠ {{ warnCount() }} warn</span>
+          <div class="craft-tabular text-2xl font-bold text-white" data-testid="cockpit-total-checks">{{ totalChecksCount() }}</div>
+          <div class="craft-tabular flex items-center gap-2 mt-2 text-[11px] text-slate-300 font-mono">
+            <span class="text-emerald-300">✓ {{ passCount() }} pass</span>
+            <span class="text-rose-300">✗ {{ failCount() }} fail</span>
+            <span class="text-amber-300">⚠ {{ warnCount() }} warn</span>
           </div>
         </div>
 
         <!-- Card 2: Merkle Mountain Range -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
-          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+        <div class="craft-surface rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Merkle Mountain Range</span>
-            <mat-icon class="text-indigo-400 text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon>
+            <mat-icon class="text-indigo-300 text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon>
           </div>
-          <div class="text-2xl font-bold text-white">
-            {{ currentLedger().anchor?.leaf_count || 0 }} <span class="text-xs text-slate-400 font-normal">folhas</span>
+          <div class="craft-tabular text-2xl font-bold text-white">
+            {{ currentLedger().anchor?.leaf_count || 0 }} <span class="text-xs text-slate-300 font-normal">folhas</span>
           </div>
-          <div class="text-[11px] text-slate-400 mt-2 font-mono truncate">
+          <div class="craft-tabular text-[11px] text-slate-300 mt-2 font-mono truncate">
             Raiz: {{ (currentLedger().anchor?.mmr_root || '—').slice(0, 16) }}…
           </div>
         </div>
 
         <!-- Card 3: Trust Policy & C2PA -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
-          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+        <div class="craft-surface rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Política de Confiança</span>
-            <mat-icon class="text-purple-400 text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+            <mat-icon class="text-purple-300 text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
           </div>
           <div class="text-lg font-bold text-white truncate font-mono">
             {{ currentLedger().trust_policy }}
           </div>
-          <div class="text-[11px] text-slate-400 mt-2 flex items-center justify-between">
+          <div class="text-[11px] text-slate-300 mt-2 flex items-center justify-between">
             <span>Alvo A: {{ c2paStore.c2paAVerified().trust }}</span>
             <button
               type="button"
@@ -452,15 +452,15 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         </div>
 
         <!-- Card 4: Solana Ancoragem -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4">
-          <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+        <div class="craft-surface rounded-2xl p-4">
+          <div class="flex items-center justify-between text-xs text-slate-300 mb-2">
             <span>Ancoragem Blockchain</span>
-            <mat-icon class="text-emerald-400 text-sm" aria-hidden="true" svgIcon="link"></mat-icon>
+            <mat-icon class="text-emerald-300 text-sm" aria-hidden="true" svgIcon="link"></mat-icon>
           </div>
-          <div class="text-lg font-bold text-white truncate font-mono">
+          <div class="craft-tabular text-lg font-bold text-white truncate font-mono">
             {{ currentLedger().anchor?.tx_signature ? (currentLedger().anchor?.tx_signature || '').slice(0, 10) + '…' : 'Sem Ancoragem' }}
           </div>
-          <div class="text-[11px] text-slate-400 mt-2">
+          <div class="craft-tabular text-[11px] text-slate-300 mt-2">
             Drift: &lt; 48h (Tolerância I6)
           </div>
         </div>
@@ -502,7 +502,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paAVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-deck-A-format">{{ resolvedDeckA().sizeKb }} KB · {{ resolvedDeckA().compactFormatLabel }}</span>
+                <span class="craft-tabular text-[10px] font-mono text-slate-300 shrink-0" data-testid="cockpit-deck-A-format">{{ resolvedDeckA().sizeKb }} KB · {{ resolvedDeckA().compactFormatLabel }}</span>
               </div>
               <div class="text-sm font-medium text-white mt-1" data-testid="cockpit-deck-A-title">{{ resolvedDeckA().title }}</div>
               <div class="text-xs text-slate-400" data-testid="cockpit-deck-A-subtitle">{{ resolvedDeckA().subtitle }}</div>
@@ -565,7 +565,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paBVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-deck-B-format">{{ resolvedDeckB().sizeKb }} KB · {{ resolvedDeckB().compactFormatLabel }}</span>
+                <span class="craft-tabular text-[10px] font-mono text-slate-300 shrink-0" data-testid="cockpit-deck-B-format">{{ resolvedDeckB().sizeKb }} KB · {{ resolvedDeckB().compactFormatLabel }}</span>
               </div>
               <div class="text-sm font-medium text-white mt-1" data-testid="cockpit-deck-B-title">{{ resolvedDeckB().title }}</div>
               <div class="text-xs text-slate-400" data-testid="cockpit-deck-B-subtitle">{{ resolvedDeckB().subtitle }}</div>
