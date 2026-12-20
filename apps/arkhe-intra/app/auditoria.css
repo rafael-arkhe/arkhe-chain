@@ -963,6 +963,8 @@
   .auditoria-table tbody tr,
   .auditoria-drawer {
     transition: none !important;
+    transition-duration: 0ms !important;
     animation: none !important;
+    animation-duration: 0ms !important;
   }
 }

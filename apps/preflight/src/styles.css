@@ -119,27 +119,27 @@ mat-icon.mat-icon svg {
 
 @keyframes preflightSkeletonSweep {
   from {
-    background-position: 200% 0;
+    opacity: 0.65;
   }
   to {
-    background-position: -200% 0;
+    opacity: 1;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   :root {
-    --craft-duration-fast: 0.01ms;
-    --craft-duration-base: 0.01ms;
-    --craft-duration-deliberate: 0.01ms;
-    --craft-skeleton-duration: 0.01ms;
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
   }
 
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
+    animation-duration: 0ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0ms !important;
     scroll-behavior: auto !important;
   }
 }
