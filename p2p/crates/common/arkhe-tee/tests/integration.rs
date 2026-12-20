@@ -1029,3 +1029,194 @@ fn rtmr_extension_fails_with_a_typed_platform_error_off_linux() {
     let expected = extend_digest(&[0u8; 48], &agent_artifact_digest(&[0u8; 32]));
     assert_eq!(expected.len(), RTMR_DIGEST_LEN);
 }
+
+// ---------------------------------------------------------------------------
+// Co-attestation TrustedBaseManifest (fail-closed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
+    use arkhe_tee::co_attestation::{
+        build_co_attestation_bundle, derive_co_attestation_report_data,
+        verify_co_attestation_binding, ProofSchemeId, SchemeProofEnvelope, TeeCoAttestationBundle,
+        TrustedBaseManifest,
+    };
+
+    let envelope = SchemeProofEnvelope {
+        proof_scheme_id: ProofSchemeId::Bn254Groth16,
+        image_id: Digest32::from([0x21u8; 32]),
+        proof_bytes: vec![0xcd; 192],
+        public_inputs: vec![Digest32::from([0x01u8; 32]), Digest32::from([0x02u8; 32])],
+    };
+    let action_digest = Digest32::from([0x55u8; 32]);
+    let valid_manifest = TrustedBaseManifest {
+        source_hash: "11".repeat(32),
+        binary_hash: "22".repeat(32),
+        compiler_version: "rustc 1.85.0".to_string(),
+        axioms_manifest_hash: "33".repeat(32),
+        enclave_measurement_hex: "aa".repeat(48),
+    };
+
+    let bundle = build_co_attestation_bundle(
+        envelope.clone(),
+        action_digest,
+        valid_manifest.clone(),
+        1_800_000_000,
+    );
+    assert!(verify_co_attestation_binding(&bundle));
+
+    // 1. Desserialização JSON sem `trusted_base_manifest` (formato legado com apenas
+    //    `enclave_measurement_hex` solto) deve falhar fechado.
+    let mut bundle_value = serde_json::to_value(&bundle).expect("serializes bundle");
+    bundle_value
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .remove("trusted_base_manifest");
+    bundle_value
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .insert(
+            "enclave_measurement_hex".to_string(),
+            serde_json::Value::String(valid_manifest.enclave_measurement_hex.clone()),
+        );
+    assert!(
+        serde_json::from_value::<TeeCoAttestationBundle>(bundle_value).is_err(),
+        "bundle sem TrustedBaseManifest deve falhar fechado na desserialização"
+    );
+
+    // 2. Omitir qualquer campo obrigatório dentro de `trusted_base_manifest` no JSON
+    //    deve falhar fechado.
+    for required_field in [
+        "source_hash",
+        "binary_hash",
+        "compiler_version",
+        "axioms_manifest_hash",
+        "enclave_measurement_hex",
+    ] {
+        let mut partial = serde_json::to_value(&bundle).expect("serializes bundle");
+        partial["trusted_base_manifest"]
+            .as_object_mut()
+            .expect("manifest JSON object")
+            .remove(required_field);
+        assert!(
+            serde_json::from_value::<TeeCoAttestationBundle>(partial).is_err(),
+            "ausência de `{required_field}` em TrustedBaseManifest deve falhar fechado"
+        );
+    }
+
+    // 3. Qualquer campo vazio ou apenas espaços em `TrustedBaseManifest` deve falhar
+    //    fechado mesmo que `report_data` tenha sido recomputado com o manifesto incompleto.
+    for empty_val in ["", "   "] {
+        let cases: [(&str, TrustedBaseManifest); 5] = [
+            (
+                "source_hash",
+                TrustedBaseManifest {
+                    source_hash: empty_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "binary_hash",
+                TrustedBaseManifest {
+                    binary_hash: empty_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "compiler_version",
+                TrustedBaseManifest {
+                    compiler_version: empty_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "axioms_manifest_hash",
+                TrustedBaseManifest {
+                    axioms_manifest_hash: empty_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "enclave_measurement_hex",
+                TrustedBaseManifest {
+                    enclave_measurement_hex: empty_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+        ];
+
+        for (field_name, incomplete_manifest) in cases {
+            let incomplete_bundle = build_co_attestation_bundle(
+                envelope.clone(),
+                action_digest,
+                incomplete_manifest,
+                1_800_000_000,
+            );
+            assert!(
+                !verify_co_attestation_binding(&incomplete_bundle),
+                "campo `{field_name}` vazio (`{empty_val:?}`) deve ser rejeitado fail-closed"
+            );
+        }
+    }
+
+    // 4. Adulterar qualquer campo de `TrustedBaseManifest` após a emissão deve invalidar
+    //    o vínculo com `report_data`.
+    let tampered_cases: [(&str, TrustedBaseManifest); 5] = [
+        (
+            "source_hash",
+            TrustedBaseManifest {
+                source_hash: "ff".repeat(32),
+                ..valid_manifest.clone()
+            },
+        ),
+        (
+            "binary_hash",
+            TrustedBaseManifest {
+                binary_hash: "ee".repeat(32),
+                ..valid_manifest.clone()
+            },
+        ),
+        (
+            "compiler_version",
+            TrustedBaseManifest {
+                compiler_version: "rustc 1.86.0-tampered".to_string(),
+                ..valid_manifest.clone()
+            },
+        ),
+        (
+            "axioms_manifest_hash",
+            TrustedBaseManifest {
+                axioms_manifest_hash: "dd".repeat(32),
+                ..valid_manifest.clone()
+            },
+        ),
+        (
+            "enclave_measurement_hex",
+            TrustedBaseManifest {
+                enclave_measurement_hex: "bb".repeat(48),
+                ..valid_manifest.clone()
+            },
+        ),
+    ];
+
+    for (field_name, tampered_manifest) in tampered_cases {
+        let mut tampered_bundle = bundle.clone();
+        tampered_bundle.trusted_base_manifest = tampered_manifest;
+        assert!(
+            !verify_co_attestation_binding(&tampered_bundle),
+            "adulteração de `{field_name}` em TrustedBaseManifest deve falhar fechado"
+        );
+    }
+
+    // 5. `report_data` legado (sem digest do manifesto) deve ser rejeitado fail-closed.
+    let mut legacy_rd_bundle = bundle.clone();
+    legacy_rd_bundle.report_data = ReportData64::from(derive_co_attestation_report_data(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &envelope.proof_digest(),
+    ));
+    assert!(
+        !verify_co_attestation_binding(&legacy_rd_bundle),
+        "report_data sem digest do TrustedBaseManifest deve falhar fechado"
+    );
+}

@@ -37,14 +37,15 @@ pub struct G2PointHex {
     pub y: [String; 2],
 }
 
-/// Chave de verificação Groth16 BN254 para 2 entradas públicas (3 pontos IC).
+/// Chave de verificação Groth16 BN254 para 4 entradas públicas canônicas (5 pontos IC):
+/// `[0]=digest, [1]=workload_id, [2]=publisher_id_hash, [3]=replicator_id_hash`.
 #[cw_serde]
 pub struct VerifyingKeyHex {
     pub alpha1: G1PointHex,
     pub beta2: G2PointHex,
     pub gamma2: G2PointHex,
     pub delta2: G2PointHex,
-    pub ic: [G1PointHex; 3],
+    pub ic: [G1PointHex; 5],
 }
 
 /// Política on-chain de verificação de atestação TEE WAVS/SGX.
@@ -70,6 +71,8 @@ pub struct Config {
 pub struct VerifiedDigestRecord {
     pub scheme_id: String,
     pub workload_id: String,
+    pub publisher_id_hash: String,
+    pub replicator_id_hash: String,
 }
 
 pub const CONFIG: Item<Config> = Item::new("config");
