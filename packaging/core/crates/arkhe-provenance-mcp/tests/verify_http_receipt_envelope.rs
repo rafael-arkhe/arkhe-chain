@@ -159,6 +159,7 @@ fn base_request(fixture: &TenantFixture) -> VerifyRequest {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     }
 }
 
