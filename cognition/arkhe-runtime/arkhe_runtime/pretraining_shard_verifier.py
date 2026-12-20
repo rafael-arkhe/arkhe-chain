@@ -317,6 +317,9 @@ def verify_pretraining_shards_on_disk_impl(
         Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
     ) = None,
     chunk_size_bytes: int = 65_536,
+    pin_path: str | os.PathLike[str] | None = None,
+    manifest: ExperimentManifest | None = None,
+    fail_closed: bool = True,
 ) -> ShardVerificationReport:
     """Executa verificação offline fail-closed de shards em disco (SHA-256, MinHash/LSH e contaminação)."""
     validate_pretraining_data_contract(contract)
