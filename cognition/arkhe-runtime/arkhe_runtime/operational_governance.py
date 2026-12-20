@@ -60,6 +60,12 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     VerdictRecord,
 )
+from arkhe_runtime.isoflop_scaling_fitter import (
+    IsoFlopGateDecision,
+    IsoFlopRungSpec,
+    IsoFlopScalingForecast,
+    IsoFlopTargetSpec,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -1151,7 +1157,9 @@ class OperationalActionRequest:
     envelope: OperationalEnvelope
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
-    isoflop_forecast: ForecastRecord | None = None
+    isoflop_forecast: ForecastRecord | IsoFlopScalingForecast | None = None
+    isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None
+    isoflop_target: IsoFlopTargetSpec | None = None
     independent_replication_quorum: IndependentReplicationQuorum | None = None
     frontier_stability_requirement: FrontierStabilityRequirement | None = None
     domain_scores: Mapping[str, float] | None = None
@@ -1174,6 +1182,7 @@ class ActionGateDecision:
     decided_at: int
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
+    isoflop_gate_decision: IsoFlopGateDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -2183,6 +2192,9 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
+        isoflop_forecast: IsoFlopScalingForecast | None = None,
+        isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None,
+        isoflop_target: IsoFlopTargetSpec | None = None,
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
@@ -2202,6 +2214,34 @@ class OperationalGovernanceController:
                 "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
                 reason="invalid_isoflop_ladder",
             )
+        if isoflop_forecast is not None and not isinstance(
+            isoflop_forecast, IsoFlopScalingForecast
+        ):
+            raise OperationalGovernanceError(
+                "isoflop_forecast deve ser instância válida de IsoFlopScalingForecast.",
+                reason="invalid_isoflop_forecast",
+            )
+        normalized_rungs: tuple[IsoFlopRungSpec, ...] | None = None
+        if isoflop_ladder_rungs is not None:
+            if isinstance(isoflop_ladder_rungs, (str, bytes)) or not isinstance(
+                isoflop_ladder_rungs, Sequence
+            ):
+                raise OperationalGovernanceError(
+                    "isoflop_ladder_rungs deve ser sequência válida de IsoFlopRungSpec.",
+                    reason="invalid_isoflop_ladder_rungs",
+                )
+            for rung in isoflop_ladder_rungs:
+                if not isinstance(rung, IsoFlopRungSpec):
+                    raise OperationalGovernanceError(
+                        "Cada degrau em isoflop_ladder_rungs deve ser instância de IsoFlopRungSpec.",
+                        reason="invalid_isoflop_ladder_rungs",
+                    )
+            normalized_rungs = tuple(isoflop_ladder_rungs)
+        if isoflop_target is not None and not isinstance(isoflop_target, IsoFlopTargetSpec):
+            raise OperationalGovernanceError(
+                "isoflop_target deve ser instância válida de IsoFlopTargetSpec.",
+                reason="invalid_isoflop_target",
+            )
         if frontier_stability_requirement is not None and not isinstance(
             frontier_stability_requirement, FrontierStabilityRequirement
         ):
@@ -2217,6 +2257,9 @@ class OperationalGovernanceController:
             if isoflop_ladder is not None
             else IsoFlopPreregistrationLadder(key_registry=key_registry)
         )
+        self._isoflop_forecast: IsoFlopScalingForecast | None = isoflop_forecast
+        self._isoflop_ladder_rungs: tuple[IsoFlopRungSpec, ...] | None = normalized_rungs
+        self._isoflop_target: IsoFlopTargetSpec | None = isoflop_target
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
@@ -2235,6 +2278,11 @@ class OperationalGovernanceController:
     def authority_status(self) -> AuthorityStatus:
         """Retorna o estado atual de autoridade (`ACTIVE`, `HOLD` ou `REVOKED`)."""
         return self._authority_status
+
+    @property
+    def isoflop_forecast(self) -> IsoFlopScalingForecast | None:
+        """Retorna o forecast IsoFLOP F4 congelado vinculado ao controlador, se houver."""
+        return self._isoflop_forecast
 
     @property
     def transitions(self) -> tuple[EffectLedgerTransitionRecord, ...]:
