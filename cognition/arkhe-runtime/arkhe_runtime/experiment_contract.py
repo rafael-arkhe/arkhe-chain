@@ -13,14 +13,16 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -89,6 +91,13 @@ REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
 PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
+DEFAULT_PTBR_FERTILITY_CORPUS_PATH: Path = (
+    Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+)
+DEFAULT_PTBR_FERTILITY_CORPUS_SHA256: str = (
+    "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9"
+)
+REQUIRED_FERTILITY_CORPUS_DOMAINS: frozenset[str] = frozenset({"pt-br", "code", "digits"})
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 UNPINNED_MODEL_PIN_ID = "unpinned"
 
@@ -957,6 +966,63 @@ class ContaminationFilterSpec:
 
 
 @dataclass(frozen=True)
+class TokenizerFertilityReport:
+    """Relatório determinístico de fertilidade BPE em texto técnico pt-BR, código e dígitos."""
+
+    corpus_sha256: str
+    pt_br_fertility: float
+    code_fertility: float
+    single_digit_split_rate: float
+    vocab_size: int
+    report_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        corpus_sha256 = _require_hex(self.corpus_sha256, 64, "corpus_sha256")
+        pt_br_fertility = _require_finite_number(
+            self.pt_br_fertility, "pt_br_fertility", strictly_positive=True
+        )
+        code_fertility = _require_finite_number(
+            self.code_fertility, "code_fertility", strictly_positive=True
+        )
+        single_digit_split_rate = _require_finite_number(
+            self.single_digit_split_rate, "single_digit_split_rate", min_value=0.0
+        )
+        if single_digit_split_rate > 1.0:
+            raise ExperimentContractError(
+                "single_digit_split_rate deve estar no intervalo [0, 1]: "
+                f"{self.single_digit_split_rate!r}",
+                reason="invalid_single_digit_split_rate",
+                invariant="F0-I03",
+            )
+        vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
+        return {
+            "code_fertility": round(code_fertility, 6),
+            "corpus_sha256": corpus_sha256,
+            "pt_br_fertility": round(pt_br_fertility, 6),
+            "single_digit_split_rate": round(single_digit_split_rate, 6),
+            "vocab_size": vocab_size,
+        }
+
+    def expected_report_digest(self) -> str:
+        return sha256_canonical(self.canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        report_digest = _require_hex(self.report_digest, 64, "report_digest")
+        expected = sha256_canonical(payload)
+        if report_digest != expected:
+            raise ExperimentContractError(
+                "report_digest do TokenizerFertilityReport diverge do conteúdo canônico medido.",
+                reason="fertility_report_digest_mismatch",
+                invariant="F0-I03",
+            )
+        return {
+            **payload,
+            "report_digest": report_digest,
+        }
+
+
+@dataclass(frozen=True)
 class FrozenBpeTokenizerSpec:
     """Especificação imutável de tokenizer BPE byte-level congelado e fertilidade pt-BR."""
 
@@ -966,6 +1032,62 @@ class FrozenBpeTokenizerSpec:
     supported_domains: tuple[str, ...]
     pt_br_fertility: float
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+    corpus_sha256: str | None = None
+    code_fertility: float | None = None
+    single_digit_split_rate: float | None = None
+    fertility_report_digest: str | None = None
+    require_single_digit_split: bool = False
+    measured_from_report: bool = False
+
+    @classmethod
+    def from_measured_report(
+        cls,
+        report: TokenizerFertilityReport,
+        *,
+        frozen_sha256: str,
+        supported_domains: Sequence[str] = ("pt-BR", "code"),
+        kind: str = REQUIRED_TOKENIZER_KIND,
+        max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY,
+        require_single_digit_split: bool = True,
+    ) -> FrozenBpeTokenizerSpec:
+        """Constrói `FrozenBpeTokenizerSpec` exclusivamente a partir de relatório medido."""
+        if not isinstance(report, TokenizerFertilityReport):
+            raise ExperimentContractError(
+                "report deve ser instância válida de TokenizerFertilityReport.",
+                reason="invalid_tokenizer_fertility_report",
+                invariant="F0-I03",
+            )
+        if isinstance(supported_domains, (str, bytes)) or not isinstance(
+            supported_domains, Sequence
+        ):
+            raise ExperimentContractError(
+                "supported_domains deve ser sequência não vazia de domínios suportados.",
+                reason="invalid_supported_domains",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
+        report_dict = report.to_canonical_dict()
+        spec = cls(
+            kind=kind,
+            vocab_size=report_dict["vocab_size"],
+            frozen_sha256=frozen_sha256,
+            supported_domains=tuple(supported_domains),
+            pt_br_fertility=report_dict["pt_br_fertility"],
+            max_pt_br_fertility=max_pt_br_fertility,
+            corpus_sha256=report_dict["corpus_sha256"],
+            code_fertility=report_dict["code_fertility"],
+            single_digit_split_rate=report_dict["single_digit_split_rate"],
+            fertility_report_digest=report_dict["report_digest"],
+            require_single_digit_split=require_single_digit_split,
+            measured_from_report=True,
+        )
+        spec.to_canonical_dict()
+        return spec
 
     def to_canonical_dict(self) -> dict[str, Any]:
         kind = _require_non_empty_str(self.kind, "tokenizer_kind")
@@ -1012,7 +1134,20 @@ class FrozenBpeTokenizerSpec:
                 reason="pt_br_fertility_exceeded",
                 invariant="F0-I03",
             )
-        return {
+        if not isinstance(self.require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.measured_from_report, bool):
+            raise ExperimentContractError(
+                "measured_from_report deve ser booleano explícito.",
+                reason="invalid_measured_from_report",
+                invariant="F0-I03",
+            )
+
+        canonical: dict[str, Any] = {
             "frozen_sha256": frozen_sha256,
             "kind": kind,
             "max_pt_br_fertility": round(max_fertility, 6),
@@ -1020,6 +1155,104 @@ class FrozenBpeTokenizerSpec:
             "supported_domains": normalized_domains,
             "vocab_size": vocab_size,
         }
+
+        has_measured_metadata = (
+            self.measured_from_report
+            or self.corpus_sha256 is not None
+            or self.code_fertility is not None
+            or self.single_digit_split_rate is not None
+            or self.fertility_report_digest is not None
+            or self.require_single_digit_split
+        )
+        if has_measured_metadata:
+            if self.measured_from_report and self.corpus_sha256 is None:
+                raise ExperimentContractError(
+                    "FrozenBpeTokenizerSpec gerado via from_measured_report() exige corpus_sha256.",
+                    reason="missing_fertility_corpus_sha256",
+                    invariant="F0-I03",
+                )
+            corpus_sha256 = (
+                _require_hex(self.corpus_sha256, 64, "corpus_sha256")
+                if self.corpus_sha256 is not None
+                else None
+            )
+            code_fertility = (
+                round(
+                    _require_finite_number(
+                        self.code_fertility, "code_fertility", strictly_positive=True
+                    ),
+                    6,
+                )
+                if self.code_fertility is not None
+                else None
+            )
+            single_digit_split_rate: float | None = None
+            if self.single_digit_split_rate is not None:
+                rate = _require_finite_number(
+                    self.single_digit_split_rate, "single_digit_split_rate", min_value=0.0
+                )
+                if rate > 1.0:
+                    raise ExperimentContractError(
+                        "single_digit_split_rate deve estar no intervalo [0, 1]: "
+                        f"{self.single_digit_split_rate!r}",
+                        reason="invalid_single_digit_split_rate",
+                        invariant="F0-I03",
+                    )
+                single_digit_split_rate = round(rate, 6)
+
+            if self.require_single_digit_split:
+                if single_digit_split_rate is None:
+                    raise ExperimentContractError(
+                        "Política de dígito individual exige single_digit_split_rate medido.",
+                        reason="missing_single_digit_split_rate",
+                        invariant="F0-I03",
+                    )
+                if single_digit_split_rate < 1.0:
+                    raise ExperimentContractError(
+                        "Tokenizer agrupa múltiplos dígitos quando a política exige dígito "
+                        f"individual (single_digit_split_rate={single_digit_split_rate:.6f} < 1.0).",
+                        reason="multi_digit_grouping_rejected",
+                        invariant="F0-I03",
+                    )
+
+            if self.measured_from_report or self.fertility_report_digest is not None:
+                if (
+                    corpus_sha256 is None
+                    or code_fertility is None
+                    or single_digit_split_rate is None
+                    or self.fertility_report_digest is None
+                ):
+                    raise ExperimentContractError(
+                        "Relatório medido incompleto em FrozenBpeTokenizerSpec; "
+                        "corpus_sha256, code_fertility, single_digit_split_rate e "
+                        "fertility_report_digest são obrigatórios.",
+                        reason="incomplete_measured_fertility_report",
+                        invariant="F0-I03",
+                    )
+                verified_report = TokenizerFertilityReport(
+                    corpus_sha256=corpus_sha256,
+                    pt_br_fertility=fertility,
+                    code_fertility=code_fertility,
+                    single_digit_split_rate=single_digit_split_rate,
+                    vocab_size=vocab_size,
+                    report_digest=self.fertility_report_digest,
+                ).to_canonical_dict()
+                canonical["corpus_sha256"] = verified_report["corpus_sha256"]
+                canonical["code_fertility"] = verified_report["code_fertility"]
+                canonical["single_digit_split_rate"] = verified_report["single_digit_split_rate"]
+                canonical["fertility_report_digest"] = verified_report["report_digest"]
+                canonical["require_single_digit_split"] = self.require_single_digit_split
+            else:
+                if corpus_sha256 is not None:
+                    canonical["corpus_sha256"] = corpus_sha256
+                if code_fertility is not None:
+                    canonical["code_fertility"] = code_fertility
+                if single_digit_split_rate is not None:
+                    canonical["single_digit_split_rate"] = single_digit_split_rate
+                if self.require_single_digit_split:
+                    canonical["require_single_digit_split"] = True
+
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -1101,6 +1334,12 @@ class PretrainingDataTokenizerContract:
         minhash_dict = self.minhash_lsh.to_canonical_dict()
         contamination_dict = self.contamination_filter.to_canonical_dict()
         tokenizer_dict = self.tokenizer.to_canonical_dict()
+        if self.tokenizer.measured_from_report and "corpus_sha256" not in tokenizer_dict:
+            raise ExperimentContractError(
+                "PretrainingDataTokenizerContract exige corpus_sha256 para tokenizer medido.",
+                reason="missing_fertility_corpus_sha256",
+                invariant="F0-I03",
+            )
 
         min_vocab, max_vocab = (
             PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
@@ -1126,6 +1365,202 @@ class PretrainingDataTokenizerContract:
 
     def canonical_digest(self) -> str:
         return sha256_canonical(self.to_canonical_dict())
+
+
+def _validate_encoded_tokens(tokens: Any, context: str) -> Sequence[int | str]:
+    if isinstance(tokens, (str, bytes)) or not isinstance(tokens, Sequence) or not tokens:
+        raise ExperimentContractError(
+            f"encode_fn retornou sequência de tokens inválida ou vazia para {context}.",
+            reason="invalid_encoded_tokens",
+            invariant="F0-I03",
+        )
+    for token in tokens:
+        if isinstance(token, bool) or not isinstance(token, (int, str)):
+            raise ExperimentContractError(
+                f"Token inválido retornado por encode_fn em {context}: {token!r}",
+                reason="invalid_encoded_tokens",
+                invariant="F0-I03",
+            )
+    return tokens
+
+
+def _is_single_digit_split(digits_seq: str, tokens: Sequence[int | str]) -> bool:
+    if len(tokens) < len(digits_seq):
+        return False
+    return all(sum(ch.isdigit() for ch in tok) <= 1 for tok in tokens if isinstance(tok, str))
+
+
+def _resolve_tokenizer_vocab_size(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    explicit_vocab_size: int | None,
+    observed_tokens: set[int | str],
+    max_int_token: int,
+) -> int:
+    if explicit_vocab_size is not None:
+        return _require_strict_pos_int(explicit_vocab_size, "vocab_size", min_value=1)
+    attr_vocab = getattr(encode_fn, "vocab_size", None)
+    if attr_vocab is None:
+        bound_self = getattr(encode_fn, "__self__", None)
+        attr_vocab = getattr(bound_self, "vocab_size", None)
+    if attr_vocab is not None:
+        return _require_strict_pos_int(attr_vocab, "vocab_size", min_value=1)
+    inferred = max(max_int_token + 1, len(observed_tokens), 1)
+    return int(inferred)
+
+
+def measure_bpe_tokenizer_fertility(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    corpus_path: str | Path = DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+    expected_corpus_sha256: str = DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+    *,
+    vocab_size: int | None = None,
+) -> TokenizerFertilityReport:
+    """Mede deterministicamente fertilidade pt-BR, código e divisão por dígito sobre corpus congelado."""
+    if not callable(encode_fn):
+        raise ExperimentContractError(
+            "encode_fn deve ser um chamável que recebe str e retorna sequência de tokens.",
+            reason="invalid_encode_fn",
+            invariant="F0-I03",
+        )
+    expected_sha256 = _require_hex(expected_corpus_sha256, 64, "expected_corpus_sha256")
+    path = Path(corpus_path)
+    if not path.is_file():
+        raise ExperimentContractError(
+            f"Corpus congelado de fertilidade BPE não encontrado: {path}",
+            reason="fertility_corpus_not_found",
+            invariant="F0-I03",
+        )
+    raw_bytes = path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise ExperimentContractError(
+            f"SHA-256 do corpus congelado ({actual_sha256}) diverge do esperado "
+            f"({expected_sha256}).",
+            reason="fertility_corpus_sha256_mismatch",
+            invariant="F0-I03",
+        )
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ExperimentContractError(
+            f"Corpus congelado não é UTF-8 válido: {path}",
+            reason="invalid_fertility_corpus",
+            invariant="F0-I03",
+        ) from exc
+
+    pt_br_tokens = 0
+    pt_br_words = 0
+    code_tokens = 0
+    code_words = 0
+    total_digit_runs = 0
+    single_digit_runs = 0
+    seen_ids: set[str] = set()
+    seen_domains: set[str] = set()
+    observed_tokens: set[int | str] = set()
+    max_int_token = -1
+
+    for line_no, raw_line in enumerate(decoded.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado não é JSON válido.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            ) from exc
+        if not isinstance(record, Mapping):
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado deve ser objeto JSON.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            )
+        sample_id = _require_non_empty_str(record.get("sample_id"), f"sample_id[linha {line_no}]")
+        if sample_id in seen_ids:
+            raise ExperimentContractError(
+                f"sample_id duplicado no corpus congelado: {sample_id!r}",
+                reason="duplicate_fertility_sample_id",
+                invariant="F0-I03",
+            )
+        seen_ids.add(sample_id)
+
+        domain = _require_non_empty_str(record.get("domain"), f"domain[{sample_id}]").lower()
+        if domain not in REQUIRED_FERTILITY_CORPUS_DOMAINS:
+            raise ExperimentContractError(
+                f"Domínio não suportado no corpus congelado para {sample_id!r}: {domain!r}",
+                reason="invalid_fertility_corpus_domain",
+                invariant="F0-I03",
+            )
+        text = _require_non_empty_str(record.get("text"), f"text[{sample_id}]")
+        seen_domains.add(domain)
+
+        if domain in {"pt-br", "code"}:
+            words = text.split()
+            tokens = _validate_encoded_tokens(encode_fn(text), sample_id)
+            for tok in tokens:
+                observed_tokens.add(tok)
+                if isinstance(tok, int) and tok > max_int_token:
+                    max_int_token = tok
+            if domain == "pt-br":
+                pt_br_words += len(words)
+                pt_br_tokens += len(tokens)
+            else:
+                code_words += len(words)
+                code_tokens += len(tokens)
+        else:
+            digit_runs = re.findall(r"\d{2,}", text)
+            if not digit_runs:
+                raise ExperimentContractError(
+                    f"Amostra numérica {sample_id!r} não contém sequências multi-dígito.",
+                    reason="invalid_fertility_corpus",
+                    invariant="F0-I03",
+                )
+            for idx, digits_seq in enumerate(digit_runs):
+                tokens = _validate_encoded_tokens(encode_fn(digits_seq), f"{sample_id}[{idx}]")
+                for tok in tokens:
+                    observed_tokens.add(tok)
+                    if isinstance(tok, int) and tok > max_int_token:
+                        max_int_token = tok
+                total_digit_runs += 1
+                if _is_single_digit_split(digits_seq, tokens):
+                    single_digit_runs += 1
+
+    missing_domains = sorted(REQUIRED_FERTILITY_CORPUS_DOMAINS - seen_domains)
+    if missing_domains or pt_br_words == 0 or code_words == 0 or total_digit_runs == 0:
+        raise ExperimentContractError(
+            "Corpus congelado incompleto; domínios obrigatórios ausentes: "
+            f"{', '.join(missing_domains) or 'amostras insuficientes'}.",
+            reason="incomplete_fertility_corpus_domains",
+            invariant="F0-I03",
+        )
+
+    resolved_vocab_size = _resolve_tokenizer_vocab_size(
+        encode_fn, vocab_size, observed_tokens, max_int_token
+    )
+    pt_br_fertility = round(pt_br_tokens / pt_br_words, 6)
+    code_fertility = round(code_tokens / code_words, 6)
+    single_digit_split_rate = round(single_digit_runs / total_digit_runs, 6)
+
+    canonical_payload = {
+        "code_fertility": code_fertility,
+        "corpus_sha256": actual_sha256,
+        "pt_br_fertility": pt_br_fertility,
+        "single_digit_split_rate": single_digit_split_rate,
+        "vocab_size": resolved_vocab_size,
+    }
+    report = TokenizerFertilityReport(
+        corpus_sha256=actual_sha256,
+        pt_br_fertility=pt_br_fertility,
+        code_fertility=code_fertility,
+        single_digit_split_rate=single_digit_split_rate,
+        vocab_size=resolved_vocab_size,
+        report_digest=sha256_canonical(canonical_payload),
+    )
+    report.to_canonical_dict()
+    return report
 
 
 def validate_pretraining_data_contract(
@@ -3114,6 +3549,8 @@ __all__ = [
     "DEFAULT_F2_PREREG_THRESHOLDS",
     "DEFAULT_HUMANOID_ENVELOPE_PREREG",
     "DEFAULT_MAX_PT_BR_FERTILITY",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
@@ -3169,11 +3606,13 @@ __all__ = [
     "ShardVerificationReport",
     "TaskRecord",
     "TaskState",
+    "TokenizerFertilityReport",
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
+    "measure_bpe_tokenizer_fertility",
     "measurement_from_eval_receipt",
     "sign_cognitive_prereg_contract",
     "sign_measurement",

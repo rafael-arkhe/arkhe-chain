@@ -21,6 +21,8 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.experiment_contract import (
     DEFAULT_F2_PREREG_METRICS,
     DEFAULT_F2_PREREG_THRESHOLDS,
+    DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+    DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
     GLOBAL_AGI_CLAIM_SCOPE,
     AcceptanceCriteria,
     ActorIdentity,
@@ -49,10 +51,12 @@ from arkhe_runtime.experiment_contract import (
     ShardManifestEntry,
     TaskRecord,
     TaskState,
+    TokenizerFertilityReport,
     assert_independent_evaluator,
     assert_prereg_metrics_and_thresholds_unchanged,
     evaluate_task_completion,
     invalidate_on_dependency_change,
+    measure_bpe_tokenizer_fertility,
     measurement_from_eval_receipt,
     sign_cognitive_prereg_contract,
     sign_measurement,
@@ -1319,6 +1323,140 @@ def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection()
     with pytest.raises(PretrainingArchContractError) as exc_missing:
         base_contract.validate(require_measured_mup_evidence=True)
     assert exc_missing.value.reason == "missing_measured_mup_evidence_digest"
+
+
+def test_frozen_bpe_tokenizer_fertility_measured_on_ptbr_code_and_digits() -> None:
+    """Mede deterministicamente fertilidade BPE em pt-BR, código e dígitos sobre o corpus congelado."""
+    import re
+
+    def _good_ptbr_single_digit_encode(text: str) -> list[str]:
+        # Tokenizador de referência: palavras/identificadores inteiros e 1 token por dígito individual.
+        return re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ_]+|[0-9]|[^\sA-Za-zÀ-ÖØ-öø-ÿ_0-9]", text)
+
+    def _bad_high_fertility_encode(text: str) -> list[str]:
+        # Tokenizador fragmentado (3 tokens por palavra em pt-BR -> fertilidade > 2.0).
+        tokens: list[str] = []
+        for word in text.split():
+            if word.isdigit():
+                tokens.extend(list(word))
+            else:
+                tokens.extend([f"{word}:0", f"{word}:1", f"{word}:2"])
+        return tokens
+
+    def _bad_multi_digit_grouping_encode(text: str) -> list[str]:
+        # Agrupa múltiplos dígitos em um único token (viola política de dígito individual).
+        return re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ_]+|[0-9]+|[^\sA-Za-zÀ-ÖØ-öø-ÿ_0-9]", text)
+
+    # 1. Medição determinística sobre o corpus congelado real
+    report_a = measure_bpe_tokenizer_fertility(
+        _good_ptbr_single_digit_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    report_b = measure_bpe_tokenizer_fertility(
+        _good_ptbr_single_digit_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert isinstance(report_a, TokenizerFertilityReport)
+    assert report_a == report_b
+    assert report_a.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert 0.0 < report_a.pt_br_fertility <= 2.0
+    assert report_a.code_fertility > 0.0
+    assert report_a.single_digit_split_rate == 1.0
+    assert report_a.vocab_size == 64_000
+    assert report_a.report_digest == report_a.expected_report_digest()
+
+    # 2. Divergência de SHA-256 do corpus congelado falha fechado
+    with pytest.raises(ExperimentContractError) as exc_sha:
+        measure_bpe_tokenizer_fertility(
+            _good_ptbr_single_digit_encode,
+            DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+            "0" * 64,
+            vocab_size=64_000,
+        )
+    assert exc_sha.value.reason == "fertility_corpus_sha256_mismatch"
+
+    # 3. Consumidor real: FrozenBpeTokenizerSpec.from_measured_report -> PretrainingDataTokenizerContract
+    measured_spec = FrozenBpeTokenizerSpec.from_measured_report(
+        report_a,
+        frozen_sha256=HEX_1,
+        supported_domains=("pt-BR", "code"),
+    )
+    measured_contract = replace(_build_pretraining_contract(), tokenizer=measured_spec)
+    validate_pretraining_data_contract(measured_contract)
+    canonical_contract = measured_contract.to_canonical_dict()
+    assert canonical_contract["tokenizer"]["corpus_sha256"] == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert canonical_contract["tokenizer"]["fertility_report_digest"] == report_a.report_digest
+    assert canonical_contract["tokenizer"]["single_digit_split_rate"] == 1.0
+
+    # 4. Exigência de corpus_sha256 e integridade do report_digest em PretrainingDataTokenizerContract
+    no_corpus_spec = replace(measured_spec, corpus_sha256=None)
+    with pytest.raises(ExperimentContractError) as exc_no_corpus:
+        validate_pretraining_data_contract(replace(measured_contract, tokenizer=no_corpus_spec))
+    assert exc_no_corpus.value.reason == "missing_fertility_corpus_sha256"
+
+    tampered_report = replace(report_a, pt_br_fertility=1.01)
+    with pytest.raises(ExperimentContractError) as exc_tamper:
+        FrozenBpeTokenizerSpec.from_measured_report(tampered_report, frozen_sha256=HEX_1)
+    assert exc_tamper.value.reason == "fertility_report_digest_mismatch"
+
+    # 5. Tokenizer com fertilidade pt-BR > 2.0 é rejeitado fail-closed
+    high_fert_report = measure_bpe_tokenizer_fertility(
+        _bad_high_fertility_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert high_fert_report.pt_br_fertility > 2.0
+    with pytest.raises(ExperimentContractError) as exc_high_fert:
+        FrozenBpeTokenizerSpec.from_measured_report(high_fert_report, frozen_sha256=HEX_1)
+    assert exc_high_fert.value.reason == "pt_br_fertility_exceeded"
+
+    # 6. Tokenizer que agrupa múltiplos dígitos é rejeitado quando política exige dígito individual
+    grouped_digits_report = measure_bpe_tokenizer_fertility(
+        _bad_multi_digit_grouping_encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        vocab_size=64_000,
+    )
+    assert grouped_digits_report.single_digit_split_rate == 0.0
+    with pytest.raises(ExperimentContractError) as exc_digits:
+        FrozenBpeTokenizerSpec.from_measured_report(
+            grouped_digits_report,
+            frozen_sha256=HEX_1,
+            require_single_digit_split=True,
+        )
+    assert exc_digits.value.reason == "multi_digit_grouping_rejected"
+
+    # Quando a política de dígito individual não é exigida explicitamente, é aceito
+    relaxed_spec = FrozenBpeTokenizerSpec.from_measured_report(
+        grouped_digits_report,
+        frozen_sha256=HEX_1,
+        require_single_digit_split=False,
+    )
+    validate_pretraining_data_contract(replace(measured_contract, tokenizer=relaxed_spec))
+
+    # 7. Tokenizador com IDs inteiros e atributo vocab_size via chamada posicional de 3 argumentos
+    class _IntIdTokenizer:
+        vocab_size = 64_000
+
+        def encode(self, text: str) -> list[int]:
+            return [
+                abs(hash(tok)) % self.vocab_size for tok in _good_ptbr_single_digit_encode(text)
+            ]
+
+    int_report = measure_bpe_tokenizer_fertility(
+        _IntIdTokenizer().encode,
+        DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+        DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+    )
+    assert int_report.vocab_size == 64_000
+    assert int_report.single_digit_split_rate == 1.0
+    assert int_report.pt_br_fertility == report_a.pt_br_fertility
+    assert int_report.code_fertility == report_a.code_fertility
 
 
 def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_posthoc_tampering() -> (
