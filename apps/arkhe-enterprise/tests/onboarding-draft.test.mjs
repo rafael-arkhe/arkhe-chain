@@ -5,7 +5,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ONBOARDING_DRAFT_STORAGE_KEY,
+  canJumpToOnboardingStep,
   clearOnboardingDraft,
+  formatAttachmentSize,
+  formatAttachmentSummary,
   isPreviewExpired,
   loadOnboardingDraft,
   resolveRestoredStep,
@@ -405,4 +408,108 @@ test('onboarding preflight gate, Step 5 readiness/representation guards, and pla
       );
     }
   }
+});
+
+test('canJumpToOnboardingStep permite apenas etapas concluídas e preserva invariante de preview expirado', () => {
+  // Permite voltar para qualquer etapa anterior (< currentStep).
+  assert.equal(canJumpToOnboardingStep(1, 0), true);
+  assert.equal(canJumpToOnboardingStep(5, 0), true);
+  assert.equal(canJumpToOnboardingStep(5, 4), true);
+  assert.equal(canJumpToOnboardingStep(3, 2), true);
+
+  // Bloqueia etapa atual, etapas futuras e valores fora do intervalo/não inteiros.
+  assert.equal(canJumpToOnboardingStep(0, 0), false);
+  assert.equal(canJumpToOnboardingStep(3, 3), false);
+  assert.equal(canJumpToOnboardingStep(2, 3), false);
+  assert.equal(canJumpToOnboardingStep(0, 5), false);
+  assert.equal(canJumpToOnboardingStep(5, -1), false);
+  assert.equal(canJumpToOnboardingStep(6, 2), false);
+  assert.equal(canJumpToOnboardingStep(3, 1.5), false);
+  assert.equal(canJumpToOnboardingStep(Number.NaN, 0), false);
+
+  // Mantém invariante de limpeza/rebaixamento quando o preview está expirado ao restaurar rascunho.
+  const now = 1_700_000_000_000;
+  const expiredPreview = { expiresAt: now - 5_000 };
+  const draftAtStep5 = {
+    step: 5,
+    company: 'Arkhe Serviços Ltda',
+    cnpj: '11.222.333/0001-81',
+    cnae: '6201-5/01',
+    sectorId: 'technology',
+    departments: ['legal'],
+    integrations: [],
+  };
+  assert.equal(resolveRestoredStep(draftAtStep5, expiredPreview, now), 4);
+  assert.equal(resolveRestoredStep({ ...draftAtStep5, step: 2 }, expiredPreview, now), 4);
+  assert.equal(
+    resolveRestoredStep({ ...draftAtStep5, step: 2, sectorId: '' }, expiredPreview, now),
+    1,
+  );
+});
+
+test('formatAttachmentSize e formatAttachmentSummary formatam metadados sem vazar PEM para storage', () => {
+  assert.equal(formatAttachmentSize(0), '0 B');
+  assert.equal(formatAttachmentSize(512), '512 B');
+  assert.equal(formatAttachmentSize(1024), '1,0 KiB');
+  assert.equal(formatAttachmentSize(1536), '1,5 KiB');
+  assert.equal(formatAttachmentSize(2 * 1024 * 1024 + 512 * 1024), '2,5 MiB');
+  assert.equal(formatAttachmentSize(-10), '0 B');
+  assert.equal(formatAttachmentSize(Number.NaN), '0 B');
+
+  const pdfSummary = formatAttachmentSummary({ name: 'contrato-social.pdf', size: 245_760 });
+  assert.deepEqual(pdfSummary, {
+    name: 'contrato-social.pdf',
+    sizeBytes: 245_760,
+    formattedSize: '240,0 KiB',
+    label: 'contrato-social.pdf (240,0 KiB)',
+  });
+
+  // Nome contendo bloco PEM nunca é propagado em claro.
+  const pemInName = formatAttachmentSummary({
+    name: '-----BEGIN PRIVATE KEY-----secret.pem',
+    size: 2048,
+  });
+  assert.equal(pemInName.name, 'arquivo-sem-nome');
+  assert.equal(pemInName.formattedSize, '2,0 KiB');
+
+  // Remoção individual de anexo em lista em memória e garantia de que nenhum PEM/anexo vaza ao storage.
+  const attachments = [
+    { name: 'intermediario-1.pem', size: 1800 },
+    { name: 'intermediario-2.pem', size: 2200 },
+  ];
+  const remaining = attachments.filter((_, idx) => idx !== 0).map(formatAttachmentSummary);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].name, 'intermediario-2.pem');
+
+  const storage = createMemoryStorage();
+  const baseDraft = {
+    step: 5,
+    company: 'Arkhe Serviços Ltda',
+    cnpj: '11.222.333/0001-81',
+    cnae: '6201-5/01',
+    sectorId: 'technology',
+    departments: ['legal'],
+    integrations: [],
+  };
+  assert.equal(
+    saveOnboardingDraft(
+      {
+        ...baseDraft,
+        attachments: remaining,
+        attachmentSummaries: remaining,
+        key: '-----BEGIN PRIVATE KEY-----\nTOPSECRET\n-----END PRIVATE KEY-----',
+        certificatePem: '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+      },
+      storage,
+    ),
+    true,
+  );
+  const rawStored = storage.getItem(ONBOARDING_DRAFT_STORAGE_KEY);
+  assert.ok(rawStored);
+  assert.equal(rawStored.includes('BEGIN PRIVATE KEY'), false);
+  assert.equal(rawStored.includes('BEGIN CERTIFICATE'), false);
+  assert.equal(rawStored.includes('intermediario-2.pem'), false);
+  const parsed = JSON.parse(rawStored);
+  assert.equal('attachments' in parsed, false);
+  assert.equal('attachmentSummaries' in parsed, false);
 });
