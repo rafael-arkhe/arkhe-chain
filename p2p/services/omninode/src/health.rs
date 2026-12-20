@@ -14,6 +14,9 @@ use std::time::Duration;
 /// Janela padrão de expiração do lease de batimento do loop de aceite TCP.
 pub const DEFAULT_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(15);
 
+/// Timeout explícito aplicado à sonda assíncrona de saúde do `chunk_storage`.
+pub const DEFAULT_STORAGE_HEALTH_TIMEOUT: Duration = arkhe_health::DEFAULT_CHECK_TIMEOUT;
+
 /// Monitor de saúde e prontidão do `omninode` apoiado por [`HealthRegistry`] e [`HeartbeatLease`].
 #[derive(Clone)]
 pub struct OmniNodeHealthMonitor {
@@ -63,7 +66,15 @@ impl OmniNodeHealthMonitor {
                 ))
                 .with_check(AsyncHealthCheck::new("chunk_storage", move || {
                     let storage = storage.clone();
-                    async move { ComponentStatus::from_ready(storage.is_healthy_async().await) }
+                    async move {
+                        let healthy = tokio::time::timeout(
+                            DEFAULT_STORAGE_HEALTH_TIMEOUT,
+                            storage.is_healthy_async(),
+                        )
+                        .await
+                        .unwrap_or(false);
+                        ComponentStatus::from_ready(healthy)
+                    }
                 }))
                 .with_check(AsyncHealthCheck::new("inference_router", move || {
                     let server = router_server.clone();

@@ -155,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
                 anchor_inclusion,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
+                workload_identity: None,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());
