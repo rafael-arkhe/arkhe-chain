@@ -46,9 +46,11 @@ pub struct EvmProofPolicySnapshot {
 /// Pacote de co-atestação TEE WAVS/SGX submetido junto à prova ZK/PQ.
 #[cw_serde]
 pub struct TeeAttestationEnvelope {
+    /// Identificador canônico de 32 bytes (hex normalizado) do workload atestado pelo enclave TEE.
+    pub workload_id: String,
     /// Medição fixada do enclave (`MRTD` ou `MRENCLAVE`) em hexadecimal.
     pub measurement_hex: String,
-    /// `report_data` de 64 bytes derivado de `BLAKE3("ARKHE-TEE-COATTEST-V1" || scheme || action || proof)`.
+    /// `report_data` de 64 bytes derivado de `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme || action || workload_id || proof)`.
     pub report_data: Binary,
     /// Timestamp UNIX (segundos) de emissão da atestação.
     pub issued_at: u64,
@@ -69,11 +71,14 @@ pub enum ExecuteMsg {
         signature: Binary,
     },
     /// Verifica localmente uma ação co-atestada (prova ZK/PQ + TEE WAVS/SGX) usando
-    /// exclusivamente as políticas espelhadas do hub EVM.
+    /// exclusivamente as políticas espelhadas do hub EVM, exigindo vínculo simultâneo de `workload_id`.
     VerifyCoAttestedAction {
         model_id: String,
         proof_scheme_id: String,
         action_digest_hex: String,
+        /// Identificador canônico de 32 bytes (hex normalizado) do workload vinculado
+        /// simultaneamente a `public_inputs[1]` da prova ZK/PQ e à atestação TEE WAVS/SGX.
+        workload_id: String,
         proof_envelope: Binary,
         public_inputs_hex: Vec<String>,
         tee_attestation: Option<TeeAttestationEnvelope>,

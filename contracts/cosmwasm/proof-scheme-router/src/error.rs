@@ -3,6 +3,9 @@ use thiserror::Error;
 
 /// Código canônico de rejeição para assinatura secp256k1 maleável (high-`s`).
 pub const CODE_REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
+/// Código canônico de rejeição quando o `workload_id` está ausente, inválido ou diverge
+/// entre a ação, a prova ZK/PQ (`public_inputs[1]`) e a atestação TEE WAVS/SGX.
+pub const CODE_REJECTED_WORKLOAD_ID_MISMATCH: &str = "REJECTED_WORKLOAD_ID_MISMATCH";
 
 /// Erros canônicos fail-closed do adaptador espelho CosmWasm `proof-scheme-router`.
 #[derive(Error, Debug, PartialEq)]
@@ -50,6 +53,9 @@ pub enum ContractError {
 
     #[error("REJECTED_MISSING_TEE_ATTESTATION: co-atestação TEE WAVS/SGX obrigatória ausente")]
     MissingTeeAttestation {},
+
+    #[error("REJECTED_WORKLOAD_ID_MISMATCH: {reason}")]
+    WorkloadIdMismatch { reason: String },
 
     #[error("REJECTED_INVALID_TEE_ATTESTATION: {reason}")]
     InvalidTeeAttestation { reason: String },

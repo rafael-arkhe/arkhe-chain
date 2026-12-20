@@ -271,7 +271,7 @@ def test_verify_acal_rsi_calibration_and_fail_closed_invariants():
     hw_unsigned_ipc = _sample_acal_ipc(
         provenance="hardware_attested",
         tau_status="CONFIRMADO",
-        attestation_digest="sha256:abcdef0123456789",
+        attestation_digest="sha256:" + "ab" * 32,
     )
     with pytest.raises(
         arkhe_ann_py.AnnVerificationError, match="invalid_acal_attestation_signature"
@@ -286,7 +286,7 @@ def test_verify_acal_rsi_calibration_and_fail_closed_invariants():
     hw_ipc = _sample_acal_ipc(
         provenance="hardware_attested",
         tau_status="CONFIRMADO",
-        attestation_digest="sha256:abcdef0123456789",
+        attestation_digest="sha256:" + "ab" * 32,
     )
     hw_ipc["signer_key_id"] = "tee-attestor-key-1"
     hw_ipc["nonce"] = 1
@@ -321,3 +321,145 @@ def test_verify_acal_rsi_calibration_and_fail_closed_invariants():
             baseline_ece_bps=1_000,
             max_ece_regression_bps=0,
         )
+
+
+def test_numerical_envelope_triggers_hold_outside_proved_regime():
+    """Violação de precisão, número de condição ou iteração dispara HOLD fail-closed."""
+    scale = arkhe_ann_py.FIXED_POINT_SCALE
+    envelope = arkhe_ann_py.NumericalEnvelope(
+        min_precision_bits=32,
+        max_precision_bits=64,
+        max_condition_number_fp=100 * scale,
+        max_iterations=2,
+    )
+    bounds = arkhe_ann_py.ConvergenceBounds(numerical_envelope=envelope)
+    assert bounds.numerical_envelope == envelope
+
+    acc = arkhe_ann_py.WindingAccumulatorState(1000, 16, bounds)
+
+    # 1. Passo dentro do regime numérico provado é aprovado e avança o acumulador.
+    ok_metrics = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -50_000,
+        2 * scale,
+        precision_bits=64,
+        condition_number_fp=25 * scale,
+        iteration=1,
+    )
+    assert acc.evaluate_envelope(ok_metrics) == arkhe_ann_py.EnvelopeStatus.WithinEnvelope
+    status, digest = acc.wind_step_with_status(b"step-1", ok_metrics)
+    assert status == arkhe_ann_py.EnvelopeStatus.WithinEnvelope
+    assert status.is_within_envelope()
+    assert not status.is_hold()
+    assert status.as_str() == "WITHIN_ENVELOPE"
+    assert digest is not None
+    assert acc.winding_index == 1
+    assert acc.iteration_count == 1
+
+    snapshot_hash = acc.accumulator_hash_hex
+    snapshot_roots = list(acc.invariant_roots)
+
+    # 2. Número de condição acima do limite dispara HOLD sem avançar o acumulador.
+    high_cond = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -10_000,
+        2 * scale,
+        precision_bits=64,
+        condition_number_fp=100 * scale + 1,
+        iteration=2,
+    )
+    assert acc.evaluate_envelope(high_cond) == arkhe_ann_py.EnvelopeStatus.Hold
+    hold_status, hold_digest = acc.wind_step_with_status(b"high-cond", high_cond)
+    assert hold_status == arkhe_ann_py.EnvelopeStatus.Hold
+    assert hold_status.is_hold()
+    assert hold_status.as_str() == "HOLD"
+    assert hold_digest is None
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError, match="HOLD"):
+        acc.wind_step(b"high-cond", high_cond)
+    assert acc.winding_index == 1
+    assert acc.iteration_count == 1
+    assert acc.accumulator_hash_hex == snapshot_hash
+    assert acc.invariant_roots == snapshot_roots
+
+    # 3. Precisão fora da faixa (abaixo de 32 bits e acima de 64 bits) dispara HOLD fail-closed.
+    low_prec = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -10_000,
+        2 * scale,
+        precision_bits=16,
+        condition_number_fp=10 * scale,
+        iteration=2,
+    )
+    assert acc.evaluate_envelope(low_prec) == arkhe_ann_py.EnvelopeStatus.Hold
+    assert acc.wind_step_with_status(b"low-prec", low_prec) == (
+        arkhe_ann_py.EnvelopeStatus.Hold,
+        None,
+    )
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError, match="HOLD"):
+        acc.wind_step(b"low-prec", low_prec)
+
+    high_prec = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -10_000,
+        2 * scale,
+        precision_bits=128,
+        condition_number_fp=10 * scale,
+        iteration=2,
+    )
+    assert acc.evaluate_envelope(high_prec) == arkhe_ann_py.EnvelopeStatus.Hold
+    assert acc.wind_step_with_status(b"high-prec", high_prec) == (
+        arkhe_ann_py.EnvelopeStatus.Hold,
+        None,
+    )
+    assert acc.winding_index == 1
+    assert acc.iteration_count == 1
+    assert acc.accumulator_hash_hex == snapshot_hash
+
+    # 4. Iteração além do teto (explícita e acumulada) dispara HOLD sem avançar o acumulador.
+    explicit_oob_iter = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -10_000,
+        2 * scale,
+        precision_bits=32,
+        condition_number_fp=10 * scale,
+        iteration=3,
+    )
+    assert acc.evaluate_envelope(explicit_oob_iter) == arkhe_ann_py.EnvelopeStatus.Hold
+    assert acc.wind_step_with_status(b"oob-iter", explicit_oob_iter) == (
+        arkhe_ann_py.EnvelopeStatus.Hold,
+        None,
+    )
+    assert acc.iteration_count == 1
+
+    # Passo 2 válido atinge o teto (2); passo 3 subsequente dispara HOLD automático.
+    step2 = arkhe_ann_py.StepMetrics(
+        10 * scale,
+        -10_000,
+        2 * scale,
+        precision_bits=32,
+        condition_number_fp=10 * scale,
+        iteration=2,
+    )
+    status2, digest2 = acc.wind_step_with_status(b"step-2", step2)
+    assert status2 == arkhe_ann_py.EnvelopeStatus.WithinEnvelope
+    assert digest2 is not None
+    assert acc.iteration_count == 2
+    assert acc.winding_index == 2
+
+    step3_after_ceiling = arkhe_ann_py.StepMetrics.from_f64(
+        10.0,
+        -0.01,
+        2.0,
+        precision_bits=64,
+        condition_number=5.0,
+    )
+    assert acc.evaluate_envelope(step3_after_ceiling) == arkhe_ann_py.EnvelopeStatus.Hold
+    assert acc.wind_step_with_status(b"step-3", step3_after_ceiling) == (
+        arkhe_ann_py.EnvelopeStatus.Hold,
+        None,
+    )
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError, match="HOLD"):
+        acc.wind_step(b"step-3", step3_after_ceiling)
+    assert acc.iteration_count == 2
+    assert acc.winding_index == 2
+    assert acc.accumulator_hash_hex == digest2
