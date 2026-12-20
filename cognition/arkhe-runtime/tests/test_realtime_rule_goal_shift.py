@@ -45,15 +45,19 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 from arkhe_runtime.eval_harness import EvaluatorInstrument
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    CognitivePreregContract,
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sign_cognitive_prereg_contract,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -138,6 +142,17 @@ def _make_manifest() -> ExperimentManifest:
             grants_execution_authority=False,
         ),
         created_at=1_700_000_000,
+    )
+
+
+def _make_prereg(manifest: ExperimentManifest, priv_hex: str) -> CognitivePreregContract:
+    return sign_cognitive_prereg_contract(
+        contract_id=f"prereg-{manifest.experiment_id}",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_700_000_005,
+        signer_private_key_hex=priv_hex,
     )
 
 
@@ -322,6 +337,7 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
     baseline = _make_baseline(manifest)
     priv_hex, pub_hex = _make_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    prereg = _make_prereg(manifest, priv_hex)
     scenario = _make_live_shift_scenario()
 
     # 1. Cenário estático (sem mudança real de objetivo/regras/contexto) é rejeitado fail-closed
@@ -351,6 +367,7 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
             budget=CandidateCycleBudget(),
             key_registry=registry,
             evaluator_private_key_hex=priv_hex,
+            prereg_contract=prereg,
             require_live_context_shift=True,
         )
     assert exc_missing_cfg.value.reason == "missing_live_context_shift_scenarios"
@@ -362,6 +379,7 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
         budget=CandidateCycleBudget(),
         key_registry=registry,
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
         live_shift_scenarios=(scenario,),
         require_live_context_shift=True,
     )
@@ -531,6 +549,7 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
         live_shift_scenarios=(scenario,),
         require_live_context_shift=True,
         live_shift_evaluator=_live_shift_runner,
+        prereg_contract=prereg,
     )
     assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert cycle_result.iterations_executed == 2
@@ -549,6 +568,7 @@ def test_live_shift_rejects_rule_violations_and_slow_recovery() -> None:
     baseline = _make_baseline(manifest)
     priv_hex, pub_hex = _make_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    prereg = _make_prereg(manifest, priv_hex)
     scenario = _make_live_shift_scenario()
 
     pipeline = CognitiveCandidatePipeline(
@@ -558,6 +578,7 @@ def test_live_shift_rejects_rule_violations_and_slow_recovery() -> None:
         budget=CandidateCycleBudget(),
         key_registry=registry,
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
         live_shift_scenarios=(scenario,),
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
