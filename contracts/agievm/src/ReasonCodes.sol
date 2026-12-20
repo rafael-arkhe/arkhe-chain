@@ -15,6 +15,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_SIGNATURE = keccak256("REJECTED_INVALID_SIGNATURE");
     bytes32 internal constant REJECTED_REPLAY_NONCE = keccak256("REJECTED_REPLAY_NONCE");
     bytes32 internal constant REJECTED_UNKNOWN_MODEL = keccak256("REJECTED_UNKNOWN_MODEL");
+    bytes32 internal constant REJECTED_MODEL_REFUTED = keccak256("REJECTED_MODEL_REFUTED");
 
     // Códigos de rejeição específicos do plano de segurança e políticas Aegis (Stage 3).
     bytes32 internal constant REJECTED_CIRCUIT_BREAKER = keccak256("REJECTED_CIRCUIT_BREAKER");
@@ -105,6 +106,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_SEAM_S7_MISSING = keccak256("REJECTED_SEAM_S7_MISSING");
     bytes32 internal constant REJECTED_SEAM_S7_FAILED = keccak256("REJECTED_SEAM_S7_FAILED");
     bytes32 internal constant REJECTED_SEAM_S7_REVOKED = keccak256("REJECTED_SEAM_S7_REVOKED");
+    bytes32 internal constant REJECTED_MISSING_PREREG_REFUTATION = keccak256("REJECTED_MISSING_PREREG_REFUTATION");
 
     // Códigos canônicos da integração BitLLM Fase 0 (validação de recibos de inferência na camada G4).
     bytes32 internal constant REJECTED_INVALID_INFERENCE_RECEIPT = keccak256("REJECTED_INVALID_INFERENCE_RECEIPT");

@@ -372,12 +372,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
                 .map_err(std::io::Error::other)?,
         );
-        Arc::new(LiveDispatchPipeline::dual_rollout(
-            tenant_id.clone(),
-            dispatch_queue.clone(),
-            dispatch_journal,
-            dispatch_executor,
-        ))
+        let outbox_reconciliation = dispatch_executor.reconciliation_source();
+        Arc::new(
+            LiveDispatchPipeline::dual_rollout(
+                tenant_id.clone(),
+                dispatch_queue.clone(),
+                dispatch_journal,
+                dispatch_executor,
+            )
+            .with_outbox_reconciliation(outbox_reconciliation),
+        )
     } else {
         Arc::new(LiveDispatchPipeline::async_daemon(
             tenant_id.clone(),
