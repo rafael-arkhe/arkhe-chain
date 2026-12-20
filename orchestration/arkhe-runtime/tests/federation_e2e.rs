@@ -4049,12 +4049,38 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
             Err(AcalSchemaError::MalformedField("read-only test stub".into()))
         }
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: arkhe_core::Digest32,
+            confidence_bps: Option<u16>,
+        ) -> arkhe_runtime::acal_monitor::AcalRouteObservation {
+            arkhe_runtime::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
+                record_digest,
+                effective_noise: 0.01,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 10_000,
+                reported_focus_share_bps: 10_000,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: "CONFIRMADO".into(),
+                monitoring_authority: "observational_only".into(),
+            }
+        }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             AcalMonitorSnapshot {
                 step_index: 1,
                 previous_focus: None,
                 monitored_evaluations: 1,
                 last_report: None,
+                last_route_observation: None,
                 regime_shift: None,
                 last_derived_noise_level: Some(0.01),
                 last_tau_label: Some("CONFIRMADO".into()),

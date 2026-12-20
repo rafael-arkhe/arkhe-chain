@@ -801,6 +801,8 @@ pub struct PersistedQuarantineOrder {
     pub canonical_digest_hex: String,
     pub signer_public_key_hex: String,
     pub signature_hex: String,
+    #[serde(default)]
+    pub ood_hold_state: i32,
 }
 
 impl PersistedQuarantineOrder {
@@ -825,6 +827,7 @@ impl PersistedQuarantineOrder {
             canonical_digest_hex: hex::encode(&order.canonical_digest),
             signer_public_key_hex: hex::encode(&order.signer_public_key),
             signature_hex: hex::encode(&order.signature),
+            ood_hold_state: order.ood_hold_state,
         }
     }
 
@@ -849,6 +852,7 @@ impl PersistedQuarantineOrder {
             signer_public_key: hex::decode(&self.signer_public_key_hex)
                 .map_err(|e| e.to_string())?,
             signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+            ood_hold_state: self.ood_hold_state,
         })
     }
 }

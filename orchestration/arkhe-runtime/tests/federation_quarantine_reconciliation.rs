@@ -218,6 +218,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         signer_public_key: Vec::new(),
         signature: Vec::new(),
         acal_attestation: None,
+        ood_hold_state: arkhe_federation_proto::OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report, &gateway_key);
 
