@@ -167,6 +167,29 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         }
     }
 
+    /// Finaliza de forma cercada (*fenced*) um job no [`BrokerDispatchStore`].
+    ///
+    /// Comportamento *fail-closed* alinhado a [`BrokerDispatchStore::mark_running`]:
+    /// se `store.finish` retornar `Ok(false)`, o *lease* ou *fencing token*
+    /// (`owner_token`/`fence`) foi perdido ou sobrescrito, retornando `Err(...)`
+    /// para impedir que [`Self::process_one`] reporte `Ok(ProcessOutcome::...)`
+    /// para uma transição não confirmada.
+    pub async fn finish_fenced(
+        &self,
+        job: &LeasedBrokerJob,
+        outcome: BrokerJobOutcome,
+        stage: &'static str,
+    ) -> Result<(), String> {
+        if !self.store.finish(job, outcome).await? {
+            let op_hex = job.operation_id.to_hex();
+            return Err(format!(
+                "FAIL_CLOSED: fenced transition finish rejected at stage `{stage}` for operation {op_hex} (fence={}, lease/fencing lost)",
+                job.fence
+            ));
+        }
+        Ok(())
+    }
+
     /// Claim and process at most one fenced dispatch job.
     pub async fn process_one(&self, now: i64) -> Result<ProcessOutcome, String> {
         // 1. Fail-closed global kill-switch check before claiming.
