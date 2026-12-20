@@ -122,15 +122,24 @@ impl PeerChannelPool {
         format!("{}|{}|{}", peer.hub_id, peer.url, peer.server_domain)
     }
 
-    /// Obtém um canal mTLS para o hub par informado ou estabelece uma nova conexão.
+    /// Obtém um canal mTLS em cache para o hub par informado ou estabelece uma nova conexão.
     pub async fn get_or_connect(
         &self,
         peer: &QuarantinePeerEndpoint,
     ) -> Result<tonic::transport::Channel, String> {
-        let _ = (&self.channels, Self::peer_key(peer));
-        connect_mtls_channel(&peer.url, &peer.server_domain, &self.mtls, self.rpc_timeout)
-            .await
-            .map_err(|err| format!("peer {} mTLS connect failed: {err}", peer.hub_id))
+        let key = Self::peer_key(peer);
+        {
+            let guard = self.channels.read().await;
+            if let Some(channel) = guard.get(&key) {
+                return Ok(channel.clone());
+            }
+        }
+        let channel =
+            connect_mtls_channel(&peer.url, &peer.server_domain, &self.mtls, self.rpc_timeout)
+                .await
+                .map_err(|err| format!("peer {} mTLS connect failed: {err}", peer.hub_id))?;
+        let mut guard = self.channels.write().await;
+        Ok(guard.entry(key).or_insert(channel).clone())
     }
 
     /// Invalida o canal em cache para o hub par informado após falha de transporte ou timeout.
@@ -507,6 +516,7 @@ pub struct HeartbeatRelayer {
     daemon: SafetyDaemonClient,
     config: RelayerConfig,
     quarantine_mesh: Option<QuarantineMeshConfig>,
+    peer_channels: Option<Arc<PeerChannelPool>>,
     last_relayed_height: AtomicU64,
     quarantine_seq: AtomicU64,
     readiness: Arc<AtomicBool>,
@@ -526,6 +536,7 @@ impl HeartbeatRelayer {
             daemon,
             config,
             quarantine_mesh: None,
+            peer_channels: None,
             last_relayed_height: AtomicU64::new(0),
             quarantine_seq: AtomicU64::new(0),
             readiness: Arc::new(AtomicBool::new(true)),
@@ -536,7 +547,9 @@ impl HeartbeatRelayer {
     /// Conecta o relayer à malha `FederationQuarantineService` para propagação coletiva em rede.
     #[must_use]
     pub fn with_quarantine_mesh(mut self, mesh: QuarantineMeshConfig) -> Self {
+        let pool = Arc::new(PeerChannelPool::new(mesh.mtls.clone(), mesh.rpc_timeout));
         self.quarantine_mesh = Some(mesh);
+        self.peer_channels = Some(pool);
         self
     }
 
@@ -697,35 +710,31 @@ impl HeartbeatRelayer {
         };
         sign_quarantine_order(&mut order, &mesh.signing_key);
 
+        let pool = self
+            .peer_channels
+            .clone()
+            .unwrap_or_else(|| Arc::new(PeerChannelPool::new(mesh.mtls.clone(), mesh.rpc_timeout)));
+        let max_concurrency = mesh.max_concurrent_peers.max(1);
+        let mut in_flight: tokio::task::JoinSet<Result<QuarantineAck, String>> =
+            tokio::task::JoinSet::new();
         let mut acks = Vec::with_capacity(mesh.peers.len());
         let mut errors = Vec::new();
-        for peer in &mesh.peers {
-            match connect_mtls_channel(&peer.url, &peer.server_domain, &mesh.mtls, mesh.rpc_timeout)
-                .await
-            {
-                Ok(ch) => {
-                    let mut client = FederationQuarantineServiceClient::new(ch);
-                    let mut req = tonic::Request::new(order.clone());
-                    req.set_timeout(mesh.rpc_timeout);
-                    match client.propagate_quarantine(req).await {
-                        Ok(resp) => {
-                            let ack = resp.into_inner();
-                            match verify_quarantine_ack(&ack, &peer.verifying_key) {
-                                Ok(_) => acks.push(ack),
-                                Err(err) => errors.push(format!(
-                                    "peer {} invalid QuarantineAck: {err}",
-                                    peer.hub_id
-                                )),
-                            }
-                        }
-                        Err(status) => errors.push(format!(
-                            "peer {} propagate_quarantine failed: {status}",
-                            peer.hub_id
-                        )),
-                    }
+
+        for peer in mesh.peers.iter().cloned() {
+            if in_flight.len() >= max_concurrency {
+                if let Some(joined) = in_flight.join_next().await {
+                    Self::collect_peer_quarantine_result(joined, &mut acks, &mut errors);
                 }
-                Err(err) => errors.push(format!("peer {} mTLS connect failed: {err}", peer.hub_id)),
             }
+            let pool = Arc::clone(&pool);
+            let order = order.clone();
+            let rpc_timeout = mesh.rpc_timeout;
+            in_flight.spawn(async move {
+                Self::propagate_quarantine_to_peer(pool, peer, order, rpc_timeout).await
+            });
+        }
+        while let Some(joined) = in_flight.join_next().await {
+            Self::collect_peer_quarantine_result(joined, &mut acks, &mut errors);
         }
         if !errors.is_empty() && acks.is_empty() {
             let joined = errors.join("; ");
@@ -759,6 +768,73 @@ impl HeartbeatRelayer {
             );
         }
         Ok(acks)
+    }
+
+    fn is_transport_error(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::Unknown
+                | tonic::Code::Cancelled
+                | tonic::Code::Internal
+                | tonic::Code::Aborted
+        )
+    }
+
+    async fn propagate_quarantine_to_peer(
+        pool: Arc<PeerChannelPool>,
+        peer: QuarantinePeerEndpoint,
+        order: NetworkQuarantineOrder,
+        rpc_timeout: Duration,
+    ) -> Result<QuarantineAck, String> {
+        let rpc_result = tokio::time::timeout(rpc_timeout, async {
+            let ch = pool.get_or_connect(&peer).await?;
+            let mut client = FederationQuarantineServiceClient::new(ch);
+            let mut req = tonic::Request::new(order);
+            req.set_timeout(rpc_timeout);
+            match client.propagate_quarantine(req).await {
+                Ok(resp) => Ok(resp.into_inner()),
+                Err(status) => {
+                    if Self::is_transport_error(&status) {
+                        pool.invalidate(&peer).await;
+                    }
+                    Err(format!(
+                        "peer {} propagate_quarantine failed: {status}",
+                        peer.hub_id
+                    ))
+                }
+            }
+        })
+        .await;
+
+        let ack = match rpc_result {
+            Ok(Ok(ack)) => ack,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                pool.invalidate(&peer).await;
+                return Err(format!(
+                    "peer {} propagate_quarantine timed out after {:?}",
+                    peer.hub_id, rpc_timeout
+                ));
+            }
+        };
+
+        verify_quarantine_ack(&ack, &peer.verifying_key)
+            .map_err(|err| format!("peer {} invalid QuarantineAck: {err}", peer.hub_id))?;
+        Ok(ack)
+    }
+
+    fn collect_peer_quarantine_result(
+        joined: Result<Result<QuarantineAck, String>, tokio::task::JoinError>,
+        acks: &mut Vec<QuarantineAck>,
+        errors: &mut Vec<String>,
+    ) {
+        match joined {
+            Ok(Ok(ack)) => acks.push(ack),
+            Ok(Err(err)) => errors.push(err),
+            Err(join_err) => errors.push(format!("peer task join failed: {join_err}")),
+        }
     }
 
     /// Registra falha de IPC ao despachar `trigger_e_stop`, incrementa os contadores
