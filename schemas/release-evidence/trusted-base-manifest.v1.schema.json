@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/trusted-base-manifest.v1.schema.json",
+  "title": "Arkhe Release Gate Trusted Base Manifest (v1)",
+  "description": "Contrato explícito da base confiável (TCB) e classificação epistêmica τ para bundles de release M1/Gate 0 e M4/Gate 1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "gate_id",
+    "source_hash",
+    "binary_hash",
+    "proof_hash",
+    "compiler_version",
+    "trusted_keys",
+    "tau_classification"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-trusted-base-manifest/v1"
+    },
+    "gate_id": {
+      "type": "string",
+      "enum": [
+        "M1/Gate 0",
+        "M4/Gate 1"
+      ]
+    },
+    "source_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "binary_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "proof_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "compiler_version": {
+      "type": "string",
+      "minLength": 3
+    },
+    "trusted_keys": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key_id",
+          "algorithm",
+          "public_key_sha256"
+        ],
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "minLength": 3
+          },
+          "algorithm": {
+            "type": "string",
+            "enum": [
+              "ed25519",
+              "cosign-oidc-ecdsa-p256",
+              "ml-dsa-65",
+              "slh-dsa"
+            ]
+          },
+          "public_key_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "tau_classification": {
+      "type": "string",
+      "enum": [
+        "CONFIRMADO",
+        "DERIVADO",
+        "REPORTADO",
+        "HIPÓTESE",
+        "NÃO ENCONTRADO"
+      ]
+    },
+    "axioms_manifest_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

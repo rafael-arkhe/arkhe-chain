@@ -92,6 +92,11 @@ pub use arkhe_safety_core::{
     WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 
+pub use arkhe_safety_protocol::{
+    checked_elapsed_ms, checked_elapsed_ns, MonotonicTimestampNs, ProtocolError,
+    SafetyWatchdogLevel,
+};
+
 /// Hardware E-stop / actuator power-cut sink invoked on watchdog escalations
 /// and E-stop signals so hardware and safety-plane vetoes cannot be overridden (CG-2, CG-5).
 pub trait HardwareStopSink: Send + Sync {
@@ -204,20 +209,39 @@ impl HardwareStopSink for FileHardwareStopSink {
 }
 
 /// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
+///
+/// # Exemplo (`compile_fail`)
+///
+/// Passar `std::time::SystemTime` como timestamp de janela do watchdog falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_gate::{
+///     FileHardwareStopSink, MonotonicTimestampNs, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt,
+/// };
+/// use std::path::PathBuf;
+/// use std::time::SystemTime;
+///
+/// let mut plane = SafetyPlane::new(SafetyLimits::default());
+/// let sink = FileHardwareStopSink::new(PathBuf::from("/tmp/estop.signal"));
+/// let last_heartbeat = MonotonicTimestampNs::from_millis(100);
+/// let _ = plane.tick_watchdog_with_sink(last_heartbeat, SystemTime::now(), &sink);
+/// ```
 pub trait SafetyPlaneSinkExt {
     #[must_use]
     fn is_estop_engaged(&self) -> bool;
     fn trigger_estop(&mut self);
     fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
-        elapsed_since_heartbeat_ms: u64,
+        last_heartbeat: MonotonicTimestampNs,
+        now: MonotonicTimestampNs,
         sink: &S,
     ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>);
     #[must_use]
     fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
-        elapsed_since_heartbeat_ms: u64,
+        last_heartbeat: MonotonicTimestampNs,
+        now: MonotonicTimestampNs,
         sink: &S,
     ) -> SafetyDecision;
 }
@@ -233,24 +257,46 @@ impl SafetyPlaneSinkExt for SafetyPlane {
 
     fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
-        elapsed_since_heartbeat_ms: u64,
+        last_heartbeat: MonotonicTimestampNs,
+        now: MonotonicTimestampNs,
         sink: &S,
     ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>) {
         let prev = self.stage();
-        let next = self.tick_watchdog(elapsed_since_heartbeat_ms);
-        if next != prev && next != WatchdogStage::Nominal {
-            let res = sink.trigger_estop(next, "watchdog_escalation");
-            return (prev, next, res);
+        match checked_elapsed_ms(last_heartbeat, now) {
+            Ok(elapsed_since_heartbeat_ms) => {
+                let next = self.tick_watchdog(elapsed_since_heartbeat_ms);
+                if next != prev && next != WatchdogStage::Nominal {
+                    let res = sink.trigger_estop(next, "watchdog_escalation");
+                    return (prev, next, res);
+                }
+                (prev, next, Ok(()))
+            }
+            Err(_) => {
+                self.trip_hardware_estop();
+                let next = self.tick_watchdog(WATCHDOG_DE_ENERGIZED_MS);
+                let res = sink.trigger_estop(next, "monotonic_clock_fault");
+                (prev, next, res)
+            }
         }
-        (prev, next, Ok(()))
     }
 
     fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
-        elapsed_since_heartbeat_ms: u64,
+        last_heartbeat: MonotonicTimestampNs,
+        now: MonotonicTimestampNs,
         sink: &S,
     ) -> SafetyDecision {
+        let Ok(elapsed_since_heartbeat_ms) = checked_elapsed_ms(last_heartbeat, now) else {
+            self.trip_hardware_estop();
+            let next = self.tick_watchdog(WATCHDOG_DE_ENERGIZED_MS);
+            let _ = sink.trigger_estop(next, "monotonic_clock_fault");
+            return SafetyDecision::Rejected {
+                code: REJECTED_HARDWARE_ESTOP,
+                reason: SafetyRejection::HardwareEStopActive,
+            };
+        };
+
         match cmd {
             SafetyCommand::Actuate { .. } if self.is_estop_engaged() || sink.is_estop_active() => {
                 self.trip_hardware_estop();

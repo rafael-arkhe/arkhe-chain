@@ -3,8 +3,12 @@ name = "arkhe-probes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Checks that the skeleton still holds effects and does not resume."
+description = "Sondas pós-efeito determinísticas para verificação real de alvos externos na barreira barrier -> world."
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
 arkhe-state = { path = "../../state/arkhe-state" }
+blake3.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

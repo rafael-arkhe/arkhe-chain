@@ -166,3 +166,76 @@ async fn attestation_daemon_binary_exits_zero_on_sigterm_and_cleans_socket() {
         "daemon must remove its Unix socket file on SIGTERM exit"
     );
 }
+
+#[tokio::test]
+async fn attestation_daemon_exposes_loopback_metrics_with_rpc_samples_and_ndjson_logs() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("daemon-metrics.sqlite");
+    let key_path = tmp.path().join("daemon-metrics.key");
+    let socket_path = tmp.path().join("daemon-metrics.sock");
+
+    // Reserva porta livre em loopback para passar em --metrics-bind.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_arkhe-attestation-daemon"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--key-path")
+        .arg(&key_path)
+        .arg("--metrics-bind")
+        .arg(metrics_addr.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn arkhe-attestation-daemon");
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(resp) = send_ipc_command(&socket_path, &AttestationIpcCommand::Health).await {
+            if resp.ok {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "daemon did not become ready in time");
+
+    let mut stream = TcpStream::connect(metrics_addr).expect("connect to loopback /metrics");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut metrics_resp = String::new();
+    stream.read_to_string(&mut metrics_resp).unwrap();
+    assert!(
+        metrics_resp.starts_with("HTTP/1.1 200 OK"),
+        "esperado HTTP 200 em /metrics, obtido: {metrics_resp}"
+    );
+    assert!(metrics_resp.contains("rpc_requests_total"));
+    assert!(metrics_resp.contains("rpc_server_duration_seconds_bucket"));
+    assert!(metrics_resp.contains("service=\"arkhe-attestation-daemon\""));
+    assert!(metrics_resp.contains("rpc_method=\"health\""));
+
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").arg("-TERM").arg(&pid).status();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .expect("wait_with_output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_json = stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .expect("ao menos uma linha NDJSON em stdout");
+    let parsed: serde_json::Value =
+        serde_json::from_str(first_json).expect("stdout deve emitir NDJSON válido");
+    assert_eq!(parsed["service"], "arkhe-attestation-daemon");
+}
