@@ -69,6 +69,9 @@ DEFAULT_F2_PREREG_METRICS: tuple[str, ...] = (
     "paired_p_value",
     "recovery_rate",
     "retention_score",
+    "rule_inversion_min_post_rate",
+    "rule_inversion_probes_evaluated",
+    "rule_inversion_worst_drop",
     "transfer_ratio",
     "within_budget",
 )
