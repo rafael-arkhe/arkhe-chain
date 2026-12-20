@@ -53,11 +53,13 @@ async function waitForHealth(healthUrl, child, label) {
   throw new Error(`Timed out waiting for ${label} at ${healthUrl}`);
 }
 
+const skipGovtech = process.env.ARKHE_E2E_SKIP_GOVTECH === '1';
+
 if (!existsSync(join(cwd, '.next', 'BUILD_ID'))) {
   execFileSync(process.execPath, ['scripts/build.mjs'], { cwd, env, stdio: 'inherit' });
 }
 
-if (!existsSync(join(govtechDir, '.next', 'BUILD_ID'))) {
+if (!skipGovtech && !existsSync(join(govtechDir, '.next', 'BUILD_ID'))) {
   execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: govtechDir, env, stdio: 'inherit' });
 }
 
@@ -88,26 +90,28 @@ function cleanup(signal) {
 process.on('SIGINT', () => { cleanup('SIGINT'); process.exit(0); });
 process.on('SIGTERM', () => { cleanup('SIGTERM'); process.exit(0); });
 
-const govtechChild = spawn(
-  process.execPath,
-  [resolveNextBin(govtechDir), 'start', '--hostname', '127.0.0.1', '--port', String(govtechPort)],
-  { cwd: govtechDir, env, stdio: 'inherit' },
-);
-children.push(govtechChild);
+if (!skipGovtech) {
+  const govtechChild = spawn(
+    process.execPath,
+    [resolveNextBin(govtechDir), 'start', '--hostname', '127.0.0.1', '--port', String(govtechPort)],
+    { cwd: govtechDir, env, stdio: 'inherit' },
+  );
+  children.push(govtechChild);
 
-govtechChild.on('exit', (code) => {
-  if (!cleaned) {
+  govtechChild.on('exit', (code) => {
+    if (!cleaned) {
+      cleanup();
+      process.exit(code ?? 1);
+    }
+  });
+
+  try {
+    await waitForHealth(`${govtechOrigin}/api/health`, govtechChild, 'arkhe-govtech');
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     cleanup();
-    process.exit(code ?? 1);
+    process.exit(1);
   }
-});
-
-try {
-  await waitForHealth(`${govtechOrigin}/api/health`, govtechChild, 'arkhe-govtech');
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  cleanup();
-  process.exit(1);
 }
 
 const intraChild = spawn(
