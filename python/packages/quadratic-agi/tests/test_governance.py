@@ -51,6 +51,11 @@ def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code:
     return str(base_dir)
 
 
+def _enable_test_subprocess_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Habilita explicitamente o worker legado em subprocesso apenas neste teste."""
+    monkeypatch.setenv("ARKHE_ALLOW_TEST_SUBPROCESS_WORKER", "1")
+
+
 def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Substitui `verify_rsi_evidence` para isolar a lógica da ponte cognitiva."""
     monkeypatch.setattr(
@@ -136,7 +141,11 @@ def test_deterministic_fallback_emits_nan_prediction_error() -> None:
     assert decision.fallback_used is True
 
 
-def test_query_cognition_fails_closed_on_worker_outages(tmp_path: Path) -> None:
+def test_query_cognition_fails_closed_on_worker_outages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
+
     # Diretório ausente
     missing_client = CognitionBridgeClient(
         CognitionBridgeConfig(
@@ -144,7 +153,7 @@ def test_query_cognition_fails_closed_on_worker_outages(tmp_path: Path) -> None:
             runtime_dir=str(tmp_path / "inexistente"),
         )
     )
-    with pytest.raises(GovernanceError):
+    with pytest.raises(GovernanceError, match="não configurado para ponte cognitiva IPC"):
         missing_client.query_cognition({"cpu_usage": 20.0})
 
     # Código de saída diferente de zero
@@ -156,7 +165,7 @@ def test_query_cognition_fails_closed_on_worker_outages(tmp_path: Path) -> None:
             runtime_dir=err_dir,
         )
     )
-    with pytest.raises(GovernanceError):
+    with pytest.raises(GovernanceError, match="bridge_worker retornou código 2"):
         nonzero_client.query_cognition({"cpu_usage": 20.0})
 
     # JSON inválido
@@ -168,13 +177,14 @@ def test_query_cognition_fails_closed_on_worker_outages(tmp_path: Path) -> None:
             runtime_dir=bad_json_dir,
         )
     )
-    with pytest.raises(GovernanceError):
+    with pytest.raises(GovernanceError, match="Resposta IPC inválida do bridge_worker"):
         bad_json_client.query_cognition({"cpu_usage": 20.0})
 
 
 def test_verify_and_gate_fails_closed_and_rolls_back_on_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -184,7 +194,7 @@ def test_verify_and_gate_fails_closed_and_rolls_back_on_outage(
             runtime_dir=str(tmp_path / "nao-existe"),
         )
     )
-    with pytest.raises(GovernanceLeaseError):
+    with pytest.raises(GovernanceLeaseError, match="não configurado para ponte cognitiva IPC"):
         client.verify_and_gate(
             checkpoint_digest="b" * 64,
             profile=MetacognitiveProfile(),
@@ -201,6 +211,7 @@ def test_verify_and_gate_blocks_fallback_outage_even_when_opted_in(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Mesmo com fallback habilitado, prediction_error=NaN continua bloqueado no portão."""
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -227,6 +238,7 @@ def test_verify_and_gate_blocks_fallback_outage_even_when_opted_in(
 def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -274,6 +286,7 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
 def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, blocked_action: str
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -431,6 +444,7 @@ def test_verify_and_gate_rejects_empty_and_invalid_constraint_outcomes_and_rolls
 def test_verify_and_gate_allows_nominal_worker_verdict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -481,6 +495,7 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
 def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 
@@ -524,6 +539,7 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
 def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    _enable_test_subprocess_worker(monkeypatch)
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
 

@@ -94,7 +94,9 @@ contract ActionGateCostAccountingTest is Test {
         view
         returns (bytes memory sig)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -133,8 +135,16 @@ contract ActionGateCostAccountingTest is Test {
 
         vm.recordLogs();
         uint256 outerGasBefore = gasleft();
-        ActionGate.GateResult memory resLight =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sigLight, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resLight = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigLight,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         uint256 outerGasAfter = gasleft();
         uint256 outerGasDelta = outerGasBefore - outerGasAfter;
 
@@ -174,7 +184,14 @@ contract ActionGateCostAccountingTest is Test {
 
         vm.recordLogs();
         ActionGate.GateResult memory resHeavy = gate.executeAction(
-            heavyProposal, MODEL_ID_HEAVY, 2, PROMPT, sigHeavy, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            heavyProposal,
+            MODEL_ID_HEAVY,
+            2,
+            PROMPT,
+            sigHeavy,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertTrue(resHeavy.approved);
@@ -203,6 +220,7 @@ contract ActionGateCostAccountingTest is Test {
         req.prompt = PROMPT;
         req.pubkey = pubkey;
         req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
 
         bytes32 digest = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
@@ -266,7 +284,14 @@ contract ActionGateCostAccountingTest is Test {
         vm.recordLogs();
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, invalidSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            invalidSig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertFalse(res.approved);

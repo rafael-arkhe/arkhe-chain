@@ -59,7 +59,9 @@ contract DeployLocalSeamTest is Test {
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory) {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -262,8 +264,16 @@ contract DeployLocalSeamTest is Test {
         // Sem registro do AuthorityToken L9, o Seam S7 real falha fechado em G_FAIL (nunca REJECTED_SEAM_S7_MISSING).
         // Ao final do teste (rejeição + aprovação), chat() deve ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        ActionGate.GateResult memory resUnreg =
-            gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resUnreg = gate.executeAction(
+            PROPOSAL_OK,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            anvilPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assertFalse(resUnreg.approved, "sem AuthorityToken L9 o ActionGate deve rejeitar em fail-closed");
         assertEq(
             resUnreg.reasonCode,
@@ -272,7 +282,8 @@ contract DeployLocalSeamTest is Test {
         );
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL, "estado terminal deve ser G_FAIL sem S7");
 
-        bytes32 messageHash = gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT);
+        bytes32 messageHash =
+            gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
         vm.prank(anvilDeployer);
         bytes32 authorityDigest = seamS7.registerAuthorityToken(
@@ -287,8 +298,16 @@ contract DeployLocalSeamTest is Test {
             })
         );
 
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_OK,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            anvilPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
 
         assertTrue(res.approved, "ActionGate deve aprovar acao assinada apos DeployLocal");
         assertEq(res.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
@@ -363,7 +382,14 @@ contract DeployLocalSeamTest is Test {
         bytes memory actionSig = _signAction(PROPOSAL_VETOED, modelId, 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_VETOED, modelId, 1, PROMPT, actionSig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_VETOED,
+            modelId,
+            1,
+            PROMPT,
+            actionSig,
+            anvilPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertFalse(res.approved, "ActionGate deve bloquear proposta com veto assinado");

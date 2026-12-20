@@ -129,7 +129,8 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
     }
 
     function _signV1(bytes32 proposalHash, uint256 nonce) internal view returns (bytes memory sig) {
-        bytes32 digest = gate.computeMessageHash(proposalHash, MODEL_ID, nonce, PROMPT);
+        bytes32 digest =
+            gate.computeMessageHash(proposalHash, MODEL_ID, nonce, PROMPT, safetyPlane.currentPolicyEpoch().epochId);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -146,6 +147,7 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         req.pubkey = abi.encodePacked(signer);
         req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
         req.actionScope = actionScope;
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         bytes32 digest = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         req.signature = abi.encodePacked(r, s, v);
@@ -190,13 +192,21 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             PROMPT,
             _signV1(PROPOSAL_UNREGISTERED, 1),
             pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertTrue(r1.approved);
         assertEq(r1.reasonCode, ReasonCodes.APPROVED);
 
         ActionGate.GateResult memory rHeldBefore = gate.executeAction(
-            PROPOSAL_HELD, MODEL_ID, 2, PROMPT, _signV1(PROPOSAL_HELD, 2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HELD,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _signV1(PROPOSAL_HELD, 2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(rHeldBefore.approved);
         assertEq(rHeldBefore.reasonCode, ReasonCodes.SAFETY_HOLD);
@@ -208,7 +218,8 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             PROMPT,
             _signV1(PROPOSAL_VETOED, 2),
             pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(rVetoBefore.approved);
         assertEq(rVetoBefore.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -252,7 +263,14 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         assertTrue(safetyPlane.hasPermanentSafetyVeto(PROPOSAL_VETOED));
 
         ActionGate.GateResult memory rHeldAfter = gate.executeAction(
-            PROPOSAL_HELD, MODEL_ID, 2, PROMPT, _signV1(PROPOSAL_HELD, 2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HELD,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _signV1(PROPOSAL_HELD, 2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(rHeldAfter.approved);
         assertEq(rHeldAfter.reasonCode, ReasonCodes.SAFETY_HOLD);
@@ -264,7 +282,8 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             PROMPT,
             _signV1(PROPOSAL_VETOED, 2),
             pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(rVetoAfter.approved);
         assertEq(rVetoAfter.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -288,7 +307,8 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             PROMPT,
             _signV1(PROPOSAL_UNREGISTERED, 2),
             pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(rNoScope.approved);
         assertEq(rNoScope.reasonCode, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);

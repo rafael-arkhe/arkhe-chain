@@ -120,7 +120,9 @@ contract ChatEvmForkTest is Test {
         ActionGate gate = new ActionGate(safetyPlane, verifier, modelRegistry, gateVersion, policyId);
         safetyPlane.setAuthorizedGate(address(gate));
 
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
 
         vm.recordLogs();
@@ -131,7 +133,8 @@ contract ChatEvmForkTest is Test {
             prompt,
             abi.encodePacked(r, s, v),
             abi.encodePacked(proposer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertTrue(res.approved, "ActionGate deve aprovar acao valida no fork pinado");

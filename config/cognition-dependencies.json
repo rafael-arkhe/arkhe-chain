@@ -108,7 +108,7 @@
     "version": "0.1.0"
   },
   "arkhe-agi-lean-bridge": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c#b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=87a797ab8e59ee154ad3166c1c81bb6ead721e76#87a797ab8e59ee154ad3166c1c81bb6ead721e76",
     "version": "0.1.0"
   },
   "arkhe-cognition-bridge": {
@@ -155,10 +155,16 @@
     "source": null,
     "version": "0.1.0"
   },
-  "arkhe-pqc-core": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
-    "version": "0.1.0"
-  },
+  "arkhe-pqc-core": [
+    {
+      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
+      "version": "0.1.0"
+    },
+    {
+      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192",
+      "version": "0.2.0"
+    }
+  ],
   "arkhe-rag": {
     "manifest": "cognition/arkhe-rag/Cargo.toml",
     "source": null,
@@ -793,6 +799,10 @@
   "fips204": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.4.6"
+  },
+  "fips205": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.4.1"
   },
   "flagset": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1726,7 +1736,7 @@
   },
   "risc0-circuit-keccak": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "4.1.0"
+    "version": "4.2.0"
   },
   "risc0-circuit-keccak-sys": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1734,7 +1744,7 @@
   },
   "risc0-circuit-recursion": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "4.1.0"
+    "version": "4.2.0"
   },
   "risc0-circuit-recursion-control-zkrs": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1750,7 +1760,7 @@
   },
   "risc0-circuit-rv32im": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "4.1.0"
+    "version": "4.2.0"
   },
   "risc0-circuit-rv32im-sys": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1762,7 +1772,7 @@
   },
   "risc0-groth16": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "3.0.6"
+    "version": "3.0.7"
   },
   "risc0-sys": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1778,7 +1788,7 @@
   },
   "risc0-zkvm": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "3.1.0"
+    "version": "3.2.0"
   },
   "risc0-zkvm-platform": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
