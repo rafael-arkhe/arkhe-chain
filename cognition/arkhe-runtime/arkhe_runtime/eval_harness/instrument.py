@@ -20,6 +20,9 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateProposal,
     CognitiveCandidatePipeline,
     FrozenBaseline,
+    IsolatedEvaluableContext,
+    LiveContextShiftScenario,
+    LiveShiftParityResult,
     RoleSeparationRoster,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
@@ -668,6 +671,12 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
+        require_live_context_shift: bool = False,
+        live_shift_evaluator: (
+            Callable[[IsolatedEvaluableContext, LiveContextShiftScenario], LiveShiftParityResult]
+            | None
+        ) = None,
         prereg_contract: CognitivePreregContract | None = None,
     ) -> CandidateCycleResult:
         """Executa o ciclo F3 de candidatos cognitivos sobre F1/F2 em modo fail-closed."""
@@ -683,6 +692,8 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            live_shift_scenarios=live_shift_scenarios,
+            require_live_context_shift=require_live_context_shift,
             prereg_contract=prereg_contract,
         )
         return pipeline.run_bounded_cycle(
@@ -691,6 +702,7 @@ class EvaluatorInstrument:
             expires_at=expires_at,
             now_fn=now_fn,
             max_attempts=max_attempts,
+            live_shift_evaluator=live_shift_evaluator,
         )
 
     def evaluate_viability_observatory(
