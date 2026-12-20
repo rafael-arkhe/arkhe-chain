@@ -15,6 +15,68 @@ use std::fmt;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// Tipo canônico de envelope para manifesto de pré-registro de experimento/avaliação.
+pub const KIND_PREREG_MANIFEST: &str = "prereg-manifest";
+
+/// Tipo canônico de envelope para resultado de avaliação vinculado a um pré-registro.
+pub const KIND_EVAL_RESULT: &str = "eval-result";
+
+/// Contrato tipado para admissão de manifesto de pré-registro (`KIND_PREREG_MANIFEST`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreregManifestReceipt {
+    pub subject: Digest32,
+    pub payload_digest: Digest32,
+    pub policy_digest: Option<Digest32>,
+    pub causal_parents: Vec<Digest32>,
+}
+
+impl PreregManifestReceipt {
+    /// Constrói o `EvidenceEnvelope` canônico de pré-registro (`KIND_PREREG_MANIFEST`).
+    pub fn into_envelope(self) -> EvidenceEnvelope {
+        WormGraph::build_canonical_envelope(
+            KIND_PREREG_MANIFEST,
+            self.subject,
+            self.payload_digest,
+            self.policy_digest,
+            self.causal_parents,
+        )
+    }
+}
+
+/// Contrato tipado para admissão de resultado de avaliação (`KIND_EVAL_RESULT`).
+///
+/// Exige estruturalmente o `prereg_manifest_hash` do manifesto de pré-registro ancestral,
+/// impedindo a construção de um recibo de avaliação desvinculado de pré-registro.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalResultReceipt {
+    pub prereg_manifest_hash: Digest32,
+    pub subject: Digest32,
+    pub payload_digest: Digest32,
+    pub policy_digest: Option<Digest32>,
+    pub additional_causal_parents: Vec<Digest32>,
+}
+
+impl EvalResultReceipt {
+    /// Constrói o `EvidenceEnvelope` canônico de resultado de avaliação (`KIND_EVAL_RESULT`),
+    /// garantindo `prereg_manifest_hash` nos `causal_parents` sem duplicação.
+    pub fn into_envelope(self) -> EvidenceEnvelope {
+        let mut causal_parents = Vec::with_capacity(1 + self.additional_causal_parents.len());
+        causal_parents.push(self.prereg_manifest_hash);
+        for parent in self.additional_causal_parents {
+            if parent != self.prereg_manifest_hash {
+                causal_parents.push(parent);
+            }
+        }
+        WormGraph::build_canonical_envelope(
+            KIND_EVAL_RESULT,
+            self.subject,
+            self.payload_digest,
+            self.policy_digest,
+            causal_parents,
+        )
+    }
+}
+
 /// Critérios de filtro para consulta de recibos episódicos ancorados.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodicReceiptQuery {
@@ -55,6 +117,9 @@ pub struct EpisodicReceiptMetadata {
     pub anchor_state: Option<String>,
     pub action: Option<String>,
     pub outcome: Option<String>,
+    /// Hash do manifesto de pré-registro (`KIND_PREREG_MANIFEST`) associado a avaliações (`KIND_EVAL_RESULT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prereg_manifest_hash: Option<Digest32>,
 }
 
 /// Vínculo de ancoragem on-chain associado a um checkpoint MMR.
@@ -79,6 +144,8 @@ pub struct AnchoredReceiptRecord {
     pub anchor_state: Option<String>,
     pub action: Option<String>,
     pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prereg_manifest_hash: Option<String>,
     pub causal_parents: Vec<String>,
     pub mmr_leaf_count: Option<u64>,
     pub mmr_root: Option<String>,
@@ -861,6 +928,37 @@ impl EpisodicReceiptIndex {
         self.window.read().await.stats()
     }
 
+    async fn validate_eval_result_metadata(
+        &self,
+        evidence: &EvidenceEnvelope,
+        metadata: &EpisodicReceiptMetadata,
+    ) -> Result<(), String> {
+        if evidence.kind != KIND_EVAL_RESULT {
+            return Ok(());
+        }
+        let prereg_hash = metadata.prereg_manifest_hash.ok_or_else(|| {
+            format!(
+                "metadados de `{KIND_EVAL_RESULT}` exigem `prereg_manifest_hash` vinculado a um ancestral `{KIND_PREREG_MANIFEST}`"
+            )
+        })?;
+        if prereg_hash == Digest32::ZERO {
+            return Err(format!(
+                "`prereg_manifest_hash` de `{KIND_EVAL_RESULT}` não pode ser nulo"
+            ));
+        }
+        if !self
+            .graph
+            .has_prereg_manifest_ancestor(&evidence.causal_parents, prereg_hash)
+            .await
+        {
+            return Err(format!(
+                "`prereg_manifest_hash` ({}) não corresponde a um ancestral `{KIND_PREREG_MANIFEST}` admitido no WormGraph para `{KIND_EVAL_RESULT}`",
+                prereg_hash.to_hex()
+            ));
+        }
+        Ok(())
+    }
+
     /// Admite no `WormGraph` um nó de pré-registro assinado (Ed25519) e registra seu manifesto
     /// verificado para validação posterior de `EpisodicEvalRecord`.
     pub async fn append_signed_prereg_manifest(
@@ -956,10 +1054,14 @@ impl EpisodicReceiptIndex {
             .append_verified(envelope)
             .await
             .map_err(EpisodicPreregError::StorageError)?;
+        let mut metadata = record.metadata;
+        if metadata.prereg_manifest_hash.is_none() {
+            metadata.prereg_manifest_hash = Some(prereg_hash);
+        }
         self.window
             .write()
             .await
-            .insert(record_hash, record.metadata, causal_parents)
+            .insert(record_hash, metadata, causal_parents)
             .map_err(EpisodicPreregError::StorageError)?;
         Ok(record_hash)
     }
@@ -976,7 +1078,9 @@ impl EpisodicReceiptIndex {
         let Some(env) = self.graph.get(record_hash).await? else {
             return Err("cannot index metadata for unknown record_hash".into());
         };
-        if is_eval_result_kind(&env.kind) {
+        if env.kind == KIND_EVAL_RESULT {
+            self.validate_eval_result_metadata(&env, &metadata).await?;
+        } else if is_eval_result_kind(&env.kind) {
             return Err(
                 EpisodicPreregError::EvalResultRequiresPreregRecord { kind: env.kind }.to_string(),
             );
@@ -990,14 +1094,19 @@ impl EpisodicReceiptIndex {
 
     /// Admite um envelope no `WormGraph` e indexa seus metadados episódicos na janela limitada.
     ///
-    /// Rejeita em modo fail-closed envelopes de resultado de avaliação, que exigem
+    /// Para envelopes `KIND_EVAL_RESULT`, exige fail-closed que `metadata.prereg_manifest_hash`
+    /// esteja preenchido e corresponda a um nó ancestral `KIND_PREREG_MANIFEST` já admitido.
+    /// Para os demais envelopes de resultado de avaliação (`EVAL_RESULT_KIND`), exige
     /// `append_eval_result` com `EpisodicEvalRecord` e `prereg_manifest_hash` ancestral válido.
     pub async fn append_and_index(
         &self,
         evidence: EvidenceEnvelope,
         metadata: EpisodicReceiptMetadata,
     ) -> Result<Digest32, String> {
-        if is_eval_result_kind(&evidence.kind) {
+        if evidence.kind == KIND_EVAL_RESULT {
+            self.validate_eval_result_metadata(&evidence, &metadata)
+                .await?;
+        } else if is_eval_result_kind(&evidence.kind) {
             return Err(EpisodicPreregError::EvalResultRequiresPreregRecord {
                 kind: evidence.kind,
             }
@@ -1010,6 +1119,36 @@ impl EpisodicReceiptIndex {
             .await
             .insert(id, metadata, causal_parents)?;
         Ok(id)
+    }
+
+    /// Admite um manifesto de pré-registro (`KIND_PREREG_MANIFEST`) tipado e indexa seus metadados.
+    pub async fn append_prereg_manifest(
+        &self,
+        manifest: PreregManifestReceipt,
+        metadata: EpisodicReceiptMetadata,
+    ) -> Result<Digest32, String> {
+        self.append_and_index(manifest.into_envelope(), metadata)
+            .await
+    }
+
+    /// Admite um resultado de avaliação (`KIND_EVAL_RESULT`) tipado com `prereg_manifest_hash`
+    /// obrigatório e indexa seus metadados episódicos.
+    pub async fn append_eval_result_receipt(
+        &self,
+        eval: EvalResultReceipt,
+        mut metadata: EpisodicReceiptMetadata,
+    ) -> Result<Digest32, String> {
+        if let Some(existing_hash) = metadata.prereg_manifest_hash {
+            if existing_hash != eval.prereg_manifest_hash {
+                return Err(format!(
+                    "`metadata.prereg_manifest_hash` ({}) diverge de `EvalResultReceipt::prereg_manifest_hash` ({})",
+                    existing_hash.to_hex(),
+                    eval.prereg_manifest_hash.to_hex()
+                ));
+            }
+        }
+        metadata.prereg_manifest_hash = Some(eval.prereg_manifest_hash);
+        self.append_and_index(eval.into_envelope(), metadata).await
     }
 
     /// Retorna os metadados episódicos associados a `record_hash`, se ainda estiverem na janela.
@@ -1106,6 +1245,7 @@ impl PaginatedEpisodicReceiptReader for EpisodicReceiptIndex {
                 anchor_state: candidate.metadata.anchor_state,
                 action: candidate.metadata.action,
                 outcome: candidate.metadata.outcome,
+                prereg_manifest_hash: candidate.metadata.prereg_manifest_hash.map(|d| d.to_hex()),
                 causal_parents: env.causal_parents.iter().map(Digest32::to_hex).collect(),
                 mmr_leaf_count: anchor.as_ref().map(|a| a.mmr_leaf_count),
                 mmr_root: anchor.as_ref().map(|a| a.mmr_root.to_hex()),
@@ -1164,6 +1304,7 @@ mod tests {
             anchor_state: None,
             action: None,
             outcome: None,
+            prereg_manifest_hash: None,
         };
         assert!(window
             .insert(Digest32([0xAA; 32]), oversized, vec![])
@@ -1176,6 +1317,7 @@ mod tests {
                 anchor_state: Some("NOMINAL".into()),
                 action: None,
                 outcome: None,
+                prereg_manifest_hash: None,
             };
             window.insert(Digest32([idx; 32]), meta, vec![]).unwrap();
             assert!(window.len() <= cfg.max_entries);
