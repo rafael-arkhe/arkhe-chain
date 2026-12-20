@@ -175,3 +175,14 @@ test('Arkhe Enterprise onboarding and representation move focus instead of dropp
     'enterprise-representation.tsx recorded status paragraph must expose role="status" and tabIndex={-1}',
   );
 });
+
+test('Arkhe Enterprise next.config.mjs enforces XSS-Gate CSP directives and Trusted Types Report-Only', () => {
+  const nextConfig = readFileSync(join(root, 'next.config.mjs'), 'utf8');
+  assert.match(nextConfig, /script-src-attr 'none'/);
+  assert.match(nextConfig, /object-src 'none'/);
+  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.match(
+    nextConfig,
+    /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler/,
+  );
+});

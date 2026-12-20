@@ -21,6 +21,7 @@ const FIRST_PARTY_BLOCKED_KEYWORDS = new Set([
   'eval',
   'trusted-types-sink',
   'wasm-eval',
+  'self',
 ]);
 
 export function originOf(url) {
@@ -104,16 +105,23 @@ export function buildPatternKey(report) {
   return `${directive}|${blockedTarget}|${normalizedDoc}`;
 }
 
-export function classifyReport(report, selfOrigin, repeats = 1) {
+export function classifyReport(report, selfOrigin, repeats = 1, userAgent = '') {
   const sourceFile = stringField(report, 'source-file', 'sourceFile');
   const blockedUri = stringField(report, 'blocked-uri', 'blockedURL', 'blockedUri');
   const effectiveDirective = normalizeDirective(report);
+  const ua = typeof userAgent === 'string' ? userAgent : '';
 
   if (isExtensionUrl(sourceFile) || isExtensionUrl(blockedUri)) {
     return 'NOISE_EXTENSION';
   }
   if (effectiveDirective === 'require-trusted-types-for' && !blockedUri) {
     return 'NOISE_EXTENSION';
+  }
+  if (ua && /MSIE|Trident|Version\/1[0-5]\./i.test(ua)) {
+    return 'NOISE_OLD_BROWSER';
+  }
+  if (ua && /HeadlessChrome|bot|crawler|spider/i.test(ua)) {
+    return 'NOISE_CRAWLER';
   }
 
   const blockedLower = blockedUri.toLowerCase();
@@ -180,6 +188,8 @@ export function evaluatePromotionWindow(entries, options = {}) {
 
   const counts = {
     NOISE_EXTENSION: 0,
+    NOISE_OLD_BROWSER: 0,
+    NOISE_CRAWLER: 0,
     NOISE_LOW_VOLUME: 0,
     NOISE_INCOMPLETE: 0,
     LEGITIMATE_FIRST_PARTY: 0,
@@ -344,7 +354,8 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
   const blockedUri = stringField(report, 'blocked-uri', 'blockedURL', 'blockedUri');
   const blockedTarget = originOf(blockedUri) || blockedUri.toLowerCase();
   const documentUri = stringField(report, 'document-uri', 'documentURL', 'documentUri').split('?')[0];
-  const initialClassification = classifyReport(report, selfOrigin, 1);
+  const userAgent = typeof options.userAgent === 'string' ? options.userAgent : '';
+  const initialClassification = classifyReport(report, selfOrigin, 1, userAgent);
 
   db.exec('BEGIN IMMEDIATE');
   try {

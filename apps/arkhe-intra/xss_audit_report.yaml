@@ -1,5 +1,5 @@
 xss_audit:
-  commit: "044fc70c9"
+  commit: "824b65bb6"
   gate_version: "0.6"
   gate_mode: "ratchet"
   framework:
@@ -7,7 +7,7 @@ xss_audit:
     cve_2026_44581_clear: true
     react_version: "19.3.0"
     react_version_tt_ok: true
-    root_layout_dynamic: false
+    root_layout_dynamic: true
     style_src_unsafe_inline: true # accepted Next.js state, not debt
   files_scanned: 113
   sinks_mapped: 0

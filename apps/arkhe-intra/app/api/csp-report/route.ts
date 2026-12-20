@@ -26,13 +26,14 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const selfOrigin = resolveSelfOrigin(request);
+  const userAgent = request.headers.get('user-agent') || '';
   const now = Date.now();
 
   // Processamento fire-and-forget; responde 204 imediatamente.
   const ingestion = request
     .json()
     .then((raw: unknown) => {
-      ingestCspPayload(raw, selfOrigin, { now });
+      ingestCspPayload(raw, selfOrigin, { now, userAgent });
     })
     .catch(() => {
       // Payloads malformados nunca devem bloquear ou falhar o coletor.

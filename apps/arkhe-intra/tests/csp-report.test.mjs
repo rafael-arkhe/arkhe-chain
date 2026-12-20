@@ -56,6 +56,30 @@ test('classifyReport classifica extensões de navegador como NOISE_EXTENSION', (
     ),
     'NOISE_EXTENSION',
   );
+  assert.equal(
+    classifyReport(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+      },
+      SELF_ORIGIN,
+      1,
+      'Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)',
+    ),
+    'NOISE_OLD_BROWSER',
+  );
+  assert.equal(
+    classifyReport(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+      },
+      SELF_ORIGIN,
+      1,
+      'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/120.0.0.0',
+    ),
+    'NOISE_CRAWLER',
+  );
 });
 
 test('classifyReport classifica inline, eval, trusted-types-sink, wasm-eval e same-origin como LEGITIMATE_FIRST_PARTY', () => {
