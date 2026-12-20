@@ -56,6 +56,7 @@ contract ActionGate {
         uint256[2][2] b;
         uint256[2] c;
         uint256[2] publicInputs;
+        bytes32 workloadId;
         bytes teeAttestation;
     }
 
@@ -81,6 +82,7 @@ contract ActionGate {
         ActionType actionType;
         string dappName;
         bytes32 proofSchemeId;
+        bytes32 workloadId;
         bytes proofEnvelope;
         bytes32[] proofPublicInputs;
         bytes teeAttestation;
@@ -634,20 +636,22 @@ contract ActionGate {
     }
 
     /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
-    ///         vinculando `(messageHash, modelId)` no corpo escalar do esquema ativo.
-    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
-    function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
-        public
-        pure
-        returns (bytes32[] memory expectedInputs)
-    {
+    ///         vinculando `(messageHash, workloadId)` no corpo escalar do esquema ativo.
+    /// @dev `messageHash` já compromete `modelId` em `computeRequestV2MessageHash`.
+    ///      Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
+    function computeExpectedProofPublicInputs(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32, /* modelId */
+        bytes32 workloadId
+    ) public pure returns (bytes32[] memory expectedInputs) {
         uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
         if (modulus == 0) {
             revert InvalidScheme();
         }
         expectedInputs = new bytes32[](2);
         expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
-        expectedInputs[1] = bytes32(uint256(modelId) % modulus);
+        expectedInputs[1] = bytes32(uint256(workloadId) % modulus);
     }
 
     function _proofSchemeScalarModulus(bytes32 proofSchemeId) internal pure returns (uint256) {
@@ -1182,7 +1186,8 @@ contract ActionGate {
         if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
         }
-        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
+        bytes32[] memory expectedInputs =
+            computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId, req.workloadId);
         if (
             req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
                 || req.proofPublicInputs[1] != expectedInputs[1]
@@ -1195,8 +1200,9 @@ contract ActionGate {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
         proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
-        (bool teeOk, bytes32 teeReason) =
-            teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
+        (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
+            req.proofSchemeId, messageHash, proofDigest, req.workloadId, req.teeAttestation
+        );
         if (!teeOk) {
             return
                 (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason, bytes32(0));

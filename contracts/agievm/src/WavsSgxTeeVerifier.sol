@@ -224,34 +224,40 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     }
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 usando o pré-compilado nativo `sha256`:
-    ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`.
-    function computeReportDataDigest(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
-        public
-        pure
-        returns (bytes32)
-    {
+    ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest || workload_id)`.
+    function computeReportDataDigest(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        bytes32 workloadId
+    ) public pure returns (bytes32) {
         return sha256(
-            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, _canonicalSchemeTag(proofSchemeId), actionDigest, proofDigest)
+            abi.encodePacked(
+                CO_ATTESTATION_DOMAIN_V2, _canonicalSchemeTag(proofSchemeId), actionDigest, proofDigest, workloadId
+            )
         );
     }
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 diretamente a partir de uma tag textual.
-    function computeReportDataDigestByTag(string calldata schemeTag, bytes32 actionDigest, bytes32 proofDigest)
-        public
-        pure
-        returns (bytes32)
-    {
-        return sha256(abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest));
+    function computeReportDataDigestByTag(
+        string calldata schemeTag,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        bytes32 workloadId
+    ) public pure returns (bytes32) {
+        return sha256(
+            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest, workloadId)
+        );
     }
 
     /// @notice Retorna o `report_data` completo de 64 bytes (`digest[0..32] || 0x00 * 32`),
-    ///         idêntico byte-a-byte a `arkhe_tee::co_attestation::derive_co_attestation_report_data`.
-    function computeReportData(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
+    ///         vinculando explicitamente `proofSchemeId`, `actionDigest`, `proofDigest` e `workloadId`.
+    function computeReportData(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest, bytes32 workloadId)
         public
         pure
         returns (bytes memory)
     {
-        bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
         return abi.encodePacked(digest, bytes32(0));
     }
 
@@ -357,13 +363,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest,
+        bytes32 workloadId,
         bytes calldata teeAttestation
     ) external view override returns (bool valid, bytes32 reasonCode) {
         if (teeAttestation.length == 0) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
 
-        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
 
         if (_isCoAttestationPayload(teeAttestation)) {
             TeeCoAttestationPayload memory payload = abi.decode(teeAttestation, (TeeCoAttestationPayload));
