@@ -184,6 +184,8 @@ pub enum BftError {
         round: u64,
         reason: String,
     },
+    #[error("Envelope operacional BFT inválido: {0}")]
+    InvalidOperationalEnvelope(String),
 }
 
 fn map_consensus_core_error(err: ConsensusCoreError) -> BftError {
@@ -1261,6 +1263,31 @@ impl BftOperationalEnvelope {
         }
     }
 
+    /// Valida as invariantes estruturais e de segurança bizantina do envelope operacional
+    /// em relação ao [`ValidatorSet`] informado.
+    pub fn validate(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        if self.max_round_latency_ms == 0 {
+            return Err(BftError::InvalidOperationalEnvelope(
+                "max_round_latency_ms deve ser maior que zero".into(),
+            ));
+        }
+
+        let min_byzantine = validator_set
+            .byzantine_nodes()
+            .checked_mul(3)
+            .and_then(|b3| b3.checked_add(1))
+            .unwrap_or(usize::MAX);
+        let required_floor = min_byzantine.max(validator_set.quorum());
+        if self.min_active_validators < required_floor {
+            return Err(BftError::InvalidOperationalEnvelope(format!(
+                "min_active_validators ({}) não pode ser inferior ao piso seguro max(3f+1, quorum) ({required_floor})",
+                self.min_active_validators
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Avalia se o estado operacional atual viola o envelope e exige entrada
     /// determinística em [`BftRoundState::Hold`].
     pub fn check_hold(
@@ -1269,6 +1296,13 @@ impl BftOperationalEnvelope {
         eligible_count: usize,
         observed_latency_ms: u64,
     ) -> Option<String> {
+        if self.max_round_latency_ms == 0 {
+            return Some(
+                "envelope operacional inválido: max_round_latency_ms deve ser maior que zero"
+                    .to_string(),
+            );
+        }
+
         if self.partition_detected {
             return Some(format!(
                 "partição de rede detectada fora do envelope operacional (validadores ativos elegíveis: {eligible_count})"
@@ -1500,6 +1534,18 @@ impl BftConsensusSimulator {
     /// Substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada e emissão de recibos.
     pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
         self.operational_envelope = envelope;
+    }
+
+    /// Valida e substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada,
+    /// votação e emissão de recibos, falhando fechado com [`BftError::InvalidOperationalEnvelope`]
+    /// caso alguma invariante do envelope seja violada.
+    pub fn try_set_operational_envelope(
+        &mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<(), BftError> {
+        envelope.validate(&self.validator_set)?;
+        self.operational_envelope = envelope;
+        Ok(())
     }
 
     /// Registra a latência observada (em milissegundos) para `(proposal_id, round)`.
@@ -1876,8 +1922,8 @@ impl BftConsensusSimulator {
     /// Verifica e aplica evidência externa de equivocação, encarcerando permanentemente o
     /// validador infrator na época atual, aplicando slashing na reputação e invalidando
     /// imediatamente qualquer certificado em cache que dependa do validador punido (ou
-    /// re-selando-o sem votos punidos/inelegíveis apenas se o subconjunto remanescente
-    /// atingir `validator_set.quorum()` e preservar o piso de segurança bizantina `3f + 1`).
+    /// re-selando-o sem votos punidos/inelegíveis apenas se o envelope operacional não estiver
+    /// em `Hold` para a rodada afetada e o subconjunto remanescente atingir `validator_set.quorum()`).
     pub fn apply_equivocation_proof(&mut self, proof: EquivocationProof) -> Result<(), BftError> {
         proof.verify(&self.validator_set)?;
         self.jail_validator(proof);
@@ -1886,10 +1932,7 @@ impl BftConsensusSimulator {
 
     fn invalidate_certificates_for_punished_validator(&mut self, voter_id: &str) {
         let quorum = self.validator_set.quorum();
-        let active_safety_ok = self
-            .validator_set
-            .check_active_byzantine_safety(self.eligible_validator_count())
-            .is_ok();
+        let eligible_count = self.eligible_validator_count();
         let affected_keys: Vec<(Digest32, u64)> = self
             .certificates
             .iter()
@@ -1901,13 +1944,25 @@ impl BftConsensusSimulator {
             let Some(cert) = self.certificates.remove(&key) else {
                 continue;
             };
-            if !active_safety_ok {
+            let observed_latency_ms = self.observed_round_latency_ms(&key.0, key.1);
+            if self
+                .operational_envelope
+                .check_hold(&self.validator_set, eligible_count, observed_latency_ms)
+                .is_some()
+            {
                 continue;
             }
-            let remaining_votes: Vec<BftVote> = cert
+            let remaining_votes: Vec<BftVote> = self
                 .votes
-                .into_iter()
-                .filter(|v| v.voter_id != voter_id && self.is_voter_eligible(&v.voter_id))
+                .iter()
+                .filter(|((pid, r, vid), v)| {
+                    *pid == cert.proposal_id
+                        && *r == cert.round
+                        && v.approve == cert.approve
+                        && vid != voter_id
+                        && self.is_voter_eligible(vid)
+                })
+                .map(|(_, v)| v.clone())
                 .collect();
             if remaining_votes.len() >= quorum {
                 if let Ok(resealed) = QuorumCertificate::seal(
@@ -2024,45 +2079,52 @@ impl BftConsensusSimulator {
         let proposal_id = vote.proposal_id;
         let round = vote.round;
         let approve = vote.approve;
+
+        let active_validators = self.eligible_validator_count();
+        let observed_latency_ms = self.observed_round_latency_ms(&proposal_id, round);
+        if let Some(reason) = self.operational_envelope.check_hold(
+            &self.validator_set,
+            active_validators,
+            observed_latency_ms,
+        ) {
+            return Err(BftError::RoundInHold {
+                proposal_id,
+                round,
+                reason,
+            });
+        }
+
         self.votes.insert(key, vote);
 
         let round_key = (proposal_id, round);
         if !self.certificates.contains_key(&round_key) {
-            let active_validators = self.eligible_validator_count();
-            let observed_latency_ms = self.observed_round_latency_ms(&proposal_id, round);
-            if self
-                .operational_envelope
-                .check_hold(&self.validator_set, active_validators, observed_latency_ms)
-                .is_none()
-            {
-                let matching_votes: Vec<BftVote> = self
-                    .votes
-                    .iter()
-                    .filter(|((pid, r, vid), v)| {
-                        *pid == proposal_id
-                            && *r == round
-                            && v.approve == approve
-                            && self.is_voter_eligible(vid)
-                    })
-                    .map(|(_, v)| v.clone())
-                    .collect();
+            let matching_votes: Vec<BftVote> = self
+                .votes
+                .iter()
+                .filter(|((pid, r, vid), v)| {
+                    *pid == proposal_id
+                        && *r == round
+                        && v.approve == approve
+                        && self.is_voter_eligible(vid)
+                })
+                .map(|(_, v)| v.clone())
+                .collect();
 
-                if matching_votes.len() >= self.validator_set.quorum() {
-                    let cert = QuorumCertificate::seal(
-                        &self.validator_set,
-                        proposal_id,
-                        round,
-                        approve,
-                        matching_votes,
-                    )?;
-                    cert.verify_with_reputation(
-                        &self.validator_set,
-                        &self.reputation,
-                        &self.jailed_validators,
-                        self.min_reputation_bps,
-                    )?;
-                    self.certificates.insert(round_key, cert);
-                }
+            if matching_votes.len() >= self.validator_set.quorum() {
+                let cert = QuorumCertificate::seal(
+                    &self.validator_set,
+                    proposal_id,
+                    round,
+                    approve,
+                    matching_votes,
+                )?;
+                cert.verify_with_reputation(
+                    &self.validator_set,
+                    &self.reputation,
+                    &self.jailed_validators,
+                    self.min_reputation_bps,
+                )?;
+                self.certificates.insert(round_key, cert);
             }
         }
 
@@ -2103,7 +2165,17 @@ impl BftConsensusSimulator {
         }
 
         if let Some(cert) = self.certificates.get(&(*proposal_id, round)) {
-            return cert.verdict();
+            if cert
+                .verify_with_reputation(
+                    &self.validator_set,
+                    &self.reputation,
+                    &self.jailed_validators,
+                    self.min_reputation_bps,
+                )
+                .is_ok()
+            {
+                return cert.verdict();
+            }
         }
 
         let mut approves = 0usize;
@@ -2120,13 +2192,6 @@ impl BftConsensusSimulator {
         }
 
         let quorum = self.validator_set.quorum();
-        if approves >= quorum {
-            return BftRoundState::FinalizedCommit;
-        }
-        if rejects >= quorum {
-            return BftRoundState::FinalizedReject;
-        }
-
         let remaining = eligible_count.saturating_sub(approves + rejects);
 
         if approves + remaining < quorum && rejects + remaining < quorum {
@@ -4435,5 +4500,58 @@ pub(crate) mod tests {
                 round: 1,
             })
         );
+    }
+
+    #[test]
+    fn cast_vote_during_hold_never_produces_finalized_commit_without_qc() {
+        // n = 4, f = 1 -> 3f + 1 = 4, quorum = 3
+        let (vset, keys) = make_validator_swarm("arkhe-hold-cast-vote", 1, 4, 1);
+        let mut sim = make_enrolled_sim(&vset);
+        let prop = arkhe_core::hash_blake3(b"proposal_cast_vote_during_hold");
+
+        // Envelope inválido com max_round_latency_ms == 0 deve ser rejeitado em try_set_operational_envelope
+        // e falhar fechado em Hold se passado diretamente a evaluate_proposal_in_envelope.
+        let zero_latency_envelope = BftOperationalEnvelope {
+            max_round_latency_ms: 0,
+            min_active_validators: 4,
+            partition_detected: false,
+        };
+        assert!(matches!(
+            sim.try_set_operational_envelope(zero_latency_envelope.clone()),
+            Err(BftError::InvalidOperationalEnvelope(_))
+        ));
+        assert!(matches!(
+            sim.evaluate_proposal_in_envelope(&prop, 1, &zero_latency_envelope, 0),
+            BftRoundState::Hold { .. }
+        ));
+
+        // Ativa partição via try_set_operational_envelope -> rodada entra em Hold.
+        let mut partitioned = sim.operational_envelope().clone();
+        partitioned.partition_detected = true;
+        sim.try_set_operational_envelope(partitioned).unwrap();
+
+        // Todos os votos enviados durante Hold devem falhar fechado com RoundInHold,
+        // sem persistir votos nem selar QuorumCertificate.
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote =
+                BftVote::new_signed(&vset, voter_id.clone(), prop, true, 1, signing_key).unwrap();
+            assert!(matches!(
+                sim.cast_vote(vote),
+                Err(BftError::RoundInHold {
+                    proposal_id,
+                    round: 1,
+                    ..
+                }) if proposal_id == prop
+            ));
+        }
+        assert!(sim.quorum_certificate(&prop, 1).is_none());
+
+        // Após saída de Hold, evaluate_proposal nunca retorna FinalizedCommit sem QC selado.
+        let mut recovered = sim.operational_envelope().clone();
+        recovered.partition_detected = false;
+        sim.try_set_operational_envelope(recovered).unwrap();
+
+        assert!(sim.quorum_certificate(&prop, 1).is_none());
+        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::InProgress);
     }
 }

@@ -148,6 +148,14 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self.bft.set_operational_envelope(envelope);
     }
 
+    /// Valida e substitui o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
+    pub fn try_set_operational_envelope(
+        &mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<(), L4PipelineError> {
+        Ok(self.bft.try_set_operational_envelope(envelope)?)
+    }
+
     pub fn record_round_latency(
         &mut self,
         proposal_id: Digest32,
@@ -867,5 +875,161 @@ mod tests {
             pipeline.issue_approval_receipt(&prop.proposal_id, 1, None, &receipt_pqc, &receipt_ed,),
             Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
         ));
+    }
+
+    #[test]
+    fn hold_blocks_qc_reseal_and_prevents_commit_without_certificate() {
+        use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+
+        let now_unix = 1_770_000_700u64;
+        // n = 5, f = 1 -> 3f + 1 = 4, quorum = 4.
+        // Com 5 votos de aprovação, a punição de 1 validador ainda deixa 4 validadores elegíveis
+        // (>= 3f + 1 e >= quorum), permitindo re-selagem fora de Hold — mas sob partition_detected = true
+        // a re-selagem deve ser bloqueada e, após recuperação, evaluate_proposal não pode retornar
+        // FinalizedCommit sem QuorumCertificate selado.
+        let (vset, keys) = make_validators("arkhe-pipeline-hold-reseal", 1, 5, 1);
+        let mut tracker = AgentReputationTracker::new();
+        for (_, sk) in &keys {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+
+        let trusted_privkey = [0x62u8; 32];
+        let (bundle, acc_hash) = crate::bft::tests::make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![bundle.nostr_event.pubkey.clone()]);
+        let human_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        let gw_pqc = MlDsa65KeyPair::generate();
+        let gw_ed = SigningKey::from_bytes(&[0x63u8; 32]);
+        let gw_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+            gateway_id: "gw-hold-reseal".to_string(),
+            pqc_pubkey: gw_pqc.public.clone(),
+            ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+        });
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap()
+        .with_gateway_policy(gw_policy);
+
+        // Envelope inválido com max_round_latency_ms == 0 deve falhar fechado em try_set_operational_envelope.
+        assert!(matches!(
+            pipeline.try_set_operational_envelope(BftOperationalEnvelope {
+                max_round_latency_ms: 0,
+                min_active_validators: 4,
+                partition_detected: false,
+            }),
+            Err(L4PipelineError::Bft(BftError::InvalidOperationalEnvelope(
+                _
+            )))
+        ));
+
+        let prop = SelfImprovementProposal::new(
+            "agent-hold-reseal".into(),
+            "proposal testing hold blocking qc reseal".into(),
+            "bafk2-hold-reseal".into(),
+            acc_hash,
+            now_unix,
+            crate::proposal::ProposalScope::Standard,
+        );
+        pipeline.admit_proposal(&prop, &bundle).unwrap();
+
+        let admission_cert = RsiAdmissionCertificate::issue(
+            prop.proposal_id,
+            prop.eval_verdict_hash,
+            arkhe_core::hash_blake3(b"delta-hold-reseal"),
+            arkhe_core::hash_blake3(b"nostr-hold-reseal"),
+            crate::proposal::ProposalScope::Standard,
+            arkhe_core::hash_blake3(b"manifest-hold-reseal"),
+            now_unix - 5,
+            "gw-hold-reseal".to_string(),
+            &gw_pqc,
+            &gw_ed,
+        )
+        .unwrap();
+
+        // Todos os 5 validadores votam a favor dentro do envelope saudável:
+        // os 4 primeiros selam o QC e o 5º fica registrado em self.votes.
+        for (voter_id, signing_key) in &keys {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            pipeline.cast_vote(vote).unwrap();
+        }
+        assert!(pipeline.quorum_certificate(&prop.proposal_id, 1).is_some());
+        assert_eq!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        // 1) Entra em Hold por partição de rede.
+        let mut partitioned = pipeline.operational_envelope().clone();
+        partitioned.partition_detected = true;
+        pipeline.try_set_operational_envelope(partitioned).unwrap();
+        assert!(matches!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+
+        // 2) Equivocação de um signatário do QC durante Hold:
+        // deve remover o QC afetado e NÃO re-selar novo QC enquanto partition_detected == true.
+        let eq_prop = arkhe_core::hash_blake3(b"equivocation-during-partition");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, true, 2, &keys[0].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, false, 2, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        pipeline.apply_equivocation_proof(proof).unwrap();
+
+        assert!(
+            pipeline.quorum_certificate(&prop.proposal_id, 1).is_none(),
+            "sob partition_detected = true, apply_equivocation_proof deve remover o QC sem re-selar"
+        );
+
+        // 3) Recuperação da partição (saída de Hold):
+        // mesmo havendo 4 votos brutos elegíveis remanescentes (>= quorum = 4),
+        // evaluate_proposal NÃO pode retornar FinalizedCommit sem QC selado e
+        // authorize_execution deve falhar fechado com MissingQuorumCertificate.
+        let mut recovered = pipeline.operational_envelope().clone();
+        recovered.partition_detected = false;
+        pipeline.try_set_operational_envelope(recovered).unwrap();
+
+        assert!(pipeline.quorum_certificate(&prop.proposal_id, 1).is_none());
+        assert_eq!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::InProgress,
+            "evaluate_proposal nunca pode retornar FinalizedCommit quando quorum_certificate for None"
+        );
+        assert_eq!(
+            pipeline.authorize_execution(
+                &prop.proposal_id,
+                1,
+                std::slice::from_ref(&admission_cert),
+                &[],
+                now_unix,
+            ),
+            Err(L4PipelineError::MissingQuorumCertificate {
+                proposal_id: prop.proposal_id,
+                round: 1,
+            })
+        );
     }
 }
