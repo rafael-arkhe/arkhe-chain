@@ -6,11 +6,19 @@ reexportações de módulo e trajetórias numéricas de ambos os scripts.
 """
 
 import datetime
+import hashlib
+import hmac
+import json
+import math
 import os
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any, NamedTuple
 
+import blake3
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -41,9 +49,8 @@ HIGH_DIM_SHARP_WARMUP_THRESHOLD = 64
 HIGH_DIM_SHARP_MIN_WARMUP_STEPS = 10
 STEP_BOUND_MARGIN = 1e-4
 DEFAULT_EIG_JITTER = 0.0
-DEFAULT_MAX_BACKTRACK_STEPS = 10
-HIGH_DIM_SHARP_WARMUP_THRESHOLD = 64
-HIGH_DIM_SHARP_MIN_WARMUP_STEPS = 10
+DEFAULT_OOD_PERT_SCALE = 1.5
+OOD_EVAL_KEY_SALT = 0x4F4F4401
 FIXED_ENSEMBLE_KEY = random.PRNGKey(2024)  # chave fixa p/ compatibilidade de testes
 
 
@@ -492,6 +499,526 @@ def _ewc_quadratic_penalty(params, anchor_params, fisher_diag, ewc_lambda: float
 
 
 # ==============================================================================
+# PORTÃO FAIL-CLOSED DE EFICIÊNCIA AMOSTRAL OOD
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class OodGateVerdict:
+    """Veredito estruturado e fail-closed do ``OodSampleEfficiencyGate`` para um passo RSI."""
+
+    accepted: bool
+    reason: str
+    purity_ok: bool
+    in_dist_loss_ok: bool
+    ood_ok: bool
+    budget_ok: bool
+    in_dist_loss: float
+    in_dist_delta: float
+    ood_loss: float
+    ood_delta: float
+    samples_used: int
+    sample_budget: int
+    efficiency_gain: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": bool(self.accepted),
+            "reason": str(self.reason),
+            "purity_ok": bool(self.purity_ok),
+            "in_dist_loss_ok": bool(self.in_dist_loss_ok),
+            "ood_ok": bool(self.ood_ok),
+            "budget_ok": bool(self.budget_ok),
+            "in_dist_loss": float(self.in_dist_loss),
+            "in_dist_delta": float(self.in_dist_delta),
+            "ood_loss": float(self.ood_loss),
+            "ood_delta": float(self.ood_delta),
+            "samples_used": int(self.samples_used),
+            "sample_budget": int(self.sample_budget),
+            "efficiency_gain": float(self.efficiency_gain),
+        }
+
+
+def _parse_positive_int(value: Any) -> int | None:
+    """Converte inteiros estritos positivos rejeitando booleanos e floats."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _coerce_ood_eval_result(result: Any) -> tuple[float, Any]:
+    """Normaliza retorno ``(ood_loss, samples_used)`` ou dicionário de um avaliador OOD."""
+    if isinstance(result, dict):
+        if "ood_loss" not in result or "samples_used" not in result:
+            raise ValueError("Avaliador OOD deve retornar chaves 'ood_loss' e 'samples_used'")
+        return float(result["ood_loss"]), result["samples_used"]
+    if isinstance(result, (tuple, list)) and len(result) == 2:
+        return float(result[0]), result[1]
+    raise TypeError(
+        "Avaliador OOD deve retornar tupla (ood_loss, samples_used) ou dict equivalente"
+    )
+
+
+@dataclass(frozen=True)
+class OodSampleEfficiencyGate:
+    """Portão fail-closed de eficiência amostral OOD para aceitação de passos RSI.
+
+    Substitui a aprovação exclusivamente in-distribution exigindo simultaneamente:
+    1. Conformidade determinística com o orçamento fixo de amostras OOD
+       (``1 <= samples_used <= sample_budget``);
+    2. Finitude numérica de todas as métricas e limiares configurados;
+    3. Estabilidade de pureza (``|P - prev_P| <= max_purity_delta``) e da perda
+       in-distribution (``in_dist_loss - prev_in_dist_loss <= max_loss_delta``);
+    4. Preservação ou ganho OOD dentro da tolerância
+       (``ood_loss - prev_ood_loss <= max_ood_regression``) e piso opcional de
+       eficiência amostral ``min_efficiency_gain``.
+    """
+
+    sample_budget: int = DEFAULT_ENSEMBLE_N
+    max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
+    max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    max_ood_regression: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    min_efficiency_gain: float | None = None
+    ood_pert_scale: float = DEFAULT_OOD_PERT_SCALE
+
+    def evaluate(
+        self,
+        *,
+        purity_val: float,
+        prev_purity: float | None,
+        in_dist_loss: float,
+        prev_in_dist_loss: float | None,
+        ood_loss: float,
+        prev_ood_loss: float | None,
+        samples_used: int,
+    ) -> OodGateVerdict:
+        budget = _parse_positive_int(self.sample_budget)
+        used = _parse_positive_int(samples_used)
+
+        p_val = float(purity_val)
+        id_loss = float(in_dist_loss)
+        o_loss = float(ood_loss)
+        raw_budget = 0 if budget is None else budget
+        raw_used = 0 if used is None else used
+
+        if budget is None or used is None:
+            return OodGateVerdict(
+                accepted=False,
+                reason="invalid_sample_budget",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=False,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=raw_used,
+                sample_budget=raw_budget,
+                efficiency_gain=0.0,
+            )
+
+        if used > budget:
+            return OodGateVerdict(
+                accepted=False,
+                reason="ood_sample_budget_exceeded",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=False,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        thresholds = (
+            float(self.max_purity_delta),
+            float(self.max_loss_delta),
+            float(self.max_ood_regression),
+        )
+        thresholds_valid = all(math.isfinite(t) and t >= 0.0 for t in thresholds)
+        min_gain_valid = self.min_efficiency_gain is None or math.isfinite(
+            float(self.min_efficiency_gain)
+        )
+        metrics_to_check = [p_val, id_loss, o_loss]
+        if prev_purity is not None:
+            metrics_to_check.append(float(prev_purity))
+        if prev_in_dist_loss is not None:
+            metrics_to_check.append(float(prev_in_dist_loss))
+        if prev_ood_loss is not None:
+            metrics_to_check.append(float(prev_ood_loss))
+
+        if not (
+            thresholds_valid and min_gain_valid and all(math.isfinite(m) for m in metrics_to_check)
+        ):
+            return OodGateVerdict(
+                accepted=False,
+                reason="non_finite_metrics",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=True,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        if prev_purity is None or prev_in_dist_loss is None or prev_ood_loss is None:
+            return OodGateVerdict(
+                accepted=True,
+                reason="accepted_baseline",
+                purity_ok=True,
+                in_dist_loss_ok=True,
+                ood_ok=True,
+                budget_ok=True,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        in_dist_delta = id_loss - float(prev_in_dist_loss)
+        ood_delta = o_loss - float(prev_ood_loss)
+        efficiency_gain = -ood_delta / float(used)
+
+        purity_ok = abs(p_val - float(prev_purity)) <= float(self.max_purity_delta)
+        in_dist_loss_ok = in_dist_delta <= float(self.max_loss_delta)
+        ood_regression_ok = ood_delta <= float(self.max_ood_regression)
+        eff_gain_ok = (
+            True
+            if self.min_efficiency_gain is None
+            else efficiency_gain >= float(self.min_efficiency_gain)
+        )
+        ood_ok = bool(ood_regression_ok and eff_gain_ok)
+        accepted = bool(purity_ok and in_dist_loss_ok and ood_ok)
+
+        if accepted:
+            reason = "accepted"
+        elif not ood_ok:
+            reason = "ood_sample_efficiency_regression"
+        elif not purity_ok:
+            reason = "purity_perturbation_exceeded"
+        else:
+            reason = "in_dist_loss_regression"
+
+        return OodGateVerdict(
+            accepted=accepted,
+            reason=reason,
+            purity_ok=purity_ok,
+            in_dist_loss_ok=in_dist_loss_ok,
+            ood_ok=ood_ok,
+            budget_ok=True,
+            in_dist_loss=id_loss,
+            in_dist_delta=in_dist_delta,
+            ood_loss=o_loss,
+            ood_delta=ood_delta,
+            samples_used=used,
+            sample_budget=budget,
+            efficiency_gain=efficiency_gain,
+        )
+
+
+# ==============================================================================
+# CONTRATO PRÉ-REGISTRADO IMUTÁVEL E FAIL-CLOSED (RsiPreregProtocol)
+# ==============================================================================
+
+PREREG_PROTOCOL_SCHEMA_VERSION = "arkhe.rsi.prereg_protocol.v1"
+PREREG_PROTOCOL_DOMAIN = b"ARKHE:RSI:PREREG_PROTOCOL:v1\x00"
+ALLOWED_PREREG_DIGEST_ALGORITHMS: tuple[str, ...] = ("sha256", "blake3")
+DEFAULT_REFUTATION_RULES: tuple[str, ...] = (
+    "non_finite_metric",
+    "ece_regression_exceeded",
+    "entropy_out_of_band",
+    "weight_norm_exceeded",
+    "loss_delta_exceeded",
+)
+KNOWN_REFUTATION_RULES: frozenset[str] = frozenset(
+    DEFAULT_REFUTATION_RULES + ("backtrack_exhausted",)
+)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class RsiPreregProtocolError(ValueError):
+    """Erro fail-closed para contrato RsiPreregProtocol ausente, expirado, inválido ou adulterado."""
+
+    def __init__(self, message: str, *, reason: str = "prereg_protocol_invalid") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_real(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _canonical_prereg_bytes(payload: dict[str, Any]) -> bytes:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return PREREG_PROTOCOL_DOMAIN + encoded
+
+
+@dataclass(frozen=True)
+class RsiPreregProtocol:
+    """Contrato imutável pré-registrado de banda de convergência e critérios de refutação RSI.
+
+    Todo treinamento em ``run_training_loop`` exige uma instância congelada com
+    ``protocol_digest`` verificado (SHA-256 ou BLAKE3) antes do passo 0.
+    """
+
+    steps: int = DEFAULT_STEPS
+    lr: float = DEFAULT_LR
+    max_weight_norm: float = DEFAULT_MAX_WEIGHT_NORM
+    max_spectral_norm: float = DEFAULT_MAX_SPECTRAL_NORM
+    max_1d_rms: float = DEFAULT_MAX_1D_RMS
+    max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
+    min_entropy: float = 0.0
+    max_entropy: float | None = None
+    max_ece_regression_bps: int | None = None
+    refutation_rules: tuple[str, ...] = DEFAULT_REFUTATION_RULES
+    expires_at: int | None = None
+    protocol_id: str = PREREG_PROTOCOL_SCHEMA_VERSION
+    digest_algorithm: str = "sha256"
+    protocol_digest: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna a representação canônica determinística usada no cálculo do digest."""
+        return {
+            "digest_algorithm": self.digest_algorithm,
+            "expires_at": self.expires_at,
+            "lr": float(self.lr),
+            "max_1d_rms": float(self.max_1d_rms),
+            "max_ece_regression_bps": (
+                None if self.max_ece_regression_bps is None else int(self.max_ece_regression_bps)
+            ),
+            "max_entropy": None if self.max_entropy is None else float(self.max_entropy),
+            "max_loss_delta": float(self.max_loss_delta),
+            "max_purity_delta": float(self.max_purity_delta),
+            "max_spectral_norm": float(self.max_spectral_norm),
+            "max_weight_norm": float(self.max_weight_norm),
+            "min_entropy": float(self.min_entropy),
+            "protocol_id": self.protocol_id,
+            "refutation_rules": list(self.refutation_rules),
+            "steps": int(self.steps),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest criptográfico (SHA-256 ou BLAKE3) do protocolo canônico."""
+        if self.digest_algorithm not in ALLOWED_PREREG_DIGEST_ALGORITHMS:
+            raise RsiPreregProtocolError(
+                f"Algoritmo de digest não suportado: {self.digest_algorithm!r}",
+                reason="prereg_protocol_unsupported_digest_algorithm",
+            )
+        raw = _canonical_prereg_bytes(self.canonical_payload())
+        if self.digest_algorithm == "blake3":
+            return blake3.blake3(raw).hexdigest()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _validate_fields(self, *, now_unix: int | None = None) -> None:
+        """Valida tipos, finitude, banda de convergência, regras e expiração (fail-closed)."""
+        if not isinstance(self.protocol_id, str) or not self.protocol_id.strip():
+            raise RsiPreregProtocolError(
+                "protocol_id deve ser uma string não vazia",
+                reason="prereg_protocol_invalid_id",
+            )
+        if not _is_strict_int(self.steps) or self.steps <= 0:
+            raise RsiPreregProtocolError(
+                f"steps deve ser inteiro positivo, recebido: {self.steps!r}",
+                reason="prereg_protocol_invalid_steps",
+            )
+        for field_name in (
+            "lr",
+            "max_weight_norm",
+            "max_spectral_norm",
+            "max_1d_rms",
+            "max_loss_delta",
+            "max_purity_delta",
+        ):
+            val = getattr(self, field_name)
+            if not _is_finite_real(val) or float(val) <= 0.0:
+                raise RsiPreregProtocolError(
+                    f"{field_name} deve ser número finito positivo, recebido: {val!r}",
+                    reason=f"prereg_protocol_invalid_{field_name}",
+                )
+        if not _is_finite_real(self.min_entropy) or float(self.min_entropy) < 0.0:
+            raise RsiPreregProtocolError(
+                f"min_entropy deve ser número finito >= 0, recebido: {self.min_entropy!r}",
+                reason="prereg_protocol_invalid_min_entropy",
+            )
+        if self.max_entropy is not None:
+            if not _is_finite_real(self.max_entropy) or float(self.max_entropy) <= float(
+                self.min_entropy
+            ):
+                raise RsiPreregProtocolError(
+                    f"max_entropy deve ser finito e > min_entropy, recebido: {self.max_entropy!r}",
+                    reason="prereg_protocol_invalid_max_entropy",
+                )
+        if self.max_ece_regression_bps is not None:
+            if not _is_strict_int(self.max_ece_regression_bps) or self.max_ece_regression_bps < 0:
+                raise RsiPreregProtocolError(
+                    "max_ece_regression_bps deve ser inteiro >= 0 ou None, "
+                    f"recebido: {self.max_ece_regression_bps!r}",
+                    reason="prereg_protocol_invalid_max_ece_regression_bps",
+                )
+        if (
+            not isinstance(self.refutation_rules, tuple)
+            or len(self.refutation_rules) == 0
+            or any(
+                not isinstance(rule, str) or rule not in KNOWN_REFUTATION_RULES
+                for rule in self.refutation_rules
+            )
+        ):
+            raise RsiPreregProtocolError(
+                f"refutation_rules inválido ou vazio: {self.refutation_rules!r}",
+                reason="prereg_protocol_invalid_refutation_rules",
+            )
+        if self.expires_at is not None:
+            if not _is_strict_int(self.expires_at):
+                raise RsiPreregProtocolError(
+                    f"expires_at deve ser timestamp Unix inteiro ou None, recebido: {self.expires_at!r}",
+                    reason="prereg_protocol_invalid_expires_at",
+                )
+            current_ts = (
+                int(datetime.datetime.now(datetime.UTC).timestamp())
+                if now_unix is None
+                else int(now_unix)
+            )
+            if current_ts > self.expires_at:
+                raise RsiPreregProtocolError(
+                    f"RsiPreregProtocol expirado em {self.expires_at} (agora={current_ts})",
+                    reason="prereg_protocol_expired",
+                )
+
+    def verify(self, *, now_unix: int | None = None) -> None:
+        """Valida integridade estrutural, expiração e digest do protocolo (fail-closed)."""
+        self._validate_fields(now_unix=now_unix)
+        if not isinstance(self.protocol_digest, str) or not self.protocol_digest:
+            raise RsiPreregProtocolError(
+                "protocol_digest ausente no RsiPreregProtocol",
+                reason="prereg_protocol_digest_missing",
+            )
+        if not _HEX64_RE.match(self.protocol_digest):
+            raise RsiPreregProtocolError(
+                f"protocol_digest malformado (esperado 64 hex minúsculos): {self.protocol_digest!r}",
+                reason="prereg_protocol_digest_malformed",
+            )
+        expected_digest = self.compute_digest()
+        if not hmac.compare_digest(self.protocol_digest, expected_digest):
+            raise RsiPreregProtocolError(
+                "Divergência de protocol_digest no RsiPreregProtocol "
+                f"(recebido={self.protocol_digest}, esperado={expected_digest})",
+                reason="prereg_protocol_digest_mismatch",
+            )
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        steps: int = DEFAULT_STEPS,
+        lr: float = DEFAULT_LR,
+        max_weight_norm: float = DEFAULT_MAX_WEIGHT_NORM,
+        max_spectral_norm: float = DEFAULT_MAX_SPECTRAL_NORM,
+        max_1d_rms: float = DEFAULT_MAX_1D_RMS,
+        max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN,
+        max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN,
+        min_entropy: float = 0.0,
+        max_entropy: float | None = None,
+        max_ece_regression_bps: int | None = None,
+        refutation_rules: Sequence[str] = DEFAULT_REFUTATION_RULES,
+        expires_at: int | None = None,
+        protocol_id: str = PREREG_PROTOCOL_SCHEMA_VERSION,
+        digest_algorithm: str = "sha256",
+        now_unix: int | None = None,
+    ) -> "RsiPreregProtocol":
+        """Constrói, calcula o digest canônico e valida um RsiPreregProtocol congelado."""
+        rules_tuple = tuple(refutation_rules)
+        draft = cls(
+            steps=steps,
+            lr=lr,
+            max_weight_norm=max_weight_norm,
+            max_spectral_norm=max_spectral_norm,
+            max_1d_rms=max_1d_rms,
+            max_loss_delta=max_loss_delta,
+            max_purity_delta=max_purity_delta,
+            min_entropy=min_entropy,
+            max_entropy=max_entropy,
+            max_ece_regression_bps=max_ece_regression_bps,
+            refutation_rules=rules_tuple,
+            expires_at=expires_at,
+            protocol_id=protocol_id,
+            digest_algorithm=digest_algorithm,
+            protocol_digest="",
+        )
+        draft._validate_fields(now_unix=now_unix)
+        digest = draft.compute_digest()
+        locked = cls(
+            steps=draft.steps,
+            lr=draft.lr,
+            max_weight_norm=draft.max_weight_norm,
+            max_spectral_norm=draft.max_spectral_norm,
+            max_1d_rms=draft.max_1d_rms,
+            max_loss_delta=draft.max_loss_delta,
+            max_purity_delta=draft.max_purity_delta,
+            min_entropy=draft.min_entropy,
+            max_entropy=draft.max_entropy,
+            max_ece_regression_bps=draft.max_ece_regression_bps,
+            refutation_rules=draft.refutation_rules,
+            expires_at=draft.expires_at,
+            protocol_id=draft.protocol_id,
+            digest_algorithm=draft.digest_algorithm,
+            protocol_digest=digest,
+        )
+        locked.verify(now_unix=now_unix)
+        return locked
+
+
+def validate_prereg_protocol(
+    protocol: Any,
+    *,
+    now_unix: int | None = None,
+) -> RsiPreregProtocol:
+    """Ponto único de validação fail-closed para RsiPreregProtocol antes do passo 0."""
+    if protocol is None:
+        raise RsiPreregProtocolError(
+            "RsiPreregProtocol obrigatório ausente antes do passo 0",
+            reason="prereg_protocol_missing",
+        )
+    if not isinstance(protocol, RsiPreregProtocol):
+        raise RsiPreregProtocolError(
+            f"prereg_protocol deve ser RsiPreregProtocol, recebido: {type(protocol).__name__}",
+            reason="prereg_protocol_invalid_type",
+        )
+    protocol.verify(now_unix=now_unix)
+    return protocol
+
+
+# ==============================================================================
 # LOOP DE TREINO COMPARTILHADO
 # ==============================================================================
 
@@ -574,12 +1101,12 @@ def run_training_loop(
     key,
     *,
     loss_fn,
+    prereg_protocol: RsiPreregProtocol | None = None,
+    protocol_now_unix: int | None = None,
     loss_extra_args=(),
     value_and_grad_fn=value_and_grad,
     sample_pair_fn=sample_pair,
     density_matrix_fn=density_matrix,
-    steps=DEFAULT_STEPS,
-    lr=DEFAULT_LR,
     mode=DEFAULT_MODE,
     optimizer=DEFAULT_OPTIMIZER,
     n_samples=DEFAULT_ENSEMBLE_N,
@@ -587,9 +1114,6 @@ def run_training_loop(
     clip_norm=DEFAULT_CLIP_NORM,
     eig_jitter=DEFAULT_EIG_JITTER,
     weight_decay=DEFAULT_WEIGHT_DECAY,
-    max_weight_norm=DEFAULT_MAX_WEIGHT_NORM,
-    max_spectral_norm=DEFAULT_MAX_SPECTRAL_NORM,
-    max_1d_rms=DEFAULT_MAX_1D_RMS,
     warmup_steps=DEFAULT_WARMUP_STEPS,
     max_backtrack_steps=DEFAULT_MAX_BACKTRACK_STEPS,
     eval_key=None,
@@ -607,11 +1131,28 @@ def run_training_loop(
     replay_capacity=0,
     calibration_evaluator=None,
     calibration_window=1,
-    max_ece_regression_bps=None,
+    ood_gate: OodSampleEfficiencyGate | None = None,
+    ood_evaluator=None,
+    ood_key=None,
 ):
-    """Executa o loop de treino RSI com guardas de NaN, rollback, clipping,
-    warmup, backtracking e hooks opcionais de EWC/replay e calibração ACAL.
+    """Executa o loop de treino RSI sob contrato RsiPreregProtocol travado e fail-closed.
+
+    Valida o ``prereg_protocol`` imutável (incluindo digest SHA-256/BLAKE3 e expiração)
+    antes do passo 0, abortando fail-closed sem mutar o estado em caso de ausência,
+    expiração ou adulteração, e aplica o portão fail-closed ``OodSampleEfficiencyGate``
+    junto aos hooks opcionais de EWC/replay e calibração ACAL.
     """
+    protocol = validate_prereg_protocol(prereg_protocol, now_unix=protocol_now_unix)
+    steps = protocol.steps
+    lr = protocol.lr
+    max_weight_norm = protocol.max_weight_norm
+    max_spectral_norm = protocol.max_spectral_norm
+    max_1d_rms = protocol.max_1d_rms
+    max_ece_regression_bps = protocol.max_ece_regression_bps
+    max_purity_delta = protocol.max_purity_delta
+    max_loss_delta = protocol.max_loss_delta
+    active_rules = frozenset(protocol.refutation_rules)
+
     params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     ewc_enabled = (
         float(ewc_lambda) > 0.0 and ewc_reference_params is not None and ewc_fisher_diag is not None
@@ -651,8 +1192,12 @@ def run_training_loop(
     metric_keys.extend(["loss", grad_norm_key, "weight_norm", "states"])
 
     hist = {k: [] for k in metric_keys}
+    hist["prereg_protocol_digest"] = protocol.protocol_digest
+    hist["prereg_protocol_id"] = protocol.protocol_id
     hist["aborted"] = False
     hist["abort_reason"] = None
+    hist["abort_details"] = None
+    hist["ood_efficiency"] = []
     if ewc_enabled:
         hist["ewc_penalty"] = []
     if replay_enabled:
@@ -662,8 +1207,52 @@ def run_training_loop(
         hist["acal_calibration"] = []
         hist["acal_calibration_summary"] = None
 
-    max_purity_delta = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
-    max_loss_delta = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    active_ood_gate = (
+        ood_gate
+        if ood_gate is not None
+        else OodSampleEfficiencyGate(
+            sample_budget=int(n_samples),
+            max_purity_delta=max_purity_delta,
+            max_loss_delta=max_loss_delta,
+            max_ood_regression=max_loss_delta,
+        )
+    )
+    active_ood_key = random.fold_in(eval_key, OOD_EVAL_KEY_SALT) if ood_key is None else ood_key
+
+    def _default_ood_evaluator(cand_params_arg, eval_ood_key, sample_budget):
+        budget_int = _parse_positive_int(sample_budget)
+        if budget_int is None:
+            return float("nan"), sample_budget
+        b_mat, w1_mat, b1_vec, w2_mat, b2_vec, lam_vec = cand_params_arg
+        ood_pert = float(pert) * float(active_ood_gate.ood_pert_scale)
+        ood_s, ood_p = _eval_ensemble_entropy_and_purity(
+            lam_vec,
+            b_mat,
+            w1_mat,
+            b1_vec,
+            w2_mat,
+            b2_vec,
+            eval_ood_key,
+            budget_int,
+            ood_pert,
+            eig_jitter,
+            density_matrix_fn=density_matrix_fn,
+        )
+        return float(eval_loss_fn(ood_s, ood_p)), budget_int
+
+    active_ood_evaluator = _default_ood_evaluator if ood_evaluator is None else ood_evaluator
+    accepted_ood_loss: float | None = None
+
+    def _record_abort(rule: str, reason: str, step_idx: int, **extra: Any) -> None:
+        hist["aborted"] = True
+        hist["abort_reason"] = reason
+        hist["abort_details"] = {
+            "protocol_digest": protocol.protocol_digest,
+            "reason": reason,
+            "rule": rule,
+            "step": int(step_idx),
+            **extra,
+        }
 
     for step in range(steps):
         if train_key_mode == "stochastic":
@@ -703,13 +1292,15 @@ def run_training_loop(
             )
 
         if not bool(jnp.isfinite(loss)):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite loss at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite loss at step {step}", step, metric="loss"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
         if not _all_finite(grads):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite grads at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite grads at step {step}", step, metric="grads"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
 
@@ -725,6 +1316,7 @@ def run_training_loop(
         cand_opt_state = opt_state
         S_val = None
         eval_loss = None
+        step_verdict: OodGateVerdict | None = None
 
         for _ in range(max_backtrack_steps + 1):
             cand_params, cand_opt_state = opt_update(
@@ -739,8 +1331,12 @@ def run_training_loop(
             )
 
             if not _all_finite(cand_params):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite params at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite params at step {step}",
+                    step,
+                    metric="params",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
@@ -761,20 +1357,30 @@ def run_training_loop(
                 density_matrix_fn=density_matrix_fn,
             )
             if not (bool(jnp.isfinite(S_val)) and bool(jnp.isfinite(P_val))):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite S at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite S at step {step}",
+                    step,
+                    metric="S",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
 
             eval_loss = float(eval_loss_fn(S_val, P_val))
-            if prev_P is None:
-                accepted = True
-                break
-
-            purity_ok = abs(float(P_val) - prev_P) <= max_purity_delta
-            loss_ok = (eval_loss - prev_loss) <= max_loss_delta
-            if purity_ok and loss_ok:
+            ood_loss, ood_samples_used = _coerce_ood_eval_result(
+                active_ood_evaluator(cand_params, active_ood_key, active_ood_gate.sample_budget)
+            )
+            step_verdict = active_ood_gate.evaluate(
+                purity_val=float(P_val),
+                prev_purity=prev_P,
+                in_dist_loss=eval_loss,
+                prev_in_dist_loss=prev_loss,
+                ood_loss=ood_loss,
+                prev_ood_loss=accepted_ood_loss,
+                samples_used=ood_samples_used,
+            )
+            if step_verdict.accepted:
                 accepted = True
                 break
 
@@ -783,10 +1389,40 @@ def run_training_loop(
         if aborted_step:
             break
 
-        if not accepted:
+        if accepted and step_verdict is not None:
+            accepted_ood_loss = step_verdict.ood_loss
+        else:
+            if "backtrack_exhausted" in active_rules:
+                _record_abort(
+                    "backtrack_exhausted",
+                    "prereg_backtrack_exhausted",
+                    step,
+                    max_backtrack_steps=int(max_backtrack_steps),
+                    max_loss_delta=float(max_loss_delta),
+                    max_purity_delta=float(max_purity_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
             cand_params, cand_opt_state = params, opt_state
-            S_val = hist["S"][-1]
-            eval_loss = prev_loss
+            if prev_P is not None:
+                S_val = hist["S"][-1]
+                eval_loss = prev_loss
+            else:
+                b0, w10, b10, w20, b20, lam0 = params
+                S_val, p0_val = _eval_ensemble_entropy_and_purity(
+                    lam0,
+                    b0,
+                    w10,
+                    b10,
+                    w20,
+                    b20,
+                    eval_key,
+                    n_samples,
+                    pert,
+                    eig_jitter,
+                    density_matrix_fn=density_matrix_fn,
+                )
+                eval_loss = float(eval_loss_fn(S_val, p0_val))
 
         params, opt_state = cand_params, cand_opt_state
         B, W1, b1, W2, b2, Lambda = params
@@ -823,10 +1459,60 @@ def run_training_loop(
         weight_norm = float(jnp.sqrt(jnp.sum(B * B) + jnp.sum(W1 * W1) + jnp.sum(W2 * W2)))
         hist["weight_norm"].append(weight_norm)
         hist["states"].append(st)
+        if step_verdict is not None:
+            hist["ood_efficiency"].append(
+                {
+                    "step": int(step),
+                    **step_verdict.to_dict(),
+                }
+            )
         if ewc_enabled:
             hist["ewc_penalty"].append(step_ewc_penalty)
         if replay_enabled:
             hist["replay_loss"].append(step_replay_loss)
+
+        if "weight_norm_exceeded" in active_rules and weight_norm > max_weight_norm + 1e-6:
+            _record_abort(
+                "weight_norm_exceeded",
+                "prereg_weight_norm_exceeded",
+                step,
+                observed_weight_norm=weight_norm,
+                max_weight_norm=float(max_weight_norm),
+            )
+            print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+            break
+
+        if "loss_delta_exceeded" in active_rules and prev_loss is not None:
+            observed_loss_delta = float(eval_loss) - float(prev_loss)
+            if observed_loss_delta > max_loss_delta + 1e-9:
+                _record_abort(
+                    "loss_delta_exceeded",
+                    "prereg_loss_delta_exceeded",
+                    step,
+                    observed_loss_delta=observed_loss_delta,
+                    max_loss_delta=float(max_loss_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
+        if "entropy_out_of_band" in active_rules:
+            observed_s = float(S_val)
+            below_min = observed_s < float(protocol.min_entropy) - 1e-6
+            above_max = protocol.max_entropy is not None and observed_s > float(
+                protocol.max_entropy
+            )
+            if below_min or above_max:
+                _record_abort(
+                    "entropy_out_of_band",
+                    "prereg_entropy_out_of_band",
+                    step,
+                    observed_entropy=observed_s,
+                    min_entropy=float(protocol.min_entropy),
+                    max_entropy=protocol.max_entropy,
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
         if calibration_evaluator is not None and (
             (step + 1) % cal_window == 0 or step == steps - 1
         ):
@@ -838,7 +1524,11 @@ def run_training_loop(
                 **cal_metrics.to_dict(),
             }
             hist["acal_calibration"].append(window_entry)
-            if max_ece_regression_bps is not None and len(hist["acal_calibration"]) >= 2:
+            if (
+                "ece_regression_exceeded" in active_rules
+                and max_ece_regression_bps is not None
+                and len(hist["acal_calibration"]) >= 2
+            ):
                 baseline_entry = {
                     k: hist["acal_calibration"][0][k]
                     for k in rsi_evidence.ACAL_CALIBRATION_KEYS_ORDERED
@@ -850,8 +1540,14 @@ def run_training_loop(
                     max_ece_bps=10_000,
                 )
                 if verdict.aborted:
-                    hist["aborted"] = True
-                    hist["abort_reason"] = verdict.reason
+                    _record_abort(
+                        "ece_regression_exceeded",
+                        verdict.reason,
+                        step,
+                        max_ece_regression_bps=int(max_ece_regression_bps),
+                        observed_ece_bps=int(cal_metrics.ece_bps),
+                        baseline_ece_bps=int(baseline_entry["ece_bps"]),
+                    )
                     print(f"    [!] Abortando treino (gate ACAL): {hist['abort_reason']}")
                     break
 
@@ -1004,6 +1700,38 @@ def _get_git_commit(repo_dir=None):
     return rsi_provenance.get_git_commit(repo_dir)
 
 
+def compute_initial_state_sha256(state) -> str:
+    """Calcula SHA-256 deterministico do estado inicial RSIState."""
+    hasher = hashlib.sha256()
+    for key in ("B", "W1", "b1", "W2", "b2", "Lambda", "I", "J"):
+        arr = np.ascontiguousarray(np.asarray(getattr(state, key), dtype=np.float64))
+        hasher.update(key.encode("utf-8"))
+        hasher.update(str(arr.shape).encode("utf-8"))
+        hasher.update(arr.tobytes())
+    hasher.update(f"dim={int(state.dim)}".encode())
+    return hasher.hexdigest()
+
+
+def compute_harness_sha256(script_path: str | Path) -> str:
+    """Calcula SHA-256 do arquivo de codigo do harness de treino/avaliacao."""
+    path = Path(script_path).resolve()
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def estimate_training_flops(dim: int, n_samples: int, steps: int) -> float:
+    """Estima o orcamento de FLOPs do loop de treino RSI (sempre > 0)."""
+    d = max(1, int(dim))
+    n = max(1, int(n_samples))
+    s = max(1, int(steps))
+    # 3 camadas densas (B, W1, W2) em forward + backward + eigvalsh(dim x dim) por passo
+    per_step = float(6 * n * (3 * d * d) + 4 * d * d * d)
+    return float(s * per_step)
+
+
 def build_metadata(
     args,
     *,
@@ -1011,6 +1739,10 @@ def build_metadata(
     eig_jitter=0.0,
     train_key_mode="stochastic",
     git_commit=None,
+    initial_model_sha256=None,
+    harness_sha256=None,
+    seeds=None,
+    compute_cost=None,
 ):
     hyperparams = rsi_provenance.build_training_hyperparams(
         seed=int(args.seed),
@@ -1028,12 +1760,17 @@ def build_metadata(
         max_weight_norm=float(getattr(args, "max_weight_norm", DEFAULT_MAX_WEIGHT_NORM)),
         warmup_steps=int(getattr(args, "warmup_steps", DEFAULT_WARMUP_STEPS)),
     )
+    resolved_seeds = [int(args.seed)] if seeds is None else [int(s) for s in seeds]
     return rsi_provenance.build_training_metadata(
         script_version=script_version,
         hyperparams=hyperparams,
         git_commit=_get_git_commit() if git_commit is None else git_commit,
         jax_module=jax,
         numpy_module=np,
+        initial_model_sha256=initial_model_sha256,
+        harness_sha256=harness_sha256,
+        seeds=resolved_seeds,
+        compute_cost=compute_cost,
     )
 
 

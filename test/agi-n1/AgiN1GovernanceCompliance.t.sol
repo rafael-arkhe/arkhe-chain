@@ -10,6 +10,7 @@ import {IBitLlmReceiptValidator} from "@agievm/IBitLlmReceiptValidator.sol";
 import {IWormGraphN1Anchor} from "@agievm/IWormGraphN1Anchor.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
 import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
@@ -69,8 +70,12 @@ contract AgiN1GovernanceComplianceTest is Test {
         modelRegistry = new ModelRegistry();
 
         modelRegistry.setRequirePinBeforePromote(true);
-        modelV1Id = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_V1, MODEL_V1_ADDR);
-        modelV2Id = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_V2, MODEL_V2_ADDR);
+        modelV1Id = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_V1, MODEL_V1_ADDR, keccak256("agi-n1-governance-prereg-v1")
+        );
+        modelV2Id = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_V2, MODEL_V2_ADDR, keccak256("agi-n1-governance-prereg-v2")
+        );
         modelRegistry.setGateAdapter(address(0x6A7E));
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_V1);
         vm.prank(address(0x6A7E));
@@ -88,7 +93,17 @@ contract AgiN1GovernanceComplianceTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(safetySigner, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-m6-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelV1Id, true);
         safetyPlane.setModelAllowed(modelV2Id, true);
         safetyPlane.setStrictConsentRegistry(true);
