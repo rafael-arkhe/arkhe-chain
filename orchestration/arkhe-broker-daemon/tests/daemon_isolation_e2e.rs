@@ -1135,3 +1135,219 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn process_once_fails_closed_when_finish_loses_fencing_lease() {
+    use arkhe_broker_daemon::queue::{
+        BrokerJobOutcome, JobSnapshot, ManualEscalation, UncertainJob,
+    };
+
+    /// Store wrapper que delega operações ao [`InMemoryBrokerDispatchStore`],
+    /// mas simula expiração ou roubo do *lease*/*fencing token* (`owner_token`/`fence`)
+    /// entre `mark_running` e `finish` fazendo `finish` retornar `Ok(false)`.
+    struct LeaseStealingStore {
+        inner: InMemoryBrokerDispatchStore,
+        mark_running_succeeded: AtomicUsize,
+        finish_rejected: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BrokerDispatchStore for LeaseStealingStore {
+        async fn claim(&self, lease_seconds: i32) -> Result<Option<LeasedBrokerJob>, String> {
+            self.inner.claim(lease_seconds).await
+        }
+
+        async fn mark_running(&self, job: &LeasedBrokerJob) -> Result<bool, String> {
+            let ok = self.inner.mark_running(job).await?;
+            if ok {
+                self.mark_running_succeeded.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(ok)
+        }
+
+        async fn finish(
+            &self,
+            _job: &LeasedBrokerJob,
+            _outcome: BrokerJobOutcome,
+        ) -> Result<bool, String> {
+            self.finish_rejected.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+
+        async fn mark_uncertain_recovered(
+            &self,
+            requested_by: &str,
+            operation_id: Digest32,
+            fence: i64,
+            reason: &str,
+        ) -> Result<bool, String> {
+            self.inner
+                .mark_uncertain_recovered(requested_by, operation_id, fence, reason)
+                .await
+        }
+
+        async fn list_uncertain(&self) -> Result<Vec<UncertainJob>, String> {
+            self.inner.list_uncertain().await
+        }
+
+        async fn reconcile_succeeded(
+            &self,
+            job: &UncertainJob,
+            receipt: &[u8],
+        ) -> Result<bool, String> {
+            self.inner.reconcile_succeeded(job, receipt).await
+        }
+
+        async fn reconcile_failed(&self, job: &UncertainJob, reason: &str) -> Result<bool, String> {
+            self.inner.reconcile_failed(job, reason).await
+        }
+
+        async fn escalate_manual_reconciliation(
+            &self,
+            job: &UncertainJob,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.inner.escalate_manual_reconciliation(job, reason).await
+        }
+
+        async fn list_manual_escalations(&self) -> Result<Vec<ManualEscalation>, String> {
+            self.inner.list_manual_escalations().await
+        }
+
+        async fn snapshot(
+            &self,
+            requested_by: &str,
+            operation_id: Digest32,
+        ) -> Result<Option<JobSnapshot>, String> {
+            self.inner.snapshot(requested_by, operation_id).await
+        }
+    }
+
+    struct FailingExecutor;
+
+    #[async_trait]
+    impl BrokerEffectExecutor for FailingExecutor {
+        async fn execute(
+            &self,
+            _job: &LeasedBrokerJob,
+            _grants: &[MediatedGrant],
+        ) -> Result<Vec<u8>, String> {
+            Err("upstream timeout".into())
+        }
+    }
+
+    let dir = temp_dir("finish-loses-fencing-lease");
+    let uid = current_effective_uid().unwrap();
+    let now = 1_700_000_000i64;
+    let qual_signer = SigningKey::from_bytes(&[31u8; 32]);
+    let broker_signer = SigningKey::from_bytes(&[32u8; 32]);
+    let cfg = build_qualified_config(&dir, StateKind::Atomic, &qual_signer, uid, now);
+
+    let store = Arc::new(LeaseStealingStore {
+        inner: InMemoryBrokerDispatchStore::default(),
+        mark_running_succeeded: AtomicUsize::new(0),
+        finish_rejected: AtomicUsize::new(0),
+    });
+    let ks = Arc::new(
+        KillSwitchController::open(&cfg.kill_switch_db_path, InitialKillSwitchMode::Open).unwrap(),
+    );
+    let exec = Arc::new(CountingExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let driver = Arc::new(RecordingPreemptionDriver {
+        terminated: Mutex::new(Vec::new()),
+    });
+
+    // 1. Caminho Succeeded: lease expira/é roubado entre mark_running e finish -> Err fail-closed.
+    let op_ok = Digest32::blake3(b"fencing-loss", b"op-succeeded");
+    store.inner.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_ok,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({"case": "succeeded"}),
+        Digest32([2u8; 32]),
+    );
+    let daemon = BrokerDaemon::new(
+        cfg.clone(),
+        store.clone(),
+        ks.clone(),
+        exec.clone(),
+        driver.clone(),
+        Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
+    );
+    let err_ok = daemon
+        .process_one(now)
+        .await
+        .expect_err("process_one deve falhar fechado quando finish retorna Ok(false) em Succeeded");
+    assert!(
+        err_ok.contains("lease/fencing lost") && err_ok.contains("succeeded"),
+        "erro inesperado ao perder fencing em Succeeded: {err_ok}"
+    );
+    assert_eq!(store.mark_running_succeeded.load(Ordering::SeqCst), 1);
+    assert_eq!(store.finish_rejected.load(Ordering::SeqCst), 1);
+
+    // 2. Caminho Uncertain (erro pós-dispatch): finish retorna Ok(false) -> Err fail-closed.
+    let op_uncertain = Digest32::blake3(b"fencing-loss", b"op-uncertain");
+    store.inner.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_uncertain,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "prod-api",
+        vec![Channel::Network],
+        json!({"case": "uncertain"}),
+        Digest32([2u8; 32]),
+    );
+    let failing_daemon = BrokerDaemon::new(
+        cfg.clone(),
+        store.clone(),
+        ks.clone(),
+        Arc::new(FailingExecutor),
+        driver.clone(),
+        Arc::new(InMemoryBrokerSigner::new(broker_signer.clone())),
+    );
+    let err_uncertain = failing_daemon
+        .process_one(now)
+        .await
+        .expect_err("process_one deve falhar fechado quando finish retorna Ok(false) em Uncertain");
+    assert!(
+        err_uncertain.contains("lease/fencing lost")
+            && err_uncertain.contains("post_dispatch_error"),
+        "erro inesperado ao perder fencing em Uncertain: {err_uncertain}"
+    );
+    assert_eq!(store.mark_running_succeeded.load(Ordering::SeqCst), 2);
+    assert_eq!(store.finish_rejected.load(Ordering::SeqCst), 2);
+
+    // 3. Caminho Failed (DeniedByGate): finish retorna Ok(false) -> Err fail-closed.
+    let op_denied = Digest32::blake3(b"fencing-loss", b"op-denied");
+    store.inner.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_denied,
+        Digest32([8u8; 32]),
+        Digest32([1u8; 32]),
+        "publish",
+        "forbidden-scope",
+        vec![Channel::Network],
+        json!({"case": "denied"}),
+        Digest32([2u8; 32]),
+    );
+    let err_denied = daemon
+        .process_one(now)
+        .await
+        .expect_err("process_one deve falhar fechado quando finish retorna Ok(false) em Failed");
+    assert!(
+        err_denied.contains("lease/fencing lost") && err_denied.contains("gate_denied"),
+        "erro inesperado ao perder fencing em Failed: {err_denied}"
+    );
+    assert_eq!(store.finish_rejected.load(Ordering::SeqCst), 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
