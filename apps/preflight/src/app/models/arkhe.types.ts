@@ -1,4 +1,23 @@
 export type {JumbfContainerType, JumbfScanResult} from '../services/jumbf-c2pa-scanner';
+export type {
+  EpistemicTauCheckLike,
+  EpistemicTauDescriptor,
+  EpistemicTauEvidence,
+  EpistemicTauReportLike,
+  EpistemicTauResolverInput,
+  EpistemicTauSnapshot,
+  EpistemicTauSourceKind,
+  EpistemicTauState,
+  EpistemicTauTone,
+  EpistemicTauWcagColors,
+} from './epistemic-tau.contract';
+export {
+  EPISTEMIC_TAU_DESCRIPTORS,
+  EPISTEMIC_TAU_STATES,
+  EPISTEMIC_TAU_WCAG_PALETTE,
+  PREFLIGHT_PAGE_BACKGROUND_HEX,
+} from './epistemic-tau.contract';
+import type {EpistemicTauSnapshot} from './epistemic-tau.contract';
 
 export type CheckResultStatus = 'PASS' | 'FAIL' | 'WARN' | 'NOT_CHECKED';
 export type CheckSeverity = 'hard' | 'external' | 'heuristic';
@@ -163,6 +182,7 @@ export interface PreflightVerificationReport {
   releaseIssues: string[];
   selftestPassed: boolean;
   executionTimeMs: number;
+  epistemicTau?: EpistemicTauSnapshot;
 }
 
 export interface GoldenVectorResult {

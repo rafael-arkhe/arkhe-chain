@@ -1491,3 +1491,229 @@ def test_disk_shard_verifier_blocks_sha256_tampering_and_v2_suite_leakage(tmp_pa
     assert leaked_decision.status == AssuranceGateStatus.FAILED
     assert leaked_decision.protocol_assurance_passed is False
     assert "contamination_detected:ngram_overlap" in leaked_decision.reasons
+
+
+def test_verify_shards_on_disk_reports_item_level_and_per_suite_contamination(tmp_path: Path):
+    """Garante paridade de cálculo por item e preenchimento de suite_contamination_rates_pct em verify_shards_on_disk."""
+    # Suítes sintéticas controladas: 4 itens em f2-suite-alpha e 2 itens em f6-suite-beta (total = 6 itens).
+    # Cada item possui > 5 tokens para que a taxa por n-grama divirja da taxa por item (1/6 = 16.666667%).
+    suite_alpha = tmp_path / "f2-suite-alpha.jsonl"
+    suite_alpha.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "alpha-1",
+                        "prompt": (
+                            "resolva o sistema linear esparso usando fatoracao cholesky "
+                            "deterministica com precisao dupla em malha regular"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-2",
+                        "prompt": (
+                            "derive a complexidade assintotica do algoritmo de ordenacao "
+                            "por intercalacao externa em blocos sequenciais"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-3",
+                        "prompt": (
+                            "verifique a invariancia topologica de arvores rubro negras "
+                            "apos insercoes balanceadas consecutivas"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-4",
+                        "prompt": (
+                            "calcule o espectro de autovalores de matrizes simetricas "
+                            "tridiagonais por iteracao qr deslocada"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    suite_beta = tmp_path / "f6-suite-beta.jsonl"
+    suite_beta.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "beta-1",
+                        "prompt": (
+                            "modele a propagacao acustica em dutos cilindricos com "
+                            "condicoes de contorno absorventes estacionarias"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "beta-2",
+                        "prompt": (
+                            "estime a taxa de decaimento radioativo em cadeias acopladas "
+                            "com integracao numerica simplética"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    eval_suites = {
+        "f2-suite-alpha": suite_alpha,
+        "f6-suite-beta": suite_beta,
+    }
+
+    valid_pin = tmp_path / "arkhe-item-parity-pin.toml"
+    valid_pin.write_text(
+        'id = "arkhe-item-parity-pin"\n'
+        f'snapshot = "sha256:{_hex64("c")}"\n'
+        "temperature = 0.0\n"
+        "seed = 17\n"
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
+
+    clean_shard = tmp_path / "shard-clean.jsonl"
+    clean_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "engenharia agricola tropical com irrigacao gotejada controlada "
+                    "por sensores capacitivos no cerrado brasileiro"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    leaked_shard = tmp_path / "shard-leaked.jsonl"
+    leaked_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "documento de pre treino contendo trecho vazado: "
+                    "resolva o sistema linear esparso usando fatoracao cholesky "
+                    "deterministica com precisao dupla em malha regular"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _make_contract(shard_id: str, shard_path: Path) -> PretrainingDataTokenizerContract:
+        return PretrainingDataTokenizerContract(
+            model_scale_billions=7.0,
+            shards=(
+                ShardManifestEntry(
+                    shard_id=shard_id,
+                    sha256=sha256_file(shard_path),
+                    token_count=128,
+                ),
+            ),
+            minhash_lsh=MinHashLshConfig(num_perm=64, lsh_threshold=0.8, ngram_size=5, num_bands=8),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=("f2-suite-alpha", "f6-suite-beta"),
+                ngram_size=5,
+                blocked_ngrams_index_sha256=_hex64("3"),
+            ),
+            tokenizer=FrozenBpeTokenizerSpec(
+                kind="byte_level_bpe",
+                vocab_size=65_536,
+                frozen_sha256=_hex64("4"),
+                supported_domains=("pt-BR", "code"),
+                pt_br_fertility=1.42,
+                max_pt_br_fertility=1.8,
+            ),
+        )
+
+    # 1. Controle limpo: 0/6 itens contaminados e taxas por suíte preenchidas com 0.0
+    clean_contract = _make_contract("shard-clean", clean_shard)
+    clean_map = {"shard-clean": clean_shard}
+    clean_report = verify_shards_on_disk(
+        clean_contract,
+        clean_map,
+        eval_suites,
+        pin_path=valid_pin,
+        fail_closed=True,
+    )
+    clean_ref = verify_pretraining_shards_on_disk(
+        clean_contract,
+        clean_map,
+        benchmark_suite_paths=eval_suites,
+    )
+    assert clean_report.passed is True
+    assert clean_report.total_eval_items == 6
+    assert clean_report.contaminated_eval_items == 0
+    assert clean_report.eval_contamination_rate_pct == 0.0
+    assert clean_report.suite_contamination_rates_pct == {
+        "f2-suite-alpha": 0.0,
+        "f6-suite-beta": 0.0,
+    }
+    assert clean_report.eval_contamination_rate_pct == clean_ref.eval_contamination_rate_pct
+    assert clean_report.suite_contamination_rates_pct == clean_ref.suite_contamination_rates_pct
+    assert clean_report.contaminated_eval_items == clean_ref.contaminated_eval_items
+    assert clean_report.total_eval_items == clean_ref.total_eval_items
+    assert clean_report.documents_scanned == clean_ref.documents_scanned
+    assert clean_report.pin_id == "arkhe-item-parity-pin"
+    assert clean_report.report_digest == clean_report.compute_digest()
+
+    # 2. Vazamento de 1 item em f2-suite-alpha: taxa global = 1/6 (16.666667%), alpha = 25.0%, beta = 0.0%
+    leaked_contract = _make_contract("shard-leaked", leaked_shard)
+    leaked_map = {"shard-leaked": leaked_shard}
+    leaked_report = verify_shards_on_disk(
+        leaked_contract,
+        leaked_map,
+        eval_suites,
+        pin_path=valid_pin,
+        fail_closed=False,
+    )
+    with pytest.raises(ExperimentContractError) as exc_ref:
+        verify_pretraining_shards_on_disk(
+            leaked_contract,
+            leaked_map,
+            benchmark_suite_paths=eval_suites,
+        )
+    leaked_ref = exc_ref.value.report
+    assert leaked_ref is not None
+
+    assert leaked_report.passed is False
+    assert leaked_report.contaminated_shards == ("shard-leaked",)
+    assert "eval_contamination_detected" in leaked_report.reasons
+    assert leaked_report.total_eval_items == 6
+    assert leaked_report.contaminated_eval_items == 1
+    assert leaked_report.eval_contamination_rate_pct == round((1 / 6) * 100.0, 6)
+    assert leaked_report.suite_contamination_rates_pct == {
+        "f2-suite-alpha": 25.0,
+        "f6-suite-beta": 0.0,
+    }
+    assert leaked_report.eval_contamination_rate_pct == leaked_ref.eval_contamination_rate_pct
+    assert leaked_report.suite_contamination_rates_pct == leaked_ref.suite_contamination_rates_pct
+    assert leaked_report.contaminated_eval_items == leaked_ref.contaminated_eval_items
+    assert leaked_report.total_eval_items == leaked_ref.total_eval_items
+    assert leaked_report.documents_scanned == leaked_ref.documents_scanned
+    assert leaked_report.report_digest == leaked_report.compute_digest()

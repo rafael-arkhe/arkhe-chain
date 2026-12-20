@@ -901,6 +901,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             "rafael-arkhe/arkhe-os",
             "rafael-arkhe/arkhe-solana",
             "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/rbb-arkhe",
         }
         self.assertEqual(
             {entry["repo"] for entry in tcb["workspaces"].values()},

@@ -6,7 +6,7 @@ import {
   ArkheStatusRegionComponent,
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
-import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
+import {ArkheLedger, EpistemicTauSnapshot, PreflightVerificationReport} from '../models/arkhe.types';
 import {
   AudioDeckView,
   C2paVerifiedStatus,
@@ -17,6 +17,7 @@ import {
   LocalJumbfNotice,
 } from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
+import {deriveEpistemicTauSnapshot} from '../services/preflight-verifier-core';
 import {SampleScenario} from '../services/sample-ledgers';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 import {ReportExportActionsComponent} from './report-export-actions.component';
@@ -198,6 +199,49 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
             </section>
           }
         }
+      </arkhe-status-region>
+
+      <!-- Epistemic Tau Status Region (WCAG 2.2 SC 4.1.3 / 1.4.3 / 1.4.11) -->
+      <arkhe-status-region
+        data-testid="preflight-epistemic-tau-region"
+        ariaLabel="Estado epistêmico tau da verificação"
+        [announcement]="resolvedEpistemicTau().announcementPtBr">
+        @let tau = resolvedEpistemicTau();
+        <section
+          data-testid="preflight-epistemic-tau-card"
+          [attr.data-tau-state]="tau.state"
+          aria-label="Resumo do estado epistêmico tau"
+          class="rounded-2xl border-2 px-5 py-4 transition-colors"
+          [class.preflight-tau-verified]="tau.state === 'VERIFICADO'"
+          [class.preflight-tau-hold]="tau.state === 'HOLD'"
+          [class.preflight-tau-indeterminate]="tau.state === 'INDETERMINATE'"
+          [class.preflight-tau-not-demonstrated]="tau.state === 'NAO_DEMONSTRADO'">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="space-y-1 min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  data-testid="preflight-epistemic-tau-badge"
+                  class="text-xs font-mono font-bold px-2.5 py-1 rounded-full border border-current">
+                  {{ tau.descriptor.shortBadgePtBr }}
+                </span>
+                <span data-testid="preflight-epistemic-tau-label" class="text-sm font-semibold">
+                  Estado Epistêmico: {{ tau.descriptor.labelPtBr }}
+                </span>
+              </div>
+              <p data-testid="preflight-epistemic-tau-description" class="text-xs leading-relaxed opacity-95">
+                {{ tau.descriptor.descriptionPtBr }}
+              </p>
+            </div>
+            <div class="text-right font-mono text-xs shrink-0 space-y-0.5">
+              <div data-testid="preflight-epistemic-tau-source" class="font-semibold">
+                Fonte: {{ tau.evidence.sourceLabelPtBr }}
+              </div>
+              <div data-testid="preflight-epistemic-tau-evidence" class="opacity-95">
+                {{ tau.evidence.summaryPtBr }}
+              </div>
+            </div>
+          </div>
+        </section>
       </arkhe-status-region>
 
       <!-- Status Banner -->
@@ -401,7 +445,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
             <button
               type="button"
               (click)="toggleArtifactTrustPolicy.emit()"
-              class="text-[10px] text-cyan-400 hover:underline cursor-pointer">
+              class="preflight-target-min inline-flex items-center justify-center px-2 py-1 rounded border preflight-control-border text-[11px] text-cyan-300 hover:underline cursor-pointer">
               Alternar
             </button>
           </div>
@@ -573,6 +617,7 @@ export class CockpitTabComponent {
   readonly c2paStore = inject(C2paInspectionStore);
 
   readonly verificationReport = input<PreflightVerificationReport | null>(null);
+  readonly epistemicTau = input<EpistemicTauSnapshot | null>(null);
   readonly scenarios = input.required<readonly SampleScenario[]>();
   readonly selectedScenarioId = input.required<string>();
   readonly appVersion = input.required<string>();
@@ -602,6 +647,12 @@ export class CockpitTabComponent {
 
   readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
   readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());
+  readonly resolvedEpistemicTau = computed<EpistemicTauSnapshot>(() => {
+    const provided = this.epistemicTau();
+    if (provided) return provided;
+    const rep = this.verificationReport();
+    return rep?.epistemicTau ?? deriveEpistemicTauSnapshot({report: rep});
+  });
 
   readonly trackATitle = computed(() => {
     const fileName = this.audioAName().trim();

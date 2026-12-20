@@ -1,5 +1,10 @@
 import {
   ArkheLedger,
+  EPISTEMIC_TAU_DESCRIPTORS,
+  EpistemicTauEvidence,
+  EpistemicTauResolverInput,
+  EpistemicTauSnapshot,
+  EpistemicTauState,
   GoldenVectorResult,
   JumbfScanResult,
   MMRPeak,
@@ -475,6 +480,157 @@ export function checkTrustContext(
   });
 
   return checks;
+}
+
+/**
+ * Deriva o estado epistêmico discreto `τ` a partir do relatório real de verificação
+ * e do estado de execução do runtime em disciplina fail-closed.
+ */
+export function deriveEpistemicTauSnapshot(input: EpistemicTauResolverInput): EpistemicTauSnapshot {
+  const updatedAt = input.report?.timestamp ?? new Date().toISOString();
+
+  if (input.isVerifying) {
+    const descriptor = EPISTEMIC_TAU_DESCRIPTORS.INDETERMINATE;
+    const summaryPtBr = 'Verificação preflight em execução; aguardando conclusão dos checks criptográficos.';
+    const evidence: EpistemicTauEvidence = {
+      source: 'preflight_pending',
+      sourceLabelPtBr: 'Runtime Preflight (em execução)',
+      summaryPtBr,
+      totalChecks: input.report?.checks.length ?? 0,
+      passCount: 0,
+      failCount: 0,
+      warnCount: 0,
+      notCheckedCount: 0,
+      hardFailureIds: [],
+      releaseIssues: [],
+      executionTimeMs: null,
+      mode: input.report?.mode ?? null,
+    };
+    return {
+      state: 'INDETERMINATE',
+      descriptor,
+      evidence,
+      announcementPtBr: `${descriptor.ariaAnnouncementPrefixPtBr} ${summaryPtBr}`,
+      updatedAt,
+    };
+  }
+
+  if (input.verificationError && input.verificationError.trim().length > 0) {
+    const descriptor = EPISTEMIC_TAU_DESCRIPTORS.INDETERMINATE;
+    const summaryPtBr = `Execução interrompida por erro de verificação: ${input.verificationError.trim()}`;
+    const evidence: EpistemicTauEvidence = {
+      source: 'preflight_worker_error',
+      sourceLabelPtBr: 'Erro no motor de verificação',
+      summaryPtBr,
+      totalChecks: 0,
+      passCount: 0,
+      failCount: 0,
+      warnCount: 0,
+      notCheckedCount: 0,
+      hardFailureIds: [],
+      releaseIssues: [],
+      executionTimeMs: null,
+      mode: input.report?.mode ?? null,
+    };
+    return {
+      state: 'INDETERMINATE',
+      descriptor,
+      evidence,
+      announcementPtBr: `${descriptor.ariaAnnouncementPrefixPtBr} ${summaryPtBr}`,
+      updatedAt,
+    };
+  }
+
+  const rep = input.report;
+  if (!rep || rep.checks.length === 0) {
+    const descriptor = EPISTEMIC_TAU_DESCRIPTORS.NAO_DEMONSTRADO;
+    const summaryPtBr = 'Nenhum check criptográfico executado para o artefato atual.';
+    const evidence: EpistemicTauEvidence = {
+      source: rep ? 'preflight_runtime' : 'preflight_pending',
+      sourceLabelPtBr: rep ? 'Relatório sem checks executados' : 'Aguardando verificação inicial',
+      summaryPtBr,
+      totalChecks: 0,
+      passCount: 0,
+      failCount: 0,
+      warnCount: 0,
+      notCheckedCount: 0,
+      hardFailureIds: [],
+      releaseIssues: rep?.releaseIssues ?? [],
+      executionTimeMs: rep ? rep.executionTimeMs : null,
+      mode: rep?.mode ?? null,
+    };
+    return {
+      state: 'NAO_DEMONSTRADO',
+      descriptor,
+      evidence,
+      announcementPtBr: `${descriptor.ariaAnnouncementPrefixPtBr} ${summaryPtBr}`,
+      updatedAt,
+    };
+  }
+
+  let passCount = 0;
+  let failCount = 0;
+  let warnCount = 0;
+  let notCheckedCount = 0;
+  for (const check of rep.checks) {
+    if (check.result === 'PASS') passCount += 1;
+    else if (check.result === 'FAIL') failCount += 1;
+    else if (check.result === 'WARN') warnCount += 1;
+    else if (check.result === 'NOT_CHECKED') notCheckedCount += 1;
+  }
+
+  const hardFailureIds = rep.hardFailures.map(f => f.id);
+  let state: EpistemicTauState;
+  let summaryPtBr: string;
+
+  if (rep.overallStatus === 'FAIL') {
+    if (hardFailureIds.length === 0 && failCount === 0 && notCheckedCount > 0) {
+      state = 'NAO_DEMONSTRADO';
+      summaryPtBr =
+        `Evidência ausente em ${notCheckedCount} verificação(ões) obrigatória(s) ` +
+        `(${passCount}/${rep.checks.length} aprovadas; sem demonstração completa para release).`;
+    } else {
+      state = 'HOLD';
+      const idsPart = hardFailureIds.length > 0 ? ` [${hardFailureIds.join(', ')}]` : '';
+      summaryPtBr =
+        `${hardFailureIds.length} falha(s) impeditiva(s)${idsPart} e ` +
+        `${rep.releaseIssues.length} bloqueio(s) de portão de release em modo ${rep.mode}.`;
+    }
+  } else if (!rep.isReleaseGrade || warnCount > 0 || notCheckedCount > 0) {
+    state = 'INDETERMINATE';
+    summaryPtBr =
+      `Evidência parcial em modo ${rep.mode}: ${passCount}/${rep.checks.length} aprovadas, ` +
+      `${warnCount} alerta(s) e ${notCheckedCount} check(s) não verificado(s).`;
+  } else {
+    state = 'VERIFICADO';
+    summaryPtBr =
+      `${passCount}/${rep.checks.length} invariantes aprovados em modo ${rep.mode} ` +
+      `em ${rep.executionTimeMs.toFixed(2)} ms.`;
+  }
+
+  const descriptor = EPISTEMIC_TAU_DESCRIPTORS[state];
+  const evidence: EpistemicTauEvidence = {
+    source: 'preflight_runtime',
+    sourceLabelPtBr: `Motor Preflight (${rep.mode})`,
+    summaryPtBr,
+    totalChecks: rep.checks.length,
+    passCount,
+    failCount,
+    warnCount,
+    notCheckedCount,
+    hardFailureIds,
+    releaseIssues: rep.releaseIssues,
+    executionTimeMs: rep.executionTimeMs,
+    mode: rep.mode,
+  };
+
+  return {
+    state,
+    descriptor,
+    evidence,
+    announcementPtBr: `${descriptor.ariaAnnouncementPrefixPtBr} ${summaryPtBr}`,
+    updatedAt,
+  };
 }
 
 export function enforceReleaseGates(checks: PreflightCheck[]): [boolean, string[]] {
