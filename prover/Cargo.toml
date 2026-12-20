@@ -17,6 +17,7 @@ version = "0.1.0"
 arkhe-afir = { path = "../p2p/crates/l2-provenance/arkhe-afir" }
 arkhe-crypto = { path = "../p2p/crates/common/arkhe-crypto" }
 arkhe-hyperspace-sdk = { path = "../p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "90beb63a0c843be5e8375bbaa1d5537535155192", default-features = false }
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 hex = "0.4"

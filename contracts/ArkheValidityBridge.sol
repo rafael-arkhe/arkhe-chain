@@ -291,7 +291,7 @@ contract ArkheValidityBridge {
             revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
         (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
-            .verifyTeeAttestation(proofSchemeId, settlementDigest, proofDigest, teeAttestation);
+            .verifyTeeAttestation(proofSchemeId, settlementDigest, proofDigest, bytes32(blockNumber), teeAttestation);
         if (!teeOk) {
             revert SettlementRejected(
                 teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason

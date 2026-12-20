@@ -33,6 +33,15 @@ pub const DEFAULT_SAFETY_DAEMON_SOCKET: &str = "/tmp/arkhe-safety-daemon.sock";
 /// Variável de ambiente canônica para o caminho do socket Unix do daemon de segurança.
 pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
 
+/// Quantidade nominal de graus de liberdade (DOFs) do anel EtherCAT superior.
+pub const ETHERCAT_UPPER_DOF_COUNT: u8 = 18;
+
+/// Quantidade nominal de graus de liberdade (DOFs) do anel EtherCAT inferior.
+pub const ETHERCAT_LOWER_DOF_COUNT: u8 = 15;
+
+/// Orçamento máximo de tempo de ciclo do barramento EtherCAT em 1 kHz (em microssegundos).
+pub const ETHERCAT_MAX_CYCLE_TIME_US: u64 = 1_000;
+
 /// Erros fail-closed de serialização, enquadramento ou verificação criptográfica do protocolo.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
@@ -62,6 +71,118 @@ pub enum ProtocolError {
     },
     #[error("atualização de heartbeat on-chain inválida: {0}")]
     InvalidHeartbeatUpdate(String),
+    #[error("regressão de relógio monotônico detectada: anterior={previous_ns} ns > atual={current_ns} ns")]
+    ClockFault { previous_ns: u64, current_ns: u64 },
+}
+
+/// Carimbo de tempo estritamente monotônico em nanossegundos (`CLOCK_MONOTONIC` / `Instant`).
+///
+/// Substitui inteiros brutos (`u64`/`i64`) em janelas temporais de watchdog e não
+/// implementa conversões a partir de `std::time::SystemTime` (sujeito a saltos NTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MonotonicTimestampNs(u64);
+
+impl MonotonicTimestampNs {
+    /// Constrói um timestamp monotônico explícito em nanossegundos.
+    #[must_use]
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    /// Constrói um timestamp monotônico explícito a partir de milissegundos.
+    #[must_use]
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(millis.saturating_mul(1_000_000))
+    }
+
+    /// Retorna o valor interno em nanossegundos monotônicos.
+    #[must_use]
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    /// Deriva um timestamp monotônico a partir de um [`std::time::Instant`] relativo à `origin`.
+    ///
+    /// Falha fechado com [`ProtocolError::ClockFault`] caso `instant` seja anterior a `origin`.
+    pub fn from_instant_since(
+        origin: std::time::Instant,
+        instant: std::time::Instant,
+    ) -> Result<Self, ProtocolError> {
+        match instant.checked_duration_since(origin) {
+            Some(elapsed) => Ok(Self(elapsed.as_nanos().min(u64::MAX as u128) as u64)),
+            None => {
+                let regression_ns = origin
+                    .saturating_duration_since(instant)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                Err(ProtocolError::ClockFault {
+                    previous_ns: regression_ns.max(1),
+                    current_ns: 0,
+                })
+            }
+        }
+    }
+
+    /// Calcula o intervalo monotônico decorrido em nanossegundos até `current`.
+    pub fn checked_elapsed_ns(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ns(self, current)
+    }
+
+    /// Calcula o intervalo monotônico decorrido em milissegundos até `current`.
+    pub fn checked_elapsed_ms(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ms(self, current)
+    }
+}
+
+/// Calcula o delta monotônico em nanossegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+///
+/// # Exemplos (`compile_fail`)
+///
+/// Passar `std::time::SystemTime` (sujeito a saltos NTP) falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+/// use std::time::SystemTime;
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let wall_clock = SystemTime::now();
+/// let _ = checked_elapsed_ns(previous, wall_clock);
+/// ```
+///
+/// Passar um `u64` bruto sem o newtype [`MonotonicTimestampNs`] falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let _ = checked_elapsed_ns(previous, 2_000_000u64);
+/// ```
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ns(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    current
+        .as_nanos()
+        .checked_sub(previous.as_nanos())
+        .ok_or(ProtocolError::ClockFault {
+            previous_ns: previous.as_nanos(),
+            current_ns: current.as_nanos(),
+        })
+}
+
+/// Calcula o delta monotônico em milissegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ms(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    checked_elapsed_ns(previous, current).map(|elapsed_ns| elapsed_ns / 1_000_000)
 }
 
 /// Estado qualitativo de 4 estágios do E-stop (`CG-5`).
@@ -81,6 +202,15 @@ impl SafetyEStopState {
     }
 }
 
+/// Limiar de supervisão de tick do watchdog monotônico (`10 ms`, `CG-4`).
+pub const WATCHDOG_TICK_WARNING_NS: u64 = 10_000_000;
+
+/// Limiar de escalonamento para parada ativa do watchdog monotônico (`500 ms`, `CG-4`).
+pub const WATCHDOG_ACTIVE_STOP_NS: u64 = 500_000_000;
+
+/// Limiar de desenergização certificada do watchdog monotônico (`2 s`, `CG-4`).
+pub const WATCHDOG_DE_ENERGIZED_NS: u64 = 2_000_000_000;
+
 /// Nível do watchdog hierárquico monotônico (`CG-4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -90,6 +220,98 @@ pub enum SafetyWatchdogLevel {
     ActiveStopEscalated,
     CertifiedDeEnergized,
     ClockFault,
+}
+
+impl SafetyWatchdogLevel {
+    /// Avalia uma janela temporal monotônica entre `previous` e `current`.
+    ///
+    /// Falha fechado com [`SafetyWatchdogLevel::ClockFault`] em qualquer regressão
+    /// temporal (`current < previous`), impedindo que saltos negativos mascarem timeouts.
+    #[must_use = "avaliação de janela do watchdog não deve ser descartada silenciosamente"]
+    pub fn evaluate_window(previous: MonotonicTimestampNs, current: MonotonicTimestampNs) -> Self {
+        match checked_elapsed_ns(previous, current) {
+            Err(_) => Self::ClockFault,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_DE_ENERGIZED_NS => Self::CertifiedDeEnergized,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_ACTIVE_STOP_NS => Self::ActiveStopEscalated,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_TICK_WARNING_NS => Self::TickWarning,
+            Ok(_) => Self::Healthy,
+        }
+    }
+
+    /// Retorna `true` quando o nível indica falha de monotonicidade do relógio.
+    #[must_use]
+    pub const fn is_clock_fault(self) -> bool {
+        matches!(self, Self::ClockFault)
+    }
+}
+
+/// Estado da topologia física do anel redundante EtherCAT de 18/15 DOFs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EtherCatRingTopologyState {
+    /// Anel redundante fechado e íntegro nas duas portas.
+    ClosedRing,
+    /// Corte único detectado: tráfego bidirecional ativo mantendo todos os DOFs alcançáveis com alerta.
+    SingleCutDegraded,
+    /// Corte duplo ou perda de segmento que isola escravos: requer transição fail-closed.
+    DoubleCutFault,
+}
+
+/// Contrato unificado de diagnóstico de topologia e latência do anel EtherCAT (18/15 DOFs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EtherCatRingDiagnostics {
+    pub topology_state: EtherCatRingTopologyState,
+    pub upper_dof: u8,
+    pub lower_dof: u8,
+    pub cycle_time_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<String>,
+}
+
+impl EtherCatRingDiagnostics {
+    /// Avalia a topologia e o envelope de latência de 1 kHz do anel EtherCAT de forma fail-closed.
+    ///
+    /// - Mantém [`SafetyEStopState::Nominal`] em [`EtherCatRingTopologyState::ClosedRing`] e em
+    ///   [`EtherCatRingTopologyState::SingleCutDegraded`] quando `upper_dof == 18`, `lower_dof == 15`
+    ///   e `cycle_time_us <= 1000`.
+    /// - Transiciona fail-closed para [`SafetyEStopState::DeEnergized`] em
+    ///   [`EtherCatRingTopologyState::DoubleCutFault`], estouro de latência (`cycle_time_us > 1000`)
+    ///   ou perda de DOFs em qualquer um dos dois anéis.
+    #[must_use = "avaliação de falha do anel EtherCAT não deve ser descartada silenciosamente"]
+    pub fn evaluate_ring_fault(&self) -> SafetyEStopState {
+        if self.upper_dof != ETHERCAT_UPPER_DOF_COUNT || self.lower_dof != ETHERCAT_LOWER_DOF_COUNT
+        {
+            return SafetyEStopState::DeEnergized;
+        }
+        if self.cycle_time_us > ETHERCAT_MAX_CYCLE_TIME_US {
+            return SafetyEStopState::DeEnergized;
+        }
+        match self.topology_state {
+            EtherCatRingTopologyState::ClosedRing
+            | EtherCatRingTopologyState::SingleCutDegraded => SafetyEStopState::Nominal,
+            EtherCatRingTopologyState::DoubleCutFault => SafetyEStopState::DeEnergized,
+        }
+    }
+
+    /// Retorna o código de alerta determinístico quando o anel está degradado ou fora do envelope.
+    #[must_use = "código de alerta do anel EtherCAT não deve ser descartado silenciosamente"]
+    pub fn degraded_alert_code(&self) -> Option<&'static str> {
+        if self.topology_state == EtherCatRingTopologyState::DoubleCutFault {
+            return Some("ETHERCAT_DOUBLE_CUT_FAULT");
+        }
+        if self.upper_dof != ETHERCAT_UPPER_DOF_COUNT || self.lower_dof != ETHERCAT_LOWER_DOF_COUNT
+        {
+            return Some("ETHERCAT_DOF_MISMATCH");
+        }
+        if self.cycle_time_us > ETHERCAT_MAX_CYCLE_TIME_US {
+            return Some("ETHERCAT_CYCLE_LATENCY_OVERRUN");
+        }
+        match self.topology_state {
+            EtherCatRingTopologyState::ClosedRing => None,
+            EtherCatRingTopologyState::SingleCutDegraded => Some("ETHERCAT_SINGLE_CUT_DEGRADED"),
+            EtherCatRingTopologyState::DoubleCutFault => Some("ETHERCAT_DOUBLE_CUT_FAULT"),
+        }
+    }
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).
@@ -503,12 +725,15 @@ pub struct CanonicalSafetyResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<CanonicalSafetyReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethercat_ring: Option<EtherCatRingDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 impl CanonicalSafetyResponse {
     /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
-    /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain/externo válido.
+    /// saudável, sem E-stop/STO ativo, auditoria íntegra, heartbeat on-chain/externo válido
+    /// e anel EtherCAT (quando reportado) dentro do envelope fail-closed.
     ///
     /// # Exemplo (`compile_fail`)
     ///
@@ -541,6 +766,7 @@ impl CanonicalSafetyResponse {
     ///     command_evaluation: None,
     ///     capability_decision: None,
     ///     receipt: None,
+    ///     ethercat_ring: None,
     ///     error: None,
     /// };
     /// response.is_nominal_for_actuation();
@@ -551,10 +777,15 @@ impl CanonicalSafetyResponse {
             Some(stage) => stage == "NOMINAL",
             None => true,
         };
+        let ring_nominal = match self.ethercat_ring.as_ref() {
+            Some(ring) => ring.evaluate_ring_fault() == SafetyEStopState::Nominal,
+            None => true,
+        };
         self.ok
             && self.safety_state == SafetyEStopState::Nominal
             && self.watchdog_level == SafetyWatchdogLevel::Healthy
             && stage_nominal
+            && ring_nominal
             && !self.hardware_estop_active
             && !self.sto_latched
             && self.audit_healthy

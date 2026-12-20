@@ -354,6 +354,7 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
             &bridge_clone,
             Duration::from_millis(50),
             Some(&hb_clone),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_rx,
         )
         .await;

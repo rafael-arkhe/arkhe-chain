@@ -33,16 +33,6 @@ const FLAT_CSV_HEADERS = [
   'detail',
 ] as const;
 
-function escapeHtml(value: unknown): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function sanitizeFileSlug(input: string): string {
   const cleaned = input
     .slice(0, 24)
@@ -215,86 +205,137 @@ export class ReportExportService {
     this.triggerRawBlobDownload(blob, fileName);
   }
 
-  buildPrintableReportHtml(ctx: ReportExportContext): string {
+  buildPrintableReportFragment(ctx: ReportExportContext): DocumentFragment {
     const {report, ledger, audioMetrics} = ctx;
-    const metricCardsHtml = audioMetrics.cards
-      .map(
-        card => `
-          <div class="print-metric-card">
-            <div class="print-metric-label">${escapeHtml(card.label)}</div>
-            <div class="print-metric-value">${escapeHtml(card.value)}</div>
-            <div class="print-metric-detail">${escapeHtml(card.detail)}</div>
-          </div>`
-      )
-      .join('');
+    const fragment = document.createDocumentFragment();
 
-    const checksRowsHtml = report.checks
-      .map(
-        check => `
-          <tr>
-            <td class="print-mono"><strong>${escapeHtml(check.result)}</strong></td>
-            <td class="print-mono">${escapeHtml(check.id)}</td>
-            <td>${escapeHtml(check.name)}</td>
-            <td class="print-mono">${escapeHtml(check.severity)}</td>
-            <td>${escapeHtml(check.category ?? '—')}</td>
-            <td class="print-mono print-detail">${escapeHtml(check.detail)}</td>
-          </tr>`
-      )
-      .join('');
+    const makeEl = <K extends keyof HTMLElementTagNameMap>(
+      tag: K,
+      className?: string,
+      text?: string,
+    ): HTMLElementTagNameMap[K] => {
+      const el = document.createElement(tag);
+      if (className) {
+        el.className = className;
+      }
+      if (text !== undefined) {
+        el.textContent = text;
+      }
+      return el;
+    };
 
-    return `
-      <article class="arkhe-print-report" lang="pt-BR">
-        <header class="print-header">
-          <div>
-            <h1>Relatório de Verificação Arkhe Preflight</h1>
-            <p class="print-subtitle">Versão v${escapeHtml(ctx.appVersion)} · Modo ${escapeHtml(report.mode.toUpperCase())} · Gerado em ${escapeHtml(report.timestamp)}</p>
-          </div>
-          <div class="print-verdict ${report.overallStatus === 'PASS' ? 'print-verdict-pass' : 'print-verdict-fail'}">
-            ${escapeHtml(report.overallStatus)} (${report.overallStatus === 'PASS' ? 'Aprovado' : 'Reprovado'})
-          </div>
-        </header>
+    const article = makeEl('article', 'arkhe-print-report');
+    article.setAttribute('lang', 'pt-BR');
 
-        <section class="print-section">
-          <h2>Resumo Executivo</h2>
-          <dl class="print-meta-grid">
-            <div><dt>Alvo A</dt><dd>${escapeHtml(ledger.target_a.title)} — ${escapeHtml(ledger.target_a.artist)} (${escapeHtml(ledger.target_a.year)})</dd></div>
-            <div><dt>Alvo B</dt><dd>${escapeHtml(ledger.target_b.title)} — ${escapeHtml(ledger.target_b.artist)} (${escapeHtml(ledger.target_b.year)})</dd></div>
-            <div><dt>Política de Confiança</dt><dd class="print-mono">${escapeHtml(report.trustPolicy)}</dd></div>
-            <div><dt>Tempo de Execução</dt><dd class="print-mono">${escapeHtml(report.executionTimeMs.toFixed(2))} ms</dd></div>
-            <div><dt>Content Hash</dt><dd class="print-mono">${escapeHtml(report.contentHash ?? '—')}</dd></div>
-            <div><dt>Assinatura On-Chain</dt><dd class="print-mono">${escapeHtml(report.txSignature ?? 'Sem ancoragem')}</dd></div>
-          </dl>
-        </section>
+    const header = makeEl('header', 'print-header');
+    const titleWrap = makeEl('div');
+    titleWrap.appendChild(makeEl('h1', undefined, 'Relatório de Verificação Arkhe Preflight'));
+    titleWrap.appendChild(
+      makeEl(
+        'p',
+        'print-subtitle',
+        `Versão v${ctx.appVersion} · Modo ${report.mode.toUpperCase()} · Gerado em ${report.timestamp}`,
+      ),
+    );
+    header.appendChild(titleWrap);
 
-        <section class="print-section">
-          <h2>Métricas Comparativas de Áudio (${escapeHtml(audioMetrics.badgeLabel)})</h2>
-          <p class="print-note">${escapeHtml(audioMetrics.methodNote)}</p>
-          ${audioMetrics.errorDetail ? `<p class="print-error">${escapeHtml(audioMetrics.errorDetail)}</p>` : ''}
-          <div class="print-metrics-grid">
-            ${metricCardsHtml || '<p class="print-note">Nenhuma métrica comparativa disponível.</p>'}
-          </div>
-        </section>
+    const verdictClass =
+      report.overallStatus === 'PASS' ? 'print-verdict-pass' : 'print-verdict-fail';
+    const verdictLabel = report.overallStatus === 'PASS' ? 'Aprovado' : 'Reprovado';
+    header.appendChild(
+      makeEl(
+        'div',
+        `print-verdict ${verdictClass}`,
+        `${report.overallStatus} (${verdictLabel})`,
+      ),
+    );
+    article.appendChild(header);
 
-        <section class="print-section">
-          <h2>Matriz de Verificações (${report.checks.length})</h2>
-          <table class="print-table">
-            <thead>
-              <tr>
-                <th>Status</th>
-                <th>ID</th>
-                <th>Verificação</th>
-                <th>Severidade</th>
-                <th>Categoria</th>
-                <th>Detalhes</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${checksRowsHtml}
-            </tbody>
-          </table>
-        </section>
-      </article>
-    `;
+    const summarySection = makeEl('section', 'print-section');
+    summarySection.appendChild(makeEl('h2', undefined, 'Resumo Executivo'));
+    const metaGrid = makeEl('dl', 'print-meta-grid');
+    const metaRows: {term: string; value: string; mono?: boolean}[] = [
+      {
+        term: 'Alvo A',
+        value: `${ledger.target_a.title} — ${ledger.target_a.artist} (${ledger.target_a.year})`,
+      },
+      {
+        term: 'Alvo B',
+        value: `${ledger.target_b.title} — ${ledger.target_b.artist} (${ledger.target_b.year})`,
+      },
+      {term: 'Política de Confiança', value: report.trustPolicy, mono: true},
+      {term: 'Tempo de Execução', value: `${report.executionTimeMs.toFixed(2)} ms`, mono: true},
+      {term: 'Content Hash', value: report.contentHash ?? '—', mono: true},
+      {term: 'Assinatura On-Chain', value: report.txSignature ?? 'Sem ancoragem', mono: true},
+    ];
+    for (const row of metaRows) {
+      const wrapper = makeEl('div');
+      wrapper.appendChild(makeEl('dt', undefined, row.term));
+      wrapper.appendChild(makeEl('dd', row.mono ? 'print-mono' : undefined, row.value));
+      metaGrid.appendChild(wrapper);
+    }
+    summarySection.appendChild(metaGrid);
+    article.appendChild(summarySection);
+
+    const metricsSection = makeEl('section', 'print-section');
+    metricsSection.appendChild(
+      makeEl('h2', undefined, `Métricas Comparativas de Áudio (${audioMetrics.badgeLabel})`),
+    );
+    metricsSection.appendChild(makeEl('p', 'print-note', audioMetrics.methodNote));
+    if (audioMetrics.errorDetail) {
+      metricsSection.appendChild(makeEl('p', 'print-error', audioMetrics.errorDetail));
+    }
+    const metricsGrid = makeEl('div', 'print-metrics-grid');
+    if (audioMetrics.cards.length > 0) {
+      for (const card of audioMetrics.cards) {
+        const cardEl = makeEl('div', 'print-metric-card');
+        cardEl.appendChild(makeEl('div', 'print-metric-label', card.label));
+        cardEl.appendChild(makeEl('div', 'print-metric-value', card.value));
+        cardEl.appendChild(makeEl('div', 'print-metric-detail', card.detail));
+        metricsGrid.appendChild(cardEl);
+      }
+    } else {
+      metricsGrid.appendChild(
+        makeEl('p', 'print-note', 'Nenhuma métrica comparativa disponível.'),
+      );
+    }
+    metricsSection.appendChild(metricsGrid);
+    article.appendChild(metricsSection);
+
+    const checksSection = makeEl('section', 'print-section');
+    checksSection.appendChild(
+      makeEl('h2', undefined, `Matriz de Verificações (${report.checks.length})`),
+    );
+    const table = makeEl('table', 'print-table');
+    const thead = makeEl('thead');
+    const headerRow = makeEl('tr');
+    for (const heading of ['Status', 'ID', 'Verificação', 'Severidade', 'Categoria', 'Detalhes']) {
+      headerRow.appendChild(makeEl('th', undefined, heading));
+    }
+    thead.appendChild(headerRow);
+    table.appendChild(thead);
+
+    const tbody = makeEl('tbody');
+    for (const check of report.checks) {
+      const tr = makeEl('tr');
+
+      const resultCell = makeEl('td', 'print-mono');
+      resultCell.appendChild(makeEl('strong', undefined, check.result));
+      tr.appendChild(resultCell);
+
+      tr.appendChild(makeEl('td', 'print-mono', check.id));
+      tr.appendChild(makeEl('td', undefined, check.name));
+      tr.appendChild(makeEl('td', 'print-mono', check.severity));
+      tr.appendChild(makeEl('td', undefined, check.category ?? '—'));
+      tr.appendChild(makeEl('td', 'print-mono print-detail', check.detail));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    checksSection.appendChild(table);
+    article.appendChild(checksSection);
+
+    fragment.appendChild(article);
+    return fragment;
   }
 
   printReport(ctx: ReportExportContext): void {
@@ -310,11 +351,11 @@ export class ReportExportService {
       document.body.appendChild(container);
     }
 
-    container.innerHTML = this.buildPrintableReportHtml(ctx);
+    container.replaceChildren(this.buildPrintableReportFragment(ctx));
 
     const cleanup = () => {
       if (container) {
-        container.innerHTML = '';
+        container.replaceChildren();
       }
       window.removeEventListener('afterprint', cleanup);
     };

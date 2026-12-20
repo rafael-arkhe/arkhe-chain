@@ -5,7 +5,7 @@ Treina e compara tokenizers BPE byte-level usando Hugging Face `tokenizers` sobr
 shards F1 de pré-treino, serializa cada `tokenizer.json` congelado com digest SHA-256
 determinístico, mede `pt_br_fertility` e `code_fertility` sobre o corpus congelado
 (`cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl`) e emite o relatório
-canônico `TokenizerFertilityReport` junto ao `FrozenBpeTokenizerSpec` correspondente.
+canônico `TokenizerFertilityBenchmarkReport` junto ao `FrozenBpeTokenizerSpec` correspondente.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     ExperimentContractError,
     FrozenBpeTokenizerSpec,
     ShardManifestEntry,
+    TokenizerFertilityBenchmarkReport,
     TokenizerFertilityEntry,
-    TokenizerFertilityReport,
 )
 
 DEFAULT_CORPUS_PATH = (
@@ -102,6 +102,8 @@ def load_fertility_corpus(corpus_path: Path) -> tuple[list[str], list[str], str]
             pt_br_texts.append(text)
         elif domain == "code":
             code_texts.append(text)
+        elif domain == "digits":
+            continue
         else:
             raise ValueError(
                 f"Domínio não suportado na linha {line_no} do corpus congelado: {domain!r}"
@@ -256,7 +258,7 @@ def run_bpe_fertility_benchmark(
     selected_vocab_size: int | None = None,
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY,
     min_frequency: int = 2,
-) -> tuple[TokenizerFertilityReport, FrozenBpeTokenizerSpec, dict[str, Path]]:
+) -> tuple[TokenizerFertilityBenchmarkReport, FrozenBpeTokenizerSpec, dict[str, Path]]:
     """Executa o benchmark comparativo 32k/64k/128k e grava artefatos congelados em disco."""
     if not vocab_sizes:
         raise ExperimentContractError(
@@ -307,7 +309,7 @@ def run_bpe_fertility_benchmark(
         model_scale_billions=model_scale_billions,
         explicit_vocab_size=selected_vocab_size,
     )
-    report = TokenizerFertilityReport(
+    report = TokenizerFertilityBenchmarkReport(
         corpus_id=corpus_id,
         corpus_sha256=corpus_sha256,
         shards=shard_entries,

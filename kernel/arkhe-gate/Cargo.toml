@@ -11,6 +11,7 @@ test-utils = []
 
 [dependencies]
 arkhe-safety-core = { path = "../arkhe-safety-core" }
+arkhe-safety-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
