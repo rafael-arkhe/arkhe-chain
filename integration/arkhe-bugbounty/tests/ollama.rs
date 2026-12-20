@@ -1,6 +1,6 @@
 use arkhe_bugbounty::{
     ollama::{AnalysisAttestor, OllamaAnalyzer},
-    LlmAnalyzer, ReportDetails, Severity, State as ReportState, TriageParams,
+    ReportDetails, Severity, State as ReportState, TriageParams,
 };
 use arkhe_core::{worker::WorkerExecutionRecord, Digest32};
 use arkhe_ollama::{Config, OllamaClient};
