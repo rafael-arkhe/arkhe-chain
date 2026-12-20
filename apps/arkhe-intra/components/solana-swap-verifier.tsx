@@ -12,6 +12,69 @@ type WasmModule = {
 
 type Tab = 'evaluate' | 'reconcile' | 'gateway';
 
+export type GatewayResponsePayload = {
+  ok: boolean;
+  status: number;
+  isJson: boolean;
+  data: unknown;
+  errorMessage: string | null;
+};
+
+const MAX_NON_JSON_EXCERPT = 160;
+
+function sanitizeResponseExcerpt(raw: string): string {
+  const withoutTags = raw.replace(/<[^>]*>/g, ' ');
+  const collapsed = withoutTags.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return collapsed.length > MAX_NON_JSON_EXCERPT
+    ? `${collapsed.slice(0, MAX_NON_JSON_EXCERPT)}…`
+    : collapsed;
+}
+
+export async function readGatewayResponse(
+  resp: Pick<Response, 'ok' | 'status' | 'text'>,
+): Promise<GatewayResponsePayload> {
+  const raw = await resp.text();
+  if (raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const errField =
+        parsed &&
+        typeof parsed === 'object' &&
+        'error' in parsed &&
+        typeof (parsed as { error?: unknown }).error === 'string'
+          ? (parsed as { error: string }).error
+          : null;
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        isJson: true,
+        data: parsed,
+        errorMessage: resp.ok ? null : errField ? `HTTP ${resp.status}: ${errField}` : `HTTP ${resp.status}`,
+      };
+    } catch {
+      // Fall through to structured non-JSON fallback.
+    }
+  }
+
+  const excerpt = sanitizeResponseExcerpt(raw);
+  const errorMessage = excerpt
+    ? `HTTP ${resp.status}: resposta não-JSON do gateway (${excerpt})`
+    : `HTTP ${resp.status}: resposta não-JSON do gateway`;
+
+  return {
+    ok: false,
+    status: resp.status,
+    isJson: false,
+    data: {
+      error: errorMessage,
+      status: resp.status,
+      rawExcerpt: excerpt,
+    },
+    errorMessage,
+  };
+}
+
 let wasmPromise: Promise<WasmModule> | undefined;
 
 function loadVerifierWasm(): Promise<WasmModule> {

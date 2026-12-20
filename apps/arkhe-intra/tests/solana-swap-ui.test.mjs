@@ -190,3 +190,114 @@ test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+function loadReadGatewayResponse() {
+  const source = readFileSync(resolve(ROOT, 'components/solana-swap-verifier.tsx'), 'utf8');
+  const excerptMatch = source.match(
+    /const MAX_NON_JSON_EXCERPT = \d+;[\s\S]*?function sanitizeResponseExcerpt\([\s\S]*?\n\}/,
+  );
+  assert.ok(excerptMatch, 'solana-swap-verifier.tsx must define sanitizeResponseExcerpt');
+
+  const fnMatch = source.match(
+    /export async function readGatewayResponse\([\s\S]*?\n\}/,
+  );
+  assert.ok(fnMatch, 'solana-swap-verifier.tsx must export readGatewayResponse');
+
+  const jsExcerpt = excerptMatch[0]
+    .replace(/function sanitizeResponseExcerpt\(raw:\s*string\):\s*string\s*\{/, 'function sanitizeResponseExcerpt(raw) {');
+  const jsFn = fnMatch[0]
+    .replace(
+      /^export async function readGatewayResponse\([\s\S]*?\):\s*Promise<GatewayResponsePayload>\s*\{/,
+      'async function readGatewayResponse(resp) {',
+    )
+    .replace(/const parsed:\s*unknown\s*=/g, 'const parsed =')
+    .replace(/\(parsed as \{ error\?: unknown \}\)/g, 'parsed')
+    .replace(/\(parsed as \{ error: string \}\)/g, 'parsed');
+
+  return new Function(`${jsExcerpt}\n${jsFn}\nreturn readGatewayResponse;`)();
+}
+
+test('test_solana_swap_verifier_handles_non_json_error_and_stale_tab_race', async () => {
+  const compPath = resolve(ROOT, 'components/solana-swap-verifier.tsx');
+  const comp = readFileSync(compPath, 'utf8');
+
+  // 1. Contrato readGatewayResponse: trata HTML 502, texto 504, não-JSON 200 e JSON válido
+  const readGatewayResponse = loadReadGatewayResponse();
+
+  const html502 = await readGatewayResponse(
+    new Response('<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>', {
+      status: 502,
+      headers: { 'Content-Type': 'text/html' },
+    }),
+  );
+  assert.equal(html502.ok, false);
+  assert.equal(html502.isJson, false);
+  assert.equal(html502.status, 502);
+  assert.ok(html502.errorMessage?.includes('HTTP 502'), `expected HTTP 502 in errorMessage: ${html502.errorMessage}`);
+  assert.ok(html502.errorMessage?.includes('502 Bad Gateway'), `expected sanitized excerpt in errorMessage: ${html502.errorMessage}`);
+  assert.equal(html502.errorMessage?.includes('<h1>'), false, 'HTML tags must be stripped from error excerpt');
+  assert.equal(html502.data?.status, 502);
+  assert.ok(typeof html502.data?.rawExcerpt === 'string' && html502.data.rawExcerpt.includes('502 Bad Gateway'));
+
+  const text504 = await readGatewayResponse(
+    new Response('Gateway Timeout\nupstream timed out', {
+      status: 504,
+      headers: { 'Content-Type': 'text/plain' },
+    }),
+  );
+  assert.equal(text504.ok, false);
+  assert.equal(text504.isJson, false);
+  assert.ok(text504.errorMessage?.includes('HTTP 504'));
+  assert.ok(text504.errorMessage?.includes('Gateway Timeout upstream timed out'));
+
+  const html200 = await readGatewayResponse(
+    new Response('<html><body>Login required</body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html' },
+    }),
+  );
+  assert.equal(html200.ok, false);
+  assert.equal(html200.isJson, false);
+  assert.ok(html200.errorMessage?.includes('HTTP 200'));
+
+  const json200 = await readGatewayResponse(
+    new Response(JSON.stringify({ ok: true, receipts: 3 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+  assert.equal(json200.ok, true);
+  assert.equal(json200.isJson, true);
+  assert.deepEqual(json200.data, { ok: true, receipts: 3 });
+  assert.equal(json200.errorMessage, null);
+
+  const json401 = await readGatewayResponse(
+    new Response(JSON.stringify({ error: 'Entre com sua conta para continuar.' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+  assert.equal(json401.ok, false);
+  assert.equal(json401.isJson, true);
+  assert.equal(json401.errorMessage, 'HTTP 401: Entre com sua conta para continuar.');
+
+  // 2. callGateway usa readGatewayResponse e nunca chama resp.json() diretamente
+  assert.equal(/\bresp\.json\s*\(/.test(comp), false, 'callGateway must not call resp.json() directly');
+  assert.ok(comp.includes('await readGatewayResponse(resp)'), 'callGateway must parse gateway response via readGatewayResponse(resp)');
+
+  // 3. Guarda contra corrida de troca de aba e desmontagem com AbortController + requestSeqRef
+  assert.ok(comp.includes('AbortController'), 'SolanaSwapVerifier must use AbortController for in-flight gateway requests');
+  assert.ok(comp.includes('requestSeqRef'), 'SolanaSwapVerifier must track request generation via requestSeqRef');
+  assert.ok(comp.includes('signal: controller.signal'), 'fetch must receive controller.signal');
+  assert.ok(comp.includes('.abort()'), 'in-flight request must be aborted on tab switch or unmount');
+  assert.ok(comp.includes('useEffect('), 'SolanaSwapVerifier must abort in-flight requests on unmount');
+  assert.match(comp, /seq\s*!==\s*requestSeqRef\.current/, 'stale async responses must be ignored via requestSeqRef');
+
+  // 4. Semântica WAI-ARIA de abas (role="tablist", role="tab", aria-selected)
+  assert.ok(comp.includes('role="tablist"'), 'tab container must expose role="tablist"');
+  const tabRoleCount = (comp.match(/role="tab"/g) ?? []).length;
+  assert.equal(tabRoleCount, 3, `expected 3 buttons with role="tab", found ${tabRoleCount}`);
+  assert.ok(comp.includes("aria-selected={tab === 'evaluate'}"), 'evaluate tab must expose aria-selected');
+  assert.ok(comp.includes("aria-selected={tab === 'reconcile'}"), 'reconcile tab must expose aria-selected');
+  assert.ok(comp.includes("aria-selected={tab === 'gateway'}"), 'gateway tab must expose aria-selected');
+});
