@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
+      "abi_sha256": "9c72b063fa41486f6dfb6845a2654db435fdd68661a0e91fee3f929d86cebda3",
       "file": "ActionGate.json",
-      "file_sha256": "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937"
+      "file_sha256": "cc9b6c0380151c283625af5799a9b3dd049185c613ad83fccfddbfebeb638849"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "da39c3e0b0dff43766285b61f6b53a9489c31ec50c9fbdca56e0fd78a0fefc5f",
@@ -96,9 +96,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
+      "abi_sha256": "63d48cbaf6ac63efc71627961a69a140f93fe1f58444a3a56aa81d2afeda4bd4",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751"
+      "file_sha256": "7c5443223a7d448358c397f9a08823b637f1b92416bf34279aa72a8e12e8bfa5"
     }
   },
   "evm_version": "cancun",
@@ -182,6 +182,7 @@
       "REJECTED_INVALID_TEE_ATTESTATION",
       "REJECTED_INVALID_ZK_PROOF",
       "REJECTED_INVALID_PROOF",
+      "REJECTED_WORKLOAD_ID_MISMATCH",
       "REJECTED_MISSING_IDENTITY_PROOF",
       "REJECTED_INVALID_IDENTITY_PROOF",
       "REJECTED_IDENTITY_NULLIFIER_REPLAY",
@@ -212,11 +213,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "c22ff843a2d2285f5e5032d4d0e9172f80f74f8c408628ac91899ff792370c16",
+    "seams_sha256": "6c098134eca75761366abd3f5c0b46322202b975b2acfe4190ab59a8e83c1277",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "0da31705f44a6447523e6693845683fa3a30520f6db47775813f9c0485acaa36"
+        "sha256": "d6a1fabc68b6737b3b158abc76df197b5984c3c0ad7ad9aadf68c261c51a0bdb"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -224,7 +225,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "763c350683d036f60162fedf0f05d1bcce3cb3e022ef4d83dbf245ee5aa61635"
+        "sha256": "e1dda5c7a3ce3982870b5ec2cb19e7d7f2b411689d41d45a0880f94b8e22ba90"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",

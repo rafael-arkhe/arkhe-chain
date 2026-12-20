@@ -269,7 +269,12 @@
         },
         {
           "internalType": "bytes32",
-          "name": "modelId",
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
           "type": "bytes32"
         }
       ],
@@ -388,6 +393,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -423,6 +433,11 @@
                   "internalType": "uint256[2]",
                   "name": "publicInputs",
                   "type": "uint256[2]"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
                 },
                 {
                   "internalType": "bytes",
@@ -973,6 +988,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1008,6 +1028,11 @@
                   "internalType": "uint256[2]",
                   "name": "publicInputs",
                   "type": "uint256[2]"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
                 },
                 {
                   "internalType": "bytes",
@@ -1158,6 +1183,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1193,6 +1223,11 @@
                   "internalType": "uint256[2]",
                   "name": "publicInputs",
                   "type": "uint256[2]"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
                 },
                 {
                   "internalType": "bytes",
@@ -2935,7 +2970,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
+  "abi_sha256": "9c72b063fa41486f6dfb6845a2654db435fdd68661a0e91fee3f929d86cebda3",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

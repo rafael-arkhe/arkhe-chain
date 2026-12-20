@@ -45,8 +45,8 @@ TERMINAL_STATE_G_FAIL = "G_FAIL"
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
-    "string,bytes32,bytes,bytes32[],bytes,"
-    "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes),"
+    "string,bytes32,bytes32,bytes,bytes32[],bytes,"
+    "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes32,bytes),"
     "bytes32,bytes32,uint256,bytes32)"
 )
 _EXECUTE_REQUEST_V2_SELECTOR = keccak256(
@@ -272,9 +272,9 @@ def _resolve_parent_receipt_hash(
 
 
 def _encode_empty_dual_factor_proof() -> bytes:
-    # DualFactorProof: uint256[2] a, uint256[2][2] b, uint256[2] c, uint256[2] publicInputs, bytes teeAttestation
-    # Cabeçalho de 11 palavras (352 bytes): 10 palavras zeradas + offset 352 + bytes vazios (32 bytes).
-    return (b"\x00" * (32 * 10)) + _encode_uint256(32 * 11) + _encode_dynamic_bytes(b"")
+    # DualFactorProof: uint256[2] a, uint256[2][2] b, uint256[2] c, uint256[2] publicInputs, bytes32 workloadId, bytes teeAttestation
+    # Cabeçalho de 12 palavras (384 bytes): 11 palavras zeradas + offset 384 + bytes vazios (32 bytes).
+    return (b"\x00" * (32 * 11)) + _encode_uint256(32 * 12) + _encode_dynamic_bytes(b"")
 
 
 def _encode_action_request_v2_struct(
@@ -292,6 +292,7 @@ def _encode_action_request_v2_struct(
     action_type: int = 0,
     dapp_name: str = "",
     proof_scheme_id: str = ZERO_BYTES32_HEX,
+    workload_id: str = ZERO_BYTES32_HEX,
     proof_envelope: bytes = b"",
     proof_public_inputs: tuple[str, ...] = (),
     tee_attestation: bytes = b"",
@@ -300,7 +301,7 @@ def _encode_action_request_v2_struct(
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
 ) -> bytes:
-    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 21 campos)."""
+    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 22 campos)."""
     prompt_enc = _encode_dynamic_bytes(prompt)
     sig_enc = _encode_dynamic_bytes(signature)
     pubkey_enc = _encode_dynamic_bytes(pubkey)
@@ -312,7 +313,7 @@ def _encode_action_request_v2_struct(
     tee_enc = _encode_dynamic_bytes(tee_attestation)
     dual_factor_enc = _encode_empty_dual_factor_proof()
 
-    head_size = 32 * 21
+    head_size = 32 * 22
     prompt_offset = head_size
     sig_offset = prompt_offset + len(prompt_enc)
     pubkey_offset = sig_offset + len(sig_enc)
@@ -336,6 +337,7 @@ def _encode_action_request_v2_struct(
         + _encode_uint256(action_type)
         + _encode_uint256(dapp_offset)
         + _encode_bytes32(proof_scheme_id)
+        + _encode_bytes32(workload_id)
         + _encode_uint256(proof_env_offset)
         + _encode_uint256(proof_inputs_offset)
         + _encode_uint256(tee_offset)

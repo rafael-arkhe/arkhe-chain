@@ -5,7 +5,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
-import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
+import {IDualFactorGroth16Verifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IHTNStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
@@ -613,7 +613,9 @@ contract ActionGate {
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
-        bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+        bytes32 htnDigest = req.workloadId == bytes32(0)
+            ? keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash))
+            : keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash, req.workloadId));
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -1149,7 +1151,8 @@ contract ActionGate {
                     bytes32(0)
                 );
             }
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
+            (bool dfOk, bytes32 dfReason) =
+                _verifyDualFactor(bn254SchemeId, messageHash, req.workloadId, req.dualFactor);
             if (!dfOk) {
                 return (false, dfReason, bytes32(0));
             }
@@ -1186,13 +1189,16 @@ contract ActionGate {
         if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
         }
+        if (req.workloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
+        }
         bytes32[] memory expectedInputs =
             computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId, req.workloadId);
-        if (
-            req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
-                || req.proofPublicInputs[1] != expectedInputs[1]
-        ) {
+        if (req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
+        if (req.proofPublicInputs[1] != expectedInputs[1]) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
         }
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
@@ -1433,23 +1439,37 @@ contract ActionGate {
     }
 
     /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
-    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
-    function _verifyDualFactor(bytes32 messageHash, bytes32 modelId, DualFactorProof memory dualFactor)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
+    ///      vinculadas ao mesmo digest `messageHash` e ao mesmo `workloadId` não nulo. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 requestWorkloadId,
+        DualFactorProof memory dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
         if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
         if (zkVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
+        if (
+            requestWorkloadId != bytes32(0) && dualFactor.workloadId != bytes32(0)
+                && requestWorkloadId != dualFactor.workloadId
+        ) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
+        bytes32 effectiveWorkloadId = dualFactor.workloadId != bytes32(0) ? dualFactor.workloadId : requestWorkloadId;
+        if (effectiveWorkloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
 
         uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
-        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
-        if (dualFactor.publicInputs[0] != expectedMsgField || dualFactor.publicInputs[1] != expectedModelField) {
+        uint256 expectedWorkloadField = uint256(effectiveWorkloadId) % BN254_SCALAR_FIELD;
+        if (dualFactor.publicInputs[0] != expectedMsgField) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+        if (dualFactor.publicInputs[1] != expectedWorkloadField) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
 
         bool zkOk = IDualFactorGroth16Verifier(zkVerifier)
@@ -1458,9 +1478,13 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
 
-        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(messageHash, dualFactor.teeAttestation);
+        bytes32 proofDigest = keccak256(abi.encode(dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs));
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(
+                proofSchemeId, messageHash, proofDigest, effectiveWorkloadId, dualFactor.teeAttestation
+            );
         if (!teeOk) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
         }
 
         return (true, ReasonCodes.APPROVED);
