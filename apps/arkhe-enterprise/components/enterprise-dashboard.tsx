@@ -22,6 +22,20 @@ import { stateNames } from '@intra/lib/types';
 import { useEnterprise, useVocabulary } from './enterprise-context';
 import { PersonaFocus } from './enterprise-persona-focus';
 
+export type ProfileRepresentationBasis = {
+  kind: string;
+  powers_verified: boolean;
+};
+
+export function formatProfileStatusNote(
+  representationBasis?: ProfileRepresentationBasis | null,
+): string {
+  if (representationBasis?.powers_verified === true) {
+    return `Perfil local registrado. Representação legal verificada (${representationBasis.kind}). Políticas e âncoras do preset ainda não são executadas pelo runtime.`;
+  }
+  return 'Perfil local registrado. Representação legal não verificada. Políticas e âncoras do preset ainda não são executadas pelo runtime.';
+}
+
 function EvidenceDialog({
   document,
   coreUrl,

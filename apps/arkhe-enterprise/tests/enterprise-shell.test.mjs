@@ -175,3 +175,41 @@ test('Arkhe Enterprise onboarding and representation move focus instead of dropp
     'enterprise-representation.tsx recorded status paragraph must expose role="status" and tabIndex={-1}',
   );
 });
+
+test('test_enterprise_dashboard_reflects_verified_representation_basis', () => {
+  const dashboard = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const helperStart = dashboard.indexOf('export function formatProfileStatusNote');
+  const dashboardStart = dashboard.indexOf('export function EnterpriseDashboard');
+  assert.ok(helperStart !== -1, 'enterprise-dashboard.tsx must export formatProfileStatusNote');
+  assert.ok(dashboardStart !== -1, 'enterprise-dashboard.tsx must export EnterpriseDashboard');
+
+  const helperSection = dashboard.slice(helperStart, dashboard.indexOf('function EvidenceDialog'));
+  const dashboardComponent = dashboard.slice(dashboardStart);
+
+  assert.match(
+    helperSection,
+    /representationBasis\?\.powers_verified\s*===\s*true/,
+    'formatProfileStatusNote must conditionally check representationBasis?.powers_verified === true',
+  );
+  assert.match(
+    helperSection,
+    /Perfil local registrado\. Representação legal verificada \(\$\{representationBasis\.kind\}\)\. Políticas e âncoras do preset ainda não são executadas pelo runtime\./,
+    'formatProfileStatusNote must return the verified representation note with kind when powers_verified is true',
+  );
+  assert.match(
+    helperSection,
+    /Perfil local registrado\. Representação legal não verificada\. Políticas e âncoras do preset ainda não são executadas pelo runtime\./,
+    'formatProfileStatusNote must return the unverified representation note when powers_verified is not true',
+  );
+
+  assert.equal(
+    /Perfil local registrado\.\s*Representação legal não verificada\./.test(dashboardComponent),
+    false,
+    'EnterpriseDashboard must not hardcode the contradictory static unverified representation literal',
+  );
+  assert.match(
+    dashboardComponent,
+    /formatProfileStatusNote\(data\.profile\?\.representation_basis\)/,
+    'EnterpriseDashboard must derive the profile status note from data.profile?.representation_basis',
+  );
+});
