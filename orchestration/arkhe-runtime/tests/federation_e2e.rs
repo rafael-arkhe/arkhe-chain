@@ -4047,7 +4047,34 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             &self,
             _telemetry: &AcalTelemetryIpc,
         ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
-            Err(AcalSchemaError::MalformedField("read-only test stub".into()))
+            Err(AcalSchemaError::MalformedField(
+                "read-only test stub".into(),
+            ))
+        }
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: arkhe_core::Digest32,
+            confidence_bps: Option<u16>,
+        ) -> arkhe_runtime::acal_monitor::AcalRouteObservation {
+            arkhe_runtime::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
+                record_digest,
+                effective_noise: 0.01,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 7_500,
+                reported_focus_share_bps: 7_500,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: "CONFIRMADO".into(),
+                monitoring_authority: "observational_only".into(),
+            }
         }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             AcalMonitorSnapshot {
@@ -4063,6 +4090,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
                 broadcast_active: true,
                 metacognition_active: true,
                 monitoring_authority: "observational_only".into(),
+                last_route_observation: None,
             }
         }
         fn lesion_metacognition(&self) -> bool {
@@ -4138,7 +4166,12 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             .connect()
             .await
             .unwrap();
-        (coord, FederationQuarantineServiceClient::new(ch), tx, handle)
+        (
+            coord,
+            FederationQuarantineServiceClient::new(ch),
+            tx,
+            handle,
+        )
     };
 
     // 4a. Ablation lesion in CoherenceReport with healthy scalar coherence_score_e6 (950_000 >= 750_000).
@@ -4185,8 +4218,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
     let _ = h_l.await;
 
     // 4b. Unattested τ == "CONFIRMADO" in CoherenceReport with healthy scalar coherence_score_e6.
-    let (coord_tau, mut client_tau, tx_t, h_t) =
-        spawn_quarantine_coord(cfg.clone(), "tau").await;
+    let (coord_tau, mut client_tau, tx_t, h_t) = spawn_quarantine_coord(cfg.clone(), "tau").await;
     let mut report_tau = CoherenceReport {
         protocol_version: PROTOCOL_VERSION.into(),
         hub_id: "hub-us-east".into(),
@@ -4254,7 +4286,10 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         .await
         .unwrap()
         .into_inner();
-    assert!(!ack_a.quarantine_active, "single nominal instance must not quarantine");
+    assert!(
+        !ack_a.quarantine_active,
+        "single nominal instance must not quarantine"
+    );
 
     let mut report_b = CoherenceReport {
         protocol_version: PROTOCOL_VERSION.into(),
@@ -4297,4 +4332,431 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         .contains("acal_cross_instance_calibration_divergence"));
     let _ = tx_d.send(true);
     let _ = h_d.await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runtime() {
+    use arkhe_federation_proto::{sign_correlated_audit_record, CorrelatedAuditRecord};
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, CorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-fed-audit-offload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("offloaded_audit.ndjson");
+
+    // Limite zero deve falhar fechado.
+    let zero_err =
+        NdjsonCorrelatedAuditSink::open_with_max_concurrent_flushes(audit_path.clone(), 0)
+            .err()
+            .expect("max_concurrent_flushes == 0 deve falhar fechado");
+    assert!(zero_err.contains("FAIL_CLOSED"));
+
+    let sink = Arc::new(
+        NdjsonCorrelatedAuditSink::open_with_max_concurrent_flushes(audit_path.clone(), 2).unwrap(),
+    );
+    assert_eq!(sink.max_concurrent_flushes(), 2);
+
+    let make_signed_record = |idx: u8, sk: &SigningKey| -> CorrelatedAuditRecord {
+        let mut rec = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: format!("runtime-offload-{idx}"),
+            region_id: "us-east-1".into(),
+            correlation_id: format!("corr-offload-{idx}"),
+            logical_clock: 1,
+            source_component: "federation-coordinator".into(),
+            stage: "POST_EXECUTION".into(),
+            intent_digest: vec![idx; 32],
+            error_code: String::new(),
+            payload_digest: vec![idx.wrapping_add(1); 32],
+            prev_hash: vec![0u8; 32],
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: None,
+        };
+        sign_correlated_audit_record(&mut rec, sk);
+        rec
+    };
+
+    let running = Arc::new(AtomicBool::new(true));
+    let heartbeat_ticks = Arc::new(AtomicUsize::new(0));
+    let hb_running = Arc::clone(&running);
+    let hb_ticks = Arc::clone(&heartbeat_ticks);
+    let heartbeat = tokio::spawn(async move {
+        while hb_running.load(Ordering::Acquire) {
+            hb_ticks.fetch_add(1, Ordering::AcqRel);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut trusted_keys = HashMap::new();
+    let mut handles = Vec::new();
+    for idx in 1u8..=16u8 {
+        let sk = SigningKey::from_bytes(&[idx.wrapping_add(40); 32]);
+        trusted_keys.insert(format!("runtime-offload-{idx}"), sk.verifying_key());
+        let record = make_signed_record(idx, &sk);
+        let sink_clone = Arc::clone(&sink);
+        handles.push(tokio::spawn(async move {
+            sink_clone.append_record(record).await
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .await
+            .expect("task de append_record não deve entrar em pânico")
+            .expect("append_record deve persistir com sucesso");
+    }
+
+    running.store(false, Ordering::Release);
+    heartbeat.await.unwrap();
+    assert!(
+        heartbeat_ticks.load(Ordering::Acquire) > 0,
+        "heartbeat assíncrono deve avançar enquanto append_record executa fsync fora das worker threads do Tokio"
+    );
+
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("log NDJSON persistido via spawn_blocking deve verificar integralmente");
+    assert_eq!(verified.len(), 16);
+
+    // Preservação fail-closed de set_unavailable().
+    sink.set_unavailable(true);
+    let sk_fail = SigningKey::from_bytes(&[99u8; 32]);
+    let blocked = make_signed_record(99, &sk_fail);
+    let err = sink
+        .append_record(blocked)
+        .await
+        .expect_err("sink indisponível deve falhar fechado");
+    assert!(err.contains("FAIL_CLOSED"));
+    assert_eq!(sink.read_all().unwrap().len(), 16);
+
+    // Recuperação após set_unavailable(false).
+    sink.set_unavailable(false);
+    let sk_ok = SigningKey::from_bytes(&[100u8; 32]);
+    trusted_keys.insert("runtime-offload-100".to_string(), sk_ok.verifying_key());
+    let recovered = make_signed_record(100, &sk_ok);
+    sink.append_record(recovered)
+        .await
+        .expect("sink deve voltar a persistir após set_unavailable(false)");
+    let verified_after = verify_correlated_audit_log(&audit_path, &trusted_keys).unwrap();
+    assert_eq!(verified_after.len(), 17);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
+    use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder};
+    use arkhe_lease_distributor::{
+        keccak256_bytes, solidity_selector, EvmJsonRpcSeamS7AuthorityPublisher,
+        REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG, REVOKE_AUTHORITY_TOKEN_SIG,
+    };
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink, federation::SeamS7EnvelopeConfig,
+    };
+    use axum::{extract::State, routing::post, Json, Router};
+
+    #[derive(Clone)]
+    struct MockSeamS7RpcState {
+        captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_next_register: Arc<AtomicBool>,
+        fail_next_revoke: Arc<AtomicBool>,
+    }
+
+    async fn handle_rpc(
+        State(state): State<MockSeamS7RpcState>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        assert_eq!(method, "eth_sendTransaction");
+        let data_hex = req["params"][0]["data"]
+            .as_str()
+            .expect("missing calldata in eth_sendTransaction");
+        let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+            .expect("valid hex calldata");
+        let sel_reg = solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG);
+        let sel_rev = solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG);
+
+        if raw.starts_with(&sel_reg) && state.fail_next_register.load(Ordering::SeqCst) {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": "simulated SeamS7 register revert" }
+            }));
+        }
+        if raw.starts_with(&sel_rev) && state.fail_next_revoke.load(Ordering::SeqCst) {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": "simulated SeamS7 revoke revert" }
+            }));
+        }
+
+        let idx = {
+            let mut guard = state.captured_calldata.lock().unwrap();
+            guard.push(raw);
+            guard.len()
+        };
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": format!("0x{:064x}", idx)
+        }))
+    }
+
+    let rpc_state = MockSeamS7RpcState {
+        captured_calldata: Arc::new(Mutex::new(Vec::new())),
+        fail_next_register: Arc::new(AtomicBool::new(false)),
+        fail_next_revoke: Arc::new(AtomicBool::new(false)),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_rpc))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path_ok = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-e2e-ok-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path_ok);
+    cfg.correlated_audit_path = Some(audit_path_ok.clone());
+
+    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-v1");
+    let envelope_cfg = SeamS7EnvelopeConfig {
+        chain_id: 421_614,
+        max_latency_ms: 250,
+        hardware_profile_hash: hw_profile,
+        token_ttl_secs: 600,
+    };
+    let publisher = Arc::new(EvmJsonRpcSeamS7AuthorityPublisher::new(
+        rpc_url.clone(),
+        "0x0000000000000000000000000000000000000057",
+        "0x00000000000000000000000000000000000000aa",
+    ));
+    let audit_sink_ok = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_ok.clone()).unwrap());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink_ok)
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Commit formal L9 publica registerAuthorityTokenWithEnvelope com OperationalEnvelope.
+    let intent_ok = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_ok = signed_host_telemetry(&intent_ok, &telemetry_sk);
+    let outcome = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_ok,
+            &telemetry_ok,
+            &telemetry_vk,
+        )
+        .await
+        .expect("L9 commit must publish AuthorityToken with OperationalEnvelope to Seam S7");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    let active = coordinator.active_seam_s7_authorities();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].envelope.chain_id, 421_614);
+    assert_eq!(active[0].envelope.max_latency_ms, 250);
+    assert_eq!(active[0].envelope.hardware_profile_hash, hw_profile);
+    assert_eq!(
+        active[0].proposal_hash,
+        outcome.authority_token.proposal_digest.0
+    );
+
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 4 + 32 * 10);
+        assert_eq!(
+            &calls[0][0..4],
+            &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
+        );
+        assert_eq!(&calls[0][4..36], &active[0].proposal_hash);
+        assert_eq!(&calls[0][292..324], &hw_profile);
+    }
+
+    // 2. Ordem de quarentena L10 dispara revogação em cascata fail-closed via revokeAuthorityToken.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut quarantine_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-cascade-l10-001".into(),
+        issuer_hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        reason: "l10_coherence_drop_cascade_test".into(),
+        coherence_score_e6: 200_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 300,
+        attestations: vec![],
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+    sign_quarantine_order(&mut quarantine_order, &gateway_key);
+    let ack = coordinator
+        .apply_network_quarantine_order(quarantine_order, now_unix)
+        .await
+        .expect("quarantine order must succeed and cascade-revoke active Seam S7 tokens");
+    assert!(ack.quarantine_active);
+    assert!(
+        coordinator.active_seam_s7_authorities().is_empty(),
+        "active Seam S7 authorities must be cleared after successful cascade revocation"
+    );
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].len(), 4 + 32 * 4);
+        assert_eq!(
+            &calls[1][0..4],
+            &solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG)
+        );
+        assert_eq!(&calls[1][4..36], &active[0].proposal_hash);
+        assert_eq!(&calls[1][36..68], &active[0].model_id);
+        assert_eq!(&calls[1][68..100], &active[0].message_hash);
+        assert_eq!(&calls[1][100..132], &active[0].signer_key);
+    }
+
+    // 3. Falha na publicação L9->S7 retorna erro fail-closed, não despacha execução e grava evento no correlated_audit_path.
+    let audit_path_fail = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-e2e-fail-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path_fail);
+    let mut cfg_fail = cfg.clone();
+    cfg_fail.correlated_audit_path = Some(audit_path_fail.clone());
+    let audit_sink_fail =
+        Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_fail.clone()).unwrap());
+    let coord_fail = FederationCoordinator::try_new(cfg_fail)
+        .unwrap()
+        .with_audit_sink(audit_sink_fail)
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg);
+
+    rpc_state.fail_next_register.store(true, Ordering::SeqCst);
+    let mut intent_fail = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_fail.request_identity = vec![0xB7; 32];
+    sign_work_intent(&mut intent_fail, &gateway_key);
+    let telemetry_fail = signed_host_telemetry(&intent_fail, &telemetry_sk);
+    let exec_calls_fail = Arc::new(AtomicUsize::new(0));
+    let executor_fail = CountingExecutor {
+        calls: exec_calls_fail.clone(),
+    };
+    let pub_err = coord_fail
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor_fail,
+            &policy,
+            intent_fail,
+            &telemetry_fail,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("Seam S7 publication RPC failure MUST fail closed");
+    assert!(
+        matches!(pub_err, FederationError::SeamS7PublicationFailed { .. }),
+        "expected SeamS7PublicationFailed, got: {pub_err:?}"
+    );
+    assert_eq!(
+        exec_calls_fail.load(Ordering::SeqCst),
+        0,
+        "execution MUST NOT proceed when Seam S7 publication fails"
+    );
+    let audit_fail_contents = std::fs::read_to_string(&audit_path_fail).unwrap();
+    assert!(audit_fail_contents.contains("seam_s7_publish"));
+    assert!(audit_fail_contents.contains("SEAM_S7_PUBLICATION_FAILED"));
+
+    // 4. Falha na revogação em cascata retorna erro fail-closed e grava evento no correlated_audit_path.
+    rpc_state.fail_next_register.store(false, Ordering::SeqCst);
+    let mut intent_rev_fail = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_rev_fail.request_identity = vec![0xC9; 32];
+    sign_work_intent(&mut intent_rev_fail, &gateway_key);
+    let telemetry_rev_fail = signed_host_telemetry(&intent_rev_fail, &telemetry_sk);
+    coord_fail
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor_fail,
+            &policy,
+            intent_rev_fail,
+            &telemetry_rev_fail,
+            &telemetry_vk,
+        )
+        .await
+        .expect("token publication must succeed before simulating revoke failure");
+    assert_eq!(coord_fail.active_seam_s7_authorities().len(), 1);
+
+    rpc_state.fail_next_revoke.store(true, Ordering::SeqCst);
+    let mut order_rev_fail = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-cascade-l10-fail-002".into(),
+        issuer_hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        reason: "l10_cascade_revoke_failure_test".into(),
+        coherence_score_e6: 100_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 300,
+        attestations: vec![],
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+    sign_quarantine_order(&mut order_rev_fail, &gateway_key);
+    let rev_err = coord_fail
+        .apply_network_quarantine_order(order_rev_fail, now_unix)
+        .await
+        .expect_err("cascade revocation RPC failure MUST fail closed");
+    assert!(
+        matches!(rev_err, FederationError::SeamS7RevocationFailed { .. }),
+        "expected SeamS7RevocationFailed, got: {rev_err:?}"
+    );
+    assert_eq!(
+        coord_fail.active_seam_s7_authorities().len(),
+        1,
+        "unrevoked token must remain tracked for fail-closed retry"
+    );
+    let audit_rev_fail_contents = std::fs::read_to_string(&audit_path_fail).unwrap();
+    assert!(audit_rev_fail_contents.contains("seam_s7_cascade_revocation"));
+    assert!(audit_rev_fail_contents.contains("SEAM_S7_REVOCATION_FAILED"));
+
+    rpc_server.abort();
+    let _ = std::fs::remove_file(&audit_path_ok);
+    let _ = std::fs::remove_file(&audit_path_fail);
 }

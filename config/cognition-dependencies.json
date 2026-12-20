@@ -155,10 +155,16 @@
     "source": null,
     "version": "0.1.0"
   },
-  "arkhe-pqc-core": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
-    "version": "0.1.0"
-  },
+  "arkhe-pqc-core": [
+    {
+      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
+      "version": "0.1.0"
+    },
+    {
+      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192",
+      "version": "0.2.0"
+    }
+  ],
   "arkhe-rag": {
     "manifest": "cognition/arkhe-rag/Cargo.toml",
     "source": null,

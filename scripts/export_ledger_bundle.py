@@ -38,29 +38,87 @@ def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _attach_cosign_envelope(
+class SignedLedgerEnvelope:
+    """Schema obrigatório do envelope assinado exportado pelo ledger de release."""
+
+    __slots__ = (
+        "signer_identity",
+        "oidc_issuer",
+        "certificate_identity",
+        "git_commit",
+        "workload_id",
+        "trusted_base_manifest_sha256",
+        "cosign_bundle_path",
+        "signed_at_utc",
+    )
+
+    def __init__(
+        self,
+        *,
+        signer_identity: str,
+        oidc_issuer: str,
+        certificate_identity: str,
+        git_commit: str,
+        workload_id: str,
+        trusted_base_manifest_sha256: str,
+        cosign_bundle_path: str | None = None,
+        signed_at_utc: str | None = None,
+    ) -> None:
+        object.__setattr__(self, "signer_identity", signer_identity)
+        object.__setattr__(self, "oidc_issuer", oidc_issuer)
+        object.__setattr__(self, "certificate_identity", certificate_identity)
+        object.__setattr__(self, "git_commit", git_commit)
+        object.__setattr__(self, "workload_id", workload_id)
+        object.__setattr__(self, "trusted_base_manifest_sha256", trusted_base_manifest_sha256)
+        object.__setattr__(self, "cosign_bundle_path", cosign_bundle_path)
+        object.__setattr__(self, "signed_at_utc", signed_at_utc)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"SignedLedgerEnvelope is immutable (cannot set {name!r})")
+
+    def validate(self) -> ev.SignedEnvelopeProvenance:
+        provenance = ev.SignedEnvelopeProvenance(
+            git_commit=self.git_commit,
+            workload_id=self.workload_id,
+            trusted_base_manifest_sha256=self.trusted_base_manifest_sha256,
+        )
+        provenance.validate()
+        if not isinstance(self.signer_identity, str) or len(self.signer_identity.strip()) < 3:
+            raise ValueError("signer_identity deve ser uma string não-vazia")
+        if not isinstance(self.oidc_issuer, str) or not self.oidc_issuer.startswith("https://"):
+            raise ValueError("oidc_issuer deve iniciar com https://")
+        if (
+            not isinstance(self.certificate_identity, str)
+            or len(self.certificate_identity.strip()) < 3
+        ):
+            raise ValueError("certificate_identity deve ser uma string não-vazia")
+        return provenance
+
+    def to_signature_dict(self, payload_sha256: str) -> dict[str, Any]:
+        provenance = self.validate()
+        sig: dict[str, Any] = {
+            "schema": ev.SIGNATURE_SCHEMA,
+            "signature_scheme": "cosign-oidc-bundle-v0.3",
+            "payload_sha256": payload_sha256,
+            "signer_identity": self.signer_identity,
+            "signed_at_utc": self.signed_at_utc or _utc_now(),
+            "oidc_issuer": self.oidc_issuer,
+            "certificate_identity": self.certificate_identity,
+            **provenance.to_envelope_fields(),
+        }
+        if self.cosign_bundle_path:
+            sig["cosign_bundle_path"] = self.cosign_bundle_path
+        return sig
+
+
+def _attach_signed_envelope(
     payload: dict[str, Any],
     *,
-    signer_identity: str,
-    oidc_issuer: str,
-    certificate_identity: str,
-    cosign_bundle_path: str | None = None,
-    signed_at_utc: str | None = None,
+    envelope: SignedLedgerEnvelope,
 ) -> dict[str, Any]:
     bundle = dict(payload)
     digest = ev.compute_canonical_payload_sha256(bundle)
-    sig: dict[str, Any] = {
-        "schema": ev.SIGNATURE_SCHEMA,
-        "signature_scheme": "cosign-oidc-bundle-v0.3",
-        "payload_sha256": digest,
-        "signer_identity": signer_identity,
-        "signed_at_utc": signed_at_utc or _utc_now(),
-        "oidc_issuer": oidc_issuer,
-        "certificate_identity": certificate_identity,
-    }
-    if cosign_bundle_path:
-        sig["cosign_bundle_path"] = cosign_bundle_path
-    bundle["signature"] = sig
+    bundle["signature"] = envelope.to_signature_dict(digest)
     return bundle
 
 
@@ -68,6 +126,8 @@ def export_salesforce_bundle(
     *,
     validation_json_path: Path,
     commit_sha: str,
+    workload_id: str,
+    trusted_base_manifest_sha256: str,
     ci_run_id: str,
     signer_identity: str,
     oidc_issuer: str,
@@ -116,14 +176,17 @@ def export_salesforce_bundle(
         "ci_run_id": ci_run_id,
         "validation_artifact_sha256": sha256_file(validation_json_path),
     }
-    return _attach_cosign_envelope(
-        payload,
+    envelope = SignedLedgerEnvelope(
         signer_identity=signer_identity,
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
+        git_commit=commit_sha,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
         cosign_bundle_path=cosign_bundle_path,
         signed_at_utc=executed_at_utc,
     )
+    return _attach_signed_envelope(payload, envelope=envelope)
 
 
 def export_windows_bundle(
@@ -134,6 +197,8 @@ def export_windows_bundle(
     channel: str,
     signing_provider: str,
     commit_sha: str,
+    workload_id: str,
+    trusted_base_manifest_sha256: str,
     ci_run_id: str,
     signer_identity: str,
     oidc_issuer: str,
@@ -162,20 +227,25 @@ def export_windows_bundle(
     }
     if msi_path is not None and msi_path.is_file():
         payload["msi_sha256"] = sha256_file(msi_path)
-    return _attach_cosign_envelope(
-        payload,
+    envelope = SignedLedgerEnvelope(
         signer_identity=signer_identity,
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
+        git_commit=commit_sha,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
         cosign_bundle_path=cosign_bundle_path,
         signed_at_utc=executed_at_utc,
     )
+    return _attach_signed_envelope(payload, envelope=envelope)
 
 
 def export_podman_bundle(
     *,
     report_json_path: Path,
     commit_sha: str,
+    workload_id: str,
+    trusted_base_manifest_sha256: str,
     host_os_arch: str,
     signer_identity: str,
     oidc_issuer: str,
@@ -236,18 +306,23 @@ def export_podman_bundle(
     }
     if ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY in raw:
         payload[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY] = raw[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY]
-    return _attach_cosign_envelope(
-        payload,
+    envelope = SignedLedgerEnvelope(
         signer_identity=signer_identity,
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
+        git_commit=commit_sha,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
         cosign_bundle_path=cosign_bundle_path,
         signed_at_utc=executed_at_utc,
     )
+    return _attach_signed_envelope(payload, envelope=envelope)
 
 
 def _add_common_signing_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--commit-sha", required=True)
+    p.add_argument("--workload-id", required=True)
+    p.add_argument("--trusted-base-manifest-sha256", required=True)
     p.add_argument("--signer-identity", required=True)
     p.add_argument("--oidc-issuer", default="https://token.actions.githubusercontent.com")
     p.add_argument("--certificate-identity", required=True)
@@ -293,47 +368,65 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.kind == "salesforce":
-        bundle = export_salesforce_bundle(
-            validation_json_path=args.validation_json.resolve(),
-            commit_sha=args.commit_sha,
-            ci_run_id=args.ci_run_id,
-            signer_identity=args.signer_identity,
-            oidc_issuer=args.oidc_issuer,
-            certificate_identity=args.certificate_identity,
-            cosign_bundle_path=args.cosign_bundle_path,
-            executed_at_utc=args.executed_at_utc,
+    try:
+        if args.kind == "salesforce":
+            bundle = export_salesforce_bundle(
+                validation_json_path=args.validation_json.resolve(),
+                commit_sha=args.commit_sha,
+                workload_id=args.workload_id,
+                trusted_base_manifest_sha256=args.trusted_base_manifest_sha256,
+                ci_run_id=args.ci_run_id,
+                signer_identity=args.signer_identity,
+                oidc_issuer=args.oidc_issuer,
+                certificate_identity=args.certificate_identity,
+                cosign_bundle_path=args.cosign_bundle_path,
+                executed_at_utc=args.executed_at_utc,
+            )
+        elif args.kind == "windows":
+            bundle = export_windows_bundle(
+                sha256sums_path=args.sha256sums.resolve(),
+                msi_path=args.msi.resolve() if args.msi else None,
+                release_tag=args.release_tag,
+                version=args.version,
+                channel=args.channel,
+                signing_provider=args.signing_provider,
+                commit_sha=args.commit_sha,
+                workload_id=args.workload_id,
+                trusted_base_manifest_sha256=args.trusted_base_manifest_sha256,
+                ci_run_id=args.ci_run_id,
+                signer_identity=args.signer_identity,
+                oidc_issuer=args.oidc_issuer,
+                certificate_identity=args.certificate_identity,
+                cosign_bundle_path=args.cosign_bundle_path,
+                executed_at_utc=args.executed_at_utc,
+            )
+        else:
+            bundle = export_podman_bundle(
+                report_json_path=args.report_json.resolve(),
+                commit_sha=args.commit_sha,
+                workload_id=args.workload_id,
+                trusted_base_manifest_sha256=args.trusted_base_manifest_sha256,
+                host_os_arch=args.host_os_arch,
+                signer_identity=args.signer_identity,
+                oidc_issuer=args.oidc_issuer,
+                certificate_identity=args.certificate_identity,
+                cosign_bundle_path=args.cosign_bundle_path,
+                executed_at_utc=args.executed_at_utc,
+            )
+    except ValueError as exc:
+        print(
+            f"FAIL: Invalid signed envelope provenance for {args.kind} bundle: {exc}",
+            file=sys.stderr,
         )
-    elif args.kind == "windows":
-        bundle = export_windows_bundle(
-            sha256sums_path=args.sha256sums.resolve(),
-            msi_path=args.msi.resolve() if args.msi else None,
-            release_tag=args.release_tag,
-            version=args.version,
-            channel=args.channel,
-            signing_provider=args.signing_provider,
-            commit_sha=args.commit_sha,
-            ci_run_id=args.ci_run_id,
-            signer_identity=args.signer_identity,
-            oidc_issuer=args.oidc_issuer,
-            certificate_identity=args.certificate_identity,
-            cosign_bundle_path=args.cosign_bundle_path,
-            executed_at_utc=args.executed_at_utc,
-        )
-    else:
-        bundle = export_podman_bundle(
-            report_json_path=args.report_json.resolve(),
-            commit_sha=args.commit_sha,
-            host_os_arch=args.host_os_arch,
-            signer_identity=args.signer_identity,
-            oidc_issuer=args.oidc_issuer,
-            certificate_identity=args.certificate_identity,
-            cosign_bundle_path=args.cosign_bundle_path,
-            executed_at_utc=args.executed_at_utc,
-        )
+        return 1
 
     # Validate offline before writing (fail-closed)
-    verify_res = ev.verify_evidence_bundle(bundle)
+    verify_res = ev.verify_evidence_bundle(
+        bundle,
+        expected_git_commit=args.commit_sha,
+        expected_workload_id=args.workload_id,
+        expected_trusted_base_manifest_sha256=args.trusted_base_manifest_sha256,
+    )
     if not verify_res["ok"]:
         print(
             f"FAIL: Exported {args.kind} bundle failed offline verification: {verify_res['errors']}",

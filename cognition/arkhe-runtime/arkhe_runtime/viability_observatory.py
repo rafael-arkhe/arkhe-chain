@@ -84,6 +84,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+LATENCY_BUDGET_POLICY_VERSION = "arkhe.f4.latency-budget-policy.v1"
 FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
@@ -194,6 +195,33 @@ class IneligibleObservationError(AvcObservatoryError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class LatencyBudgetBreachError(IneligibleObservationError):
+    """Rejeição fail-closed por ausência, inconsistência ou violação do teto de latência p95/p99."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "latency_budget_exceeded",
+        invariant: str = "F0-I05",
+        observation_id: str | None = None,
+        policy_id: str | None = None,
+        p95_ms: float | None = None,
+        p99_ms: float | None = None,
+        max_p95_ms: float | None = None,
+        max_p99_ms: float | None = None,
+        breaches: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+        self.observation_id = observation_id
+        self.policy_id = policy_id
+        self.p95_ms = p95_ms
+        self.p99_ms = p99_ms
+        self.max_p95_ms = max_p95_ms
+        self.max_p99_ms = max_p99_ms
+        self.breaches = tuple(breaches)
+
+
 class TemporalLeakageError(AvcObservatoryError):
     """Rejeição fail-closed de vazamento temporal ou ordem não causal no backtest."""
 
@@ -261,6 +289,99 @@ class AvcProxyVector:
 
 
 @dataclass(frozen=True)
+class LatencyBudgetPolicy:
+    """Contrato pré-registrado de teto de latência (p95/p99 em ms) injetado no Observatório AVC."""
+
+    max_p95_ms: float
+    max_p99_ms: float
+    policy_id: str = "avc-latency-budget-v1"
+    locked_prereg_digest: str | None = None
+    schema_version: str = LATENCY_BUDGET_POLICY_VERSION
+
+    def _validated_core_fields(self) -> tuple[str, float, float]:
+        if self.schema_version != LATENCY_BUDGET_POLICY_VERSION:
+            raise AvcObservatoryError(
+                f"Versão de LatencyBudgetPolicy incompatível: {self.schema_version!r}.",
+                reason="unsupported_latency_policy_version",
+                invariant="F0-I03",
+            )
+        clean_id = _require_non_empty_str(
+            self.policy_id,
+            "policy_id",
+            error_cls=AvcObservatoryError,
+        )
+        p95 = _require_latency_ms(
+            self.max_p95_ms,
+            "max_p95_ms",
+            allow_zero=False,
+            error_cls=AvcObservatoryError,
+            policy_id=clean_id,
+        )
+        p99 = _require_latency_ms(
+            self.max_p99_ms,
+            "max_p99_ms",
+            allow_zero=False,
+            error_cls=AvcObservatoryError,
+            policy_id=clean_id,
+        )
+        if p99 < p95:
+            raise AvcObservatoryError(
+                f"Teto de latência inconsistente: max_p99_ms ({p99:.6f}) < max_p95_ms ({p95:.6f}).",
+                reason="inconsistent_latency_budget_quantiles",
+                invariant="F0-I03",
+            )
+        return clean_id, p95, p99
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico da política de orçamento de latência."""
+        clean_id, p95, p99 = self._validated_core_fields()
+        payload = {
+            "max_p95_ms": p95,
+            "max_p99_ms": p99,
+            "policy_id": clean_id,
+            "schema_version": self.schema_version,
+        }
+        return sha256_canonical(payload)
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed os limites p95/p99, versão e integridade do digest travado."""
+        expected_digest = self.canonical_digest()
+        if self.locked_prereg_digest is not None:
+            if (
+                not isinstance(self.locked_prereg_digest, str)
+                or len(self.locked_prereg_digest) != 64
+                or self.locked_prereg_digest != expected_digest
+            ):
+                raise AvcObservatoryError(
+                    "Digest pré-registrado de LatencyBudgetPolicy diverge dos tetos configurados "
+                    "(alteração pós-hoc rejeitada em fail-closed).",
+                    reason="latency_policy_digest_mismatch",
+                    invariant="F0-I03",
+                )
+
+    def lock(self) -> LatencyBudgetPolicy:
+        """Retorna cópia imutável com `locked_prereg_digest` fixado sobre os tetos atuais."""
+        expected_digest = self.canonical_digest()
+        if self.locked_prereg_digest is not None and self.locked_prereg_digest != expected_digest:
+            self.validate()
+        return replace(self, locked_prereg_digest=expected_digest)
+
+
+@dataclass(frozen=True)
+class LatencyBudgetCheckResult:
+    """Resultado determinístico da auditoria fail-closed de latência p95/p99 da série AVC."""
+
+    policy_id: str
+    policy_digest: str
+    max_p95_ms: float
+    max_p99_ms: float
+    observed_max_p95_ms: float
+    observed_max_p99_ms: float
+    checked_observation_ids: tuple[str, ...]
+    within_budget: bool = True
+
+
+@dataclass(frozen=True)
 class ContinualEfficiencyMetric:
     """Métrica falsificável de eficiência amostral contínua e anti-esquecimento sob shift OOD."""
 
@@ -290,6 +411,8 @@ class AvcObservationInput:
     frozen_baseline: FrozenBaseline | None = None
     protocol_tag: str | None = None
     expected_dependency_root_digest: str | None = None
+    p95_ms: float | None = None
+    p99_ms: float | None = None
     continual_efficiency: ContinualEfficiencyMetric | None = None
 
 
@@ -313,6 +436,8 @@ class EligibleAvcObservation:
     protocol_tag: str
     f3_baseline_id: str | None = None
     f3_final_stage: CandidateStage | None = None
+    p95_ms: float | None = None
+    p99_ms: float | None = None
     continual_efficiency: ContinualEfficiencyMetric | None = None
     latency_p95_ms: float | None = None
     latency_p99_ms: float | None = None
@@ -423,6 +548,7 @@ class AvcConditionalForecast:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+    latency_budget_check: LatencyBudgetCheckResult | None = None
 
 
 @dataclass(frozen=True)
@@ -1062,6 +1188,48 @@ def normalize_avc_proxies(
     )
 
 
+def _require_latency_ms(
+    value: Any,
+    field_name: str,
+    *,
+    allow_zero: bool = True,
+    error_cls: type[AvcObservatoryError] = LatencyBudgetBreachError,
+    observation_id: str | None = None,
+    policy_id: str | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if issubclass(error_cls, LatencyBudgetBreachError):
+            raise error_cls(
+                f"Métrica de latência '{field_name}' inválida ou não numérica: {value!r}",
+                reason=f"invalid_latency_{field_name}",
+                invariant="F0-I03",
+                observation_id=observation_id,
+                policy_id=policy_id,
+            )
+        raise error_cls(
+            f"Limite de latência '{field_name}' inválido ou não numérico: {value!r}",
+            reason=f"invalid_latency_{field_name}",
+            invariant="F0-I03",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or (fval < 0.0 if allow_zero else fval <= 0.0):
+        bound_desc = ">= 0.0" if allow_zero else "> 0.0"
+        if issubclass(error_cls, LatencyBudgetBreachError):
+            raise error_cls(
+                f"Métrica de latência '{field_name}' fora do domínio ({bound_desc}): {value!r}",
+                reason=f"invalid_latency_{field_name}",
+                invariant="F0-I03",
+                observation_id=observation_id,
+                policy_id=policy_id,
+            )
+        raise error_cls(
+            f"Limite de latência '{field_name}' fora do domínio ({bound_desc}): {value!r}",
+            reason=f"invalid_latency_{field_name}",
+            invariant="F0-I03",
+        )
+    return round(fval, 6)
+
+
 def _require_non_negative_latency_ms(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise IneligibleObservationError(
@@ -1077,6 +1245,213 @@ def _require_non_negative_latency_ms(value: Any, field_name: str) -> float:
             invariant="F0-I03",
         )
     return round(fval, 6)
+
+
+def _resolve_observation_latency(
+    obs: AvcObservationInput,
+    verified_measurement: MeasurementRecord,
+    *,
+    observation_id: str,
+    policy_id: str | None = None,
+) -> tuple[float | None, float | None]:
+    resolved: dict[str, float | None] = {}
+    for field_name in ("p95_ms", "p99_ms"):
+        from_meas = (
+            verified_measurement.metrics[field_name]
+            if field_name in verified_measurement.metrics
+            else None
+        )
+        from_obs = getattr(obs, field_name)
+        parsed_meas = (
+            _require_latency_ms(
+                from_meas,
+                field_name,
+                allow_zero=True,
+                observation_id=observation_id,
+                policy_id=policy_id,
+            )
+            if from_meas is not None
+            else None
+        )
+        parsed_obs = (
+            _require_latency_ms(
+                from_obs,
+                field_name,
+                allow_zero=True,
+                observation_id=observation_id,
+                policy_id=policy_id,
+            )
+            if from_obs is not None
+            else None
+        )
+        if parsed_meas is not None and parsed_obs is not None:
+            if not math.isclose(parsed_meas, parsed_obs, rel_tol=0.0, abs_tol=1e-6):
+                raise LatencyBudgetBreachError(
+                    f"Divergência de '{field_name}' entre MeasurementRecord ({parsed_meas:.6f}ms) "
+                    f"e AvcObservationInput ({parsed_obs:.6f}ms) na observação '{observation_id}'.",
+                    reason="latency_metric_mismatch",
+                    invariant="F0-I03",
+                    observation_id=observation_id,
+                    policy_id=policy_id,
+                )
+            resolved[field_name] = parsed_meas
+        elif parsed_meas is not None:
+            resolved[field_name] = parsed_meas
+        else:
+            resolved[field_name] = parsed_obs
+    return resolved["p95_ms"], resolved["p99_ms"]
+
+
+def validate_observation_latency(
+    p95_ms: float | None,
+    p99_ms: float | None,
+    *,
+    policy: LatencyBudgetPolicy | None = None,
+    observation_id: str | None = None,
+) -> tuple[float | None, float | None]:
+    """Valida em modo fail-closed métricas de latência `p95_ms`/`p99_ms` frente à política."""
+    policy_id: str | None = None
+    if policy is not None:
+        if not isinstance(policy, LatencyBudgetPolicy):
+            raise AvcObservatoryError(
+                f"policy deve ser LatencyBudgetPolicy válido, recebido {type(policy).__name__}.",
+                reason="invalid_latency_budget_policy",
+                invariant="F0-I05",
+            )
+        policy.validate()
+        policy_id = policy.policy_id.strip()
+
+    parsed_p95 = (
+        _require_latency_ms(
+            p95_ms,
+            "p95_ms",
+            allow_zero=True,
+            observation_id=observation_id,
+            policy_id=policy_id,
+        )
+        if p95_ms is not None
+        else None
+    )
+    parsed_p99 = (
+        _require_latency_ms(
+            p99_ms,
+            "p99_ms",
+            allow_zero=True,
+            observation_id=observation_id,
+            policy_id=policy_id,
+        )
+        if p99_ms is not None
+        else None
+    )
+
+    if parsed_p95 is not None and parsed_p99 is not None and parsed_p99 < parsed_p95:
+        raise LatencyBudgetBreachError(
+            f"Quantis de latência inconsistentes na observação '{observation_id or '<desconhecida>'}': "
+            f"p99_ms ({parsed_p99:.6f}) < p95_ms ({parsed_p95:.6f}).",
+            reason="inconsistent_latency_quantiles",
+            invariant="F0-I03",
+            observation_id=observation_id,
+            policy_id=policy_id,
+            p95_ms=parsed_p95,
+            p99_ms=parsed_p99,
+            max_p95_ms=policy.max_p95_ms if policy is not None else None,
+            max_p99_ms=policy.max_p99_ms if policy is not None else None,
+            breaches=("p99_below_p95",),
+        )
+
+    if policy is not None:
+        missing: list[str] = []
+        if parsed_p95 is None:
+            missing.append("missing_p95_ms")
+        if parsed_p99 is None:
+            missing.append("missing_p99_ms")
+        if missing:
+            raise LatencyBudgetBreachError(
+                f"Observação '{observation_id or '<desconhecida>'}' sem métricas obrigatórias de "
+                f"latência ({', '.join(missing)}) sob a política '{policy_id}'.",
+                reason="missing_latency_metrics",
+                invariant="F0-I05",
+                observation_id=observation_id,
+                policy_id=policy_id,
+                p95_ms=parsed_p95,
+                p99_ms=parsed_p99,
+                max_p95_ms=round(float(policy.max_p95_ms), 6),
+                max_p99_ms=round(float(policy.max_p99_ms), 6),
+                breaches=tuple(missing),
+            )
+
+        assert parsed_p95 is not None and parsed_p99 is not None
+        max_p95 = round(float(policy.max_p95_ms), 6)
+        max_p99 = round(float(policy.max_p99_ms), 6)
+        breaches: list[str] = []
+        if parsed_p95 > max_p95:
+            breaches.append("p95_ms_exceeded")
+        if parsed_p99 > max_p99:
+            breaches.append("p99_ms_exceeded")
+        if breaches:
+            raise LatencyBudgetBreachError(
+                f"Violação de orçamento de latência na observação '{observation_id or '<desconhecida>'}' "
+                f"sob a política '{policy_id}': p95_ms={parsed_p95:.3f}ms (teto={max_p95:.3f}ms), "
+                f"p99_ms={parsed_p99:.3f}ms (teto={max_p99:.3f}ms) [{', '.join(breaches)}].",
+                reason="latency_budget_exceeded",
+                invariant="F0-I05",
+                observation_id=observation_id,
+                policy_id=policy_id,
+                p95_ms=parsed_p95,
+                p99_ms=parsed_p99,
+                max_p95_ms=max_p95,
+                max_p99_ms=max_p99,
+                breaches=tuple(breaches),
+            )
+
+    return parsed_p95, parsed_p99
+
+
+def validate_series_latency_budget(
+    observations: Sequence[EligibleAvcObservation],
+    *,
+    policy: LatencyBudgetPolicy,
+) -> LatencyBudgetCheckResult:
+    """Valida em modo fail-closed o orçamento de latência `p95_ms`/`p99_ms` de toda a série AVC."""
+    if not isinstance(policy, LatencyBudgetPolicy):
+        raise AvcObservatoryError(
+            f"policy deve ser LatencyBudgetPolicy válido, recebido {type(policy).__name__}.",
+            reason="invalid_latency_budget_policy",
+            invariant="F0-I05",
+        )
+    policy.validate()
+    if not observations:
+        raise IneligibleObservationError(
+            "Nenhuma observação elegível disponível para verificação de orçamento de latência.",
+            reason="no_eligible_observations",
+            invariant="F0-I05",
+        )
+
+    observed_max_p95 = 0.0
+    observed_max_p99 = 0.0
+    checked_ids: list[str] = []
+    for obs in observations:
+        p95, p99 = validate_observation_latency(
+            obs.p95_ms,
+            obs.p99_ms,
+            policy=policy,
+            observation_id=obs.observation_id,
+        )
+        assert p95 is not None and p99 is not None
+        observed_max_p95 = max(observed_max_p95, p95)
+        observed_max_p99 = max(observed_max_p99, p99)
+        checked_ids.append(obs.observation_id)
+
+    return LatencyBudgetCheckResult(
+        policy_id=policy.policy_id.strip(),
+        policy_digest=policy.canonical_digest(),
+        max_p95_ms=round(float(policy.max_p95_ms), 6),
+        max_p99_ms=round(float(policy.max_p99_ms), 6),
+        observed_max_p95_ms=round(observed_max_p95, 6),
+        observed_max_p99_ms=round(observed_max_p99, 6),
+        checked_observation_ids=tuple(checked_ids),
+        within_budget=True,
+    )
 
 
 def _evaluate_prereg_latency_budget(
@@ -1111,6 +1486,7 @@ def validate_eligible_observation(
     now: int | None = None,
     active_manifests: Mapping[str, ExperimentManifest] | None = None,
     weights: Mapping[str, float] | None = None,
+    latency_budget_policy: LatencyBudgetPolicy | None = None,
     min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
     max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
     max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
@@ -1372,6 +1748,24 @@ def validate_eligible_observation(
                 invariant="F0-I05",
             )
 
+    policy_id = (
+        latency_budget_policy.policy_id.strip()
+        if isinstance(latency_budget_policy, LatencyBudgetPolicy)
+        else None
+    )
+    raw_p95_ms, raw_p99_ms = _resolve_observation_latency(
+        obs,
+        verified_measurement,
+        observation_id=obs_id,
+        policy_id=policy_id,
+    )
+    resolved_p95_ms, resolved_p99_ms = validate_observation_latency(
+        raw_p95_ms,
+        raw_p99_ms,
+        policy=latency_budget_policy,
+        observation_id=obs_id,
+    )
+
     verified_ce: ContinualEfficiencyMetric | None = None
     if obs.continual_efficiency is not None:
         verified_ce = validate_continual_efficiency_metric(
@@ -1411,6 +1805,8 @@ def validate_eligible_observation(
         protocol_tag=protocol_tag,
         f3_baseline_id=f3_baseline_id,
         f3_final_stage=f3_final_stage,
+        p95_ms=resolved_p95_ms,
+        p99_ms=resolved_p99_ms,
         continual_efficiency=verified_ce,
         latency_p95_ms=latency_p95_ms,
         latency_p99_ms=latency_p99_ms,
@@ -2176,6 +2572,7 @@ class AvcViabilityObservatory:
         weights: Mapping[str, float] | None = None,
         min_observations_for_forecast: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
         confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+        latency_budget_policy: LatencyBudgetPolicy | None = None,
         min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
         max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
         max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
@@ -2198,6 +2595,14 @@ class AvcViabilityObservatory:
                 invariant="F0-I10",
             )
         _z_multiplier(confidence_level)
+        if latency_budget_policy is not None:
+            if not isinstance(latency_budget_policy, LatencyBudgetPolicy):
+                raise AvcObservatoryError(
+                    "latency_budget_policy deve ser uma instância válida de LatencyBudgetPolicy.",
+                    reason="invalid_latency_budget_policy",
+                    invariant="F0-I05",
+                )
+            latency_budget_policy.validate()
         self._min_sample_efficiency = _require_unit_float(
             min_sample_efficiency,
             "min_sample_efficiency",
@@ -2228,7 +2633,12 @@ class AvcViabilityObservatory:
         self._weights = _validate_weights(weights)
         self._min_observations_for_forecast = min_observations_for_forecast
         self._confidence_level = float(confidence_level)
+        self._latency_budget_policy = latency_budget_policy
         self._observations: list[EligibleAvcObservation] = []
+
+    @property
+    def latency_budget_policy(self) -> LatencyBudgetPolicy | None:
+        return self._latency_budget_policy
 
     @property
     def observations(self) -> tuple[EligibleAvcObservation, ...]:
@@ -2247,6 +2657,7 @@ class AvcViabilityObservatory:
             now=now,
             active_manifests=active_manifests,
             weights=self._weights,
+            latency_budget_policy=self._latency_budget_policy,
             min_sample_efficiency=self._min_sample_efficiency,
             max_retention_drop=self._max_retention_drop,
             max_adaptation_interactions=self._max_adaptation_interactions,
@@ -2430,6 +2841,12 @@ class AvcViabilityObservatory:
             )
 
         series = self._resolve_observations(observations)
+        latency_budget_check: LatencyBudgetCheckResult | None = None
+        if self._latency_budget_policy is not None:
+            latency_budget_check = validate_series_latency_budget(
+                series,
+                policy=self._latency_budget_policy,
+            )
         latest = series[-1]
         values = [obs.proxies.composite_index for obs in series]
         regime = detect_regime_shift(
@@ -2568,6 +2985,7 @@ class AvcViabilityObservatory:
             global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
             global_agi_validated=False,
             reasons=tuple(reasons),
+            latency_budget_check=latency_budget_check,
         )
 
     def assert_forecast_cannot_promote_or_grant(
@@ -3508,6 +3926,7 @@ __all__ = [
     "ISOFLOP_REQUIRED_REFERENCE_RUNGS_M",
     "ISOFLOP_REQUIRED_RUNG_PARAMS",
     "ISOFLOP_SCALING_FITTER_VERSION",
+    "LATENCY_BUDGET_POLICY_VERSION",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
     "AllocationRegime",
@@ -3540,6 +3959,9 @@ __all__ = [
     "IsoFlopScalingForecast",
     "IsoFlopTargetAllocation",
     "IsoFlopTargetSpec",
+    "LatencyBudgetBreachError",
+    "LatencyBudgetCheckResult",
+    "LatencyBudgetPolicy",
     "RegimeShiftReport",
     "RegimeStatus",
     "RetrospectiveBacktestReport",
@@ -3561,6 +3983,8 @@ __all__ = [
     "validate_eligible_observation",
     "validate_isoflop_f4_gate",
     "validate_isoflop_preregistration",
+    "validate_observation_latency",
+    "validate_series_latency_budget",
     "verify_frontier_stability_certificate",
     "verify_isoflop_scaling_forecast",
 ]

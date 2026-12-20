@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arkhe_core::canonical::encode_value;
 use arkhe_core::review::{ReviewDecision, ReviewReason, ReviewVerdict};
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,9 @@ const RECEIPT_SCHEMA_VERSION: &str = "0.3.3";
 
 /// Domínio criptográfico BLAKE3 para o digest canônico de candidatos genômicos.
 pub const GENOMIC_CANDIDATE_DOMAIN: &[u8] = b"AKG:GENOMIC:CANDIDATE:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de políticas de avaliação genômica.
+pub const GENOMIC_POLICY_DOMAIN: &[u8] = b"AKG:GENOMIC:POLICY:v1\0";
 
 /// Versão canônica do envelope JSON aceito e emitido pela Bridge/CLI `genomic_eval`.
 pub const GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION: &str = "genomic-eval-bridge/v0.1.0";
@@ -80,43 +84,10 @@ pub struct ExternalRunnerVote {
     pub confidence_bps: Option<u16>,
 }
 
-/// Política opcional e estrita no envelope JSON da Bridge/CLI.
-///
-/// Campos omitidos herdam o padrão *fail-closed* de [`GenomicEvalPolicy::default`]
-/// (incluindo `automation_approved = false`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GenomicEvalBridgePolicy {
-    /// Digest hexadecimal (64 caracteres) da política de revisão ecoado no `ReviewDecision`.
-    #[serde(default)]
-    pub review_policy_digest_hex: Option<String>,
-    /// Somente configuração aprovada pelo host habilita `Approve`/`AutoAccept` (padrão `false`).
-    #[serde(default)]
-    pub automation_approved: Option<bool>,
-    /// Comprimento mínimo exigido da sequência candidata.
-    #[serde(default)]
-    pub min_sequence_len: Option<usize>,
-    /// Número máximo permitido de repetições em tandem.
-    #[serde(default)]
-    pub max_tandem_repeats: Option<usize>,
-    /// Piso mínimo de sobreposição de `k`-mers via Jaccard em *basis points* (`0..=10_000`).
-    #[serde(default)]
-    pub min_kmer_overlap_bps: Option<u32>,
-    /// Limite inferior permitido para CpG O/E em *basis points* (`10_000` = `1.0000`).
-    #[serde(default)]
-    pub min_cpg_oe_bps: Option<u32>,
-    /// Limite superior permitido para CpG O/E em *basis points* (`10_000` = `1.0000`).
-    #[serde(default)]
-    pub max_cpg_oe_bps: Option<u32>,
-    /// Confiança mínima exigida de cada adjudicador em *basis points* (`0..=10_000`).
-    #[serde(default)]
-    pub min_confidence_bps: Option<u16>,
-    /// Número mínimo de famílias distintas de adjudicadores (anti-*echo chamber*).
-    #[serde(default)]
-    pub min_distinct_adjudicators: Option<usize>,
-}
-
 /// Envelope JSON de entrada da Bridge/CLI (`stdin`), estritamente *fail-closed*.
+///
+/// Por segurança, a política de avaliação não é aceita via `stdin` não confiável;
+/// somente o host pode configurar [`GenomicEvalPolicy`] fora do payload do runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenomicEvalBridgeInput {
@@ -132,9 +103,6 @@ pub struct GenomicEvalBridgeInput {
     pub kmer_size: usize,
     /// Tamanho de unidade `k` para detecção de repetições em tandem (`count_tandem_repeats`).
     pub tandem_unit_k: usize,
-    /// Política opcional de avaliação (padrão *fail-closed* quando omitida).
-    #[serde(default)]
-    pub policy: Option<GenomicEvalBridgePolicy>,
     /// Votos diretos de adjudicadores independentes sujeitos à regra `GEN-I2`.
     #[serde(default)]
     pub adjudicator_votes: Vec<BridgeAdjudicatorVote>,
@@ -155,6 +123,7 @@ pub enum GenomicEvalBridgeErrorCode {
     RawFloatRejected,
     IncompatibleSchemaVersion,
     InvalidPolicyDigest,
+    UntrustedPolicyOverride,
     NonAsciiSequence,
     UnexpectedCliArguments,
     IoError,
@@ -227,44 +196,6 @@ impl GenomicSequenceInput {
     }
 }
 
-impl GenomicEvalBridgePolicy {
-    fn into_policy(self) -> Result<GenomicEvalPolicy, GenomicEvalBridgeError> {
-        let mut policy = GenomicEvalPolicy::default();
-        if let Some(hex_digest) = self.review_policy_digest_hex {
-            policy.review_policy_digest =
-                Digest32::from_hex(hex_digest.trim()).map_err(|err| GenomicEvalBridgeError {
-                    code: GenomicEvalBridgeErrorCode::InvalidPolicyDigest,
-                    message: format!("review_policy_digest_hex inválido: {err}"),
-                })?;
-        }
-        if let Some(v) = self.automation_approved {
-            policy.automation_approved = v;
-        }
-        if let Some(v) = self.min_sequence_len {
-            policy.min_sequence_len = v;
-        }
-        if let Some(v) = self.max_tandem_repeats {
-            policy.max_tandem_repeats = v;
-        }
-        if let Some(v) = self.min_kmer_overlap_bps {
-            policy.min_kmer_overlap_bps = v;
-        }
-        if let Some(v) = self.min_cpg_oe_bps {
-            policy.min_cpg_oe_bps = v;
-        }
-        if let Some(v) = self.max_cpg_oe_bps {
-            policy.max_cpg_oe_bps = v;
-        }
-        if let Some(v) = self.min_confidence_bps {
-            policy.min_confidence_bps = v;
-        }
-        if let Some(v) = self.min_distinct_adjudicators {
-            policy.min_distinct_adjudicators = v;
-        }
-        Ok(policy)
-    }
-}
-
 fn json_contains_raw_float(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Number(n) => n.is_f64(),
@@ -274,8 +205,18 @@ fn json_contains_raw_float(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Processa um payload JSON em bytes da Bridge/CLI de forma pura, determinística e *fail-closed*.
+/// Processa um payload JSON em bytes da Bridge/CLI sob a política padrão *fail-closed*
+/// (`automation_approved = false`).
 pub fn evaluate_genomic_bridge_json(input: &[u8]) -> GenomicEvalBridgeResponse {
+    evaluate_genomic_bridge_json_with_policy(input, &GenomicEvalPolicy::default())
+}
+
+/// Processa um payload JSON em bytes da Bridge/CLI usando uma política fornecida
+/// exclusivamente pelo host confiável (fora do `stdin` não confiável).
+pub fn evaluate_genomic_bridge_json_with_policy(
+    input: &[u8],
+    policy: &GenomicEvalPolicy,
+) -> GenomicEvalBridgeResponse {
     if input.len() > GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES {
         return GenomicEvalBridgeResponse::failure(
             GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE,
@@ -329,6 +270,17 @@ pub fn evaluate_genomic_bridge_json(input: &[u8]) -> GenomicEvalBridgeResponse {
         }
     }
 
+    if raw_value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("policy"))
+    {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::UntrustedPolicyOverride,
+            "override de política via stdin não confiável é proibido; configure a política pelo host",
+        );
+    }
+
     let parsed: GenomicEvalBridgeInput = match serde_json::from_value(raw_value) {
         Ok(v) => v,
         Err(err) => {
@@ -373,20 +325,6 @@ pub fn evaluate_genomic_bridge_json(input: &[u8]) -> GenomicEvalBridgeResponse {
         }
     };
 
-    let policy = match parsed.policy {
-        Some(policy_cfg) => match policy_cfg.into_policy() {
-            Ok(p) => p,
-            Err(err) => {
-                return GenomicEvalBridgeResponse::failure(
-                    GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
-                    err.code,
-                    err.message,
-                );
-            }
-        },
-        None => GenomicEvalPolicy::default(),
-    };
-
     let mut adjudicator_votes: Vec<AdjudicatorVote> = parsed
         .adjudicator_votes
         .into_iter()
@@ -424,7 +362,7 @@ pub fn evaluate_genomic_bridge_json(input: &[u8]) -> GenomicEvalBridgeResponse {
         adjudicator_votes,
     };
 
-    let report = evaluate_genomic_candidate(&request, &policy);
+    let report = evaluate_genomic_candidate(&request, policy);
     let review_decision = report.to_review_decision();
 
     GenomicEvalBridgeResponse {
@@ -488,9 +426,31 @@ pub struct GenomicEvalPolicy {
     pub min_distinct_adjudicators: usize,
 }
 
+impl GenomicEvalPolicy {
+    /// Computa o digest BLAKE3 canônico sobre todos os campos efetivos da política.
+    ///
+    /// Segue o padrão de `ReviewPolicy::digest()` e ignora `self.review_policy_digest`
+    /// para impedir que chamadores forjem um digest desconectado dos limiares aplicados.
+    pub fn digest(&self) -> Digest32 {
+        Digest32::blake3(
+            GENOMIC_POLICY_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "automation_approved": if self.automation_approved { "true" } else { "false" },
+                "min_sequence_len": self.min_sequence_len as u64,
+                "max_tandem_repeats": self.max_tandem_repeats as u64,
+                "min_kmer_overlap_bps": self.min_kmer_overlap_bps,
+                "min_cpg_oe_bps": self.min_cpg_oe_bps,
+                "max_cpg_oe_bps": self.max_cpg_oe_bps,
+                "min_confidence_bps": self.min_confidence_bps,
+                "min_distinct_adjudicators": self.min_distinct_adjudicators as u64,
+            })),
+        )
+    }
+}
+
 impl Default for GenomicEvalPolicy {
     fn default() -> Self {
-        Self {
+        let mut policy = Self {
             review_policy_digest: Digest32::ZERO,
             automation_approved: false,
             min_sequence_len: 8,
@@ -500,7 +460,9 @@ impl Default for GenomicEvalPolicy {
             max_cpg_oe_bps: 20_000,
             min_confidence_bps: 8_000,
             min_distinct_adjudicators: 2,
-        }
+        };
+        policy.review_policy_digest = policy.digest();
+        policy
     }
 }
 
@@ -868,7 +830,7 @@ pub fn evaluate_genomic_candidate(
         metrics,
         verdict,
         reasons,
-        review_policy_digest: policy.review_policy_digest,
+        review_policy_digest: policy.digest(),
     }
 }
 

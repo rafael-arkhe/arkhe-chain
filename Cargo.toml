@@ -196,7 +196,7 @@ arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
 arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "87a797ab8e59ee154ad3166c1c81bb6ead721e76", features = ["serde"] }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["slh-dsa", "sign"] }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "90beb63a0c843be5e8375bbaa1d5537535155192", default-features = false }
 arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "949bb637baf63a2fc12280e78b7ef317a9c591e9" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
@@ -232,7 +232,6 @@ ciborium = "0.2"
 cid = { version = "0.11", default-features = false, features = ["alloc", "serde-codec"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
-fips204 = "=0.4.6"
 futures-util = "0.3"
 getrandom = { version = "0.2", features = ["js"] }
 hex = "0.4"

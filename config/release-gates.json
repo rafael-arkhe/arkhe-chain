@@ -91,6 +91,7 @@
         "valid_third_party_report_count": 0,
         "signed_evidence_bundles": [],
         "evidence_schema": "schemas/release-evidence/m1-third-party-audit.v1.schema.json",
+        "trusted_base_manifest_schema": "schemas/release-evidence/trusted-base-manifest.v1.schema.json",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m1--gate-0-auditoria-independente-por-terceiro"
       },
       "overall_status": "OPEN"
@@ -114,6 +115,7 @@
         "paying_customers_count": 0,
         "signed_evidence_bundles": [],
         "evidence_schema": "schemas/release-evidence/m4-commercial-payment.v1.schema.json",
+        "trusted_base_manifest_schema": "schemas/release-evidence/trusted-base-manifest.v1.schema.json",
         "evidence_source": "docs/mercado/design-partners.md",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#m4--gate-1-primeiro-cliente-pagante-externo"
       },

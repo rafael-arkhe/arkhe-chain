@@ -355,21 +355,27 @@ pub fn build_health_registry(
     Arc::new(registry)
 }
 
-/// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway` com registro `arkhe-health` explícito.
+/// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway` com registro `arkhe-health`
+/// explícito, exposição Prometheus `/metrics` e instrumentação W3C `traceparent`.
 pub fn router_with_health(
     gateway: Arc<AnchorGateway>,
     auth: GatewayAuth,
     health_registry: Arc<HealthRegistry>,
 ) -> Router {
     let state = AppState { gateway, auth };
-    Router::new()
+    let router = Router::new()
         .route("/v1/anchor", post(handle_anchor))
         .route(
             "/v1/timestamp-and-cosign",
             post(handle_timestamp_and_cosign),
         )
         .with_state(state)
-        .merge(arkhe_health::axum::router(health_registry))
+        .merge(arkhe_health::axum::router(health_registry));
+    arkhe_telemetry::bootstrap_router(arkhe_observability::bootstrap_http_router(
+        router,
+        "arkhe-anchor-gateway",
+        None,
+    ))
 }
 
 /// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway`.

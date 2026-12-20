@@ -19,9 +19,9 @@ Sincronizado com `config/architecture.json`, `Cargo.toml` e `pnpm-workspace.yaml
 | arkhe-gate | `kernel/arkhe-gate` | kernel (skeleton — specimen, unwired) |
 | arkhe-kernel | `kernel/arkhe-kernel` | kernel (authorization authority) |
 | arkhe-chain | `kernel/arkhe-chain` | kernel (consensus, non-gate) |
-| arkhe-barrier | `barrier/arkhe-barrier` | barrier (skeleton — Held/Unmediated) |
-| arkhe-state | `state/arkhe-state` | state (skeleton — Unavailable/NotImplemented) |
-| arkhe-probes | `probes/arkhe-probes` | probes (skeleton boundary checks) |
+| arkhe-barrier | `barrier/arkhe-barrier` | barrier (active — mediated `EffectBarrier`) |
+| arkhe-state | `state/arkhe-state` | state (active — `DurableState` content-addressed) |
+| arkhe-probes | `probes/arkhe-probes` | probes (active — `EffectProbe` determinístico) |
 | arkhe-wormgraph | `evidence/arkhe-wormgraph` | evidence (active) |
 | arkhe-memory | `evidence/arkhe-memory` | evidence (active) |
 | arkhe-governance | `governance/arkhe-governance` | governance (policy authority) |
