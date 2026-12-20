@@ -760,6 +760,8 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
         ],
         quarantine_ttl_secs: 3600,
         rpc_timeout: Duration::from_secs(3),
+        max_concurrent_peers:
+            arkhe_safety_gateway::relayer::QuarantineMeshConfig::default_max_concurrent_peers(),
     });
 
     // Submit a signed CoherenceReport below threshold (420_000 < 750_000).

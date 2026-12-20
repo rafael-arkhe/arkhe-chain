@@ -23,9 +23,13 @@ pub use arkhe_lease_distributor::{
     XClockObserver,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Limite padrão de concorrência por rodada de fan-out para hubs pares de quarentena.
+pub const DEFAULT_MAX_CONCURRENT_PEERS: usize = 8;
 
 const METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL: &str =
     "arkhe_safety_gateway_relayer_estop_ipc_errors_total";
@@ -92,6 +96,49 @@ pub struct QuarantineMeshConfig {
     pub peers: Vec<QuarantinePeerEndpoint>,
     pub quarantine_ttl_secs: i64,
     pub rpc_timeout: Duration,
+    pub max_concurrent_peers: usize,
+}
+
+/// Pool assíncrono de canais Tonic mTLS reutilizáveis por hub par da malha de quarentena.
+#[derive(Debug)]
+pub struct PeerChannelPool {
+    channels: tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>,
+    mtls: MtlsMaterials,
+    rpc_timeout: Duration,
+}
+
+impl PeerChannelPool {
+    /// Cria um novo pool de canais mTLS com os materiais TLS e timeout de RPC informados.
+    #[must_use]
+    pub fn new(mtls: MtlsMaterials, rpc_timeout: Duration) -> Self {
+        Self {
+            channels: tokio::sync::RwLock::new(HashMap::new()),
+            mtls,
+            rpc_timeout,
+        }
+    }
+
+    fn peer_key(peer: &QuarantinePeerEndpoint) -> String {
+        format!("{}|{}|{}", peer.hub_id, peer.url, peer.server_domain)
+    }
+
+    /// Obtém um canal mTLS para o hub par informado ou estabelece uma nova conexão.
+    pub async fn get_or_connect(
+        &self,
+        peer: &QuarantinePeerEndpoint,
+    ) -> Result<tonic::transport::Channel, String> {
+        let _ = (&self.channels, Self::peer_key(peer));
+        connect_mtls_channel(&peer.url, &peer.server_domain, &self.mtls, self.rpc_timeout)
+            .await
+            .map_err(|err| format!("peer {} mTLS connect failed: {err}", peer.hub_id))
+    }
+
+    /// Invalida o canal em cache para o hub par informado após falha de transporte ou timeout.
+    pub async fn invalidate(&self, peer: &QuarantinePeerEndpoint) {
+        let key = Self::peer_key(peer);
+        let mut guard = self.channels.write().await;
+        guard.remove(&key);
+    }
 }
 
 /// Argumentos de ambiente/CLI para construir [`QuarantineMeshConfig`] em modo fail-closed.
@@ -114,6 +161,11 @@ impl QuarantineMeshConfig {
         DEFAULT_RPC_TIMEOUT
     }
 
+    #[must_use]
+    pub fn default_max_concurrent_peers() -> usize {
+        DEFAULT_MAX_CONCURRENT_PEERS
+    }
+
     /// Valida a configuração da malha de quarentena em modo fail-closed.
     pub fn validate(&self) -> Result<(), String> {
         if self.issuer_hub_id.trim().is_empty() || self.region_id.trim().is_empty() {
@@ -129,6 +181,11 @@ impl QuarantineMeshConfig {
         }
         if self.peers.is_empty() {
             return Err("FAIL_CLOSED: quarantine mesh requires at least one peer endpoint".into());
+        }
+        if self.max_concurrent_peers == 0 {
+            return Err(
+                "FAIL_CLOSED: quarantine mesh max_concurrent_peers must be at least 1".into(),
+            );
         }
         for peer in &self.peers {
             if !peer.url.starts_with("https://") || peer.server_domain.trim().is_empty() {
@@ -280,6 +337,7 @@ impl QuarantineMeshConfig {
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis)
                 .unwrap_or_else(Self::default_timeout),
+            max_concurrent_peers: Self::default_max_concurrent_peers(),
         };
         cfg.validate()?;
         Ok(Some(cfg))
