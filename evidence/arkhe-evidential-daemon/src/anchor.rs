@@ -12,7 +12,11 @@ use async_trait::async_trait;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+
+/// Limite padrão de escritas bloqueantes pendentes no ledger de ancoragem.
+pub const DEFAULT_MAX_PENDING_ANCHOR_WRITES: usize = 16;
 
 /// Verifica fail-closed uma `AnchorProof` contra `AnchorCommitment` e a chave pública `ML-DSA-65`
 /// fixada da autoridade de ancoragem.
@@ -84,7 +88,8 @@ pub struct FileLedgerEvidenceAnchor {
     anchor_id: String,
     ledger_path: PathBuf,
     authority_signer: MlDsa65DaemonSigner,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
+    write_semaphore: Arc<Semaphore>,
 }
 
 impl FileLedgerEvidenceAnchor {
@@ -97,7 +102,8 @@ impl FileLedgerEvidenceAnchor {
             anchor_id: anchor_id.into(),
             ledger_path: ledger_path.as_ref().to_path_buf(),
             authority_signer,
-            write_lock: Mutex::new(()),
+            write_lock: Arc::new(Mutex::new(())),
+            write_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_PENDING_ANCHOR_WRITES)),
         }
     }
 
@@ -133,49 +139,68 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
         })?;
         encoded.push(b'\n');
 
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
+        let permit = Arc::clone(&self.write_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                EvidentialError::AnchorFailed(
+                    "limite de escritas pendentes da âncora excedido (fail-closed)".into(),
+                )
+            })?;
+        let write_lock = Arc::clone(&self.write_lock);
+        let ledger_path = self.ledger_path.clone();
 
-        if let Some(parent) = self.ledger_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _guard = write_lock
+                .lock()
+                .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
+
+            if let Some(parent) = ledger_path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        EvidentialError::AnchorFailed(format!(
+                            "falha ao criar diretório do ledger de ancoragem {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
+
+            let existed = ledger_path.exists();
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&ledger_path)
+                .map_err(|e| {
                     EvidentialError::AnchorFailed(format!(
-                        "falha ao criar diretório do ledger de ancoragem {}: {e}",
-                        parent.display()
+                        "falha ao abrir ledger de ancoragem {}: {e}",
+                        ledger_path.display()
+                    ))
+                })?;
+            file.write_all(&encoded)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| {
+                    EvidentialError::AnchorFailed(format!(
+                        "falha ao persistir âncora em {}: {e}",
+                        ledger_path.display()
+                    ))
+                })?;
+            if !existed {
+                sync_parent_dir(&ledger_path).map_err(|e| {
+                    EvidentialError::AnchorFailed(format!(
+                        "falha ao sincronizar diretório pai do ledger de ancoragem {}: {e}",
+                        ledger_path.display()
                     ))
                 })?;
             }
-        }
-
-        let existed = self.ledger_path.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.ledger_path)
-            .map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha ao abrir ledger de ancoragem {}: {e}",
-                    self.ledger_path.display()
-                ))
-            })?;
-        file.write_all(&encoded)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha ao persistir âncora em {}: {e}",
-                    self.ledger_path.display()
-                ))
-            })?;
-        if !existed {
-            sync_parent_dir(&self.ledger_path).map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha ao sincronizar diretório pai do ledger de ancoragem {}: {e}",
-                    self.ledger_path.display()
-                ))
-            })?;
-        }
+            Ok::<(), EvidentialError>(())
+        })
+        .await
+        .map_err(|e| {
+            EvidentialError::AnchorFailed(format!(
+                "falha na tarefa bloqueante de ancoragem (fail-closed): {e}"
+            ))
+        })??;
 
         Ok(proof)
     }

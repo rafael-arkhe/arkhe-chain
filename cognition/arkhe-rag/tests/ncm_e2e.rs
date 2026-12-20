@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arkhe_cognition_sdk::Digest32;
+use arkhe_cognition_sdk::{
+    ComparableProposal, Digest32, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, WeightPin,
+};
 use arkhe_rag::citation::{CitationError, Evidence, OverlapVerifier};
 use arkhe_rag::ncm_harness::{
-    compute_level_digest, AnchorProof, ClaimData, NcmError, NcmGenerator, NcmHarness, NcmLevel,
-    NcmOutput, ProofAnchor,
+    compute_level_digest, AnchorProof, ClaimData, NcmError, NcmHarness, NcmLevel, NcmOutput,
+    ProofAnchor,
 };
 
 fn policy_digest_from_signed_bundle() -> Digest32 {
@@ -46,22 +49,59 @@ impl MockNcmGenerator {
         Self { responses }
     }
 
+    /// Look up a mocked output for a prompt. Used by negative tests.
+    fn get(&self, prompt: &str) -> Option<NcmOutput> {
+        self.responses.get(prompt).cloned()
+    }
+
     /// Inject a tampered output for a prompt. Used by negative tests.
     fn inject(&mut self, prompt: &str, output: NcmOutput) {
         self.responses.insert(prompt.to_string(), output);
     }
 }
 
-impl NcmGenerator for MockNcmGenerator {
-    fn generate(&self, prompt: &str) -> Result<NcmOutput, NcmError> {
-        self.responses
-            .get(prompt)
-            .cloned()
-            .ok_or_else(|| NcmError::GeneratorFailed(format!("no mock for {prompt:?}")))
+impl ModelProvider for MockNcmGenerator {
+    fn model_family(&self) -> &str {
+        "arkhe-ncm"
     }
 
-    fn model_digest(&self) -> Digest32 {
-        Digest32([0x42; 32])
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(Digest32([0x42; 32]))
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let result = self
+            .responses
+            .get(&request.prompt)
+            .cloned()
+            .ok_or_else(|| {
+                ModelProviderError::Unavailable(format!("no mock for {:?}", request.prompt))
+            })
+            .and_then(|output| {
+                let payload = serde_json::to_string(&output)
+                    .map_err(|e| ModelProviderError::InvalidOutput(e.to_string()))?;
+                let proposal_digest =
+                    Digest32::blake3(b"AKG:NCM:PROPOSAL:v1\0", payload.as_bytes());
+                Ok(ModelProposal {
+                    model_family: self.model_family().to_string(),
+                    model_id: "ncm-mock-v1".to_string(),
+                    weight_pin: self.weight_pin(),
+                    finish_reason: FinishReason::Stop,
+                    comparable: ComparableProposal {
+                        proposal_digest,
+                        supports_proposal: true,
+                        action_class: "ncm:generate".to_string(),
+                    },
+                    confidence_bps: Some(10_000),
+                    unattested_remote_inference: false,
+                    output_payload: payload,
+                    worker_record: None,
+                })
+            });
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -158,7 +198,7 @@ fn tampered_digest_is_rejected_before_citation() {
     // citation check, even against evidence that would satisfy the claims.
     let mut generator = MockNcmGenerator::new();
     let mut out = generator
-        .generate("capital of Australia")
+        .get("capital of Australia")
         .expect("mock has the prompt");
     out.levels[0].content_digest = Digest32([0xFF; 32]);
     generator.inject("capital of Australia", out);
