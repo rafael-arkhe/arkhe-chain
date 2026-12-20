@@ -41,6 +41,10 @@ interface ISafetyPlane is IGuardianHierarchy {
         bytes32 signatureScheme
     );
 
+    /// @notice Retorna a época monotônica de política atualmente ativa no plano de segurança.
+    /// @return epoch Identificador monotônico (`uint64`) da época de política vigente.
+    function currentPolicyEpoch() external view returns (uint64 epoch);
+
     /// @notice Avaliação somente leitura para inspeção prévia de política, vetos e pausa.
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.

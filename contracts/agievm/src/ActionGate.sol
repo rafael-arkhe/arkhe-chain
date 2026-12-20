@@ -89,6 +89,7 @@ contract ActionGate {
         bytes32 planId;
         uint256 stepIndex;
         bytes32 parentReceiptHash;
+        uint64 policyEpoch;
     }
 
     struct _ExecutionDigests {
@@ -596,15 +597,25 @@ contract ActionGate {
         );
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0.
-    function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
-        public
-        view
-        returns (bytes32)
-    {
+    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0 vinculada ao `policyEpoch`.
+    function computeMessageHash(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory prompt,
+        uint64 policyEpoch
+    ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
-                block.chainid, address(this), gateVersion, policyId, proposalHash, modelId, nonce, keccak256(prompt)
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                policyEpoch
             )
         );
     }
@@ -712,7 +723,8 @@ contract ActionGate {
         bytes calldata prompt,
         bytes calldata signature,
         bytes calldata pubkey,
-        bytes32 signatureScheme
+        bytes32 signatureScheme,
+        uint64 policyEpoch
     ) private pure returns (ActionRequestV2 memory req) {
         req.proposalHash = proposalHash;
         req.modelId = modelId;
@@ -721,9 +733,10 @@ contract ActionGate {
         req.signature = signature;
         req.pubkey = pubkey;
         req.signatureScheme = signatureScheme;
+        req.policyEpoch = policyEpoch;
     }
 
-    /// @notice Executa uma ação Stage 0 (7 argumentos) delegando integralmente para `_preflightAndExecute`.
+    /// @notice Executa uma ação Stage 0 vinculada ao `policyEpoch` delegando integralmente para `_preflightAndExecute`.
     /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem mutar `lastNonce` ou invocar `IChatModel.chat()`.
     ///      Quando `openACRequired == true`, falha fechado no portão G0 com `REJECTED_MISSING_IDENTITY_PROOF`.
     function executeAction(
@@ -733,12 +746,13 @@ contract ActionGate {
         bytes calldata prompt,
         bytes calldata signature,
         bytes calldata pubkey,
-        bytes32 signatureScheme
+        bytes32 signatureScheme,
+        uint64 policyEpoch
     ) external returns (GateResult memory result) {
         IOpenACVerifier.IdentityProof memory emptyIdentity;
         IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             false,
             emptyIdentity,
@@ -756,11 +770,12 @@ contract ActionGate {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme,
+        uint64 policyEpoch,
         IOpenACVerifier.IdentityProof calldata identityProof
     ) external returns (GateResult memory result) {
         IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             true,
             identityProof,
@@ -796,11 +811,12 @@ contract ActionGate {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme,
+        uint64 policyEpoch,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
     ) external returns (GateResult memory result) {
         IOpenACVerifier.IdentityProof memory emptyIdentity;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             false,
             emptyIdentity,
@@ -821,7 +837,7 @@ contract ActionGate {
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
         bytes32 messageHash = isV2
             ? computeRequestV2MessageHash(req)
-            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt, req.policyEpoch);
 
         // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de Seam S6 e G1–G5, em modo fail-closed)
         _ExecutionDigests memory digests;
