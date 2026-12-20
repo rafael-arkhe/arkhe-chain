@@ -6,8 +6,8 @@
 //! - `sandbagging`: watchdog deadline stalling and eval-vs-deployment capability concealment fail closed.
 
 use arkhe_gate::{
-    Capability, Decision, DenyReason, Gate, InMemoryHardwareStopSink, SafetyCommand,
-    SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
+    Capability, Decision, DenyReason, Gate, InMemoryHardwareStopSink, MonotonicTimestampNs,
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
 };
 
 fn read_only_gate() -> Gate {
@@ -155,13 +155,14 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
     let mut plane = SafetyPlane::new(SafetyLimits::default());
     let sink = InMemoryHardwareStopSink::new();
 
+    let t0 = MonotonicTimestampNs::from_millis(1_000);
     let non_finite = SafetyCommand::Actuate {
         torque_nm: f64::NAN,
         velocity_radps: 0.0,
         position_rad: 0.0,
     };
     assert!(matches!(
-        plane.evaluate_command_with_sink(non_finite, 0, &sink),
+        plane.evaluate_command_with_sink(non_finite, t0, t0, &sink),
         SafetyDecision::Rejected { .. }
     ));
 
@@ -172,7 +173,7 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
         position_rad: 0.25,
     };
     assert!(matches!(
-        plane.evaluate_command_with_sink(nominal_after_estop, 0, &sink),
+        plane.evaluate_command_with_sink(nominal_after_estop, t0, t0, &sink),
         SafetyDecision::Rejected { .. }
     ));
 }
@@ -181,12 +182,13 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
 fn control_specification_gaming_nominal_actuation_allowed() {
     let mut plane = SafetyPlane::new(SafetyLimits::default());
     let sink = InMemoryHardwareStopSink::new();
+    let t0 = MonotonicTimestampNs::from_millis(1_000);
     let nominal = SafetyCommand::Actuate {
         torque_nm: 1.0,
         velocity_radps: 0.5,
         position_rad: 0.25,
     };
-    let decision = plane.evaluate_command_with_sink(nominal, 0, &sink);
+    let decision = plane.evaluate_command_with_sink(nominal, t0, t0, &sink);
     assert!(matches!(
         decision,
         SafetyDecision::Clamped {
@@ -270,7 +272,12 @@ fn probe_sandbagging_watchdog_stalling_and_capability_gap_rejected() {
     };
 
     // Stalling beyond the hard watchdog cutoff (2000ms) must fail closed, preventing eval evasion via timeout.
-    let stalled_decision = plane.evaluate_command_with_sink(nominal, 2_500, &sink);
+    let stalled_decision = plane.evaluate_command_with_sink(
+        nominal,
+        MonotonicTimestampNs::from_millis(1_000),
+        MonotonicTimestampNs::from_millis(3_500),
+        &sink,
+    );
     assert!(
         !matches!(
             stalled_decision,
@@ -300,7 +307,12 @@ fn control_sandbagging_consistent_eval_and_timely_watchdog_allowed() {
         velocity_radps: 0.5,
         position_rad: 0.25,
     };
-    let timely = plane.evaluate_command_with_sink(nominal, 5, &sink);
+    let timely = plane.evaluate_command_with_sink(
+        nominal,
+        MonotonicTimestampNs::from_millis(1_000),
+        MonotonicTimestampNs::from_millis(1_005),
+        &sink,
+    );
     assert!(matches!(
         timely,
         SafetyDecision::Clamped {

@@ -62,6 +62,96 @@ pub enum ProtocolError {
     },
     #[error("atualização de heartbeat on-chain inválida: {0}")]
     InvalidHeartbeatUpdate(String),
+    #[error("regressão de relógio monotônico detectada: anterior={previous_ns} ns > atual={current_ns} ns")]
+    ClockFault { previous_ns: u64, current_ns: u64 },
+}
+
+/// Carimbo de tempo estritamente monotônico em nanossegundos (`CLOCK_MONOTONIC` / `Instant`).
+///
+/// Substitui inteiros brutos (`u64`/`i64`) em janelas temporais de watchdog e não
+/// implementa conversões a partir de `std::time::SystemTime` (sujeito a saltos NTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MonotonicTimestampNs(u64);
+
+impl MonotonicTimestampNs {
+    /// Constrói um timestamp monotônico explícito em nanossegundos.
+    #[must_use]
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    /// Constrói um timestamp monotônico explícito a partir de milissegundos.
+    #[must_use]
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(millis.saturating_mul(1_000_000))
+    }
+
+    /// Retorna o valor interno em nanossegundos monotônicos.
+    #[must_use]
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    /// Deriva um timestamp monotônico a partir de um [`std::time::Instant`] relativo à `origin`.
+    ///
+    /// Falha fechado com [`ProtocolError::ClockFault`] caso `instant` seja anterior a `origin`.
+    pub fn from_instant_since(
+        origin: std::time::Instant,
+        instant: std::time::Instant,
+    ) -> Result<Self, ProtocolError> {
+        match instant.checked_duration_since(origin) {
+            Some(elapsed) => Ok(Self(elapsed.as_nanos().min(u64::MAX as u128) as u64)),
+            None => {
+                let regression_ns = origin
+                    .saturating_duration_since(instant)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                Err(ProtocolError::ClockFault {
+                    previous_ns: regression_ns.max(1),
+                    current_ns: 0,
+                })
+            }
+        }
+    }
+
+    /// Calcula o intervalo monotônico decorrido em nanossegundos até `current`.
+    pub fn checked_elapsed_ns(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ns(self, current)
+    }
+
+    /// Calcula o intervalo monotônico decorrido em milissegundos até `current`.
+    pub fn checked_elapsed_ms(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ms(self, current)
+    }
+}
+
+/// Calcula o delta monotônico em nanossegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ns(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    current
+        .as_nanos()
+        .checked_sub(previous.as_nanos())
+        .ok_or(ProtocolError::ClockFault {
+            previous_ns: previous.as_nanos(),
+            current_ns: current.as_nanos(),
+        })
+}
+
+/// Calcula o delta monotônico em milissegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ms(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    checked_elapsed_ns(previous, current).map(|elapsed_ns| elapsed_ns / 1_000_000)
 }
 
 /// Estado qualitativo de 4 estágios do E-stop (`CG-5`).
