@@ -36,6 +36,8 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 from arkhe_runtime.eval_harness import EvaluatorInstrument
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -51,6 +53,7 @@ from arkhe_runtime.experiment_contract import (
     PretrainingDataTokenizerContract,
     PromptConfigIdentity,
     ShardManifestEntry,
+    sign_cognitive_prereg_contract,
     validate_pretraining_data_contract,
 )
 from arkhe_runtime.independent_assurance import (
@@ -346,6 +349,14 @@ def _make_full_assurance_fixture():
         expires_at=NOW + 3600,
         now_fn=lambda: NOW,
         max_attempts=1,
+        prereg_contract=sign_cognitive_prereg_contract(
+            contract_id=f"prereg-{manifest.experiment_id}",
+            experiment_id=manifest.experiment_id,
+            metric_names=DEFAULT_F2_PREREG_METRICS,
+            thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+            registered_at=NOW - 900,
+            signer_private_key_hex=internal_eval_priv,
+        ),
     )
 
     obs_verdicts = []

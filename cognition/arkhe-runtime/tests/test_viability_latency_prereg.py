@@ -52,6 +52,8 @@ from arkhe_runtime.eval_harness import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -63,6 +65,7 @@ from arkhe_runtime.experiment_contract import (
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sign_cognitive_prereg_contract,
     sign_measurement,
 )
 from arkhe_runtime.viability_observatory import AVC_OBSERVATORY_VERSION
@@ -850,6 +853,14 @@ def test_f3_candidate_cycle_disqualified_on_prereg_latency_budget_exceeded() -> 
         frozen_at=1_700_000_010,
         immutable=True,
     )
+    prereg_contract = sign_cognitive_prereg_contract(
+        contract_id="prereg-f4-latency-001",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_700_000_005,
+        signer_private_key_hex=priv_hex,
+    )
     pipeline = CognitiveCandidatePipeline(
         manifest=manifest,
         roster=_make_f3_roster(),
@@ -857,6 +868,7 @@ def test_f3_candidate_cycle_disqualified_on_prereg_latency_budget_exceeded() -> 
         budget=CandidateCycleBudget(max_iterations=2),
         key_registry=registry,
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg_contract,
     )
     battery_in = _make_battery_input(task_id="task-f3-lat-1", score_level=0.76)
 

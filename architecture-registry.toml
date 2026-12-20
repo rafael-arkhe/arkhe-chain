@@ -723,3 +723,112 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
 ]
+
+# --- Servidores MCP canônicos (guarda CI fail-closed contra servidores MCP não registrados) ---
+
+[canonical_mcp_servers.arkhe-provenance-mcp]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "packaging/core/crates/arkhe-provenance-mcp"
+description = "Servidor MCP canônico de proveniência AFiR/WormGraph em rafael-arkhe/arkhe-chain"
+
+[canonical_mcp_servers.arkhe-mcp]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-mcp"
+description = "Servidor MCP canônico não-custodial em rafael-arkhe/arkhe"
+
+[canonical_mcp_servers.arkhe-ai-mcp]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-ai-mcp"
+description = "Servidor MCP canônico de integração IA em rafael-arkhe/arkhe-os"
+
+# --- Verificadores canônicos (guarda CI fail-closed contra verificadores duplicados ou não registrados) ---
+
+[canonical_verifiers.arkhe-verify-core]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/arkhe-verify-core"
+description = "Núcleo canônico de verificação criptográfica e políticas em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-verify-cli]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/arkhe-verify-cli"
+description = "CLI canônica de verificação de provas e recibos em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-verify-wasm]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/arkhe-verify-wasm"
+description = "Verificador WASM canônico em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-policy-verify-wasm]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "verification/crates/arkhe-policy-verify-wasm"
+description = "Verificador WASM canônico de políticas em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-mobile-verify]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "p2p/crates/l3-evidence/arkhe-mobile-verify"
+description = "Verificador leve de evidências móveis L3 em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-rsi-verifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "governance/arkhe-rsi-verifier"
+description = "Verificador canônico de convergência e evidências RSI em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.bn254-groth16-verifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/cosmwasm/bn254-groth16-verifier"
+description = "Contrato CosmWasm canônico verificador BN254 Groth16 em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.agievm-p256-stylus-verifier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/agievm/stylus/p256-verifier"
+description = "Contrato Arbitrum Stylus canônico verificador secp256r1/P-256 em rafael-arkhe/arkhe-chain"
+
+[canonical_verifiers.arkhe-verify]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify"
+description = "Verificador off-chain canônico em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-evidence-verify]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-evidence-verify"
+description = "Verificador canônico de pacotes de evidência em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+description = "Primitivas compartilhadas de verificação off-chain em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-geometric-verifier]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-geometric-verifier"
+description = "Verificador geométrico canônico em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-safe-verify-wasm]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-wasm"
+description = "Verificador WASM safe-core em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-safe-verify-wasm-standalone]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/verifier-workspace"
+description = "Empacotamento standalone do verificador WASM em rafael-arkhe/arkhe"
+
+[canonical_verifiers.arkhe-ai-verify]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-ai-verify"
+description = "Verificador de domínio IA em rafael-arkhe/arkhe-os"
+
+[canonical_verifiers.arkhe-os-verify]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-os-verify"
+description = "Verificador de domínio de sistema operacional em rafael-arkhe/arkhe-os"
+
+[canonical_verifiers.arkhe-jules-verifier]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-jules/crates/arkhe-jules-verifier"
+description = "Verificador de contenção Jules em rafael-arkhe/quadratic-agi"
+
+[canonical_verifiers.arkhe-verify-host]
+owner_repo = "rafael-arkhe/quadratic-agi"
+canonical_path = "arkhe-linux/verify/arkhe-verify-host"
+description = "Verificador de host Linux Arkhe em rafael-arkhe/quadratic-agi"
