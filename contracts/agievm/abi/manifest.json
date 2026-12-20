@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "8c30bcaefce8d318c02d015fc799074cf72c8c5d7ee61eb7c70755bea773a7c6",
+      "abi_sha256": "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
       "file": "ModelRegistry.json",
-      "file_sha256": "e0bb34bec75fa993f47075a741a99250551a1ba1d740348e27397eeaf1b4c896"
+      "file_sha256": "323d9bce654d1f36bd3117979e1c59af6421e0ccf629d12f0d054de4d993ccd7"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -133,6 +133,7 @@
       "REJECTED_INVALID_SIGNATURE",
       "REJECTED_REPLAY_NONCE",
       "REJECTED_UNKNOWN_MODEL",
+      "REJECTED_MODEL_REFUTED",
       "REJECTED_CIRCUIT_BREAKER",
       "REJECTED_UNKNOWN_POLICY",
       "REJECTED_POLICY_EXPIRED",
@@ -215,11 +216,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "98a6ad145bce76012b1c83cef954318fcdb91297ea5517fcb1f4dc458e6c6fca",
+    "seams_sha256": "0eb8b5e328876a381041e9a9897b1fb50d438cb937b48ac47f125aa0600febbb",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "068064200bc64acbbc309588310dd53708913a8f72478675dad57dae56374511"
+        "sha256": "7ea451870ab3f6b1ed63727983fc2b35f565f497a8143907b0beefc709d0be0d"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -227,7 +228,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "1cc1d3e97978c0c85d2e76afa5852d1742ae97d907891a5dbdde37c1444a67f3"
+        "sha256": "7a930ba1fa64f77d9208e25643bec753d22b98dd105669b8f166fadaacbbcb51"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",

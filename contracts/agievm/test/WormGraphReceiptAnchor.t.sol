@@ -8,6 +8,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
+import {IWormGraphReceiptAnchor} from "../src/IWormGraphN1Anchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 interface Vm {
@@ -608,5 +609,127 @@ contract WormGraphReceiptAnchorTest {
             lesionedMmrRoot,
             lastReceiptHash
         );
+    }
+
+    /// 10. Tentativas de re-ancoragem/bifurcação (`DuplicateReceipt`) e hash nulo (`InvalidReceiptHash`)
+    ///     revertem fail-closed preservando `sequence`, `latestReceiptHash`, cadeia `parentHash` e `mmrRoot`.
+    function testRevertsDuplicateReceiptAndPreservesAppendOnlyParentChain() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        // Ancora recibo 1 via ActionGate.
+        bytes memory sig1 = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
+        ActionGate.GateResult memory res1 = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
+        assert(res1.approved);
+
+        // Ancora recibo 2 via ActionGate.
+        bytes memory sig2 = _signAction(SIGNER_PK, PROPOSAL_2, MODEL_ID, 2, PROMPT_2);
+        ActionGate.GateResult memory res2 = gate.executeAction(
+            PROPOSAL_2,
+            MODEL_ID,
+            2,
+            PROMPT_2,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
+        assert(res2.approved);
+
+        IWormGraphReceiptAnchor iAnchor = anchor;
+        IWormGraphReceiptAnchor.AnchoredReceipt memory before1 = iAnchor.getReceipt(1);
+        IWormGraphReceiptAnchor.AnchoredReceipt memory before2 = iAnchor.getReceipt(2);
+        bytes32 mmrBefore = iAnchor.mmrRoot();
+
+        assert(iAnchor.sequence() == 2);
+        assert(before1.sequence == 1);
+        assert(before1.receiptHash != bytes32(0));
+        assert(before1.parentHash == bytes32(0));
+        assert(before2.sequence == 2);
+        assert(before2.receiptHash != bytes32(0));
+        assert(before2.receiptHash != before1.receiptHash);
+        assert(before2.parentHash == before1.receiptHash);
+        assert(iAnchor.latestReceiptHash() == before2.receiptHash);
+        assert(mmrBefore == before2.mmrRoot);
+        assert(iAnchor.sequenceByReceiptHash(before1.receiptHash) == 1);
+        assert(iAnchor.sequenceByReceiptHash(before2.receiptHash) == 2);
+
+        // Tentativa de re-ancoragem/bifurcação do recibo 1 reverte com DuplicateReceipt sem emitir eventos.
+        vm.recordLogs();
+        vm.prank(address(gate));
+        vm.expectRevert(WormGraphReceiptAnchor.DuplicateReceipt.selector);
+        anchor.anchorReceipt(before1.receiptHash, MODEL_ID, keccak256("fork-seed-1"));
+        assert(vm.getRecordedLogs().length == 0);
+
+        // Tentativa de re-ancoragem da cabeça atual (recibo 2) também reverte com DuplicateReceipt.
+        vm.recordLogs();
+        vm.prank(address(gate));
+        vm.expectRevert(WormGraphReceiptAnchor.DuplicateReceipt.selector);
+        anchor.anchorReceipt(before2.receiptHash, MODEL_ID, keccak256("fork-seed-2"));
+        assert(vm.getRecordedLogs().length == 0);
+
+        // Tentativa de ancorar receiptHash nulo reverte com InvalidReceiptHash sem emitir eventos.
+        vm.recordLogs();
+        vm.prank(address(gate));
+        vm.expectRevert(WormGraphReceiptAnchor.InvalidReceiptHash.selector);
+        anchor.anchorReceipt(bytes32(0), MODEL_ID, keccak256("zero-hash-seed"));
+        assert(vm.getRecordedLogs().length == 0);
+
+        // Verifica imutabilidade integral do estado append-only após todas as tentativas revertidas.
+        assert(iAnchor.sequence() == 2);
+        assert(iAnchor.latestReceiptHash() == before2.receiptHash);
+        assert(iAnchor.mmrRoot() == mmrBefore);
+        assert(iAnchor.sequenceByReceiptHash(before1.receiptHash) == 1);
+        assert(iAnchor.sequenceByReceiptHash(before2.receiptHash) == 2);
+        assert(iAnchor.sequenceByReceiptHash(bytes32(0)) == 0);
+
+        IWormGraphReceiptAnchor.AnchoredReceipt memory after1 = anchor.getReceipt(1);
+        assert(after1.receiptHash == before1.receiptHash);
+        assert(after1.parentHash == bytes32(0));
+        assert(after1.modelId == before1.modelId);
+        assert(after1.chatSeed == before1.chatSeed);
+        assert(after1.sequence == 1);
+        assert(after1.mmrRoot == before1.mmrRoot);
+
+        IWormGraphReceiptAnchor.AnchoredReceipt memory after2 = anchor.getReceipt(2);
+        assert(after2.receiptHash == before2.receiptHash);
+        assert(after2.parentHash == before1.receiptHash);
+        assert(after2.modelId == before2.modelId);
+        assert(after2.chatSeed == before2.chatSeed);
+        assert(after2.sequence == 2);
+        assert(after2.mmrRoot == before2.mmrRoot);
+
+        IWormGraphReceiptAnchor.AnchoredReceipt memory absent3 = anchor.getReceipt(3);
+        assert(absent3.sequence == 0);
+        assert(absent3.receiptHash == bytes32(0));
+
+        // Continuidade append-only: um terceiro recibo novo encadeia corretamente sobre o recibo 2.
+        bytes memory sig3 = _signAction(SIGNER_PK, PROPOSAL_3, MODEL_ID, 3, PROMPT_3);
+        ActionGate.GateResult memory res3 = gate.executeAction(
+            PROPOSAL_3,
+            MODEL_ID,
+            3,
+            PROMPT_3,
+            sig3,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
+        assert(res3.approved);
+
+        IWormGraphReceiptAnchor.AnchoredReceipt memory stored3 = anchor.getReceipt(3);
+        assert(iAnchor.sequence() == 3);
+        assert(stored3.sequence == 3);
+        assert(stored3.parentHash == before2.receiptHash);
+        assert(iAnchor.latestReceiptHash() == stored3.receiptHash);
+        assert(iAnchor.mmrRoot() == keccak256(abi.encodePacked(mmrBefore, stored3.receiptHash)));
     }
 }

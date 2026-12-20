@@ -953,10 +953,13 @@ contract ActionGate {
             }
         }
 
-        // 6. Resolução do modelo via ModelRegistry (S3) e verificação de política/ciclo de vida do esquema de prova
+        // 6. Resolução do modelo via ModelRegistry (S3), bloqueio fail-closed de modelo refutado e política do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash);
+        }
+        if (modelRegistry.isModelRefuted(req.modelId)) {
+            return _shortCircuitGFail(ReasonCodes.REJECTED_MODEL_REFUTED, req.proposalHash);
         }
 
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
