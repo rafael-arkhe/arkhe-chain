@@ -317,6 +317,13 @@ def _make_podman_payload(**overrides) -> dict:
         "commit_sha": COMMIT_SHA,
         "executed_at_utc": "2026-12-12T11:50:00Z",
         "verification_report_sha256": VALID_SHA256,
+        "target_sandbox_ood_evidence": {
+            "sandbox_backend": "podman-rootless",
+            "ood_fault_scenarios_passed": 6,
+            "autonomous_recovery_verified": True,
+            "fallback_disabled": True,
+            "evidence_sha256": VALID_SHA256,
+        },
     }
     base.update(overrides)
     return base
