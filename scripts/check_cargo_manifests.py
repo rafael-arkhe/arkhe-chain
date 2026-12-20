@@ -137,9 +137,7 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
         parsed[manifest] = data
 
         pkg_name = (
-            data.get("package", {}).get("name")
-            if isinstance(data.get("package"), dict)
-            else None
+            data.get("package", {}).get("name") if isinstance(data.get("package"), dict) else None
         )
         if pkg_name != "arkhe-pqc-core":
             dep_tables: list[tuple[str, dict]] = []
