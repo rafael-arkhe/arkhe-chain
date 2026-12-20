@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -2274,19 +2274,94 @@ pub async fn serve_unix_socket(
     Ok(handle)
 }
 
+fn fail_closed_ipc_response(
+    engine: &SafetyPlaneEngine,
+    uid: u32,
+    code: &str,
+    error: String,
+) -> SafetyIpcResponse {
+    let state = engine.handle_ipc_unavailable();
+    SafetyIpcResponse {
+        ok: false,
+        allowed: false,
+        code: code.into(),
+        safety_state: state,
+        watchdog_level: engine.watchdog_level(),
+        watchdog_stage: Some(engine.watchdog_stage().as_str().to_string()),
+        hardware_estop_active: engine.hardware_driver().is_hardware_estop_asserted(),
+        sto_latched: engine.hardware_driver().is_sto_latched(),
+        quick_stop_latched: engine.hardware_driver().is_quick_stop_latched(),
+        audit_healthy: false,
+        clamps_active: true,
+        onchain_heartbeat_fresh: false,
+        onchain_heartbeat_ttl_remaining_ms: None,
+        pinned_cpu: None,
+        peer_uid: Some(uid),
+        audit_events: engine.audit_log().len(),
+        external_heartbeat_fresh: false,
+        external_heartbeat_ttl_remaining_secs: None,
+        command_evaluation: None,
+        active_stop_telemetry: engine.last_active_stop_telemetry(),
+        capability_decision: None,
+        receipt: None,
+        error: Some(error),
+    }
+}
+
+async fn write_ipc_response(
+    writer_half: &mut tokio::net::unix::WriteHalf<'_>,
+    response: &SafetyIpcResponse,
+) -> Result<(), String> {
+    let mut out = serde_json::to_vec(response).map_err(|e| e.to_string())?;
+    out.push(b'\n');
+    writer_half.write_all(&out).await.map_err(|e| e.to_string())
+}
+
 async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Result<(), String> {
     let cred = read_peer_credentials(&stream).map_err(|e| e.to_string())?;
     let uid = cred.uid;
     let pid = cred.pid;
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half);
+    let mut reader = BufReader::new(reader_half.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
     let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if read_bytes == 0 {
+    let read_bytes =
+        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                let response = fail_closed_ipc_response(
+                    engine,
+                    uid,
+                    "FAIL_CLOSED_INVALID_COMMAND",
+                    format!("ipc_read_error: {e}"),
+                );
+                let _ = write_ipc_response(&mut writer_half, &response).await;
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                let response = fail_closed_ipc_response(
+                    engine,
+                    uid,
+                    "FAIL_CLOSED_IPC_READ_TIMEOUT",
+                    format!(
+                        "ipc_read_timeout_exceeded: {}ms",
+                        SAFETY_IPC_READ_TIMEOUT.as_millis()
+                    ),
+                );
+                let _ = write_ipc_response(&mut writer_half, &response).await;
+                return Ok(());
+            }
+        };
+
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        let response = fail_closed_ipc_response(
+            engine,
+            uid,
+            "FAIL_CLOSED_PAYLOAD_TOO_LARGE",
+            format!("ipc_payload_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"),
+        );
+        let _ = write_ipc_response(&mut writer_half, &response).await;
         return Ok(());
     }
 
@@ -2311,44 +2386,15 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
     }
     let response = match parsed {
         Ok(cmd) => engine.handle_command(uid, pid, cmd),
-        Err(e) => {
-            // Corrupted IPC payload fails closed.
-            let state = engine.handle_ipc_unavailable();
-            SafetyIpcResponse {
-                ok: false,
-                allowed: false,
-                code: "FAIL_CLOSED_INVALID_COMMAND".into(),
-                safety_state: state,
-                watchdog_level: engine.watchdog_level(),
-                watchdog_stage: Some(engine.watchdog_stage().as_str().to_string()),
-                hardware_estop_active: engine.hardware_driver().is_hardware_estop_asserted(),
-                sto_latched: engine.hardware_driver().is_sto_latched(),
-                quick_stop_latched: engine.hardware_driver().is_quick_stop_latched(),
-                audit_healthy: false,
-                clamps_active: true,
-                onchain_heartbeat_fresh: false,
-                onchain_heartbeat_ttl_remaining_ms: None,
-                pinned_cpu: None,
-                peer_uid: Some(uid),
-                audit_events: engine.audit_log().len(),
-                external_heartbeat_fresh: false,
-                external_heartbeat_ttl_remaining_secs: None,
-                command_evaluation: None,
-                active_stop_telemetry: engine.last_active_stop_telemetry(),
-                capability_decision: None,
-                receipt: None,
-                error: Some(format!("invalid_safety_command: {e}")),
-            }
-        }
+        Err(e) => fail_closed_ipc_response(
+            engine,
+            uid,
+            "FAIL_CLOSED_INVALID_COMMAND",
+            format!("invalid_safety_command: {e}"),
+        ),
     };
 
-    let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-    out.push(b'\n');
-    writer_half
-        .write_all(&out)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    write_ipc_response(&mut writer_half, &response).await
 }
 
 /// Client helper to send a command to `arkhe-safety-daemon` over its Unix domain socket.
