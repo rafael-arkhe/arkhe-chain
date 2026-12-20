@@ -214,15 +214,32 @@ impl PersistedCorrelatedAuditLine {
     }
 }
 
+/// Limite padrão de flushes concorrentes permitidos em [`NdjsonCorrelatedAuditSink`].
+pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
+
 /// Durable append-only NDJSON sink for signed [`CorrelatedAuditRecord`]s with `sync_data` durability.
 pub struct NdjsonCorrelatedAuditSink {
     path: PathBuf,
     write_lock: Mutex<()>,
+    max_concurrent_flushes: usize,
     unavailable: AtomicBool,
 }
 
 impl NdjsonCorrelatedAuditSink {
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_with_max_concurrent_flushes(path, DEFAULT_MAX_CONCURRENT_FLUSHES)
+    }
+
+    /// Abre o sink durável NDJSON com limite explícito de flushes concorrentes (`max_concurrent_flushes`).
+    ///
+    /// Falha fechado caso `max_concurrent_flushes == 0`.
+    pub fn open_with_max_concurrent_flushes(
+        path: PathBuf,
+        max_concurrent_flushes: usize,
+    ) -> Result<Self, String> {
+        if max_concurrent_flushes == 0 {
+            return Err("FAIL_CLOSED: max_concurrent_flushes must be > 0".into());
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -242,6 +259,7 @@ impl NdjsonCorrelatedAuditSink {
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
+            max_concurrent_flushes,
             unavailable: AtomicBool::new(false),
         })
     }
@@ -249,6 +267,12 @@ impl NdjsonCorrelatedAuditSink {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna o limite máximo de flushes concorrentes configurado para o sink.
+    #[must_use]
+    pub fn max_concurrent_flushes(&self) -> usize {
+        self.max_concurrent_flushes
     }
 
     /// Injects a fail-closed persistence fault for testing.
