@@ -6,6 +6,9 @@
   :root {
     --font-sans: var(--arkhe-font-sans);
     --font-mono: var(--arkhe-font-mono);
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
     --craft-duration-instant: 0ms;
     --craft-duration-fast: 120ms;
     --craft-duration-base: 180ms;
@@ -47,7 +50,7 @@
   }
   ::-webkit-scrollbar-thumb {
     background: var(--control);
-    border-radius: 3px;
+    border-radius: var(--radius-sm);
   }
   ::-webkit-scrollbar-thumb:hover {
     background: var(--control-strong);
@@ -96,7 +99,7 @@ mat-icon.mat-icon svg {
 .craft-skeleton {
   display: block;
   min-height: 12px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--craft-skeleton-border);
   background: linear-gradient(
     90deg,
@@ -171,7 +174,7 @@ mat-icon.mat-icon svg {
 .preflight-tabs .mat-mdc-tab-header {
   background: rgba(2, 6, 23, 0.45);
   border-bottom: 1px solid rgba(30, 41, 59, 0.8);
-  border-radius: 0.75rem 0.75rem 0 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   padding-inline: 0.5rem;
 }
 
@@ -353,7 +356,7 @@ mat-icon.mat-icon svg {
     background: #fef2f2;
     border: 1px solid #fca5a5;
     padding: 6px 8px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     margin: 6px 0;
   }
 
@@ -362,7 +365,7 @@ mat-icon.mat-icon svg {
     font-weight: 700;
     font-size: 12px;
     padding: 4px 10px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: 1px solid #0f172a;
     white-space: nowrap;
   }
@@ -411,7 +414,7 @@ mat-icon.mat-icon svg {
 
   .arkhe-print-report .print-metric-card {
     border: 1px solid #cbd5e1;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     padding: 8px;
     break-inside: avoid;
   }

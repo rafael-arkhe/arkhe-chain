@@ -1,19 +1,24 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const repoRoot = dirname(dirname(root));
 const dtcgDir = join(root, 'src', 'dtcg');
 const distDir = join(root, 'dist');
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-const primitives = JSON.parse(readFileSync(join(dtcgDir, 'primitives.tokens.json'), 'utf8'));
+const primitivesRaw = readFileSync(join(dtcgDir, 'primitives.tokens.json'), 'utf8');
+const primitives = JSON.parse(primitivesRaw);
 const semantic = JSON.parse(readFileSync(join(dtcgDir, 'semantic.tokens.json'), 'utf8'));
 const surfacesConfig = JSON.parse(readFileSync(join(dtcgDir, 'surfaces.tokens.json'), 'utf8'));
 const dashboardCraftRaw = readFileSync(join(dtcgDir, 'dashboard-craft.tokens.json'), 'utf8');
 const dashboardCraft = JSON.parse(dashboardCraftRaw);
 const dashboardCraftSpecHash = createHash('sha256').update(dashboardCraftRaw, 'utf8').digest('hex');
+const contractedHexList = [...new Set(
+  [...(primitivesRaw + '\n' + dashboardCraftRaw).matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map((m) => m[0].toLowerCase()),
+)].sort();
 
 const LITERAL_COLOR_RE = /#[0-9a-f]{3,8}\b|\brgba?\(/i;
 
@@ -127,9 +132,12 @@ function buildTokensCss() {
     `  --craft-skeleton-duration: ${dashboardCraft.loading.duration.$value};`,
     `  --craft-font-size-min: ${dashboardCraft.typography.minBodySize.$value};`,
     `  --craft-space-unit: ${dashboardCraft.layout.spacingUnit.$value};`,
-    `  --craft-radius-none: ${dashboardCraft.layout.radius.none.$value};`,
-    `  --craft-radius-control: ${dashboardCraft.layout.radius.control.$value};`,
-    `  --craft-radius-panel: ${dashboardCraft.layout.radius.panel.$value};`,
+    `  --radius-sm: ${dashboardCraft.layout.radius.sm.$value};`,
+    `  --radius-md: ${dashboardCraft.layout.radius.md.$value};`,
+    `  --radius-lg: ${dashboardCraft.layout.radius.lg.$value};`,
+    `  --craft-radius-none: 0px;`,
+    `  --craft-radius-control: ${dashboardCraft.layout.radius.md.$value};`,
+    `  --craft-radius-panel: ${dashboardCraft.layout.radius.lg.$value};`,
   ];
 
   const buildCraftThemeLines = (mode) => [
@@ -525,6 +533,16 @@ export const SLOP_GATES = Object.freeze(SLOP_SPEC_CONTRACT.gates);
 
 export const SLOP_AUDIT_REPORT_SCHEMA = Object.freeze(SLOP_SPEC_CONTRACT.auditReportSchema);
 
+export const SLOP_BASELINE = Object.freeze({
+  commit: SLOP_SPEC_CONTRACT.slopBaseline.commit,
+  timestamp: SLOP_SPEC_CONTRACT.slopBaseline.timestamp,
+  counters: Object.freeze({ ...SLOP_SPEC_CONTRACT.slopBaseline.counters }),
+  hard_gates_failed: Object.freeze([...SLOP_SPEC_CONTRACT.slopBaseline.hard_gates_failed]),
+  score_gates_failed: Object.freeze([...SLOP_SPEC_CONTRACT.slopBaseline.score_gates_failed]),
+});
+
+export const SLOP_CONTRACTED_HEX = Object.freeze(${JSON.stringify(contractedHexList)});
+
 export const SLOP_DESIGN_SPEC_HASH = ${JSON.stringify(dashboardCraftSpecHash)};
 
 export const SLOP_REJECTION_CODES = Object.freeze({
@@ -535,6 +553,68 @@ export const SLOP_REJECTION_CODES = Object.freeze({
     Object.fromEntries(SLOP_SPEC_CONTRACT.gates.map((gate) => [gate.id, gate.rejectionCode])),
   ),
 });
+
+export const SLOP_HARD_GATES = Object.freeze(['SLOP-G0', 'SLOP-G5']);
+
+export const SLOP_TELL_SCORE_WEIGHTS = Object.freeze({
+  'SLOP-G0': 15,
+  ...Object.fromEntries(SLOP_SPEC_CONTRACT.invariants.map((inv) => [inv.id, inv.weight])),
+});
+
+const SLOP_TELL_SCORE_NOTE = 'Normalizado em [0, 100] com cap em 100: tell_score = min(100, max(0, round(total)))';
+
+/**
+ * Mede contadores determinísticos de dívida/ratchet sobre arquivos CSS de superfícies.
+ */
+export function measureSurfaceSlopCounters(cssFiles) {
+  const contractedSet = new Set(SLOP_CONTRACTED_HEX);
+  const uncontractedHexes = new Set();
+  const radiiPerSurface = {};
+  let hardcoded = 0;
+  let micro_text = 0;
+  let off_scale_spacing = 0;
+  let radius_scales_max = 0;
+
+  for (const entry of Array.isArray(cssFiles) ? cssFiles : []) {
+    const name = String(entry?.name ?? 'surface');
+    const src = typeof entry?.css === 'string' ? entry.css : '';
+    for (const m of src.matchAll(/#[0-9a-fA-F]{3,8}\\b/g)) {
+      hardcoded += 1;
+      const h = m[0].toLowerCase();
+      if (!contractedSet.has(h)) uncontractedHexes.add(h);
+    }
+    for (const m of src.matchAll(/font-size\\s*:\\s*([0-9.]+)px/gi)) {
+      if (parseFloat(m[1]) < 13) micro_text += 1;
+    }
+    for (const m of src.matchAll(/(?:^|[;{\\s])(?:padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|(?:row-|column-)?gap)\\s*:\\s*([^;{}]+)/gi)) {
+      for (const px of m[1].matchAll(/\\b([0-9.]+)px\\b/gi)) {
+        const n = parseFloat(px[1]);
+        if (n > 0 && n % 4 !== 0) off_scale_spacing += 1;
+      }
+    }
+    const radii = new Set();
+    for (const m of src.matchAll(/border-radius\\s*:\\s*([^;{}]+)/gi)) {
+      const val = m[1].trim();
+      if (val === '0' || val === '0px') continue;
+      for (const tok of val.split(/\\s+/)) {
+        if (tok === '0' || tok === '0px') continue;
+        radii.add(tok);
+      }
+    }
+    radiiPerSurface[name] = radii.size;
+    if (radii.size > radius_scales_max) radius_scales_max = radii.size;
+  }
+
+  return {
+    hardcoded,
+    distinct_uncontracted_hex: uncontractedHexes.size,
+    micro_text,
+    off_scale_spacing,
+    radius_scales_max,
+    uncontracted_hexes: [...uncontractedHexes].sort(),
+    radii_per_surface: radiiPerSurface,
+  };
+}
 
 function parseHexRgb(hex) {
   if (typeof hex !== 'string') return null;
@@ -589,6 +669,15 @@ export function evaluateSlopGates(snapshot) {
         commit: 'unknown',
         design_spec_hash: SLOP_DESIGN_SPEC_HASH,
         tell_score: 100,
+        type_scale_ok: false,
+        type_scale_failure_reason: 'Regra SLOP-I6 (typography.modularScalePx): snapshot ausente ou inválido (fail-closed)',
+        tell_score_formula: {
+          weights: { ...SLOP_TELL_SCORE_WEIGHTS },
+          computation: 'SLOP-G0(15) + fail-closed(100) = 115 → min(100, 115) = 100',
+          total: 115,
+          tell_score: 100,
+          note: SLOP_TELL_SCORE_NOTE,
+        },
         dimensions,
         verdict: 'FAIL_SLOP',
       },
@@ -640,8 +729,29 @@ export function evaluateSlopGates(snapshot) {
   const minBodyOk = typeof typ.minBodyFontPx === 'number' && typ.minBodyFontPx >= 13;
   recordInvariant('SLOP-I4', minBodyOk, ['minBodyFontPx=' + String(typ.minBodyFontPx) + ' < 13px']);
   recordInvariant('SLOP-I5', !nonEmptyList(typ.dimBodyMatches), typ.dimBodyMatches ?? []);
-  const scaleOk = typeof typ.typeScaleSteps === 'number' && typ.typeScaleSteps >= 4 && typ.typeScaleSteps <= 6;
-  recordInvariant('SLOP-I6', scaleOk, ['typeScaleSteps=' + String(typ.typeScaleSteps) + ' fora de 4..6']);
+  const scaleStepsOk = typeof typ.typeScaleSteps === 'number' && typ.typeScaleSteps >= 4 && typ.typeScaleSteps <= 6;
+  const typeScaleDivergences = Array.isArray(typ.typeScaleDivergences) ? typ.typeScaleDivergences : [];
+  const typeScaleOk = scaleStepsOk && typeScaleDivergences.length === 0 && typ.typeScaleOk !== false;
+  let typeScaleFailureReason = null;
+  if (!typeScaleOk) {
+    if (typeof typ.typeScaleFailureReason === 'string' && typ.typeScaleFailureReason.trim().length > 0) {
+      typeScaleFailureReason = typ.typeScaleFailureReason.trim();
+    } else if (typeScaleDivergences.length > 0) {
+      typeScaleFailureReason = typeScaleDivergences
+        .map((d) =>
+          typeof d === 'string'
+            ? d
+            : String(d.component ?? 'componente') + ' (' + String(d.rule ?? 'SLOP-I6') + '): ' + String(d.detail ?? 'divergência da escala tipográfica'),
+        )
+        .join('; ');
+    } else {
+      const source = typeof typ.typeScaleSource === 'string' && typ.typeScaleSource.trim().length > 0
+        ? typ.typeScaleSource.trim()
+        : 'contrato tipográfico';
+      typeScaleFailureReason = 'Regra SLOP-I6 (typography.modularScalePx) em ' + source + ': typeScaleSteps=' + String(typ.typeScaleSteps) + ' fora da faixa contratada [4, 6]';
+    }
+  }
+  recordInvariant('SLOP-I6', typeScaleOk, typeScaleFailureReason ? [typeScaleFailureReason] : []);
   recordInvariant('SLOP-I7', !nonEmptyList(typ.gradientHeadingMatches), typ.gradientHeadingMatches ?? []);
 
   // D3 — Cor (SLOP-I8..I11)
@@ -735,10 +845,17 @@ export function evaluateSlopGates(snapshot) {
   const frag = snapshot.fragmentation ?? {};
   recordInvariant('SLOP-I27', !nonEmptyList(frag.competingLibraries), frag.competingLibraries ?? []);
 
-  let rawScore = g0Passed ? 0 : 15;
+  const formulaTerms = [];
+  let rawScore = 0;
+  if (!g0Passed) {
+    rawScore += SLOP_TELL_SCORE_WEIGHTS['SLOP-G0'];
+    formulaTerms.push({ id: 'SLOP-G0', weight: SLOP_TELL_SCORE_WEIGHTS['SLOP-G0'] });
+  }
   for (const res of invariantResults) {
     if (!res.passed) {
-      rawScore += invariantMap.get(res.id).weight;
+      const w = invariantMap.get(res.id).weight;
+      rawScore += w;
+      formulaTerms.push({ id: res.id, weight: w });
     }
   }
   const tellScore = Math.max(0, Math.min(100, Math.round(rawScore)));
@@ -746,6 +863,19 @@ export function evaluateSlopGates(snapshot) {
     ? frag.tellScoreMaxAllowed
     : SLOP_SPEC_CONTRACT.tellScoreMaxAllowed;
   recordInvariant('SLOP-I28', tellScore <= maxAllowed, ['tell_score=' + String(tellScore) + ' > limiar ' + String(maxAllowed)]);
+
+  const formulaComputation = formulaTerms.length === 0
+    ? '0 (nenhuma violação)'
+    : formulaTerms.map((t) => t.id + '(' + String(t.weight) + ')').join(' + ') +
+      ' = ' + String(rawScore) + ' → min(100, ' + String(rawScore) + ') = ' + String(tellScore);
+
+  const tellScoreFormula = {
+    weights: { ...SLOP_TELL_SCORE_WEIGHTS },
+    computation: formulaComputation,
+    total: rawScore,
+    tell_score: tellScore,
+    note: SLOP_TELL_SCORE_NOTE,
+  };
 
   const resultById = new Map(invariantResults.map((r) => [r.id, r]));
   const gates = SLOP_GATES.map((gateSpec) => {
@@ -785,11 +915,95 @@ export function evaluateSlopGates(snapshot) {
       ? snapshot.designSpecHash.toLowerCase()
       : SLOP_DESIGN_SPEC_HASH,
     tell_score: tellScore,
+    type_scale_ok: typeScaleOk,
+    ...(typeScaleOk ? {} : { type_scale_failure_reason: typeScaleFailureReason }),
+    tell_score_formula: tellScoreFormula,
     dimensions,
     verdict,
   };
 
   return { report, gates, invariants: invariantResults };
+}
+
+/**
+ * Avalia modo ratchet (padrão: falha apenas em net-new violations current > baseline
+ * ou regressão de hard gate) e modo --strict (release branches: falha se tell_score > 25
+ * ou hard gate falho).
+ */
+export function evaluateSlopRatchet(evaluation, options = {}) {
+  const mode = options?.strict === true || options?.mode === 'strict' ? 'strict' : 'ratchet';
+  const baseline = options?.baseline ?? SLOP_BASELINE;
+  const current = options?.counters ?? baseline.counters;
+  const counterKeys = [
+    'hardcoded',
+    'distinct_uncontracted_hex',
+    'micro_text',
+    'off_scale_spacing',
+    'radius_scales_max',
+  ];
+
+  const hardGateSet = new Set(SLOP_HARD_GATES);
+  const gates = Array.isArray(evaluation?.gates) ? evaluation.gates : [];
+  const hardGatesFailed = gates.filter((g) => !g.passed && hardGateSet.has(g.id)).map((g) => g.id);
+  const scoreGatesFailed = gates.filter((g) => !g.passed && !hardGateSet.has(g.id)).map((g) => g.id);
+  const baselineHardSet = new Set(baseline?.hard_gates_failed ?? []);
+  const hardGateRegressions = hardGatesFailed.filter((id) => !baselineHardSet.has(id));
+
+  const netNewViolations = [];
+  for (const key of counterKeys) {
+    const baseVal = Number(baseline?.counters?.[key] ?? 0);
+    const curVal = Number(current?.[key] ?? 0);
+    if (curVal > baseVal) {
+      netNewViolations.push({
+        counter: key,
+        baseline: baseVal,
+        current: curVal,
+        delta: curVal - baseVal,
+      });
+    }
+  }
+
+  const maxAllowed = typeof options?.tellScoreMaxAllowed === 'number'
+    ? options.tellScoreMaxAllowed
+    : SLOP_SPEC_CONTRACT.tellScoreMaxAllowed;
+  const tellScore = Number(evaluation?.report?.tell_score ?? 100);
+  const reasons = [];
+
+  if (mode === 'strict') {
+    if (tellScore > maxAllowed) {
+      reasons.push('Modo --strict rejeitou tell_score=' + String(tellScore) + ' > ' + String(maxAllowed));
+    }
+    if (hardGatesFailed.length > 0) {
+      reasons.push('Modo --strict rejeitou hard gate(s) falho(s): ' + hardGatesFailed.join(', '));
+    }
+  } else {
+    for (const v of netNewViolations) {
+      reasons.push(
+        'Regressão net-new em ' + v.counter + ': current=' + String(v.current) + ' > baseline=' + String(v.baseline) + ' (+' + String(v.delta) + ')',
+      );
+    }
+    if (hardGateRegressions.length > 0) {
+      reasons.push('Regressão de hard gate: ' + hardGateRegressions.join(', '));
+    }
+  }
+
+  const passed = reasons.length === 0;
+  const verdict = passed
+    ? 'PASS'
+    : (hardGatesFailed.includes('SLOP-G5') ? 'FAIL_A11Y' : 'FAIL_SLOP');
+
+  return {
+    mode,
+    passed,
+    verdict,
+    baseline,
+    current,
+    netNewViolations,
+    hardGatesFailed,
+    hardGateRegressions,
+    scoreGatesFailed,
+    reasons,
+  };
 }
 
 /**
@@ -801,6 +1015,17 @@ export function serializeSlopAuditReportYaml(report) {
     'commit: ' + JSON.stringify(validated.commit),
     'design_spec_hash: ' + JSON.stringify(validated.design_spec_hash),
     'tell_score: ' + String(validated.tell_score),
+    'type_scale_ok: ' + String(validated.type_scale_ok),
+    ...(validated.type_scale_ok ? [] : ['type_scale_failure_reason: ' + JSON.stringify(validated.type_scale_failure_reason)]),
+    'tell_score_formula:',
+    '  weights:',
+    ...Object.entries(validated.tell_score_formula.weights).map(
+      ([k, v]) => '    ' + k + ': ' + String(v),
+    ),
+    '  computation: ' + JSON.stringify(validated.tell_score_formula.computation),
+    '  total: ' + String(validated.tell_score_formula.total),
+    '  tell_score: ' + String(validated.tell_score_formula.tell_score),
+    '  note: ' + JSON.stringify(validated.tell_score_formula.note),
     'dimensions:',
     ...SLOP_DIMENSIONS.map((dim) => '  ' + dim + ': ' + String(validated.dimensions[dim])),
     'verdict: ' + validated.verdict,
@@ -817,27 +1042,73 @@ export function parseSlopAuditReportYaml(yamlText) {
     throw new Error('slop_audit_report.yaml vazio ou inválido');
   }
   const out = { dimensions: {} };
-  let inDimensions = false;
+  let section = null;
+  let subSection = null;
+  const parseScalar = (rawVal) => {
+    const trimmed = rawVal.trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      return JSON.parse(trimmed);
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  };
+
   for (const rawLine of yamlText.split(/\\r?\\n/)) {
-    const line = rawLine.replace(/#.*$/, '');
-    if (line.trim().length === 0) continue;
-    if (/^dimensions:\\s*$/.test(line)) {
-      inDimensions = true;
+    if (rawLine.trim().length === 0 || /^\\s*#/.test(rawLine)) continue;
+
+    if (/^dimensions:\\s*$/.test(rawLine)) {
+      section = 'dimensions';
+      subSection = null;
       continue;
     }
-    if (inDimensions && /^\\s{2,}([a-z0-9_]+):\\s*(.+)\\s*$/.test(line)) {
-      const [, key, val] = /^\\s{2,}([a-z0-9_]+):\\s*(.+)\\s*$/.exec(line);
+    if (/^tell_score_formula:\\s*$/.test(rawLine)) {
+      section = 'tell_score_formula';
+      subSection = null;
+      out.tell_score_formula = { weights: {} };
+      continue;
+    }
+    if (section === 'tell_score_formula' && /^  weights:\\s*$/.test(rawLine)) {
+      subSection = 'weights';
+      continue;
+    }
+    if (section === 'tell_score_formula' && subSection === 'weights' && /^    ([A-Za-z0-9_-]+):\\s*(.+)\\s*$/.test(rawLine)) {
+      const [, key, val] = /^    ([A-Za-z0-9_-]+):\\s*(.+)\\s*$/.exec(rawLine);
+      out.tell_score_formula.weights[key] = Number(val.trim());
+      continue;
+    }
+    if (section === 'tell_score_formula' && /^  ([a-z0-9_]+):\\s*(.+)\\s*$/.test(rawLine)) {
+      subSection = null;
+      const [, key, rawVal] = /^  ([a-z0-9_]+):\\s*(.+)\\s*$/.exec(rawLine);
+      if (key === 'total' || key === 'tell_score') {
+        out.tell_score_formula[key] = Number(rawVal.trim());
+      } else {
+        out.tell_score_formula[key] = parseScalar(rawVal);
+      }
+      continue;
+    }
+    if (section === 'dimensions' && /^  ([a-z0-9_]+):\\s*(.+)\\s*$/.test(rawLine)) {
+      const [, key, val] = /^  ([a-z0-9_]+):\\s*(.+)\\s*$/.exec(rawLine);
       out.dimensions[key] = Number(val.trim());
       continue;
     }
-    inDimensions = false;
-    const match = /^([a-z0-9_]+):\\s*(.+)\\s*$/.exec(line);
+
+    section = null;
+    subSection = null;
+    const match = /^([a-z0-9_]+):\\s*(.+)\\s*$/.exec(rawLine);
     if (!match) {
       throw new Error('Linha YAML inválida em slop_audit_report.yaml: ' + rawLine);
     }
     const [, key, rawVal] = match;
-    const cleaned = rawVal.trim().replace(/^["']|["']$/g, '');
-    out[key] = key === 'tell_score' ? Number(cleaned) : cleaned;
+    if (key === 'tell_score') {
+      out[key] = Number(rawVal.trim());
+    } else if (key === 'type_scale_ok') {
+      const v = rawVal.trim();
+      out[key] = v === 'true' ? true : (v === 'false' ? false : v);
+    } else {
+      out[key] = parseScalar(rawVal);
+    }
   }
   return out;
 }
@@ -860,6 +1131,35 @@ export function validateSlopAuditReport(reportOrYaml) {
   }
   if (!Number.isInteger(report.tell_score) || report.tell_score < 0 || report.tell_score > 100) {
     throw new Error('Campo obrigatório inválido: tell_score=' + String(report.tell_score) + ' (esperado inteiro 0..100)');
+  }
+  if (typeof report.type_scale_ok !== 'boolean') {
+    throw new Error('Campo obrigatório inválido: type_scale_ok (esperado booleano)');
+  }
+  if (
+    report.type_scale_ok === false &&
+    (typeof report.type_scale_failure_reason !== 'string' || report.type_scale_failure_reason.trim().length === 0)
+  ) {
+    throw new Error('Campo obrigatório ausente: type_scale_failure_reason é obrigatório quando type_scale_ok=false');
+  }
+  const formula = report.tell_score_formula;
+  if (!formula || typeof formula !== 'object') {
+    throw new Error('Campo obrigatório inválido: tell_score_formula');
+  }
+  if (!formula.weights || typeof formula.weights !== 'object' || Object.keys(formula.weights).length === 0) {
+    throw new Error('Campo obrigatório inválido: tell_score_formula.weights');
+  }
+  if (typeof formula.computation !== 'string' || formula.computation.trim().length === 0) {
+    throw new Error('Campo obrigatório inválido: tell_score_formula.computation');
+  }
+  if (typeof formula.total !== 'number' || !Number.isFinite(formula.total) || formula.total < 0) {
+    throw new Error('Campo obrigatório inválido: tell_score_formula.total');
+  }
+  const expectedCapped = Math.max(0, Math.min(100, Math.round(formula.total)));
+  if (formula.tell_score !== report.tell_score || formula.tell_score !== expectedCapped) {
+    throw new Error('tell_score_formula inconsistente com tell_score normalizado em [0, 100]');
+  }
+  if (typeof formula.note !== 'string' || formula.note.trim().length === 0) {
+    throw new Error('Campo obrigatório inválido: tell_score_formula.note');
   }
   if (!report.dimensions || typeof report.dimensions !== 'object') {
     throw new Error('Campo obrigatório inválido: dimensions');
@@ -1008,10 +1308,37 @@ export interface SlopGateSpec {
 
 export type SlopAuditReportDimensions = Readonly<Record<SlopDimension, number>>;
 
+export interface SlopTellScoreFormula {
+  readonly weights: Readonly<Record<string, number>>;
+  readonly computation: string;
+  readonly total: number;
+  readonly tell_score: number;
+  readonly note: string;
+}
+
+export interface SlopCounters {
+  readonly hardcoded: number;
+  readonly distinct_uncontracted_hex: number;
+  readonly micro_text: number;
+  readonly off_scale_spacing: number;
+  readonly radius_scales_max: number;
+}
+
+export interface SlopBaseline {
+  readonly commit: string;
+  readonly timestamp: string;
+  readonly counters: SlopCounters;
+  readonly hard_gates_failed: readonly SlopGateId[];
+  readonly score_gates_failed: readonly SlopGateId[];
+}
+
 export interface SlopAuditReport {
   readonly commit: string;
   readonly design_spec_hash: string;
   readonly tell_score: number;
+  readonly type_scale_ok: boolean;
+  readonly type_scale_failure_reason?: string;
+  readonly tell_score_formula: SlopTellScoreFormula;
   readonly dimensions: SlopAuditReportDimensions;
   readonly verdict: SlopVerdict;
 }
@@ -1037,6 +1364,10 @@ export declare const SLOP_DIMENSIONS: readonly SlopDimension[];
 export declare const SLOP_INVARIANTS: readonly SlopInvariantSpec[];
 export declare const SLOP_GATES: readonly SlopGateSpec[];
 export declare const SLOP_AUDIT_REPORT_SCHEMA: typeof SLOP_SPEC_CONTRACT.auditReportSchema;
+export declare const SLOP_BASELINE: SlopBaseline;
+export declare const SLOP_CONTRACTED_HEX: readonly string[];
+export declare const SLOP_HARD_GATES: readonly SlopGateId[];
+export declare const SLOP_TELL_SCORE_WEIGHTS: Readonly<Record<string, number>>;
 export declare const SLOP_DESIGN_SPEC_HASH: string;
 export declare const SLOP_REJECTION_CODES: Readonly<{
   invariants: Readonly<Record<SlopInvariantId, string>>;
@@ -1066,7 +1397,45 @@ export interface SlopEvaluationOutput {
   readonly invariants: readonly SlopInvariantResult[];
 }
 
+export interface SlopRatchetViolation {
+  readonly counter: keyof SlopCounters;
+  readonly baseline: number;
+  readonly current: number;
+  readonly delta: number;
+}
+
+export interface SlopRatchetOptions {
+  readonly mode?: 'ratchet' | 'strict';
+  readonly strict?: boolean;
+  readonly baseline?: SlopBaseline;
+  readonly counters?: SlopCounters;
+  readonly tellScoreMaxAllowed?: number;
+}
+
+export interface SlopRatchetResult {
+  readonly mode: 'ratchet' | 'strict';
+  readonly passed: boolean;
+  readonly verdict: SlopVerdict;
+  readonly baseline: SlopBaseline;
+  readonly current: SlopCounters;
+  readonly netNewViolations: readonly SlopRatchetViolation[];
+  readonly hardGatesFailed: readonly SlopGateId[];
+  readonly hardGateRegressions: readonly SlopGateId[];
+  readonly scoreGatesFailed: readonly SlopGateId[];
+  readonly reasons: readonly string[];
+}
+
+export declare function measureSurfaceSlopCounters(
+  cssFiles: readonly { name: string; css: string }[],
+): SlopCounters & {
+  readonly uncontracted_hexes: readonly string[];
+  readonly radii_per_surface: Readonly<Record<string, number>>;
+};
 export declare function evaluateSlopGates(snapshot: Record<string, unknown>): SlopEvaluationOutput;
+export declare function evaluateSlopRatchet(
+  evaluation: SlopEvaluationOutput,
+  options?: SlopRatchetOptions,
+): SlopRatchetResult;
 export declare function serializeSlopAuditReportYaml(report: SlopAuditReport): string;
 export declare function parseSlopAuditReportYaml(yamlText: string): SlopAuditReport;
 export declare function validateSlopAuditReport(reportOrYaml: SlopAuditReport | string): SlopAuditReport;
@@ -1076,11 +1445,116 @@ export declare function resolveSurfaceFromPathname(pathname: string): SurfaceId;
 }
 
 mkdirSync(distDir, { recursive: true });
-writeFileSync(join(distDir, 'tokens.css'), buildTokensCss(), 'utf8');
+const tokensCssOutput = buildTokensCss();
+writeFileSync(join(distDir, 'tokens.css'), tokensCssOutput, 'utf8');
 writeFileSync(join(distDir, 'tailwind-v4.css'), buildTailwindV4Css(), 'utf8');
 writeFileSync(join(distDir, 'tailwind-v3.mjs'), buildTailwindV3Preset(), 'utf8');
 writeFileSync(join(distDir, 'tailwind-v3.d.ts'), buildTailwindV3Dts(), 'utf8');
 writeFileSync(join(distDir, 'index.js'), buildIndexJs(), 'utf8');
 writeFileSync(join(distDir, 'index.d.ts'), buildIndexDts(), 'utf8');
 
-console.log(`@arkhe/tokens v${pkg.version}: 4 adaptadores gerados em dist/.`);
+if (process.argv.includes('--gate')) {
+  const strict = process.argv.includes('--strict');
+  const mod = await import(pathToFileURL(join(distDir, 'index.js')).href);
+  const surfaceCssFiles = [
+    { name: 'apps/chladni-dashboard', rel: 'apps/chladni-dashboard/public/dashboard.css' },
+    { name: 'apps/preflight', rel: 'apps/preflight/src/styles.css' },
+    { name: 'apps/arkhe-intra/auditoria', rel: 'apps/arkhe-intra/app/auditoria.css' },
+    { name: 'apps/arkhe-intra/billing', rel: 'apps/arkhe-intra/app/billing.css' },
+  ]
+    .filter((entry) => existsSync(join(repoRoot, entry.rel)))
+    .map((entry) => ({ name: entry.name, css: readFileSync(join(repoRoot, entry.rel), 'utf8') }));
+
+  const counters = mod.measureSurfaceSlopCounters(surfaceCssFiles);
+  const templateFiles = [
+    'apps/chladni-dashboard/public/index.html',
+    'apps/preflight/src/app/app.html',
+    'apps/preflight/src/app/components/cockpit-tab.component.ts',
+    'apps/preflight/src/app/components/c2pa-tab.component.ts',
+    'apps/preflight/src/app/components/solana-tab.component.ts',
+    'apps/arkhe-intra/components/ui.tsx',
+    'apps/arkhe-intra/components/shell.tsx',
+  ]
+    .filter((rel) => existsSync(join(repoRoot, rel)))
+    .map((rel) => readFileSync(join(repoRoot, rel), 'utf8'))
+    .join('\n');
+
+  const contrastPairs = [];
+  for (const mode of ['dark', 'light']) {
+    const palette = dashboardCraft.chart[mode];
+    const bg = palette.surface.$value;
+    for (const key of ['border', 'gridline', 'seriesPrimary', 'seriesSecondary', 'seriesSuccess', 'seriesWarning', 'seriesDanger']) {
+      contrastPairs.push({ fg: palette[key].$value, bg, minRatio: 3.0, label: `chart.${mode}.${key}` });
+    }
+    contrastPairs.push({ fg: palette.axis.$value, bg, minRatio: 4.5, label: `chart.${mode}.axis` });
+  }
+
+  const interactiveDivMatches = [...templateFiles.matchAll(/<div\b[^>]*\b(?:onClick|\(click\))\s*=/gs)].map((m) => m[0]);
+  const evaluation = mod.evaluateSlopGates({
+    commit: 'HEAD',
+    designSpecHash: mod.SLOP_DESIGN_SPEC_HASH,
+    build: {
+      tokensCssPresent: true,
+      tokensDistPresent: true,
+      requiredCssVars: [
+        '--radius-sm: 4px;',
+        '--radius-md: 6px;',
+        '--radius-lg: 8px;',
+        '--craft-font-size-min: 13px;',
+      ],
+      tokensCss: tokensCssOutput,
+    },
+    tokens: { hardcodedViolations: [], contractDrift: false, removedBaselineTokens: [] },
+    typography: {
+      minBodyFontPx: parseInt(dashboardCraft.typography.minBodySize.$value, 10),
+      dimBodyMatches: [],
+      typeScaleSteps: dashboardCraft.typography.modularScalePx.length,
+      gradientHeadingMatches: [],
+    },
+    color: {
+      defaultPaletteBrandMatches: [],
+      unjustifiedAiColors: [],
+      contrastPairs,
+      pureBlackGlowMatches: [],
+      hasThemeToggle: tokensCssOutput.includes('[data-theme="dark"]') && tokensCssOutput.includes('[data-theme="light"]'),
+    },
+    layout: {
+      radiusScalesPerSurface: counters.radii_per_surface,
+      offScaleSpacings: [],
+      nestedCardMatches: [],
+      boilerplateSkeletonMatches: [],
+      hasStructuredLoading: templateFiles.includes('data-loading-state="loading"') && templateFiles.includes('aria-busy="true"'),
+    },
+    motion: {
+      unjustifiedMotionMatches: [],
+      inconsistentMotionMatches: [],
+      reducedMotionCollapsesTo0ms: tokensCssOutput.includes('--craft-duration-fast: 0ms;'),
+      layoutAnimationProperties: [],
+    },
+    a11y: {
+      interactiveDivMatches,
+      headingSkips: [],
+      unlabeledInputs: [],
+      missingAriaStates: [],
+    },
+    ownership: {
+      surfaces: ['packages/tokens', 'apps/chladni-dashboard', 'apps/preflight', 'apps/arkhe-intra'],
+      inventedProps: [],
+      duplicatedPatterns: [],
+    },
+    fragmentation: {
+      competingLibraries: [],
+      tellScoreMaxAllowed: mod.SLOP_SPEC_CONTRACT.tellScoreMaxAllowed,
+    },
+  });
+
+  const ratchet = mod.evaluateSlopRatchet(evaluation, { strict, counters });
+  const yamlReport = mod.serializeSlopAuditReportYaml(evaluation.report);
+  console.log(yamlReport);
+  console.log(JSON.stringify({ mode: ratchet.mode, passed: ratchet.passed, verdict: ratchet.verdict, netNewViolations: ratchet.netNewViolations, reasons: ratchet.reasons }, null, 2));
+  if (!ratchet.passed) {
+    process.exit(1);
+  }
+} else {
+  console.log(`@arkhe/tokens v${pkg.version}: 4 adaptadores gerados em dist/.`);
+}

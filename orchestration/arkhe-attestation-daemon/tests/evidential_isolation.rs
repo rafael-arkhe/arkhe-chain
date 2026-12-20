@@ -1129,6 +1129,10 @@ async fn evidential_append_scales_sublinearly_and_does_not_starve_tokio_workers(
         .expect("append deve completar após liberação da barreira");
     assert_eq!(receipt.leaf_index, 0);
     assert_eq!(receipt.mmr_len, 1);
+    svc_barrier
+        .health_check_async()
+        .await
+        .expect("health_check_async deve responder com sucesso");
 
     // 2. Paridade criptográfica da prévia incremental O(log N) e escalabilidade sublinear.
     const SMALL_N: usize = 16;
@@ -1157,7 +1161,8 @@ async fn evidential_append_scales_sublinearly_and_does_not_starve_tokio_workers(
     .await
     .expect("abrir large_svc");
 
-    // Verifica paridade exata de `preview_next_root` e `append` cruzando fronteiras de potência de 2 (16..34).
+    // Verifica paridade exata de `preview_next_root`, `preview_next_mmr_root` e `append`
+    // cruzando fronteiras de potência de 2 (16..34).
     let mut small_envelopes = Vec::with_capacity(18);
     for i in 0..18 {
         let tag = format!("small-append-{i}");
@@ -1234,5 +1239,102 @@ async fn evidential_append_scales_sublinearly_and_does_not_starve_tokio_workers(
     assert!(
         large_pre_anchor_elapsed <= max_allowed,
         "EvidentialService::append não escalou sublinearmente na prévia MMR entre N={SMALL_N} ({small_pre_anchor_elapsed:?}) e N={LARGE_N} ({large_pre_anchor_elapsed:?}); limite={max_allowed:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn evidential_io_envelope_and_synthetic_huge_mmr_preview() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use arkhe_attestation_daemon::{
+        preview_incremental_mmr_root, AnchorPersistence, EvidentialIoEnvelope, EvidentialService,
+    };
+    use arkhe_mmr::Mmr;
+
+    struct FastMemoryAnchor;
+
+    impl AnchorPersistence for FastMemoryAnchor {
+        fn persist_anchor(
+            &self,
+            _record_hash: Digest32,
+            mmr_root: Digest32,
+            leaf_index: usize,
+        ) -> Result<String, String> {
+            Ok(format!("mem-anchor:{leaf_index}:{}", mmr_root.to_hex()))
+        }
+    }
+
+    assert!(matches!(
+        EvidentialIoEnvelope::new(0, Duration::from_millis(500)),
+        Err(EvidentialError::InvalidIoEnvelope(_))
+    ));
+    assert!(matches!(
+        EvidentialIoEnvelope::new(1, Duration::ZERO),
+        Err(EvidentialError::InvalidIoEnvelope(_))
+    ));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let envelope_cfg = EvidentialIoEnvelope::new(4, Duration::from_secs(2)).expect("envelope");
+    let service = EvidentialService::open_with_io_envelope(
+        &tmp.path().join("io-env.sqlite"),
+        EvidentialSigningKey::generate().expect("keygen"),
+        Arc::new(FastMemoryAnchor),
+        envelope_cfg,
+    )
+    .await
+    .expect("abrir EvidentialService com EvidentialIoEnvelope");
+    assert_eq!(service.io_envelope(), envelope_cfg);
+    service
+        .health_check_async()
+        .await
+        .expect("health_check_async deve responder com sucesso");
+
+    let mut ref_mmr = Mmr::new();
+    let wi = sample_workload_identity("io-envelope-preview");
+    for idx in 0..16usize {
+        let env = WormGraph::build_canonical_envelope(
+            "SublinearMmrPreviewTest",
+            Digest32::blake3(b"EV:IOENV:SUBJ", &(idx as u64).to_le_bytes()),
+            Digest32::blake3(b"EV:IOENV:PAY", &(idx as u64).to_le_bytes()),
+            None,
+            vec![],
+        );
+        let preview = service
+            .preview_next_mmr_root(env.record_hash)
+            .await
+            .expect("preview_next_mmr_root");
+        ref_mmr.append(env.record_hash.0);
+        let expected_root = Digest32(ref_mmr.root());
+        assert_eq!(preview.leaf_index, idx);
+        assert_eq!(preview.mmr_len, idx + 1);
+        assert_eq!(preview.mmr_root, expected_root);
+        let rec = service
+            .append(env, Some(wi.clone()))
+            .await
+            .expect("append com EvidentialIoEnvelope");
+        assert_eq!(rec.mmr_root, expected_root);
+    }
+
+    let huge_leaf_count: u64 = (1u64 << 30) - 1;
+    let peak_count = huge_leaf_count.count_ones() as usize;
+    assert_eq!(peak_count, 30);
+    let synthetic_peaks: Vec<Digest32> = (0..peak_count)
+        .map(|i| Digest32::blake3(b"EV:PEAK", &(i as u64).to_le_bytes()))
+        .collect();
+    let next_hash = Digest32::blake3(b"EV:NEXT", b"leaf-2p30");
+    let start = Instant::now();
+    let huge_preview = preview_incremental_mmr_root(huge_leaf_count, &synthetic_peaks, next_hash)
+        .expect("prévia incremental para 2^30 - 1 folhas");
+    let elapsed = start.elapsed();
+    let expected_snapshot =
+        arkhe_wormgraph::regenerate::advance_peaks(huge_leaf_count, &synthetic_peaks, next_hash)
+            .expect("advance_peaks de referência");
+    assert_eq!(huge_preview.leaf_index, huge_leaf_count as usize);
+    assert_eq!(huge_preview.mmr_len, (huge_leaf_count + 1) as usize);
+    assert_eq!(huge_preview.mmr_root, expected_snapshot.root);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "prévia incremental O(log N) para 2^30 folhas demorou demais: {elapsed:?}"
     );
 }

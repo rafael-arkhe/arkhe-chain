@@ -80,6 +80,95 @@ pub const EVIDENTIAL_MLDSA65_SK_LEN: usize = ML_DSA_65_SK_LEN;
 /// Tamanho canônico da assinatura ML-DSA-65 (FIPS 204): 3309 bytes.
 pub const EVIDENTIAL_MLDSA65_SIG_LEN: usize = ML_DSA_65_SIG_LEN;
 
+/// Limite padrão de operações bloqueantes simultâneas (SQLite WAL/fsync/âncora) no pool `spawn_blocking`.
+pub const DEFAULT_MAX_BLOCKING_OPS: usize = 8;
+
+/// Timeout padrão aplicado a sondas de saúde assíncronas (`AsyncHealthCheck` / `HealthRegistry`).
+pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Envelope operacional de I/O bloqueante e sondas de saúde do serviço evidencial e IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidentialIoEnvelope {
+    /// Número máximo de operações bloqueantes simultâneas permitidas via `tokio::sync::Semaphore`.
+    pub max_blocking_ops: usize,
+    /// Timeout máximo permitido para sondas de saúde assíncronas.
+    pub health_timeout: Duration,
+}
+
+impl Default for EvidentialIoEnvelope {
+    fn default() -> Self {
+        Self {
+            max_blocking_ops: DEFAULT_MAX_BLOCKING_OPS,
+            health_timeout: DEFAULT_HEALTH_TIMEOUT,
+        }
+    }
+}
+
+impl EvidentialIoEnvelope {
+    /// Constrói e valida um [`EvidentialIoEnvelope`] em modo fail-closed.
+    pub fn new(max_blocking_ops: usize, health_timeout: Duration) -> Result<Self, EvidentialError> {
+        let envelope = Self {
+            max_blocking_ops,
+            health_timeout,
+        };
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
+    /// Valida os limites operacionais do envelope em modo fail-closed.
+    pub fn validate(&self) -> Result<(), EvidentialError> {
+        if self.max_blocking_ops == 0 {
+            return Err(EvidentialError::InvalidIoEnvelope(
+                "max_blocking_ops deve ser maior que zero".into(),
+            ));
+        }
+        if self.health_timeout.is_zero() {
+            return Err(EvidentialError::InvalidIoEnvelope(
+                "health_timeout deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Resultado determinístico da prévia incremental de raiz `AKG-MMR-v2` em `O(log N)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmrRootPreview {
+    /// Índice da próxima folha no acumulador MMR.
+    pub leaf_index: usize,
+    /// Total de folhas após a anexação da nova folha.
+    pub mmr_len: usize,
+    /// Próxima raiz `AKG-MMR-v2` calculada incrementalmente a partir dos picos atuais.
+    pub mmr_root: Digest32,
+}
+
+/// Calcula em `O(log N)` a próxima raiz `AKG-MMR-v2` a partir dos picos atuais
+/// `(prev_leaf_count, prev_peaks)` sem reconstruir folhas históricas.
+pub fn preview_incremental_mmr_root(
+    prev_leaf_count: u64,
+    prev_peaks: &[Digest32],
+    next_record_hash: Digest32,
+) -> Result<MmrRootPreview, EvidentialError> {
+    let leaf_index = usize::try_from(prev_leaf_count).map_err(|_| {
+        EvidentialError::WormGraph("overflow de índice de folha na prévia incremental MMR".into())
+    })?;
+    let snapshot =
+        arkhe_wormgraph::regenerate::advance_peaks(prev_leaf_count, prev_peaks, next_record_hash)
+            .map_err(|status| {
+            EvidentialError::WormGraph(format!(
+                "falha ao avançar picos MMR na prévia incremental: {status:?}"
+            ))
+        })?;
+    let mmr_len = usize::try_from(snapshot.leaf_count).map_err(|_| {
+        EvidentialError::WormGraph("overflow de comprimento MMR na prévia incremental".into())
+    })?;
+    Ok(MmrRootPreview {
+        leaf_index,
+        mmr_len,
+        mmr_root: snapshot.root,
+    })
+}
+
 /// Política de autenticação de pares OS via `SO_PEERCRED` (UID e PID obrigatórios).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAuthPolicy {
@@ -150,6 +239,10 @@ pub enum EvidentialError {
     InvalidPersistenceEnvelope(String),
     #[error("FAIL_CLOSED: actor de persistência evidencial indisponível ou encerrado")]
     PersistenceActorUnavailable,
+    #[error("FAIL_CLOSED: envelope operacional de I/O evidencial inválido: {0}")]
+    InvalidIoEnvelope(String),
+    #[error("FAIL_CLOSED: falha no isolamento de tarefa bloqueante evidencial: {0}")]
+    BlockingIo(String),
 }
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
@@ -894,6 +987,7 @@ pub struct EvidentialService {
     write_lock: AsyncMutex<()>,
     signing_key: EvidentialSigningKey,
     persistence_envelope: EvidentialPersistenceEnvelope,
+    io_envelope: EvidentialIoEnvelope,
 }
 
 impl EvidentialService {
@@ -926,6 +1020,7 @@ impl EvidentialService {
                 "max_in_flight deve ser maior ou igual a 1".into(),
             ));
         }
+        let io_envelope = EvidentialIoEnvelope::default();
         let db_path_owned = db_path.to_path_buf();
         let (conn, persisted_envelopes) = tokio::task::spawn_blocking(move || {
             if let Some(parent) = db_path_owned.parent() {
@@ -1024,12 +1119,35 @@ impl EvidentialService {
             write_lock: AsyncMutex::new(()),
             signing_key,
             persistence_envelope,
+            io_envelope,
         })
+    }
+
+    /// Abre (ou cria) o serviço evidencial aplicando um [`EvidentialIoEnvelope`] explícito
+    /// em modo fail-closed (mapeando `max_blocking_ops` para o limite de fila do actor dedicado).
+    pub async fn open_with_io_envelope(
+        db_path: &Path,
+        signing_key: EvidentialSigningKey,
+        anchor: Arc<dyn AnchorPersistence>,
+        io_envelope: EvidentialIoEnvelope,
+    ) -> Result<Self, EvidentialError> {
+        io_envelope.validate()?;
+        let persistence_envelope =
+            EvidentialPersistenceEnvelope::new(io_envelope.max_blocking_ops)?;
+        let mut service =
+            Self::open_with_envelope(db_path, signing_key, anchor, persistence_envelope).await?;
+        service.io_envelope = io_envelope;
+        Ok(service)
     }
 
     /// Retorna o envelope operacional de persistência evidencial ativo.
     pub fn persistence_envelope(&self) -> EvidentialPersistenceEnvelope {
         self.persistence_envelope
+    }
+
+    /// Retorna o envelope operacional de I/O configurado para este serviço evidencial.
+    pub fn io_envelope(&self) -> EvidentialIoEnvelope {
+        self.io_envelope
     }
 
     /// Calcula em `O(log N)` a próxima raiz `AKG-MMR-v2` resultante da inserção de `leaf`
@@ -1042,6 +1160,16 @@ impl EvidentialService {
     /// Retorna os bytes da chave pública `ML-DSA-65` do daemon evidencial.
     pub fn public_key_bytes(&self) -> Vec<u8> {
         self.signing_key.public_key_bytes()
+    }
+
+    /// Calcula em `O(log N)` a prévia da próxima raiz `AKG-MMR-v2` para `next_record_hash`
+    /// a partir do snapshot de picos do `WormGraph`.
+    pub async fn preview_next_mmr_root(
+        &self,
+        next_record_hash: Digest32,
+    ) -> Result<MmrRootPreview, EvidentialError> {
+        let (leaf_count, peaks) = self.graph.mmr_peaks_snapshot().await;
+        preview_incremental_mmr_root(leaf_count, &peaks, next_record_hash)
     }
 
     /// Persiste âncora antes de confirmar o SQLite WAL e adiciona o envelope ao `WormGraph`.
@@ -1090,10 +1218,11 @@ impl EvidentialService {
             return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref, persisted_wi);
         }
 
-        // Calcula em O(log N) a próxima raiz MMR determinística a partir dos picos atuais.
-        let next_leaf_index = self.graph.mmr_len().await;
-        let next_mmr_len = next_leaf_index + 1;
-        let next_mmr_root = self.preview_next_root(id).await;
+        // Calcula a próxima raiz MMR determinística em O(log N) a partir dos picos atuais.
+        let preview = self.preview_next_mmr_root(id).await?;
+        let next_leaf_index = preview.leaf_index;
+        let next_mmr_len = preview.mmr_len;
+        let next_mmr_root = preview.mmr_root;
 
         let envelope_json = serde_json::to_string(&envelope).map_err(|e| {
             EvidentialError::WalSqlite(format!("falha ao serializar envelope: {e}"))
@@ -1250,6 +1379,21 @@ impl EvidentialService {
     /// Verifica conectividade do SQLite WAL evidencial sem bloquear o runtime Tokio.
     pub async fn health_check(&self) -> Result<(), EvidentialError> {
         self.persistence.health_check().await
+    }
+
+    /// Verifica conectividade do SQLite WAL evidencial via actor dedicado aplicando
+    /// o timeout explícito de [`EvidentialIoEnvelope`].
+    pub async fn health_check_async(&self) -> Result<(), EvidentialError> {
+        tokio::time::timeout(
+            self.io_envelope.health_timeout,
+            self.persistence.health_check(),
+        )
+        .await
+        .map_err(|_| {
+            EvidentialError::BlockingIo(
+                "timeout na verificação de saúde do SQLite WAL evidencial".into(),
+            )
+        })?
     }
 
     /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` no SQLite WAL evidencial via actor dedicado.
@@ -1431,7 +1575,7 @@ async fn handle_evidential_connection(
         match serde_json::from_str::<EvidentialIpcCommand>(line.trim()) {
             Ok(EvidentialIpcCommand::Health) => {
                 let (mmr_root, mmr_len) = service.mmr_state().await;
-                match service.health_check().await {
+                match service.health_check_async().await {
                     Ok(()) => EvidentialIpcResponse {
                         ok: true,
                         mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
