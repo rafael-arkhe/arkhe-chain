@@ -1264,3 +1264,396 @@ async fn evidential_daemon_o1_wal_len_and_incremental_mmr_parity() {
     );
     assert_eq!(direct_wal.full_scan_count(), scans_after_load);
 }
+
+struct SlowBlockingFileAnchor {
+    inner: FileLedgerEvidenceAnchor,
+    block_duration: Duration,
+    entered_blocking: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EvidenceAnchor for SlowBlockingFileAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        self.entered_blocking.notify_waiters();
+        // Bloqueio síncrono real de thread SO simulando fsync lento em disco.
+        // Se executar em um worker Tokio de 1 thread, trava imediatamente consultas Status/Health.
+        std::thread::sleep(self.block_duration);
+        self.inner.anchor_commitment(commitment).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_offloads_wal_and_anchor_io_without_stalling_status_queries() {
+    use arkhe_evidential_daemon::SqliteEvidentialWal;
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("offload-wal.sqlite");
+    let anchor_ledger = tmp.path().join("offload-anchor.ndjson");
+    let sock = tmp.path().join("offload.sock");
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+
+    let daemon_seed = [0x91u8; 32];
+    let anchor_seed = [0x92u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let entered_blocking = Arc::new(tokio::sync::Notify::new());
+    let block_duration = Duration::from_millis(120);
+
+    let anchor = Arc::new(SlowBlockingFileAnchor {
+        inner: FileLedgerEvidenceAnchor::new(
+            "slow-blocking-file-anchor",
+            &anchor_ledger,
+            anchor_signer,
+        ),
+        block_duration,
+        entered_blocking: Arc::clone(&entered_blocking),
+    });
+
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_handle = arkhe_evidential_daemon::serve_unix_socket(
+        &sock,
+        engine,
+        shutdown_rx,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    // Dispara escritas concorrentes que bloqueiam a thread de persistência por 120ms cada.
+    let total_writes: usize = 6;
+    let mut write_tasks = Vec::with_capacity(total_writes);
+    for idx in 1..=total_writes {
+        let client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();
+        let tag = format!("offload-rec-{idx}");
+        let payload = format!("offload-payload-{idx}");
+        let env = sample_envelope(tag.as_bytes(), payload.as_bytes(), vec![]);
+        write_tasks.push(tokio::spawn(
+            async move { client.append_evidence(env).await },
+        ));
+    }
+
+    // Aguarda a primeira escrita entrar no trecho bloqueante do actor de persistência.
+    tokio::time::timeout(Duration::from_secs(2), entered_blocking.notified())
+        .await
+        .expect("escrita concorrente deve atingir anchor_commitment");
+
+    // Sob runtime Tokio de 1 worker, Status e Health concorrentes não podem atrasar >= block_duration.
+    let probe_client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();
+    let max_allowed_probe_latency = Duration::from_millis(60);
+    let mut prev_wal_len = 0u64;
+    for probe_idx in 0..12 {
+        let started = Instant::now();
+        let resp = if probe_idx % 2 == 0 {
+            probe_client.status().await.expect("consulta Status IPC")
+        } else {
+            probe_client.health().await.expect("consulta Health IPC")
+        };
+        let elapsed = started.elapsed();
+        assert!(resp.ok, "Status/Health falhou sob carga: {:?}", resp.error);
+        assert_eq!(resp.code, CODE_OK);
+        assert!(
+            elapsed < max_allowed_probe_latency,
+            "Status/Health #{probe_idx} travou o worker Tokio único por {:?} (limite {:?}, bloqueio da âncora {:?})",
+            elapsed,
+            max_allowed_probe_latency,
+            block_duration
+        );
+        assert!(
+            resp.wal_len >= prev_wal_len,
+            "wal_len observada regrediu de {prev_wal_len} para {}",
+            resp.wal_len
+        );
+        prev_wal_len = resp.wal_len;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Coleta todas as escritas concorrentes e valida monotonicidade estrita de wal_sequence.
+    let mut observed_sequences = Vec::with_capacity(total_writes);
+    for task in write_tasks {
+        let resp = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("escrita concorrente não pode expirar")
+            .expect("join da tarefa de escrita")
+            .expect("resposta IPC de AppendEvidence");
+        assert!(resp.ok, "AppendEvidence falhou: {:?}", resp.error);
+        assert_eq!(resp.code, CODE_OK);
+        let receipt = resp.receipt.expect("recibo ML-DSA-65 obrigatório");
+        assert_eq!(receipt.wal_sequence, receipt.mmr_leaf_count);
+        observed_sequences.push(receipt.wal_sequence);
+    }
+
+    observed_sequences.sort_unstable();
+    let expected_sequences: Vec<u64> = (1..=(total_writes as u64)).collect();
+    assert_eq!(
+        observed_sequences, expected_sequences,
+        "wal_sequence deve permanecer estritamente monotônica e contígua sob escritas concorrentes"
+    );
+
+    let final_status = probe_client.status().await.unwrap();
+    assert!(final_status.ok);
+    assert_eq!(final_status.mmr_len, total_writes);
+    assert_eq!(final_status.wal_len, total_writes as u64);
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("servidor deve drenar e encerrar")
+        .expect("server_handle join");
+
+    // Confirma durabilidade e monotonicidade estrita no arquivo SQLite WAL e no ledger de âncora.
+    let (_wal, persisted_entries) = SqliteEvidentialWal::open_and_load(&wal_path).unwrap();
+    let persisted_sequences: Vec<u64> = persisted_entries.iter().map(|e| e.wal_sequence).collect();
+    assert_eq!(
+        persisted_sequences, expected_sequences,
+        "WAL SQLite persistido deve preservar wal_sequence estritamente monotônica"
+    );
+
+    let anchor_lines: Vec<String> = std::fs::read_to_string(&anchor_ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        anchor_lines.len(),
+        total_writes,
+        "ledger de âncora deve persistir todas as provas comprometidas"
+    );
+}
+
+#[tokio::test]
+async fn daemon_offloads_wal_lock_and_fifo_anchor_with_write_backpressure() {
+    use arkhe_evidential_daemon::protocol::CODE_WRITE_BACKPRESSURE;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc;
+
+    let tmp = TempDir::new().unwrap();
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+    let creds = EvidentialPeerCredentials {
+        uid,
+        gid: uid,
+        pid: Some(pid),
+    };
+
+    let daemon_seed = [0x91u8; 32];
+    let anchor_seed = [0x92u8; 32];
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let anchor_pk_hex =
+        arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(&anchor_signer);
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+
+    // Parte 1: bloqueia o SQLite WAL externamente via `BEGIN IMMEDIATE` em outra conexão
+    // enquanto o runtime Tokio single-thread (`current_thread`) atende `Status` sem travar
+    // e rejeita em modo fail-closed escritas concorrentes acima de `max_pending_writes = 1`.
+    let wal_path = tmp.path().join("offload-wal.sqlite");
+    let anchor_ledger = tmp.path().join("offload-anchor.ndjson");
+    let file_anchor = Arc::new(FileLedgerEvidenceAnchor::new(
+        "offload-file-anchor",
+        &anchor_ledger,
+        anchor_signer,
+    ));
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open_with_max_pending_writes(
+            &wal_path,
+            policy.clone(),
+            Arc::clone(&daemon_signer)
+                as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+            file_anchor,
+            anchor_pk_hex.clone(),
+            1,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(engine.max_pending_writes(), 1);
+
+    let (lock_ready_tx, lock_ready_rx) = mpsc::channel::<()>();
+    let (release_lock_tx, release_lock_rx) = mpsc::channel::<()>();
+    let wal_path_for_lock = wal_path.clone();
+    let wal_locker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&wal_path_for_lock)
+            .expect("abrir conexão SQLite auxiliar para bloquear WAL");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("adquirir lock exclusivo de escrita no SQLite WAL");
+        let _ = lock_ready_tx.send(());
+        // Timeout de segurança para evitar deadlock caso uma regressão bloqueie a worker thread.
+        let _ = release_lock_rx.recv_timeout(Duration::from_secs(2));
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    lock_ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread auxiliar deve adquirir BEGIN IMMEDIATE");
+
+    let env1 = sample_envelope(b"offload-wal-1", b"payload-1", vec![]);
+    let env2 = sample_envelope(b"offload-wal-2", b"payload-2", vec![env1.record_hash]);
+
+    let engine_w1 = Arc::clone(&engine);
+    let env1_clone = env1.clone();
+    let append1_task = tokio::spawn(async move {
+        engine_w1
+            .handle_command(
+                creds,
+                EvidentialIpcCommand::AppendEvidence {
+                    envelope: env1_clone,
+                },
+            )
+            .await
+    });
+
+    // Aguarda a escrita entrar no SQLite `BEGIN IMMEDIATE` dentro do actor dedicado de persistência.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !append1_task.is_finished(),
+        "append1 deve permanecer bloqueado no actor dedicado enquanto a transação externa segura o WAL"
+    );
+
+    // Consulta `Status` no mesmo runtime Tokio single-thread deve completar imediatamente.
+    let status_while_wal_blocked = tokio::time::timeout(
+        Duration::from_millis(200),
+        engine.handle_command(creds, EvidentialIpcCommand::Status),
+    )
+    .await
+    .expect("Status não pode travar enquanto a persistência executa I/O bloqueante no SQLite");
+    assert!(status_while_wal_blocked.ok);
+    assert_eq!(status_while_wal_blocked.code, CODE_OK);
+    assert_eq!(status_while_wal_blocked.wal_len, 0);
+
+    // Segunda escrita concorrente excede `max_pending_writes = 1` e deve falhar fechado imediatamente.
+    let backpressure_resp = tokio::time::timeout(
+        Duration::from_millis(200),
+        engine.handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: env2.clone(),
+            },
+        ),
+    )
+    .await
+    .expect("escrita acima de max_pending_writes deve falhar fechado imediatamente");
+    assert!(!backpressure_resp.ok);
+    assert_eq!(backpressure_resp.code, CODE_WRITE_BACKPRESSURE);
+
+    // Libera o lock externo do SQLite e confirma conclusão limpa da escrita 1 e posterior escrita 2.
+    let _ = release_lock_tx.send(());
+    wal_locker.join().expect("encerrar thread auxiliar de lock");
+
+    let resp1 = tokio::time::timeout(Duration::from_secs(2), append1_task)
+        .await
+        .expect("append1 deve concluir após liberação do lock SQLite")
+        .expect("join append1");
+    assert!(resp1.ok, "append1 falhou: {:?}", resp1.error);
+    assert_eq!(resp1.code, CODE_OK);
+    assert_eq!(resp1.wal_len, 1);
+    assert_eq!(resp1.mmr_len, 1);
+
+    let resp2 = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence { envelope: env2 },
+        )
+        .await;
+    assert!(
+        resp2.ok,
+        "append2 após liberação do permit falhou: {:?}",
+        resp2.error
+    );
+    assert_eq!(resp2.wal_len, 2);
+    assert_eq!(resp2.mmr_len, 2);
+
+    // Parte 2: bloqueia `FileLedgerEvidenceAnchor::anchor_commitment` no `open()` de um FIFO
+    // e comprova que `Status` responde imediatamente sem travar a worker thread do Tokio.
+    let wal_path_fifo = tmp.path().join("offload-anchor-wal.sqlite");
+    let fifo_ledger = tmp.path().join("blocking-anchor.fifo");
+    let anchor_signer_2 = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let fifo_anchor = Arc::new(FileLedgerEvidenceAnchor::new(
+        "offload-fifo-anchor",
+        &fifo_ledger,
+        anchor_signer_2,
+    ));
+    let fifo_engine = Arc::new(
+        EvidentialDaemonEngine::open(
+            &wal_path_fifo,
+            policy,
+            daemon_signer,
+            fifo_anchor,
+            anchor_pk_hex,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let c_fifo = CString::new(fifo_ledger.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `mkfifo` recebe caminho NUL-terminated válido em diretório temporário do teste.
+    #[allow(unsafe_code)]
+    let mkfifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(
+        mkfifo_rc, 0,
+        "falha ao criar FIFO para teste de offload da âncora"
+    );
+
+    let (unblock_fifo_tx, unblock_fifo_rx) = mpsc::channel::<()>();
+    let fifo_for_reader = fifo_ledger.clone();
+    let fifo_watchdog = std::thread::spawn(move || {
+        // Aguarda sinal explícito ou timeout de 400ms para destravar `open()` mesmo em regressão.
+        let _ = unblock_fifo_rx.recv_timeout(Duration::from_millis(400));
+        let _reader = std::fs::File::open(&fifo_for_reader);
+    });
+
+    let env_fifo = sample_envelope(b"offload-anchor-1", b"fifo-payload", vec![]);
+    let fifo_engine_w = Arc::clone(&fifo_engine);
+    let anchor_task = tokio::spawn(async move {
+        fifo_engine_w
+            .handle_command(
+                creds,
+                EvidentialIpcCommand::AppendEvidence { envelope: env_fifo },
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !anchor_task.is_finished(),
+        "anchor_commitment deve estar bloqueado no FIFO dentro do actor dedicado"
+    );
+
+    let status_while_anchor_blocked = tokio::time::timeout(
+        Duration::from_millis(150),
+        fifo_engine.handle_command(creds, EvidentialIpcCommand::Status),
+    )
+    .await
+    .expect("Status não pode travar enquanto anchor_commitment executa I/O bloqueante");
+    assert!(status_while_anchor_blocked.ok);
+    assert_eq!(status_while_anchor_blocked.code, CODE_OK);
+    assert_eq!(status_while_anchor_blocked.wal_len, 0);
+
+    let _ = unblock_fifo_tx.send(());
+    fifo_watchdog.join().expect("encerrar watchdog do FIFO");
+
+    let fifo_resp = tokio::time::timeout(Duration::from_secs(2), anchor_task)
+        .await
+        .expect("anchor_task deve concluir após desbloqueio do FIFO")
+        .expect("join anchor_task");
+    assert!(!fifo_resp.ok);
+    assert_eq!(fifo_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
+    assert_eq!(fifo_resp.wal_len, 0);
+}

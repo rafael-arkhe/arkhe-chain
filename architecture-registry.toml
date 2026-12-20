@@ -7,6 +7,7 @@
 schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
+min_guard_workflow_rev = "7626a4b6b106ddcd0fe33baebe37dc982e255d30"
 
 [constitutional_manifest]
 version = "1.0.0"
@@ -17,6 +18,7 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
+allowed_arkhe_core_revs = ["ed9f2a4918998b196b3b2b1ad0be9043c8968412"]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
 "rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
@@ -287,6 +289,12 @@ reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace ra
 ci_workflow = ".github/workflows/governance-meta-gate.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "prover"
+reason = "Workspace Cargo isolado para provers RISC Zero (arkhe-spdx-prover e arkhe-zkvm-prover) mantendo dependências transitivas malachite* LGPL-3.0-only fora do workspace raiz"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+license_boundary = "LGPL-3.0-only"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "rattle-agi-m1a"
 reason = "Workspace Cargo isolado da homologação Rattle-AGI M1-A (DAG fechado de 9 crates, ARC-02)"
 ci_workflow = ".github/workflows/rattle-agi-m1a.yml"
@@ -298,26 +306,7 @@ ci_workflows = [
     ".github/workflows/root-rust-tests.yml",
     ".github/workflows/rust-lint-format.yml",
 ]
-
-[[workspaces."rafael-arkhe/arkhe".exceptions]]
-path = "kernel"
-reason = "Kernel bare-metal no_std (edition 2024) com fronteira de toolchain isolada"
-ci_workflow = ".github/workflows/root-rust-tests.yml"
-
-[[workspaces."rafael-arkhe/arkhe".exceptions]]
-path = "arkhe-ui/src-tauri"
-reason = "Aplicativo desktop Tauri v2 com dependências nativas GTK/WebKit2GTK"
-ci_workflow = ".github/workflows/arkhe-ui-ci.yml"
-
-[[workspaces."rafael-arkhe/arkhe".exceptions]]
-path = "verification/arkhe-proof-release"
-reason = "Pipeline de release WASM com toolchain fixada 1.96.0 e perfil wasm-release"
-ci_workflow = ".github/workflows/build-verify-wasm.yml"
-
-[[workspaces."rafael-arkhe/arkhe".exceptions]]
-path = "verification/arkhe-proof-release/loader"
-reason = "Carregador nativo de admissão Sigstore/Wasmtime com Cargo.lock isolado"
-ci_workflow = ".github/workflows/build-verify-wasm.yml"
+exceptions = []
 
 # Lista transitória de crates duplicados controlados para deduplicação em fases.
 # Cada entrada exige proprietário canônico (owner_repo, canonical_path), caminhos legados
@@ -344,19 +333,6 @@ wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-crypto", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-evidence-service]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-evidence-service"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-03-31"
-sunset_owner = "rafael-arkhe/arkhe"
-consolidation_status = "adiado-pos-migracao-arkhe-evidence-client-em-quadratic-agi"
-tracking_prs = ["rafael-arkhe/quadratic-agi#505"]
-legacy_paths = [
-    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-evidence-service", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-l10n]
@@ -723,6 +699,208 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
 ]
+
+# --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---
+
+[tcb_graph]
+schema_version = 1
+enforce_complete_workspace_coverage = true
+
+[tcb_graph.workspaces.arkhe-chain-root]
+repo = "rafael-arkhe/arkhe-chain"
+manifest_path = "Cargo.toml"
+role = "canonical-workspace"
+license_boundary = "Apache-2.0 OR MIT"
+isolated = false
+ci_workflows = [
+    ".github/workflows/monorepo-ci.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/single-workspace-guard.yml",
+]
+
+[tcb_graph.workspaces.arkhe-chain-prover]
+repo = "rafael-arkhe/arkhe-chain"
+manifest_path = "prover/Cargo.toml"
+role = "isolated-prover-workspace"
+license_boundary = "LGPL-3.0-only"
+isolated = true
+ci_workflows = [
+    ".github/workflows/p2p-zk-contracts.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/security.yml",
+]
+
+[tcb_graph.workspaces.arkhe-chain-rattle-agi-m1a]
+repo = "rafael-arkhe/arkhe-chain"
+manifest_path = "rattle-agi-m1a/Cargo.toml"
+role = "isolated-homologation-workspace"
+license_boundary = "Apache-2.0 OR MIT"
+isolated = true
+ci_workflows = [
+    ".github/workflows/rattle-agi-m1a.yml",
+]
+
+[tcb_graph.workspaces.arkhe-root]
+repo = "rafael-arkhe/arkhe"
+manifest_path = "Cargo.toml"
+role = "canonical-workspace"
+license_boundary = "MIT OR Apache-2.0"
+isolated = false
+ci_workflows = [
+    ".github/workflows/monorepo-ci.yml",
+    ".github/workflows/root-rust-tests.yml",
+    ".github/workflows/rust-lint-format.yml",
+]
+
+[tcb_graph.workspaces.arkhe-os-root]
+repo = "rafael-arkhe/arkhe-os"
+manifest_path = "Cargo.toml"
+role = "canonical-workspace"
+license_boundary = "AGPL-3.0-only"
+isolated = false
+ci_workflows = [".github/workflows/ci.yml"]
+
+[tcb_graph.workspaces.arkhe-solana-root]
+repo = "rafael-arkhe/arkhe-solana"
+manifest_path = "Cargo.toml"
+role = "canonical-workspace"
+license_boundary = "Apache-2.0 OR MIT"
+isolated = false
+ci_workflows = [".github/workflows/ci.yml"]
+
+[tcb_graph.workspaces.quadratic-agi-root]
+repo = "rafael-arkhe/quadratic-agi"
+manifest_path = "Cargo.toml"
+role = "canonical-workspace"
+license_boundary = "MIT"
+isolated = false
+ci_workflows = [".github/workflows/ci.yml"]
+
+[tcb_graph.provers.arkhe-spdx-prover]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-prover"
+crate = "arkhe-spdx-prover"
+canonical_path = "verification/crates/arkhe-spdx-prover"
+license_boundary = "LGPL-3.0-only"
+ci_workflow = ".github/workflows/ci.yml"
+verifiers = ["arkhe-verify-core", "arkhe-verify-wasm"]
+
+[tcb_graph.provers.arkhe-zkvm-prover]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-prover"
+crate = "arkhe-zkvm-prover"
+canonical_path = "p2p/crates/common/arkhe-zkvm-prover"
+license_boundary = "LGPL-3.0-only"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+verifiers = ["arkhe-verify-core", "bn254-groth16-verifier"]
+
+[tcb_graph.provers.arkhe-sp1-prover]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "arkhe-sp1-prover"
+canonical_path = "p2p/crates/common/arkhe-sp1-prover"
+license_boundary = "Apache-2.0 OR MIT"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+verifiers = ["arkhe-verify-core", "bn254-groth16-verifier"]
+
+[tcb_graph.verifiers.arkhe-verify-core]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "arkhe-verify-core"
+canonical_path = "verification/crates/arkhe-verify-core"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-verify-wasm]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "arkhe-verify-wasm"
+canonical_path = "verification/crates/arkhe-verify-wasm"
+trust_tier = "wasm-verifier"
+
+[tcb_graph.verifiers.arkhe-rsi-verifier]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "arkhe-rsi-verifier"
+canonical_path = "governance/arkhe-rsi-verifier"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.bn254-groth16-verifier]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "bn254-groth16-verifier"
+canonical_path = "contracts/cosmwasm/bn254-groth16-verifier"
+trust_tier = "onchain-verifier"
+
+[tcb_graph.verifiers.arkhe-mobile-verify]
+repo = "rafael-arkhe/arkhe-chain"
+workspace = "arkhe-chain-root"
+crate = "arkhe-mobile-verify"
+canonical_path = "p2p/crates/l3-evidence/arkhe-mobile-verify"
+trust_tier = "host-verifier"
+
+[tcb_graph.verifiers.arkhe-verify]
+repo = "rafael-arkhe/arkhe"
+workspace = "arkhe-root"
+crate = "arkhe-verify"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-verify-primitives]
+repo = "rafael-arkhe/arkhe"
+workspace = "arkhe-root"
+crate = "arkhe-verify-primitives"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-evidence-verify]
+repo = "rafael-arkhe/arkhe"
+workspace = "arkhe-root"
+crate = "arkhe-evidence-verify"
+canonical_path = "safe-core-monorepo/crates/arkhe-evidence-verify"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-geometric-verifier]
+repo = "rafael-arkhe/arkhe"
+workspace = "arkhe-root"
+crate = "arkhe-geometric-verifier"
+canonical_path = "safe-core-monorepo/crates/arkhe-geometric-verifier"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-os-verify]
+repo = "rafael-arkhe/arkhe-os"
+workspace = "arkhe-os-root"
+crate = "arkhe-os-verify"
+canonical_path = "crates/arkhe-os-verify"
+trust_tier = "host-verifier"
+
+[tcb_graph.verifiers.arkhe-ai-verify]
+repo = "rafael-arkhe/arkhe-os"
+workspace = "arkhe-os-root"
+crate = "arkhe-ai-verify"
+canonical_path = "crates/arkhe-ai-verify"
+trust_tier = "host-verifier"
+
+[tcb_graph.verifiers.arkhe-solana-verify]
+repo = "rafael-arkhe/arkhe-solana"
+workspace = "arkhe-solana-root"
+crate = "arkhe-verify"
+canonical_path = "programs/arkhe-verify"
+trust_tier = "onchain-verifier"
+standalone_program = true
+
+[tcb_graph.verifiers.arkhe-jules-verifier]
+repo = "rafael-arkhe/quadratic-agi"
+workspace = "quadratic-agi-root"
+crate = "arkhe-jules-verifier"
+canonical_path = "arkhe-jules/crates/arkhe-jules-verifier"
+trust_tier = "core-tcb"
+
+[tcb_graph.verifiers.arkhe-verify-host]
+repo = "rafael-arkhe/quadratic-agi"
+workspace = "quadratic-agi-root"
+crate = "arkhe-verify-host"
+canonical_path = "arkhe-linux/verify/arkhe-verify-host"
+trust_tier = "host-verifier"
 
 # --- Servidores MCP canônicos (guarda CI fail-closed contra servidores MCP não registrados) ---
 

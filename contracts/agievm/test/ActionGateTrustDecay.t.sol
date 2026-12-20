@@ -6,9 +6,11 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -68,7 +70,17 @@ contract ActionGateTrustDecayTest is Test {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-hash"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
@@ -218,8 +230,21 @@ contract ActionGateTrustDecayTest is Test {
         safetyPlane.approveRecoveryAction(disarmHash);
         vm.prank(address(0x2002));
         safetyPlane.approveRecoveryAction(disarmHash);
+        bytes32 envelopeDigest = keccak256("trust-decay-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("trust-decay-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(GUARDIAN_PK, proofDigest);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(pr, ps, pv),
+            pubkey: abi.encodePacked(guardian),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(address(0x2002));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(proof);
 
         // 4c. REJECTED_MODEL_NOT_ALLOWED bloqueia mesmo com confiança máxima e days == 0.
         bytes32 propUnlisted = keccak256("proposal-unlisted");
@@ -231,7 +256,17 @@ contract ActionGateTrustDecayTest is Test {
             uint64(block.timestamp + 30 days),
             keccak256("policy-doc-2")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, 2);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: 2,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-2"),
+                activatedAt: 0
+            })
+        );
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
         ActionGate.GateResult memory rUnlisted = gate.executeAction(

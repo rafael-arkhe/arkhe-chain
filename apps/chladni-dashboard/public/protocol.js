@@ -51,6 +51,94 @@ export function extractGoalShiftMarker(frameOrRaw) {
   }
   return null;
 }
+export const OOD_RECOVERY_STATUS=Object.freeze({
+  NO_EVIDENCE:'SEM_EVIDENCIA_OOD',
+  HEALTHY:'ESTAVEL_OOD',
+  DEGRADED:'DEGRADADO_OOD',
+  CRITICAL:'CRITICO_OOD',
+});
+const OOD_STATUS_VALUES=new Set(Object.values(OOD_RECOVERY_STATUS));
+const OOD_ALLOWED_KEYS=new Set(['nominalSuccessRate','oodEpisodes','oodRecovered','oodRecoveryRate','status']);
+function deriveOodStatus(oodEpisodes,oodRecoveryRate) {
+  if(oodEpisodes===0||oodRecoveryRate===null)return OOD_RECOVERY_STATUS.NO_EVIDENCE;
+  if(oodRecoveryRate>=0.8)return OOD_RECOVERY_STATUS.HEALTHY;
+  if(oodRecoveryRate>=0.5)return OOD_RECOVERY_STATUS.DEGRADED;
+  return OOD_RECOVERY_STATUS.CRITICAL;
+}
+export function validOodRecoveryMetric(value) {
+  if(value===null||value===undefined)return true;
+  if(!isObject(value))return false;
+  for(const k of Object.keys(value))if(!OOD_ALLOWED_KEYS.has(k))return false;
+  if(value.nominalSuccessRate!==undefined&&value.nominalSuccessRate!==null&&!ratio(value.nominalSuccessRate))return false;
+  const hasEpisodes=value.oodEpisodes!==undefined&&value.oodEpisodes!==null;
+  const hasRecovered=value.oodRecovered!==undefined&&value.oodRecovered!==null;
+  if(hasEpisodes&&!count(value.oodEpisodes))return false;
+  if(hasRecovered&&!count(value.oodRecovered))return false;
+  const episodes=hasEpisodes?value.oodEpisodes:0;
+  const recovered=hasRecovered?value.oodRecovered:0;
+  if(recovered>episodes)return false;
+  if(episodes===0) {
+    if(value.oodRecoveryRate!==undefined&&value.oodRecoveryRate!==null)return false;
+    if(value.status!==undefined&&value.status!==null&&value.status!==OOD_RECOVERY_STATUS.NO_EVIDENCE)return false;
+    return true;
+  }
+  const derivedRate=recovered/episodes;
+  if(value.oodRecoveryRate!==undefined&&value.oodRecoveryRate!==null) {
+    if(!ratio(value.oodRecoveryRate)||Math.abs(value.oodRecoveryRate-derivedRate)>1e-6)return false;
+  }
+  if(value.status!==undefined&&value.status!==null) {
+    if(!OOD_STATUS_VALUES.has(value.status)||value.status===OOD_RECOVERY_STATUS.NO_EVIDENCE)return false;
+  }
+  return true;
+}
+export function normalizeOodRecoveryMetric(value) {
+  if(!isObject(value)) {
+    return {
+      nominalSuccessRate:null,
+      oodEpisodes:0,
+      oodRecovered:0,
+      oodRecoveryRate:null,
+      status:OOD_RECOVERY_STATUS.NO_EVIDENCE,
+    };
+  }
+  const nominalSuccessRate=ratio(value.nominalSuccessRate)?value.nominalSuccessRate:null;
+  const oodEpisodes=count(value.oodEpisodes)?value.oodEpisodes:0;
+  const oodRecovered=count(value.oodRecovered)&&value.oodRecovered<=oodEpisodes?value.oodRecovered:0;
+  if(oodEpisodes===0) {
+    return {
+      nominalSuccessRate,
+      oodEpisodes:0,
+      oodRecovered:0,
+      oodRecoveryRate:null,
+      status:OOD_RECOVERY_STATUS.NO_EVIDENCE,
+    };
+  }
+  const oodRecoveryRate=oodRecovered/oodEpisodes;
+  const status=OOD_STATUS_VALUES.has(value.status)&&value.status!==OOD_RECOVERY_STATUS.NO_EVIDENCE
+    ?value.status
+    :deriveOodStatus(oodEpisodes,oodRecoveryRate);
+  return {
+    nominalSuccessRate,
+    oodEpisodes,
+    oodRecovered,
+    oodRecoveryRate,
+    status,
+  };
+}
+function normalizeSignal(signal) {
+  if(!isObject(signal))return signal;
+  if(signal.metric==='ood_recovery'||signal.metric==='oodRecovery') {
+    signal.value=normalizeOodRecoveryMetric(signal.value);
+  } else if(signal.metric==='cycle_stats'&&isObject(signal.value)) {
+    if(Object.prototype.hasOwnProperty.call(signal.value,'ood_recovery')) {
+      signal.value.ood_recovery=normalizeOodRecoveryMetric(signal.value.ood_recovery);
+    }
+    if(Object.prototype.hasOwnProperty.call(signal.value,'oodRecovery')) {
+      signal.value.oodRecovery=normalizeOodRecoveryMetric(signal.value.oodRecovery);
+    }
+  }
+  return signal;
+}
 export const DEFAULT_MAX_METRIC_DIVERGENCE = 0.02;
 const finiteNumber=v=>typeof v==='number'&&Number.isFinite(v);
 const nonNegativeNumber=v=>finiteNumber(v)&&v>=0;
@@ -276,6 +364,7 @@ export function boundedValue(v,depth=0,budget={nodes:0}) {
 }
 export function validMetric(metric,value) {
   if(metric==='r2')return typeof value==='number'&&Number.isFinite(value)&&value<=1;
+  if(metric==='ood_recovery'||metric==='oodRecovery')return validOodRecoveryMetric(value);
   if(metric==='multiplicity_attestation')return isObject(value)&&['ambiguity','discrepancy','rashomon_capacity'].every(k=>value[k]===undefined||ratio(value[k]))&&(value.passed===undefined||typeof value.passed==='boolean');
   if(metric==='identity_attestation')return isObject(value)&&(value.confidence===undefined||ratio(value.confidence))&&['passed','tpm_signature_verified'].every(k=>value[k]===undefined||typeof value[k]==='boolean')&&(value.tpm_signature===undefined||text(value.tpm_signature,4096))&&(value.tpm_anchor===undefined||(isObject(value.tpm_anchor)&&typeof value.tpm_anchor.available==='boolean'&&(value.tpm_anchor.fingerprint===undefined||text(value.tpm_anchor.fingerprint))));
   if(TEXTS.has(metric))return text(value,512);
@@ -370,9 +459,9 @@ export function parseFrame(raw) {
   if(!isObject(m)||!boundedValue(m))throw frameError('invalid_message_shape');
   if(text(m.error,512))return {type:'error',message:m.error};
   if(!text(m.type,32))throw frameError('invalid_message_type');
-  if(m.type==='signal'&&!validSignal(m.data))throw frameError('invalid_signal');
-  if(m.type==='history'&&(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal)))throw frameError('invalid_history');
-  if(m.type==='status'&&(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean'))throw frameError('invalid_status');
+  if(m.type==='signal'){if(!validSignal(m.data))throw frameError('invalid_signal');normalizeSignal(m.data);}
+  if(m.type==='history'){if(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal))throw frameError('invalid_history');m.signals.forEach(normalizeSignal);}
+  if(m.type==='status'){if(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean')throw frameError('invalid_status');m.topics.forEach(t=>{if(t.lastSignal)normalizeSignal(t.lastSignal);});}
   if(m.type==='goal_shift'&&!validGoalShiftMarker(m.data))throw frameError('invalid_goal_shift');
   if(!['signal','history','status','subscribed','unsubscribed','goal_shift'].includes(m.type))throw frameError('unsupported_frame');
   return m;

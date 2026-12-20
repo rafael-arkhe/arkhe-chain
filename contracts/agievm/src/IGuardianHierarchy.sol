@@ -23,6 +23,19 @@ interface IGuardianHierarchy {
         ESCALATED_VETO
     }
 
+    /// @notice Prova verificável e assinada de retorno ao envelope operacional saudável para desescalada.
+    struct EnvelopeRecoveryProof {
+        bytes32 envelopeDigest;
+        bytes32 recoveryEvidenceDigest;
+        uint64 measuredAt;
+        bytes signature;
+        bytes pubkey;
+        bytes32 signatureScheme;
+    }
+
+    /// @notice Revertido quando a prova `EnvelopeRecoveryProof` está ausente, expirada, divergente ou com assinatura inválida.
+    error InvalidRecoveryProof();
+
     /// @notice Emitido quando um Guardian AI tipado (`ALPHA`, `BETA` ou `GAMMA`) é atualizado.
     event GuardianAiUpdated(GuardianRole indexed role, address indexed previousAccount, address indexed newAccount);
 
@@ -39,8 +52,25 @@ interface IGuardianHierarchy {
         bytes32 indexed proposalHash, address indexed actor, GuardianRole role, bytes32 reasonCode
     );
 
-    /// @notice Emitido quando uma proposta em `HOLD` é liberada sob quórum 2-de-3 do `Warden Triumvirate`.
-    event ProposalHoldReleased(bytes32 indexed proposalHash, bytes32 indexed actionHash, address indexed executor);
+    /// @notice Emitido quando uma proposta em `HOLD` é liberada sob quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    event ProposalHoldReleased(
+        bytes32 indexed proposalHash,
+        bytes32 indexed actionHash,
+        address indexed executor,
+        bytes32 envelopeDigest,
+        bytes32 recoveryEvidenceDigest
+    );
+
+    /// @notice Emitido quando uma desescalada (`DISARM_CIRCUIT_BREAKER`, `UNPAUSE_MODEL` ou `RELEASE_HOLD`) é executada com `EnvelopeRecoveryProof` válido.
+    event EnvelopeRecoveryExecuted(
+        bytes32 indexed actionType,
+        bytes32 indexed targetId,
+        bytes32 indexed actionHash,
+        address executor,
+        bytes32 envelopeDigest,
+        bytes32 recoveryEvidenceDigest,
+        uint64 measuredAt
+    );
 
     /// @notice Emitido quando uma proposta em `HOLD` é escalada para `SAFETY_VETO` assinado irreversível.
     event ProposalHoldEscalated(bytes32 indexed proposalHash, bytes32 indexed vetoHash, address indexed warden);
@@ -74,6 +104,15 @@ interface IGuardianHierarchy {
         view
         returns (bytes32);
 
+    /// @notice Calcula o digest canônico separado por domínio assinado em `EnvelopeRecoveryProof`.
+    function computeRecoveryProofDigest(bytes32 envelopeDigest, bytes32 recoveryEvidenceDigest, uint64 measuredAt)
+        external
+        view
+        returns (bytes32);
+
+    /// @notice Verifica em modo `view` se `proof` comprova retorno válido, fresco e assinado ao envelope operacional saudável.
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata proof) external view returns (bool);
+
     /// @notice Aciona imediatamente o disjuntor global (fail-closed) por qualquer Guardian AI ou Warden.
     function tripCircuitBreaker() external;
 
@@ -86,14 +125,14 @@ interface IGuardianHierarchy {
     /// @notice Registra aprovação de um Warden para um `actionHash` de recuperação (quórum 2-de-3).
     function approveRecoveryAction(bytes32 actionHash) external;
 
-    /// @notice Desarma o disjuntor global após atingir quórum 2-de-3 do `Warden Triumvirate`.
-    function disarmCircuitBreaker() external;
+    /// @notice Desarma o disjuntor global após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external;
 
-    /// @notice Retoma um `modelId` pausado após atingir quórum 2-de-3 do `Warden Triumvirate`.
-    function unpauseModel(bytes32 modelId) external;
+    /// @notice Retoma um `modelId` pausado após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external;
 
-    /// @notice Libera uma proposta em `HOLD` após atingir quórum 2-de-3 do `Warden Triumvirate`.
-    function releaseProposalHold(bytes32 proposalHash) external;
+    /// @notice Libera uma proposta em `HOLD` após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof calldata proof) external;
 
     /// @notice Rotaciona um assento (`0..2`) do `Warden Triumvirate` após atingir quórum 2-de-3.
     function rotateWarden(uint8 index, address newWarden) external;

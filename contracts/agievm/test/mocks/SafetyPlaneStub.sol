@@ -14,6 +14,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     error ZeroAddress();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
+    error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
@@ -31,6 +32,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
     mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
     mapping(address => bool) public authorizedAttendants;
+    AtomicPolicyEpoch private _currentPolicyEpoch;
 
     constructor() {
         deployer = msg.sender;
@@ -84,6 +86,45 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryProofDigest(bytes32 envelopeDigest, bytes32 recoveryEvidenceDigest, uint64 measuredAt)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                "ENVELOPE_RECOVERY_PROOF",
+                block.chainid,
+                address(this),
+                uint64(0),
+                envelopeDigest,
+                recoveryEvidenceDigest,
+                measuredAt
+            )
+        );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata proof) public view override returns (bool) {
+        if (
+            proof.envelopeDigest == bytes32(0) || proof.recoveryEvidenceDigest == bytes32(0) || proof.measuredAt == 0
+                || proof.signature.length == 0 || proof.pubkey.length == 0 || proof.signatureScheme == bytes32(0)
+        ) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (uint256(proof.measuredAt) > block.timestamp + 30) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(proof.measuredAt) + 1 hours) {
+            return false;
+        }
+        return true;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
     function tripCircuitBreaker() external override onlyDeployer {
         vetoAll = true;
         emit VetoAllUpdated(true);
@@ -111,28 +152,98 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function disarmCircuitBreaker() external override onlyDeployer {
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external override onlyDeployer {
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         vetoAll = false;
         emit VetoAllUpdated(false);
+        emit EnvelopeRecoveryExecuted(
+            keccak256("DISARM_CIRCUIT_BREAKER"),
+            bytes32(0),
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function unpauseModel(bytes32 modelId) external override onlyDeployer {
+    function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external override onlyDeployer {
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         vetoedModel[modelId] = false;
         emit ModelVetoUpdated(modelId, false);
+        emit EnvelopeRecoveryExecuted(
+            keccak256("UNPAUSE_MODEL"),
+            modelId,
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function releaseProposalHold(bytes32 proposalHash) external override onlyDeployer {
+    function releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof calldata proof)
+        external
+        override
+        onlyDeployer
+    {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
-        emit ProposalHoldReleased(proposalHash, bytes32(0), msg.sender);
+        emit ProposalHoldReleased(
+            proposalHash, bytes32(0), msg.sender, proof.envelopeDigest, proof.recoveryEvidenceDigest
+        );
+        emit EnvelopeRecoveryExecuted(
+            keccak256("RELEASE_HOLD"),
+            proposalHash,
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
     function rotateWarden(uint8, address) external override onlyDeployer {}
+
+    /// @inheritdoc ISafetyPlane
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyDeployer {
+        uint64 currentEpochId = _currentPolicyEpoch.epochId;
+        if (nextEpoch.epochId <= currentEpochId) {
+            revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
+        }
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? uint64(block.timestamp) : nextEpoch.activatedAt;
+        _currentPolicyEpoch = AtomicPolicyEpoch({
+            epochId: nextEpoch.epochId,
+            policyId: nextEpoch.policyId,
+            policyVersion: nextEpoch.policyVersion,
+            requireRegisteredClaim: nextEpoch.requireRegisteredClaim,
+            requireActionScope: nextEpoch.requireActionScope,
+            policyBundleHash: nextEpoch.policyBundleHash,
+            activatedAt: effectiveActivatedAt
+        });
+        emit AtomicPolicyEpochCommitted(
+            nextEpoch.epochId,
+            nextEpoch.policyId,
+            nextEpoch.policyVersion,
+            nextEpoch.requireRegisteredClaim,
+            nextEpoch.requireActionScope,
+            nextEpoch.policyBundleHash,
+            effectiveActivatedAt
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _currentPolicyEpoch;
+    }
 
     /// @notice Ativa ou desativa veto global para testes do Stage 0.
     function setVetoAll(bool veto) external onlyDeployer {
