@@ -449,6 +449,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
         #[cfg(feature = "cognition-full")]
@@ -988,6 +989,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             static_dev_token: static_dev_token.clone(),
             static_dev_actor: "local-operator".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         },
     )
     .unwrap()
@@ -1005,6 +1008,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             static_dev_token: static_dev_token.clone(),
             static_dev_actor: "local-operator".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         },
     )
     .is_err());
@@ -1021,12 +1026,16 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             static_dev_token: static_dev_token.clone(),
             static_dev_actor: "local-operator".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         },
     )
     .is_err());
 
     // 5. Inicialização válida em modo Enabled com HMAC delegado e allow_static_dev_token=false.
     let (res_enabled, policy_binding) = make_resolver();
+    let shared_jti_cache = Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default());
+    let shared_fencing_guard = Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default());
     let surface = CognitiveHttpSurface::try_from_state(
         CognitiveHttpMode::Enabled,
         Some(Arc::clone(&cal_service)),
@@ -1037,6 +1046,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             static_dev_token: static_dev_token.clone(),
             static_dev_actor: "local-operator".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::clone(&shared_jti_cache),
+            fencing_epoch_guard: Arc::clone(&shared_fencing_guard),
         },
     )
     .expect("valid enabled config must build CognitiveHttpSurface")
@@ -1061,7 +1072,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
-        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        jti_replay_cache: shared_jti_cache,
+        fencing_epoch_guard: shared_fencing_guard,
         cognitive_surface: Some(Arc::new(surface)),
         calibration: None,
         cognition_orchestrator: None,
@@ -1411,6 +1423,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         cognitive_surface: None,
         calibration: None,
         cognition_orchestrator: None,
@@ -1533,6 +1546,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         cognitive_surface: None,
         calibration: Some(calibration_service.clone()),
         cognition_orchestrator: None,
