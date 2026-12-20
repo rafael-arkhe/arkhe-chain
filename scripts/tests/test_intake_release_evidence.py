@@ -458,6 +458,13 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                         "cleanup_confirmed": True,
                         "rootless": True,
                         "executed_at_utc": "2026-12-13T09:20:00Z",
+                        "target_sandbox_ood_evidence": {
+                            "sandbox_backend": "podman-rootless",
+                            "ood_fault_scenarios_passed": 6,
+                            "autonomous_recovery_verified": True,
+                            "fallback_disabled": True,
+                            "evidence_sha256": VALID_SHA256,
+                        },
                     }
                 ),
                 encoding="utf-8",

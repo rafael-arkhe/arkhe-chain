@@ -2859,6 +2859,21 @@ async fn federated_work(
     })))
 }
 
+struct CompositePostCrashReconciliationSource {
+    sources: Vec<Arc<dyn PostCrashReconciliationSource>>,
+}
+
+#[async_trait::async_trait]
+impl PostCrashReconciliationSource for CompositePostCrashReconciliationSource {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        let mut total = 0usize;
+        for source in &self.sources {
+            total = total.saturating_add(source.pending_reconciliation_count().await?);
+        }
+        Ok(total)
+    }
+}
+
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let health_store = state.store.clone();
     let health_registry =
@@ -2872,11 +2887,23 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
-    let reconciliation_barrier = match state.dispatch.as_ref() {
-        Some(pipeline) => Arc::new(PostCrashReconciliationBarrier::new(
-            Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>
-        )),
-        None => Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline()),
+    let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
+    if let Some(pipeline) = state.dispatch.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    if let Some(federation) = state.federation.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(federation) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    let reconciliation_barrier = if reconciliation_sources.is_empty() {
+        Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline())
+    } else {
+        Arc::new(PostCrashReconciliationBarrier::new(Arc::new(
+            CompositePostCrashReconciliationSource {
+                sources: reconciliation_sources,
+            },
+        )))
     };
     let readiness_gate = Arc::new(RuntimeReadinessGate::new(
         health_registry,

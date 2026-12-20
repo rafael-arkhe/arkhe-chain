@@ -10,6 +10,7 @@ import {HtnStepVerifier} from "../src/HtnStepVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {IHTNStepVerifier} from "../src/IHTNStepVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
@@ -19,6 +20,7 @@ import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
+import {ActionGateMultiStepHelper} from "./helpers/ActionGateMultiStepHelper.sol";
 import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
@@ -824,20 +826,22 @@ contract Stage3IntegrationTest {
         bytes32 planId,
         uint256 stepIndex,
         bytes32 parentReceiptHash
-    ) internal returns (ActionGate.ActionRequestV2 memory req) {
-        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, nonce, planId, stepIndex));
-        req.modelId = MODEL_ID;
-        req.nonce = nonce;
-        req.prompt = PROMPT;
-        req.pubkey = abi.encodePacked(eoaSigner);
-        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req.capabilityFlags = capabilityFlags;
-        req.actionScope = actionScope;
-        req.planId = planId;
-        req.stepIndex = stepIndex;
-        req.parentReceiptHash = parentReceiptHash;
-        bytes32 digest = gate.computeRequestV2MessageHash(req);
-        req.signature = _signEcdsa(EOA_PK, digest);
+    ) internal view returns (ActionGate.ActionRequestV2 memory) {
+        return ActionGateMultiStepHelper.buildSignedStep(
+            gate,
+            ActionGateMultiStepHelper.StepParams({
+                proposalHash: keccak256(abi.encode(PROPOSAL_HASH, nonce, planId, stepIndex)),
+                modelId: MODEL_ID,
+                nonce: nonce,
+                prompt: PROMPT,
+                signerPk: EOA_PK,
+                actionScope: actionScope,
+                capabilityFlags: capabilityFlags,
+                planId: planId,
+                stepIndex: stepIndex,
+                parentReceiptHash: parentReceiptHash
+            })
+        );
     }
 
     /// 8. Enforcement on-chain de `PolicyRecord.actionScope`: escopo divergente falha fechado com REJECTED_POLICY_SCOPE_MISMATCH.
@@ -965,21 +969,23 @@ contract Stage3IntegrationTest {
 
         bytes32 planId = keccak256("htn-plan-stage3-001");
         bytes32 validScope = keccak256("scope:chat:governed");
-        bytes memory pubkey = abi.encodePacked(eoaSigner);
 
         // Passo 0 (raiz do plano HTN)
-        ActionGate.ActionRequestV2 memory req0;
-        req0.proposalHash = keccak256("proposal-htn-step-0");
-        req0.modelId = MODEL_ID;
-        req0.nonce = 1;
-        req0.prompt = PROMPT;
-        req0.pubkey = pubkey;
-        req0.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req0.actionScope = validScope;
-        req0.planId = planId;
-        req0.stepIndex = 0;
-        req0.parentReceiptHash = bytes32(0);
-        req0.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req0));
+        ActionGate.ActionRequestV2 memory req0 = ActionGateMultiStepHelper.buildSignedStep(
+            gate,
+            ActionGateMultiStepHelper.StepParams({
+                proposalHash: keccak256("proposal-htn-step-0"),
+                modelId: MODEL_ID,
+                nonce: 1,
+                prompt: PROMPT,
+                signerPk: EOA_PK,
+                actionScope: validScope,
+                capabilityFlags: 0,
+                planId: planId,
+                stepIndex: 0,
+                parentReceiptHash: bytes32(0)
+            })
+        );
 
         vm.recordLogs();
         ActionGate.GateResult memory res0 = gate.executeRequestV2(req0);
@@ -1027,18 +1033,21 @@ contract Stage3IntegrationTest {
         assert(foundV2Log0);
 
         // Passo 1 (encadeado causalmente ao recibo do passo 0)
-        ActionGate.ActionRequestV2 memory req1;
-        req1.proposalHash = keccak256("proposal-htn-step-1");
-        req1.modelId = MODEL_ID;
-        req1.nonce = 2;
-        req1.prompt = PROMPT;
-        req1.pubkey = pubkey;
-        req1.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req1.actionScope = validScope;
-        req1.planId = planId;
-        req1.stepIndex = 1;
-        req1.parentReceiptHash = res0.receiptHash;
-        req1.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req1));
+        ActionGate.ActionRequestV2 memory req1 = ActionGateMultiStepHelper.buildSignedStep(
+            gate,
+            ActionGateMultiStepHelper.StepParams({
+                proposalHash: keccak256("proposal-htn-step-1"),
+                modelId: MODEL_ID,
+                nonce: 2,
+                prompt: PROMPT,
+                signerPk: EOA_PK,
+                actionScope: validScope,
+                capabilityFlags: 0,
+                planId: planId,
+                stepIndex: 1,
+                parentReceiptHash: res0.receiptHash
+            })
+        );
 
         vm.recordLogs();
         ActionGate.GateResult memory res1 = gate.executeRequestV2(req1);
@@ -1230,9 +1239,11 @@ contract Stage3IntegrationTest {
         assert(ungatedS7.proposalFailureCause(PROPOSAL_HASH) == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
 
         // D. Restaurado G0-G4 via quórum 2-de-3 do Warden Triumvirate + conjunção válida S3 && S7 -> E_EXEC com 1 chamada a chat().
-        address warden1 = address(0x2001);
+        uint256 warden1Pk = 0x2001;
+        address warden1 = vm.addr(warden1Pk);
         address warden2 = address(0x2002);
         address warden3 = address(0x2003);
+        safetyPlane.setSignatureVerifier(router);
         safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
             safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
@@ -1241,8 +1252,20 @@ contract Stage3IntegrationTest {
         safetyPlane.approveRecoveryAction(disarmHash);
         vm.prank(warden2);
         safetyPlane.approveRecoveryAction(disarmHash);
+        bytes32 envelopeDigest = keccak256("stage3-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("stage3-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: _signEcdsa(warden1Pk, proofDigest),
+            pubkey: abi.encodePacked(warden1),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(warden2);
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(proof);
         ActionGate.GateResult memory resOk = ungatedS7.executeAction(
             PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
