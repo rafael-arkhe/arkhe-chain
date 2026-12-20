@@ -292,12 +292,16 @@ impl<R: PolicyResolver> Runtime<R> {
         client: &attestation_client::AttestationClient,
         evidence: &E,
         request: arkhe_attestation_daemon::AttestationRequest,
+        third_party_header: arkhe_attestation_daemon::ThirdPartyAttestationHeader,
         now: i64,
     ) -> AuthorizationDecision {
         let intent = request.intent.clone();
         let worker = request.worker.clone();
         let policy = request.policy.clone();
-        let attestation = match client.request_attestation(request).await {
+        let attestation = match client
+            .request_attestation(request, third_party_header)
+            .await
+        {
             Ok(att) => att,
             Err(err) => {
                 return AuthorizationDecision::Reject {

@@ -12,7 +12,7 @@ use crate::{
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     effect_ledger::{validate_effect_transition, EffectLedgerState},
     federation::FederationCoordinator,
-    http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
+    http_auth::{auth_middleware, AuthenticatedActor, EvidenceWriteScope, HttpAuthConfig},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -1565,11 +1565,11 @@ where
 async fn commit_proposed_work_inner(
     s: &LiveState,
     headers: &HeaderMap,
-    authenticated_actor: &str,
+    auth: &AuthenticatedActor,
     locale: Locale,
     work: ProposedWork,
 ) -> Result<Value, ApiError> {
-    if work.intent.requested_by != authenticated_actor {
+    if work.intent.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1740,7 +1740,9 @@ async fn commit_proposed_work_inner(
         return Ok(response);
     }
 
-    // Non-protected intents: optional cognitive proposal followed by standard work commit.
+    // Intenções não protegidas: proposta cognitiva observacional seguida de validação
+    // fail-closed que exige escopo explícito de escrita de evidência (`evidence:write`) e
+    // `SignedHostTelemetryBundle` verificado antes de gravar qualquer recibo epistêmico.
     if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
@@ -1797,6 +1799,49 @@ async fn commit_proposed_work_inner(
             snapshot.last_derived_noise_level,
             snapshot.last_tau_label.as_deref(),
         );
+
+        // Fronteira estrita de escopo e atestação: telemetria observacional sem escopo
+        // `evidence:write` e sem `SignedHostTelemetryBundle` válido jamais persiste recibo
+        // epistêmico nem origina evidência `CONFIRMADO` (fail-closed -> `HOLD`).
+        auth.require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, locale)?;
+
+        let Some(attestation) = work.telemetry_attestation.as_ref() else {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TELEMETRY_ATTESTATION_REQUIRED",
+                "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+            )
+            .with_field("tau_status", Value::String("HOLD".into()))
+            .with_field("authority", Value::String("observational_only".into()))
+            .with_field("epistemic_receipt_committed", Value::Bool(false)));
+        };
+        let Some(verifying_key) = s.telemetry_verifying_key.as_ref() else {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "FORMAL_VERIFIER_UNAVAILABLE",
+                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+            )
+            .with_field("tau_status", Value::String("HOLD".into()))
+            .with_field("authority", Value::String("observational_only".into()))
+            .with_field("epistemic_receipt_committed", Value::Bool(false)));
+        };
+        let verified_metrics = attestation
+            .verify_and_extract(verifying_key, work.intent.digest())
+            .map_err(|err| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "FORMAL_VERIFICATION_REJECTED",
+                    "http.error.FORMAL_VERIFICATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string()))
+                .with_field("tau_status", Value::String("HOLD".into()))
+                .with_field("authority", Value::String("observational_only".into()))
+                .with_field("epistemic_receipt_committed", Value::Bool(false))
+            })?;
+
         let committed = persist_cognitive_acal_and_commit_work(
             &s.runtime,
             &*s.store,
@@ -1804,7 +1849,7 @@ async fn commit_proposed_work_inner(
             &s.policy,
             &eval,
             work.worker_record,
-            None,
+            Some(&verified_metrics),
         )
         .await
         .map_err(|e| match e {
@@ -1900,8 +1945,8 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
-    let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
+    let response = commit_proposed_work_inner(&s, &headers, &auth, locale, work).await?;
     Ok(Json(response))
 }
 
@@ -2008,7 +2053,7 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -2022,8 +2067,7 @@ async fn commit_simple(
         .with_field("reason", Value::String(reason.to_string()))
     })?;
 
-    let mut response =
-        commit_proposed_work_inner(&s, &headers, &auth.actor, locale, proposed).await?;
+    let mut response = commit_proposed_work_inner(&s, &headers, &auth, locale, proposed).await?;
     if let Some(obj) = response.as_object_mut() {
         let verdict = obj
             .get("formal_verdict")
@@ -2241,7 +2285,7 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -2640,7 +2684,7 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -2815,6 +2859,21 @@ async fn federated_work(
     })))
 }
 
+struct CompositePostCrashReconciliationSource {
+    sources: Vec<Arc<dyn PostCrashReconciliationSource>>,
+}
+
+#[async_trait::async_trait]
+impl PostCrashReconciliationSource for CompositePostCrashReconciliationSource {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        let mut total = 0usize;
+        for source in &self.sources {
+            total = total.saturating_add(source.pending_reconciliation_count().await?);
+        }
+        Ok(total)
+    }
+}
+
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let health_store = state.store.clone();
     let health_registry =
@@ -2828,11 +2887,23 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
-    let reconciliation_barrier = match state.dispatch.as_ref() {
-        Some(pipeline) => Arc::new(PostCrashReconciliationBarrier::new(
-            Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>
-        )),
-        None => Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline()),
+    let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
+    if let Some(pipeline) = state.dispatch.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    if let Some(federation) = state.federation.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(federation) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    let reconciliation_barrier = if reconciliation_sources.is_empty() {
+        Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline())
+    } else {
+        Arc::new(PostCrashReconciliationBarrier::new(Arc::new(
+            CompositePostCrashReconciliationSource {
+                sources: reconciliation_sources,
+            },
+        )))
     };
     let readiness_gate = Arc::new(RuntimeReadinessGate::new(
         health_registry,

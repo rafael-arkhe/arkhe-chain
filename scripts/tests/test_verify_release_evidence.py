@@ -180,6 +180,12 @@ def _make_m1_payload(**overrides) -> dict:
         "clean_environment_confirmed": True,
         "no_private_secrets_confirmed": True,
         "packages_cognitive_modules": False,
+        "prereg_manifest_ref": {
+            "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+            "manifest_sha256": VALID_SHA256,
+            "signed_at_utc": "2026-12-12T09:00:00Z",
+            "signature_scheme": "cosign-oidc-bundle-v0.3",
+        },
     }
     base.update(overrides)
     return base
@@ -202,6 +208,12 @@ def _make_m4_payload(**overrides) -> dict:
         "trust_root_purpose": "acme-production-v1",
         "reconcile_ok": True,
         "witness": "CFO Acme Corp",
+        "prereg_manifest_ref": {
+            "manifest_path": "docs/preregistration/m4-payment-prereg.v1.json",
+            "manifest_sha256": VALID_SHA256,
+            "signed_at_utc": "2026-12-12T10:00:00Z",
+            "signature_scheme": "cosign-oidc-bundle-v0.3",
+        },
     }
     base.update(overrides)
     return base
@@ -341,6 +353,13 @@ def _make_podman_payload(**overrides) -> dict:
         "commit_sha": COMMIT_SHA,
         "executed_at_utc": "2026-12-12T11:50:00Z",
         "verification_report_sha256": VALID_SHA256,
+        "target_sandbox_ood_evidence": {
+            "sandbox_backend": "podman-rootless",
+            "ood_fault_scenarios_passed": 6,
+            "autonomous_recovery_verified": True,
+            "fallback_disabled": True,
+            "evidence_sha256": VALID_SHA256,
+        },
     }
     base.update(overrides)
     return base

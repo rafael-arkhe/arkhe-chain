@@ -61,6 +61,7 @@ async fn stays_within_latency_and_memory_cap_on_long_ood_horizon() {
                 anchor_state: Some(TARGET_ANCHOR_STATE.to_string()),
                 action: Some(format!("CONTAIN_STEP_{step}")),
                 outcome: Some("HOLD_SAFE".to_string()),
+                prereg_manifest_hash: None,
             }
         } else {
             EpisodicReceiptMetadata {
@@ -68,6 +69,7 @@ async fn stays_within_latency_and_memory_cap_on_long_ood_horizon() {
                 anchor_state: Some(format!("OOD_STATE_{}", step % 97)),
                 action: Some("NOOP_PROBE".to_string()),
                 outcome: Some("OBSERVED".to_string()),
+                prereg_manifest_hash: None,
             }
         };
 

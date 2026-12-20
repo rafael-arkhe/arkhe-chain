@@ -607,6 +607,12 @@ class ReleaseGatesTests(unittest.TestCase):
             "clean_environment_confirmed": True,
             "no_private_secrets_confirmed": True,
             "packages_cognitive_modules": True,
+            "prereg_manifest_ref": {
+                "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+                "manifest_sha256": VALID_LINUX_SHA256,
+                "signed_at_utc": "2026-12-12T09:00:00Z",
+                "signature_scheme": "cosign-oidc-bundle-v0.3",
+            },
         }
         m4_base = {
             "schema": ev.SCHEMA_M4,
@@ -625,6 +631,12 @@ class ReleaseGatesTests(unittest.TestCase):
             "reconcile_ok": True,
             "witness": "CFO Acme Corp",
             "packages_cognitive_modules": True,
+            "prereg_manifest_ref": {
+                "manifest_path": "docs/preregistration/m4-payment-prereg.v1.json",
+                "manifest_sha256": VALID_LINUX_SHA256,
+                "signed_at_utc": "2026-12-12T10:00:00Z",
+                "signature_scheme": "cosign-oidc-bundle-v0.3",
+            },
         }
 
         with tempfile.TemporaryDirectory() as td:

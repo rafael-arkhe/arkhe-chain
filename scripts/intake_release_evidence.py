@@ -125,6 +125,7 @@ def build_m1_bundle_from_report(
     signature_hex: str | None = None,
     signed_at_utc: str | None = None,
     packages_cognitive_modules: bool = False,
+    prereg_manifest_ref: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate a submitted Gate 0 report via canonical verifier and build an M1 evidence bundle."""
     verifier = _load_canonical_gate0_verifier(root)
@@ -167,6 +168,8 @@ def build_m1_bundle_from_report(
         "no_private_secrets_confirmed": True,
         "packages_cognitive_modules": bool(packages_cognitive_modules),
     }
+    if prereg_manifest_ref is not None:
+        payload[ev.PREREG_MANIFEST_REF_KEY] = prereg_manifest_ref
     bundle = attach_signature_metadata(
         payload,
         signature_scheme=signature_scheme,
@@ -329,6 +332,8 @@ def build_podman_bundle_from_report(
             raw.get("executed_at_utc") or raw.get("verified_at_utc") or _utc_now_iso()
         ),
     }
+    if ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY in raw:
+        payload[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY] = raw[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY]
     return attach_signature_metadata(
         payload,
         signature_scheme="cosign-oidc-bundle-v0.3",

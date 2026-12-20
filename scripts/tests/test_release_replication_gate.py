@@ -175,6 +175,12 @@ def _make_cognitive_m1_payload(
             "epistemic_label": "CONFIRMADO",
             "attestation_digest": ATTESTATION_DIGEST,
         },
+        "prereg_manifest_ref": {
+            "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+            "manifest_sha256": ARTIFACT_SHA256,
+            "signed_at_utc": "2026-12-19T09:00:00Z",
+            "signature_scheme": "cosign-oidc-bundle-v0.3",
+        },
     }
     if include_replication:
         base[ev.REPLICATION_BUNDLE_FIELD] = _make_replication_bundle()

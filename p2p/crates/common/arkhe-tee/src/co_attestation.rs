@@ -33,6 +33,9 @@ pub const CO_ATTESTATION_DOMAIN: &[u8] = CO_ATTESTATION_DOMAIN_V2;
 /// Prefixo de separação de domínio para provas PQ STARK baseadas em hash.
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
 
+/// Prefixo de separação de domínio para o resumo canônico de [`TrustedBaseManifest`].
+pub const TRUSTED_BASE_MANIFEST_DOMAIN: &[u8] = b"ARKHE-TEE-TRUSTED-BASE-MANIFEST-V1";
+
 /// Código de decisão para verificação aprovada.
 pub const APPROVED: &str = "APPROVED";
 
@@ -236,8 +239,56 @@ impl SchemeProofEnvelope {
     }
 }
 
+/// Manifesto explícito da base confiável (*Trusted Base*) embutido em cada
+/// [`TeeCoAttestationBundle`] para verificação independente offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedBaseManifest {
+    /// Resumo criptográfico do código-fonte utilizado no build do enclave.
+    pub source_hash: String,
+    /// Resumo criptográfico do binário compilado executado no enclave.
+    pub binary_hash: String,
+    /// Versão exata do compilador utilizado para gerar o binário.
+    pub compiler_version: String,
+    /// Resumo criptográfico do manifesto de axiomas e invariantes confiados.
+    pub axioms_manifest_hash: String,
+    /// Resumo hexadecimal da medição do enclave (`MRTD` ou `MRENCLAVE`).
+    pub enclave_measurement_hex: String,
+}
+
+impl TrustedBaseManifest {
+    /// Retorna `true` somente quando todos os campos obrigatórios do manifesto
+    /// estão preenchidos (não vazios e não compostos apenas por espaços).
+    pub fn is_complete(&self) -> bool {
+        !self.source_hash.trim().is_empty()
+            && !self.binary_hash.trim().is_empty()
+            && !self.compiler_version.trim().is_empty()
+            && !self.axioms_manifest_hash.trim().is_empty()
+            && !self.enclave_measurement_hex.trim().is_empty()
+    }
+
+    /// Calcula o resumo determinístico SHA-256 (32 bytes) separado por domínio
+    /// e delimitado por comprimento sobre todos os campos do manifesto.
+    pub fn digest(&self) -> Digest32 {
+        let mut hasher = Sha256::new();
+        hasher.update(TRUSTED_BASE_MANIFEST_DOMAIN);
+        for field in [
+            self.source_hash.as_bytes(),
+            self.binary_hash.as_bytes(),
+            self.compiler_version.as_bytes(),
+            self.axioms_manifest_hash.as_bytes(),
+            self.enclave_measurement_hex.as_bytes(),
+        ] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        Digest32::from(digest)
+    }
+}
+
 /// Pacote de duplo fator combinando um envelope de prova rotulado por esquema
-/// com o compromisso `report_data` TEE WAVS/SGX/TDX vinculado por domínio.
+/// com o compromisso `report_data` TEE WAVS/SGX/TDX vinculado por domínio e
+/// o manifesto obrigatório da base confiável ([`TrustedBaseManifest`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeeCoAttestationBundle {
     /// Envelope de prova ZK ou pós-quântico rotulado por esquema.
@@ -246,8 +297,8 @@ pub struct TeeCoAttestationBundle {
     pub action_digest: Digest32,
     /// Compromisso `report_data` TEE derivado de 64 bytes.
     pub report_data: ReportData64,
-    /// Resumo hexadecimal da medição do enclave (`MRTD` ou `MRENCLAVE`).
-    pub enclave_measurement_hex: String,
+    /// Manifesto explícito e obrigatório da base confiável do enclave.
+    pub trusted_base_manifest: TrustedBaseManifest,
     /// Carimbo de tempo UNIX (segundos) da emissão da atestação TEE.
     pub issued_at_secs: u64,
 }
@@ -335,39 +386,71 @@ pub fn derive_co_attestation_report_data_v1(
     )
 }
 
-/// Constrói um [`TeeCoAttestationBundle`] com `report_data` vinculado por domínio.
+/// Deriva o `report_data` canônico V2 de 64 bytes vinculando `scheme_tag`,
+/// `action_digest`, `proof_digest` e `manifest_digest` ([`TrustedBaseManifest::digest`]):
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest || manifest_digest)`
+/// nos primeiros 32 bytes, preenchido com zeros nos 32 bytes finais.
+pub fn derive_co_attestation_report_data_with_manifest(
+    scheme: ProofSchemeId,
+    action_digest: &Digest32,
+    proof_digest: &Digest32,
+    manifest_digest: &Digest32,
+) -> [u8; REPORT_DATA_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(CO_ATTESTATION_DOMAIN);
+    hasher.update(scheme.as_tag().as_bytes());
+    hasher.update(action_digest.as_bytes());
+    hasher.update(proof_digest.as_bytes());
+    hasher.update(manifest_digest.as_bytes());
+    let digest = hasher.finalize();
+
+    let mut out = [0u8; REPORT_DATA_LEN];
+    out[..32].copy_from_slice(&digest);
+    out
+}
+
+/// Constrói um [`TeeCoAttestationBundle`] com `report_data` vinculado por domínio
+/// ao envelope de prova, à ação e ao resumo de [`TrustedBaseManifest`].
 pub fn build_co_attestation_bundle(
     envelope: SchemeProofEnvelope,
     action_digest: Digest32,
-    enclave_measurement_hex: String,
+    trusted_base_manifest: TrustedBaseManifest,
     issued_at_secs: u64,
 ) -> TeeCoAttestationBundle {
     let proof_digest = envelope.proof_digest();
-    let rd =
-        derive_co_attestation_report_data(envelope.proof_scheme_id, &action_digest, &proof_digest);
+    let manifest_digest = trusted_base_manifest.digest();
+    let rd = derive_co_attestation_report_data_with_manifest(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &proof_digest,
+        &manifest_digest,
+    );
     TeeCoAttestationBundle {
         envelope,
         action_digest,
         report_data: ReportData64::from(rd),
-        enclave_measurement_hex,
+        trusted_base_manifest,
         issued_at_secs,
     }
 }
 
 /// Verifica se o `report_data` de um [`TeeCoAttestationBundle`] corresponde a
-/// `proof_scheme_id`, `action_digest` e `envelope.proof_bytes`.
+/// `proof_scheme_id`, `action_digest`, `envelope.proof_bytes` e ao resumo de um
+/// [`TrustedBaseManifest`] completo.
 pub fn verify_co_attestation_binding(bundle: &TeeCoAttestationBundle) -> bool {
     if bundle.envelope.proof_bytes.is_empty()
         || bundle.envelope.image_id == Digest32::from([0u8; 32])
-        || bundle.enclave_measurement_hex.trim().is_empty()
+        || !bundle.trusted_base_manifest.is_complete()
         || bundle.issued_at_secs == 0
     {
         return false;
     }
-    let expected = derive_co_attestation_report_data(
+    let manifest_digest = bundle.trusted_base_manifest.digest();
+    let expected = derive_co_attestation_report_data_with_manifest(
         bundle.envelope.proof_scheme_id,
         &bundle.action_digest,
         &bundle.envelope.proof_digest(),
+        &manifest_digest,
     );
     bundle.report_data.as_bytes() == &expected
 }
@@ -456,12 +539,15 @@ mod tests {
             proof_bytes: vec![0xab; 192],
             public_inputs: vec![Digest32::from([0x01u8; 32]), Digest32::from([0x02u8; 32])],
         };
-        let bundle = build_co_attestation_bundle(
-            env,
-            Digest32::from([0x55u8; 32]),
-            "aa".repeat(48),
-            1_800_000_000,
-        );
+        let manifest = TrustedBaseManifest {
+            source_hash: "11".repeat(32),
+            binary_hash: "22".repeat(32),
+            compiler_version: "rustc 1.85.0".to_string(),
+            axioms_manifest_hash: "33".repeat(32),
+            enclave_measurement_hex: "aa".repeat(48),
+        };
+        let bundle =
+            build_co_attestation_bundle(env, Digest32::from([0x55u8; 32]), manifest, 1_800_000_000);
         assert!(verify_co_attestation_binding(&bundle));
 
         let mut tampered_scheme = bundle.clone();
@@ -471,6 +557,14 @@ mod tests {
         let mut tampered_proof = bundle.clone();
         tampered_proof.envelope.proof_bytes[0] ^= 0x01;
         assert!(!verify_co_attestation_binding(&tampered_proof));
+
+        let mut tampered_source = bundle.clone();
+        tampered_source.trusted_base_manifest.source_hash = "ff".repeat(32);
+        assert!(!verify_co_attestation_binding(&tampered_source));
+
+        let mut tampered_compiler = bundle.clone();
+        tampered_compiler.trusted_base_manifest.compiler_version = "rustc 1.86.0".to_string();
+        assert!(!verify_co_attestation_binding(&tampered_compiler));
     }
 
     #[test]
