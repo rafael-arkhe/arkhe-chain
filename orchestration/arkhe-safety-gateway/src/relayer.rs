@@ -33,6 +33,9 @@ const METRIC_RELAYER_QUARANTINE_ERRORS_TOTAL: &str =
     "arkhe_safety_gateway_relayer_quarantine_errors_total";
 const METRIC_RELAYER_TICKS_TOTAL: &str = "arkhe_safety_gateway_relayer_ticks_total";
 
+/// Limite padrão de concorrência para propagação paralela de `NetworkQuarantineOrder` entre peers.
+pub const DEFAULT_MAX_CONCURRENT_PEERS: usize = 8;
+
 /// Resultado de um ciclo do relayer de heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayerTickOutcome {
@@ -92,6 +95,8 @@ pub struct QuarantineMeshConfig {
     pub peers: Vec<QuarantinePeerEndpoint>,
     pub quarantine_ttl_secs: i64,
     pub rpc_timeout: Duration,
+    /// Limite fixo de peers consultados concorrentemente em `broadcast_network_quarantine`.
+    pub max_concurrent_peers: usize,
 }
 
 /// Argumentos de ambiente/CLI para construir [`QuarantineMeshConfig`] em modo fail-closed.
@@ -106,12 +111,18 @@ pub struct QuarantineMeshEnvArgs {
     pub mtls_key_path: Option<std::path::PathBuf>,
     pub quarantine_ttl_secs: Option<i64>,
     pub rpc_timeout_ms: Option<u64>,
+    pub max_concurrent_peers: Option<usize>,
 }
 
 impl QuarantineMeshConfig {
     #[must_use]
     pub fn default_timeout() -> Duration {
         DEFAULT_RPC_TIMEOUT
+    }
+
+    #[must_use]
+    pub fn default_max_concurrent_peers() -> usize {
+        DEFAULT_MAX_CONCURRENT_PEERS
     }
 
     /// Valida a configuração da malha de quarentena em modo fail-closed.
@@ -129,6 +140,11 @@ impl QuarantineMeshConfig {
         }
         if self.peers.is_empty() {
             return Err("FAIL_CLOSED: quarantine mesh requires at least one peer endpoint".into());
+        }
+        if self.max_concurrent_peers == 0 {
+            return Err(
+                "FAIL_CLOSED: quarantine mesh max_concurrent_peers must be at least 1".into(),
+            );
         }
         for peer in &self.peers {
             if !peer.url.starts_with("https://") || peer.server_domain.trim().is_empty() {
@@ -280,6 +296,10 @@ impl QuarantineMeshConfig {
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis)
                 .unwrap_or_else(Self::default_timeout),
+            max_concurrent_peers: args
+                .max_concurrent_peers
+                .filter(|&n| n > 0)
+                .unwrap_or_else(Self::default_max_concurrent_peers),
         };
         cfg.validate()?;
         Ok(Some(cfg))
