@@ -283,12 +283,31 @@ export function buildCallerTokenCurlSnippet({
   seat,
   subject,
 }) {
-  void verifyUrl;
-  void token;
-  void showToken;
-  void seat;
-  void subject;
-  throw new Error('buildCallerTokenCurlSnippet não implementado.');
+  const resolvedVerifyUrl =
+    typeof verifyUrl === 'string' && verifyUrl.trim()
+      ? verifyUrl.trim()
+      : 'https://intra.arkhe.local/v1/verify';
+  const hasToken = typeof token === 'string' && token.length > 0;
+  const bearerValue = hasToken
+    ? showToken
+      ? token
+      : '••••••••••••'
+    : '<token-emitido>';
+  const safeBearer = bearerValue.replace(/["\\$`]/g, '\\$&');
+  const normalizedSeat = typeof seat === 'string' ? seat : '';
+  const normalizedSubject =
+    typeof subject === 'string' && subject.length > 0 ? subject : 'agent-verifier-ci';
+  const payloadJson = JSON.stringify({
+    seat: normalizedSeat,
+    subject: normalizedSubject,
+  });
+  const shellSafePayload = payloadJson.replace(/'/g, "'\\''");
+  return (
+    `curl -X POST ${resolvedVerifyUrl} \\\n` +
+    `  -H "Authorization: Bearer ${safeBearer}" \\\n` +
+    `  -H "Content-Type: application/json" \\\n` +
+    `  -d '${shellSafePayload}'`
+  );
 }
 
 export function apiTokensConfig() {
