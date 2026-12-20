@@ -333,19 +333,19 @@ where
                         let tx = reply_tx.clone();
                         if worker_pool
                             .try_spawn(async move {
-                                let data =
-                                    match storage.get_by_cid_str_async(request.cid.clone()).await {
-                                        Ok(bytes) => bytes,
-                                        Err(err) => {
-                                            tracing::error!(
-                                                service = "omninode",
-                                                cid = %request.cid,
-                                                error = %err,
-                                                "Erro ao ler chunk no armazenamento"
-                                            );
-                                            None
-                                        }
-                                    };
+                                let cid = request.cid;
+                                let data = match storage.get_by_cid_str_async(cid.clone()).await {
+                                    Ok(bytes) => bytes,
+                                    Err(err) => {
+                                        tracing::error!(
+                                            service = "omninode",
+                                            cid = %cid,
+                                            error = %err,
+                                            "Erro ao ler chunk no armazenamento assíncrono"
+                                        );
+                                        None
+                                    }
+                                };
                                 let _ = tx
                                     .send(OutboundReply::Chunk(channel, ChunkResponse { data }))
                                     .await;
