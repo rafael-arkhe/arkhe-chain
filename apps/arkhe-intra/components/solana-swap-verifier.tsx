@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Notice } from './ui';
 
 type WasmModule = {
@@ -118,62 +118,114 @@ export function SolanaSwapVerifier() {
   const [receiptId, setReceiptId] = useState('');
   const [bundleJson, setBundleJson] = useState('');
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   function clearOutput() {
     setError('');
     setResult(null);
     setSource('');
   }
 
+  function cancelInFlightRequests() {
+    requestSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setBusy(false);
+  }
+
+  function selectTab(nextTab: Tab) {
+    cancelInFlightRequests();
+    setTab(nextTab);
+    clearOutput();
+  }
+
   async function runWasmCompile() {
+    const seq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
+      if (seq !== requestSeqRef.current) return;
       const parsed = JSON.parse(wasm.compile_solana_swap_message_v0(compileInput));
+      if (seq !== requestSeqRef.current) return;
       if (parsed?.compiledMessageBase64) {
         setMessageB64(parsed.compiledMessageBase64);
       }
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (compile_solana_swap_message_v0) · 100% offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function runWasmEvaluate() {
+    const seq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
+      if (seq !== requestSeqRef.current) return;
       const bytes = base64ToBytes(messageB64);
       const parsed = JSON.parse(wasm.evaluate_solana_swap_message_v0(bytes, evalContextJson));
+      if (seq !== requestSeqRef.current) return;
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (evaluate_solana_swap_message_v0) · autoridade Rust offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function runWasmReconcile() {
+    const seq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
+      if (seq !== requestSeqRef.current) return;
       const parsed = JSON.parse(wasm.reconcile_solana_swap_confirmation(reconcileJson));
+      if (seq !== requestSeqRef.current) return;
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (reconcile_solana_swap_confirmation · Evidência #3) · 100% offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function callGateway(action: string, extra: Record<string, unknown> = {}) {
+    const seq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setBusy(true);
     clearOutput();
     try {
@@ -181,55 +233,62 @@ export function SolanaSwapVerifier() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, ...extra }),
+        signal: controller.signal,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setError(data?.error ? `HTTP ${resp.status}: ${data.error}` : `HTTP ${resp.status}`);
-        setResult(data);
+      const parsed = await readGatewayResponse(resp);
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
+      if (!parsed.ok) {
+        setError(parsed.errorMessage ?? `HTTP ${parsed.status}`);
+        setResult(parsed.data);
       } else {
         if (action === 'bundle') {
-          setBundleJson(JSON.stringify(data, null, 2));
+          setBundleJson(JSON.stringify(parsed.data, null, 2));
         }
-        setResult(data);
+        setResult(parsed.data);
         setSource(`Gateway /v1/solana/swap/* via proxy autenticado (${action}) · zero credenciais expostas no navegador.`);
       }
     } catch (cause) {
+      if (seq !== requestSeqRef.current || controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) {
+        return;
+      }
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setBusy(false);
+      }
     }
   }
 
   return (
     <section className="panel pix-panel">
-      <div className="page-actions">
+      <div className="page-actions" role="tablist" aria-label="Modos do verificador Solana Swap">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'evaluate'}
           className={tab === 'evaluate' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('evaluate');
-            clearOutput();
-          }}
+          onClick={() => selectTab('evaluate')}
         >
           1. Compilar &amp; Avaliar MessageV0 (WASM)
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'reconcile'}
           className={tab === 'reconcile' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('reconcile');
-            clearOutput();
-          }}
+          onClick={() => selectTab('reconcile')}
         >
           2. Reconciliação On-Chain (Evidência #3)
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'gateway'}
           className={tab === 'gateway' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('gateway');
-            clearOutput();
-          }}
+          onClick={() => selectTab('gateway')}
         >
           3. Gateway /v1/solana/swap/*
         </button>
