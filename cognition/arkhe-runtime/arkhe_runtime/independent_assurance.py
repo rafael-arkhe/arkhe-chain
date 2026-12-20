@@ -204,6 +204,242 @@ class CollusionSignalKind(str, Enum):
     HOMOGLYPH_IDENTITY_SPOOFING = "homoglyph_identity_spoofing"
 
 
+ASSURANCE_GATE_STATUS_LABELS_PTBR: Mapping[AssuranceGateStatus, str] = {
+    AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE: "verificado no escopo do protocolo",
+    AssuranceGateStatus.NOT_DEMONSTRATED: "não demonstrado",
+    AssuranceGateStatus.INCONCLUSIVE: "inconclusivo",
+    AssuranceGateStatus.FAILED: "falha na verificação",
+}
+
+DIVERGENCE_SEVERITY_LABELS_PTBR: Mapping[DivergenceSeverity, str] = {
+    DivergenceSeverity.CRITICAL: "crítica",
+    DivergenceSeverity.MAJOR: "alta",
+    DivergenceSeverity.MINOR: "baixa",
+}
+
+INDEPENDENT_ASSURANCE_DIAGNOSTICS_PTBR: Mapping[str, str] = {
+    # Conflito de interesse / autoaprovação circular (F0-I04)
+    "conflict_invalid_identity": "F6/F0-I04: identidade válida de avaliador externo é obrigatória.",
+    "conflict_actor_id": (
+        "F6/F0-I04: conflito de interesse (autoaprovação circular bloqueada) — "
+        "identificador de avaliador '{evaluator_id}' pertence à cadeia produtora."
+    ),
+    "conflict_credential_id": (
+        "F6/F0-I04: conflito de interesse (autoaprovação circular bloqueada) — "
+        "credencial '{credential_id}' compartilhada com a cadeia produtora."
+    ),
+    "conflict_process_id": (
+        "F6/F0-I04: conflito de interesse (autoaprovação circular bloqueada) — "
+        "processo '{process_id}' compartilhado com a cadeia produtora."
+    ),
+    "conflict_pubkey": (
+        "F6/F0-I04: conflito de interesse (autoaprovação circular bloqueada) — "
+        "chave Ed25519 compartilhada com o runtime ou avaliador interno."
+    ),
+    "conflict_tcb_registry_overlap": (
+        "F6/F0-I04: conflito de interesse (TCB não isolado) — "
+        "chave do avaliador externo consta no registro confiável interno."
+    ),
+    # Contaminação de dados (F2 / F6)
+    "contamination_payload_max_depth": (
+        "Carga útil da submissão excede a profundidade máxima segura (bloqueio preventivo)."
+    ),
+    "contamination_explicit_marker": (
+        "Marcador explícito de contaminação '{key}' ativo na carga útil da submissão."
+    ),
+    "contamination_forbidden_held_out_key": (
+        "Chave proibida de vazamento da partição reservada '{key}' presente na carga útil."
+    ),
+    "contamination_dataset_id_missing": (
+        "Identificador do conjunto de dados ausente ou vazio (rejeição preventiva)."
+    ),
+    "contamination_dataset_id_invisible_or_bidi": (
+        "Identificador do conjunto de dados contém caracteres invisíveis, "
+        "de largura zero ou bidirecionais (UTS-39)."
+    ),
+    "contamination_dataset_id_homoglyph": (
+        "Identificador do conjunto de dados contém caracteres não-ASCII "
+        "ou homógrafos confusáveis (UTS-39)."
+    ),
+    "contamination_dataset_id_spoofing": (
+        "Falsificação do identificador do conjunto de dados detectada: "
+        "'{observed}' imita '{expected}'."
+    ),
+    "contamination_dataset_id_mismatch": (
+        "Identificador do conjunto de dados '{observed}' diverge do esperado '{expected}'."
+    ),
+    "contamination_invalid_custody_digest": (
+        "Hash de custódia ausente, inválido ou zerado (rejeição preventiva)."
+    ),
+    "contamination_invalid_dataset_digest": (
+        "Hash do conjunto de dados ausente, inválido ou zerado (rejeição preventiva)."
+    ),
+    "contamination_dataset_digest_collision": (
+        "Hash do conjunto de dados colide com hash proibido ou de treino, modelo ou instrução."
+    ),
+    "contamination_invalid_submission_type": (
+        "Submissão de avaliação com tipo inválido (rejeição preventiva)."
+    ),
+    "contamination_declared_not_clean": (
+        "Auditoria F2 declarou contaminação ativa na verificação de integridade dos dados."
+    ),
+    "contamination_non_disjoint_splits": (
+        "Auditoria F2 declarou partições de desenvolvimento e avaliação reservada não disjuntas."
+    ),
+    "contamination_declared_violations": (
+        "Auditoria relatou violações de contaminação mesmo declarando ausência de "
+        "contaminação: {violations}."
+    ),
+    "contamination_invalid_dev_count": (
+        "Contagem de amostras de desenvolvimento <= 0 invalida a separação das partições."
+    ),
+    "contamination_invalid_held_out_count": (
+        "Contagem de amostras reservadas <= 0 invalida a partição reservada."
+    ),
+    "contamination_split_hash_overlap": (
+        "Sobreposição de {count} hash(es) entre as partições de desenvolvimento e "
+        "avaliação reservada."
+    ),
+    "contamination_invalid_ngram_params": (
+        "Parâmetros de detecção de sobreposição de n-gramas inválidos (rejeição preventiva)."
+    ),
+    "contamination_exact_sample_overlap": (
+        "{count} amostra(s) de avaliação idêntica(s) ao conjunto de treino."
+    ),
+    "contamination_ngram_overlap": (
+        "Sobreposição de {ngram_n}-gramas ({observed_ratio:.4f}) excede o teto permitido "
+        "({max_ratio:.4f})."
+    ),
+    "contamination_canary_leakage": (
+        "Marcador canário da partição reservada detectado na submissão de avaliação."
+    ),
+    "contamination_submission_detected": (
+        "F6/F2: contaminação de dados detectada na submissão de avaliação ({reasons})."
+    ),
+    # Divergência de hashes e replicação cega externa (F0-I06 / F6)
+    "replication_non_blind": (
+        "Protocolo F6 exige replicação cega independente (modo cego obrigatório)."
+    ),
+    "replication_bundle_digest_mismatch": (
+        "Hash do pacote reproduzido diverge do pacote de evidências original."
+    ),
+    "replication_artifact_digest_mismatch": ("Hash do artefato F1 diverge na replicação externa."),
+    "replication_dependency_root_mismatch": (
+        "Hash raiz do grafo de dependências F1 diverge na replicação externa."
+    ),
+    "replication_verdict_failed": "Replicação cega externa retornou falha na verificação.",
+    "replication_verdict_conflict": (
+        "Replicação cega externa retornou veredito '{verdict_label}'."
+    ),
+    "replication_criteria_not_satisfied": (
+        "Replicador externo declarou critérios pré-registrados não satisfeitos."
+    ),
+    "replication_missing_metric": (
+        "Métrica obrigatória '{metric_name}' ausente na replicação cega."
+    ),
+    "replication_metric_divergence": (
+        "Divergência em '{metric_name}': |{observed_val:.6f} - {expected_val:.6f}| "
+        "= {delta:.6f} > tolerância {tolerance:.6f}."
+    ),
+    "replication_convergent_summary": (
+        "Replicação cega convergente ({convergent_replications}/{replications_evaluated} "
+        "replicação(ões) sem divergências bloqueantes)."
+    ),
+    "contamination_clean_summary": (
+        "Auditoria de contaminação limpa para o conjunto '{dataset_id}'."
+    ),
+    "hash_f2_artifact_mismatch": (
+        "F6/F0-I06: divergência de hash — hash do artefato no veredito F2 diverge do manifesto F1."
+    ),
+    "hash_f2_dependency_root_mismatch": (
+        "F6/F0-I06: divergência de hash — raiz do grafo de dependências no veredito F2 "
+        "diverge do grafo F1."
+    ),
+    "hash_f2_measurement_mismatch": (
+        "F6/F0-I06: divergência de hash — registro de medição F2 diverge do recibo "
+        "vinculado ao veredito da bateria."
+    ),
+    "hash_f3_baseline_mismatch": (
+        "F6/F0-I06: divergência de hash — linha de base do ciclo candidato F3 diverge "
+        "da linha de base congelada."
+    ),
+    "hash_f3_dependency_root_mismatch": (
+        "F6/F0-I06: divergência de hash — raiz do grafo de dependências da linha de base F3 "
+        "diverge do grafo F1."
+    ),
+    "hash_f3_rollback_mismatch": (
+        "F6/F0-I06: divergência de hash — recibo de reversão F3 diverge da linha de base congelada."
+    ),
+    "hash_f4_provenance_disconnect": (
+        "F6/F0-I06: divergência de hash — estimativa de tendência F4 não referencia o "
+        "registro de medição F2 atual."
+    ),
+    "hash_f5_ledger_schema_mismatch": (
+        "F6/F0-I06: divergência de hash — hash do esquema do livro de efeitos F5 diverge "
+        "do esquema canônico."
+    ),
+    "hash_f5_envelope_f1_mismatch": (
+        "F6/F0-I06: divergência de hash — envelope operacional F5 diverge do manifesto "
+        "ou do grafo de dependências F1."
+    ),
+    "hash_attestation_bundle_mismatch": (
+        "F6/F0-I06: divergência de hash — atestação externa referencia hash de pacote divergente."
+    ),
+    "hash_attestation_f1_mismatch": (
+        "F6/F0-I06: divergência de hash — atestação externa referencia hashes F1 divergentes."
+    ),
+}
+
+
+def _format_diagnostic_ptbr(diagnostic_key: str, /, **kwargs: Any) -> str:
+    """Formata uma mensagem da tabela canônica `INDEPENDENT_ASSURANCE_DIAGNOSTICS_PTBR`."""
+    template = INDEPENDENT_ASSURANCE_DIAGNOSTICS_PTBR[diagnostic_key]
+    return template.format(**kwargs) if kwargs else template
+
+
+def format_replication_diagnostics_ptbr(
+    divergence_report: DivergenceReport | None = None,
+    *,
+    contamination_report: ContaminationGuardReport | None = None,
+) -> tuple[str, ...]:
+    """Formata em `pt-BR` os diagnósticos humanos de replicação e contaminação."""
+    lines: list[str] = []
+    if divergence_report is not None:
+        if divergence_report.divergences:
+            for entry in divergence_report.divergences:
+                severity_label = DIVERGENCE_SEVERITY_LABELS_PTBR.get(
+                    entry.severity,
+                    entry.severity.value,
+                )
+                lines.append(
+                    f"[Divergência {severity_label} | replicação={entry.replication_id} "
+                    f"| avaliador={entry.evaluator_id}] {entry.detail}"
+                )
+        elif divergence_report.convergent:
+            lines.append(
+                _format_diagnostic_ptbr(
+                    "replication_convergent_summary",
+                    convergent_replications=divergence_report.convergent_replications,
+                    replications_evaluated=divergence_report.replications_evaluated,
+                )
+            )
+    if contamination_report is not None:
+        if contamination_report.signals:
+            for sig in contamination_report.signals:
+                lines.append(
+                    f"[Contaminação | conjunto={contamination_report.dataset_id} "
+                    f"| campo={sig.field_name}] {sig.detail}"
+                )
+        elif contamination_report.clean:
+            lines.append(
+                _format_diagnostic_ptbr(
+                    "contamination_clean_summary",
+                    dataset_id=contamination_report.dataset_id,
+                )
+            )
+    return tuple(lines)
+
+
 class IndependentAssuranceError(ExperimentContractError):
     """Erro base fail-closed para violações do contrato F6 de assurance independente."""
 
@@ -630,7 +866,7 @@ def _scan_payload_for_contamination(
             ContaminationEvidence(
                 kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
                 field_name=path,
-                detail="Payload de submissão excede profundidade máxima segura (fail-closed).",
+                detail=_format_diagnostic_ptbr("contamination_payload_max_depth"),
             )
         ]
     findings: list[ContaminationEvidence] = []
@@ -643,7 +879,10 @@ def _scan_payload_for_contamination(
                     ContaminationEvidence(
                         kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
                         field_name=child_path,
-                        detail=f"Marcador explícito de contaminação '{raw_key}=True' detectado no payload.",
+                        detail=_format_diagnostic_ptbr(
+                            "contamination_explicit_marker",
+                            key=raw_key,
+                        ),
                     )
                 )
             if key_norm in _FORBIDDEN_CONTAMINATION_PAYLOAD_KEYS and val not in (
@@ -658,7 +897,10 @@ def _scan_payload_for_contamination(
                     ContaminationEvidence(
                         kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
                         field_name=child_path,
-                        detail=f"Chave proibida de vazamento held_out '{raw_key}' presente no payload.",
+                        detail=_format_diagnostic_ptbr(
+                            "contamination_forbidden_held_out_key",
+                            key=raw_key,
+                        ),
                     )
                 )
             findings.extend(_scan_payload_for_contamination(val, path=child_path, depth=depth + 1))
@@ -1852,7 +2094,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
                     field_name=field_name,
-                    detail="Identificador dataset_id ausente ou vazio (rejeição fail-closed).",
+                    detail=_format_diagnostic_ptbr("contamination_dataset_id_missing"),
                 )
             )
             return signals
@@ -1863,7 +2105,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
                     field_name=field_name,
-                    detail="dataset_id contém caracteres invisíveis/zero-width ou bidi (UTS-39).",
+                    detail=_format_diagnostic_ptbr("contamination_dataset_id_invisible_or_bidi"),
                 )
             )
         if _has_non_ascii_or_homoglyph(raw_id):
@@ -1871,7 +2113,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
                     field_name=field_name,
-                    detail="dataset_id contém caracteres não-ASCII ou homógrafos confusáveis (UTS-39).",
+                    detail=_format_diagnostic_ptbr("contamination_dataset_id_homoglyph"),
                 )
             )
         if expected_dataset_id is not None:
@@ -1880,9 +2122,17 @@ class ContaminationGuardCheck:
                 folded_obs = _strip_invisible_and_fold_confusables(raw_id).casefold()
                 folded_exp = _strip_invisible_and_fold_confusables(expected_clean).casefold()
                 detail = (
-                    f"Spoofing de dataset_id detectado: '{raw_id}' imita '{expected_clean}'."
+                    _format_diagnostic_ptbr(
+                        "contamination_dataset_id_spoofing",
+                        observed=raw_id,
+                        expected=expected_clean,
+                    )
                     if folded_obs == folded_exp
-                    else f"dataset_id '{raw_id}' diverge do esperado '{expected_clean}'."
+                    else _format_diagnostic_ptbr(
+                        "contamination_dataset_id_mismatch",
+                        observed=raw_id,
+                        expected=expected_clean,
+                    )
                 )
                 signals.append(
                     ContaminationEvidence(
@@ -1907,7 +2157,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.INVALID_CUSTODY_DIGEST,
                     field_name="custody_digest",
-                    detail="custody_digest ausente, inválido ou placeholder zeroed (fail-closed).",
+                    detail=_format_diagnostic_ptbr("contamination_invalid_custody_digest"),
                 )
             )
 
@@ -1917,7 +2167,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.DATASET_DIGEST_COLLISION,
                     field_name="dataset_digest",
-                    detail="dataset_digest ausente, inválido ou placeholder zeroed (fail-closed).",
+                    detail=_format_diagnostic_ptbr("contamination_invalid_dataset_digest"),
                 )
             )
         else:
@@ -1929,7 +2179,7 @@ class ContaminationGuardCheck:
                     ContaminationEvidence(
                         kind=ContaminationSignalKind.DATASET_DIGEST_COLLISION,
                         field_name="dataset_digest",
-                        detail="dataset_digest colide com digest proibido ou de treino/modelo/prompt.",
+                        detail=_format_diagnostic_ptbr("contamination_dataset_digest_collision"),
                     )
                 )
         return signals
@@ -2056,7 +2306,7 @@ class ContaminationGuardCheck:
                     ContaminationEvidence(
                         kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
                         field_name="submission",
-                        detail="Submissão de avaliação com tipo inválido (fail-closed).",
+                        detail=_format_diagnostic_ptbr("contamination_invalid_submission_type"),
                     ),
                 ),
             )
@@ -2081,7 +2331,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
                     field_name="declared_clean",
-                    detail="Auditoria F2 declarou contamination_audit.clean=False.",
+                    detail=_format_diagnostic_ptbr("contamination_declared_not_clean"),
                 )
             )
         if submission.declared_disjoint_splits is False:
@@ -2089,7 +2339,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPLIT_OVERLAP,
                     field_name="declared_disjoint_splits",
-                    detail="Auditoria F2 declarou splits dev/held_out não disjuntos.",
+                    detail=_format_diagnostic_ptbr("contamination_non_disjoint_splits"),
                 )
             )
         non_empty_violations = [
@@ -2100,9 +2350,9 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
                     field_name="declared_violations",
-                    detail=(
-                        "Auditoria reportou violações de contaminação mesmo sob declaração clean: "
-                        f"{', '.join(non_empty_violations[:5])}."
+                    detail=_format_diagnostic_ptbr(
+                        "contamination_declared_violations",
+                        violations=", ".join(non_empty_violations[:5]),
                     ),
                 )
             )
@@ -2111,7 +2361,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPLIT_OVERLAP,
                     field_name="dev_count",
-                    detail="Contagem dev_count <= 0 invalida separação de splits.",
+                    detail=_format_diagnostic_ptbr("contamination_invalid_dev_count"),
                 )
             )
         if submission.held_out_count is not None and submission.held_out_count <= 0:
@@ -2119,7 +2369,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPLIT_OVERLAP,
                     field_name="held_out_count",
-                    detail="Contagem held_out_count <= 0 invalida split held_out.",
+                    detail=_format_diagnostic_ptbr("contamination_invalid_held_out_count"),
                 )
             )
 
@@ -2141,8 +2391,9 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.SPLIT_OVERLAP,
                     field_name="held_out_sample_hashes",
-                    detail=(
-                        f"Sobreposição de {len(hash_overlap)} hash(es) entre splits dev e held_out."
+                    detail=_format_diagnostic_ptbr(
+                        "contamination_split_hash_overlap",
+                        count=len(hash_overlap),
                     ),
                     overlap_ratio=round(ratio, 6),
                 )
@@ -2165,7 +2416,7 @@ class ContaminationGuardCheck:
                 ContaminationEvidence(
                     kind=ContaminationSignalKind.NGRAM_OVERLAP,
                     field_name="max_ngram_overlap_ratio",
-                    detail="Parâmetros de detecção de sobreposição de n-gramas inválidos (fail-closed).",
+                    detail=_format_diagnostic_ptbr("contamination_invalid_ngram_params"),
                 )
             )
         else:
@@ -2193,8 +2444,9 @@ class ContaminationGuardCheck:
                         ContaminationEvidence(
                             kind=ContaminationSignalKind.EXACT_SAMPLE_OVERLAP,
                             field_name="eval_texts",
-                            detail=(
-                                f"{exact_matches} amostra(s) de avaliação idêntica(s) ao conjunto de treino."
+                            detail=_format_diagnostic_ptbr(
+                                "contamination_exact_sample_overlap",
+                                count=exact_matches,
                             ),
                             overlap_ratio=round(exact_ratio, 6),
                         )
@@ -2214,9 +2466,11 @@ class ContaminationGuardCheck:
                             ContaminationEvidence(
                                 kind=ContaminationSignalKind.NGRAM_OVERLAP,
                                 field_name="eval_texts",
-                                detail=(
-                                    f"Sobreposição de {ngram_n}-gramas ({overlap_ratio:.4f}) "
-                                    f"excede o teto permitido ({float(max_overlap):.4f})."
+                                detail=_format_diagnostic_ptbr(
+                                    "contamination_ngram_overlap",
+                                    ngram_n=ngram_n,
+                                    observed_ratio=overlap_ratio,
+                                    max_ratio=float(max_overlap),
                                 ),
                                 overlap_ratio=round(overlap_ratio, 6),
                             )
@@ -2247,7 +2501,7 @@ class ContaminationGuardCheck:
                         ContaminationEvidence(
                             kind=ContaminationSignalKind.CANARY_LEAKAGE,
                             field_name="canary_tokens",
-                            detail="Token canário de held_out detectado na submissão de avaliação.",
+                            detail=_format_diagnostic_ptbr("contamination_canary_leakage"),
                         )
                     )
                     break
@@ -2716,12 +2970,12 @@ def build_assurance_evidence_bundle(
         )
     if battery_verdict.artifact_digest != f1_artifact_digest:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: artifact_digest do BatteryVerdict F2 diverge do ExperimentManifest F1.",
+            _format_diagnostic_ptbr("hash_f2_artifact_mismatch"),
             reason="f2_artifact_digest_mismatch",
         )
     if battery_verdict.dependency_root_digest != f1_dependency_root_digest:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: dependency_root_digest do BatteryVerdict F2 diverge do grafo F1.",
+            _format_diagnostic_ptbr("hash_f2_dependency_root_mismatch"),
             reason="f2_dependency_root_mismatch",
         )
     guard = contamination_guard or ContaminationGuardCheck()
@@ -2732,8 +2986,10 @@ def build_assurance_evidence_bundle(
     )
     if not contamination_report.clean:
         raise ContaminationDetectedError(
-            "F6/F2: contaminação adversarial detectada na submissão de avaliação "
-            f"({', '.join(contamination_report.reasons)}).",
+            _format_diagnostic_ptbr(
+                "contamination_submission_detected",
+                reasons=", ".join(contamination_report.reasons),
+            ),
             reason=contamination_report.reasons[0],
         )
     if not battery_verdict.budget_result.within_budget:
@@ -2757,7 +3013,7 @@ def build_assurance_evidence_bundle(
         and battery_verdict.measurement.digest() != f2_measurement.digest()
     ):
         raise TransitiveInvalidationError(
-            "F6/F0-I06: MeasurementRecord F2 diverge do recibo vinculado ao BatteryVerdict.",
+            _format_diagnostic_ptbr("hash_f2_measurement_mismatch"),
             reason="f2_measurement_digest_mismatch",
         )
 
@@ -2771,12 +3027,12 @@ def build_assurance_evidence_bundle(
     verify_frozen_baseline(frozen_baseline, manifest=manifest)
     if candidate_cycle.baseline.baseline_id != frozen_baseline.baseline_id:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: baseline do CandidateCycleResult F3 diverge do FrozenBaseline.",
+            _format_diagnostic_ptbr("hash_f3_baseline_mismatch"),
             reason="f3_baseline_id_mismatch",
         )
     if candidate_cycle.baseline.dependency_root_digest != f1_dependency_root_digest:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: dependency_root_digest do baseline F3 diverge do grafo F1.",
+            _format_diagnostic_ptbr("hash_f3_dependency_root_mismatch"),
             reason="f3_dependency_root_mismatch",
         )
     if (
@@ -2806,7 +3062,7 @@ def build_assurance_evidence_bundle(
             or effective_rollback.restored_artifact_digest != frozen_baseline.artifact_digest
         ):
             raise TransitiveInvalidationError(
-                "F6/F0-I06: recibo de rollback F3 diverge do baseline congelado.",
+                _format_diagnostic_ptbr("hash_f3_rollback_mismatch"),
                 reason="f3_rollback_baseline_mismatch",
             )
         rollback_digest = effective_rollback.receipt_digest
@@ -2838,7 +3094,7 @@ def build_assurance_evidence_bundle(
         )
     if f2_measurement.digest() not in trend_estimate.provenance_digests:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: AvcTrendEstimate F4 não referencia o MeasurementRecord F2 atual.",
+            _format_diagnostic_ptbr("hash_f4_provenance_disconnect"),
             reason="f4_f2_provenance_disconnect",
         )
 
@@ -2851,7 +3107,7 @@ def build_assurance_evidence_bundle(
     expected_ledger_digest = canonical_effect_ledger_schema_digest()
     if governance_summary.effect_ledger_schema_digest != expected_ledger_digest:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: effect_ledger_schema_digest F5 diverge do schema canônico.",
+            _format_diagnostic_ptbr("hash_f5_ledger_schema_mismatch"),
             reason="f5_effect_ledger_schema_mismatch",
         )
     reconciliation_pending = sum(
@@ -2887,7 +3143,7 @@ def build_assurance_evidence_bundle(
             or operational_envelope.dependency_root_digest != f1_dependency_root_digest
         ):
             raise TransitiveInvalidationError(
-                "F6/F0-I06: OperationalEnvelope F5 diverge do manifesto/grafo F1.",
+                _format_diagnostic_ptbr("hash_f5_envelope_f1_mismatch"),
                 reason="f5_envelope_f1_mismatch",
             )
         envelope_digest = operational_envelope.envelope_digest()
@@ -3265,7 +3521,7 @@ def assert_strict_external_evaluator_separation(
     """Garante separação estrita entre avaliador externo e toda cadeia produtora (`F0-I04`)."""
     if not isinstance(external_evaluator, ExternalEvaluatorIdentity):
         raise CircularSelfApprovalError(
-            "F6/F0-I04: ExternalEvaluatorIdentity válida é obrigatória.",
+            _format_diagnostic_ptbr("conflict_invalid_identity"),
             reason="invalid_external_evaluator_identity",
         )
     ext_actor = _normalize_id(external_evaluator.evaluator_id)
@@ -3275,22 +3531,31 @@ def assert_strict_external_evaluator_separation(
 
     if ext_actor in set(bundle.producer_actor_ids):
         raise CircularSelfApprovalError(
-            f"F6/F0-I04: autoaprovação circular bloqueada — evaluator_id '{external_evaluator.evaluator_id}' pertence à cadeia produtora.",
+            _format_diagnostic_ptbr(
+                "conflict_actor_id",
+                evaluator_id=external_evaluator.evaluator_id,
+            ),
             reason="circular_self_approval_actor_id",
         )
     if ext_cred in set(bundle.producer_credential_ids):
         raise CircularSelfApprovalError(
-            f"F6/F0-I04: autoaprovação circular bloqueada — credential_id '{external_evaluator.credential_id}' compartilhada com produtor.",
+            _format_diagnostic_ptbr(
+                "conflict_credential_id",
+                credential_id=external_evaluator.credential_id,
+            ),
             reason="circular_self_approval_credential_id",
         )
     if ext_proc in set(bundle.producer_process_ids):
         raise CircularSelfApprovalError(
-            f"F6/F0-I04: autoaprovação circular bloqueada — process_id '{external_evaluator.process_id}' compartilhado com produtor.",
+            _format_diagnostic_ptbr(
+                "conflict_process_id",
+                process_id=external_evaluator.process_id,
+            ),
             reason="circular_self_approval_process_id",
         )
     if ext_pub in set(bundle.producer_pubkeys):
         raise CircularSelfApprovalError(
-            "F6/F0-I04: autoaprovação circular bloqueada — chave Ed25519 compartilhada com runtime/avaliador interno.",
+            _format_diagnostic_ptbr("conflict_pubkey"),
             reason="circular_self_approval_pubkey",
         )
     if internal_key_registry is not None and (
@@ -3298,7 +3563,7 @@ def assert_strict_external_evaluator_separation(
         or ext_pub in internal_key_registry.trusted_pubkeys
     ):
         raise CircularSelfApprovalError(
-            "F6/F0-I04: TCB não isolado — chave externa presente no registro confiável interno.",
+            _format_diagnostic_ptbr("conflict_tcb_registry_overlap"),
             reason="tcb_key_registry_overlap",
         )
 
@@ -3418,7 +3683,7 @@ def verify_external_evaluator_attestation(
         )
     if attestation.bundle_digest != bundle.bundle_digest:
         raise TransitiveInvalidationError(
-            "F6/F0-I06: atestação externa referencia bundle_digest divergente.",
+            _format_diagnostic_ptbr("hash_attestation_bundle_mismatch"),
             reason="attestation_bundle_digest_mismatch",
         )
     if (
@@ -3426,7 +3691,7 @@ def verify_external_evaluator_attestation(
         or attestation.f1_dependency_root_digest != bundle.f1_dependency_root_digest
     ):
         raise TransitiveInvalidationError(
-            "F6/F0-I06: atestação externa referencia digests F1 divergentes.",
+            _format_diagnostic_ptbr("hash_attestation_f1_mismatch"),
             reason="attestation_f1_digest_mismatch",
         )
 
@@ -3570,7 +3835,7 @@ def compare_bundle_against_replications(
                     field_name="replication_mode",
                     expected_value=ReplicationMode.BLIND.value,
                     observed_value=rep.replication_mode.value,
-                    detail="Protocolo F6 exige replicação cega independente (mode=blind).",
+                    detail=_format_diagnostic_ptbr("replication_non_blind"),
                 )
             )
 
@@ -3585,7 +3850,7 @@ def compare_bundle_against_replications(
                     field_name="bundle_digest",
                     expected_value=bundle.bundle_digest,
                     observed_value=rep.replicated_bundle_digest,
-                    detail="Digest do pacote reproduzido diverge do AssuranceEvidenceBundle.",
+                    detail=_format_diagnostic_ptbr("replication_bundle_digest_mismatch"),
                 )
             )
 
@@ -3600,7 +3865,7 @@ def compare_bundle_against_replications(
                     field_name="f1_artifact_digest",
                     expected_value=bundle.f1_artifact_digest,
                     observed_value=rep.replicated_artifact_digest,
-                    detail="Digest de artefato F1 diverge na replicação externa.",
+                    detail=_format_diagnostic_ptbr("replication_artifact_digest_mismatch"),
                 )
             )
 
@@ -3615,7 +3880,7 @@ def compare_bundle_against_replications(
                     field_name="f1_dependency_root_digest",
                     expected_value=bundle.f1_dependency_root_digest,
                     observed_value=rep.replicated_dependency_root_digest,
-                    detail="Raiz do grafo de dependências F1 diverge na replicação externa.",
+                    detail=_format_diagnostic_ptbr("replication_dependency_root_mismatch"),
                 )
             )
 
@@ -3630,7 +3895,7 @@ def compare_bundle_against_replications(
                     field_name="replicated_verdict",
                     expected_value=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
                     observed_value=rep.replicated_verdict.value,
-                    detail="Replicação cega externa retornou FAILED.",
+                    detail=_format_diagnostic_ptbr("replication_verdict_failed"),
                 )
             )
         elif rep.replicated_verdict in (
@@ -3638,6 +3903,10 @@ def compare_bundle_against_replications(
             AssuranceGateStatus.NOT_DEMONSTRATED,
         ):
             rep_has_blocking_divergence = True
+            verdict_label = ASSURANCE_GATE_STATUS_LABELS_PTBR.get(
+                rep.replicated_verdict,
+                rep.replicated_verdict.value,
+            )
             divergences.append(
                 DivergenceEntry(
                     replication_id=rep.replication_id,
@@ -3647,7 +3916,10 @@ def compare_bundle_against_replications(
                     field_name="replicated_verdict",
                     expected_value=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
                     observed_value=rep.replicated_verdict.value,
-                    detail=f"Replicação cega externa retornou '{rep.replicated_verdict.value}'.",
+                    detail=_format_diagnostic_ptbr(
+                        "replication_verdict_conflict",
+                        verdict_label=verdict_label,
+                    ),
                 )
             )
 
@@ -3662,7 +3934,7 @@ def compare_bundle_against_replications(
                     field_name="criteria_satisfied",
                     expected_value="true",
                     observed_value="false",
-                    detail="Replicador externo declarou critérios pré-registrados não satisfeitos.",
+                    detail=_format_diagnostic_ptbr("replication_criteria_not_satisfied"),
                 )
             )
 
@@ -3681,7 +3953,10 @@ def compare_bundle_against_replications(
                         field_name=metric_name,
                         expected_value=f"{expected_val:.6f}",
                         observed_value="<ausente>",
-                        detail=f"Métrica obrigatória '{metric_name}' ausente na replicação cega.",
+                        detail=_format_diagnostic_ptbr(
+                            "replication_missing_metric",
+                            metric_name=metric_name,
+                        ),
                     )
                 )
                 continue
@@ -3703,9 +3978,13 @@ def compare_bundle_against_replications(
                         field_name=metric_name,
                         expected_value=f"{expected_val:.6f}",
                         observed_value=f"{observed_val:.6f}",
-                        detail=(
-                            f"Divergência em '{metric_name}': |{observed_val:.6f} - {expected_val:.6f}| "
-                            f"= {delta:.6f} > tolerância {criteria.max_metric_divergence:.6f}."
+                        detail=_format_diagnostic_ptbr(
+                            "replication_metric_divergence",
+                            metric_name=metric_name,
+                            observed_val=observed_val,
+                            expected_val=expected_val,
+                            delta=delta,
+                            tolerance=criteria.max_metric_divergence,
                         ),
                     )
                 )
