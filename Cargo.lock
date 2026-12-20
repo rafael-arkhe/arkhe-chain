@@ -2716,6 +2716,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",
+ "arkhe-lease-distributor",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-onchain-client",

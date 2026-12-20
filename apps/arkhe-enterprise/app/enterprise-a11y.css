@@ -38,3 +38,123 @@
   margin-top: 10px;
   margin-bottom: 0;
 }
+
+/* Stepper acessível para etapas concluídas (WCAG 2.2 SC 2.4.7 / 2.5.8) */
+.ent-step-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ent-step-button > span {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ent-step-button:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.ent-step-button:focus-visible {
+  outline: 2px solid var(--arkhe-primary);
+  outline-offset: 2px;
+}
+
+.ent-step-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* Controles de anexo com resumo e remoção individual (etapa 5) */
+.ent-upload-field {
+  margin: 14px 0;
+}
+
+.ent-upload-field > label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--arkhe-on-surface);
+}
+
+.ent-upload-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ent-upload-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--arkhe-input-border);
+  border-radius: 6px;
+  background: var(--arkhe-surface-low);
+  font-size: 13px;
+}
+
+.ent-upload-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ent-upload-meta strong {
+  color: var(--arkhe-on-surface);
+  overflow-wrap: anywhere;
+}
+
+.ent-upload-meta span {
+  color: var(--arkhe-on-surface-variant);
+  font-size: 12px;
+}
+
+.ent-upload-remove {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--arkhe-input-border);
+  border-radius: 6px;
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ent-upload-remove:hover:not(:disabled) {
+  border-color: var(--arkhe-primary);
+  color: var(--arkhe-primary);
+}
+
+.ent-upload-remove:focus-visible {
+  outline: 2px solid var(--arkhe-primary);
+  outline-offset: 2px;
+}
+
+.ent-upload-remove:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
