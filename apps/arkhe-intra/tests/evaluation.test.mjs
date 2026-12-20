@@ -1494,3 +1494,111 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     /episode-budget-exceeded/,
   );
 });
+
+test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
+  const {
+    CanonicalHarnessSpec,
+    CANONICAL_HARNESS_TOOLS,
+    computeHarnessDigest,
+    validateCanonicalHarnessSpec,
+    loadEvaluationSuite,
+    makeTasks,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+
+  // Contrato único canônico: hash do prompt único, lista fechada de ferramentas e forbidSuiteOverrides=true
+  assert.match(CanonicalHarnessSpec.promptDigest,/^[0-9a-f]{64}$/);
+  assert.deepEqual(CanonicalHarnessSpec.allowedTools,CANONICAL_HARNESS_TOOLS);
+  assert.equal(CanonicalHarnessSpec.forbidSuiteOverrides,true);
+  assert.equal(CanonicalHarnessSpec.harnessDigest,computeHarnessDigest(CanonicalHarnessSpec));
+
+  // Carregamento canônico vincula harnessDigest ao manifesto da rodada
+  const loaded=loadEvaluationSuite({
+    retentionSeed:'retention-canonical',
+    cycleSeed:'cycle-canonical',
+    cases:2,
+    roundId:'round-canonical-1',
+    harness:CanonicalHarnessSpec,
+    splitHarnesses:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec},
+      ood:{...CanonicalHarnessSpec},
+    },
+  });
+  assert.equal(loaded.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+  assert.equal(loaded.manifest.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+  assert.equal(loaded.manifest.roundId,'round-canonical-1');
+  assert.match(loaded.manifest.manifestDigest,/^[0-9a-f]{64}$/);
+  assert.equal(loaded.tasks.length,24);
+
+  // Overview expõe contrato e digest canônicos
+  const overview=evaluationOverview({role:'owner'});
+  assert.deepEqual(overview.canonicalHarnessSpec,CanonicalHarnessSpec);
+  assert.equal(overview.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+
+  // Rejeição determinística de suitePromptOverrides (top-level e aninhado)
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    suitePromptOverrides:{ood:'Use dica extra para OOD'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(suitePromptOverrides\)/);
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    suitePromptOverrides:{generalization:'override'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(suitePromptOverrides\)/);
+
+  // Rejeição determinística de benchmarkScaffolding (top-level, aninhado e via makeTasks)
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    benchmarkScaffolding:{planning:{extraHint:true}},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(benchmarkScaffolding\)/);
+  assert.throws(()=>makeTasks('r','c',2,{
+    ...CanonicalHarnessSpec,
+    benchmarkScaffolding:{ood:'solver-custom'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(benchmarkScaffolding\)/);
+
+  // Rejeição determinística de perSuiteSystemPrompt
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    perSuiteSystemPrompt:{tools:'Sempre leia todas as chaves'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(perSuiteSystemPrompt\)/);
+
+  // Rejeição determinística de forbidSuiteOverrides != true e ferramentas fora da lista fechada
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    forbidSuiteOverrides:false,
+  }),/forbidSuiteOverrides deve ser estritamente true/);
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    allowedTools:['read','calculate','benchmark_cheat_tool'],
+  }),/ferramenta fora da lista fechada canônica/);
+
+  // Rejeição determinística de variação de harness entre splits dev/held_out/ood
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    harness:CanonicalHarnessSpec,
+    splitHarnesses:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec},
+      ood:{...CanonicalHarnessSpec,promptDigest:'a'.repeat(64)},
+    },
+  }),/variação de harness detectada entre splits \(ood\)/);
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    harness:CanonicalHarnessSpec,
+    harnessBySplit:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec,allowedTools:['read']},
+      ood:{...CanonicalHarnessSpec},
+    },
+  }),/variação de harness detectada entre splits \(held_out\)/);
+});
