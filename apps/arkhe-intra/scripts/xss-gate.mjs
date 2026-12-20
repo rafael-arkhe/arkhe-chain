@@ -221,6 +221,16 @@ function run() {
     violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file: 'next.config.mjs', match: 'same nonce shared between script-src and style-src' });
   }
 
+  // v0.5.1 truthful runtime-surface checks (never fabricate true without code evidence)
+  const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
+  const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
+  const rootLayoutDynamic = /await\s+headers\s*\(\)|export\s+const\s+dynamic\s*=\s*['"]force-dynamic['"]/.test(layoutSrc);
+  const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(enforceCsp);
+  const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(nextConfig);
+  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(nextConfig);
+  const hasReportingEndpoints = /Reporting-Endpoints/i.test(nextConfig);
+  const hasReportSample = /'report-sample'/i.test(enforceCsp);
+
   const verdict = violations.some(v => v.gate === 'G1')
     ? 'FAIL_CONTEXT'
     : violations.some(v => v.gate === 'G2')
@@ -240,20 +250,26 @@ function run() {
   const yaml = [
     'xss_audit:',
     `  commit: "${gitCommit()}"`,
-    '  gate_version: "0.5"',
+    '  gate_version: "0.5.1"',
     '  gate_mode: "ratchet"',
     '  framework:',
     `    nextjs_version: "${nextVer}"`,
     `    cve_2026_44581_clear: ${nextOk}`,
+    `    root_layout_dynamic: ${rootLayoutDynamic}`,
+    `    style_src_unsafe_inline: ${styleSrcUnsafeInline} # accepted Next.js state, not debt`,
     `  files_scanned: ${srcFiles.length}`,
     `  sinks_mapped: ${sinksMapped}`,
     `  sinks_unknown: ${sinksUnknown}`,
     '  trust_types:',
     `    enforced_header: ${hasTrustedTypesEnforced}`,
     `    report_only: ${hasTrustedTypesReportOnly}`,
-    '    isolated_worlds_without_tt: 0',
+    '  isolated_worlds:',
+    '    mechanism_present: false # requires live iframe Playwright probe',
+    '    without_tt: 0',
     '  sanitizer:',
     `    engine: "${sanitizer}"`,
+    '    dtd_pre_strip: false # not applicable until sanitizer installed',
+    '    reparse_same_document: false',
     '  csp:',
     `    header_present_in_next_config: ${hasCsp}`,
     `    policies_count: ${policiesCount}`,
@@ -265,6 +281,10 @@ function run() {
     `    form_action_restricted: ${hasFormActionSelf}`,
     `    base_uri_restricted: ${hasBaseUri}`,
     `    unsafe_inline_with_nonce: ${hasUnsafeInlineWithNonce}`,
+    `    cache_control_no_store: ${hasCacheControlNoStore}`,
+    `    vary_cookie_or_auth: ${hasVaryCookieOrAuth}`,
+    `    reporting_endpoints: ${hasReportingEndpoints}`,
+    `    report_sample: ${hasReportSample}`,
     `    regex_csp_rewrites: ${regexCspHits}`,
     '  counts:',
     `    event_attr_injection: ${eventAttrHits}`,
