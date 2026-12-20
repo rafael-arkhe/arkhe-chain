@@ -153,6 +153,7 @@ _FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
         "executor_context_payload",
         "metrics",
         "parameters",
+        "thresholds",
     }
 )
 
