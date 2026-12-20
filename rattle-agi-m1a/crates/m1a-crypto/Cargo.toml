@@ -1,0 +1,9 @@
+[package]
+name = "m1a-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface de pré-imagens SHA-256 com separação de domínio e perfil ACJP (Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }

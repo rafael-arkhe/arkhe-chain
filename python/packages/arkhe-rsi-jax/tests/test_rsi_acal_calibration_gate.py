@@ -296,13 +296,13 @@ def test_rsi_core_records_deterministic_windowed_calibration_summary_and_aborts_
             tau_status="DERIVADO",
         )
 
+    protocol_open = rsi_core.RsiPreregProtocol.create(steps=6, lr=0.02)
     hist1 = rsi_core.run_training_loop(
         state,
         k_train,
         loss_fn=v33._loss,
+        prereg_protocol=protocol_open,
         loss_extra_args=("sharp", 0.0),
-        steps=6,
-        lr=0.02,
         mode="sharp",
         n_samples=8,
         eval_key=k_eval,
@@ -313,9 +313,8 @@ def test_rsi_core_records_deterministic_windowed_calibration_summary_and_aborts_
         state,
         k_train,
         loss_fn=v33._loss,
+        prereg_protocol=protocol_open,
         loss_extra_args=("sharp", 0.0),
-        steps=6,
-        lr=0.02,
         mode="sharp",
         n_samples=8,
         eval_key=k_eval,
@@ -324,6 +323,7 @@ def test_rsi_core_records_deterministic_windowed_calibration_summary_and_aborts_
     )
 
     assert hist1["aborted"] is False
+    assert hist1["prereg_protocol_digest"] == protocol_open.protocol_digest
     assert len(hist1["acal_calibration"]) == 3
     assert [w["step"] for w in hist1["acal_calibration"]] == [1, 3, 5]
     assert hist1["acal_calibration"] == hist2["acal_calibration"]
@@ -341,22 +341,27 @@ def test_rsi_core_records_deterministic_windowed_calibration_summary_and_aborts_
     }
 
     # Com teto estrito de regressão de ECE (40 bps), o loop deve abortar fail-closed
+    protocol_strict = rsi_core.RsiPreregProtocol.create(
+        steps=6,
+        lr=0.02,
+        max_ece_regression_bps=40,
+    )
     hist_aborted = rsi_core.run_training_loop(
         state,
         k_train,
         loss_fn=v33._loss,
+        prereg_protocol=protocol_strict,
         loss_extra_args=("sharp", 0.0),
-        steps=6,
-        lr=0.02,
         mode="sharp",
         n_samples=8,
         eval_key=k_eval,
         calibration_evaluator=_window_evaluator,
         calibration_window=2,
-        max_ece_regression_bps=40,
     )
     assert hist_aborted["aborted"] is True
     assert hist_aborted["abort_reason"] == "acal_ece_regression_exceeded"
+    assert hist_aborted["prereg_protocol_digest"] == protocol_strict.protocol_digest
+    assert hist_aborted["abort_details"]["rule"] == "ece_regression_exceeded"
     assert len(hist_aborted["acal_calibration"]) == 2
 
 
