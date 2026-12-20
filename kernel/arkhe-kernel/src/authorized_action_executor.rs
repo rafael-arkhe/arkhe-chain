@@ -3836,6 +3836,124 @@ impl<
         query_uncertain_from_sqlite(conn)
     }
 
+    /// Bloqueia de forma fail-closed qualquer tentativa de rollback em memória após a barreira
+    /// pré-execução (`Prepare`/`Uncertain`) para comandos físicos de atuadores (`AAE-3`).
+    ///
+    /// Nunca remove `nonce` da tabela concorrente de nonces (`nonce_shards`) nem apaga o registro
+    /// `Uncertain` do journal durável/SQLite, roteando obrigatoriamente para
+    /// [`IrreversibleRecoveryOutcome::SafeStopRequired`].
+    pub fn attempt_in_memory_rollback(
+        &self,
+        nonce: Digest32,
+        reason: &str,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para rollback".into());
+        };
+        if entry.state == NonceRecordState::ReconciledSafeStop {
+            return Err(
+                "ação irreversível já reconciliada em parada segura física; rollback em memória proibido"
+                    .into(),
+            );
+        }
+        if entry.reversibility.requires_safe_stop_on_rollback() {
+            let trimmed = reason.trim();
+            let detail = if trimmed.is_empty() {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {}: parada segura física obrigatória",
+                    entry.reversibility
+                )
+            } else {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {} ({trimmed}): parada segura física obrigatória",
+                    entry.reversibility
+                )
+            };
+            return Ok(IrreversibleRecoveryOutcome::SafeStopRequired {
+                nonce: entry.nonce,
+                proposal_hash: entry.proposal_hash,
+                reversibility: entry.reversibility,
+                reason: detail,
+            });
+        }
+        Err(format!(
+            "rollback em memória bloqueado fail-closed no executor físico para efeito {}",
+            entry.reversibility
+        ))
+    }
+
+    /// Reconcilia explicitamente uma ação física em estado `Uncertain` por meio da rota de
+    /// parada segura física (`AAE-3`).
+    ///
+    /// Ordem fail-closed:
+    /// 1. Valida que o nonce está em estado `Uncertain` com efeito que exige parada segura;
+    /// 2. Engaja o kill switch global de forma persistente e monotônica via `AuthenticatedOperator`;
+    /// 3. Persiste `NonceRecordState::ReconciledSafeStop` com `fdatasync` no journal durável e
+    ///    projeta no SQLite, preservando permanentemente o bloqueio contra replay do `nonce`.
+    pub fn reconcile_physical_safe_stop(
+        &self,
+        nonce: Digest32,
+        operator: &AuthenticatedOperator,
+        reason: &str,
+        now_ns: i64,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err("motivo é obrigatório para reconciliar parada segura física".into());
+        }
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para reconciliação".into());
+        };
+        if entry.state != NonceRecordState::Uncertain {
+            return Err(format!(
+                "reconciliação de parada segura exige estado UNCERTAIN; estado atual: {}",
+                entry.state.as_str()
+            ));
+        }
+        if !entry.reversibility.requires_safe_stop_on_rollback() {
+            return Err(format!(
+                "reconciliação de parada segura física não aplicável a efeito {}",
+                entry.reversibility
+            ));
+        }
+
+        // Engaja o kill switch global ANTES de encerrar o estado Uncertain no journal.
+        self.engage_kill_switch(operator, trimmed, now_ns)?;
+
+        self.journal.mark_reconciled_safe_stop(&entry)?;
+        let mut reconciled_entry = entry;
+        reconciled_entry.state = NonceRecordState::ReconciledSafeStop;
+
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            "lock de SQLite envenenado ao projetar reconciliação de parada segura".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err(
+                "handle SQLite desconectado ao projetar reconciliação de parada segura".to_owned(),
+            );
+        };
+        project_entries_into_sqlite(conn, &[reconciled_entry])?;
+
+        Ok(IrreversibleRecoveryOutcome::ReconciledPhysicalStop {
+            nonce: entry.nonce,
+            proposal_hash: entry.proposal_hash,
+            reversibility: entry.reversibility,
+            reconciled_by: operator.as_str().to_owned(),
+            reconciled_at_ns: now_ns,
+            reason: trimmed.to_owned(),
+        })
+    }
+
     /// Executa verificação ativa do watchdog sobre `journal`, `nonce_db`, kill switch,
     /// `safety_plane` e `authorization_store`.
     pub fn verify_health(&self) -> Result<(), (BlockedCode, String)> {
@@ -4716,9 +4834,45 @@ mod contract_tests {
         let replayed = reopened.replay_entries().unwrap();
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].state, NonceRecordState::Completed);
+        assert_eq!(replayed[0].reversibility, EffectReversibility::Irreversible);
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_journal_entry_decodes_legacy_zero_reversibility_as_irreversible_and_rejects_invalid() {
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x11; 32]),
+            proposal_hash: Digest32([0x22; 32]),
+            state_hash: Digest32([0x33; 32]),
+            context_id: Digest32([0x44; 32]),
+            consumed_at_ns: 99_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+        let mut legacy_buf = encode_journal_entry(0, &entry);
+        legacy_buf[7] = 0;
+        let legacy_crc = crc32c(&legacy_buf[0..156]);
+        legacy_buf[156..160].copy_from_slice(&legacy_crc.to_le_bytes());
+        let decoded_legacy = decode_journal_entry(0, &legacy_buf).expect(
+            "entrada legada v1 com byte[7]=0 deve decodificar fail-closed como Irreversible",
+        );
+        assert_eq!(
+            decoded_legacy.reversibility,
+            EffectReversibility::Irreversible
+        );
+
+        let mut invalid_buf = encode_journal_entry(0, &entry);
+        invalid_buf[7] = 0xFE;
+        let invalid_crc = crc32c(&invalid_buf[0..156]);
+        invalid_buf[156..160].copy_from_slice(&invalid_crc.to_le_bytes());
+        let err = decode_journal_entry(0, &invalid_buf)
+            .expect_err("byte[7] fora do domínio conhecido deve falhar fechado");
+        assert!(
+            err.contains("reversibilidade inválida"),
+            "mensagem de erro inesperada: {err}"
+        );
     }
 }
 
