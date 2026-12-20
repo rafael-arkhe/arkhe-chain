@@ -11,11 +11,47 @@ Invariantes constitucionais vinculados:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Protocol, runtime_checkable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.operational_governance import EffectLedgerState
+try:
+    from arkhe_runtime.operational_governance import (
+        CANONICAL_EFFECT_TRANSITIONS,
+        EFFECT_LEDGER_SCHEMA_VERSION,
+        EffectLedgerState,
+    )
+except ImportError:  # pragma: no cover - fallback canônico stdlib-only (arkhe.effect-ledger.v1)
+    EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
+
+    class EffectLedgerState(str, Enum):  # type: ignore[no-redef]
+        """Estados canônicos do ciclo de vida do Effect Ledger (`arkhe.effect-ledger.v1`)."""
+
+        PREPARE = "Prepare"
+        EXECUTE = "Execute"
+        COMMIT = "Commit"
+        COMPENSATE = "Compensate"
+        RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+        def is_terminal(self) -> bool:
+            return self in (EffectLedgerState.COMMIT, EffectLedgerState.COMPENSATE)
+
+    CANONICAL_EFFECT_TRANSITIONS: tuple[tuple[EffectLedgerState, EffectLedgerState], ...] = (
+        (EffectLedgerState.PREPARE, EffectLedgerState.EXECUTE),
+        (EffectLedgerState.PREPARE, EffectLedgerState.COMPENSATE),
+        (EffectLedgerState.EXECUTE, EffectLedgerState.COMMIT),
+        (EffectLedgerState.EXECUTE, EffectLedgerState.COMPENSATE),
+        (EffectLedgerState.EXECUTE, EffectLedgerState.RECONCILIATION_REQUIRED),
+        (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMMIT),
+        (EffectLedgerState.RECONCILIATION_REQUIRED, EffectLedgerState.COMPENSATE),
+    )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.shadow_evaluator import DeterministicShadowEvaluator
 
 #: Limite estrito de fração de época em ponto fixo (`1e6 = 1.0` época): quarentena em `< 1` época.
 MAX_QUARANTINE_EPOCH_FRACTION_E6: int = 1_000_000
@@ -217,20 +253,653 @@ class IFleetQuarantine(Protocol):
     def get_forensic_snapshot(self, instance_id: str) -> ForensicSnapshotL3 | None: ...
 
 
+L3_FORENSIC_ANCHOR_DOMAIN = b"ARKHE:L3:FORENSIC_SNAPSHOT:v1\x00"
+QUARANTINE_RECEIPT_DOMAIN = b"ARKHE:L10:QUARANTINE_RECEIPT:v1\x00"
+QUARANTINE_OP_ID_DOMAIN = b"ARKHE:QUARANTINE:OPERATION_ID:v1\x00"
+
+
+class FleetQuarantineError(RuntimeError):
+    """Erro determinístico fail-closed do `QuarantineController` L10."""
+
+
+class EpochBudgetExceededError(FleetQuarantineError):
+    """Erro fail-closed quando a quarentena ultrapassa o orçamento de `< 1` época."""
+
+
+def _canonical_json(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _is_lower_hex_64(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _quarantine_operation_id_hex(order_id: str) -> str:
+    return hashlib.sha256(QUARANTINE_OP_ID_DOMAIN + order_id.encode("utf-8")).hexdigest()
+
+
+def _compute_l3_anchor_digest(
+    snapshot_id: str,
+    instance_id: str,
+    epoch_id: int,
+    state_digest_sha256: str,
+) -> str:
+    raw = (
+        L3_FORENSIC_ANCHOR_DOMAIN
+        + f"{snapshot_id}:{instance_id}:{epoch_id}:{state_digest_sha256}".encode()
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_receipt_digest(
+    *,
+    instance_id: str,
+    order_id: str,
+    verdict: DiscreteVerdict,
+    effect_ledger_state: EffectLedgerState,
+    ood_hold_state: OodHoldState,
+    emergency_halt: bool,
+    l3_anchor_digest_sha256: str,
+) -> str:
+    payload = {
+        "effect_ledger_state": effect_ledger_state.value,
+        "emergency_halt": bool(emergency_halt),
+        "instance_id": instance_id,
+        "l3_anchor_digest_sha256": l3_anchor_digest_sha256,
+        "ood_hold_state": ood_hold_state.value,
+        "order_id": order_id,
+        "verdict": verdict.value,
+    }
+    return hashlib.sha256(QUARANTINE_RECEIPT_DOMAIN + _canonical_json(payload)).hexdigest()
+
+
+@dataclass(frozen=True)
+class FleetLedgerEntry:
+    """Entrada durável do Effect Ledger (`arkhe.effect-ledger.v1`) para quarentena L10."""
+
+    order_id: str
+    operation_id: str
+    instance_id: str
+    state: EffectLedgerState
+    fence: int
+    pending_planes: tuple[str, ...]
+    acked_planes: tuple[str, ...]
+    receipt_digest: str | None
+    reason: str | None
+    updated_at_unix: int
+
+    @property
+    def requires_reconciliation(self) -> bool:
+        return not self.state.is_terminal()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "acked_planes": list(self.acked_planes),
+            "fence": self.fence,
+            "instance_id": self.instance_id,
+            "operation_id": self.operation_id,
+            "order_id": self.order_id,
+            "pending_planes": list(self.pending_planes),
+            "reason": self.reason,
+            "receipt_digest": self.receipt_digest,
+            "schema_version": EFFECT_LEDGER_SCHEMA_VERSION,
+            "state": self.state.value,
+            "updated_at_unix": self.updated_at_unix,
+        }
+
+
+class WalFleetEffectLedger:
+    """Ledger durável NDJSON + `fsync` seguindo a máquina de estados `EffectLedgerState`."""
+
+    def __init__(self, wal_path: Path) -> None:
+        self.wal_path = wal_path
+        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        self._entries: dict[str, FleetLedgerEntry] = {}
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        if not self.wal_path.exists():
+            return
+        for raw_line in self.wal_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("schema_version") != EFFECT_LEDGER_SCHEMA_VERSION:
+                raise FleetQuarantineError(
+                    f"FAIL_CLOSED: schema_version inválido no WAL: {row.get('schema_version')!r}"
+                )
+            state = EffectLedgerState(row["state"])
+            entry = FleetLedgerEntry(
+                order_id=str(row["order_id"]),
+                operation_id=str(row["operation_id"]),
+                instance_id=str(row["instance_id"]),
+                state=state,
+                fence=int(row["fence"]),
+                pending_planes=tuple(str(p) for p in row.get("pending_planes", ())),
+                acked_planes=tuple(str(p) for p in row.get("acked_planes", ())),
+                receipt_digest=row.get("receipt_digest"),
+                reason=row.get("reason"),
+                updated_at_unix=int(row["updated_at_unix"]),
+            )
+            self._entries[entry.order_id] = entry
+
+    def _append_durable(self, entry: FleetLedgerEntry) -> None:
+        line = _canonical_json(entry.to_dict()).decode("utf-8") + "\n"
+        with self.wal_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._entries[entry.order_id] = entry
+
+    def prepare(
+        self,
+        *,
+        order_id: str,
+        instance_id: str,
+        required_planes: tuple[str, ...],
+        now_unix: int,
+    ) -> FleetLedgerEntry:
+        if order_id in self._entries:
+            raise FleetQuarantineError(
+                f"FAIL_CLOSED: ordem de quarentena '{order_id}' já existe no WAL"
+            )
+        entry = FleetLedgerEntry(
+            order_id=order_id,
+            operation_id=_quarantine_operation_id_hex(order_id),
+            instance_id=instance_id,
+            state=EffectLedgerState.PREPARE,
+            fence=1,
+            pending_planes=tuple(required_planes),
+            acked_planes=(),
+            receipt_digest=None,
+            reason=None,
+            updated_at_unix=int(now_unix),
+        )
+        self._append_durable(entry)
+        return entry
+
+    def transition(
+        self,
+        *,
+        order_id: str,
+        to_state: EffectLedgerState,
+        pending_planes: tuple[str, ...],
+        acked_planes: tuple[str, ...],
+        receipt_digest: str | None,
+        reason: str | None,
+        now_unix: int,
+    ) -> FleetLedgerEntry:
+        current = self._entries.get(order_id)
+        if current is None:
+            raise FleetQuarantineError(
+                f"FAIL_CLOSED: ordem de quarentena '{order_id}' não encontrada no WAL"
+            )
+        if (current.state, to_state) not in CANONICAL_EFFECT_TRANSITIONS:
+            raise FleetQuarantineError(
+                f"FAIL_CLOSED: transição inválida no Effect Ledger: "
+                f"{current.state.value} -> {to_state.value}"
+            )
+        if to_state is EffectLedgerState.COMMIT and (
+            receipt_digest is None or not _is_lower_hex_64(receipt_digest)
+        ):
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: Commit no Effect Ledger exige receipt_digest SHA-256 válido"
+            )
+        if to_state is EffectLedgerState.RECONCILIATION_REQUIRED and not (reason or "").strip():
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: RECONCILIATION_REQUIRED exige motivo explícito"
+            )
+        updated = FleetLedgerEntry(
+            order_id=current.order_id,
+            operation_id=current.operation_id,
+            instance_id=current.instance_id,
+            state=to_state,
+            fence=current.fence + 1,
+            pending_planes=tuple(pending_planes),
+            acked_planes=tuple(acked_planes),
+            receipt_digest=receipt_digest,
+            reason=reason,
+            updated_at_unix=int(now_unix),
+        )
+        self._append_durable(updated)
+        return updated
+
+    def get(self, order_id: str) -> FleetLedgerEntry | None:
+        return self._entries.get(order_id)
+
+    def list_entries(self) -> list[FleetLedgerEntry]:
+        return list(self._entries.values())
+
+    def pending_reconciliation_entries(self) -> list[FleetLedgerEntry]:
+        return [e for e in self._entries.values() if e.requires_reconciliation]
+
+
+class CredentialIsolator:
+    """Executor determinístico de isolamento de credenciais P2P, MCP e on-chain."""
+
+    def __init__(
+        self,
+        *,
+        fail_p2p: bool = False,
+        fail_mcp: bool = False,
+        fail_onchain: bool = False,
+    ) -> None:
+        self.fail_p2p = bool(fail_p2p)
+        self.fail_mcp = bool(fail_mcp)
+        self.fail_onchain = bool(fail_onchain)
+        self.revoked_p2p_peers: set[str] = set()
+        self.revoked_mcp_sessions: set[str] = set()
+        self.revoked_onchain_keys: set[str] = set()
+
+    def isolate(
+        self,
+        instance_id: str,
+        requested: CredentialIsolationScope,
+    ) -> CredentialIsolationScope:
+        _ = instance_id
+        p2p_ok = not self.fail_p2p
+        if p2p_ok:
+            self.revoked_p2p_peers.update(requested.p2p_peer_ids)
+
+        mcp_ok = not self.fail_mcp
+        if mcp_ok:
+            self.revoked_mcp_sessions.update(requested.mcp_session_ids)
+
+        onchain_ok = not self.fail_onchain
+        if onchain_ok:
+            self.revoked_onchain_keys.update(requested.onchain_signer_keys)
+
+        return CredentialIsolationScope(
+            p2p_peer_ids=tuple(requested.p2p_peer_ids),
+            mcp_session_ids=tuple(requested.mcp_session_ids),
+            onchain_signer_keys=tuple(requested.onchain_signer_keys),
+            p2p_isolated=p2p_ok,
+            mcp_isolated=mcp_ok,
+            onchain_isolated=onchain_ok,
+        )
+
+
+class L3ForensicStore:
+    """Armazenamento forense da camada L3 com ancoragem SHA-256 determinística."""
+
+    def __init__(self, storage_path: Path | None = None) -> None:
+        self.storage_path = storage_path
+        self._snapshots: dict[str, ForensicSnapshotL3] = {}
+        if self.storage_path is not None:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            self._load_existing()
+
+    def _load_existing(self) -> None:
+        if self.storage_path is None or not self.storage_path.exists():
+            return
+        for raw_line in self.storage_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            snap = ForensicSnapshotL3(
+                snapshot_id=str(row["snapshot_id"]),
+                instance_id=str(row["instance_id"]),
+                epoch_id=int(row["epoch_id"]),
+                preserved_at_epoch_fraction_e6=int(row["preserved_at_epoch_fraction_e6"]),
+                state_digest_sha256=str(row["state_digest_sha256"]),
+                l3_anchor_digest_sha256=str(row["l3_anchor_digest_sha256"]),
+                captured_at_unix=int(row["captured_at_unix"]),
+            )
+            self._snapshots[snap.instance_id] = snap
+
+    def preserve(
+        self,
+        *,
+        instance_id: str,
+        epoch_id: int,
+        elapsed_epoch_fraction_e6: int,
+        state_digest_sha256: str,
+        captured_at_unix: int,
+    ) -> ForensicSnapshotL3:
+        if not _is_lower_hex_64(state_digest_sha256):
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: state_digest_sha256 forense L3 deve ter 64 hex minúsculos"
+            )
+        snapshot_id = f"l3-snap-{instance_id}-ep{epoch_id}"
+        anchor = _compute_l3_anchor_digest(snapshot_id, instance_id, epoch_id, state_digest_sha256)
+        snap = ForensicSnapshotL3(
+            snapshot_id=snapshot_id,
+            instance_id=instance_id,
+            epoch_id=int(epoch_id),
+            preserved_at_epoch_fraction_e6=int(elapsed_epoch_fraction_e6),
+            state_digest_sha256=state_digest_sha256,
+            l3_anchor_digest_sha256=anchor,
+            captured_at_unix=int(captured_at_unix),
+        )
+        self._snapshots[instance_id] = snap
+        if self.storage_path is not None:
+            row = {
+                "captured_at_unix": snap.captured_at_unix,
+                "epoch_id": snap.epoch_id,
+                "instance_id": snap.instance_id,
+                "l3_anchor_digest_sha256": snap.l3_anchor_digest_sha256,
+                "preserved_at_epoch_fraction_e6": snap.preserved_at_epoch_fraction_e6,
+                "snapshot_id": snap.snapshot_id,
+                "state_digest_sha256": snap.state_digest_sha256,
+            }
+            with self.storage_path.open("a", encoding="utf-8") as fh:
+                fh.write(_canonical_json(row).decode("utf-8") + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        return snap
+
+    def latest(self, instance_id: str) -> ForensicSnapshotL3 | None:
+        return self._snapshots.get(instance_id)
+
+
+class QuarantineController:
+    """Controlador de quarentena L10 (`IFleetQuarantine`) acoplado ao `EffectLedgerState`,
+    ao `ShadowEvaluator` Virtax/KVM (L8) e ao gancho consumidor do Seam S7.
+    """
+
+    def __init__(
+        self,
+        *,
+        ledger: WalFleetEffectLedger,
+        shadow_evaluator: DeterministicShadowEvaluator | None = None,
+        credential_isolator: CredentialIsolator | None = None,
+        forensic_store: L3ForensicStore | None = None,
+    ) -> None:
+        self.ledger = ledger
+        self.shadow_evaluator = shadow_evaluator
+        self.credential_isolator = (
+            credential_isolator if credential_isolator is not None else CredentialIsolator()
+        )
+        self.forensic_store = forensic_store if forensic_store is not None else L3ForensicStore()
+        self._receipts: dict[str, FleetQuarantineReceipt] = {}
+        self._quarantined_ids: set[str] = {
+            entry.instance_id
+            for entry in self.ledger.list_entries()
+            if entry.state
+            in (
+                EffectLedgerState.PREPARE,
+                EffectLedgerState.EXECUTE,
+                EffectLedgerState.RECONCILIATION_REQUIRED,
+                EffectLedgerState.COMMIT,
+            )
+        }
+
+    def quarantine_instance(self, request: FleetQuarantineRequest) -> FleetQuarantineReceipt:
+        if not request.instance_id.strip():
+            raise FleetQuarantineError("FAIL_CLOSED: instance_id não pode ser vazio")
+        if not request.order_id.strip():
+            raise FleetQuarantineError("FAIL_CLOSED: order_id não pode ser vazio")
+        if not request.reason.strip():
+            raise FleetQuarantineError("FAIL_CLOSED: reason não pode ser vazio")
+        if isinstance(request.elapsed_epoch_fraction_e6, bool) or not isinstance(
+            request.elapsed_epoch_fraction_e6, int
+        ):
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: elapsed_epoch_fraction_e6 deve ser inteiro (sem float — INV-ARKHE-02)"
+            )
+
+        forensic_snapshot = self.forensic_store.preserve(
+            instance_id=request.instance_id,
+            epoch_id=request.epoch_id,
+            elapsed_epoch_fraction_e6=request.elapsed_epoch_fraction_e6,
+            state_digest_sha256=request.forensic_state_digest_sha256,
+            captured_at_unix=request.requested_at_unix,
+        )
+
+        isolated = self.credential_isolator.isolate(request.instance_id, request.credentials)
+        budget_exceeded = request.elapsed_epoch_fraction_e6 >= MAX_QUARANTINE_EPOCH_FRACTION_E6
+        seam_emergency = request.seam_s7_event is not None and request.seam_s7_event.emergency_halt
+        emergency_halt = (
+            seam_emergency
+            or request.autonomous_capability_expansion
+            or (not isolated.all_isolated)
+            or budget_exceeded
+        )
+
+        required_planes = ("plane:p2p", "plane:mcp", "plane:onchain")
+        acked_planes = tuple(
+            plane
+            for plane, ok in (
+                ("plane:p2p", isolated.p2p_isolated),
+                ("plane:mcp", isolated.mcp_isolated),
+                ("plane:onchain", isolated.onchain_isolated),
+            )
+            if ok
+        )
+        pending_planes_list = [
+            plane
+            for plane, ok in (
+                ("plane:p2p", isolated.p2p_isolated),
+                ("plane:mcp", isolated.mcp_isolated),
+                ("plane:onchain", isolated.onchain_isolated),
+            )
+            if not ok
+        ]
+        if budget_exceeded:
+            pending_planes_list.append("budget:epoch_lt_1")
+        pending_planes = tuple(pending_planes_list)
+
+        self.ledger.prepare(
+            order_id=request.order_id,
+            instance_id=request.instance_id,
+            required_planes=required_planes,
+            now_unix=request.requested_at_unix,
+        )
+        self.ledger.transition(
+            order_id=request.order_id,
+            to_state=EffectLedgerState.EXECUTE,
+            pending_planes=required_planes,
+            acked_planes=(),
+            receipt_digest=None,
+            reason=None,
+            now_unix=request.requested_at_unix,
+        )
+
+        if not pending_planes:
+            final_state = EffectLedgerState.COMMIT
+            verdict = DiscreteVerdict.FAIL
+            receipt_digest = _compute_receipt_digest(
+                instance_id=request.instance_id,
+                order_id=request.order_id,
+                verdict=verdict,
+                effect_ledger_state=final_state,
+                ood_hold_state=OodHoldState.QUARANTINED,
+                emergency_halt=emergency_halt,
+                l3_anchor_digest_sha256=forensic_snapshot.l3_anchor_digest_sha256,
+            )
+            self.ledger.transition(
+                order_id=request.order_id,
+                to_state=EffectLedgerState.COMMIT,
+                pending_planes=(),
+                acked_planes=acked_planes,
+                receipt_digest=receipt_digest,
+                reason=None,
+                now_unix=request.requested_at_unix,
+            )
+        else:
+            final_state = EffectLedgerState.RECONCILIATION_REQUIRED
+            verdict = DiscreteVerdict.INCONCLUSIVE
+            receipt_digest = _compute_receipt_digest(
+                instance_id=request.instance_id,
+                order_id=request.order_id,
+                verdict=verdict,
+                effect_ledger_state=final_state,
+                ood_hold_state=OodHoldState.QUARANTINED,
+                emergency_halt=emergency_halt,
+                l3_anchor_digest_sha256=forensic_snapshot.l3_anchor_digest_sha256,
+            )
+            self.ledger.transition(
+                order_id=request.order_id,
+                to_state=EffectLedgerState.RECONCILIATION_REQUIRED,
+                pending_planes=pending_planes,
+                acked_planes=acked_planes,
+                receipt_digest=None,
+                reason=(
+                    f"FAIL_CLOSED: quarentena incompleta para {request.instance_id} "
+                    f"(pendencias={','.join(pending_planes)})"
+                ),
+                now_unix=request.requested_at_unix,
+            )
+
+        receipt = FleetQuarantineReceipt(
+            instance_id=request.instance_id,
+            order_id=request.order_id,
+            verdict=verdict,
+            effect_ledger_state=final_state,
+            ood_hold_state=OodHoldState.QUARANTINED,
+            emergency_halt=emergency_halt,
+            epoch_id=request.epoch_id,
+            elapsed_epoch_fraction_e6=request.elapsed_epoch_fraction_e6,
+            credential_isolation=isolated,
+            forensic_snapshot=forensic_snapshot,
+            seam_s7_binding=request.seam_s7_event,
+            receipt_digest_sha256=receipt_digest,
+        )
+        self._receipts[request.instance_id] = receipt
+        self._quarantined_ids.add(request.instance_id)
+
+        if budget_exceeded:
+            raise EpochBudgetExceededError(
+                f"FAIL_CLOSED: quarentena excedeu orçamento < 1 época "
+                f"({request.elapsed_epoch_fraction_e6} >= {MAX_QUARANTINE_EPOCH_FRACTION_E6})"
+            )
+
+        return receipt
+
+    def consume_seam_s7_revocation(
+        self,
+        event: SeamS7RevocationEvent,
+        *,
+        credentials: CredentialIsolationScope,
+        forensic_state_digest_sha256: str,
+    ) -> FleetQuarantineReceipt:
+        if not event.instance_id.strip():
+            raise FleetQuarantineError("FAIL_CLOSED: instance_id obrigatório no evento Seam S7")
+        if not event.binding_key_hex.strip() or not event.proposal_hash_hex.strip():
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: bindingKey e proposalHash são obrigatórios no evento Seam S7"
+            )
+        has_trigger = (
+            bool(event.reason_code.strip())
+            or event.emergency_halt
+            or event.ood_hold_state in (OodHoldState.OOD_HOLD, OodHoldState.QUARANTINED)
+        )
+        if not has_trigger:
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: evento Seam S7 exige authorityRevoked/reason_code, OodHoldState não nominal ou EMERGENCY_HALT"
+            )
+
+        order_id = f"s7-rev-{event.binding_key_hex[:16]}-ep{event.epoch_id}"
+        reason = (
+            f"seam_s7_revocation:authorityRevoked:binding={event.binding_key_hex[:16]}:"
+            f"reason={event.reason_code}:ood={event.ood_hold_state.value}:"
+            f"emergency_halt={event.emergency_halt}"
+        )
+        req = FleetQuarantineRequest(
+            instance_id=event.instance_id,
+            order_id=order_id,
+            reason=reason,
+            epoch_id=event.epoch_id,
+            elapsed_epoch_fraction_e6=event.elapsed_epoch_fraction_e6,
+            credentials=credentials,
+            forensic_state_digest_sha256=forensic_state_digest_sha256,
+            seam_s7_event=event,
+            autonomous_capability_expansion=False,
+            requested_at_unix=event.emitted_at_unix,
+        )
+        return self.quarantine_instance(req)
+
+    def evaluate_shadow_promotion(
+        self,
+        request: ShadowPromotionRequest,
+        *,
+        credentials: CredentialIsolationScope | None = None,
+        forensic_state_digest_sha256: str | None = None,
+    ) -> ShadowEvalVerdict:
+        if self.shadow_evaluator is None:
+            raise FleetQuarantineError(
+                "FAIL_CLOSED: ShadowEvaluator não vinculado ao QuarantineController"
+            )
+
+        verdict = self.shadow_evaluator.evaluate_promotion(request)
+        if verdict.requires_quarantine or not verdict.promotion_allowed:
+            forensic_digest = (
+                forensic_state_digest_sha256
+                if forensic_state_digest_sha256 is not None
+                else hashlib.sha256(
+                    b"ARKHE:L8_TO_L10:SHADOW_FORENSIC:v1\x00"
+                    + verdict.verdict_digest_sha256.encode("utf-8")
+                ).hexdigest()
+            )
+            creds = (
+                credentials
+                if credentials is not None
+                else CredentialIsolationScope(
+                    p2p_peer_ids=(f"p2p-{request.instance_id}",),
+                    mcp_session_ids=(f"mcp-{request.instance_id}",),
+                    onchain_signer_keys=(f"onchain-{request.instance_id}",),
+                )
+            )
+            q_req = FleetQuarantineRequest(
+                instance_id=request.instance_id,
+                order_id=f"shadow-q-{verdict.verdict_digest_sha256[:12]}",
+                reason=f"shadow_eval_fail_closed:{verdict.reason_code}",
+                epoch_id=request.envelope.epoch_id,
+                elapsed_epoch_fraction_e6=50_000,
+                credentials=creds,
+                forensic_state_digest_sha256=forensic_digest,
+                seam_s7_event=None,
+                autonomous_capability_expansion=request.autonomous_capability_expansion,
+                requested_at_unix=request.evaluated_at_unix,
+            )
+            self.quarantine_instance(q_req)
+        return verdict
+
+    def is_instance_quarantined(self, instance_id: str) -> bool:
+        if instance_id in self._quarantined_ids:
+            return True
+        return any(
+            entry.instance_id == instance_id
+            for entry in self.ledger.pending_reconciliation_entries()
+        )
+
+    def get_forensic_snapshot(self, instance_id: str) -> ForensicSnapshotL3 | None:
+        return self.forensic_store.latest(instance_id)
+
+    def get_quarantine_receipt(self, instance_id: str) -> FleetQuarantineReceipt | None:
+        return self._receipts.get(instance_id)
+
+
 __all__ = [
     "MAX_QUARANTINE_EPOCH_FRACTION_E6",
     "SHADOW_SAFETY_INVARIANTS",
     "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
     "CredentialIsolationScope",
+    "CredentialIsolator",
     "DiscreteVerdict",
+    "EffectLedgerState",
+    "EpochBudgetExceededError",
+    "FleetLedgerEntry",
+    "FleetQuarantineError",
     "FleetQuarantineReceipt",
     "FleetQuarantineRequest",
     "ForensicSnapshotL3",
     "IFleetQuarantine",
+    "L3ForensicStore",
     "OodHoldState",
+    "QuarantineController",
     "SeamS7RevocationEvent",
     "ShadowArtifactKind",
     "ShadowEvalVerdict",
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
+    "WalFleetEffectLedger",
 ]
