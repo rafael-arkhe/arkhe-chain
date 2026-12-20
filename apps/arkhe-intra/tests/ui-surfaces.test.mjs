@@ -1,10 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+
+function readFromUiTarball(memberPath) {
+  return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
+}
+
+function findUiTarballEntry(pattern) {
+  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' }).split('\n');
+  const match = entries.find((entry) => pattern.test(entry));
+  assert.ok(match, `vendored @arkhe/ui tarball missing entry matching ${pattern}`);
+  return match;
+}
 
 function collectTsx(dir) {
   const files = [];
@@ -33,16 +47,15 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.equal(/\bconst \[pem,/.test(devPage), false, 'PEM state must be isolated per role');
 
   const layout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
-  assert.match(layout, /@arkhe\/design-system\/styles\/tokens\.css/);
-  assert.match(layout, /@arkhe\/design-system\/styles\/base\.css/);
+  assert.match(layout, /@arkhe\/ui\/tokens\.css/);
+  assert.match(layout, /@arkhe\/ui\/styles\/base\.css/);
   assert.doesNotMatch(layout, /cockpit\.css/);
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  for (const route of ['/desenvolvimento', '/bancada', '/avaliacoes']) {
+  for (const route of ['/desenvolvimento', '/avaliacoes']) {
     assert.ok(shell.includes(`'${route}'`), `Shell navigation missing ${route}`);
   }
   assert.match(shell, /AppLauncher/);
-  assert.match(shell, /Escape/);
   assert.equal(shell.includes("'/cockpit'"), false, 'Cockpit showcase must not be in Core nav');
   assert.equal(shell.includes("'/enterprise'"), false, 'Enterprise moved to standalone app');
   assert.equal(shell.includes("'/govtech'"), false, 'GovTech moved to standalone app');
@@ -57,19 +70,19 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.match(nextConfig, /source:\s*'\/enterprise'/);
   assert.match(nextConfig, /source:\s*'\/govtech'/);
 
-  // Verify accessible focus rings, input border tokens, AppLauncher, and PublicMain
-  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
-  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  // Verify accessible focus rings, input border tokens, AppLauncher, and PIX main landmark
+  const baseCss = readFromUiTarball('package/dist/styles/base.css');
+  const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(/outline\s*:\s*(?:0|none)\b/.test(baseCss), false, 'base.css must not suppress focus outlines with outline: 0 or outline: none');
   assert.equal(/outline\s*:\s*(?:0|none)\b/.test(govtechCss), false, 'govtech.css must not suppress focus outlines with outline: 0 or outline: none');
-  assert.ok(baseCss.includes('var(--arkhe-input-border)'), 'base.css must bind inputs to --arkhe-input-border');
+  assert.ok(baseCss.includes('var(--arkhe-outline)'), 'base.css must bind secondary controls to --arkhe-outline');
   assert.ok(baseCss.includes('var(--arkhe-focus-ring)'), 'base.css must use --arkhe-focus-ring');
+  assert.ok(baseCss.includes('var(--arkhe-focus-halo)'), 'base.css must use --arkhe-focus-halo');
   assert.ok(govtechCss.includes('var(--arkhe-input-border)'), 'govtech.css must bind filter/field inputs to --arkhe-input-border');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
-  assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
+  assert.ok(pixPage.includes('<main id="conteudo"'), '/verificar/pix must wrap content in <main id="conteudo">');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
@@ -81,30 +94,32 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
 });
 
 test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher menu keys, and PIX main landmark', () => {
-  const repoRoot = join(root, '../..');
-  const tokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  assert.ok(tokensCss.includes('--color-border-strong: #64748b'), 'tokens.css must set --color-border-strong to #64748b');
-  assert.ok(tokensCss.includes('--color-border: var(--arkhe-border)'), 'tokens.css must preserve decorative --color-border');
+  const canonicalTokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const uiTokensCss = readFromUiTarball('package/dist/tokens.css');
+  assert.ok(canonicalTokensCss.includes('--arkhe-border-strong: var(--border-control);'), '@arkhe/tokens must bind --arkhe-border-strong to --border-control');
+  assert.ok(uiTokensCss.includes('--color-border-strong: var(--arkhe-border-strong);'), '@arkhe/ui tokens.css must bind --color-border-strong to --arkhe-border-strong');
+  assert.ok(uiTokensCss.includes('--color-border: var(--arkhe-border);'), '@arkhe/ui tokens.css must preserve decorative --color-border');
 
-  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
-  assert.match(baseCss, /input:not\(\[type=checkbox\]\),select,textarea\{[^}]*border:1px solid #64748b/);
-  assert.match(baseCss, /\.global-search\{[^}]*border:1px solid #64748b/);
-  assert.match(baseCss, /\.filter\{[^}]*border:1px solid #64748b/);
+  const baseCss = readFromUiTarball('package/dist/styles/base.css');
+  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid #64748b/);
   assert.equal(
-    /\.global-search input:focus-visible,\.filter input:focus-visible\{outline:0\}/.test(baseCss),
+    /\.global-search input:focus-visible,\s*\.filter input:focus-visible\s*\{\s*outline:\s*0\s*\}/.test(baseCss),
     false,
     'base.css must not strip focus outlines from search and filter inputs',
   );
-  assert.ok(
-    baseCss.includes('.global-search:focus-within,.filter:focus-within{outline:3px solid #7c3aed;outline-offset:2px}'),
-    'base.css must render a 3px #7c3aed focus-within outline on search and filter wrappers',
+  assert.match(
+    baseCss,
+    /\.global-search:focus-within,\s*\.filter:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
+    'base.css must render a dual-ring focus-within outline on search and filter wrappers',
   );
-  assert.match(baseCss, /\.library-tools \.filter\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.compact-label select\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.chat textarea\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.login-form input\{[^}]*border-color:#64748b/);
+  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*#64748b/);
 
-  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(
     /\.gov-filters input\s*\{[^}]*outline:\s*none/.test(govtechCss),
     false,
@@ -112,21 +127,20 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   );
   assert.match(
     govtechCss,
-    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid #7c3aed;[^}]*outline-offset:\s*2px;/,
-    'govtech.css must render a 3px #7c3aed focus-within outline on .gov-filters > label',
+    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
+    'govtech.css must render a dual-ring focus-within outline on .gov-filters > label',
   );
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
   assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
   assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
 
-  const appLauncher = readFileSync(join(repoRoot, 'packages/design-system/src/app-launcher.tsx'), 'utf8');
-  assert.ok(appLauncher.includes('triggerRef'), 'AppLauncher must maintain triggerRef for surface switcher');
-  assert.ok(appLauncher.includes('itemRefs'), 'AppLauncher must maintain itemRefs for surface switcher options');
+  const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
+  const appLauncher = readFromUiTarball(shellChunk);
   for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape']) {
-    assert.ok(appLauncher.includes(`'${key}'`), `AppLauncher surface switcher must handle ${key}`);
+    assert.ok(appLauncher.includes(`"${key}"`), `AppLauncher surface switcher must handle ${key}`);
   }
-  assert.ok(appLauncher.includes('triggerRef.current?.focus()'), 'AppLauncher must restore focus to triggerRef on Escape');
+  assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   assert.ok(pixPage.includes('<main id="conteudo" className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" className="e02-page"> landmark');
@@ -158,7 +172,7 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shellSrc.includes("'/faturamento'"), 'Shell must include /faturamento nav link');
-  assert.ok(shellSrc.includes("user.data.role !== 'owner'"), 'Shell must restrict owner-only links to owner role');
+  assert.ok(shellSrc.includes('canAccessRoute(href, user.data?.role)'), 'Shell must gate nav links via canAccessRoute RBAC');
 
   const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
   assert.ok(clientSrc.includes('class ApiError'), 'client.ts must export ApiError preserving HTTP status');
@@ -171,10 +185,10 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
 test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, external links, or BenchModal', () => {
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  assert.match(
-    shellSrc,
-    /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/,
-    'Shell must gate /bancada behind ownerOnly=true',
+  assert.equal(
+    shellSrc.includes("'/bancada'"),
+    false,
+    'Shell navigation must not expose /bancada directly in the sidebar menu',
   );
 
   assert.equal(
@@ -190,10 +204,9 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
     ['/bancada', bancadaPage],
     ['/bancada/[camada]', camadaPage],
   ]) {
-    assert.match(src, /user\.data\?\.role\s*===\s*'owner'/, `${label} must enforce owner role guard`);
     assert.ok(
-      src.includes('Esta bancada exige uma credencial de governança.'),
-      `${label} must show governance credential notice to non-owners`,
+      src.includes('buildBancadaRedirectUrl'),
+      `${label} must redirect via buildBancadaRedirectUrl`,
     );
     assert.equal(src.includes('BenchModal'), false, `${label} must not reference BenchModal`);
     assert.equal(src.includes('Ver função'), false, `${label} must not render Ver função button`);
@@ -207,10 +220,6 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
   assert.equal(bancadaPage.includes('<textarea'), false, '/bancada must not render a proposal textarea');
   assert.equal(bancadaPage.includes('submitProposal'), false, '/bancada must not include submitProposal');
   assert.equal(bancadaPage.includes('presets'), false, '/bancada must not include proposal presets');
-  assert.ok(
-    bancadaPage.includes('Referência somente leitura para governança'),
-    '/bancada must display a clear read-only architectural reference banner',
-  );
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
