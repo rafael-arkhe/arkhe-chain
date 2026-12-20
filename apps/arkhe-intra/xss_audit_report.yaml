@@ -9,7 +9,7 @@ xss_audit:
     react_version_tt_ok: true
     root_layout_dynamic: true
     style_src_unsafe_inline: true # accepted Next.js state, not debt
-  files_scanned: 112
+  files_scanned: 113
   sinks_mapped: 0
   sinks_unknown: 0
   trust_types:
@@ -43,8 +43,8 @@ xss_audit:
     unsafe_inline_with_nonce: false
     cache_control_no_store: false
     vary_cookie_or_auth: false
-    reporting_endpoints: false
-    report_sample: false
+    reporting_endpoints: true
+    report_sample: true
     regex_csp_rewrites: 0
   counts:
     event_attr_injection: 0
