@@ -518,11 +518,11 @@
       "tellScoreFormulaFields": ["weights", "computation", "total", "tell_score", "note"]
     },
     "slopBaseline": {
-      "commit": "0dfa6bef6aa6ba391ad18e18a085f0abdfe2dd50",
-      "timestamp": "2026-12-20T22:06:40Z",
+      "commit": "be763a629",
+      "timestamp": "2026-12-20T22:33:00Z",
       "counters": {
-        "hardcoded": 554,
-        "distinct_uncontracted_hex": 166,
+        "hardcoded": 552,
+        "distinct_uncontracted_hex": 165,
         "micro_text": 45,
         "off_scale_spacing": 176,
         "radius_scales_max": 3

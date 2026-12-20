@@ -336,19 +336,19 @@
 .billing-progress-base {
   height: 100%;
   background: #1d4ed8;
-  transition: width 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 
 .billing-progress-warn {
   height: 100%;
   background: #b45309;
-  transition: width 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 
 .billing-progress-over {
   height: 100%;
   background: #dc2626;
-  transition: width 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 
 .billing-forecast-strip {

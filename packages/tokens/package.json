@@ -53,7 +53,9 @@
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
     "check": "pnpm run build && pnpm run test",
-    "slop:gate": "node scripts/build.mjs --gate",
-    "pack:vendor": "node scripts/pack-vendor.mjs"
+    "pack:vendor": "node scripts/pack-vendor.mjs",
+    "slop:gate": "node scripts/slop-gate.mjs",
+    "slop:gate:build": "node scripts/build.mjs --gate",
+    "slop:audit": "node scripts/slop-gate.mjs --skip-build --report-only"
   }
 }

@@ -65,7 +65,10 @@ test('vendored @arkhe/ui tokens and stylesheets replace #f0f5ff with --arkhe-acc
 });
 
 test('vendored @arkhe/ui components expose valid AppLauncher group ARIA, persistent hidden TabPanel, and sr-only LayerStack lock label', () => {
-  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' }).split('\n');
+  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' })
+    .split(/\r?\n/)
+    .map((e) => e.trim())
+    .filter(Boolean);
   const shellChunk = entries.find((e) => /^package\/dist\/shell-[^/]+\.js$/.test(e));
   const primitivesChunk = entries.find((e) => /^package\/dist\/primitives-[^/]+\.js$/.test(e));
   assert.ok(shellChunk, 'vendored @arkhe/ui must include shell bundle');
