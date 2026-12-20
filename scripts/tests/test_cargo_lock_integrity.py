@@ -628,6 +628,51 @@ jobs:
             self.assertIn("cognition/arkhe-metacognition-py/Cargo.toml", joined)
             self.assertIn("kernel/arkhe-agi-lean-bridge", joined)
 
+    def test_extract_checkout_paths_contract(self):
+        workflow = """
+name: checkout-contract
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout literal path
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          path: .ext-tools
+      - uses: "actions/checkout@v4"
+        with:
+          path: ".quoted-tools/" # inline comment
+      - name: Checkout single-quoted path with sparse-checkout block
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            path: .fake-nested-in-sparse
+          path: '.single-quoted/' # trailing comment
+      - name: Checkout dynamic path ignored
+        uses: actions/checkout@v4
+        with:
+          path: ${{ inputs.checkout_dir }}
+      - name: Checkout root dot ignored
+        uses: actions/checkout@v4
+        with:
+          path: ./
+      - name: Non-checkout action path ignored
+        uses: actions/upload-artifact@v4
+        with:
+          path: .not-a-checkout
+""".lstrip().splitlines()
+
+        extracted = check_cargo_manifests._extract_checkout_paths(workflow)
+        self.assertEqual(
+            extracted,
+            {".ext-tools", ".quoted-tools", ".single-quoted"},
+        )
+
 
 class WorkflowManifestPathGuardTests(unittest.TestCase):
     def test_repository_workflows_have_valid_manifest_and_filter_paths(self):

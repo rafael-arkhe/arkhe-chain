@@ -274,6 +274,11 @@ _MANIFEST_PATH_RE = re.compile(
 _CHECK_MATCH_RE = re.compile(r"check_match\s+(['\"])(.*?)\1")
 _GLOB_META_RE = re.compile(r"[*?\[\{]")
 _REGEX_META_RE = re.compile(r"[*+?\[\]{}()\\]")
+_CHECKOUT_USES_RE = re.compile(r"^(\s*)(-\s+)?uses\s*:\s*(.+)$")
+_WITH_BLOCK_RE = re.compile(r"^(\s*)with\s*:\s*(?:#.*)?$")
+_WITH_PATH_RE = re.compile(r"^(\s*)path\s*:\s*(.+)$")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^\s*[^:#\s][^:]*:\s*[|>][+-]?\s*(?:#.*)?$")
+_BLOCK_SCALAR_INDICATORS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
 
 def _strip_yaml_scalar(raw: str) -> str:
@@ -290,6 +295,87 @@ def _strip_yaml_scalar(raw: str) -> str:
     if " #" in value:
         value = value.split(" #", 1)[0].strip()
     return value
+
+
+def _extract_checkout_paths(lines: list[str]) -> set[str]:
+    """Extract literal `with.path` directories from `uses: actions/checkout@*` steps.
+
+    Returns normalized relative directory paths without trailing slashes.
+    Dynamic expressions containing `$`, empty/comment-only values, `.` / `/`,
+    and `with.path` entries belonging to non-checkout actions are ignored.
+    """
+    checkout_paths: set[str] = set()
+    in_checkout_step = False
+    step_key_indent = -1
+    in_with_block = False
+    with_indent = -1
+    block_scalar_indent: int | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+
+        if block_scalar_indent is not None:
+            if indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        if in_with_block and indent <= with_indent:
+            in_with_block = False
+            with_indent = -1
+
+        if in_checkout_step and indent < step_key_indent:
+            in_checkout_step = False
+            step_key_indent = -1
+
+        uses_match = _CHECKOUT_USES_RE.match(line)
+        if uses_match:
+            action_ref = _strip_yaml_scalar(uses_match.group(3))
+            if action_ref.startswith("actions/checkout@"):
+                in_checkout_step = True
+                step_key_indent = len(uses_match.group(1)) + len(uses_match.group(2) or "")
+            else:
+                in_checkout_step = False
+                step_key_indent = -1
+            in_with_block = False
+            with_indent = -1
+            continue
+
+        if not in_checkout_step:
+            continue
+
+        if not in_with_block:
+            with_match = _WITH_BLOCK_RE.match(line)
+            if with_match and len(with_match.group(1)) == step_key_indent:
+                in_with_block = True
+                with_indent = step_key_indent
+            continue
+
+        if _YAML_BLOCK_SCALAR_RE.match(line):
+            block_scalar_indent = indent
+            continue
+
+        path_match = _WITH_PATH_RE.match(line)
+        if path_match:
+            raw_val = path_match.group(2).strip()
+            if not raw_val or raw_val.startswith("#"):
+                continue
+            path_val = _strip_yaml_scalar(raw_val)
+            if (
+                not path_val
+                or path_val.startswith("#")
+                or path_val in _BLOCK_SCALAR_INDICATORS
+                or "$" in path_val
+            ):
+                continue
+            normalized = path_val.removeprefix("./").rstrip("/")
+            if normalized and normalized != ".":
+                checkout_paths.add(normalized)
+
+    return checkout_paths
 
 
 def _extract_regex_path_candidates(pattern: str) -> list[str]:
