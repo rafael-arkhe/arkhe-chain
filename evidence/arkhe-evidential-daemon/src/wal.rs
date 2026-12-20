@@ -79,6 +79,7 @@ fn ensure_sqlite_or_empty(path: &Path) -> Result<(), EvidentialError> {
 
 /// Conexão SQLite exclusiva (sem `Mutex`) destinada à posse direta em thread/actor dedicada.
 pub(crate) struct SqliteWalConnection {
+    path: PathBuf,
     conn: Connection,
     entry_count: Arc<AtomicU64>,
     full_scan_count: Arc<AtomicU64>,
@@ -148,6 +149,7 @@ impl SqliteWalConnection {
         }
 
         let mut wal = Self {
+            path: path.to_path_buf(),
             conn,
             entry_count,
             full_scan_count,
@@ -347,6 +349,37 @@ impl SqliteWalConnection {
             record_hash,
             mmr_root,
         })
+    }
+
+    /// Sonda a acessibilidade do banco SQLite WAL em disco, confirma `PRAGMA journal_mode = WAL`
+    /// e consulta o topo atual da tabela `evidential_wal_entries`.
+    pub(crate) fn probe_health(&mut self) -> Result<WalTip, EvidentialError> {
+        let meta = std::fs::metadata(&self.path).map_err(|e| {
+            EvidentialError::Wal(format!(
+                "arquivo WAL SQLite inacessível em {}: {e}",
+                self.path.display()
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(EvidentialError::Wal(format!(
+                "arquivo WAL SQLite ausente ou vazio em {}",
+                self.path.display()
+            )));
+        }
+        ensure_sqlite_or_empty(&self.path)?;
+
+        let journal_mode: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar PRAGMA journal_mode: {e}"))
+            })?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(EvidentialError::Wal(format!(
+                "PRAGMA journal_mode fora do modo WAL (obtido '{journal_mode}')"
+            )));
+        }
+        self.wal_tip()
     }
 }
 
