@@ -29,6 +29,9 @@ pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 /// Machine-readable rejection code for non-finite actuator commands.
 pub const REJECTED_NON_FINITE_COMMAND: &str = "REJECTED_NON_FINITE_COMMAND";
 
+/// Código legível por máquina para índice de junta fora da faixa válida de 33 DOF (`0..33`).
+pub const REJECTED_INVALID_JOINT_INDEX: &str = "REJECTED_INVALID_JOINT_INDEX";
+
 /// Machine-readable rejection code when hardware E-stop overrides actuation (`CG-5`).
 pub const REJECTED_HARDWARE_ESTOP: &str = "REJECTED_HARDWARE_ESTOP";
 
@@ -188,6 +191,8 @@ pub enum HardwareEStopState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafetyCommand {
     Actuate {
+        /// Índice da junta alvo no barramento humanoide de 33 DOF (`0..DOF_COUNT`).
+        joint_index: u8,
         torque_nm: f64,
         velocity_radps: f64,
         position_rad: f64,
@@ -206,6 +211,7 @@ pub enum SafetyRejection {
     RejectedAuthorityViolation = 1,
     NonFiniteCommand = 2,
     HardwareEStopActive = 3,
+    InvalidJointIndex = 4,
 }
 
 /// Deterministic decision returned by the [`SafetyPlane`].
@@ -417,6 +423,7 @@ impl SafetyPlane {
                 SafetyDecision::HeartbeatAck { stage: self.stage }
             }
             SafetyCommand::Actuate {
+                joint_index,
                 torque_nm,
                 velocity_radps,
                 position_rad,
@@ -426,6 +433,12 @@ impl SafetyPlane {
                     return SafetyDecision::Rejected {
                         code: REJECTED_HARDWARE_ESTOP,
                         reason: SafetyRejection::HardwareEStopActive,
+                    };
+                }
+                if (joint_index as usize) >= DOF_COUNT {
+                    return SafetyDecision::Rejected {
+                        code: REJECTED_INVALID_JOINT_INDEX,
+                        reason: SafetyRejection::InvalidJointIndex,
                     };
                 }
                 if !torque_nm.is_finite()
@@ -1720,6 +1733,109 @@ impl SafetyLayer {
             });
         }
 
+        // Caminho rápido em passagem única sobre as 33 juntas: valida estágios 2..6 e
+        // empacota o buffer canônico do Estágio 7 simultaneamente em cache L1.
+        // Qualquer anomalia cai no caminho lento de 5 estágios para preservar a
+        // precedência exata de erros (Estágio 2 -> 3 -> 4 -> 5 -> 6).
+        if self.max_divergence_nm.is_finite() && self.max_divergence_nm >= 0.0 {
+            let mut all_valid = true;
+            let mut max_divergence_nm = 0.0_f64;
+            let mut max_observed_age_us = 0u64;
+            let mut payload = [0u8; 10 + DOF_COUNT * 36];
+            payload[0] = brake_state as u8;
+            payload[1] = estop_state as u8;
+            payload[2..10].copy_from_slice(&now_us.to_le_bytes());
+
+            for (idx, sample) in samples.iter().enumerate() {
+                let expected_primary = match sample.topology {
+                    ActuatorTopology::Qdd => TorqueChannelKind::MotorCurrent,
+                    ActuatorTopology::Sea => TorqueChannelKind::SpringDeflection,
+                };
+                let secondary_matches = match sample.topology {
+                    ActuatorTopology::Qdd => sample.secondary.kind.is_strain_gauge(),
+                    ActuatorTopology::Sea => {
+                        sample.secondary.kind == TorqueChannelKind::MotorCurrent
+                    }
+                };
+                if sample.joint_index as usize != idx
+                    || !sample.primary.valid
+                    || !sample.primary.torque_nm.is_finite()
+                    || sample.primary.kind != expected_primary
+                    || !sample.secondary.valid
+                    || !sample.secondary.torque_nm.is_finite()
+                    || sample.secondary.kind.is_encoder_only()
+                    || !secondary_matches
+                    || sample.secondary.kind == sample.primary.kind
+                {
+                    all_valid = false;
+                    break;
+                }
+                let divergence_nm = abs_f64(sample.primary.torque_nm - sample.secondary.torque_nm);
+                if !divergence_nm.is_finite() || divergence_nm > self.max_divergence_nm {
+                    all_valid = false;
+                    break;
+                }
+                if divergence_nm > max_divergence_nm {
+                    max_divergence_nm = divergence_nm;
+                }
+                let max_torque_nm = self.joint_limits[idx].max_torque_nm();
+                let primary_mag = abs_f64(sample.primary.torque_nm);
+                let secondary_mag = abs_f64(sample.secondary.torque_nm);
+                let measured_nm = if primary_mag >= secondary_mag {
+                    primary_mag
+                } else {
+                    secondary_mag
+                };
+                if !max_torque_nm.is_finite() || max_torque_nm <= 0.0 || measured_nm > max_torque_nm
+                {
+                    all_valid = false;
+                    break;
+                }
+                if sample.sampled_at_us > now_us {
+                    all_valid = false;
+                    break;
+                }
+                let age_us = now_us - sample.sampled_at_us;
+                if age_us > self.max_sample_age_us {
+                    all_valid = false;
+                    break;
+                }
+                if age_us > max_observed_age_us {
+                    max_observed_age_us = age_us;
+                }
+
+                let base = 10 + idx * 36;
+                payload[base] = sample.joint_index;
+                payload[base + 1] = sample.topology as u8;
+                payload[base + 2] = sample.primary.kind as u8;
+                payload[base + 3] = sample.secondary.kind as u8;
+                payload[base + 4..base + 12]
+                    .copy_from_slice(&sample.primary.torque_nm.to_bits().to_le_bytes());
+                payload[base + 12..base + 16]
+                    .copy_from_slice(&sample.primary.raw_adc_counts.to_le_bytes());
+                payload[base + 16..base + 24]
+                    .copy_from_slice(&sample.secondary.torque_nm.to_bits().to_le_bytes());
+                payload[base + 24..base + 28]
+                    .copy_from_slice(&sample.secondary.raw_adc_counts.to_le_bytes());
+                payload[base + 28..base + 36].copy_from_slice(&sample.sampled_at_us.to_le_bytes());
+            }
+
+            if all_valid {
+                let mut hasher = Sha256::new();
+                hasher.update(SAFETY_RECEIPT_DOMAIN);
+                hasher.update(payload);
+                let receipt_hash: [u8; 32] = hasher.finalize().into();
+                return Ok(DualChannelAdmitReceipt {
+                    decision: SafetyLayerDecision::Admit,
+                    receipt_hash,
+                    verified_joints: DOF_COUNT,
+                    max_divergence_nm,
+                    max_sample_age_us: max_observed_age_us,
+                    verified_at_us: now_us,
+                });
+            }
+        }
+
         // Estágio 2: canal primário por junta (QDD => MotorCurrent, SEA => SpringDeflection).
         for (idx, sample) in samples.iter().enumerate() {
             let expected_primary = match sample.topology {
@@ -1844,21 +1960,27 @@ impl SafetyLayer {
     ) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(SAFETY_RECEIPT_DOMAIN);
-        hasher.update([brake_state as u8, estop_state as u8]);
-        hasher.update(now_us.to_le_bytes());
-        for sample in samples.iter() {
-            hasher.update([
-                sample.joint_index,
-                sample.topology as u8,
-                sample.primary.kind as u8,
-                sample.secondary.kind as u8,
-            ]);
-            hasher.update(sample.primary.torque_nm.to_bits().to_le_bytes());
-            hasher.update(sample.primary.raw_adc_counts.to_le_bytes());
-            hasher.update(sample.secondary.torque_nm.to_bits().to_le_bytes());
-            hasher.update(sample.secondary.raw_adc_counts.to_le_bytes());
-            hasher.update(sample.sampled_at_us.to_le_bytes());
+        let mut payload = [0u8; 10 + DOF_COUNT * 36];
+        payload[0] = brake_state as u8;
+        payload[1] = estop_state as u8;
+        payload[2..10].copy_from_slice(&now_us.to_le_bytes());
+        for (idx, sample) in samples.iter().enumerate() {
+            let base = 10 + idx * 36;
+            payload[base] = sample.joint_index;
+            payload[base + 1] = sample.topology as u8;
+            payload[base + 2] = sample.primary.kind as u8;
+            payload[base + 3] = sample.secondary.kind as u8;
+            payload[base + 4..base + 12]
+                .copy_from_slice(&sample.primary.torque_nm.to_bits().to_le_bytes());
+            payload[base + 12..base + 16]
+                .copy_from_slice(&sample.primary.raw_adc_counts.to_le_bytes());
+            payload[base + 16..base + 24]
+                .copy_from_slice(&sample.secondary.torque_nm.to_bits().to_le_bytes());
+            payload[base + 24..base + 28]
+                .copy_from_slice(&sample.secondary.raw_adc_counts.to_le_bytes());
+            payload[base + 28..base + 36].copy_from_slice(&sample.sampled_at_us.to_le_bytes());
         }
+        hasher.update(payload);
         hasher.finalize().into()
     }
 }
@@ -2169,6 +2291,7 @@ mod tests {
         assert_eq!(
             plane.evaluate_command(
                 SafetyCommand::Actuate {
+                    joint_index: 0,
                     torque_nm: 10.0,
                     velocity_radps: 1.0,
                     position_rad: 0.0,
