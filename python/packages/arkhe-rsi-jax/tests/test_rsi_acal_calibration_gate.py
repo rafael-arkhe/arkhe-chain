@@ -188,6 +188,12 @@ def test_dream_rsi_real_ece_regression_returns_fail_closed_and_unified_acal_metr
         require_ablation=False,
         require_acal_calibration=True,
         trusted_pubkeys=[TEST_PUBKEY_HEX],
+        replication_manifest={
+            "initial_model_sha256": "a" * 64,
+            "harness_sha256": "b" * 64,
+            "seeds": [42],
+            "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+        },
     )
     assert len(summary["evidence_bundles"]) == 1
     assert (
@@ -419,6 +425,12 @@ def test_dream_rsi_aborts_fail_closed_on_acal_ipc_ece_regression_without_mock(tm
         require_ablation=False,
         require_acal_calibration=True,
         trusted_pubkeys=[TEST_PUBKEY_HEX],
+        replication_manifest={
+            "initial_model_sha256": "c" * 64,
+            "harness_sha256": "d" * 64,
+            "seeds": [42],
+            "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+        },
     )
     assert len(summary["evidence_bundles"]) == 1
     assert (

@@ -559,7 +559,7 @@ contract MetacognitiveGate is IAcalAblationAttestor {
         }
 
         decision = _commitApproval(proposal, transitionKey, verifiedDeltaNorm);
-        modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress);
+        modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress, decision.proofHash);
         return decision;
     }
 
@@ -614,7 +614,7 @@ contract MetacognitiveGate is IAcalAblationAttestor {
         );
 
         decision = _commitApproval(proposal, transitionKey, verifiedDeltaNorm);
-        modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress);
+        modelRegistry.registerModel(proposal.newModelId, proposal.newModelAddress, ablationDigest);
         modelVersionRegistry.registerAndPromote(modelName, modelVersion, proposal.newModelAddress);
         return decision;
     }

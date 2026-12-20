@@ -51,6 +51,8 @@ contract Governance {
     }
 
     struct BftQuorumPublicValues {
+        bytes32 workloadId;
+        uint64 abiVersion;
         uint256 chainId;
         address governanceContract;
         bytes32 validatorSetHash;
@@ -77,6 +79,9 @@ contract Governance {
         bytes32 envelopeHash;
     }
 
+    uint64 public constant ZKVM_JOURNAL_ABI_VERSION = 1;
+    bytes32 public constant BFT_QUORUM_WORKLOAD_ID =
+        0xe40a15c6aa57a75d361a5f755c7ea47832262e6475917c54497009e4797d29d5;
     uint256 public constant QUORUM_NUMERATOR = 2;
     uint256 public constant QUORUM_DENOMINATOR = 3;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
@@ -116,6 +121,8 @@ contract Governance {
     error TimelockNotElapsed();
     error InvalidChainId();
     error InvalidGovernanceContract();
+    error WorkloadIdMismatch();
+    error UnsupportedAbiVersion();
     error ValidatorSetHashMismatch();
     error StaleOrInvalidEpoch();
     error ProposalIdMismatch();
@@ -404,6 +411,8 @@ contract Governance {
 
         BftQuorumPublicValues memory pv = abi.decode(publicValues, (BftQuorumPublicValues));
 
+        if (pv.workloadId != BFT_QUORUM_WORKLOAD_ID) revert WorkloadIdMismatch();
+        if (pv.abiVersion != ZKVM_JOURNAL_ABI_VERSION) revert UnsupportedAbiVersion();
         if (pv.chainId != block.chainid) revert InvalidChainId();
         if (pv.governanceContract != address(this)) revert InvalidGovernanceContract();
         if (pv.validatorSetHash != validatorSetHash) revert ValidatorSetHashMismatch();

@@ -35,6 +35,7 @@ contract DeployLocal is Script {
     bytes32 public constant ACTION_WRITE_ALLOWED = keccak256("WRITE_LEDGER");
     bytes32 public constant ACTION_WRITE_DENIED = keccak256("WRITE_ADMIN_OVERRIDE");
     bytes32 public constant DEFAULT_CONSENT_SCOPE = keccak256("consent-lgpd-v1");
+    bytes32 public constant DEFAULT_PREREG_HASH = keccak256("agi-n1-stage0-local-prereg-v1");
 
     function run()
         external
@@ -52,8 +53,9 @@ contract DeployLocal is Script {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        bytes32 modelId =
-            modelRegistry.registerModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL);
+        bytes32 modelId = modelRegistry.registerModelVersion(
+            DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL, DEFAULT_PREREG_HASH
+        );
         modelRegistry.pinModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(
