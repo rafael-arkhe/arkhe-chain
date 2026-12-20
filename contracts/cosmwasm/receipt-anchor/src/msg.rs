@@ -3,7 +3,7 @@ use cosmwasm_std::{Addr, Binary};
 
 use crate::state::{
     AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, FunctionalEvidenceRef,
-    RateLimitConfig,
+    PreregCommitment, RateLimitConfig,
 };
 
 /// Entrada de configuração da ponte Axelar GMP na instanciação ou governança.
@@ -85,6 +85,14 @@ pub enum ExecuteMsg {
         payload: Binary,
     },
 
+    /// Registra um compromisso imutável pré-registrado de protocolo ACAL (`CommitPrereg`)
+    /// antes da ancoragem de qualquer recibo de avaliação/benchmark associado ao `prereg_id`.
+    CommitPrereg {
+        prereg_id: String,
+        protocol_hash: String,
+        seed_count: u32,
+    },
+
     /// Atualiza a allowlist de relayers autorizados (restrito ao `admin`).
     UpdateAllowedRelayers { allowed_relayers: Vec<String> },
 
@@ -129,6 +137,10 @@ pub enum QueryMsg {
     /// Retorna a declaração de confiança Axelar GMP configurada no contrato.
     #[returns(TrustDeclarationResponse)]
     GetTrustDeclaration {},
+
+    /// Retorna o compromisso imutável pré-registrado para o `prereg_id` informado, ou `None`.
+    #[returns(PreregCommitmentResponse)]
+    PreregCommitment { prereg_id: String },
 }
 
 /// Resposta da consulta `GetReceipt` e `GetReceiptBySequence`.
@@ -170,4 +182,10 @@ pub struct IssuerRateLimitResponse {
 #[cw_serde]
 pub struct TrustDeclarationResponse {
     pub trust_declaration: Option<AxelarTrustDeclaration>,
+}
+
+/// Resposta da consulta `PreregCommitment`.
+#[cw_serde]
+pub struct PreregCommitmentResponse {
+    pub commitment: Option<PreregCommitment>,
 }

@@ -2,17 +2,32 @@
 use super::*;
 use arkhe_bugbounty::review::*;
 struct Counted(Arc<AtomicUsize>);
-#[async_trait]
-impl LlmAnalyzer for Counted {
-    async fn analyze(
-        &self,
-        _: &ReportDetails,
-        _: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
+impl ModelProvider for Counted {
+    fn model_family(&self) -> &str {
+        "counted-test"
+    }
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(Digest32([3; 32]))
+    }
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        let mut w = worker();
-        w.confidence_bps = Some(10000);
-        Ok(w)
+        let result = parse_triage_model_request(request).map(|payload| {
+            let mut w = worker();
+            w.confidence_bps = Some(10000);
+            triage_proposal_from_record(
+                self.model_family(),
+                "1",
+                self.weight_pin(),
+                payload.params,
+                None,
+                true,
+                w,
+            )
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 fn reviewed() -> TriageExecutor<Client, Counted, Store, Log, ReviewProtectedPolicy<Policy>> {

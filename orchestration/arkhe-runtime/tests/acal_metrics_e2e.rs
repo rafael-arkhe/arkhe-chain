@@ -222,6 +222,7 @@ fn build_live_state(
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         calibration: None,
         cognition_orchestrator: None,
         #[cfg(feature = "cognition-full")]

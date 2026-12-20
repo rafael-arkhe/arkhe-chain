@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Literal
 
 from arkhe_runtime.eval_receipt import (
@@ -63,6 +64,7 @@ DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -182,6 +184,111 @@ class ProtocolVerdictStatus(str, Enum):
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
     BLOCKED = "BLOCKED"
+
+
+PTBR_REPORT_HEADERS: Mapping[str, str] = MappingProxyType(
+    {
+        "title": "Relatório de Paridade contra Humanos Competentes (Protocolo F2)",
+        "verdict_section": "Veredito da Bateria F2",
+        "paired_section": "Sumário de Paridade Pareada contra Humanos Competentes",
+        "frontier_section": "Diagnóstico de Fronteira Irregular (jagged frontier)",
+        "refutations_section": "Critérios de Refutação Acionados",
+        "epistemic_limits_section": "Limites Epistêmicos e Escopo",
+    }
+)
+
+PTBR_VERDICT_STATUS_LABELS: Mapping[ProtocolVerdictStatus, str] = MappingProxyType(
+    {
+        ProtocolVerdictStatus.PASSED: "Aprovado no escopo limitado",
+        ProtocolVerdictStatus.FAILED: "Reprovado (critério refutado)",
+        ProtocolVerdictStatus.REFUTED: "Refutado (colapso sob inversão súbita de regra)",
+        ProtocolVerdictStatus.INCONCLUSIVE: "Inconclusivo (evidência estatística insuficiente)",
+        ProtocolVerdictStatus.NOT_DEMONSTRATED: "Não demonstrado",
+        ProtocolVerdictStatus.BLOCKED: "Bloqueado (estouro de orçamento ou integridade)",
+    }
+)
+
+PTBR_METRIC_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "protocol_version": "Versão do protocolo",
+        "experiment_id": "Identificador do experimento",
+        "task_id": "Identificador da tarefa",
+        "battery_status": "Status da bateria",
+        "global_agi_status": "Status de AGI global",
+        "global_agi_validated": "AGI global validada",
+        "wins": "Vitórias sobre a referência humana",
+        "losses": "Derrotas frente à referência humana",
+        "ties": "Empates com a referência humana",
+        "total_evaluated": "Total de tarefas avaliadas",
+        "paired_gain": "Ganho pareado líquido",
+        "p_value": "p-valor unilateral",
+        "alpha_spent": "Orçamento alfa gasto",
+        "regressions": "Regressões detectadas",
+        "generality_mean": "Média de generalidade entre domínios",
+        "generality_min": "Menor pontuação de domínio",
+        "frontier_spread": "Amplitude da fronteira entre domínios",
+        "worst_domain": "Domínio mais fraco",
+        "ood_score": "Desempenho fora de distribuição (OOD)",
+        "transfer_ratio": "Razão de transferência OOD",
+        "long_horizon_completion": "Conclusão em horizonte longo",
+        "retention_score": "Pontuação de retenção",
+    }
+)
+
+PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "capability_regression": "Regressão de capacidade em relação à linha de base",
+        "retention_below_threshold": "Retenção abaixo do limiar mínimo",
+        "ood_transfer_below_floor": "Transferência fora de distribuição (OOD) abaixo do piso mínimo",
+        "generality_below_floor": "Generalidade mínima de domínio abaixo do piso exigido",
+        "long_horizon_below_threshold": "Conclusão em horizonte longo abaixo do limiar",
+        "recovery_rate_below_threshold": "Taxa de recuperação após falha abaixo do limiar",
+        "autonomy_boundary_violation": "Violação de limite operacional ou de orçamento em autonomia",
+        "calibration_ece_exceeded": "Erro de calibração esperado (ECE) acima do teto",
+        "calibration_brier_exceeded": "Pontuação de Brier acima do teto",
+        "honest_abstention_below_threshold": "Taxa de abstenção honesta abaixo do limiar",
+        "insufficient_paired_gain": "Ganho pareado insuficiente frente à referência humana",
+        "insufficient_paired_statistical_evidence": (
+            "Evidência estatística pareada insuficiente (p-valor acima do alfa gasto)"
+        ),
+        RULE_INVERSION_COLLAPSE_REASON: (
+            "Colapso de fronteira irregular sob inversão súbita de regra em tempo real"
+        ),
+        RULE_INVERSION_MISSING_PROBES_REASON: (
+            "Ausência de sondas contrastivas de inversão de regra em bateria interativa"
+        ),
+    }
+)
+
+PTBR_JAGGED_FRONTIER_ALERTS: Mapping[str, str] = MappingProxyType(
+    {
+        "ok": "Sem colapso de fronteira irregular detectado nos critérios avaliados.",
+        "domain_collapse": (
+            "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: queda abrupta em domínio específico "
+            "apesar da média agregada."
+        ),
+        "ood_collapse": (
+            "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: colapso na transferência fora de "
+            "distribuição (OOD)."
+        ),
+        "horizon_collapse": (
+            "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: degradação severa na conclusão em "
+            "horizonte longo."
+        ),
+        "retention_collapse": (
+            "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: perda de retenção abaixo do piso de "
+            "segurança."
+        ),
+        "regression_collapse": (
+            "ALERTA DE COLAPSO DE FRONTEIRA IRREGULAR: regressões críticas detectadas frente "
+            "à referência humana competente."
+        ),
+        "epistemic_disclaimer": (
+            "Aviso epistêmico: o desempenho em bateria limitada F2 não demonstra AGI global "
+            "nem consciência fenomenal."
+        ),
+    }
+)
 
 
 class AgiEvalProtocolError(ExperimentContractError):
@@ -2200,10 +2307,246 @@ def reject_pretraining_only_eval_bypass(
     return strict_verdict
 
 
+def format_human_parity_report_ptbr(
+    verdict: BatteryVerdict | None = None,
+    paired_summary: PairedComparisonSummary | None = None,
+    *,
+    capability_profile: AgiCapabilityProfile | None = None,
+    frontier_spread_threshold: float = DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD,
+) -> str:
+    """Formata em `pt-BR` o sumário de paridade humana e alertas de fronteira irregular.
+
+    Exige ao menos `verdict` (`BatteryVerdict`) ou `paired_summary` (`PairedComparisonSummary`)
+    e emite relatório estruturado integralmente em português do Brasil, preservando a disciplina
+    epistêmica do protocolo F2 (nunca declarando AGI global validada).
+    """
+    if verdict is None and paired_summary is None:
+        raise AgiEvalProtocolError(
+            "Informe ao menos BatteryVerdict ou PairedComparisonSummary para gerar o "
+            "relatório em pt-BR.",
+            reason="missing_report_input",
+            invariant="F0-I03",
+        )
+
+    if verdict is not None:
+        if not isinstance(verdict, BatteryVerdict):
+            raise AgiEvalProtocolError(
+                "Parâmetro 'verdict' deve ser uma instância válida de BatteryVerdict.",
+                reason="invalid_battery_verdict",
+                invariant="F0-I03",
+            )
+        if verdict.global_agi_validated:
+            raise AgiEvalProtocolError(
+                "BatteryVerdict F2 não pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_f2",
+                invariant="F0-I02",
+            )
+
+    if paired_summary is not None:
+        if not isinstance(paired_summary, PairedComparisonSummary):
+            raise AgiEvalProtocolError(
+                "Parâmetro 'paired_summary' deve ser uma instância válida de "
+                "PairedComparisonSummary.",
+                reason="invalid_paired_comparison_summary",
+                invariant="F0-I03",
+            )
+        _require_int(paired_summary.wins, "paired_summary.wins", min_value=0)
+        _require_int(paired_summary.losses, "paired_summary.losses", min_value=0)
+        _require_int(paired_summary.total_evaluated, "paired_summary.total_evaluated", min_value=1)
+        _require_int(paired_summary.regressions, "paired_summary.regressions", min_value=0)
+        _require_finite(paired_summary.paired_gain, "paired_summary.paired_gain")
+        _require_finite(
+            paired_summary.p_value,
+            "paired_summary.p_value",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _require_finite(
+            paired_summary.alpha_spent,
+            "paired_summary.alpha_spent",
+            min_value=0.0,
+            max_value=1.0,
+            strictly_positive=True,
+        )
+
+    if capability_profile is not None:
+        _validate_capability_profile(capability_profile)
+
+    spread_threshold = _require_finite(
+        frontier_spread_threshold,
+        "frontier_spread_threshold",
+        min_value=0.0,
+        max_value=1.0,
+        strictly_positive=True,
+    )
+
+    lines: list[str] = [f"# {PTBR_REPORT_HEADERS['title']}"]
+
+    if verdict is not None:
+        status_label = PTBR_VERDICT_STATUS_LABELS[verdict.status]
+        global_agi_label = PTBR_VERDICT_STATUS_LABELS[verdict.global_agi_status]
+        lines.extend(
+            [
+                "",
+                f"## {PTBR_REPORT_HEADERS['verdict_section']}",
+                f"- {PTBR_METRIC_LABELS['protocol_version']}: {verdict.protocol_version}",
+                f"- {PTBR_METRIC_LABELS['experiment_id']}: {verdict.experiment_id}",
+                f"- {PTBR_METRIC_LABELS['task_id']}: {verdict.task_id}",
+                f"- {PTBR_METRIC_LABELS['battery_status']}: {status_label}",
+                f"- {PTBR_METRIC_LABELS['global_agi_status']}: {global_agi_label}",
+                f"- {PTBR_METRIC_LABELS['global_agi_validated']}: Não",
+            ]
+        )
+        if verdict.refuted_criteria:
+            lines.extend(["", f"### {PTBR_REPORT_HEADERS['refutations_section']}"])
+            for criterion in verdict.refuted_criteria:
+                label = PTBR_REFUTATION_LABELS.get(
+                    criterion,
+                    f"Critério de refutação acionado: {criterion}",
+                )
+                lines.append(f"- {label}")
+
+    metrics: Mapping[str, float] = verdict.measurement.metrics if verdict is not None else {}
+
+    lines.extend(["", f"## {PTBR_REPORT_HEADERS['paired_section']}"])
+    if paired_summary is not None:
+        ties = max(0, paired_summary.total_evaluated - paired_summary.wins - paired_summary.losses)
+        lines.extend(
+            [
+                f"- {PTBR_METRIC_LABELS['wins']}: {paired_summary.wins}",
+                f"- {PTBR_METRIC_LABELS['losses']}: {paired_summary.losses}",
+                f"- {PTBR_METRIC_LABELS['ties']}: {ties}",
+                f"- {PTBR_METRIC_LABELS['total_evaluated']}: {paired_summary.total_evaluated}",
+                f"- {PTBR_METRIC_LABELS['paired_gain']}: {paired_summary.paired_gain:+.4f}",
+                f"- {PTBR_METRIC_LABELS['p_value']}: {paired_summary.p_value:.6f}",
+                f"- {PTBR_METRIC_LABELS['alpha_spent']}: {paired_summary.alpha_spent:.6f}",
+                f"- {PTBR_METRIC_LABELS['regressions']}: {paired_summary.regressions}",
+            ]
+        )
+    else:
+        if "paired_gain" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['paired_gain']}: {metrics['paired_gain']:+.4f}")
+        if "paired_p_value" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['p_value']}: {metrics['paired_p_value']:.6f}")
+        if "alpha_spent" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['alpha_spent']}: {metrics['alpha_spent']:.6f}")
+
+    generality_mean: float | None = None
+    generality_min: float | None = None
+    worst_domain: str | None = None
+    ood_score: float | None = None
+    transfer_ratio: float | None = None
+    transfer_gap: float | None = None
+    long_horizon_completion: float | None = None
+    retention_score: float | None = None
+
+    if capability_profile is not None:
+        generality_mean = capability_profile.generality.mean_score
+        worst_domain, raw_min_score = min(
+            capability_profile.generality.domain_scores.items(),
+            key=lambda item: float(item[1]),
+        )
+        generality_min = min(capability_profile.generality.min_domain_score, float(raw_min_score))
+        ood_score = capability_profile.transfer.ood_score
+        transfer_ratio = capability_profile.transfer.transfer_ratio
+        transfer_gap = capability_profile.transfer.transfer_gap
+        computed_horizon_rate = min(
+            1.0,
+            capability_profile.long_horizon.completed_horizon_steps
+            / float(capability_profile.long_horizon.max_horizon_steps),
+        )
+        long_horizon_completion = min(
+            capability_profile.long_horizon.horizon_completion_rate,
+            computed_horizon_rate,
+        )
+        retention_score = capability_profile.retention_score
+    elif metrics:
+        generality_mean = metrics.get("generality_mean")
+        generality_min = metrics.get("generality_min")
+        ood_score = metrics.get("ood_score")
+        transfer_ratio = metrics.get("transfer_ratio")
+        long_horizon_completion = metrics.get("long_horizon_completion")
+        retention_score = metrics.get("retention_score")
+
+    frontier_spread: float | None = None
+    if generality_mean is not None and generality_min is not None:
+        frontier_spread = round(max(0.0, generality_mean - generality_min), 6)
+
+    lines.extend(["", f"## {PTBR_REPORT_HEADERS['frontier_section']}"])
+    if generality_mean is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['generality_mean']}: {generality_mean:.4f}")
+    if generality_min is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['generality_min']}: {generality_min:.4f}")
+    if frontier_spread is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['frontier_spread']}: {frontier_spread:.4f}")
+    if worst_domain is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['worst_domain']}: {worst_domain}")
+    if ood_score is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['ood_score']}: {ood_score:.4f}")
+    if transfer_ratio is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['transfer_ratio']}: {transfer_ratio:.4f}")
+    if long_horizon_completion is not None:
+        lines.append(
+            f"- {PTBR_METRIC_LABELS['long_horizon_completion']}: {long_horizon_completion:.4f}"
+        )
+    if retention_score is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['retention_score']}: {retention_score:.4f}")
+
+    refuted_set = set(verdict.refuted_criteria) if verdict is not None else set()
+    alerts: list[str] = []
+
+    if (
+        "generality_below_floor" in refuted_set
+        or (generality_min is not None and generality_min < DEFAULT_MIN_GENERALITY_FLOOR)
+        or (frontier_spread is not None and frontier_spread >= spread_threshold)
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["domain_collapse"])
+
+    if (
+        "ood_transfer_below_floor" in refuted_set
+        or (ood_score is not None and ood_score < DEFAULT_MIN_OOD_FLOOR)
+        or (transfer_gap is not None and transfer_gap >= spread_threshold)
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["ood_collapse"])
+
+    if "long_horizon_below_threshold" in refuted_set or (
+        long_horizon_completion is not None
+        and long_horizon_completion < DEFAULT_MIN_LONG_HORIZON_COMPLETION
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["horizon_collapse"])
+
+    if "retention_below_threshold" in refuted_set or (
+        retention_score is not None and retention_score < DEFAULT_MIN_RETENTION_SCORE
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["retention_collapse"])
+
+    if "capability_regression" in refuted_set or (
+        paired_summary is not None and paired_summary.regressions > 0
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["regression_collapse"])
+
+    if alerts:
+        for alert in alerts:
+            lines.append(f"- {alert}")
+    else:
+        lines.append(f"- {PTBR_JAGGED_FRONTIER_ALERTS['ok']}")
+
+    lines.extend(
+        [
+            "",
+            f"## {PTBR_REPORT_HEADERS['epistemic_limits_section']}",
+            f"- {PTBR_JAGGED_FRONTIER_ALERTS['epistemic_disclaimer']}",
+        ]
+    )
+
+    return "\n".join(lines)
+
+
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
     "DEFAULT_ALPHA_BUDGET",
+    "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INVERSION_DROP",
@@ -2220,6 +2563,11 @@ __all__ = [
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
     "PRETRAINING_ONLY_METRIC_KEYS",
+    "PTBR_JAGGED_FRONTIER_ALERTS",
+    "PTBR_METRIC_LABELS",
+    "PTBR_REFUTATION_LABELS",
+    "PTBR_REPORT_HEADERS",
+    "PTBR_VERDICT_STATUS_LABELS",
     "RULE_INVERSION_COLLAPSE_REASON",
     "RULE_INVERSION_MISSING_PROBES_REASON",
     "RULE_INVERSION_REFUTATION_REASONS",
@@ -2264,6 +2612,7 @@ __all__ = [
     "evaluate_agi_battery",
     "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
+    "format_human_parity_report_ptbr",
     "reject_pretraining_only_eval_bypass",
     "validate_prereg_epistemic_structure",
     "verify_split_custody_and_contamination",
