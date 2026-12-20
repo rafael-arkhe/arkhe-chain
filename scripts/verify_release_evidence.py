@@ -27,7 +27,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
@@ -254,6 +254,226 @@ EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
+
+HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
+    "human_baseline_score",
+    "candidate_score_under_rule_shift",
+    "min_parity_floor",
+    "jagged_frontier_worst_slice_score",
+)
+
+
+class ReleaseHumanParityFloor(NamedTuple):
+    """Contrato de piso de paridade humana sob mudança de regra para liberação."""
+
+    human_baseline_score: float
+    candidate_score_under_rule_shift: float
+    min_parity_floor: float
+    jagged_frontier_worst_slice_score: float
+
+    @classmethod
+    def from_mapping(cls, raw: dict[str, Any]) -> ReleaseHumanParityFloor:
+        """Constrói o contrato a partir de um dicionário validando a presença das chaves."""
+        if not isinstance(raw, dict):
+            raise TypeError("human_parity_floor deve ser um objeto JSON")
+        missing = [field for field in HUMAN_PARITY_FLOOR_FIELDS if field not in raw]
+        if missing:
+            raise ValueError(f"Campos obrigatórios ausentes em human_parity_floor: {missing!r}")
+        return cls(
+            human_baseline_score=raw["human_baseline_score"],
+            candidate_score_under_rule_shift=raw["candidate_score_under_rule_shift"],
+            min_parity_floor=raw["min_parity_floor"],
+            jagged_frontier_worst_slice_score=raw["jagged_frontier_worst_slice_score"],
+        )
+
+    def required_score(self) -> float:
+        """Retorna a pontuação mínima absoluta exigida para cumprir o piso de paridade."""
+        return self.human_baseline_score * self.min_parity_floor
+
+    def rule_shift_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana do candidato sob mudança de regra."""
+        return self.candidate_score_under_rule_shift / self.human_baseline_score
+
+    def worst_slice_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana na pior fatia da fronteira irregular."""
+        return self.jagged_frontier_worst_slice_score / self.human_baseline_score
+
+    def to_dict(self) -> dict[str, float]:
+        """Serializa o contrato em dicionário canônico."""
+        return {
+            "human_baseline_score": self.human_baseline_score,
+            "candidate_score_under_rule_shift": self.candidate_score_under_rule_shift,
+            "min_parity_floor": self.min_parity_floor,
+            "jagged_frontier_worst_slice_score": self.jagged_frontier_worst_slice_score,
+        }
+
+
+_PARITY_FLOAT_EPSILON = 1e-12
+
+
+def _is_valid_parity_number(value: Any, *, allow_zero: bool) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if not math.isfinite(value):
+        return False
+    if allow_zero:
+        return 0.0 <= float(value) <= 1.0
+    return 0.0 < float(value) <= 1.0
+
+
+def _validate_human_parity_floor(
+    raw_floor: ReleaseHumanParityFloor | dict[str, Any] | None,
+    errors: list[dict[str, Any]],
+    *,
+    field_prefix: str = "human_parity_floor",
+) -> dict[str, Any]:
+    """Valida em modo fail-closed o piso de paridade humana sob mudança de regra."""
+    initial_error_count = len(errors)
+    if isinstance(raw_floor, ReleaseHumanParityFloor):
+        floor_map: dict[str, Any] = raw_floor.to_dict()
+    elif isinstance(raw_floor, dict):
+        floor_map = raw_floor
+    else:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            field_prefix,
+            "human_parity_floor ausente ou inválido; aprovação agregada isolada é bloqueada",
+        )
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "human_baseline_score": None,
+            "candidate_score_under_rule_shift": None,
+            "min_parity_floor": None,
+            "jagged_frontier_worst_slice_score": None,
+            "required_score": None,
+            "rule_shift_parity_ratio": None,
+            "worst_slice_parity_ratio": None,
+        }
+
+    for field in HUMAN_PARITY_FLOOR_FIELDS:
+        if field not in floor_map:
+            _add_error(
+                errors,
+                EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+                f"{field_prefix}.{field}",
+                f"Campo obrigatório ausente em human_parity_floor: {field}",
+            )
+
+    baseline = floor_map.get("human_baseline_score")
+    rule_shift = floor_map.get("candidate_score_under_rule_shift")
+    min_floor = floor_map.get("min_parity_floor")
+    worst_slice = floor_map.get("jagged_frontier_worst_slice_score")
+
+    if "human_baseline_score" in floor_map and not _is_valid_parity_number(
+        baseline, allow_zero=False
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.human_baseline_score",
+            "human_baseline_score deve ser número finito em (0.0, 1.0]",
+        )
+    if "min_parity_floor" in floor_map and not _is_valid_parity_number(min_floor, allow_zero=False):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.min_parity_floor",
+            "min_parity_floor deve ser número finito em (0.0, 1.0]",
+        )
+    if "candidate_score_under_rule_shift" in floor_map and not _is_valid_parity_number(
+        rule_shift, allow_zero=True
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.candidate_score_under_rule_shift",
+            "candidate_score_under_rule_shift deve ser número finito em [0.0, 1.0]",
+        )
+    if "jagged_frontier_worst_slice_score" in floor_map and not _is_valid_parity_number(
+        worst_slice, allow_zero=True
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.jagged_frontier_worst_slice_score",
+            "jagged_frontier_worst_slice_score deve ser número finito em [0.0, 1.0]",
+        )
+
+    if len(errors) > initial_error_count:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "human_baseline_score": None,
+            "candidate_score_under_rule_shift": None,
+            "min_parity_floor": None,
+            "jagged_frontier_worst_slice_score": None,
+            "required_score": None,
+            "rule_shift_parity_ratio": None,
+            "worst_slice_parity_ratio": None,
+        }
+
+    floor = ReleaseHumanParityFloor(
+        human_baseline_score=float(baseline),
+        candidate_score_under_rule_shift=float(rule_shift),
+        min_parity_floor=float(min_floor),
+        jagged_frontier_worst_slice_score=float(worst_slice),
+    )
+    required_score = floor.required_score()
+    rule_shift_ratio = floor.rule_shift_parity_ratio()
+    worst_slice_ratio = floor.worst_slice_parity_ratio()
+
+    if rule_shift_ratio + _PARITY_FLOAT_EPSILON < floor.min_parity_floor:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.candidate_score_under_rule_shift",
+            (
+                "Regressão de paridade humana sob mudança de regra: "
+                f"razão={rule_shift_ratio:.4f} < min_parity_floor={floor.min_parity_floor:.4f} "
+                f"(candidato={floor.candidate_score_under_rule_shift:.4f}, "
+                f"exigido={required_score:.4f})"
+            ),
+        )
+
+    if worst_slice_ratio + _PARITY_FLOAT_EPSILON < floor.min_parity_floor:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.jagged_frontier_worst_slice_score",
+            (
+                "Regressão na pior fatia da fronteira irregular (jagged frontier): "
+                f"razão={worst_slice_ratio:.4f} < min_parity_floor={floor.min_parity_floor:.4f} "
+                f"(pior_fatia={floor.jagged_frontier_worst_slice_score:.4f}, "
+                f"exigido={required_score:.4f})"
+            ),
+        )
+
+    ok = len(errors) == initial_error_count
+    return {
+        "ok": ok,
+        "status": "PASS" if ok else "BLOCKED",
+        "human_baseline_score": floor.human_baseline_score,
+        "candidate_score_under_rule_shift": floor.candidate_score_under_rule_shift,
+        "min_parity_floor": floor.min_parity_floor,
+        "jagged_frontier_worst_slice_score": floor.jagged_frontier_worst_slice_score,
+        "required_score": required_score,
+        "rule_shift_parity_ratio": rule_shift_ratio,
+        "worst_slice_parity_ratio": worst_slice_ratio,
+    }
+
+
+def evaluate_human_parity_floor(
+    parity_floor: ReleaseHumanParityFloor | dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Avalia isoladamente o portão ReleaseHumanParityFloor em modo fail-closed."""
+    errors: list[dict[str, Any]] = []
+    summary = _validate_human_parity_floor(parity_floor, errors)
+    summary["error_codes"] = list(dict.fromkeys(err["code"] for err in errors))
+    summary["errors"] = errors
+    return summary
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
@@ -1751,6 +1971,16 @@ def verify_evidence_bundle(
     elif schema == SCHEMA_ACAL:
         _validate_acal_bundle(bundle, errors)
 
+    if "human_parity_floor" in bundle:
+        _validate_human_parity_floor(bundle.get("human_parity_floor"), errors)
+    elif "aggregate_pass_rate" in bundle:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            "human_parity_floor",
+            "aggregate_pass_rate isolado não substitui o portão ReleaseHumanParityFloor",
+        )
+
     error_codes = list(dict.fromkeys(err["code"] for err in errors))
     return {
         "ok": len(errors) == 0,
@@ -1823,6 +2053,8 @@ def _evaluate_gate_set(
     required_gates: tuple[str, ...],
     valid_by_gate: dict[str, list[dict[str, Any]]],
     invalid_bundles: list[dict[str, Any]],
+    *,
+    parity_eval: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gate_results: dict[str, dict[str, Any]] = {}
     missing_gates: list[str] = []
@@ -1845,10 +2077,18 @@ def _evaluate_gate_set(
             if code not in error_codes:
                 error_codes.append(code)
 
+    parity_ok = True
+    if parity_eval is not None:
+        parity_ok = bool(parity_eval["ok"])
+        for code in parity_eval.get("error_codes", []):
+            if code not in error_codes:
+                error_codes.append(code)
+
     return {
-        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0,
+        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0 and parity_ok,
         "gates": gate_results,
         "missing_gates": missing_gates,
+        "human_parity_floor": parity_eval,
         "error_codes": error_codes,
     }
 
@@ -2198,6 +2438,8 @@ def evaluate_release_train(
     ledger_dir: Path | None = None,
     tier: str | None = None,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    human_parity_floor: ReleaseHumanParityFloor | dict[str, Any] | None = None,
+    require_human_parity_floor: bool = False,
     slo_rules_path: Path | None = None,
     runbooks_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -2216,6 +2458,12 @@ def evaluate_release_train(
     valid_by_gate = scan["valid_by_gate"]
     invalid_bundles = scan["invalid_bundles"]
 
+    parity_eval = (
+        evaluate_human_parity_floor(human_parity_floor)
+        if (human_parity_floor is not None or require_human_parity_floor)
+        else None
+    )
+
     if tier == "technical_preview":
         active_gates = TECHNICAL_PREVIEW_GATES
     elif tier == "commercial_ga":
@@ -2223,9 +2471,15 @@ def evaluate_release_train(
     else:
         active_gates = REQUIRED_RELEASE_GATES
 
-    active_eval = _evaluate_gate_set(active_gates, valid_by_gate, invalid_bundles)
-    tp_eval = _evaluate_gate_set(TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles)
-    ga_eval = _evaluate_gate_set(COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles)
+    active_eval = _evaluate_gate_set(
+        active_gates, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
+    tp_eval = _evaluate_gate_set(
+        TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
+    ga_eval = _evaluate_gate_set(
+        COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
 
     resolved_slo_rules = (
         slo_rules_path if slo_rules_path is not None else (root / DEFAULT_SLO_RULES_REL)
@@ -2261,6 +2515,7 @@ def evaluate_release_train(
         "eligible_for_release": active_eval["eligible"],
         "gates": active_eval["gates"],
         "missing_gates": active_eval["missing_gates"],
+        "human_parity_floor": parity_eval,
         "tiers": {
             "technical_preview": tp_eval,
             "commercial_ga": ga_eval,
@@ -2318,6 +2573,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Optional JSON file mapping Ed25519 public_key_id to 64-char hex public key.",
     )
+    parser.add_argument(
+        "--human-parity-floor",
+        type=Path,
+        help="Optional JSON file containing ReleaseHumanParityFloor metrics.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     args = parser.parse_args(argv)
 
@@ -2328,6 +2588,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--trusted-pubkeys must point to a JSON object")
             return 2
         trusted_pubkeys = loaded_keys
+
+    human_parity_floor: dict[str, Any] | None = None
+    if args.human_parity_floor:
+        loaded_floor = json.loads(args.human_parity_floor.read_text(encoding="utf-8"))
+        if not isinstance(loaded_floor, dict):
+            parser.error("--human-parity-floor must point to a JSON object")
+            return 2
+        human_parity_floor = loaded_floor
 
     resolved_root = args.root.resolve()
     resolved_slo_rules = args.slo_rules.resolve() if args.slo_rules else None
@@ -2343,6 +2611,7 @@ def main(argv: list[str] | None = None) -> int:
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
             tier=args.tier,
             trusted_pubkeys=trusted_pubkeys,
+            human_parity_floor=human_parity_floor,
             slo_rules_path=resolved_slo_rules,
             runbooks_root=resolved_runbooks_root,
         )
