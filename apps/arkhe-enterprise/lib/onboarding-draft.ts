@@ -14,10 +14,24 @@ export type OnboardingDraft = {
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
+export type AttachmentLike = {
+  name: string;
+  size: number;
+};
+
+export type AttachmentSummary = {
+  name: string;
+  sizeBytes: number;
+  formattedSize: string;
+  label: string;
+};
+
 const PEM_BLOCK_PATTERN = /-----BEGIN\s+[A-Z0-9 ]+-----/i;
 const FORBIDDEN_SECRET_KEYS = new Set([
   'key',
   'files',
+  'attachments',
+  'attachmentSummaries',
   'representationId',
   'confirmed',
   'certificatePem',
@@ -107,6 +121,43 @@ export function resolveRestoredStep(
     return draft.sectorId.trim() ? 4 : 1;
   }
   return step;
+}
+
+export function canJumpToOnboardingStep(currentStep: number, targetStep: number): boolean {
+  if (!Number.isInteger(currentStep) || !Number.isInteger(targetStep)) return false;
+  if (currentStep < 0 || currentStep > 5) return false;
+  if (targetStep < 0 || targetStep > 5) return false;
+  return targetStep < currentStep;
+}
+
+export function formatAttachmentSize(sizeBytes: number): string {
+  if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes) || sizeBytes < 0) {
+    return '0 B';
+  }
+  const safeBytes = Math.trunc(sizeBytes);
+  if (safeBytes < 1024) {
+    return `${safeBytes} B`;
+  }
+  if (safeBytes < 1024 * 1024) {
+    return `${(safeBytes / 1024).toFixed(1).replace('.', ',')} KiB`;
+  }
+  return `${(safeBytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MiB`;
+}
+
+export function formatAttachmentSummary(file: AttachmentLike): AttachmentSummary {
+  const rawName = typeof file?.name === 'string' ? file.name.trim() : '';
+  const name = rawName && !containsPemMaterial(rawName) ? rawName : 'arquivo-sem-nome';
+  const sizeBytes =
+    typeof file?.size === 'number' && Number.isFinite(file.size) && file.size >= 0
+      ? Math.trunc(file.size)
+      : 0;
+  const formattedSize = formatAttachmentSize(sizeBytes);
+  return {
+    name,
+    sizeBytes,
+    formattedSize,
+    label: `${name} (${formattedSize})`,
+  };
 }
 
 export function loadOnboardingDraft(storage?: StorageLike | null): OnboardingDraft | null {
