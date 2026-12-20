@@ -8,6 +8,7 @@ export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
 export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
 export const independentAssuranceVersion = 'arkhe.f6.independent-assurance.v1';
 export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
+export const replicationBundleSchemaVersion = 'arkhe.replication-bundle.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
 export const ASSURANCE_GATE_STATUS = Object.freeze({
   VERIFIED_IN_PROTOCOL_SCOPE: 'VERIFIED_IN_PROTOCOL_SCOPE',
@@ -1515,4 +1516,120 @@ export function evaluateAgiValidationGate({
     return makeDecision(ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED,false,['external_real_agi_demonstration_not_satisfied'],divergenceReport,verifiedEvaluators,verifiedRepIds);
   }
   return makeDecision(ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,true,['independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated'],divergenceReport,verifiedEvaluators,verifiedRepIds);
+}
+function requireSha256(value,field) {
+  if(typeof value!=='string'||!HEX_64_RE.test(value.trim())) {
+    throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
+  }
+  return value.trim();
+}
+export function normalizeComputeAccounting(input) {
+  if(!input||typeof input!=='object'||Array.isArray(input)) {
+    throw Error('ReplicationBundleV1: computeAccounting é obrigatório.');
+  }
+  const {tokens,gpuSeconds,wallTimeMs,costDigest}=input;
+  if(typeof tokens!=='number'||!Number.isSafeInteger(tokens)||tokens<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.tokens inválido ou ausente.');
+  }
+  if(typeof gpuSeconds!=='number'||!Number.isFinite(gpuSeconds)||gpuSeconds<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.gpuSeconds inválido ou ausente.');
+  }
+  if(typeof wallTimeMs!=='number'||!Number.isFinite(wallTimeMs)||wallTimeMs<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.wallTimeMs inválido ou ausente.');
+  }
+  const expectedCostDigest=hash('ARKHE:REPLICATION_BUNDLE:COST:v1\0'+canonical({tokens,gpuSeconds,wallTimeMs}));
+  if(costDigest!==undefined&&costDigest!==null) {
+    const cleanCostDigest=requireSha256(costDigest,'computeAccounting.costDigest');
+    if(cleanCostDigest!==expectedCostDigest) {
+      throw Error('ReplicationBundleV1: computeAccounting.costDigest divergente.');
+    }
+  }
+  return {tokens,gpuSeconds,wallTimeMs,costDigest:expectedCostDigest};
+}
+export function ReplicationBundleV1({
+  protocol:bundleProtocol=protocol,
+  studyId,
+  cycleId=null,
+  modelSha256,
+  harnessSha256,
+  seedCommitmentSha256,
+  computeAccounting,
+  study,
+  cycles=[],
+  history=[],
+  report=null,
+}={}) {
+  if(typeof bundleProtocol!=='string'||!bundleProtocol.trim()) {
+    throw Error('ReplicationBundleV1: protocol é obrigatório.');
+  }
+  const cleanStudyId=typeof studyId==='string'&&studyId.trim()?studyId.trim():(typeof study?.id==='string'&&study.id.trim()?study.id.trim():'');
+  if(!cleanStudyId) {
+    throw Error('ReplicationBundleV1: studyId é obrigatório.');
+  }
+  if(!study||typeof study!=='object'||Array.isArray(study)) {
+    throw Error('ReplicationBundleV1: study é obrigatório.');
+  }
+  if(!Array.isArray(cycles)) {
+    throw Error('ReplicationBundleV1: cycles deve ser uma lista.');
+  }
+  if(!Array.isArray(history)) {
+    throw Error('ReplicationBundleV1: history deve ser uma lista.');
+  }
+  const cleanModelSha256=requireSha256(modelSha256,'modelSha256');
+  const cleanHarnessSha256=requireSha256(harnessSha256,'harnessSha256');
+  const cleanSeedCommitmentSha256=requireSha256(seedCommitmentSha256,'seedCommitmentSha256');
+  const accounting=normalizeComputeAccounting(computeAccounting);
+  const payload={
+    schemaVersion:replicationBundleSchemaVersion,
+    protocol:bundleProtocol.trim(),
+    studyId:cleanStudyId,
+    modelSha256:cleanModelSha256,
+    harnessSha256:cleanHarnessSha256,
+    seedCommitmentSha256:cleanSeedCommitmentSha256,
+    computeAccounting:accounting,
+    study,
+    cycles,
+    history,
+  };
+  if(cycleId!==null&&cycleId!==undefined) {
+    if(typeof cycleId!=='string'||!cycleId.trim()) {
+      throw Error('ReplicationBundleV1: cycleId inválido.');
+    }
+    payload.cycleId=cycleId.trim();
+  }
+  if(report!==null&&report!==undefined) {
+    if(typeof report!=='object'||Array.isArray(report)) {
+      throw Error('ReplicationBundleV1: report deve ser um objeto válido.');
+    }
+    payload.report=report;
+  }
+  const bundleDigest=hash('ARKHE:REPLICATION_BUNDLE:v1\0'+canonical(payload));
+  return {...payload,bundleDigest};
+}
+export function validateReplicationBundleV1(bundle) {
+  if(!bundle||typeof bundle!=='object'||Array.isArray(bundle)) {
+    throw Error('ReplicationBundleV1: bundle inválido ou ausente.');
+  }
+  if(bundle.schemaVersion!==replicationBundleSchemaVersion) {
+    throw Error(`ReplicationBundleV1: schemaVersion inválido (${bundle.schemaVersion}).`);
+  }
+  requireSha256(bundle.computeAccounting?.costDigest,'computeAccounting.costDigest');
+  const cleanBundleDigest=requireSha256(bundle.bundleDigest,'bundleDigest');
+  const expected=ReplicationBundleV1({
+    protocol:bundle.protocol,
+    studyId:bundle.studyId,
+    cycleId:bundle.cycleId,
+    modelSha256:bundle.modelSha256,
+    harnessSha256:bundle.harnessSha256,
+    seedCommitmentSha256:bundle.seedCommitmentSha256,
+    computeAccounting:bundle.computeAccounting,
+    study:bundle.study,
+    cycles:bundle.cycles,
+    history:bundle.history,
+    report:bundle.report,
+  });
+  if(cleanBundleDigest!==expected.bundleDigest) {
+    throw Error('ReplicationBundleV1: bundleDigest divergente ou adulterado.');
+  }
+  return bundle;
 }
