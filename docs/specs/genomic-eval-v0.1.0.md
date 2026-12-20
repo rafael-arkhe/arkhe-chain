@@ -72,3 +72,21 @@ A regra `GEN-I2` governa a agregação de votos de adjudicadores independentes (
   ]
 }
 ```
+
+## 5. Protocolo JSON da Bridge/CLI (`genomic_eval_bridge`)
+
+O binário mínimo `genomic_eval_bridge` (em `cognition/arkhe-cognition-sdk/src/bin/genomic_eval_bridge.rs`) conecta runners Python externos (`screen_judge.py` e `guards4.py`) ao avaliador determinístico `evaluate_genomic_candidate` exclusivamente via `stdin` -> `stdout` em JSON, preservando a fronteira selada (zero I/O de rede, zero escrita em disco, zero `unsafe`, zero chaves, zero ponto flutuante bruto).
+
+- **Versão de schema da bridge:** `"genomic-eval-bridge/v0.1.0"` (`GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION`).
+- **Teto de entrada (`stdin`):** `1_048_576` bytes (`GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES`, 1 MiB) — qualquer payload maior falha fechado sem alocar memória arbitrária.
+- **Regras *fail-closed* de entrada:**
+  - Rejeita `stdin` vazio, JSON malformado, campos desconhecidos (`#[serde(deny_unknown_fields)]`), `schema_version` incompatível, floats brutos em qualquer campo numérico, bytes não-ASCII em sequências, `review_policy_digest_hex` inválido e argumentos CLI inesperados.
+  - Aceita `sequence` e `reference_sequence` como string ASCII (ergonomia direta com Python) ou vetor de bytes ASCII.
+  - Aceita votos externos explícitos via `screen_judge` (família padrão `"screen_judge"`), `guards4` (família padrão `"guards4"`) e/ou lista `adjudicator_votes`, todos deduplicados por família sob a regra `GEN-I2`.
+  - Quando `policy` é omitido, aplica `GenomicEvalPolicy::default()` (`automation_approved = false`).
+- **Códigos de saída determinísticos (`exit_code`):**
+  - `0` (`GENOMIC_EVAL_BRIDGE_EXIT_OK`): entrada válida avaliada; emite `ok: true`, `report` (`v0.3.3`, `NOT_FROZEN`, `RATTLE / AnTT NOT_RUN`) e `review_decision` (`AutoAccept`, `ReviewRequired` ou `AutoReject`).
+  - `2` (`GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT`): falha de protocolo/validação (`EmptyInput`, `InvalidJson`, `RawFloatRejected`, `IncompatibleSchemaVersion`, `InvalidPolicyDigest`, `NonAsciiSequence`, `UnexpectedCliArguments`); emite `ok: false`, `report: null`, `review_decision: null` e `error` estruturado.
+  - `3` (`GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE`): entrada excedeu `1 MiB` (`InputTooLarge`).
+  - `4` (`GENOMIC_EVAL_BRIDGE_EXIT_IO_ERROR`): falha de leitura/escrita em `stdin`/`stdout` (`IoError`).
+

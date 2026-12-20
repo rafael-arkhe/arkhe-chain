@@ -225,6 +225,22 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 "signed_at_utc": "2026-01-01T00:00:00Z",
                 "signature_scheme": "ed25519-detached-v1",
             }
+            draft_obj["trusted_base_manifest"] = {
+                "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": ev.GATE_ID_M1,
+                "source_hash": LINUX_SHA256,
+                "binary_hash": LINUX_SHA256,
+                "proof_hash": LINUX_SHA256,
+                "compiler_version": "rustc 1.100.1",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-audit-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": LINUX_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            }
             payload_sha = ev.compute_canonical_payload_sha256(draft_obj)
             pubkey_hex, sig_hex = _ed25519_sign_digest(TEST_ED25519_SEED, payload_sha)
             draft_obj["signature"] = {

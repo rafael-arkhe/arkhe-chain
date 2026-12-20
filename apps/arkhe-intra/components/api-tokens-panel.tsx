@@ -1,17 +1,18 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
+  buildCallerTokenCurlSnippet,
   resolveCallerTokensViewState,
   type CallerTokenMetadata,
   type CallerTokensListResult,
 } from '@/lib/api-tokens.mjs';
-import { Notice } from '@/components/ui';
+import { CopyButton, Notice } from '@/components/ui';
 
 type ApiTokensConfig = {
   seats: string[];
@@ -93,7 +94,9 @@ export function ApiTokensPanel() {
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyAnnouncement, setCopyAnnouncement] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (seats.length > 0 && !seats.includes(seat)) {
@@ -104,6 +107,15 @@ export function ApiTokensPanel() {
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
   }, []);
 
   function toggleScope(scope: string) {
@@ -120,7 +132,12 @@ export function ApiTokensPanel() {
     }
     setBusy(true);
     setError('');
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setCopied(false);
+    setCopyAnnouncement('');
     try {
       const result = await api<MintedToken>('credentials/tokens', {
         seat,
@@ -153,11 +170,21 @@ export function ApiTokensPanel() {
 
   async function handleCopyBearer() {
     if (!issued) return;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(`Bearer ${issued.token}`);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setCopyAnnouncement('Bearer token copiado para a área de transferência.');
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
+      setCopied(false);
+      setCopyAnnouncement('Não foi possível copiar o Bearer token.');
       setError('Não foi possível copiar o Bearer token. Verifique a permissão do navegador.');
     }
   }
@@ -190,9 +217,13 @@ export function ApiTokensPanel() {
   });
   const activeCount = listState.activeCount;
   const activeVerifyUrl = issued?.verifyEndpoint || verifyEndpoint;
-  const curlSnippet = issued
-    ? `curl -X POST ${activeVerifyUrl} \\\n  -H "Authorization: Bearer ${showToken ? issued.token : '••••••••••••'}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"seat": "${issued.seat}", "subject": "${issued.subject}"}'`
-    : `curl -X POST ${verifyEndpoint} \\\n  -H "Authorization: Bearer <token-emitido>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"seat": "${seat}", "subject": "${subject || 'agent-verifier-ci'}"}'`;
+  const curlSnippet = buildCallerTokenCurlSnippet({
+    verifyUrl: activeVerifyUrl,
+    token: issued?.token,
+    showToken,
+    seat: issued ? issued.seat : seat,
+    subject: issued ? issued.subject : subject,
+  });
 
   return (
     <div className="api-tokens-workspace">
@@ -322,12 +353,42 @@ export function ApiTokensPanel() {
                 disabled={!issued}
                 onClick={handleCopyBearer}
               >
-                <Copy size={15} />
+                <Copy size={15} aria-hidden="true" />
                 {copied ? 'Copiado' : 'Copiar Bearer'}
               </button>
+              <span
+                className="sr-only"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                {copyAnnouncement}
+              </span>
             </div>
 
             <div className="token-curl-block">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  marginBottom: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span className="api-tokens-field-label">Exemplo cURL</span>
+                <CopyButton
+                  value={curlSnippet}
+                  label="Copiar cURL"
+                  copiedLabel="cURL copiado"
+                  ariaLabel="Copiar comando cURL"
+                  copiedAnnouncement="Comando cURL copiado para a área de transferência."
+                  failedAnnouncement="Não foi possível copiar o comando cURL."
+                  className="button secondary"
+                  iconSize={15}
+                />
+              </div>
               <pre className="mono">
                 <code>{curlSnippet}</code>
               </pre>
