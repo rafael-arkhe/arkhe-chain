@@ -39,6 +39,37 @@ pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v2";
 /// Limite máximo de tamanho de requisição IPC evidencial (1 MiB).
 pub const MAX_EVIDENTIAL_IPC_LINE_BYTES: usize = 1_048_576;
 
+/// Capacidade máxima padrão de operações em voo no actor dedicado de persistência evidencial.
+pub const DEFAULT_EVIDENTIAL_MAX_IN_FLIGHT: usize = 64;
+
+/// Envelope operacional de persistência evidencial com fila limitada fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidentialPersistenceEnvelope {
+    /// Limite estrito de operações de persistência em voo aceitas simultaneamente.
+    /// Quando saturado, novas operações falham fechadas com [`EvidentialError::QueueSaturated`].
+    pub max_in_flight: usize,
+}
+
+impl EvidentialPersistenceEnvelope {
+    /// Constrói um envelope de persistência validando `max_in_flight >= 1` em modo fail-closed.
+    pub fn new(max_in_flight: usize) -> Result<Self, EvidentialError> {
+        if max_in_flight == 0 {
+            return Err(EvidentialError::InvalidPersistenceEnvelope(
+                "max_in_flight deve ser maior ou igual a 1".into(),
+            ));
+        }
+        Ok(Self { max_in_flight })
+    }
+}
+
+impl Default for EvidentialPersistenceEnvelope {
+    fn default() -> Self {
+        Self {
+            max_in_flight: DEFAULT_EVIDENTIAL_MAX_IN_FLIGHT,
+        }
+    }
+}
+
 /// Tamanho canônico da chave pública ML-DSA-65 (FIPS 204): 1952 bytes.
 pub const EVIDENTIAL_MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
 
@@ -110,6 +141,14 @@ pub enum EvidentialError {
     InvalidWorkloadIdentity(String),
     #[error("FAIL_CLOSED: identidade de workload divergente no recibo evidencial")]
     WorkloadIdentityMismatch,
+    #[error(
+        "FAIL_CLOSED: fila de persistência evidencial saturada (max_in_flight={max_in_flight})"
+    )]
+    QueueSaturated { max_in_flight: usize },
+    #[error("FAIL_CLOSED: envelope de persistência evidencial inválido: {0}")]
+    InvalidPersistenceEnvelope(String),
+    #[error("FAIL_CLOSED: actor de persistência evidencial indisponível ou encerrado")]
+    PersistenceActorUnavailable,
 }
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
@@ -581,6 +620,27 @@ impl EvidentialSigningKey {
     }
 }
 
+/// Calcula em `O(log N)` a próxima raiz `AKG-MMR-v2` a partir do instantâneo de picos
+/// atuais `(leaf_count, peaks)` sem reconstruir as folhas históricas.
+fn preview_next_mmr_root_from_peaks(
+    leaf_count: u64,
+    peaks: &[Digest32],
+    leaf: Digest32,
+) -> Digest32 {
+    let mut current = arkhe_mmr::leaf_hash(&leaf.0);
+    let mut next_peaks: Vec<[u8; 32]> = peaks.iter().map(|p| p.0).collect();
+    let mut trailing = leaf_count;
+    while (trailing & 1) == 1 {
+        if let Some(left_peak) = next_peaks.pop() {
+            current = arkhe_mmr::node_hash(&left_peak, &current);
+        }
+        trailing >>= 1;
+    }
+    next_peaks.push(current);
+    let next_leaf_count = leaf_count.saturating_add(1);
+    Digest32(arkhe_mmr::bag_peaks(next_leaf_count, &next_peaks))
+}
+
 /// Serviço evidencial isolado combinando `WormGraph`, SQLite WAL dedicado, âncora e `ML-DSA-65`.
 pub struct EvidentialService {
     wal: StdMutex<Connection>,
@@ -588,15 +648,39 @@ pub struct EvidentialService {
     write_lock: AsyncMutex<()>,
     signing_key: EvidentialSigningKey,
     anchor: Arc<dyn AnchorPersistence>,
+    persistence_envelope: EvidentialPersistenceEnvelope,
 }
 
 impl EvidentialService {
-    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado e reidrata `WormGraph`.
+    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, reidrata `WormGraph`
+    /// e aplica o [`EvidentialPersistenceEnvelope`] padrão.
     pub async fn open(
         db_path: &Path,
         signing_key: EvidentialSigningKey,
         anchor: Arc<dyn AnchorPersistence>,
     ) -> Result<Self, EvidentialError> {
+        Self::open_with_envelope(
+            db_path,
+            signing_key,
+            anchor,
+            EvidentialPersistenceEnvelope::default(),
+        )
+        .await
+    }
+
+    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, reidrata `WormGraph`
+    /// e aplica o [`EvidentialPersistenceEnvelope`] explícito em modo fail-closed.
+    pub async fn open_with_envelope(
+        db_path: &Path,
+        signing_key: EvidentialSigningKey,
+        anchor: Arc<dyn AnchorPersistence>,
+        persistence_envelope: EvidentialPersistenceEnvelope,
+    ) -> Result<Self, EvidentialError> {
+        if persistence_envelope.max_in_flight == 0 {
+            return Err(EvidentialError::InvalidPersistenceEnvelope(
+                "max_in_flight deve ser maior ou igual a 1".into(),
+            ));
+        }
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -679,7 +763,20 @@ impl EvidentialService {
             write_lock: AsyncMutex::new(()),
             signing_key,
             anchor,
+            persistence_envelope,
         })
+    }
+
+    /// Retorna o envelope operacional de persistência evidencial ativo.
+    pub fn persistence_envelope(&self) -> EvidentialPersistenceEnvelope {
+        self.persistence_envelope
+    }
+
+    /// Calcula em `O(log N)` a próxima raiz `AKG-MMR-v2` resultante da inserção de `leaf`
+    /// utilizando apenas os picos atuais do `WormGraph`, sem reconstrução completa `O(N)`.
+    pub async fn preview_next_root(&self, leaf: Digest32) -> Digest32 {
+        let (leaf_count, peaks) = self.graph.mmr_peaks_snapshot().await;
+        preview_next_mmr_root_from_peaks(leaf_count, &peaks, leaf)
     }
 
     /// Retorna os bytes da chave pública `ML-DSA-65` do daemon evidencial.

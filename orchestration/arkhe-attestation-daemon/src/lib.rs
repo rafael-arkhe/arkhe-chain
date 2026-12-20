@@ -9,9 +9,10 @@ pub mod verifier;
 pub use evidential::{
     send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_shutdown,
     AnchorPersistence, EvidentialError, EvidentialIpcCommand, EvidentialIpcResponse,
-    EvidentialService, EvidentialSigningKey, FileAnchorStore, PeerAuthPolicy,
-    SignedEvidentialReceipt, WorkloadIdentity, EVIDENTIAL_MLDSA65_CONTEXT,
-    EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN, EVIDENTIAL_MLDSA65_SK_LEN,
+    EvidentialPersistenceEnvelope, EvidentialService, EvidentialSigningKey, FileAnchorStore,
+    PeerAuthPolicy, SignedEvidentialReceipt, WorkloadIdentity, DEFAULT_EVIDENTIAL_MAX_IN_FLIGHT,
+    EVIDENTIAL_MLDSA65_CONTEXT, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
+    EVIDENTIAL_MLDSA65_SK_LEN,
 };
 
 pub use ipc::{
