@@ -1,8 +1,11 @@
 use arkhe_ann_spec::{
     verify_rsi_evidence_bundle_with_policy as rust_verify_rsi_evidence_bundle_with_policy,
-    AnnSpecError, ConvergenceBounds as RustConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError,
+    AnnSpecError, ConvergenceBounds as RustConvergenceBounds, EnvelopeStatus as RustEnvelopeStatus,
+    NumericalEnvelope as RustNumericalEnvelope, RsiEvidenceBundle, RsiEvidenceError,
     StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
-    DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
+    DEFAULT_MAX_CONDITION_NUMBER_FP, DEFAULT_MAX_GRAD_NORM_FP, DEFAULT_MAX_ITERATIONS,
+    DEFAULT_MAX_PRECISION_BITS, DEFAULT_MIN_PRECISION_BITS, DEFAULT_STEP_CONDITION_NUMBER_FP,
+    DEFAULT_STEP_PRECISION_BITS, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_cognition_bridge::{AcalSchemaError, AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION};
 use arkhe_cognition_sdk::{
@@ -39,9 +42,13 @@ fn ann_spec_error_to_py(err: AnnSpecError) -> PyErr {
         AnnSpecError::ConvergenceViolation => "ConvergenceViolation",
         AnnSpecError::NonFiniteMetric => "NonFiniteMetric",
         AnnSpecError::InvalidHistoryLimit => "InvalidHistoryLimit",
+        AnnSpecError::NumericalEnvelopeHold => "NumericalEnvelopeHold",
     };
     let msg = format!("[{variant}] {err}");
-    if matches!(err, AnnSpecError::ConvergenceViolation) {
+    if matches!(
+        err,
+        AnnSpecError::ConvergenceViolation | AnnSpecError::NumericalEnvelopeHold
+    ) {
         ConvergenceViolationError::new_err(msg)
     } else {
         AnnVerificationError::new_err(msg)
@@ -173,6 +180,147 @@ fn parse_digest_hex(field: &str, hex_str: &str) -> PyResult<Digest32> {
     })
 }
 
+#[pyclass(name = "EnvelopeStatus", eq, eq_int)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyEnvelopeStatus {
+    WithinEnvelope = 0,
+    Hold = 1,
+}
+
+impl From<RustEnvelopeStatus> for PyEnvelopeStatus {
+    fn from(status: RustEnvelopeStatus) -> Self {
+        match status {
+            RustEnvelopeStatus::WithinEnvelope => Self::WithinEnvelope,
+            RustEnvelopeStatus::Hold => Self::Hold,
+        }
+    }
+}
+
+#[pymethods]
+impl PyEnvelopeStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::WithinEnvelope => "WITHIN_ENVELOPE",
+            Self::Hold => "HOLD",
+        }
+    }
+
+    fn is_hold(&self) -> bool {
+        matches!(self, Self::Hold)
+    }
+
+    fn is_within_envelope(&self) -> bool {
+        matches!(self, Self::WithinEnvelope)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        match self {
+            Self::WithinEnvelope => "EnvelopeStatus.WithinEnvelope",
+            Self::Hold => "EnvelopeStatus.Hold",
+        }
+    }
+}
+
+#[pyclass(name = "NumericalEnvelope")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PyNumericalEnvelope {
+    inner: RustNumericalEnvelope,
+}
+
+#[pymethods]
+impl PyNumericalEnvelope {
+    #[new]
+    #[pyo3(signature = (
+        min_precision_bits = DEFAULT_MIN_PRECISION_BITS,
+        max_precision_bits = DEFAULT_MAX_PRECISION_BITS,
+        max_condition_number_fp = DEFAULT_MAX_CONDITION_NUMBER_FP,
+        max_iterations = DEFAULT_MAX_ITERATIONS,
+    ))]
+    fn new(
+        min_precision_bits: u16,
+        max_precision_bits: u16,
+        max_condition_number_fp: u64,
+        max_iterations: u64,
+    ) -> PyResult<Self> {
+        let inner = RustNumericalEnvelope::try_new(
+            min_precision_bits,
+            max_precision_bits,
+            max_condition_number_fp,
+            max_iterations,
+        )
+        .map_err(ann_spec_error_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn default() -> Self {
+        Self {
+            inner: RustNumericalEnvelope::default(),
+        }
+    }
+
+    #[getter]
+    fn min_precision_bits(&self) -> u16 {
+        self.inner.min_precision_bits
+    }
+
+    #[getter]
+    fn max_precision_bits(&self) -> u16 {
+        self.inner.max_precision_bits
+    }
+
+    #[getter]
+    fn max_condition_number_fp(&self) -> u64 {
+        self.inner.max_condition_number_fp
+    }
+
+    #[getter]
+    fn max_iterations(&self) -> u64 {
+        self.inner.max_iterations
+    }
+
+    fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(ann_spec_error_to_py)
+    }
+
+    #[pyo3(signature = (precision_bits, condition_number_fp, iteration = 0))]
+    fn evaluate(
+        &self,
+        precision_bits: u16,
+        condition_number_fp: u64,
+        iteration: u64,
+    ) -> PyEnvelopeStatus {
+        self.inner
+            .evaluate_step(precision_bits, condition_number_fp, iteration)
+            .into()
+    }
+
+    #[pyo3(signature = (metrics, iteration = None))]
+    fn evaluate_metrics(
+        &self,
+        metrics: &PyStepMetrics,
+        iteration: Option<u64>,
+    ) -> PyEnvelopeStatus {
+        self.inner
+            .evaluate_metrics(&metrics.inner, iteration)
+            .into()
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NumericalEnvelope(min_precision_bits={}, max_precision_bits={}, max_condition_number_fp={}, max_iterations={})",
+            self.inner.min_precision_bits,
+            self.inner.max_precision_bits,
+            self.inner.max_condition_number_fp,
+            self.inner.max_iterations,
+        )
+    }
+}
+
 #[pyclass(name = "ConvergenceBounds")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PyConvergenceBounds {
@@ -183,22 +331,29 @@ pub struct PyConvergenceBounds {
 impl PyConvergenceBounds {
     #[new]
     #[pyo3(signature = (
-        max_weight_norm_fp = 100 * FIXED_POINT_SCALE,
-        max_loss_delta_fp = 100_000,
-        min_entropy_fp = 0,
-        max_entropy_fp = 100 * FIXED_POINT_SCALE,
+        max_weight_norm_fp = None,
+        max_loss_delta_fp = None,
+        min_entropy_fp = None,
+        max_entropy_fp = None,
+        numerical_envelope = None,
     ))]
     fn new(
-        max_weight_norm_fp: u64,
-        max_loss_delta_fp: i64,
-        min_entropy_fp: u64,
-        max_entropy_fp: u64,
+        max_weight_norm_fp: Option<u64>,
+        max_loss_delta_fp: Option<i64>,
+        min_entropy_fp: Option<u64>,
+        max_entropy_fp: Option<u64>,
+        numerical_envelope: Option<PyNumericalEnvelope>,
     ) -> PyResult<Self> {
-        let inner = RustConvergenceBounds::try_new(
-            max_weight_norm_fp,
-            max_loss_delta_fp,
-            min_entropy_fp,
-            max_entropy_fp,
+        let defaults = RustConvergenceBounds::default();
+        let envelope = numerical_envelope
+            .map(|e| e.inner)
+            .unwrap_or(defaults.numerical_envelope);
+        let inner = RustConvergenceBounds::try_new_with_envelope(
+            max_weight_norm_fp.unwrap_or(defaults.max_weight_norm_fp),
+            max_loss_delta_fp.unwrap_or(defaults.max_loss_delta_fp),
+            min_entropy_fp.unwrap_or(defaults.min_entropy_fp),
+            max_entropy_fp.unwrap_or(defaults.max_entropy_fp),
+            envelope,
         )
         .map_err(ann_spec_error_to_py)?;
         Ok(Self { inner })
@@ -238,6 +393,13 @@ impl PyConvergenceBounds {
         self.inner.max_entropy_fp
     }
 
+    #[getter]
+    fn numerical_envelope(&self) -> PyNumericalEnvelope {
+        PyNumericalEnvelope {
+            inner: self.inner.numerical_envelope,
+        }
+    }
+
     fn validate(&self) -> PyResult<()> {
         self.inner.validate().map_err(ann_spec_error_to_py)
     }
@@ -246,6 +408,17 @@ impl PyConvergenceBounds {
         self.inner
             .validate_metrics(&metrics.inner)
             .map_err(ann_spec_error_to_py)
+    }
+
+    #[pyo3(signature = (metrics, iteration = None))]
+    fn evaluate_envelope(
+        &self,
+        metrics: &PyStepMetrics,
+        iteration: Option<u64>,
+    ) -> PyEnvelopeStatus {
+        self.inner
+            .evaluate_envelope(&metrics.inner, iteration)
+            .into()
     }
 
     fn validate_against_policy(&self, policy: &PyConvergenceBounds) -> PyResult<()> {
@@ -260,11 +433,15 @@ impl PyConvergenceBounds {
 
     fn __repr__(&self) -> String {
         format!(
-            "ConvergenceBounds(max_weight_norm_fp={}, max_loss_delta_fp={}, min_entropy_fp={}, max_entropy_fp={})",
+            "ConvergenceBounds(max_weight_norm_fp={}, max_loss_delta_fp={}, min_entropy_fp={}, max_entropy_fp={}, numerical_envelope=NumericalEnvelope(min_precision_bits={}, max_precision_bits={}, max_condition_number_fp={}, max_iterations={}))",
             self.inner.max_weight_norm_fp,
             self.inner.max_loss_delta_fp,
             self.inner.min_entropy_fp,
             self.inner.max_entropy_fp,
+            self.inner.numerical_envelope.min_precision_bits,
+            self.inner.numerical_envelope.max_precision_bits,
+            self.inner.numerical_envelope.max_condition_number_fp,
+            self.inner.numerical_envelope.max_iterations,
         )
     }
 }
@@ -278,16 +455,56 @@ pub struct PyStepMetrics {
 #[pymethods]
 impl PyStepMetrics {
     #[new]
-    fn new(weight_norm_fp: u64, loss_delta_fp: i64, entropy_fp: u64) -> Self {
+    #[pyo3(signature = (
+        weight_norm_fp,
+        loss_delta_fp,
+        entropy_fp,
+        *,
+        precision_bits = DEFAULT_STEP_PRECISION_BITS,
+        condition_number_fp = DEFAULT_STEP_CONDITION_NUMBER_FP,
+        iteration = 0,
+    ))]
+    fn new(
+        weight_norm_fp: u64,
+        loss_delta_fp: i64,
+        entropy_fp: u64,
+        precision_bits: u16,
+        condition_number_fp: u64,
+        iteration: u64,
+    ) -> Self {
         Self {
-            inner: RustStepMetrics::new(weight_norm_fp, loss_delta_fp, entropy_fp),
+            inner: RustStepMetrics::new(weight_norm_fp, loss_delta_fp, entropy_fp)
+                .with_numerical_state(precision_bits, condition_number_fp, iteration),
         }
     }
 
     #[staticmethod]
-    fn from_f64(weight_norm: f64, loss_delta: f64, entropy: f64) -> PyResult<Self> {
-        let inner = RustStepMetrics::try_from_f64(weight_norm, loss_delta, entropy)
-            .map_err(ann_spec_error_to_py)?;
+    #[pyo3(signature = (
+        weight_norm,
+        loss_delta,
+        entropy,
+        *,
+        precision_bits = DEFAULT_STEP_PRECISION_BITS,
+        condition_number = 1.0,
+        iteration = 0,
+    ))]
+    fn from_f64(
+        weight_norm: f64,
+        loss_delta: f64,
+        entropy: f64,
+        precision_bits: u16,
+        condition_number: f64,
+        iteration: u64,
+    ) -> PyResult<Self> {
+        let inner = RustStepMetrics::try_from_f64_with_numerical_state(
+            weight_norm,
+            loss_delta,
+            entropy,
+            precision_bits,
+            condition_number,
+            iteration,
+        )
+        .map_err(ann_spec_error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -306,14 +523,34 @@ impl PyStepMetrics {
         self.inner.entropy_fp
     }
 
+    #[getter]
+    fn precision_bits(&self) -> u16 {
+        self.inner.precision_bits
+    }
+
+    #[getter]
+    fn condition_number_fp(&self) -> u64 {
+        self.inner.condition_number_fp
+    }
+
+    #[getter]
+    fn iteration(&self) -> u64 {
+        self.inner.iteration
+    }
+
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "StepMetrics(weight_norm_fp={}, loss_delta_fp={}, entropy_fp={})",
-            self.inner.weight_norm_fp, self.inner.loss_delta_fp, self.inner.entropy_fp
+            "StepMetrics(weight_norm_fp={}, loss_delta_fp={}, entropy_fp={}, precision_bits={}, condition_number_fp={}, iteration={})",
+            self.inner.weight_norm_fp,
+            self.inner.loss_delta_fp,
+            self.inner.entropy_fp,
+            self.inner.precision_bits,
+            self.inner.condition_number_fp,
+            self.inner.iteration,
         )
     }
 }
@@ -385,12 +622,33 @@ impl PyWindingAccumulatorState {
         }
     }
 
+    #[getter]
+    fn iteration_count(&self) -> u64 {
+        self.inner.iteration_count()
+    }
+
+    fn evaluate_envelope(&self, metrics: &PyStepMetrics) -> PyEnvelopeStatus {
+        self.inner.evaluate_envelope(&metrics.inner).into()
+    }
+
     fn wind_step(&mut self, state_delta: &[u8], metrics: &PyStepMetrics) -> PyResult<String> {
         let next = self
             .inner
             .wind_step(state_delta, &metrics.inner)
             .map_err(ann_spec_error_to_py)?;
         Ok(next.to_hex())
+    }
+
+    fn wind_step_with_status(
+        &mut self,
+        state_delta: &[u8],
+        metrics: &PyStepMetrics,
+    ) -> PyResult<(PyEnvelopeStatus, Option<String>)> {
+        let (status, digest) = self
+            .inner
+            .wind_step_with_status(state_delta, &metrics.inner)
+            .map_err(ann_spec_error_to_py)?;
+        Ok((status.into(), digest.map(|d| d.to_hex())))
     }
 
     fn verify_state_transition(
@@ -684,8 +942,18 @@ fn acal_schema_error_to_py(err: AcalSchemaError) -> PyErr {
         } => AnnVerificationError::new_err(format!(
             "[InvalidProvenanceTau] invalid_provenance_tau: provenance='{provenance}', tau_status='{tau_status}': {reason}"
         )),
+        AcalSchemaError::UngroundedSelfReport(reason) => AnnVerificationError::new_err(format!(
+            "[UngroundedSelfReport] ungrounded_acal_self_report: {reason}"
+        )),
         AcalSchemaError::MalformedField(reason) => AnnVerificationError::new_err(format!(
             "[MalformedField] malformed_acal_field: {reason}"
+        )),
+        AcalSchemaError::LesionNotApplied {
+            target,
+            applied,
+            active_now,
+        } => AnnVerificationError::new_err(format!(
+            "[LesionNotApplied] acal_lesion_not_applied: target='{target}', applied={applied}, active_now={active_now}"
         )),
         AcalSchemaError::InvalidAttestationSignature(reason) => AnnVerificationError::new_err(
             format!("[InvalidAttestationSignature] invalid_acal_attestation_signature: {reason}"),
@@ -946,6 +1214,8 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "ConvergenceViolationError",
         py.get_type::<ConvergenceViolationError>(),
     )?;
+    m.add_class::<PyEnvelopeStatus>()?;
+    m.add_class::<PyNumericalEnvelope>()?;
     m.add_class::<PyConvergenceBounds>()?;
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;

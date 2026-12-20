@@ -1458,6 +1458,8 @@ pub struct CognitiveEndpoint {
     pub token: String,
     pub delegation_key: Option<Vec<u8>>,
     pub allow_static_dev_token: bool,
+    pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<crate::http_auth::FencingEpochGuard>,
 }
 
 impl CognitiveEndpoint {
@@ -1467,6 +1469,8 @@ impl CognitiveEndpoint {
             token: token.into(),
             delegation_key: None,
             allow_static_dev_token: true,
+            jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(crate::http_auth::FencingEpochGuard::default()),
         }
     }
 
@@ -1477,6 +1481,8 @@ impl CognitiveEndpoint {
             token: auth.static_dev_token,
             delegation_key: auth.delegation_key,
             allow_static_dev_token: auth.allow_static_dev_token,
+            jti_replay_cache: auth.jti_replay_cache,
+            fencing_epoch_guard: auth.fencing_epoch_guard,
         }
     }
 
@@ -1565,7 +1571,9 @@ async fn require_cognition_auth(
             allow_static_dev_token: ep.allow_static_dev_token,
             static_token: &ep.token,
             static_actor: "cognition-static-dev",
-            jti_replay_cache: None,
+            jti_replay_cache: &ep.jti_replay_cache,
+            fencing_epoch_guard: &ep.fencing_epoch_guard,
+            require_fencing_epoch: crate::http_auth::is_mutating_http_method(request.method()),
         },
         locale,
     )?;
@@ -2574,6 +2582,7 @@ mod tests {
                     .uri("/v1/cognition/rag/ground")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(rag_payload("tenant-alpha")))
                     .unwrap(),
             )
@@ -2586,7 +2595,7 @@ mod tests {
         assert_eq!(scope_body["required_scope"], SCOPE_COGNITION_EXECUTE);
 
         // 2. Token delegado `cognition:execute` de `tenant-alpha` tentando operar em `tenant-beta` -> 403 ACTOR_MISMATCH.
-        let exec_token = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-2");
+        let exec_token_1 = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-2");
         let mismatch_resp = app
             .clone()
             .oneshot(
@@ -2594,7 +2603,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/v1/cognition/rag/ground")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token_1}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(rag_payload("tenant-beta")))
                     .unwrap(),
             )
@@ -2606,7 +2616,8 @@ mod tests {
                 .unwrap();
         assert_eq!(mismatch_body["code"], "ACTOR_MISMATCH");
 
-        // 3. Mesmo token tentando `/v1/cognition/plan` com `intent.requested_by` divergente -> 403 ACTOR_MISMATCH.
+        // 3. Token delegado tentando `/v1/cognition/plan` com `intent.requested_by` divergente -> 403 ACTOR_MISMATCH.
+        let exec_token_2 = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-3");
         let plan_mismatch_resp = app
             .clone()
             .oneshot(
@@ -2614,7 +2625,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/v1/cognition/plan")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token_2}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "3")
                     .body(Body::from(
                         serde_json::to_vec(&ConstrainedPlanRequest {
                             intent: WorkIntent {
@@ -2655,13 +2667,15 @@ mod tests {
         assert_eq!(plan_mismatch_body["code"], "ACTOR_MISMATCH");
 
         // 4. Token delegado `cognition:execute` com `tenant` coincidente com `auth.actor` -> 200 OK.
+        let exec_token_3 = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-4");
         let ok_resp = app
             .oneshot(
                 HttpRequest::builder()
                     .method(Method::POST)
                     .uri("/v1/cognition/rag/ground")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token_3}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "4")
                     .body(Body::from(rag_payload("tenant-alpha")))
                     .unwrap(),
             )
@@ -2863,6 +2877,7 @@ mod tests {
                 monitored_evaluations: 1,
                 last_report: None,
                 last_route_observation: None,
+                regime_shift: None,
                 last_derived_noise_level: Some(0.9),
                 last_tau_label: Some(self.tau_label.clone()),
                 schema_active: true,

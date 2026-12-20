@@ -122,6 +122,7 @@ fn build_restarted_runtime_router(
         latest_formal_state: Arc::new(Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
         #[cfg(feature = "cognition-full")]

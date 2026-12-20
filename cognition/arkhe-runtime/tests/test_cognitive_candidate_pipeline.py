@@ -51,10 +51,13 @@ from arkhe_runtime.eval_harness import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    CognitivePreregContract,
     DatasetIdentity,
     EnvironmentIdentity,
     EpistemicTypeViolationError,
@@ -63,6 +66,7 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
+    sign_cognitive_prereg_contract,
 )
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
@@ -101,6 +105,7 @@ def _make_manifest(
     *,
     code_digest: str = _hex64("2"),
     model_digest: str = _hex64("1"),
+    prereg_contract: CognitivePreregContract | None = None,
 ) -> ExperimentManifest:
     return ExperimentManifest(
         experiment_id="exp-f3-cognitive-001",
@@ -160,6 +165,18 @@ def _make_manifest(
             grants_execution_authority=False,
         ),
         created_at=1_700_000_000,
+        cognitive_prereg_contract=prereg_contract,
+    )
+
+
+def _make_prereg(manifest: ExperimentManifest, priv_hex: str) -> CognitivePreregContract:
+    return sign_cognitive_prereg_contract(
+        contract_id=f"prereg-{manifest.experiment_id}",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_700_000_005,
+        signer_private_key_hex=priv_hex,
     )
 
 
@@ -397,6 +414,7 @@ def test_four_role_separation_rejects_self_approval_and_shared_identities() -> N
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     spoofed_proposal = _make_proposal(baseline, generator_actor_id="gov-promotion-board")
     with pytest.raises(RoleSeparationViolationError):
@@ -459,6 +477,7 @@ def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split(
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     with pytest.raises(IsolatedRuntimeViolationError):
         pipeline.evaluate_candidate(
@@ -495,6 +514,7 @@ def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> Non
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     _, valid_verdict = pipeline.evaluate_candidate(
@@ -543,6 +563,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     with pytest.raises(BaselineIntegrityError):
         verify_frozen_baseline(baseline, expected_artifact_digest=_hex64("0"))
 
+    prereg = _make_prereg(manifest, priv_hex)
     pipeline = CognitiveCandidatePipeline(
         manifest=manifest,
         roster=roster,
@@ -550,6 +571,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     proposal = _make_proposal(baseline)
@@ -608,7 +630,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     )
     assert valid_verdict.status is ProtocolVerdictStatus.PASSED
 
-    mutated_manifest = _make_manifest(code_digest=_hex64("9"))
+    mutated_manifest = _make_manifest(code_digest=_hex64("9"), prereg_contract=prereg)
     updated_tasks, invalidated = invalidate_on_dependency_change(
         (valid_verdict.task_record,),
         mutated_manifest,
@@ -663,6 +685,7 @@ def test_bounded_cycle_budget_and_iteration_overrun_trigger_atomic_rollback() ->
         budget=budget_tight,
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     clock = iter(range(1_700_000_100, 1_700_000_500))
 
@@ -702,6 +725,7 @@ def test_bounded_cycle_budget_and_iteration_overrun_trigger_atomic_rollback() ->
         budget=iter_budget,
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     clock2 = iter(range(1_700_000_100, 1_700_000_500))
     iter_result = iter_pipeline.run_bounded_cycle(
@@ -755,6 +779,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
         )
 
     # Tentativa de declarar AGI global -> rejeitada fail-closed (F0-I02)
+    prereg = _make_prereg(manifest, priv_hex)
     with pytest.raises(ScopeAuthorityViolationError):
         instrument.run_cognitive_candidate_cycle(
             manifest=manifest,
@@ -770,6 +795,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
             measured_at=1_700_000_100,
             expires_at=1_700_003_600,
             now_fn=lambda: 1_700_000_120,
+            prereg_contract=prereg,
         )
 
     # Promoção técnica válida no escopo do runtime cognitivo
@@ -785,6 +811,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        prereg_contract=prereg,
     )
     assert promoted_result.protocol_version == COGNITIVE_RUNTIME_INTEGRATION_VERSION
     assert promoted_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
@@ -823,6 +850,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         CanonicalCandidateIntake.from_experiment_contract(proposal, None)  # type: ignore[arg-type]
     assert exc_no_manifest.value.reason == "missing_canonical_experiment_contract"
 
+    prereg = _make_prereg(manifest, priv_hex)
     pipeline = CognitiveCandidatePipeline(
         manifest=manifest,
         roster=roster,
@@ -830,6 +858,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         budget=CandidateCycleBudget(),
         key_registry=registry,
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
 
@@ -939,6 +968,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        prereg_contract=prereg,
     )
     assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert cycle_result.global_agi_validated is False
@@ -1033,7 +1063,11 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
         )
 
     # 3. Contrato válido passa ponta a ponta e decide_promotion rejeita current_manifest inválido/sem contrato
-    valid_manifest = replace(manifest_without_contract, pretraining_arch_contract=valid_contract)
+    valid_manifest = replace(
+        manifest_without_contract,
+        pretraining_arch_contract=valid_contract,
+        cognitive_prereg_contract=_make_prereg(manifest_without_contract, priv_hex),
+    )
     valid_baseline = _make_baseline(valid_manifest)
     pipeline = CognitiveCandidatePipeline(
         manifest=valid_manifest,
@@ -1098,3 +1132,131 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert decision.global_agi_validated is False
     assert decision.operational_authority_granted is False
+
+
+def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -> None:
+    """Teste consumidor: runner PyTorch μP reduz loss, separa Muon/AdamW e emite MuPCoordinateCheckSpec aceito pelo pipeline."""
+    from arkhe_runtime.pretraining_mup_runner import (
+        PretrainingDependencyError,
+        WSDSchedule,
+        build_scale_config,
+        build_verified_pretraining_contract,
+        run_mup_coordinate_check,
+        run_pretraining_steps,
+    )
+
+    # Verifica presets e schedule WSD puros mesmo antes do guard de PyTorch (isolamento de [pretrain])
+    cpu_cfg = build_scale_config("cpu_1m")
+    assert cpu_cfg.qk_norm is True
+    assert cpu_cfg.mup_enabled is True
+    assert cpu_cfg.n_heads % cpu_cfg.n_kv_heads == 0
+
+    schedule = WSDSchedule(peak_lr=3e-3, warmup_steps=2, stable_steps=4, decay_steps=2)
+    assert schedule.lr_at(0) < schedule.lr_at(1) == schedule.lr_at(2)
+    assert schedule.lr_at(schedule.total_steps - 1) < schedule.peak_lr
+
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        with pytest.raises(PretrainingDependencyError):
+            run_pretraining_steps(cpu_cfg, schedule, device="cpu")
+        pytest.skip("Extra opcional [pretrain] (PyTorch) não instalado neste ambiente.")
+
+    # 1. Smoke test real em CPU (mini-modelo ~1M): queda de loss + partição disjunta Muon/AdamW + QAT/BitLLM
+    smoke = run_pretraining_steps(
+        cpu_cfg,
+        schedule,
+        device="cpu",
+        batch_size=4,
+        seq_len=16,
+        seed=17,
+    )
+    assert smoke.final_loss < smoke.initial_loss
+    assert smoke.muon_param_count > 0
+    assert smoke.adamw_param_count > 0
+    assert smoke.total_params == smoke.muon_param_count + smoke.adamw_param_count
+    assert set(smoke.optimizer_partition.muon_param_groups).isdisjoint(
+        set(smoke.optimizer_partition.adamw_param_groups)
+    )
+    assert smoke.qat_export.quantized_layer_count > 0
+    assert len(smoke.qat_export.export_digest) == 64
+
+    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com evidence_digest real
+    coord = run_mup_coordinate_check(
+        cpu_cfg,
+        measured_widths=(64, 128, 256),
+        lr_grid=(2e-3, 5e-3),
+        warmup_steps=2,
+        stable_steps=4,
+        decay_steps=2,
+        batch_size=4,
+        seq_len=16,
+        device="cpu",
+        seed=17,
+    )
+    assert coord.spec.coordinate_check_passed is True
+    assert coord.spec.hyperparams_exported is True
+    assert coord.spec.measured_widths == (64, 128, 256)
+    assert coord.spec.evidence_digest is not None
+    assert len(coord.spec.evidence_digest) == 64
+
+    contract = build_verified_pretraining_contract(coord)
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    base_manifest = _make_manifest()
+    manifest = replace(
+        base_manifest,
+        pretraining_arch_contract=contract,
+        cognitive_prereg_contract=_make_prereg(base_manifest, priv_hex),
+    )
+    baseline = _make_baseline(manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    intake = pipeline.bind_candidate(_make_proposal(baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    decision = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert decision.promoted is True
+    assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+
+    # 3. Adulteração de evidence_digest ou measured_widths é rejeitada fail-closed pelo consumidor
+    tampered_manifest = replace(
+        manifest,
+        pretraining_arch_contract=replace(
+            contract,
+            mup_coordinate_check=replace(
+                coord.spec,
+                evidence_digest="not-a-sha256",
+            ),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_tampered:
+        pipeline.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            current_manifest=tampered_manifest,
+        )
+    assert exc_tampered.value.reason == "invalid_evidence_digest"

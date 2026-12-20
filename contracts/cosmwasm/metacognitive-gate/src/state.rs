@@ -2,7 +2,9 @@ use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Addr, Binary};
 use cw_storage_plus::{Item, Map};
 
-use crate::msg::{GateLedgerEntry, GatePolicyMsg, GovernanceMandateMsg, MirrorLedgerEntry};
+use crate::msg::{
+    GateLedgerEntry, GatePolicyMsg, GovernanceMandateMsg, MirrorLedgerEntry, SkillRevocationEvent,
+};
 
 /// Configuração imutável do adaptador espelho vinculado ao hub de governança EVM.
 #[cw_serde]
@@ -55,3 +57,4 @@ pub const SUPERSEDED_HASHES: Map<&str, bool> = Map::new("superseded_hashes");
 pub const APPROVED_TRANSITIONS: Map<(&str, &str), bool> = Map::new("approved_transitions");
 pub const REGISTERED_MODELS: Map<&str, bool> = Map::new("registered_models");
 pub const MANDATES: Map<&str, GovernanceMandateMsg> = Map::new("mandates");
+pub const REVOKED_SKILLS: Map<&str, SkillRevocationEvent> = Map::new("revoked_skills");
