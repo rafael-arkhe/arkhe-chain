@@ -13,7 +13,8 @@ use crate::state::{
     MODEL_SCHEMES, SCHEME_BN254_GROTH16, SCHEME_POLICIES,
 };
 use crate::verifiers::{
-    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_tee_co_attestation,
+    decode_hex32, decode_non_zero_workload_id, validate_verifying_key, verify_proof_by_backend,
+    verify_public_input_workload_id, verify_tee_co_attestation,
 };
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
@@ -324,6 +325,7 @@ pub fn execute(
             model_id,
             proof_scheme_id,
             action_digest_hex,
+            workload_id,
             proof_envelope,
             public_inputs_hex,
             tee_attestation,
@@ -354,8 +356,14 @@ pub fn execute(
             }
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
+            let workload_id_bytes = decode_non_zero_workload_id(&workload_id)?;
 
             verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
+            verify_public_input_workload_id(
+                &policy.backend,
+                &public_inputs_hex,
+                &workload_id_bytes,
+            )?;
 
             let action_digest = decode_hex32(&action_digest_hex)
                 .map_err(|reason| ContractError::InvalidProof { reason })?;
@@ -371,14 +379,21 @@ pub fn execute(
                 env.block.time.seconds(),
                 &proof_scheme_id,
                 &action_digest,
+                &workload_id_bytes,
                 &proof_digest,
                 &tee,
             )?;
+
+            let norm_workload_id: String = workload_id_bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
 
             Ok(Response::new()
                 .add_attribute("action", "verify_co_attested_action")
                 .add_attribute("model_id", model_id)
                 .add_attribute("proof_scheme_id", proof_scheme_id)
+                .add_attribute("workload_id", norm_workload_id)
                 .add_attribute("decision", "APPROVED"))
         }
     }
@@ -745,12 +760,13 @@ mod tests {
         env: &Env,
         scheme_id: &str,
         action_digest: &[u8; 32],
+        workload_id: &[u8; 32],
         proof_bytes: &[u8],
         issued_at: u64,
     ) -> TeeAttestationEnvelope {
         let proof_digest: [u8; 32] = *blake3::hash(proof_bytes).as_bytes();
         let report_data =
-            derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
+            derive_co_attestation_report_data(scheme_id, action_digest, workload_id, &proof_digest);
         let signing_digest = compute_tee_signing_hash(
             &env.block.chain_id,
             env.contract.address.as_str(),
@@ -761,6 +777,7 @@ mod tests {
         let sig: Signature = sk.sign_prehash(&signing_digest).unwrap();
         let normalized = sig.normalize_s();
         TeeAttestationEnvelope {
+            workload_id: to_hex32(*workload_id),
             measurement_hex: MEASUREMENT_HEX.to_string(),
             report_data: Binary::from(report_data.to_vec()),
             issued_at,
@@ -868,6 +885,7 @@ mod tests {
             &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
+            &inp1,
             pq_proof.as_slice(),
             env.block.time.seconds(),
         );
@@ -880,6 +898,7 @@ mod tests {
                 model_id: "model-pq-1".to_string(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(inp1),
                 proof_envelope: pq_proof,
                 public_inputs_hex: vec![to_hex32(inp0), to_hex32(inp1)],
                 tee_attestation: Some(tee),
@@ -1110,6 +1129,7 @@ mod tests {
             &env,
             SCHEME_BN254_GROTH16,
             &action_digest,
+            &bn_x1,
             bn_proof.as_slice(),
             1_800_000_000,
         );
@@ -1123,6 +1143,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bn_x1),
                 proof_envelope: bn_proof.clone(),
                 public_inputs_hex: vec![to_hex32(bn_x0), to_hex32(bn_x1)],
                 tee_attestation: None,
@@ -1140,6 +1161,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bn_x1),
                 proof_envelope: bn_proof.clone(),
                 public_inputs_hex: vec![to_hex32(bn_x0), to_hex32(bn_x1)],
                 tee_attestation: Some(bn_tee.clone()),
@@ -1158,6 +1180,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bn_x1),
                 proof_envelope: bn_proof.clone(),
                 public_inputs_hex: vec![to_hex32(mutated_x0), to_hex32(bn_x1)],
                 tee_attestation: Some(bn_tee.clone()),
@@ -1175,6 +1198,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bn_x1),
                 proof_envelope: bn_proof.clone(),
                 public_inputs_hex: vec![to_hex32([0xffu8; 32]), to_hex32(bn_x1)],
                 tee_attestation: Some(bn_tee.clone()),
@@ -1190,6 +1214,7 @@ mod tests {
             &env,
             SCHEME_BLS12_381_GROTH16,
             &action_digest,
+            &bls_x1,
             bls_proof.as_slice(),
             1_800_000_000,
         );
@@ -1201,6 +1226,7 @@ mod tests {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bls_x1),
                 proof_envelope: bls_proof.clone(),
                 public_inputs_hex: vec![to_hex32(bls_x0), to_hex32(bls_x1)],
                 tee_attestation: Some(bls_tee.clone()),
@@ -1217,6 +1243,7 @@ mod tests {
             &env,
             SCHEME_BLS12_381_GROTH16,
             &action_digest,
+            &bls_x1,
             tampered_bls_bin.as_slice(),
             1_800_000_000,
         );
@@ -1228,6 +1255,7 @@ mod tests {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bls_x1),
                 proof_envelope: tampered_bls_bin,
                 public_inputs_hex: vec![to_hex32(bls_x0), to_hex32(bls_x1)],
                 tee_attestation: Some(tampered_bls_tee),
@@ -1247,6 +1275,7 @@ mod tests {
                 model_id: "model-bls12".into(),
                 proof_scheme_id: SCHEME_BLS12_381_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bls_x1),
                 proof_envelope: bls_proof,
                 public_inputs_hex: vec![to_hex32(bls_x0), to_hex32(mutated_bls_x1)],
                 tee_attestation: Some(bls_tee),
@@ -1264,6 +1293,7 @@ mod tests {
             &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
+            &pq_x1,
             pq_proof.as_slice(),
             1_800_000_000,
         );
@@ -1275,6 +1305,7 @@ mod tests {
                 model_id: "model-pq".into(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(pq_x1),
                 proof_envelope: pq_proof.clone(),
                 public_inputs_hex: vec![to_hex32(pq_x0), to_hex32(pq_x1)],
                 tee_attestation: Some(pq_tee.clone()),
@@ -1292,6 +1323,7 @@ mod tests {
             &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
+            &pq_x1,
             tampered_pq_bin.as_slice(),
             1_800_000_000,
         );
@@ -1303,6 +1335,7 @@ mod tests {
                 model_id: "model-pq".into(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(pq_x1),
                 proof_envelope: tampered_pq_bin,
                 public_inputs_hex: vec![to_hex32(pq_x0), to_hex32(pq_x1)],
                 tee_attestation: Some(tampered_pq_tee),
@@ -1320,6 +1353,7 @@ mod tests {
             &env,
             SCHEME_PQ_STARK_HASH,
             &action_digest,
+            &pq_x1,
             wrong_img_bin.as_slice(),
             1_800_000_000,
         );
@@ -1331,6 +1365,7 @@ mod tests {
                 model_id: "model-pq".into(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(pq_x1),
                 proof_envelope: wrong_img_bin,
                 public_inputs_hex: vec![to_hex32(pq_x0), to_hex32(pq_x1)],
                 tee_attestation: Some(wrong_img_tee),
@@ -1350,6 +1385,7 @@ mod tests {
                 model_id: "model-pq".into(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(pq_x1),
                 proof_envelope: pq_proof,
                 public_inputs_hex: vec![to_hex32(mutated_pq_x0), to_hex32(pq_x1)],
                 tee_attestation: Some(pq_tee),
@@ -1368,6 +1404,7 @@ mod tests {
                 model_id: "model-bn254".into(),
                 proof_scheme_id: SCHEME_BN254_GROTH16.into(),
                 action_digest_hex: to_hex32(action_digest),
+                workload_id: to_hex32(bn_x1),
                 proof_envelope: bn_proof,
                 public_inputs_hex: vec![to_hex32(bn_x0), to_hex32(bn_x1)],
                 tee_attestation: Some(bn_tee),
@@ -1399,18 +1436,31 @@ mod tests {
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect();
 
-            // 1. Verifica BLAKE3 proof digest e TEE report_data publicados.
+            // 1. Verifica BLAKE3 proof digest, compatibilidade V2 publicada e derivação vinculada ao workload_id.
             let actual_digest = *blake3::hash(&proof_bytes).as_bytes();
             let expected_digest =
                 decode_hex32(vec["proof_digest_blake3_hex"].as_str().unwrap()).unwrap();
             assert_eq!(actual_digest, expected_digest);
 
-            let actual_rd =
-                derive_co_attestation_report_data(scheme_id, &action_digest, &actual_digest);
+            let v2_rd = arkhe_tee::co_attestation::derive_co_attestation_report_data_bytes(
+                scheme_id.as_bytes(),
+                &action_digest,
+                &actual_digest,
+            );
             let expected_rd =
                 crate::verifiers::decode_hex(vec["expected_tee_report_data_hex"].as_str().unwrap())
                     .unwrap();
-            assert_eq!(actual_rd.as_slice(), expected_rd.as_slice());
+            assert_eq!(v2_rd.as_slice(), expected_rd.as_slice());
+
+            let vec_workload_id = decode_hex32(&pub_inputs[1]).unwrap();
+            let bound_rd = derive_co_attestation_report_data(
+                scheme_id,
+                &action_digest,
+                &vec_workload_id,
+                &actual_digest,
+            );
+            assert_eq!(&bound_rd[32..], &[0u8; 32]);
+            assert_ne!(bound_rd.as_slice(), expected_rd.as_slice());
 
             // 2. Verifica criptograficamente a prova real publicada pelo backend correspondente.
             let policy = match scheme_id {

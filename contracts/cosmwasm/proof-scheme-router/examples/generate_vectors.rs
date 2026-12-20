@@ -257,8 +257,13 @@ fn main() {
         .serialize_compressed(&mut bn_proof_compressed)
         .unwrap();
     let bn_digest = *blake3::hash(&bn_proof_compressed).as_bytes();
-    let bn_tee_rd =
-        derive_co_attestation_report_data("PROOF_SCHEME_BN254_GROTH16", &action_digest, &bn_digest);
+    let bn_workload_id = be32(bn_x1);
+    let bn_tee_rd = derive_co_attestation_report_data(
+        "PROOF_SCHEME_BN254_GROTH16",
+        &action_digest,
+        &bn_workload_id,
+        &bn_digest,
+    );
 
     // 2. BLS12-381 Groth16 real ceremony + proof
     let mut bls_rng = ChaCha20Rng::from_seed([0xB6u8; 32]);
@@ -302,9 +307,11 @@ fn main() {
         .serialize_compressed(&mut bls_proof_compressed)
         .unwrap();
     let bls_digest = *blake3::hash(&bls_proof_compressed).as_bytes();
+    let bls_workload_id = be32(bls_x1);
     let bls_tee_rd = derive_co_attestation_report_data(
         "PROOF_SCHEME_BLS12_381_GROTH16",
         &action_digest,
+        &bls_workload_id,
         &bls_digest,
     );
 
@@ -337,8 +344,12 @@ fn main() {
     pq_cw_envelope.extend_from_slice(&final_state.as_int().to_be_bytes());
     pq_cw_envelope.extend_from_slice(&winter_bytes);
     let pq_digest = *blake3::hash(&pq_cw_envelope).as_bytes();
-    let pq_tee_rd =
-        derive_co_attestation_report_data("PROOF_SCHEME_PQ_STARK_HASH", &action_digest, &pq_digest);
+    let pq_tee_rd = derive_co_attestation_report_data(
+        "PROOF_SCHEME_PQ_STARK_HASH",
+        &action_digest,
+        &pq_x1,
+        &pq_digest,
+    );
 
     // Write circuits/schemes/bls12_381_groth16.json
     let bls_scheme = json!({

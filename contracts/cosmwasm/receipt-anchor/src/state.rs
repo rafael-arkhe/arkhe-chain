@@ -98,6 +98,23 @@ pub struct FunctionalEvidenceRef {
     pub provenance: String,
     /// Rótulo epistêmico explícito `τ` (`"CONFIRMADO"`, `"REPORTADO"`, `"DERIVADO"`, `"HIPÓTESE"` ou `"NÃO ENCONTRADO"`).
     pub tau_label: String,
+    /// Identificador obrigatório do compromisso pré-registrado (`CommitPrereg`) associado à avaliação/benchmark.
+    pub prereg_id: String,
+}
+
+/// Compromisso imutável de pré-registro de protocolo de avaliação/benchmark ACAL.
+#[cw_serde]
+pub struct PreregCommitment {
+    /// Identificador único do pré-registro (chave primária imutável WORM).
+    pub prereg_id: String,
+    /// Hash criptográfico de 32 bytes (hex normalizado com prefixo `0x`) do protocolo pré-registrado.
+    pub protocol_hash: String,
+    /// Quantidade de sementes declaradas no protocolo pré-registrado (`>= 1`).
+    pub seed_count: u32,
+    /// Endereço autorizado (`admin` ou relayer) que comprometeu o pré-registro on-chain.
+    pub committed_by: Addr,
+    /// Timestamp UNIX do bloco Juno (segundos) em que o pré-registro foi comprometido.
+    pub committed_at: u64,
 }
 
 /// Registro persistido de um recibo ancorado on-chain.
@@ -149,3 +166,6 @@ pub const RECEIPTS_BY_SEQUENCE: Map<u64, AnchoredReceipt> = Map::new("receipts_b
 
 /// Contagem de recibos ancorados por `(emitter_address_normalizado, epoch_id)`.
 pub const ISSUER_EPOCH_COUNTS: Map<(&str, u64), u64> = Map::new("issuer_epoch_counts");
+
+/// Mapa imutável de compromissos de pré-registro ACAL indexados por `prereg_id`.
+pub const PREREG_COMMITMENTS: Map<&str, PreregCommitment> = Map::new("prereg_commitments");
