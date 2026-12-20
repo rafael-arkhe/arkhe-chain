@@ -14,9 +14,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
+use tokio::sync::Semaphore;
 
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,9 +221,10 @@ pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
 /// Durable append-only NDJSON sink for signed [`CorrelatedAuditRecord`]s with `sync_data` durability.
 pub struct NdjsonCorrelatedAuditSink {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    file: Arc<Mutex<File>>,
+    flush_semaphore: Arc<Semaphore>,
     max_concurrent_flushes: usize,
-    unavailable: AtomicBool,
+    unavailable: Arc<AtomicBool>,
 }
 
 impl NdjsonCorrelatedAuditSink {
@@ -246,7 +248,7 @@ impl NdjsonCorrelatedAuditSink {
                     .map_err(|e| format!("failed to create correlated audit dir: {e}"))?;
             }
         }
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
@@ -258,9 +260,10 @@ impl NdjsonCorrelatedAuditSink {
             })?;
         Ok(Self {
             path,
-            write_lock: Mutex::new(()),
+            file: Arc::new(Mutex::new(file)),
+            flush_semaphore: Arc::new(Semaphore::new(max_concurrent_flushes)),
             max_concurrent_flushes,
-            unavailable: AtomicBool::new(false),
+            unavailable: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -311,26 +314,39 @@ impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
         if self.unavailable.load(Ordering::Acquire) {
             return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
         }
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
-        let persisted = PersistedCorrelatedAuditLine::from_proto(&record);
-        let mut line = serde_json::to_string(&persisted)
-            .map_err(|e| format!("failed to serialize CorrelatedAuditRecord: {e}"))?;
-        line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("failed to open correlated audit sink: {e}"))?;
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("failed to write correlated audit record: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush correlated audit record: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
-        Ok(())
+        let permit = self
+            .flush_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink flush semaphore closed".to_string())?;
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        let file = Arc::clone(&self.file);
+        let unavailable = Arc::clone(&self.unavailable);
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _permit = permit;
+            let persisted = PersistedCorrelatedAuditLine::from_proto(&record);
+            let mut line = serde_json::to_string(&persisted)
+                .map_err(|e| format!("failed to serialize CorrelatedAuditRecord: {e}"))?;
+            line.push('\n');
+            if unavailable.load(Ordering::Acquire) {
+                return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+            }
+            let mut file = file
+                .lock()
+                .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+            file.write_all(line.as_bytes())
+                .map_err(|e| format!("failed to write correlated audit record: {e}"))?;
+            file.flush()
+                .map_err(|e| format!("failed to flush correlated audit record: {e}"))?;
+            file.sync_data()
+                .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("FAIL_CLOSED: correlated audit sink flush task failed: {e}"))?
     }
 }
 
