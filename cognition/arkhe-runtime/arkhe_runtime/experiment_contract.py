@@ -42,6 +42,11 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION = "arkhe.f1.humanoid-envelope-prereg.v1"
+HUMANOID_CONTROL_LOOP_MAX_MS: float = 1.0
+HUMANOID_PERCEPTION_MIN_MS: float = 14.0
+HUMANOID_PERCEPTION_MAX_MS: float = 25.0
+HUMANOID_AAE_P99_MAX_US: float = 100.0
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
 PREREG_SIGNATURE_DOMAIN = b"ARKHE:F1:PREREG:v1\x00"
 SHARD_VERIFICATION_REPORT_DOMAIN = b"ARKHE:F1:SHARD_VERIFICATION_REPORT:v1\x00"
@@ -1589,6 +1594,243 @@ class LatencyBudgetSpec:
 
 
 @dataclass(frozen=True)
+class HumanoidEnvelopePrereg:
+    """Perfil imutável de pré-registro do envelope operacional em tempo real humanóide (F1).
+
+    Trava os dois orçamentos independentes da especificação canônica humanóide
+    (`docs/humanoid/architecture-spec-v1.md` §4 e §7):
+    - Loop proprioceptivo 1 kHz: `control_loop_max_ms <= 1.0` ms (`PC-3`);
+    - Pipeline de percepção assíncrono: `14.0 <= perception_min_ms <= perception_max_ms <= 25.0` ms;
+    - Caminho crítico de autorização no broker: `aae_p99_max_us <= 100.0` us (`AAE-6`).
+    """
+
+    control_loop_max_ms: float = HUMANOID_CONTROL_LOOP_MAX_MS
+    perception_min_ms: float = HUMANOID_PERCEPTION_MIN_MS
+    perception_max_ms: float = HUMANOID_PERCEPTION_MAX_MS
+    aae_p99_max_us: float = HUMANOID_AAE_P99_MAX_US
+    schema_version: str = HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION
+
+    @property
+    def control_loop_max_us(self) -> float:
+        """Retorna o teto do loop de controle 1 kHz em microssegundos."""
+        return round(float(self.control_loop_max_ms) * 1000.0, 6)
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed os limites normativos do envelope humanóide."""
+        if self.schema_version != HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                f"schema_version não suportada no HumanoidEnvelopePrereg: {self.schema_version!r}",
+                reason="unsupported_humanoid_envelope_schema_version",
+                invariant="F0-I03",
+            )
+        control_loop_ms = _require_finite_number(
+            self.control_loop_max_ms,
+            "humanoid_envelope_prereg.control_loop_max_ms",
+            strictly_positive=True,
+        )
+        perception_min_ms = _require_finite_number(
+            self.perception_min_ms,
+            "humanoid_envelope_prereg.perception_min_ms",
+            strictly_positive=True,
+        )
+        perception_max_ms = _require_finite_number(
+            self.perception_max_ms,
+            "humanoid_envelope_prereg.perception_max_ms",
+            strictly_positive=True,
+        )
+        aae_p99_us = _require_finite_number(
+            self.aae_p99_max_us,
+            "humanoid_envelope_prereg.aae_p99_max_us",
+            strictly_positive=True,
+        )
+        if control_loop_ms > HUMANOID_CONTROL_LOOP_MAX_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: control_loop_max_ms "
+                f"({control_loop_ms:.6f} ms) excede o teto de 1 kHz "
+                f"({HUMANOID_CONTROL_LOOP_MAX_MS:.6f} ms).",
+                reason="humanoid_control_loop_budget_relaxed",
+            )
+        if perception_min_ms < HUMANOID_PERCEPTION_MIN_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: perception_min_ms "
+                f"({perception_min_ms:.6f} ms) abaixo do piso assíncrono "
+                f"({HUMANOID_PERCEPTION_MIN_MS:.6f} ms).",
+                reason="humanoid_perception_min_budget_relaxed",
+            )
+        if perception_max_ms > HUMANOID_PERCEPTION_MAX_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: perception_max_ms "
+                f"({perception_max_ms:.6f} ms) excede o teto assíncrono "
+                f"({HUMANOID_PERCEPTION_MAX_MS:.6f} ms).",
+                reason="humanoid_perception_max_budget_relaxed",
+            )
+        if perception_max_ms < perception_min_ms:
+            raise ExperimentContractError(
+                f"Janela de percepção inválida no HumanoidEnvelopePrereg: "
+                f"perception_max_ms ({perception_max_ms:.6f}) deve ser >= "
+                f"perception_min_ms ({perception_min_ms:.6f}).",
+                reason="invalid_humanoid_perception_window",
+                invariant="F0-I03",
+            )
+        if aae_p99_us > HUMANOID_AAE_P99_MAX_US:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: aae_p99_max_us "
+                f"({aae_p99_us:.6f} us) excede o teto normativo AAE-6 "
+                f"({HUMANOID_AAE_P99_MAX_US:.6f} us).",
+                reason="humanoid_aae_p99_budget_relaxed",
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística vinculável ao hash do manifesto."""
+        self.validate()
+        return {
+            "aae_p99_max_us": round(float(self.aae_p99_max_us), 6),
+            "control_loop_max_ms": round(float(self.control_loop_max_ms), 6),
+            "perception_max_ms": round(float(self.perception_max_ms), 6),
+            "perception_min_ms": round(float(self.perception_min_ms), 6),
+            "schema_version": self.schema_version,
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do perfil HumanoidEnvelopePrereg."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+DEFAULT_HUMANOID_ENVELOPE_PREREG = HumanoidEnvelopePrereg()
+
+
+def verify_humanoid_envelope_prereg(
+    manifest: ExperimentManifest,
+    *,
+    candidate_envelope: HumanoidEnvelopePrereg | None = None,
+    expected_manifest_digest: str | None = None,
+    observed_control_loop_ms: float | None = None,
+    observed_perception_ms: float | None = None,
+    observed_aae_p99_us: float | None = None,
+) -> HumanoidEnvelopePrereg:
+    """Verifica fail-closed o perfil `HumanoidEnvelopePrereg` vinculado ao manifesto F1.
+
+    Rejeita com `PosthocMetricRedefinitionError` qualquer tentativa de relaxamento
+    post hoc dos limites pré-registrados, divergência do hash canônico do manifesto
+    ou violação dos critérios explícitos de refutação em tempo real.
+    """
+    if not isinstance(manifest, ExperimentManifest):
+        raise PosthocMetricRedefinitionError(
+            "ExperimentManifest válido é obrigatório para verificar HumanoidEnvelopePrereg.",
+            reason="missing_humanoid_envelope_manifest",
+        )
+    if manifest.humanoid_envelope_prereg is None:
+        raise PosthocMetricRedefinitionError(
+            "Manifesto F1 não trava um perfil HumanoidEnvelopePrereg pré-registrado.",
+            reason="missing_humanoid_envelope_prereg",
+        )
+    if not isinstance(manifest.humanoid_envelope_prereg, HumanoidEnvelopePrereg):
+        raise PosthocMetricRedefinitionError(
+            "humanoid_envelope_prereg deve ser uma instância válida de HumanoidEnvelopePrereg, "
+            f"recebido {type(manifest.humanoid_envelope_prereg).__name__}.",
+            reason="invalid_humanoid_envelope_prereg",
+        )
+
+    manifest.validate()
+    locked = manifest.humanoid_envelope_prereg
+
+    if expected_manifest_digest is not None:
+        expected_hex = _require_hex(expected_manifest_digest, 64, "expected_manifest_digest")
+        actual_digest = manifest.artifact_digest()
+        if actual_digest != expected_hex:
+            raise PosthocMetricRedefinitionError(
+                "Hash canônico do manifesto diverge do pré-registro congelado "
+                "(adulteração ou relaxamento post hoc detectado).",
+                reason="humanoid_manifest_digest_mismatch",
+            )
+
+    if candidate_envelope is not None:
+        if not isinstance(candidate_envelope, HumanoidEnvelopePrereg):
+            raise PosthocMetricRedefinitionError(
+                "candidate_envelope deve ser uma instância válida de HumanoidEnvelopePrereg, "
+                f"recebido {type(candidate_envelope).__name__}.",
+                reason="invalid_humanoid_envelope_prereg",
+            )
+        candidate_envelope.validate()
+        if candidate_envelope.control_loop_max_ms > locked.control_loop_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: control_loop_max_ms "
+                f"({candidate_envelope.control_loop_max_ms:.6f} ms) > pré-registrado "
+                f"({locked.control_loop_max_ms:.6f} ms).",
+                reason="posthoc_humanoid_control_loop_relaxed",
+            )
+        if candidate_envelope.perception_min_ms < locked.perception_min_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: perception_min_ms "
+                f"({candidate_envelope.perception_min_ms:.6f} ms) < pré-registrado "
+                f"({locked.perception_min_ms:.6f} ms).",
+                reason="posthoc_humanoid_perception_window_relaxed",
+            )
+        if candidate_envelope.perception_max_ms > locked.perception_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: perception_max_ms "
+                f"({candidate_envelope.perception_max_ms:.6f} ms) > pré-registrado "
+                f"({locked.perception_max_ms:.6f} ms).",
+                reason="posthoc_humanoid_perception_window_relaxed",
+            )
+        if candidate_envelope.aae_p99_max_us > locked.aae_p99_max_us:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: aae_p99_max_us "
+                f"({candidate_envelope.aae_p99_max_us:.6f} us) > pré-registrado "
+                f"({locked.aae_p99_max_us:.6f} us).",
+                reason="posthoc_humanoid_aae_p99_relaxed",
+            )
+        if candidate_envelope.canonical_digest() != locked.canonical_digest():
+            raise PosthocMetricRedefinitionError(
+                "Redefinição post hoc de HumanoidEnvelopePrereg rejeitada em fail-closed "
+                "(digest canônico diverge do manifesto pré-registrado).",
+                reason="posthoc_humanoid_envelope_redefinition_rejected",
+            )
+
+    if observed_control_loop_ms is not None:
+        obs_ctrl = _require_finite_number(
+            observed_control_loop_ms,
+            "observed_control_loop_ms",
+            min_value=0.0,
+        )
+        if obs_ctrl > locked.control_loop_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: loop de controle 1 kHz observou "
+                f"{obs_ctrl:.6f} ms > teto pré-registrado {locked.control_loop_max_ms:.6f} ms.",
+                reason="humanoid_control_loop_refutation_triggered",
+            )
+
+    if observed_perception_ms is not None:
+        obs_perc = _require_finite_number(
+            observed_perception_ms,
+            "observed_perception_ms",
+            min_value=0.0,
+        )
+        if obs_perc < locked.perception_min_ms or obs_perc > locked.perception_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: percepção assíncrona observou "
+                f"{obs_perc:.6f} ms fora da janela pré-registrada "
+                f"[{locked.perception_min_ms:.6f}, {locked.perception_max_ms:.6f}] ms.",
+                reason="humanoid_perception_window_refutation_triggered",
+            )
+
+    if observed_aae_p99_us is not None:
+        obs_aae = _require_finite_number(
+            observed_aae_p99_us,
+            "observed_aae_p99_us",
+            min_value=0.0,
+        )
+        if obs_aae > locked.aae_p99_max_us:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: caminho crítico AAE-6 observou "
+                f"p99 {obs_aae:.6f} us > teto pré-registrado {locked.aae_p99_max_us:.6f} us.",
+                reason="humanoid_aae_p99_refutation_triggered",
+            )
+
+    return locked
+
+
+@dataclass(frozen=True)
 class ExperimentManifest:
     """Manifesto imutável de experimento e artefato da Fase F1."""
 
@@ -1609,6 +1851,7 @@ class ExperimentManifest:
     pin_id: str | None = None
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
+    humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -1685,6 +1928,16 @@ class ExperimentManifest:
                     invariant="F0-I03",
                 )
             self.latency_budget_ms.validate()
+        if self.humanoid_envelope_prereg is not None:
+            if not isinstance(self.humanoid_envelope_prereg, HumanoidEnvelopePrereg):
+                raise ExperimentContractError(
+                    "humanoid_envelope_prereg deve ser uma instância válida de "
+                    "HumanoidEnvelopePrereg, "
+                    f"recebido {type(self.humanoid_envelope_prereg).__name__}.",
+                    reason="invalid_humanoid_envelope_prereg",
+                    invariant="F0-I03",
+                )
+            self.humanoid_envelope_prereg.validate()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -1748,6 +2001,13 @@ class ExperimentManifest:
             )
         if self.latency_budget_ms is not None:
             canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
+        if self.humanoid_envelope_prereg is not None:
+            canonical["humanoid_envelope_prereg"] = (
+                self.humanoid_envelope_prereg.to_canonical_dict()
+            )
+            canonical["humanoid_envelope_prereg_digest"] = (
+                self.humanoid_envelope_prereg.canonical_digest()
+            )
         return canonical
 
     def artifact_digest(self) -> str:
@@ -2852,12 +3112,18 @@ __all__ = [
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_F2_PREREG_METRICS",
     "DEFAULT_F2_PREREG_THRESHOLDS",
+    "DEFAULT_HUMANOID_ENVELOPE_PREREG",
     "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "HUMANOID_AAE_P99_MAX_US",
+    "HUMANOID_CONTROL_LOOP_MAX_MS",
+    "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
+    "HUMANOID_PERCEPTION_MAX_MS",
+    "HUMANOID_PERCEPTION_MIN_MS",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
@@ -2886,6 +3152,7 @@ __all__ = [
     "ExperimentManifest",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "HumanoidEnvelopePrereg",
     "InvalidStateTransitionError",
     "LatencyBudgetSpec",
     "MeasurementRecord",
@@ -2915,6 +3182,7 @@ __all__ = [
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",
+    "verify_humanoid_envelope_prereg",
     "verify_measurement",
     "verify_pretraining_shards_on_disk",
 ]
