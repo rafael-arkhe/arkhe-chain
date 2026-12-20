@@ -1142,6 +1142,126 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
         )
 
+    def test_release_evidence_rejects_orphan_slo_alert_without_runbook(self) -> None:
+        # 1. Repositório real deve passar na validação de paridade alerta-runbook sem erros.
+        repo_slo_rules = ROOT / ev.DEFAULT_SLO_RULES_REL
+        repo_runbooks_root = ROOT / ev.DEFAULT_RUNBOOKS_REL
+        repo_errors: list[dict] = []
+        ev.validate_alert_runbook_parity(repo_slo_rules, repo_runbooks_root, repo_errors)
+        self.assertEqual(repo_errors, [], msg=f"Paridade falhou no repositório real: {repo_errors}")
+
+        parsed_alerts = ev._parse_slo_alert_rules(repo_slo_rules.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(parsed_alerts), 10)
+
+        # 2. Alerta órfão sem runbook_url/runbook_id deve falhar na validação direta e bloquear release_train.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = root / "evidence" / "release-ledger"
+            ledger.mkdir(parents=True)
+            prom_dir = root / "ops" / "prometheus"
+            prom_dir.mkdir(parents=True)
+            runbooks_dir = root / "ops" / "runbooks"
+            runbooks_dir.mkdir(parents=True)
+
+            # Copia o runbook canônico e popula todos os 7 bundles válidos do release-train.
+            (runbooks_dir / "slo-alerts.md").write_text(
+                (repo_runbooks_root / "slo-alerts.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            for filename, bundle in {
+                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
+                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
+                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
+                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
+                "windows.json": _sign_bundle(
+                    _make_windows_payload(), signer_identity="ci@arkhe.org"
+                ),
+                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+            }.items():
+                _write_signed_bundle(ledger, filename, bundle)
+
+            # Baseline válido com slo-rules.yml canônico passa o release-train.
+            base_slo_text = repo_slo_rules.read_text(encoding="utf-8")
+            slo_file = prom_dir / "slo-rules.yml"
+            slo_file.write_text(base_slo_text, encoding="utf-8")
+            eval_ok = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertTrue(eval_ok["eligible_for_release"], msg=eval_ok)
+            self.assertTrue(eval_ok["alert_runbook_parity"]["checked"])
+            self.assertTrue(eval_ok["alert_runbook_parity"]["ok"])
+
+            # Adiciona alerta órfão sem runbook_url/runbook_id -> deve falhar fechado.
+            orphan_alert = (
+                "\n"
+                "      - alert: ArkheOrphanAlertWithoutRunbook\n"
+                "        expr: up == 0\n"
+                "        for: 1m\n"
+                "        labels:\n"
+                "          severity: critical\n"
+                "        annotations:\n"
+                '          summary: "Orphan alert without runbook"\n'
+            )
+            slo_file.write_text(base_slo_text + orphan_alert, encoding="utf-8")
+
+            orphan_errors: list[dict] = []
+            ev.validate_alert_runbook_parity(slo_file, runbooks_dir, orphan_errors)
+            self.assertTrue(
+                any(
+                    err["code"] == ev.SLO_ALERT_RUNBOOK_MISSING
+                    and "ArkheOrphanAlertWithoutRunbook" in err["field"]
+                    for err in orphan_errors
+                ),
+                msg=orphan_errors,
+            )
+
+            eval_blocked = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertFalse(eval_blocked["eligible_for_release"])
+            self.assertFalse(eval_blocked["alert_runbook_parity"]["ok"])
+            self.assertIn(ev.SLO_ALERT_RUNBOOK_MISSING, eval_blocked["error_codes"])
+
+            # 3. Âncora inexistente, arquivo inexistente e path traversal devem falhar fechado.
+            broken_alerts = (
+                "\n"
+                "      - alert: ArkheBrokenAnchorAlert\n"
+                "        expr: up == 0\n"
+                "        annotations:\n"
+                '          runbook_url: "ops/runbooks/slo-alerts.md#ancora-inexistente"\n'
+                "      - alert: ArkheMissingFileAlert\n"
+                "        expr: up == 0\n"
+                "        annotations:\n"
+                '          runbook_url: "ops/runbooks/nao-existe.md#secao"\n'
+                "      - alert: ArkheTraversalAlert\n"
+                "        expr: up == 0\n"
+                "        annotations:\n"
+                '          runbook_url: "../../etc/passwd"\n'
+            )
+            slo_file.write_text(base_slo_text + broken_alerts, encoding="utf-8")
+            broken_errors: list[dict] = []
+            ev.validate_alert_runbook_parity(slo_file, runbooks_dir, broken_errors)
+            broken_codes = {err["code"] for err in broken_errors}
+            self.assertIn(ev.SLO_ALERT_RUNBOOK_ANCHOR_MISSING, broken_codes)
+            self.assertIn(ev.SLO_ALERT_RUNBOOK_NOT_FOUND, broken_codes)
+            self.assertIn(ev.SLO_ALERT_RUNBOOK_INVALID_TARGET, broken_codes)
+
+            # 4. CLI standalone retorna 0 no repositório real e 1 quando há alerta órfão.
+            self.assertEqual(ev.main(["--check-alert-runbook-parity"]), 0)
+            self.assertEqual(
+                ev.main(
+                    [
+                        "--check-alert-runbook-parity",
+                        "--slo-rules",
+                        str(slo_file),
+                        "--runbooks-root",
+                        str(runbooks_dir),
+                    ]
+                ),
+                1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
