@@ -57,8 +57,9 @@ contract DeployLocalSeamTest is Test {
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory) {
-        bytes32 digest =
-            gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -256,7 +257,7 @@ contract DeployLocalSeamTest is Test {
             sig,
             anvilPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resUnreg.approved, "sem AuthorityToken L9 o ActionGate deve rejeitar em fail-closed");
         assertEq(
@@ -267,7 +268,7 @@ contract DeployLocalSeamTest is Test {
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL, "estado terminal deve ser G_FAIL sem S7");
 
         bytes32 messageHash =
-            gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+            gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
         vm.prank(anvilDeployer);
         bytes32 authorityDigest = seamS7.registerAuthorityToken(
@@ -287,7 +288,7 @@ contract DeployLocalSeamTest is Test {
             sig,
             anvilPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertTrue(res.approved, "ActionGate deve aprovar acao assinada apos DeployLocal");
@@ -369,7 +370,7 @@ contract DeployLocalSeamTest is Test {
             actionSig,
             anvilPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertFalse(res.approved, "ActionGate deve bloquear proposta com veto assinado");

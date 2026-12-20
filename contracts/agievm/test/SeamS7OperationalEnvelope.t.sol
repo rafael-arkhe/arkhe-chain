@@ -72,7 +72,9 @@ contract SeamS7OperationalEnvelopeTest is Test {
         view
         returns (bytes32 msgHash, bytes memory sig)
     {
-        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        msgHash = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, msgHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -155,7 +157,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(res.approved, "ActionGate deve aprovar token dentro do envelope");
         assertEq(res.reasonCode, ReasonCodes.APPROVED);
@@ -209,7 +211,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(res.approved, "ActionGate deve rejeitar token revogado por violacao de modelo");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_MODEL_MISMATCH());
@@ -258,7 +260,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(res.approved, "ActionGate deve rejeitar token revogado por violacao de chainId");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_CHAIN_MISMATCH());
@@ -330,7 +332,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resHeld.approved, "ActionGate deve bloquear token em HOLD");
         assertEq(resHeld.reasonCode, seamS7.REASON_ENVELOPE_LATENCY_EXCEEDED());
@@ -353,7 +355,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(resRecovered.approved, "ActionGate deve aprovar apos liberacao de HOLD pela governanca");
         assertEq(resRecovered.reasonCode, ReasonCodes.APPROVED);
@@ -397,7 +399,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
             sig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(res.approved, "ActionGate deve bloquear token revogado por hardware incompativel");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_HARDWARE_MISMATCH());

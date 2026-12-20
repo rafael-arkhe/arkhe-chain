@@ -200,7 +200,17 @@ contract Stage3IntegrationTest {
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: activePolicyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("aegis-policy-doc-v1"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(3600, 10);
 
@@ -283,8 +293,9 @@ contract Stage3IntegrationTest {
     function test_s3_receipt_verification_for_ecdsa_eip1271_and_p256() public {
         // A. ECDSA secp256k1 (Stage 0 roteado pelo Stage 3 Router)
         {
-            bytes32 digest =
-                gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+            bytes32 digest = gate.computeMessageHash(
+                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+            );
             bytes memory sig = _signEcdsa(EOA_PK, digest);
             vm.recordLogs();
             ActionGate.GateResult memory res = gate.executeAction(
@@ -295,7 +306,7 @@ contract Stage3IntegrationTest {
                 sig,
                 abi.encodePacked(eoaSigner),
                 ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                gate.safetyPlane().currentPolicyEpoch()
+                gate.safetyPlane().currentPolicyEpoch().epochId
             );
             _assertValidS3Receipt(
                 res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_ECDSA_SECP256K1, vm.getRecordedLogs()
@@ -304,8 +315,9 @@ contract Stage3IntegrationTest {
 
         // B. EIP-1271 (carteira de contrato inteligente)
         {
-            bytes32 digest =
-                gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+            bytes32 digest = gate.computeMessageHash(
+                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+            );
             bytes memory sig = _signEcdsa(WALLET_OWNER_PK, digest);
             vm.recordLogs();
             ActionGate.GateResult memory res = gate.executeAction(
@@ -316,15 +328,16 @@ contract Stage3IntegrationTest {
                 sig,
                 abi.encodePacked(address(smartWallet)),
                 ReasonCodes.SCHEME_EIP1271,
-                gate.safetyPlane().currentPolicyEpoch()
+                gate.safetyPlane().currentPolicyEpoch().epochId
             );
             _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_EIP1271, vm.getRecordedLogs());
         }
 
         // C. P-256 / secp256r1 (chave de hardware ou passkey)
         {
-            bytes32 digest =
-                gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+            bytes32 digest = gate.computeMessageHash(
+                PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+            );
             bytes memory sig = _signP256LowS(P256_PK, digest);
             bytes memory pubkey = abi.encodePacked(bytes32(p256PubX), bytes32(p256PubY));
             vm.recordLogs();
@@ -336,7 +349,7 @@ contract Stage3IntegrationTest {
                 sig,
                 pubkey,
                 ReasonCodes.SCHEME_P256_SECP256R1,
-                gate.safetyPlane().currentPolicyEpoch()
+                gate.safetyPlane().currentPolicyEpoch().epochId
             );
             _assertValidS3Receipt(
                 res, PROPOSAL_HASH, MODEL_ID, 1, ReasonCodes.SCHEME_P256_SECP256R1, vm.getRecordedLogs()
@@ -346,8 +359,9 @@ contract Stage3IntegrationTest {
 
     /// 2.1 Ordem M1: disjuntor de guardião bloqueia antes do verificador e de IChatModel.chat().
     function test_m1_veto_circuit_breaker_blocks_before_verifier_and_chat() public {
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         safetyPlane.tripCircuitBreaker();
         _assertVetoBlocksM1(
@@ -357,8 +371,9 @@ contract Stage3IntegrationTest {
 
     /// 2.2 Ordem M1: modelo pausado por guardião bloqueia antes do verificador e de chat().
     function test_m1_veto_paused_model_blocks_before_verifier_and_chat() public {
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         safetyPlane.pauseModel(MODEL_ID);
         _assertVetoBlocksM1(
@@ -368,8 +383,9 @@ contract Stage3IntegrationTest {
 
     /// 2.3 Ordem M1: proposta em HOLD por guardião bloqueia antes do verificador e de chat().
     function test_m1_veto_proposal_blocks_before_verifier_and_chat() public {
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
         _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.SAFETY_HOLD);
@@ -377,8 +393,9 @@ contract Stage3IntegrationTest {
 
     /// 2.4 Ordem M1: modelo fora da allowlist bloqueia antes do verificador e de chat().
     function test_m1_veto_model_not_allowlisted_blocks_before_verifier_and_chat() public {
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         safetyPlane.setModelAllowed(MODEL_ID, false);
         _assertVetoBlocksM1(
@@ -388,8 +405,9 @@ contract Stage3IntegrationTest {
 
     /// 2.5 Ordem M1: incompatibilidade de modelId com a política Aegis bloqueia antes do verificador e de chat().
     function test_m1_veto_policy_model_mismatch_blocks_before_verifier_and_chat() public {
-        bytes32 digestOther =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID_OTHER, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digestOther = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID_OTHER, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sigOther = _signEcdsa(EOA_PK, digestOther);
         _assertVetoBlocksM1(
             PROPOSAL_HASH,
@@ -406,8 +424,9 @@ contract Stage3IntegrationTest {
         bytes memory pubkey = abi.encodePacked(eoaSigner);
         safetyPlane.setModelWindowBudget(MODEL_ID, 1);
 
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         ActionGate.GateResult memory ok1 = gate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -416,12 +435,13 @@ contract Stage3IntegrationTest {
             _signEcdsa(EOA_PK, digest1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok1.approved);
 
-        bytes32 digest2 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest2 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
         _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 2, sig2, pubkey, ReasonCodes.REJECTED_RATE_LIMIT);
     }
@@ -431,8 +451,9 @@ contract Stage3IntegrationTest {
         bytes memory pubkey = abi.encodePacked(eoaSigner);
         safetyPlane.setModelWindowBudget(MODEL_ID, 1);
 
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         ActionGate.GateResult memory ok1 = gate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -441,12 +462,13 @@ contract Stage3IntegrationTest {
             _signEcdsa(EOA_PK, digest1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok1.approved);
 
-        bytes32 digest2 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest2 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
         ActionGate.GateResult memory blocked = gate.executeAction(
             PROPOSAL_HASH,
@@ -456,7 +478,7 @@ contract Stage3IntegrationTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!blocked.approved);
         assert(blocked.reasonCode == ReasonCodes.REJECTED_RATE_LIMIT);
@@ -471,7 +493,7 @@ contract Stage3IntegrationTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok2.approved);
     }
@@ -485,8 +507,9 @@ contract Stage3IntegrationTest {
         assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
 
         // 1. Assinatura inválida (assinada por chave diferente do signatário declarado) não consome orçamento.
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory wrongSig = _signEcdsa(WALLET_OWNER_PK, digest1);
         ActionGate.GateResult memory badSigRes = gate.executeAction(
             PROPOSAL_HASH,
@@ -496,7 +519,7 @@ contract Stage3IntegrationTest {
             wrongSig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!badSigRes.approved);
         assert(badSigRes.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -511,7 +534,7 @@ contract Stage3IntegrationTest {
             hex"deadbeef",
             pubkey,
             keccak256("UNSUPPORTED_SIG_SCHEME"),
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!badSchemeRes.approved);
         assert(badSchemeRes.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
@@ -527,7 +550,7 @@ contract Stage3IntegrationTest {
             validSig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok1.approved);
         assert(ok1.reasonCode == ReasonCodes.APPROVED);
@@ -543,15 +566,16 @@ contract Stage3IntegrationTest {
             validSig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!replayRes.approved);
         assert(replayRes.reasonCode == ReasonCodes.REJECTED_REPLAY_NONCE);
         assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 1);
 
         // 5. Segunda chamada legítima (nonce 2) ainda dispõe da segunda unidade de orçamento.
-        bytes32 digest2 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest2 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         ActionGate.GateResult memory ok2 = gate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -560,7 +584,7 @@ contract Stage3IntegrationTest {
             _signEcdsa(EOA_PK, digest2),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok2.approved);
         assert(ok2.reasonCode == ReasonCodes.APPROVED);
@@ -573,7 +597,17 @@ contract Stage3IntegrationTest {
 
         // Caso A: SafetyPlane recém-implantado com authorizedGate == address(0) falha fechado.
         SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
-        freshPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        freshPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: activePolicyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("aegis-policy-doc-v1"),
+                activatedAt: 0
+            })
+        );
         freshPlane.setModelAllowed(MODEL_ID, true);
         freshPlane.setWindowConfig(3600, 1);
 
@@ -595,8 +629,9 @@ contract Stage3IntegrationTest {
     /// 2.7 Ordem M1: política Aegis revogada bloqueia antes do verificador e de chat().
     function test_m1_veto_revoked_policy_blocks_before_verifier_and_chat() public {
         policyRegistry.revokePolicyVersion(POLICY_ID, activePolicyVersion, ReasonCodes.REJECTED_POLICY_REVOKED);
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_POLICY_REVOKED
@@ -613,11 +648,22 @@ contract Stage3IntegrationTest {
             uint64(1_700_000_000 + 60),
             keccak256("aegis-policy-doc-v2")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, v2);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: v2,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("aegis-policy-doc-v2"),
+                activatedAt: 0
+            })
+        );
         vm.warp(1_700_000_000 + 60);
 
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_POLICY_EXPIRED
@@ -648,7 +694,7 @@ contract Stage3IntegrationTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assert(!res.approved);
@@ -698,7 +744,7 @@ contract Stage3IntegrationTest {
             hex"deadbeef",
             hex"1234",
             unsupportedScheme,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assert(!res.approved);
@@ -710,8 +756,9 @@ contract Stage3IntegrationTest {
     function test_heartbeat_missing_fails_closed_with_indeterminate() public {
         address relayer = address(0xBEEF);
         bytes memory pubkey = abi.encodePacked(eoaSigner);
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
 
         safetyPlane.setHeartbeatRelayer(relayer);
@@ -726,8 +773,9 @@ contract Stage3IntegrationTest {
     function test_heartbeat_zero_ttl_fails_closed_with_indeterminate() public {
         address relayer = address(0xBEEF);
         bytes memory pubkey = abi.encodePacked(eoaSigner);
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
 
         safetyPlane.setHeartbeatRelayer(relayer);
@@ -744,8 +792,9 @@ contract Stage3IntegrationTest {
         address relayer = address(0xBEEF);
         bytes memory pubkey = abi.encodePacked(eoaSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
-        bytes32 digest1 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest1 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig1 = _signEcdsa(EOA_PK, digest1);
 
         safetyPlane.setHeartbeatRelayer(relayer);
@@ -776,7 +825,7 @@ contract Stage3IntegrationTest {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok1.approved);
         assert(ok1.reasonCode == ReasonCodes.APPROVED);
@@ -787,8 +836,9 @@ contract Stage3IntegrationTest {
         vm.warp(warpedTs);
         assert(!safetyPlane.isHeartbeatFresh());
 
-        bytes32 digest2 =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest2 = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig2 = _signEcdsa(EOA_PK, digest2);
         ActionGate.GateResult memory staleRes = gate.executeAction(
             PROPOSAL_HASH,
@@ -798,7 +848,7 @@ contract Stage3IntegrationTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!staleRes.approved);
         assert(staleRes.reasonCode == ReasonCodes.REJECTED_INDETERMINATE);
@@ -816,7 +866,7 @@ contract Stage3IntegrationTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(ok2.approved);
         assert(ok2.reasonCode == ReasonCodes.APPROVED);
@@ -905,8 +955,9 @@ contract Stage3IntegrationTest {
         assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
 
         bytes memory ed25519Pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-        bytes32 digest =
-            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            PROPOSAL_HASH, MODEL_ID, 42, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         bytes memory sig = abi.encodePacked(
             keccak256(abi.encodePacked("R", digest, ed25519Pubkey)),
             keccak256(abi.encodePacked("S", digest, ed25519Pubkey))
@@ -932,7 +983,7 @@ contract Stage3IntegrationTest {
             sig,
             ed25519Pubkey,
             ReasonCodes.SCHEME_ED25519,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
     }
@@ -956,7 +1007,7 @@ contract Stage3IntegrationTest {
         req.planId = planId;
         req.stepIndex = stepIndex;
         req.parentReceiptHash = parentReceiptHash;
-        req.policyEpoch = safetyPlane.currentPolicyEpoch();
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         bytes32 digest = gate.computeRequestV2MessageHash(req);
         req.signature = _signEcdsa(EOA_PK, digest);
     }
@@ -987,7 +1038,17 @@ contract Stage3IntegrationTest {
         assert(gate.lastNonce(signerKey) == 0);
 
         // Modo estrito de actionScope rejeita bytes32(0) fail-closed.
-        safetyPlane.setRequireActionScope(true);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: activePolicyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: true,
+                policyBundleHash: keccak256("aegis-policy-doc-v1-strict-scope"),
+                activatedAt: 0
+            })
+        );
         ActionGate.ActionRequestV2 memory emptyScopeReq =
             _buildSignedV2Request(1, bytes32(0), 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory emptyRes = gate.executeRequestV2(emptyScopeReq);
@@ -1024,7 +1085,17 @@ contract Stage3IntegrationTest {
             uint64(block.timestamp + 1 days),
             keccak256("aegis-policy-doc-heavy")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, heavyPolicyVer);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: heavyPolicyVer,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("aegis-policy-doc-heavy"),
+                activatedAt: 0
+            })
+        );
 
         // Teto restrito de gás (modelMaxGas) faz chat{gas: maxGas} exceder o orçamento e falhar fechado.
         safetyPlane.setDefaultMaxGas(500_000);
@@ -1040,7 +1111,7 @@ contract Stage3IntegrationTest {
         req.pubkey = pubkey;
         req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
         req.actionScope = validScope;
-        req.policyEpoch = safetyPlane.currentPolicyEpoch();
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         req.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req));
 
         ActionGate.GateResult memory exceededRes = gate.executeRequestV2(req);
@@ -1081,7 +1152,7 @@ contract Stage3IntegrationTest {
         req0.planId = planId;
         req0.stepIndex = 0;
         req0.parentReceiptHash = bytes32(0);
-        req0.policyEpoch = safetyPlane.currentPolicyEpoch();
+        req0.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         req0.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req0));
 
         vm.recordLogs();
@@ -1141,7 +1212,7 @@ contract Stage3IntegrationTest {
         req1.planId = planId;
         req1.stepIndex = 1;
         req1.parentReceiptHash = res0.receiptHash;
-        req1.policyEpoch = safetyPlane.currentPolicyEpoch();
+        req1.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         req1.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req1));
 
         vm.recordLogs();
@@ -1286,7 +1357,7 @@ contract Stage3IntegrationTest {
         safetyPlane.setAuthorizedGate(address(ungatedS7));
 
         bytes32 digest = ungatedS7.computeMessageHash(
-            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, ungatedS7.safetyPlane().currentPolicyEpoch()
+            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, ungatedS7.safetyPlane().currentPolicyEpoch().epochId
         );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
         bytes memory pubkey = abi.encodePacked(eoaSigner);
@@ -1303,7 +1374,7 @@ contract Stage3IntegrationTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ungatedS7.safetyPlane().currentPolicyEpoch()
+            ungatedS7.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!resMissing.approved);
         assert(resMissing.reasonCode == ReasonCodes.REJECTED_SEAM_S7_MISSING);
@@ -1326,7 +1397,7 @@ contract Stage3IntegrationTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ungatedS7.safetyPlane().currentPolicyEpoch()
+            ungatedS7.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!resRevert.approved);
         assert(resRevert.reasonCode == ReasonCodes.REJECTED_SEAM_S7_FAILED);
@@ -1347,7 +1418,7 @@ contract Stage3IntegrationTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ungatedS7.safetyPlane().currentPolicyEpoch()
+            ungatedS7.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(!resCb.approved);
         assert(resCb.reasonCode == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -1378,7 +1449,7 @@ contract Stage3IntegrationTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ungatedS7.safetyPlane().currentPolicyEpoch()
+            ungatedS7.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(resOk.approved);
         assert(resOk.reasonCode == ReasonCodes.APPROVED);

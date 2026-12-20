@@ -18,10 +18,6 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function currentPolicyEpoch() external pure override returns (uint64) {
-        revert("SAFETY_PLANE_UNAVAILABLE");
-    }
-
     function getGuardianAi(GuardianRole) external pure override returns (address) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
@@ -75,6 +71,14 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
     }
 
     function rotateWarden(uint8, address) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function currentPolicyEpoch() external pure override returns (AtomicPolicyEpoch memory) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
@@ -226,7 +230,17 @@ contract ActionGateFailClosedTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-fail-closed-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
 
         gate = new AgiN1GateFacade(

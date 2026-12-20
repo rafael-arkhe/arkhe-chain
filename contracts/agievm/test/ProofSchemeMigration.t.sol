@@ -299,8 +299,9 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     function _signAction(bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig, bytes32 messageHash) {
-        messageHash =
-            gate.computeMessageHash(PROPOSAL_HASH, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        messageHash = gate.computeMessageHash(
+            PROPOSAL_HASH, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
         sig = abi.encodePacked(r, s, v);
     }

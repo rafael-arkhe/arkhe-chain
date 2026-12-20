@@ -9,6 +9,17 @@ import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
 ///      `getProposalHoldState`, papéis de Guardian AI (`ALPHA`, `BETA`, `GAMMA`), quórum 2-de-3 do
 ///      `Warden Triumvirate` e eventos canônicos de `HOLD`.
 interface ISafetyPlane is IGuardianHierarchy {
+    /// @notice Registro versionado e atômico da época ativa de política no plano de segurança.
+    struct AtomicPolicyEpoch {
+        uint64 epochId;
+        bytes32 policyId;
+        uint256 policyVersion;
+        bool requireRegisteredClaim;
+        bool requireActionScope;
+        bytes32 policyBundleHash;
+        uint64 activatedAt;
+    }
+
     /// @notice Registro imutável de um `SAFETY_VETO` assinado e irreversível (v1.5).
     struct SignedSafetyVeto {
         bool active;
@@ -32,6 +43,17 @@ interface ISafetyPlane is IGuardianHierarchy {
         bool lgpdAnonymizationOpinion;
     }
 
+    /// @notice Emitido quando uma nova época atômica de política é efetivada em transação única.
+    event AtomicPolicyEpochCommitted(
+        uint64 indexed epochId,
+        bytes32 indexed policyId,
+        uint256 indexed policyVersion,
+        bool requireRegisteredClaim,
+        bool requireActionScope,
+        bytes32 policyBundleHash,
+        uint64 activatedAt
+    );
+
     /// @notice Emitido quando um `SAFETY_VETO` assinado irreversível é gravado on-chain.
     event SignedSafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -41,9 +63,13 @@ interface ISafetyPlane is IGuardianHierarchy {
         bytes32 signatureScheme
     );
 
-    /// @notice Retorna a época monotônica de política atualmente ativa no plano de segurança.
-    /// @return epoch Identificador monotônico (`uint64`) da época de política vigente.
-    function currentPolicyEpoch() external view returns (uint64 epoch);
+    /// @notice Efetiva em transação única o próximo registro versionado `AtomicPolicyEpoch`.
+    /// @dev Valida monotonicidade estrita de `epochId` e vigência da política sem relaxar vetos ou holds ativos.
+    /// @param nextEpoch Próxima época de política a ser ativada atomicamente.
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external;
+
+    /// @notice Retorna o snapshot completo da época atômica de política atualmente ativa.
+    function currentPolicyEpoch() external view returns (AtomicPolicyEpoch memory);
 
     /// @notice Avaliação somente leitura para inspeção prévia de política, vetos e pausa.
     /// @param proposalHash Hash canônico da proposta de ação.

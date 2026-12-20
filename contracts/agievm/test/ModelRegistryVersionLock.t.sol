@@ -52,8 +52,9 @@ contract ModelRegistryVersionLockTest is Test {
         view
         returns (bytes memory sig, bytes memory pubkey)
     {
-        bytes32 digest =
-            gate.computeMessageHash(proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
         pubkey = abi.encodePacked(signer);
@@ -246,7 +247,7 @@ contract ModelRegistryVersionLockTest is Test {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resNoTee.approved);
         assertEq(resNoTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
@@ -271,7 +272,7 @@ contract ModelRegistryVersionLockTest is Test {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resDeprecated.approved);
         assertEq(resDeprecated.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);

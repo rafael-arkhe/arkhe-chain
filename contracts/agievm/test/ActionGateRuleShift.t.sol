@@ -53,7 +53,11 @@ contract RevertingEpochSafetyPlane is ISafetyPlane {
     function releaseProposalHold(bytes32) external pure override {}
     function rotateWarden(uint8, address) external pure override {}
 
-    function currentPolicyEpoch() external pure override returns (uint64) {
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata) external pure override {
+        revert("POLICY_EPOCH_UNAVAILABLE");
+    }
+
+    function currentPolicyEpoch() external pure override returns (AtomicPolicyEpoch memory) {
         revert("POLICY_EPOCH_UNAVAILABLE");
     }
 
@@ -160,7 +164,17 @@ contract ActionGateRuleShiftTest is Test {
         verifier = new ECDSAVerifier();
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, v1);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: v1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-v1"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(MODEL_ID, true);
 
         modelRegistry = new ModelRegistry();
@@ -202,14 +216,26 @@ contract ActionGateRuleShiftTest is Test {
             uint64(block.timestamp + 86400),
             keccak256("policy-doc-v2-shifted")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, v2);
-        return safetyPlane.currentPolicyEpoch();
+        ISafetyPlane.AtomicPolicyEpoch memory current = safetyPlane.currentPolicyEpoch();
+        uint64 nextEpochId = current.epochId + 1;
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: nextEpochId,
+                policyId: POLICY_ID,
+                policyVersion: v2,
+                requireRegisteredClaim: current.requireRegisteredClaim,
+                requireActionScope: current.requireActionScope,
+                policyBundleHash: keccak256(abi.encode("policy-doc-v2-shifted", nextEpochId)),
+                activatedAt: 0
+            })
+        );
+        return safetyPlane.currentPolicyEpoch().epochId;
     }
 
     /// @notice Cria proposta no epoch N, avança o policyEpoch para N+1 no SafetyPlane e valida rejeição fail-closed sem chamar chat().
     function testRejectsStaleProposalAfterRealtimeSafetyPolicyShift() public {
-        uint64 epochN = safetyPlane.currentPolicyEpoch();
-        assertGt(epochN, 0, "epoch inicial apos setActivePolicy deve ser > 0");
+        uint64 epochN = safetyPlane.currentPolicyEpoch().epochId;
+        assertGt(epochN, 0, "epoch inicial apos commitAtomicPolicyEpoch deve ser > 0");
 
         ActionGate.ActionRequestV2 memory staleReq = _buildSignedV2Request(PROPOSAL_HASH, 1, epochN);
 
@@ -250,7 +276,7 @@ contract ActionGateRuleShiftTest is Test {
 
     /// @notice Impede adulteração do campo policyEpoch em trânsito sem re-assinar a proposta.
     function testRejectsTamperedPolicyEpochWithoutResigning() public {
-        uint64 epochN = safetyPlane.currentPolicyEpoch();
+        uint64 epochN = safetyPlane.currentPolicyEpoch().epochId;
         ActionGate.ActionRequestV2 memory req = _buildSignedV2Request(PROPOSAL_HASH, 1, epochN);
 
         uint64 epochNPlus1 = _advanceSafetyPolicyRuleToNextEpoch();
@@ -265,14 +291,25 @@ contract ActionGateRuleShiftTest is Test {
 
     /// @notice Confirma que o entrypoint Stage 0 também rejeita fail-closed policyEpoch obsoleto sem chamar chat().
     function testRejectsStage0StalePolicyEpochWithoutCallingChat() public {
-        uint64 epochN = safetyPlane.currentPolicyEpoch();
+        ISafetyPlane.AtomicPolicyEpoch memory current = safetyPlane.currentPolicyEpoch();
+        uint64 epochN = current.epochId;
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, epochN);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         bytes memory sig = abi.encodePacked(r, s, v);
 
-        // Avança epoch via alteração de regra em tempo real no SafetyPlane.
-        safetyPlane.setRequireActionScope(false);
-        assertEq(safetyPlane.currentPolicyEpoch(), epochN + 1);
+        // Avança epoch via alteração atômica de regra em tempo real no SafetyPlane.
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: epochN + 1,
+                policyId: current.policyId,
+                policyVersion: current.policyVersion,
+                requireRegisteredClaim: current.requireRegisteredClaim,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-stage0-shifted"),
+                activatedAt: 0
+            })
+        );
+        assertEq(safetyPlane.currentPolicyEpoch().epochId, epochN + 1);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory res = gate.executeAction(

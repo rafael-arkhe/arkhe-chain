@@ -82,7 +82,17 @@ contract SafetyPlaneDeployContractTest is Test {
         );
         prodPlane = new SafetyPlane(policyRegistry);
         prodPlane.setSignatureVerifier(verifier);
-        prodPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         prodPlane.setModelAllowed(MODEL_ID, true);
         prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
@@ -112,8 +122,9 @@ contract SafetyPlaneDeployContractTest is Test {
     }
 
     function _signAction(ActionGate gate, bytes32 proposalHash, uint256 nonce) internal view returns (bytes memory) {
-        bytes32 digest =
-            gate.computeMessageHash(proposalHash, MODEL_ID, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, MODEL_ID, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -298,7 +309,7 @@ contract SafetyPlaneDeployContractTest is Test {
             invalidSig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(invalidSigRes.approved, "ActionGate deve rejeitar assinatura invalida");
         assertEq(
@@ -326,7 +337,7 @@ contract SafetyPlaneDeployContractTest is Test {
             okSig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta liberada pelo ISafetyPlane");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
@@ -354,7 +365,7 @@ contract SafetyPlaneDeployContractTest is Test {
             blockedSig,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(blockedRes.approved, "ActionGate deve bloquear proposta com veto assinado");
         assertEq(blockedRes.reasonCode, ReasonCodes.SAFETY_VETO, "ActionGate deve propagar SAFETY_VETO");
@@ -395,7 +406,7 @@ contract SafetyPlaneDeployContractTest is Test {
             sig1,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(heldRes.approved, "ActionGate deve bloquear proposta em HOLD");
         assertEq(heldRes.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve retornar SAFETY_HOLD");
@@ -436,7 +447,7 @@ contract SafetyPlaneDeployContractTest is Test {
             sig1,
             signerPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta apos liberacao de HOLD por quorum 2-de-3");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);

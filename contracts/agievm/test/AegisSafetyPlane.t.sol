@@ -12,6 +12,7 @@ import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
@@ -80,14 +81,23 @@ contract AegisSafetyPlaneTest is Test {
         verifier = new ECDSAVerifier();
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: true,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH_V1,
+                activatedAt: 0
+            })
+        );
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         safetyPlane.setWindowConfig(60, 3);
         safetyPlane.setModelWindowBudget(MODEL_ID, 2);
-        safetyPlane.setRequireRegisteredClaim(true);
 
         registry = new ModelRegistry();
         mockModel = new MockChatModel("mock-chatevm-stage3", DEFAULT_REPLY, keccak256("salt-s3"));
@@ -104,8 +114,9 @@ contract AegisSafetyPlaneTest is Test {
     }
 
     function _sign(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig) {
-        bytes32 digest =
-            gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -124,7 +135,7 @@ contract AegisSafetyPlaneTest is Test {
             sig,
             abi.encodePacked(signer),
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
@@ -144,7 +155,7 @@ contract AegisSafetyPlaneTest is Test {
             sig,
             abi.encodePacked(signer),
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
@@ -161,7 +172,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(r1.approved);
 
@@ -173,7 +184,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 2),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(r2.approved);
 
@@ -190,7 +201,7 @@ contract AegisSafetyPlaneTest is Test {
             sig3,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(r3.approved);
         assertEq(r3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
@@ -205,7 +216,7 @@ contract AegisSafetyPlaneTest is Test {
             sig3,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(r4.approved);
     }
@@ -225,7 +236,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved);
 
@@ -240,7 +251,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 2),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(staleRes.approved);
         assertEq(staleRes.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
@@ -265,7 +276,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(blockedRes.approved);
         assertEq(blockedRes.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -308,7 +319,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(stillBlocked.approved);
         assertEq(stillBlocked.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -329,7 +340,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
@@ -358,7 +369,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(heldRes.approved);
         assertEq(heldRes.reasonCode, ReasonCodes.SAFETY_HOLD);
@@ -465,7 +476,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(blockedRes.approved);
         assertEq(blockedRes.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -491,7 +502,7 @@ contract AegisSafetyPlaneTest is Test {
             _sign(PROPOSAL_HASH, MODEL_ID, 1),
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
@@ -545,7 +556,7 @@ contract AegisSafetyPlaneTest is Test {
         );
 
         bytes32 msgHash1 = deployedGate.computeMessageHash(
-            proposalHash, modelId, 1, prompt, deployedGate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, 1, prompt, deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(deployerPk, msgHash1);
         bytes memory sig1 = abi.encodePacked(r1, s1, v1);
@@ -562,7 +573,7 @@ contract AegisSafetyPlaneTest is Test {
             sig1,
             guardianPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            deployedGate.safetyPlane().currentPolicyEpoch()
+            deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resUnreg.approved);
         assertEq(resUnreg.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
@@ -587,7 +598,7 @@ contract AegisSafetyPlaneTest is Test {
             sig1,
             guardianPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            deployedGate.safetyPlane().currentPolicyEpoch()
+            deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
@@ -596,7 +607,7 @@ contract AegisSafetyPlaneTest is Test {
 
         // 3. Revogação explícita de AuthorityToken L9: falha fechado em G_FAIL com REJECTED_SEAM_S7_REVOKED.
         bytes32 msgHash2 = deployedGate.computeMessageHash(
-            proposalHash, modelId, 2, prompt, deployedGate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, 2, prompt, deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(deployerPk, msgHash2);
         bytes memory sig2 = abi.encodePacked(r2, s2, v2);
@@ -616,7 +627,7 @@ contract AegisSafetyPlaneTest is Test {
             sig2,
             guardianPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            deployedGate.safetyPlane().currentPolicyEpoch()
+            deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resRevoked.approved);
         assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_SEAM_S7_REVOKED);
@@ -624,7 +635,7 @@ contract AegisSafetyPlaneTest is Test {
 
         // 4. Expiração do AuthorityToken L9: falha fechado em G_FAIL com REJECTED_SEAM_S7_FAILED.
         bytes32 msgHash3 = deployedGate.computeMessageHash(
-            proposalHash, modelId, 3, prompt, deployedGate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, 3, prompt, deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v3, bytes32 r3, bytes32 s3) = vm.sign(deployerPk, msgHash3);
         bytes memory sig3 = abi.encodePacked(r3, s3, v3);
@@ -643,7 +654,7 @@ contract AegisSafetyPlaneTest is Test {
             sig3,
             guardianPubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            deployedGate.safetyPlane().currentPolicyEpoch()
+            deployedGate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resExpired.approved);
         assertEq(resExpired.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
@@ -682,7 +693,7 @@ contract AegisSafetyPlaneTest is Test {
         );
 
         bytes32 messageHash1 = stage3Gate.computeMessageHash(
-            proposalHash, modelId, 1, PROMPT, stage3Gate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, 1, PROMPT, stage3Gate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(anvilDefaultPk, messageHash1);
         bytes memory sig1 = abi.encodePacked(r1, s1, v1);
@@ -710,7 +721,7 @@ contract AegisSafetyPlaneTest is Test {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            stage3Gate.safetyPlane().currentPolicyEpoch()
+            stage3Gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resPaused.approved, "pausa global L10 deve bloquear execucao");
         assertEq(resPaused.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
@@ -727,7 +738,7 @@ contract AegisSafetyPlaneTest is Test {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            stage3Gate.safetyPlane().currentPolicyEpoch()
+            stage3Gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(resApproved.approved, "autoridade L9 registrada deve aprovar execucao");
         assertEq(resApproved.reasonCode, ReasonCodes.APPROVED);
@@ -735,7 +746,7 @@ contract AegisSafetyPlaneTest is Test {
 
         // Revogação via revokeAuthority bloqueia em G_FAIL.
         bytes32 messageHash2 = stage3Gate.computeMessageHash(
-            proposalHash, modelId, 2, PROMPT, stage3Gate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, 2, PROMPT, stage3Gate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(anvilDefaultPk, messageHash2);
         bytes memory sig2 = abi.encodePacked(r2, s2, v2);
@@ -753,7 +764,7 @@ contract AegisSafetyPlaneTest is Test {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            stage3Gate.safetyPlane().currentPolicyEpoch()
+            stage3Gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resRevoked.approved, "autoridade L9 revogada deve ser bloqueada");
         assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);

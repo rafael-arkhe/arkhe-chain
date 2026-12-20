@@ -11,6 +11,7 @@ import {IChatModel} from "../../src/IChatModel.sol";
 import {MockChatModel} from "../../src/MockChatModel.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../../src/SafetyPlane.sol";
 import {IReplayDifferentialOracle, ReplayDifferentialOracle} from "../ReplayDifferentialOracle.t.sol";
 
@@ -98,7 +99,17 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: policyId,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agievm-m4-actiongate-policy-doc"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
@@ -109,8 +120,9 @@ contract ChatEvmForkTest is Test {
         ActionGate gate = new ActionGate(safetyPlane, verifier, modelRegistry, gateVersion, policyId);
         safetyPlane.setAuthorizedGate(address(gate));
 
-        bytes32 digest =
-            gate.computeMessageHash(proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch());
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
 
         vm.recordLogs();
@@ -122,7 +134,7 @@ contract ChatEvmForkTest is Test {
             abi.encodePacked(r, s, v),
             abi.encodePacked(proposer),
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertTrue(res.approved, "ActionGate deve aprovar acao valida no fork pinado");
@@ -195,7 +207,17 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: policyId,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-fork-policy-doc"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);

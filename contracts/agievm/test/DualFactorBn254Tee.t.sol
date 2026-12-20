@@ -246,7 +246,9 @@ contract DualFactorBn254TeeTest is Test {
         view
         returns (bytes memory sig, bytes32 msgHash)
     {
-        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch());
+        msgHash = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, msgHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -432,7 +434,7 @@ contract DualFactorBn254TeeTest is Test {
             singleSig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(singleRes.approved);
         assertEq(singleRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);

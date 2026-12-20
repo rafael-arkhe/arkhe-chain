@@ -94,7 +94,7 @@ contract WormGraphReceiptAnchorTest {
         returns (bytes memory sig)
     {
         bytes32 digest = gate.computeMessageHash(
-            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch()
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
@@ -166,7 +166,7 @@ contract WormGraphReceiptAnchorTest {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(res1.approved);
         assert(anchor.sequence() == 1);
@@ -201,7 +201,7 @@ contract WormGraphReceiptAnchorTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(res2.approved);
         assert(anchor.sequence() == 2);
@@ -233,7 +233,7 @@ contract WormGraphReceiptAnchorTest {
             sig3,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(res3.approved);
         assert(anchor.sequence() == 3);
@@ -272,7 +272,7 @@ contract WormGraphReceiptAnchorTest {
             sig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assert(!res.approved);
@@ -299,7 +299,7 @@ contract WormGraphReceiptAnchorTest {
             badSig,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assert(!res.approved);
@@ -481,7 +481,7 @@ contract WormGraphReceiptAnchorTest {
             sig1,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(res1.approved);
 
@@ -494,7 +494,7 @@ contract WormGraphReceiptAnchorTest {
             sig2,
             pubkey,
             ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch()
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assert(res2.approved);
 

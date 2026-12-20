@@ -14,6 +14,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     error ZeroAddress();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
+    error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
@@ -24,7 +25,6 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     bool public constant IS_STAGE0_STUB = true;
 
     address public immutable deployer;
-    uint64 private _policyEpoch;
     bool public vetoAll;
     mapping(bytes32 => bool) public vetoedProposal;
     mapping(bytes32 => bool) public vetoedModel;
@@ -32,6 +32,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
     mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
     mapping(address => bool) public authorizedAttendants;
+    AtomicPolicyEpoch private _currentPolicyEpoch;
 
     constructor() {
         deployer = msg.sender;
@@ -136,19 +137,37 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     function rotateWarden(uint8, address) external override onlyDeployer {}
 
     /// @inheritdoc ISafetyPlane
-    function currentPolicyEpoch() external view override returns (uint64) {
-        return _policyEpoch;
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyDeployer {
+        uint64 currentEpochId = _currentPolicyEpoch.epochId;
+        if (nextEpoch.epochId <= currentEpochId) {
+            revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
+        }
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? uint64(block.timestamp) : nextEpoch.activatedAt;
+        _currentPolicyEpoch = AtomicPolicyEpoch({
+            epochId: nextEpoch.epochId,
+            policyId: nextEpoch.policyId,
+            policyVersion: nextEpoch.policyVersion,
+            requireRegisteredClaim: nextEpoch.requireRegisteredClaim,
+            requireActionScope: nextEpoch.requireActionScope,
+            policyBundleHash: nextEpoch.policyBundleHash,
+            activatedAt: effectiveActivatedAt
+        });
+        emit AtomicPolicyEpochCommitted(
+            nextEpoch.epochId,
+            nextEpoch.policyId,
+            nextEpoch.policyVersion,
+            nextEpoch.requireRegisteredClaim,
+            nextEpoch.requireActionScope,
+            nextEpoch.policyBundleHash,
+            effectiveActivatedAt
+        );
     }
 
-    /// @notice Define a época de política simulada no stub para testes do Stage 0.
-    function setPolicyEpoch(uint64 newEpoch) external onlyDeployer {
-        _policyEpoch = newEpoch;
-    }
-
-    /// @notice Avança em +1 a época de política simulada no stub para testes de mudança de regra.
-    function advancePolicyEpoch() external onlyDeployer returns (uint64) {
-        _policyEpoch += 1;
-        return _policyEpoch;
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _currentPolicyEpoch;
     }
 
     /// @notice Ativa ou desativa veto global para testes do Stage 0.

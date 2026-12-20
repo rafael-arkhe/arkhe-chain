@@ -1486,8 +1486,8 @@ contract ActionGate {
     }
 
     function _verifyPolicyEpoch(uint64 expectedPolicyEpoch) internal view returns (bool ok, bytes32 reasonCode) {
-        try safetyPlane.currentPolicyEpoch() returns (uint64 activeEpoch) {
-            if (expectedPolicyEpoch != activeEpoch) {
+        try safetyPlane.currentPolicyEpoch() returns (ISafetyPlane.AtomicPolicyEpoch memory activeEpoch) {
+            if (expectedPolicyEpoch != activeEpoch.epochId) {
                 return (false, ReasonCodes.REJECTED_STALE_POLICY_EPOCH);
             }
             return (true, ReasonCodes.APPROVED);
