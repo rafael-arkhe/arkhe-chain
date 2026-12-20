@@ -1490,7 +1490,6 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
 ///   `self_report.process_confidence_bps == None` e
 ///   `modeling_scope == "StaticParametersOnly"`.
 #[cfg(feature = "cognition-full")]
-#[allow(dead_code)]
 fn lesioned_acal_telemetry_fixture(
     mut telemetry: arkhe_cognition_bridge::AcalTelemetryIpc,
     mode: arkhe_cognition_bridge::AcalLesionMode,
@@ -1533,14 +1532,12 @@ fn lesioned_acal_telemetry_fixture(
 ///   (`prediction_error <= PROVISIONAL_OOD_MAX_SIGNAL_NOISE`), preservando
 ///   `tau_label == "DERIVADO"` antes da promoção multi-seed para `"CONFIRMADO"`.
 #[cfg(feature = "cognition-full")]
-#[allow(dead_code)]
 struct NominalInEnvelopeCognitionBridge {
     prediction_error: f64,
     saturation: f64,
 }
 
 #[cfg(feature = "cognition-full")]
-#[allow(dead_code)]
 impl NominalInEnvelopeCognitionBridge {
     fn nominal() -> Self {
         Self {
@@ -1622,8 +1619,9 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace,
         LiveBroadcastTelemetryTrace, LiveGwtHotTelemetryAdapter, LiveTelemetrySignal,
         MetacognitiveGate, NoiseThresholdBaselineReport, ProcessSelfReport, SelfModelScope,
-        TauEpistemicStatus, MIN_BASELINE_SEEDS, NOISE_THRESHOLD,
+        TauEpistemicStatus, MIN_BASELINE_SEEDS, NOISE_THRESHOLD, PROVISIONAL_OOD_MAX_SIGNAL_NOISE,
     };
+    use arkhe_runtime::cognition_bridge::CognitionBridgeTransport;
     use arkhe_runtime::Runtime;
     use std::path::PathBuf;
 
@@ -1820,15 +1818,16 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         }
     }
 
-    fn verify_runtime_acal_contract<A, F>(
+    fn verify_runtime_acal_contract<A, T, F>(
         runtime: &Runtime<Resolver>,
-        bridge: &PythonCognitionBridge,
+        bridge: &T,
         intent: &WorkIntent,
         policy: &PolicyBinding,
         mut make_adapter: F,
     ) -> Result<(), &'static str>
     where
         A: LiveAcalTelemetryAdapter,
+        T: CognitionBridgeTransport + ?Sized,
         F: FnMut() -> A,
     {
         let telemetry = nominal_telemetry(35.0, 28.0);
@@ -2120,7 +2119,8 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         version: 1,
         policy_digest: Digest32::blake3(b"TEST:ACAL:POLICY", b"v1"),
     };
-    let bridge = fallback_bridge();
+    let fallback = fallback_bridge();
+    let nominal_bridge = NominalInEnvelopeCognitionBridge::nominal();
     let safety_client = Arc::new(NominalAcalTestSafetyClient::new());
 
     // ContainmentGate keeps sole authorization authority: reject without capability,
@@ -2129,8 +2129,32 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         gate: ContainmentGate::new(Resolver(PolicyVerdict::Allow))
             .with_safety_plane_client(safety_client.clone()),
     };
+
+    // 1. Contrato OOD fail-closed: fallback_bridge() produz prediction_error = 1.0
+    //    (noise_level = 1.0 > PROVISIONAL_OOD_MAX_SIGNAL_NOISE = 0.35), rebaixando
+    //    tau_label para "HOLD".
+    let fallback_eval = runtime_denied.evaluate_cognitive_proposal(
+        &fallback,
+        &intent,
+        &nominal_telemetry(30.0, 20.0),
+        &policy,
+    );
+    assert!(matches!(
+        fallback_eval.decision,
+        AuthorizationDecision::Reject { .. }
+    ));
+    assert!(fallback_eval.proposal.prediction_error > PROVISIONAL_OOD_MAX_SIGNAL_NOISE);
+    assert!(fallback_eval.acal_monitoring.access_marker.is_some());
+    assert_eq!(fallback_eval.acal_monitoring.tau_label, "HOLD");
+    assert_eq!(
+        fallback_eval.acal_monitoring.tau_status,
+        TauEpistemicStatus::Hold
+    );
+
+    // 2. Proposta nominal dentro do envelope (noise_level <= 0.35) preserva "DERIVADO",
+    //    mantendo ContainmentGate como única autoridade de execução.
     let denied_eval = runtime_denied.evaluate_cognitive_proposal(
-        &bridge,
+        &nominal_bridge,
         &intent,
         &nominal_telemetry(30.0, 20.0),
         &policy,
@@ -2139,8 +2163,13 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         denied_eval.decision,
         AuthorizationDecision::Reject { .. }
     ));
+    assert!(denied_eval.proposal.prediction_error <= PROVISIONAL_OOD_MAX_SIGNAL_NOISE);
     assert!(denied_eval.acal_monitoring.access_marker.is_some());
     assert_eq!(denied_eval.acal_monitoring.tau_label, "DERIVADO");
+    assert_eq!(
+        denied_eval.acal_monitoring.tau_status,
+        TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+    );
 
     let runtime_allowed = Runtime {
         gate: ContainmentGate::with_capability_gate(
@@ -2153,11 +2182,12 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         .with_safety_plane_client(safety_client),
     };
     let allowed_eval = runtime_allowed.evaluate_cognitive_proposal(
-        &bridge,
+        &nominal_bridge,
         &intent,
         &nominal_telemetry(30.0, 20.0),
         &policy,
     );
+    assert_eq!(allowed_eval.acal_monitoring.tau_label, "DERIVADO");
     let direct_gate_decision =
         runtime_allowed
             .gate
@@ -2171,7 +2201,7 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
     // Real MetacognitiveGate passes full ACAL contract through Runtime.
     verify_runtime_acal_contract(
         &runtime_allowed,
-        &bridge,
+        &nominal_bridge,
         &intent,
         &policy,
         MetacognitiveGate::default,
@@ -2182,7 +2212,7 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
     assert!(
         verify_runtime_acal_contract(
             &runtime_allowed,
-            &bridge,
+            &nominal_bridge,
             &intent,
             &policy,
             NoOpLiveAcalAdapter::default,
@@ -2207,10 +2237,22 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         assert!(lesion.applied && !lesion.active_now);
 
         let ev_c = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-            &bridge, &intent, &tel, &policy, &mut g_c, seed, None,
+            &nominal_bridge,
+            &intent,
+            &tel,
+            &policy,
+            &mut g_c,
+            seed,
+            None,
         );
         let ev_l = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-            &bridge, &intent, &tel, &policy, &mut g_l, seed, None,
+            &nominal_bridge,
+            &intent,
+            &tel,
+            &policy,
+            &mut g_l,
+            seed,
+            None,
         );
         live_coupled.push(ev_c.acal_monitoring.access_marker.unwrap().effective_noise);
         live_lesioned.push(ev_l.acal_monitoring.access_marker.unwrap().effective_noise);
@@ -2257,7 +2299,7 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
     );
 
     let confirmed_eval = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-        &bridge,
+        &nominal_bridge,
         &intent,
         &nominal_telemetry(35.0, 25.0),
         &policy,
@@ -3419,8 +3461,8 @@ async fn http_cognition_orchestrator_acal_ablation_and_anti_mimicry() {
 #[test]
 fn ingest_acal_into_gate_fails_closed_when_lesion_report_is_noop() {
     use arkhe_cognition_bridge::{
-        AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalProcessObservationIpc, AcalProvenance,
-        AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
+        AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalLesionMode, AcalProcessObservationIpc,
+        AcalProvenance, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
         ACAL_IPC_SCHEMA_VERSION,
     };
     use arkhe_metacognition::{
@@ -3600,33 +3642,48 @@ fn ingest_acal_into_gate_fails_closed_when_lesion_report_is_noop() {
 
     let mut noop_gate = NoOpLesionGate;
 
-    // 1. Cada um dos quatro alvos ACAL deve falhar fechado quando o hook de lesão é no-op.
-    let mut t_bc = base_telemetry();
-    t_bc.broadcast_event.broadcast_active = false;
+    // 1. Cada um dos quatro alvos ACAL (com payload lesionado estruturalmente válido
+    //    conforme o contrato anti-mimetismo) deve alcançar NoOpLesionGate e falhar
+    //    fechado com MalformedField("lesion_*").
+    let t_bc = lesioned_acal_telemetry_fixture(base_telemetry(), AcalLesionMode::Broadcast);
     assert!(matches!(
         ingest_acal_into_gate(&mut noop_gate, &t_bc),
         Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_broadcast")
     ));
 
-    let mut t_meta = base_telemetry();
-    t_meta.broadcast_event.metacognition_active = false;
+    let t_meta = lesioned_acal_telemetry_fixture(base_telemetry(), AcalLesionMode::Metacognition);
     assert!(matches!(
         ingest_acal_into_gate(&mut noop_gate, &t_meta),
         Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_metacognition")
     ));
 
-    let mut t_ast = base_telemetry();
-    t_ast.self_report.schema_active = false;
+    let t_ast = lesioned_acal_telemetry_fixture(base_telemetry(), AcalLesionMode::AttentionSchema);
     assert!(matches!(
         ingest_acal_into_gate(&mut noop_gate, &t_ast),
         Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_attention_schema")
     ));
 
-    let mut t_psm = base_telemetry();
-    t_psm.self_report.process_model_active = false;
+    let t_psm = lesioned_acal_telemetry_fixture(base_telemetry(), AcalLesionMode::ProcessSelfModel);
     assert!(matches!(
         ingest_acal_into_gate(&mut noop_gate, &t_psm),
         Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_process_self_model")
+    ));
+
+    // 1b. Controle anti-mimetismo: payloads lesionados contraditórios (mantendo
+    //     calibrated_confidence_bps ou process_confidence_bps/ProcessDynamics) devem
+    //     continuar sendo rejeitados em modo fail-closed com UngroundedSelfReport.
+    let mut contradictory_bc = base_telemetry();
+    contradictory_bc.broadcast_event.broadcast_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &contradictory_bc),
+        Err(AcalSchemaError::UngroundedSelfReport(_))
+    ));
+
+    let mut contradictory_psm = base_telemetry();
+    contradictory_psm.self_report.process_model_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &contradictory_psm),
+        Err(AcalSchemaError::UngroundedSelfReport(_))
     ));
 
     // 2. MetacognitiveGate real deve aplicar a lesão e permitir re-lesão idempotente.
