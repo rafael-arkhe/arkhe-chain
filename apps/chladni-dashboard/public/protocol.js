@@ -8,6 +8,94 @@ const RATIOS=new Set(['phiInterop','phi','rTeam','r_dsa','confidence','phi_confi
 const BOOLS=new Set(['wer_linked','safety_approved','identity_verified','deadman_active','multiplicity_passed']);
 const TEXTS=new Set(['route','safety_reason','orchestrator_status','threat_level','biometric_status','contingency_status','gate_reason','mmr_profile']);
 const HASHES=new Set(['mmr_root','wer_last_hash']);
+export const OOD_RECOVERY_STATUS=Object.freeze({
+  NO_EVIDENCE:'SEM_EVIDENCIA_OOD',
+  HEALTHY:'ESTAVEL_OOD',
+  DEGRADED:'DEGRADADO_OOD',
+  CRITICAL:'CRITICO_OOD',
+});
+const OOD_STATUS_VALUES=new Set(Object.values(OOD_RECOVERY_STATUS));
+const OOD_ALLOWED_KEYS=new Set(['nominalSuccessRate','oodEpisodes','oodRecovered','oodRecoveryRate','status']);
+function deriveOodStatus(oodEpisodes,oodRecoveryRate) {
+  if(oodEpisodes===0||oodRecoveryRate===null)return OOD_RECOVERY_STATUS.NO_EVIDENCE;
+  if(oodRecoveryRate>=0.8)return OOD_RECOVERY_STATUS.HEALTHY;
+  if(oodRecoveryRate>=0.5)return OOD_RECOVERY_STATUS.DEGRADED;
+  return OOD_RECOVERY_STATUS.CRITICAL;
+}
+export function validOodRecoveryMetric(value) {
+  if(value===null||value===undefined)return true;
+  if(!isObject(value))return false;
+  for(const k of Object.keys(value))if(!OOD_ALLOWED_KEYS.has(k))return false;
+  if(value.nominalSuccessRate!==undefined&&value.nominalSuccessRate!==null&&!ratio(value.nominalSuccessRate))return false;
+  const hasEpisodes=value.oodEpisodes!==undefined&&value.oodEpisodes!==null;
+  const hasRecovered=value.oodRecovered!==undefined&&value.oodRecovered!==null;
+  if(hasEpisodes&&!count(value.oodEpisodes))return false;
+  if(hasRecovered&&!count(value.oodRecovered))return false;
+  const episodes=hasEpisodes?value.oodEpisodes:0;
+  const recovered=hasRecovered?value.oodRecovered:0;
+  if(recovered>episodes)return false;
+  if(episodes===0) {
+    if(value.oodRecoveryRate!==undefined&&value.oodRecoveryRate!==null)return false;
+    if(value.status!==undefined&&value.status!==null&&value.status!==OOD_RECOVERY_STATUS.NO_EVIDENCE)return false;
+    return true;
+  }
+  const derivedRate=recovered/episodes;
+  if(value.oodRecoveryRate!==undefined&&value.oodRecoveryRate!==null) {
+    if(!ratio(value.oodRecoveryRate)||Math.abs(value.oodRecoveryRate-derivedRate)>1e-6)return false;
+  }
+  if(value.status!==undefined&&value.status!==null) {
+    if(!OOD_STATUS_VALUES.has(value.status)||value.status===OOD_RECOVERY_STATUS.NO_EVIDENCE)return false;
+  }
+  return true;
+}
+export function normalizeOodRecoveryMetric(value) {
+  if(!isObject(value)) {
+    return {
+      nominalSuccessRate:null,
+      oodEpisodes:0,
+      oodRecovered:0,
+      oodRecoveryRate:null,
+      status:OOD_RECOVERY_STATUS.NO_EVIDENCE,
+    };
+  }
+  const nominalSuccessRate=ratio(value.nominalSuccessRate)?value.nominalSuccessRate:null;
+  const oodEpisodes=count(value.oodEpisodes)?value.oodEpisodes:0;
+  const oodRecovered=count(value.oodRecovered)&&value.oodRecovered<=oodEpisodes?value.oodRecovered:0;
+  if(oodEpisodes===0) {
+    return {
+      nominalSuccessRate,
+      oodEpisodes:0,
+      oodRecovered:0,
+      oodRecoveryRate:null,
+      status:OOD_RECOVERY_STATUS.NO_EVIDENCE,
+    };
+  }
+  const oodRecoveryRate=oodRecovered/oodEpisodes;
+  const status=OOD_STATUS_VALUES.has(value.status)&&value.status!==OOD_RECOVERY_STATUS.NO_EVIDENCE
+    ?value.status
+    :deriveOodStatus(oodEpisodes,oodRecoveryRate);
+  return {
+    nominalSuccessRate,
+    oodEpisodes,
+    oodRecovered,
+    oodRecoveryRate,
+    status,
+  };
+}
+function normalizeSignal(signal) {
+  if(!isObject(signal))return signal;
+  if(signal.metric==='ood_recovery'||signal.metric==='oodRecovery') {
+    signal.value=normalizeOodRecoveryMetric(signal.value);
+  } else if(signal.metric==='cycle_stats'&&isObject(signal.value)) {
+    if(Object.prototype.hasOwnProperty.call(signal.value,'ood_recovery')) {
+      signal.value.ood_recovery=normalizeOodRecoveryMetric(signal.value.ood_recovery);
+    }
+    if(Object.prototype.hasOwnProperty.call(signal.value,'oodRecovery')) {
+      signal.value.oodRecovery=normalizeOodRecoveryMetric(signal.value.oodRecovery);
+    }
+  }
+  return signal;
+}
 export const DEFAULT_MAX_METRIC_DIVERGENCE = 0.02;
 const finiteNumber=v=>typeof v==='number'&&Number.isFinite(v);
 const nonNegativeNumber=v=>finiteNumber(v)&&v>=0;
@@ -233,6 +321,7 @@ export function boundedValue(v,depth=0,budget={nodes:0}) {
 }
 export function validMetric(metric,value) {
   if(metric==='r2')return typeof value==='number'&&Number.isFinite(value)&&value<=1;
+  if(metric==='ood_recovery'||metric==='oodRecovery')return validOodRecoveryMetric(value);
   if(metric==='multiplicity_attestation')return isObject(value)&&['ambiguity','discrepancy','rashomon_capacity'].every(k=>value[k]===undefined||ratio(value[k]))&&(value.passed===undefined||typeof value.passed==='boolean');
   if(metric==='identity_attestation')return isObject(value)&&(value.confidence===undefined||ratio(value.confidence))&&['passed','tpm_signature_verified'].every(k=>value[k]===undefined||typeof value[k]==='boolean')&&(value.tpm_signature===undefined||text(value.tpm_signature,4096))&&(value.tpm_anchor===undefined||(isObject(value.tpm_anchor)&&typeof value.tpm_anchor.available==='boolean'&&(value.tpm_anchor.fingerprint===undefined||text(value.tpm_anchor.fingerprint))));
   if(TEXTS.has(metric))return text(value,512);
@@ -325,13 +414,283 @@ export function parseFrame(raw) {
   if(!isObject(m)||!boundedValue(m))throw frameError('invalid_message_shape');
   if(text(m.error,512))return {type:'error',message:m.error};
   if(!text(m.type,32))throw frameError('invalid_message_type');
-  if(m.type==='signal'&&!validSignal(m.data))throw frameError('invalid_signal');
-  if(m.type==='history'&&(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal)))throw frameError('invalid_history');
-  if(m.type==='status'&&(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean'))throw frameError('invalid_status');
+  if(m.type==='signal'){if(!validSignal(m.data))throw frameError('invalid_signal');normalizeSignal(m.data);}
+  if(m.type==='history'){if(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal))throw frameError('invalid_history');m.signals.forEach(normalizeSignal);}
+  if(m.type==='status'){if(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean')throw frameError('invalid_status');m.topics.forEach(t=>{if(t.lastSignal)normalizeSignal(t.lastSignal);});}
   if(!['signal','history','status','subscribed','unsubscribed'].includes(m.type))throw frameError('unsupported_frame');
   return m;
 }
 export function reconnectDelay(attempt,random=Math.random()) {return Math.min(30000,1000*2**Math.min(10,Math.max(0,attempt-1)))*(0.8+0.2*Math.max(0,Math.min(1,random)));}
+export const STREAM_STATES = Object.freeze({
+  CONNECTED: 'connected',
+  STALE: 'stale',
+  RECONNECTING: 'reconnecting',
+  DISCONNECTED_DEGRADED: 'disconnected_degraded',
+});
+export const DEFAULT_STALE_THRESHOLD_MS = 20000;
+export const DEFAULT_STABLE_WINDOW_MS = 10000;
+
+function freezeFrameMeta(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  const receivedAt = Number.isFinite(frame.receivedAt) ? frame.receivedAt : 0;
+  if (receivedAt <= 0) return null;
+  return Object.freeze({
+    receivedAt,
+    frameType: typeof frame.frameType === 'string' && frame.frameType ? frame.frameType : 'unknown',
+    topic: typeof frame.topic === 'string' && frame.topic ? frame.topic : null,
+    metric: typeof frame.metric === 'string' && frame.metric ? frame.metric : null,
+    timestamp: typeof frame.timestamp === 'string' && frame.timestamp ? frame.timestamp : null,
+  });
+}
+
+function normalizeSnapshot(snapshot) {
+  return Object.freeze({
+    state: snapshot.state,
+    socketOpen: Boolean(snapshot.socketOpen),
+    awaitingVerification: Boolean(snapshot.awaitingVerification),
+    intentionalClose: Boolean(snapshot.intentionalClose),
+    reconnectAttempts: Number.isSafeInteger(snapshot.reconnectAttempts) && snapshot.reconnectAttempts >= 0 ? snapshot.reconnectAttempts : 0,
+    nextRetryDelayMs: Number.isFinite(snapshot.nextRetryDelayMs) && snapshot.nextRetryDelayMs >= 0 ? snapshot.nextRetryDelayMs : null,
+    connectedAt: Number.isFinite(snapshot.connectedAt) && snapshot.connectedAt >= 0 ? snapshot.connectedAt : 0,
+    degradedSince: Number.isFinite(snapshot.degradedSince) && snapshot.degradedSince > 0 ? snapshot.degradedSince : null,
+    closeCode: Number.isSafeInteger(snapshot.closeCode) ? snapshot.closeCode : null,
+    reason: typeof snapshot.reason === 'string' && snapshot.reason ? snapshot.reason : null,
+    staleThresholdMs: Number.isFinite(snapshot.staleThresholdMs) && snapshot.staleThresholdMs > 0 ? snapshot.staleThresholdMs : DEFAULT_STALE_THRESHOLD_MS,
+    stableWindowMs: Number.isFinite(snapshot.stableWindowMs) && snapshot.stableWindowMs >= 0 ? snapshot.stableWindowMs : DEFAULT_STABLE_WINDOW_MS,
+    lastValidFrame: freezeFrameMeta(snapshot.lastValidFrame),
+  });
+}
+
+export class StreamConnectionStateMachine {
+  static STATES = STREAM_STATES;
+
+  static createInitialState(options = {}) {
+    const staleThresholdMs = Number.isFinite(options.staleThresholdMs) && options.staleThresholdMs > 0
+      ? options.staleThresholdMs
+      : DEFAULT_STALE_THRESHOLD_MS;
+    const stableWindowMs = Number.isFinite(options.stableWindowMs) && options.stableWindowMs >= 0
+      ? options.stableWindowMs
+      : DEFAULT_STABLE_WINDOW_MS;
+    const initialNow = Number.isFinite(options.now) && options.now > 0 ? options.now : null;
+    return normalizeSnapshot({
+      state: STREAM_STATES.DISCONNECTED_DEGRADED,
+      socketOpen: false,
+      awaitingVerification: false,
+      intentionalClose: false,
+      reconnectAttempts: 0,
+      nextRetryDelayMs: null,
+      connectedAt: 0,
+      degradedSince: initialNow,
+      closeCode: null,
+      reason: 'initial_disconnected',
+      staleThresholdMs,
+      stableWindowMs,
+      lastValidFrame: null,
+    });
+  }
+
+  static isDegraded(snapshot) {
+    return !snapshot || snapshot.state !== STREAM_STATES.CONNECTED;
+  }
+
+  static isStale(snapshot) {
+    return !snapshot || snapshot.state !== STREAM_STATES.CONNECTED;
+  }
+
+  static canMutate(snapshot) {
+    return Boolean(
+      snapshot
+      && snapshot.state === STREAM_STATES.CONNECTED
+      && snapshot.socketOpen === true
+      && snapshot.awaitingVerification === false
+    );
+  }
+
+  static transition(snapshot, event) {
+    const current = snapshot && typeof snapshot === 'object'
+      ? normalizeSnapshot(snapshot)
+      : StreamConnectionStateMachine.createInitialState();
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      return current;
+    }
+    const now = Number.isFinite(event.now) && event.now > 0 ? event.now : Date.now();
+
+    switch (event.type) {
+      case 'CONNECT_START': {
+        if (current.intentionalClose) {
+          return current;
+        }
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.RECONNECTING,
+          socketOpen: false,
+          awaitingVerification: false,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : current.reason,
+        });
+      }
+
+      case 'SOCKET_OPEN': {
+        const verified = event.verified === true;
+        return normalizeSnapshot({
+          ...current,
+          state: verified ? STREAM_STATES.CONNECTED : STREAM_STATES.RECONNECTING,
+          socketOpen: true,
+          awaitingVerification: !verified,
+          intentionalClose: false,
+          connectedAt: now,
+          nextRetryDelayMs: null,
+          degradedSince: verified ? null : (current.degradedSince ?? now),
+          closeCode: verified ? null : current.closeCode,
+          reason: verified ? null : 'awaiting_verified_frame',
+        });
+      }
+
+      case 'FRAME_RECEIVED': {
+        const nextFrame = freezeFrameMeta({
+          receivedAt: now,
+          frameType: event.frameType,
+          topic: event.topic,
+          metric: event.metric,
+          timestamp: event.timestamp,
+        });
+        if (!current.socketOpen) {
+          return normalizeSnapshot({
+            ...current,
+            lastValidFrame: nextFrame ?? current.lastValidFrame,
+          });
+        }
+        const stableReset = current.connectedAt > 0 && (now - current.connectedAt) > current.stableWindowMs;
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.CONNECTED,
+          awaitingVerification: false,
+          reconnectAttempts: stableReset ? 0 : current.reconnectAttempts,
+          nextRetryDelayMs: null,
+          degradedSince: null,
+          closeCode: null,
+          reason: null,
+          lastValidFrame: nextFrame ?? current.lastValidFrame,
+        });
+      }
+
+      case 'CHECK_FRESHNESS': {
+        if (current.state !== STREAM_STATES.CONNECTED) {
+          return current;
+        }
+        const refTime = current.lastValidFrame?.receivedAt || current.connectedAt;
+        if (refTime > 0 && (now - refTime) > current.staleThresholdMs) {
+          return normalizeSnapshot({
+            ...current,
+            state: STREAM_STATES.STALE,
+            degradedSince: current.degradedSince ?? now,
+            reason: 'freshness_expired',
+          });
+        }
+        return current;
+      }
+
+      case 'SOCKET_CLOSE': {
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.DISCONNECTED_DEGRADED,
+          socketOpen: false,
+          awaitingVerification: false,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          closeCode: Number.isSafeInteger(event.code) ? event.code : current.closeCode,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : (current.intentionalClose ? 'intentional_close' : 'socket_closed'),
+        });
+      }
+
+      case 'SCHEDULE_RECONNECT': {
+        if (current.intentionalClose) {
+          return normalizeSnapshot({
+            ...current,
+            state: STREAM_STATES.DISCONNECTED_DEGRADED,
+            socketOpen: false,
+            awaitingVerification: false,
+            nextRetryDelayMs: null,
+          });
+        }
+        const attempts = current.reconnectAttempts + 1;
+        const delay = reconnectDelay(attempts, event.random);
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.RECONNECTING,
+          socketOpen: false,
+          awaitingVerification: false,
+          reconnectAttempts: attempts,
+          nextRetryDelayMs: delay,
+          degradedSince: current.degradedSince ?? now,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : current.reason,
+        });
+      }
+
+      case 'INTENTIONAL_CLOSE': {
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.DISCONNECTED_DEGRADED,
+          socketOpen: false,
+          awaitingVerification: false,
+          intentionalClose: true,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          reason: 'intentional_close',
+        });
+      }
+
+      default:
+        return current;
+    }
+  }
+
+  constructor(options = {}) {
+    this._snapshot = StreamConnectionStateMachine.createInitialState(options);
+  }
+
+  get state() {
+    return this._snapshot.state;
+  }
+
+  get snapshot() {
+    return this._snapshot;
+  }
+
+  getSnapshot() {
+    return this._snapshot;
+  }
+
+  get lastValidFrame() {
+    return this._snapshot.lastValidFrame;
+  }
+
+  get reconnectAttempts() {
+    return this._snapshot.reconnectAttempts;
+  }
+
+  get intentionalClose() {
+    return this._snapshot.intentionalClose;
+  }
+
+  isDegraded() {
+    return StreamConnectionStateMachine.isDegraded(this._snapshot);
+  }
+
+  isStale() {
+    return StreamConnectionStateMachine.isStale(this._snapshot);
+  }
+
+  canMutate() {
+    return StreamConnectionStateMachine.canMutate(this._snapshot);
+  }
+
+  transition(event) {
+    this._snapshot = StreamConnectionStateMachine.transition(this._snapshot, event);
+    return this._snapshot;
+  }
+}
 export function mmrPeaks(leaves) {
   if(!count(leaves))return [];
   const peaks=[];let left=leaves,pos=0;

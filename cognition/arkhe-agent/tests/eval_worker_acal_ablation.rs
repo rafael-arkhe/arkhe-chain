@@ -11,8 +11,29 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn run_eval_worker_from_path(dataset_path: &Path, tag: &str) -> String {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-acal-eval-test-{}-{tag}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let output_path: PathBuf = tmp_dir.join("output.jsonl");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_arkhe-eval-worker"))
+        .arg("--suite")
+        .arg("--dataset")
+        .arg(dataset_path)
+        .arg("--output")
+        .arg(&output_path)
+        .status()
+        .expect("spawn arkhe-eval-worker");
+    assert!(status.success(), "arkhe-eval-worker exited with {status}");
+
+    let out = fs::read_to_string(&output_path).expect("read worker output");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    out
+}
 
 fn run_eval_worker(dataset_jsonl: &str, tag: &str) -> String {
     let tmp_dir =
@@ -409,5 +430,104 @@ fn acal_ablation_reports_calibration_and_error_recovery_vs_baseline() {
     assert_eq!(
         noop_cmp["coupled_error_recovery_rate_bps"],
         noop_cmp["baseline_error_recovery_rate_bps"]
+    );
+}
+
+#[test]
+fn eval_worker_v2_suite_digest_matches_baseline_json() {
+    // Contrato de paridade consumidor: exige igualdade exata entre o `suite_digest`
+    // emitido por `arkhe-eval-worker` sobre `cognition/benchmarks/v2/suite.jsonl`
+    // e o `expected_suite_digest` fixado em `cognition/benchmarks/v2/baseline.json`.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("diretório cognition")
+        .parent()
+        .expect("raiz do repositório");
+    let baseline_path = repo_root.join("cognition/benchmarks/v2/baseline.json");
+    let baseline_raw = fs::read_to_string(&baseline_path)
+        .unwrap_or_else(|e| panic!("falha ao ler {}: {e}", baseline_path.display()));
+    let baseline: Value =
+        serde_json::from_str(&baseline_raw).expect("baseline.json deve ser JSON válido");
+
+    let dataset_rel = baseline["dataset"]
+        .as_str()
+        .expect("baseline.json deve definir dataset");
+    let dataset_path = repo_root.join(dataset_rel);
+    let expected_digest = baseline["expected_suite_digest"]
+        .as_str()
+        .expect("baseline.json deve definir expected_suite_digest");
+    assert!(
+        expected_digest.len() == 64
+            && expected_digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected_suite_digest inválido em baseline.json: {expected_digest}"
+    );
+
+    let run_a = run_eval_worker_from_path(&dataset_path, "v2-baseline-a");
+    let run_b = run_eval_worker_from_path(&dataset_path, "v2-baseline-b");
+    assert_eq!(
+        run_a, run_b,
+        "saída JSONL de cognition-bench/v2 deve ser determinística entre execuções"
+    );
+
+    // Disciplina epistêmica: zero alegações de CONFIRMADO em runtime e zero referências a IIT Φ.
+    assert!(
+        !run_a.to_lowercase().contains("confirmado"),
+        "saída JSONL de cognition-bench/v2 não pode conter alegação CONFIRMADO"
+    );
+    assert!(
+        !run_a.contains('Φ') && !run_a.to_lowercase().contains("integrated information"),
+        "saída JSONL de cognition-bench/v2 não pode conter referências a IIT Φ"
+    );
+
+    let mut summaries = Vec::new();
+    for line in run_a.lines() {
+        let rec: Value = serde_json::from_str(line).expect("registro JSONL válido");
+        if rec["record_type"] == "summary" {
+            summaries.push(rec);
+        }
+    }
+    assert_eq!(
+        summaries.len(),
+        1,
+        "cognition-bench/v2 deve emitir exatamente 1 registro summary"
+    );
+    let summary = &summaries[0];
+
+    assert_eq!(
+        summary["suite_version"], baseline["suite_version"],
+        "suite_version divergente do baseline.json"
+    );
+    let total_cases = summary["total_cases"].as_u64().expect("total_cases");
+    let passed_cases = summary["passed_cases"].as_u64().expect("passed_cases");
+    let min_total_cases = baseline["min_total_cases"]
+        .as_u64()
+        .expect("min_total_cases");
+    assert_eq!(
+        passed_cases, total_cases,
+        "todos os casos de cognition-bench/v2 devem passar ({passed_cases}/{total_cases})"
+    );
+    assert!(
+        total_cases >= min_total_cases,
+        "total_cases ({total_cases}) < min_total_cases ({min_total_cases})"
+    );
+    let overall_score_bps = summary["overall_score_bps"]
+        .as_u64()
+        .expect("overall_score_bps");
+    let min_overall_score_bps = baseline["min_overall_score_bps"]
+        .as_u64()
+        .expect("min_overall_score_bps");
+    assert!(
+        overall_score_bps >= min_overall_score_bps,
+        "overall_score_bps ({overall_score_bps}) < min_overall_score_bps ({min_overall_score_bps})"
+    );
+
+    let actual_digest = summary["suite_digest"]
+        .as_str()
+        .expect("summary deve conter suite_digest");
+    assert_eq!(
+        actual_digest, expected_digest,
+        "suite_digest emitido por arkhe-eval-worker divergiu de cognition/benchmarks/v2/baseline.json"
     );
 }

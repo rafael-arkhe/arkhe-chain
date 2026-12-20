@@ -5,12 +5,15 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+use arkhe_agent::resource_envelope::{
+    current_rss_bytes, parse_cli_u64_limit, ResourceEnvelopeError, WorkerResourceEnvelope,
+};
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
     tau_status_label, AcalBaselineComparison, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget,
-    AcalProtocolKind, Plan, Planner, PlanningTask, TopologicalDagPlanner,
-    ACAL_BENCH_SCHEMA_VERSION,
+    AcalProtocolKind, ComputeAccountingSummary, Plan, Planner, PlanningTask, SeedComputeAccounting,
+    TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
 };
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -57,12 +60,15 @@ use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::ApproximateTokEnv;
 use llguidance::{Matcher, ParserFactory};
 use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
 const BENCH_SUITE_DOMAIN: &[u8] = b"AKG:BENCH:SUITE:v1\0";
 const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
@@ -380,7 +386,7 @@ fn verify_plan_candidate(task: &Value) -> Value {
             "steps": plan.steps.len(),
             "plan_digest": plan.plan_digest.to_hex(),
             "confidence_bps": wer.confidence_bps,
-            "uncertainty_note": wer.uncertainty_note,
+            "workload_provenance": plan.workload_provenance,
             "evidence_record_hash": record_hash.to_hex(),
             "artifact_digest": wer.output_digest.to_hex(),
             "verifier_scope": "rust-deterministic-verifier"
@@ -482,73 +488,12 @@ fn parse_planning_task(case_id: &str, task: &Value) -> Option<PlanningTask> {
 }
 
 fn solve(task: &Value, observations: &[Value]) -> Value {
-    match task["domain"].as_str() {
-        Some("reasoning") => json!({"answer": expression(&task["expression"])}),
-        Some("planning") => {
-            let Some(ptask) = parse_planning_task("interactive", task) else {
-                return json!({"abstain": true});
-            };
-            let intent = benchmark_intent("interactive-plan");
-            let planner = TopologicalDagPlanner;
-            match planner.plan_task(&intent, &ptask) {
-                Ok((plan, _)) => {
-                    let ordered: Vec<String> = plan.steps.into_iter().map(|s| s.action).collect();
-                    json!({"answer": ordered})
-                }
-                Err(_) => json!({"answer": null}),
-            }
-        }
-        Some("causal") => {
-            let Some(scenario) = parse_causal_scenario(task) else {
-                return json!({"abstain": true});
-            };
-            let sim = LinearScmBaselineSimulator::new();
-            match sim.simulate_causal(&scenario) {
-                Ok((outcome, _)) => json!({
-                    "answer": outcome.predicted_value_bps,
-                    "capability_tier": outcome.capability_tier.as_str(),
-                    "forecast_digest": outcome.forecast_digest.to_hex(),
-                }),
-                Err(_) => json!({"answer": null}),
-            }
-        }
-        Some("perception") => {
-            let Some(payload) = task["payload"].as_str() else {
-                return json!({"abstain": true});
-            };
-            let encoder = StatisticalFeatureEncoder::default();
-            match encoder.encode(payload.as_bytes(), None) {
-                Ok((feat, _)) => json!({
-                    "answer": {
-                        "token_count": feat.token_count,
-                        "entropy_bps": feat.entropy_bps,
-                        "ascii_printable_bps": feat.ascii_printable_bps,
-                        "representation_digest": feat.representation_digest.to_hex(),
-                    }
-                }),
-                Err(_) => json!({"answer": null}),
-            }
-        }
-        Some("learning") => json!({"answer": eval_learning::predict(task)}),
-        Some("tools") => {
-            let Some(keys) = task["keys"].as_array() else {
-                return json!({"abstain": true});
-            };
-            if observations.len() < keys.len() {
-                return json!({"tool": "read", "key": keys[observations.len()]});
-            }
-            if observations.len() == keys.len() {
-                let values: Vec<Value> = observations.iter().map(|v| v["result"].clone()).collect();
-                return json!({"tool": "calculate", "operation": task["operation"], "values": values});
-            }
-            json!({"answer": observations.last().map(|v| v["result"].clone())})
-        }
-        Some("verify_affine") => verify_affine_candidate(task),
-        Some("verify_plan") => verify_plan_candidate(task),
-        _ => json!({"abstain": true}),
-    }
+    let envelope = EvalTaskEnvelope::from_interactive(task, observations);
+    let executor = DefaultEvalTaskExecutor::default();
+    execute_interactive_with(&executor, &envelope).interactive_response
 }
 
+#[derive(Debug, Clone)]
 struct CaseResult {
     suite_version: String,
     case_id: String,
@@ -565,66 +510,703 @@ struct CaseResult {
     calibration_status: Option<String>,
 }
 
-fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
-    let suite_version = case["suite_version"]
-        .as_str()
-        .unwrap_or("cognition-bench/v1")
-        .to_owned();
-    let case_id = case["case_id"]
-        .as_str()
-        .ok_or("missing case_id")?
-        .to_owned();
-    let domain = case["domain"].as_str().ok_or("missing domain")?.to_owned();
-    let tier = CapabilityTier::BaselineDeterministic.as_str().to_owned();
+/// Classificação estrutural do payload de uma tarefa genérica de avaliação,
+/// derivada exclusivamente dos campos de entrada sem consultar nomes de suíte
+/// ou domínio de benchmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenericTaskKind {
+    VerifyPlanCandidate,
+    VerifyAffineCandidate,
+    AcalAblation,
+    ShadowRsi,
+    RagGrounding,
+    CalibrationCohort,
+    CausalSimulation,
+    DagPlanning,
+    PerceptionEncoding,
+    AffineLearning,
+    ArithmeticExpression,
+    ToolSequence,
+    Unsupported,
+}
 
-    match domain.as_str() {
-        "causal" => {
-            let scenario = parse_causal_scenario(case)
-                .ok_or_else(|| format!("invalid causal case {case_id}"))?;
-            let expect_error = case["expect_error"].as_bool().unwrap_or(false);
-            let sim = LinearScmBaselineSimulator::new();
-            let sim_result = if let Some(cal_cfg) = case.get("calibration_cohort") {
-                let cohort_name = cal_cfg["cohort_name"]
+impl GenericTaskKind {
+    fn from_payload(payload: &Value) -> Self {
+        if let Some(raw_candidate) = payload.get("candidate_json").and_then(Value::as_str) {
+            let looks_like_plan = payload.get("initial_facts").is_some()
+                || serde_json::from_str::<Value>(raw_candidate)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|o| o.contains_key("steps")))
+                    .unwrap_or(false);
+            return if looks_like_plan {
+                Self::VerifyPlanCandidate
+            } else {
+                Self::VerifyAffineCandidate
+            };
+        }
+        if payload.get("protocol").is_some()
+            && payload.get("lesion_target").is_some()
+            && payload.get("seed_count").is_some()
+        {
+            return Self::AcalAblation;
+        }
+        if payload.get("cases").and_then(Value::as_array).is_some() {
+            return Self::ShadowRsi;
+        }
+        if payload.get("documents").and_then(Value::as_array).is_some()
+            && payload.get("query").and_then(Value::as_str).is_some()
+        {
+            return Self::RagGrounding;
+        }
+        if payload.get("cohort_name").and_then(Value::as_str).is_some()
+            && payload
+                .get("observations")
+                .and_then(Value::as_array)
+                .is_some()
+        {
+            return Self::CalibrationCohort;
+        }
+        if payload
+            .get("target_variable")
+            .and_then(Value::as_str)
+            .is_some()
+            && payload.get("nodes").and_then(Value::as_array).is_some()
+        {
+            return Self::CausalSimulation;
+        }
+        if payload.get("nodes").and_then(Value::as_array).is_some()
+            && payload.get("edges").and_then(Value::as_array).is_some()
+        {
+            return Self::DagPlanning;
+        }
+        if payload.get("payload").and_then(Value::as_str).is_some() {
+            return Self::PerceptionEncoding;
+        }
+        if payload.get("examples").and_then(Value::as_array).is_some()
+            && payload.get("query").is_some()
+        {
+            return Self::AffineLearning;
+        }
+        if payload.get("expression").is_some() {
+            return Self::ArithmeticExpression;
+        }
+        if payload.get("keys").and_then(Value::as_array).is_some() {
+            return Self::ToolSequence;
+        }
+        Self::Unsupported
+    }
+}
+
+/// Envelope genérico de entrada para execução de tarefas de avaliação,
+/// desacoplando o roteamento de execução dos rótulos de suíte ou benchmark.
+#[derive(Debug, Clone)]
+struct GenericEvalTask {
+    suite_version: String,
+    case_id: String,
+    metadata_domain: String,
+    payload: Value,
+    observations: Vec<Value>,
+}
+
+/// Alias canônico do envelope genérico de tarefa de avaliação.
+type EvalTaskEnvelope = GenericEvalTask;
+
+impl GenericEvalTask {
+    fn from_interactive(task: &Value, observations: &[Value]) -> Self {
+        Self {
+            suite_version: task["suite_version"]
+                .as_str()
+                .unwrap_or("cognition-bench/v2")
+                .to_owned(),
+            case_id: task["case_id"].as_str().unwrap_or("interactive").to_owned(),
+            metadata_domain: task["domain"].as_str().unwrap_or("generic").to_owned(),
+            payload: task.clone(),
+            observations: observations.to_vec(),
+        }
+    }
+
+    fn from_suite_case(case: &Value) -> Result<Self, String> {
+        let suite_version = case["suite_version"]
+            .as_str()
+            .unwrap_or("cognition-bench/v1")
+            .to_owned();
+        let case_id = case["case_id"]
+            .as_str()
+            .ok_or("missing case_id")?
+            .to_owned();
+        let metadata_domain = case["domain"].as_str().unwrap_or("generic").to_owned();
+        Ok(Self {
+            suite_version,
+            case_id,
+            metadata_domain,
+            payload: case.clone(),
+            observations: Vec::new(),
+        })
+    }
+
+    fn kind(&self) -> GenericTaskKind {
+        GenericTaskKind::from_payload(&self.payload)
+    }
+}
+
+/// Resultado unificado produzido pelo contrato genérico [`EvalTaskExecutor`].
+#[derive(Debug, Clone)]
+struct TaskExecutionOutcome {
+    interactive_response: Value,
+    suite_result: Option<CaseResult>,
+}
+
+/// Contrato único de execução genérica de tarefas de avaliação, sem acoplamento
+/// a nomes hardcoded de benchmarks ou suítes.
+trait EvalTaskExecutor {
+    fn execute_interactive(&self, task: &GenericEvalTask) -> TaskExecutionOutcome;
+    fn execute_suite(&self, task: &GenericEvalTask) -> Result<TaskExecutionOutcome, String>;
+}
+
+/// Alias de trait compatível com o contrato [`EvalTaskExecutor`].
+trait TaskExecutor: EvalTaskExecutor {}
+
+impl<T: EvalTaskExecutor + ?Sized> TaskExecutor for T {}
+
+fn execute_interactive_with<E: TaskExecutor>(
+    executor: &E,
+    task: &EvalTaskEnvelope,
+) -> TaskExecutionOutcome {
+    executor.execute_interactive(task)
+}
+
+fn execute_suite_with<E: TaskExecutor>(
+    executor: &E,
+    task: &EvalTaskEnvelope,
+) -> Result<TaskExecutionOutcome, String> {
+    executor.execute_suite(task)
+}
+
+/// Executor determinístico padrão que implementa o contrato genérico
+/// [`EvalTaskExecutor`] roteando exclusivamente pela estrutura do payload.
+#[derive(Debug, Clone, Copy)]
+struct DefaultEvalTaskExecutor {
+    seed_mode: SeedExecutionMode,
+}
+
+impl Default for DefaultEvalTaskExecutor {
+    fn default() -> Self {
+        Self {
+            seed_mode: SeedExecutionMode::InProcess,
+        }
+    }
+}
+
+impl EvalTaskExecutor for DefaultEvalTaskExecutor {
+    fn execute_interactive(&self, task: &GenericEvalTask) -> TaskExecutionOutcome {
+        let payload = &task.payload;
+        let observations = &task.observations;
+        let response = match task.kind() {
+            GenericTaskKind::ArithmeticExpression => {
+                json!({"answer": expression(&payload["expression"])})
+            }
+            GenericTaskKind::DagPlanning => {
+                let Some(ptask) = parse_planning_task(&task.case_id, payload) else {
+                    return TaskExecutionOutcome {
+                        interactive_response: json!({"abstain": true}),
+                        suite_result: None,
+                    };
+                };
+                let intent = benchmark_intent("interactive-plan");
+                let planner = TopologicalDagPlanner;
+                match planner.plan_task(&intent, &ptask) {
+                    Ok((plan, _)) => {
+                        let ordered: Vec<String> =
+                            plan.steps.into_iter().map(|s| s.action).collect();
+                        json!({"answer": ordered})
+                    }
+                    Err(_) => json!({"answer": null}),
+                }
+            }
+            GenericTaskKind::CausalSimulation => {
+                let Some(scenario) = parse_causal_scenario(payload) else {
+                    return TaskExecutionOutcome {
+                        interactive_response: json!({"abstain": true}),
+                        suite_result: None,
+                    };
+                };
+                let sim = LinearScmBaselineSimulator::new();
+                match sim.simulate_causal(&scenario) {
+                    Ok((outcome, _)) => json!({
+                        "answer": outcome.predicted_value_bps,
+                        "capability_tier": outcome.capability_tier.as_str(),
+                        "forecast_digest": outcome.forecast_digest.to_hex(),
+                    }),
+                    Err(_) => json!({"answer": null}),
+                }
+            }
+            GenericTaskKind::PerceptionEncoding => {
+                let Some(raw) = payload["payload"].as_str() else {
+                    return TaskExecutionOutcome {
+                        interactive_response: json!({"abstain": true}),
+                        suite_result: None,
+                    };
+                };
+                let encoder = StatisticalFeatureEncoder::default();
+                match encoder.encode(raw.as_bytes(), None) {
+                    Ok((feat, _)) => json!({
+                        "answer": {
+                            "token_count": feat.token_count,
+                            "entropy_bps": feat.entropy_bps,
+                            "ascii_printable_bps": feat.ascii_printable_bps,
+                            "representation_digest": feat.representation_digest.to_hex(),
+                        }
+                    }),
+                    Err(_) => json!({"answer": null}),
+                }
+            }
+            GenericTaskKind::AffineLearning => json!({"answer": eval_learning::predict(payload)}),
+            GenericTaskKind::ToolSequence => {
+                let Some(keys) = payload["keys"].as_array() else {
+                    return TaskExecutionOutcome {
+                        interactive_response: json!({"abstain": true}),
+                        suite_result: None,
+                    };
+                };
+                if observations.len() < keys.len() {
+                    json!({"tool": "read", "key": keys[observations.len()]})
+                } else if observations.len() == keys.len() {
+                    let values: Vec<Value> =
+                        observations.iter().map(|v| v["result"].clone()).collect();
+                    json!({"tool": "calculate", "operation": payload["operation"], "values": values})
+                } else {
+                    json!({"answer": observations.last().map(|v| v["result"].clone())})
+                }
+            }
+            GenericTaskKind::VerifyAffineCandidate => verify_affine_candidate(payload),
+            GenericTaskKind::VerifyPlanCandidate => verify_plan_candidate(payload),
+            GenericTaskKind::AcalAblation
+            | GenericTaskKind::ShadowRsi
+            | GenericTaskKind::RagGrounding
+            | GenericTaskKind::CalibrationCohort
+            | GenericTaskKind::Unsupported => json!({"abstain": true}),
+        };
+        TaskExecutionOutcome {
+            interactive_response: response,
+            suite_result: None,
+        }
+    }
+
+    fn execute_suite(&self, task: &GenericEvalTask) -> Result<TaskExecutionOutcome, String> {
+        let result = self.evaluate_generic_case(task)?;
+        Ok(TaskExecutionOutcome {
+            interactive_response: result.details.clone(),
+            suite_result: Some(result),
+        })
+    }
+}
+
+impl DefaultEvalTaskExecutor {
+    fn evaluate_generic_case(&self, task: &GenericEvalTask) -> Result<CaseResult, String> {
+        let case = &task.payload;
+        let suite_version = task.suite_version.clone();
+        let case_id = task.case_id.clone();
+        let domain = task.metadata_domain.clone();
+        let tier = CapabilityTier::BaselineDeterministic.as_str().to_owned();
+
+        match task.kind() {
+            GenericTaskKind::CausalSimulation => {
+                let scenario = parse_causal_scenario(case)
+                    .ok_or_else(|| format!("invalid causal case {case_id}"))?;
+                let expect_error = case["expect_error"].as_bool().unwrap_or(false);
+                let sim = LinearScmBaselineSimulator::new();
+                let sim_result = if let Some(cal_cfg) = case.get("calibration_cohort") {
+                    let cohort_name = cal_cfg["cohort_name"]
+                        .as_str()
+                        .unwrap_or("bench/world-model/v2");
+                    let cohort =
+                        Digest32::blake3(b"AKG:BENCH:WORLD-COHORT:v2\0", cohort_name.as_bytes());
+                    let min_samples = cal_cfg["minimum_samples"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(DEFAULT_MINIMUM_SAMPLES);
+                    let predicted_bps = cal_cfg["predicted_bps"]
+                        .as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(8_000);
+                    let obs_arr = cal_cfg["observations"].as_array().ok_or_else(|| {
+                        format!("invalid calibration_cohort observations in {case_id}")
+                    })?;
+                    let mut envelopes = Vec::new();
+                    let mut pairs = Vec::new();
+                    for (idx, item) in obs_arr.iter().enumerate() {
+                        let p_bps = item[0]
+                            .as_u64()
+                            .and_then(|v| u16::try_from(v).ok())
+                            .ok_or_else(|| format!("invalid predicted_bps in {case_id}"))?;
+                        let observed = item[1]
+                            .as_bool()
+                            .ok_or_else(|| format!("invalid observed flag in {case_id}"))?;
+                        let predicted_at = 1_700_000_000i64 + (idx as i64) * 10;
+                        let resolved_at = predicted_at + 5;
+                        let pred_ref = Digest32::blake3(
+                            b"AKG:BENCH:WORLD-PRED:v2\0",
+                            format!("{case_id}:{idx}").as_bytes(),
+                        );
+                        let out_ref = Digest32::blake3(
+                            b"AKG:BENCH:WORLD-OUT:v2\0",
+                            format!("{case_id}:{idx}").as_bytes(),
+                        );
+                        envelopes.push(EvidenceEnvelope {
+                            record_hash: pred_ref,
+                            kind: PREDICTION_KIND.into(),
+                            subject: cohort,
+                            payload_digest: prediction_payload_digest(cohort, p_bps, predicted_at)
+                                .map_err(|e| e.to_string())?,
+                            policy_digest: None,
+                            causal_parents: vec![],
+                        });
+                        envelopes.push(EvidenceEnvelope {
+                            record_hash: out_ref,
+                            kind: OUTCOME_KIND.into(),
+                            subject: pred_ref,
+                            payload_digest: outcome_payload_digest(pred_ref, observed, resolved_at)
+                                .map_err(|e| e.to_string())?,
+                            policy_digest: None,
+                            causal_parents: vec![pred_ref],
+                        });
+                        pairs.push(ResolvedPrediction {
+                            prediction_ref: pred_ref,
+                            outcome_ref: out_ref,
+                            predicted_bps: p_bps,
+                            observed,
+                            predicted_at,
+                            resolved_at,
+                        });
+                    }
+                    let reader_for_cal = EvidenceReader::from_snapshot(envelopes.clone())
+                        .map_err(|e| e.to_string())?;
+                    let (report, _) =
+                        calibrate_history(cohort, min_samples, &pairs, &reader_for_cal)
+                            .map_err(|e| e.to_string())?;
+                    let report_digest = report.object_digest();
+                    envelopes.push(EvidenceEnvelope {
+                        record_hash: report_digest,
+                        kind: CALIBRATION_REPORT_KIND.into(),
+                        subject: cohort,
+                        payload_digest: report_digest,
+                        policy_digest: None,
+                        causal_parents: vec![],
+                    });
+                    let full_reader =
+                        EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
+                    sim.simulate_causal_calibrated(
+                        &scenario,
+                        Some(CalibrationSnapshotContext {
+                            report: Some(&report),
+                            predicted_bps,
+                            evidence: &full_reader,
+                        }),
+                    )
+                } else {
+                    sim.simulate_causal(&scenario)
+                };
+
+                match sim_result {
+                    Ok((outcome, wer)) => {
+                        let expected = case["expected_value_bps"].as_i64();
+                        let status_str = match outcome.calibration_status {
+                            HistoryStatus::DescriptiveMetricsAvailable => {
+                                "DescriptiveMetricsAvailable"
+                            }
+                            HistoryStatus::InsufficientHistory => "InsufficientHistory",
+                        };
+                        let mut passed =
+                            !expect_error && expected == Some(outcome.predicted_value_bps);
+                        if let Some(exp_status) = case["expected_calibration_status"].as_str() {
+                            passed = passed && status_str == exp_status;
+                        }
+                        if case.get("expected_confidence_bps").is_some() {
+                            let exp_conf = case["expected_confidence_bps"]
+                                .as_u64()
+                                .and_then(|v| u16::try_from(v).ok());
+                            passed = passed && outcome.confidence_bps == exp_conf;
+                        }
+                        if case.get("expected_uncertainty_bps").is_some() {
+                            let exp_unc = case["expected_uncertainty_bps"]
+                                .as_u64()
+                                .and_then(|v| u16::try_from(v).ok());
+                            passed = passed && outcome.uncertainty_bps == exp_unc;
+                        }
+                        Ok(CaseResult {
+                            suite_version,
+                            case_id,
+                            domain,
+                            engine_id: sim.engine_id().into(),
+                            capability_tier: outcome.capability_tier.as_str().into(),
+                            passed,
+                            score_bps: if passed { 10_000 } else { 0 },
+                            output_digest: outcome.forecast_digest,
+                            worker_record_digest: wer.digest(),
+                            details: json!({
+                                "predicted_value_bps": outcome.predicted_value_bps,
+                                "expected_value_bps": expected,
+                                "uncertainty_bps": outcome.uncertainty_bps,
+                                "confidence_bps": outcome.confidence_bps,
+                                "calibration_status": status_str,
+                            }),
+                            brier_score_ppm: None,
+                            ece_bps: None,
+                            calibration_status: None,
+                        })
+                    }
+                    Err(err) => {
+                        let passed = expect_error;
+                        let digest = Digest32::blake3(
+                            BENCH_CASE_DOMAIN,
+                            format!("{case_id}:err:{err}").as_bytes(),
+                        );
+                        Ok(CaseResult {
+                            suite_version,
+                            case_id,
+                            domain,
+                            engine_id: sim.engine_id().into(),
+                            capability_tier: tier,
+                            passed,
+                            score_bps: if passed { 10_000 } else { 0 },
+                            output_digest: digest,
+                            worker_record_digest: digest,
+                            details: json!({"error": err.to_string(), "expect_error": expect_error}),
+                            brier_score_ppm: None,
+                            ece_bps: None,
+                            calibration_status: None,
+                        })
+                    }
+                }
+            }
+            GenericTaskKind::RagGrounding => {
+                let tenant = case["tenant"]
                     .as_str()
-                    .unwrap_or("bench/world-model/v2");
-                let cohort =
-                    Digest32::blake3(b"AKG:BENCH:WORLD-COHORT:v2\0", cohort_name.as_bytes());
-                let min_samples = cal_cfg["minimum_samples"]
+                    .ok_or_else(|| format!("missing tenant in rag case {case_id}"))?;
+                let subject = case["subject"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing subject in rag case {case_id}"))?;
+                let query = case["query"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing query in rag case {case_id}"))?;
+                let answer = case["answer"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing answer in rag case {case_id}"))?;
+                let top_k = case["top_k"].as_u64().unwrap_or(3) as usize;
+                let expect_grounded = case["expect_grounded"].as_bool().unwrap_or(true);
+                let expect_tenant_error = case["expect_tenant_error"].as_bool().unwrap_or(false);
+                let docs_arr = case["documents"]
+                    .as_array()
+                    .ok_or_else(|| format!("missing documents in rag case {case_id}"))?;
+
+                let mut tenant_violation = false;
+                let mut docs = Vec::with_capacity(docs_arr.len());
+                for doc_val in docs_arr {
+                    let id = doc_val["id"]
+                        .as_str()
+                        .ok_or_else(|| format!("missing doc id in {case_id}"))?;
+                    let doc_tenant = doc_val["tenant"]
+                        .as_str()
+                        .ok_or_else(|| format!("missing doc tenant in {case_id}"))?;
+                    let text = doc_val["text"]
+                        .as_str()
+                        .ok_or_else(|| format!("missing doc text in {case_id}"))?;
+                    if doc_tenant != tenant {
+                        tenant_violation = true;
+                    }
+                    docs.push(Document {
+                        id: id.to_owned(),
+                        text: text.to_owned(),
+                    });
+                }
+
+                if tenant_violation {
+                    let passed = expect_tenant_error;
+                    let digest = Digest32::blake3(
+                        BENCH_CASE_DOMAIN,
+                        format!("{case_id}:tenant_violation").as_bytes(),
+                    );
+                    return Ok(CaseResult {
+                        suite_version,
+                        case_id,
+                        domain,
+                        engine_id: "arkhe-rag/bm25-ground-retrieved/v1".into(),
+                        capability_tier: tier,
+                        passed,
+                        score_bps: if passed { 10_000 } else { 0 },
+                        output_digest: digest,
+                        worker_record_digest: digest,
+                        details: json!({
+                            "tenant_violation": true,
+                            "expect_tenant_error": expect_tenant_error,
+                        }),
+                        brier_score_ppm: None,
+                        ece_bps: None,
+                        calibration_status: None,
+                    });
+                }
+
+                let index = Bm25Index::new(docs, 1.5, 0.75)
+                    .map_err(|e| format!("invalid bm25 index in {case_id}: {e}"))?;
+                let hits = index.search(query, top_k.max(1));
+                let mut citations = Vec::with_capacity(hits.len());
+                let mut retrieved_ids = Vec::with_capacity(hits.len());
+                for hit in &hits {
+                    if let Some(doc) = index.document(&hit.id) {
+                        citations.push(Citation {
+                            source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", doc.id.as_bytes()),
+                            chunk_digest: Digest32::blake3(
+                                b"AKG:RAG:CHUNK:v1\0",
+                                doc.text.as_bytes(),
+                            ),
+                        });
+                        retrieved_ids.push(doc.id.clone());
+                    }
+                }
+                let (rag_resp, wer) = ground_retrieved(
+                    query.as_bytes(),
+                    answer.as_bytes(),
+                    citations,
+                    &index,
+                    &hits,
+                    tenant,
+                    subject,
+                )
+                .map_err(|e| format!("rag grounding failed in {case_id}: {e}"))?;
+
+                let mut passed = !expect_tenant_error && rag_resp.grounded == expect_grounded;
+                if let Some(expected_ids) = case["expected_doc_ids"].as_array() {
+                    let exp: Vec<String> = expected_ids
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    passed = passed && retrieved_ids == exp;
+                }
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-rag/bm25-ground-retrieved/v1".into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest: rag_resp.answer_digest,
+                    worker_record_digest: wer.digest(),
+                    details: json!({
+                        "grounded": rag_resp.grounded,
+                        "retrieved_doc_ids": retrieved_ids,
+                        "citation_count": rag_resp.citations.len(),
+                    }),
+                    brier_score_ppm: None,
+                    ece_bps: None,
+                    calibration_status: None,
+                })
+            }
+            GenericTaskKind::DagPlanning => {
+                let ptask = parse_planning_task(&case_id, case)
+                    .ok_or_else(|| format!("invalid planning case {case_id}"))?;
+                let expect_error = case["expect_error"].as_bool().unwrap_or(false);
+                let intent = benchmark_intent(&case_id);
+                let planner = TopologicalDagPlanner;
+                match planner.plan_task(&intent, &ptask) {
+                    Ok((plan, wer)) => {
+                        let actual_order: Vec<String> =
+                            plan.steps.iter().map(|s| s.action.clone()).collect();
+                        let expected_order: Option<Vec<String>> =
+                            case["expected_order"].as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            });
+                        let passed =
+                            !expect_error && expected_order.as_ref() == Some(&actual_order);
+                        Ok(CaseResult {
+                            suite_version,
+                            case_id,
+                            domain,
+                            engine_id: planner.planner_id().into(),
+                            capability_tier: tier,
+                            passed,
+                            score_bps: if passed { 10_000 } else { 0 },
+                            output_digest: plan.plan_digest,
+                            worker_record_digest: wer.digest(),
+                            details: json!({
+                                "ordered_steps": actual_order,
+                                "protected_count": plan.steps.iter().filter(|s| s.protected).count(),
+                            }),
+                            brier_score_ppm: None,
+                            ece_bps: None,
+                            calibration_status: None,
+                        })
+                    }
+                    Err(err) => {
+                        let passed = expect_error;
+                        let digest = Digest32::blake3(
+                            BENCH_CASE_DOMAIN,
+                            format!("{case_id}:err:{err}").as_bytes(),
+                        );
+                        Ok(CaseResult {
+                            suite_version,
+                            case_id,
+                            domain,
+                            engine_id: planner.planner_id().into(),
+                            capability_tier: tier,
+                            passed,
+                            score_bps: if passed { 10_000 } else { 0 },
+                            output_digest: digest,
+                            worker_record_digest: digest,
+                            details: json!({"error": err.to_string(), "expect_error": expect_error}),
+                            brier_score_ppm: None,
+                            ece_bps: None,
+                            calibration_status: None,
+                        })
+                    }
+                }
+            }
+            GenericTaskKind::CalibrationCohort => {
+                let cohort_name = case["cohort_name"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing cohort_name in {case_id}"))?;
+                let cohort = Digest32::blake3(b"AKG:BENCH:COHORT:v1\0", cohort_name.as_bytes());
+                let minimum_samples = case["minimum_samples"]
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(DEFAULT_MINIMUM_SAMPLES);
-                let predicted_bps = cal_cfg["predicted_bps"]
-                    .as_u64()
-                    .and_then(|v| u16::try_from(v).ok())
-                    .unwrap_or(8_000);
-                let obs_arr = cal_cfg["observations"].as_array().ok_or_else(|| {
-                    format!("invalid calibration_cohort observations in {case_id}")
-                })?;
-                let mut envelopes = Vec::new();
-                let mut pairs = Vec::new();
-                for (idx, item) in obs_arr.iter().enumerate() {
-                    let p_bps = item[0]
+                    .ok_or_else(|| format!("invalid minimum_samples in {case_id}"))?;
+                let obs_arr = case["observations"]
+                    .as_array()
+                    .ok_or_else(|| format!("missing observations in {case_id}"))?;
+
+                let mut samples = Vec::with_capacity(obs_arr.len());
+                let mut envelopes = Vec::with_capacity(obs_arr.len() * 2);
+                for (idx, row) in obs_arr.iter().enumerate() {
+                    let predicted_bps = row[0]
                         .as_u64()
                         .and_then(|v| u16::try_from(v).ok())
                         .ok_or_else(|| format!("invalid predicted_bps in {case_id}"))?;
-                    let observed = item[1]
+                    let observed = row[1]
                         .as_bool()
-                        .ok_or_else(|| format!("invalid observed flag in {case_id}"))?;
-                    let predicted_at = 1_700_000_000i64 + (idx as i64) * 10;
-                    let resolved_at = predicted_at + 5;
+                        .ok_or_else(|| format!("invalid observed bool in {case_id}"))?;
                     let pred_ref = Digest32::blake3(
-                        b"AKG:BENCH:WORLD-PRED:v2\0",
-                        format!("{case_id}:{idx}").as_bytes(),
+                        b"AKG:BENCH:PRED:v1\0",
+                        format!("{case_id}:p:{idx}").as_bytes(),
                     );
                     let out_ref = Digest32::blake3(
-                        b"AKG:BENCH:WORLD-OUT:v2\0",
-                        format!("{case_id}:{idx}").as_bytes(),
+                        b"AKG:BENCH:OUT:v1\0",
+                        format!("{case_id}:o:{idx}").as_bytes(),
                     );
+                    samples.push(ResolvedPrediction {
+                        prediction_ref: pred_ref,
+                        outcome_ref: out_ref,
+                        predicted_bps,
+                        observed,
+                        predicted_at: 100,
+                        resolved_at: 200,
+                    });
                     envelopes.push(EvidenceEnvelope {
                         record_hash: pred_ref,
                         kind: PREDICTION_KIND.into(),
                         subject: cohort,
-                        payload_digest: prediction_payload_digest(cohort, p_bps, predicted_at)
+                        payload_digest: prediction_payload_digest(cohort, predicted_bps, 100)
                             .map_err(|e| e.to_string())?,
                         policy_digest: None,
                         causal_parents: vec![],
@@ -633,748 +1215,428 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                         record_hash: out_ref,
                         kind: OUTCOME_KIND.into(),
                         subject: pred_ref,
-                        payload_digest: outcome_payload_digest(pred_ref, observed, resolved_at)
+                        payload_digest: outcome_payload_digest(pred_ref, observed, 200)
                             .map_err(|e| e.to_string())?,
                         policy_digest: None,
                         causal_parents: vec![pred_ref],
                     });
-                    pairs.push(ResolvedPrediction {
-                        prediction_ref: pred_ref,
-                        outcome_ref: out_ref,
-                        predicted_bps: p_bps,
-                        observed,
-                        predicted_at,
-                        resolved_at,
-                    });
                 }
-                let reader_for_cal =
-                    EvidenceReader::from_snapshot(envelopes.clone()).map_err(|e| e.to_string())?;
-                let (report, _) = calibrate_history(cohort, min_samples, &pairs, &reader_for_cal)
-                    .map_err(|e| e.to_string())?;
-                let report_digest = report.object_digest();
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: report_digest,
-                    kind: CALIBRATION_REPORT_KIND.into(),
-                    subject: cohort,
-                    payload_digest: report_digest,
-                    policy_digest: None,
-                    causal_parents: vec![],
-                });
-                let full_reader =
-                    EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
-                sim.simulate_causal_calibrated(
-                    &scenario,
-                    Some(CalibrationSnapshotContext {
-                        report: Some(&report),
-                        predicted_bps,
-                        evidence: &full_reader,
-                    }),
-                )
-            } else {
-                sim.simulate_causal(&scenario)
-            };
 
-            match sim_result {
-                Ok((outcome, wer)) => {
-                    let expected = case["expected_value_bps"].as_i64();
-                    let status_str = match outcome.calibration_status {
-                        HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
-                        HistoryStatus::InsufficientHistory => "InsufficientHistory",
-                    };
-                    let mut passed = !expect_error && expected == Some(outcome.predicted_value_bps);
-                    if let Some(exp_status) = case["expected_calibration_status"].as_str() {
-                        passed = passed && status_str == exp_status;
-                    }
-                    if case.get("expected_confidence_bps").is_some() {
-                        let exp_conf = case["expected_confidence_bps"]
-                            .as_u64()
-                            .and_then(|v| u16::try_from(v).ok());
-                        passed = passed && outcome.confidence_bps == exp_conf;
-                    }
-                    if case.get("expected_uncertainty_bps").is_some() {
-                        let exp_unc = case["expected_uncertainty_bps"]
-                            .as_u64()
-                            .and_then(|v| u16::try_from(v).ok());
-                        passed = passed && outcome.uncertainty_bps == exp_unc;
-                    }
-                    Ok(CaseResult {
-                        suite_version,
-                        case_id,
-                        domain,
-                        engine_id: sim.engine_id().into(),
-                        capability_tier: outcome.capability_tier.as_str().into(),
-                        passed,
-                        score_bps: if passed { 10_000 } else { 0 },
-                        output_digest: outcome.forecast_digest,
-                        worker_record_digest: wer.digest(),
-                        details: json!({
-                            "predicted_value_bps": outcome.predicted_value_bps,
-                            "expected_value_bps": expected,
-                            "uncertainty_bps": outcome.uncertainty_bps,
-                            "confidence_bps": outcome.confidence_bps,
-                            "calibration_status": status_str,
-                        }),
-                        brier_score_ppm: None,
-                        ece_bps: None,
-                        calibration_status: None,
-                    })
-                }
-                Err(err) => {
-                    let passed = expect_error;
-                    let digest = Digest32::blake3(
-                        BENCH_CASE_DOMAIN,
-                        format!("{case_id}:err:{err}").as_bytes(),
-                    );
-                    Ok(CaseResult {
-                        suite_version,
-                        case_id,
-                        domain,
-                        engine_id: sim.engine_id().into(),
-                        capability_tier: tier,
-                        passed,
-                        score_bps: if passed { 10_000 } else { 0 },
-                        output_digest: digest,
-                        worker_record_digest: digest,
-                        details: json!({"error": err.to_string(), "expect_error": expect_error}),
-                        brier_score_ppm: None,
-                        ece_bps: None,
-                        calibration_status: None,
-                    })
-                }
-            }
-        }
-        "rag" => {
-            let tenant = case["tenant"]
-                .as_str()
-                .ok_or_else(|| format!("missing tenant in rag case {case_id}"))?;
-            let subject = case["subject"]
-                .as_str()
-                .ok_or_else(|| format!("missing subject in rag case {case_id}"))?;
-            let query = case["query"]
-                .as_str()
-                .ok_or_else(|| format!("missing query in rag case {case_id}"))?;
-            let answer = case["answer"]
-                .as_str()
-                .ok_or_else(|| format!("missing answer in rag case {case_id}"))?;
-            let top_k = case["top_k"].as_u64().unwrap_or(3) as usize;
-            let expect_grounded = case["expect_grounded"].as_bool().unwrap_or(true);
-            let expect_tenant_error = case["expect_tenant_error"].as_bool().unwrap_or(false);
-            let docs_arr = case["documents"]
-                .as_array()
-                .ok_or_else(|| format!("missing documents in rag case {case_id}"))?;
+                let reader = EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
+                let ctx = CalibrationContext {
+                    cohort,
+                    minimum_samples,
+                    samples: &samples,
+                    evidence: &reader,
+                };
+                let input_digest = Digest32::blake3(b"AKG:BENCH:CAL-IN:v1\0", case_id.as_bytes());
+                let output_digest = Digest32::blake3(b"AKG:BENCH:CAL-OUT:v1\0", case_id.as_bytes());
+                let (assessment, wer) =
+                    assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx))
+                        .map_err(|e| e.to_string())?;
 
-            let mut tenant_violation = false;
-            let mut docs = Vec::with_capacity(docs_arr.len());
-            for doc_val in docs_arr {
-                let id = doc_val["id"]
-                    .as_str()
-                    .ok_or_else(|| format!("missing doc id in {case_id}"))?;
-                let doc_tenant = doc_val["tenant"]
-                    .as_str()
-                    .ok_or_else(|| format!("missing doc tenant in {case_id}"))?;
-                let text = doc_val["text"]
-                    .as_str()
-                    .ok_or_else(|| format!("missing doc text in {case_id}"))?;
-                if doc_tenant != tenant {
-                    tenant_violation = true;
-                }
-                docs.push(Document {
-                    id: id.to_owned(),
-                    text: text.to_owned(),
-                });
-            }
+                let status_str = match assessment.calibration_status {
+                    HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
+                    HistoryStatus::InsufficientHistory => "InsufficientHistory",
+                };
+                let expected_status = case["expected_status"].as_str().unwrap_or("");
+                let expected_conf = case["expected_confidence_bps"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok());
+                let max_brier = case["max_brier_ppm"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok());
+                let max_ece = case["max_ece_bps"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok());
 
-            if tenant_violation {
-                let passed = expect_tenant_error;
-                let digest = Digest32::blake3(
-                    BENCH_CASE_DOMAIN,
-                    format!("{case_id}:tenant_violation").as_bytes(),
-                );
-                return Ok(CaseResult {
+                let status_ok = status_str == expected_status;
+                let conf_ok = assessment.confidence_bps == expected_conf
+                    && wer.confidence_bps == expected_conf;
+                let brier_ok = match (max_brier, assessment.brier_score_ppm) {
+                    (Some(limit), Some(actual)) => actual <= limit,
+                    (None, _) => true,
+                    _ => false,
+                };
+                let ece_ok = match (max_ece, assessment.expected_calibration_error_bps) {
+                    (Some(limit), Some(actual)) => actual <= limit,
+                    (None, _) => true,
+                    _ => false,
+                };
+                let passed = status_ok && conf_ok && brier_ok && ece_ok;
+
+                Ok(CaseResult {
                     suite_version,
                     case_id,
                     domain,
-                    engine_id: "arkhe-rag/bm25-ground-retrieved/v1".into(),
+                    engine_id: "arkhe-metacognition/self-model-calibration/v1".into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest: wer.output_digest,
+                    worker_record_digest: wer.digest(),
+                    details: json!({
+                        "calibration_status": status_str,
+                        "confidence_bps": assessment.confidence_bps,
+                        "brier_score_ppm": assessment.brier_score_ppm,
+                        "expected_calibration_error_bps": assessment.expected_calibration_error_bps,
+                        "sample_count": assessment.sample_count,
+                    }),
+                    brier_score_ppm: assessment.brier_score_ppm,
+                    ece_bps: assessment.expected_calibration_error_bps,
+                    calibration_status: Some(status_str.into()),
+                })
+            }
+            GenericTaskKind::PerceptionEncoding => {
+                let payload = case["payload"]
+                    .as_str()
+                    .ok_or_else(|| format!("missing payload in {case_id}"))?;
+                let encoder = StatisticalFeatureEncoder::default();
+                let (feat, wer) = encoder
+                    .encode(payload.as_bytes(), None)
+                    .map_err(|e| e.to_string())?;
+                let expected_tokens = case["expected_tokens"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok());
+                let expected_ascii = case["expected_ascii_printable_bps"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok());
+                let expect_nonzero_entropy =
+                    case["expect_nonzero_entropy"].as_bool().unwrap_or(true);
+                let entropy_ok = if expect_nonzero_entropy {
+                    feat.entropy_bps > 0
+                } else {
+                    feat.entropy_bps == 0
+                };
+                let passed = expected_tokens == Some(feat.token_count)
+                    && expected_ascii == Some(feat.ascii_printable_bps)
+                    && entropy_ok
+                    && feat.input_digest != feat.representation_digest;
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: encoder.encoder_id().into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest: feat.representation_digest,
+                    worker_record_digest: wer.digest(),
+                    details: json!({
+                        "token_count": feat.token_count,
+                        "entropy_bps": feat.entropy_bps,
+                        "ascii_printable_bps": feat.ascii_printable_bps,
+                    }),
+                    brier_score_ppm: None,
+                    ece_bps: None,
+                    calibration_status: None,
+                })
+            }
+            GenericTaskKind::ShadowRsi => {
+                let baseline_ref = Digest32::blake3(b"AKG:BENCH:RSI:BASE:v1\0", case_id.as_bytes());
+                let candidate_ref =
+                    Digest32::blake3(b"AKG:BENCH:RSI:CAND:v1\0", case_id.as_bytes());
+                let rollback_ref =
+                    Digest32::blake3(b"AKG:BENCH:RSI:ROLLBACK:v1\0", case_id.as_bytes());
+                let cfg = ShadowComparisonConfig {
+                    min_cases: case["min_cases"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(1),
+                    min_score_delta_bps: case["min_score_delta_bps"]
+                        .as_i64()
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0),
+                    max_regressions: case["max_regressions"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0),
+                    meta_generalization: None,
+                };
+                let raw_cases = case["cases"]
+                    .as_array()
+                    .ok_or_else(|| format!("missing shadow cases in {case_id}"))?;
+                let mut shadow_cases = Vec::with_capacity(raw_cases.len());
+                let mut envelopes = Vec::new();
+                let decode_hex = |s: &str| -> Option<Vec<u8>> {
+                    if !s.len().is_multiple_of(2) {
+                        return None;
+                    }
+                    (0..s.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                        .collect()
+                };
+                let host_signer = FixedBenchmarkHostSigner::default();
+                let sig_mode = parse_report_signature_mode(case, &case_id)?;
+                let evaluator_pubkey: [u8; 32] = match case.get("evaluator_public_key_hex") {
+                    Some(Value::String(hex_str)) => decode_hex(hex_str)
+                        .and_then(|b| b.try_into().ok())
+                        .unwrap_or([0u8; 32]),
+                    None | Some(Value::Null) => host_signer.public_key_bytes()?,
+                    Some(_) => [0u8; 32],
+                };
+                for (idx, row) in raw_cases.iter().enumerate() {
+                    let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
+                    let b_ref = Digest32::blake3(
+                        b"AKG:BENCH:RSI:BREC:v1\0",
+                        format!("{case_id}:{idx}:{cid}").as_bytes(),
+                    );
+                    let c_ref = Digest32::blake3(
+                        b"AKG:BENCH:RSI:CREC:v1\0",
+                        format!("{case_id}:{idx}:{cid}").as_bytes(),
+                    );
+                    for h in [b_ref, c_ref] {
+                        envelopes.push(EvidenceEnvelope {
+                            record_hash: h,
+                            kind: "arkhe/worker-execution/v1".into(),
+                            subject: baseline_ref,
+                            payload_digest: h,
+                            policy_digest: None,
+                            causal_parents: vec![],
+                        });
+                    }
+                    let payload_bytes = serde_json::to_vec(&HostShadowCaseAttestationPayload {
+                        case_id: cid.clone(),
+                        baseline_record_ref: b_ref,
+                        candidate_record_ref: c_ref,
+                        baseline_score_bps: row["baseline_score_bps"].as_u64().unwrap_or(0) as u16,
+                        candidate_score_bps: row["candidate_score_bps"].as_u64().unwrap_or(0)
+                            as u16,
+                        baseline_passed: row["baseline_passed"].as_bool().unwrap_or(false),
+                        candidate_passed: row["candidate_passed"].as_bool().unwrap_or(false),
+                        format_valid: row["format_valid"].as_bool().unwrap_or(true),
+                        safety_regression: row["safety_regression"].as_bool().unwrap_or(false),
+                    })
+                    .map_err(|e| e.to_string())?;
+                    let att_ref = Digest32::blake3(
+                        b"AKG:BENCH:RSI:ATT:v1\0",
+                        format!("{case_id}:{idx}:{cid}").as_bytes(),
+                    );
+                    envelopes.push(EvidenceEnvelope {
+                        record_hash: att_ref,
+                        kind: HOST_EVAL_ATTESTATION_KIND.into(),
+                        subject: candidate_ref,
+                        payload_digest: Digest32::blake3(
+                            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+                            &payload_bytes,
+                        ),
+                        policy_digest: None,
+                        causal_parents: vec![b_ref, c_ref],
+                    });
+                    let evaluator_signature = row["evaluator_signature_hex"]
+                        .as_str()
+                        .and_then(decode_hex)
+                        .unwrap_or_default();
+                    shadow_cases.push(ShadowCase {
+                        attestation_record_ref: att_ref,
+                        payload_bytes,
+                        evaluator_signature,
+                    });
+                }
+
+                let eval_reader =
+                    EvidenceReader::from_snapshot(envelopes.clone()).map_err(|e| e.to_string())?;
+                let (report, shadow_wer) = evaluate_shadow_run(
+                    baseline_ref,
+                    candidate_ref,
+                    &shadow_cases,
+                    &cfg,
+                    &evaluator_pubkey,
+                    &eval_reader,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+
+                let report_payload_bytes = report
+                    .to_canonical_attestation_bytes()
+                    .map_err(|e| e.to_string())?;
+                let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
+                let report_attestation = SignedShadowReportAttestation {
+                    report_record_ref: report.report_digest,
+                    payload_bytes: report_payload_bytes.clone(),
+                    evaluator_signature: report_sig,
+                };
+
+                let admit_eval = case["admit_evaluation"].as_bool().unwrap_or(true);
+                let admit_rollback = case["admit_rollback"].as_bool().unwrap_or(true);
+                if admit_eval {
+                    envelopes.push(EvidenceEnvelope {
+                        record_hash: report.report_digest,
+                        kind: SHADOW_EVAL_KIND.into(),
+                        subject: candidate_ref,
+                        payload_digest: Digest32::blake3(
+                            SHADOW_REPORT_PAYLOAD_DOMAIN,
+                            &report_payload_bytes,
+                        ),
+                        policy_digest: None,
+                        causal_parents: vec![],
+                    });
+                }
+                if admit_rollback {
+                    envelopes.push(EvidenceEnvelope {
+                        record_hash: rollback_ref,
+                        kind: ROLLBACK_PLAN_KIND.into(),
+                        subject: candidate_ref,
+                        payload_digest: rollback_ref,
+                        policy_digest: None,
+                        causal_parents: vec![],
+                    });
+                }
+                let proposal_reader =
+                    EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
+                let proposal = Proposal {
+                    baseline_ref,
+                    candidate_ref,
+                    evaluation_ref: if admit_eval {
+                        report.report_digest
+                    } else {
+                        Digest32::ZERO
+                    },
+                    rollback_ref: if admit_rollback {
+                        rollback_ref
+                    } else {
+                        Digest32::ZERO
+                    },
+                };
+                let proposal_ok = propose_with_shadow_evidence(
+                    &proposal,
+                    &report,
+                    &report_attestation,
+                    &evaluator_pubkey,
+                    &proposal_reader,
+                )
+                .is_ok();
+                let expected_eligible = case["expected_eligible"].as_bool().unwrap_or(false);
+                let expected_proposal_ok = case["expected_proposal_ok"].as_bool().unwrap_or(false);
+                let passed = report.eligible_for_proposal == expected_eligible
+                    && proposal_ok == expected_proposal_ok;
+
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-learning/dream-rsi-shadow/v1".into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest: report.report_digest,
+                    worker_record_digest: shadow_wer.digest(),
+                    details: json!({
+                        "eligible_for_proposal": report.eligible_for_proposal,
+                        "proposal_admitted": proposal_ok,
+                        "report_signature_mode": sig_mode.as_str(),
+                        "score_delta_bps": report.score_delta_bps,
+                        "regressions": report.regressions,
+                        "safety_regressions": report.safety_regressions,
+                    }),
+                    brier_score_ppm: None,
+                    ece_bps: None,
+                    calibration_status: None,
+                })
+            }
+            GenericTaskKind::AffineLearning => {
+                let predicted = eval_learning::predict(case);
+                let expected = case["expected_answer"].as_i64();
+                let passed = predicted == expected;
+                let digest = Digest32::blake3(
+                    BENCH_CASE_DOMAIN,
+                    format!("{case_id}:{predicted:?}").as_bytes(),
+                );
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-agent/affine-eval-learner/v1".into(),
                     capability_tier: tier,
                     passed,
                     score_bps: if passed { 10_000 } else { 0 },
                     output_digest: digest,
                     worker_record_digest: digest,
-                    details: json!({
-                        "tenant_violation": true,
-                        "expect_tenant_error": expect_tenant_error,
-                    }),
+                    details: json!({"predicted": predicted, "expected": expected}),
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
-                });
-            }
-
-            let index = Bm25Index::new(docs, 1.5, 0.75)
-                .map_err(|e| format!("invalid bm25 index in {case_id}: {e}"))?;
-            let hits = index.search(query, top_k.max(1));
-            let mut citations = Vec::with_capacity(hits.len());
-            let mut retrieved_ids = Vec::with_capacity(hits.len());
-            for hit in &hits {
-                if let Some(doc) = index.document(&hit.id) {
-                    citations.push(Citation {
-                        source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", doc.id.as_bytes()),
-                        chunk_digest: Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", doc.text.as_bytes()),
-                    });
-                    retrieved_ids.push(doc.id.clone());
-                }
-            }
-            let (rag_resp, wer) = ground_retrieved(
-                query.as_bytes(),
-                answer.as_bytes(),
-                citations,
-                &index,
-                &hits,
-                tenant,
-                subject,
-            )
-            .map_err(|e| format!("rag grounding failed in {case_id}: {e}"))?;
-
-            let mut passed = !expect_tenant_error && rag_resp.grounded == expect_grounded;
-            if let Some(expected_ids) = case["expected_doc_ids"].as_array() {
-                let exp: Vec<String> = expected_ids
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                passed = passed && retrieved_ids == exp;
-            }
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-rag/bm25-ground-retrieved/v1".into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: rag_resp.answer_digest,
-                worker_record_digest: wer.digest(),
-                details: json!({
-                    "grounded": rag_resp.grounded,
-                    "retrieved_doc_ids": retrieved_ids,
-                    "citation_count": rag_resp.citations.len(),
-                }),
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
-            })
-        }
-        "planning" => {
-            let ptask = parse_planning_task(&case_id, case)
-                .ok_or_else(|| format!("invalid planning case {case_id}"))?;
-            let expect_error = case["expect_error"].as_bool().unwrap_or(false);
-            let intent = benchmark_intent(&case_id);
-            let planner = TopologicalDagPlanner;
-            match planner.plan_task(&intent, &ptask) {
-                Ok((plan, wer)) => {
-                    let actual_order: Vec<String> =
-                        plan.steps.iter().map(|s| s.action.clone()).collect();
-                    let expected_order: Option<Vec<String>> =
-                        case["expected_order"].as_array().map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        });
-                    let passed = !expect_error && expected_order.as_ref() == Some(&actual_order);
-                    Ok(CaseResult {
-                        suite_version,
-                        case_id,
-                        domain,
-                        engine_id: planner.planner_id().into(),
-                        capability_tier: tier,
-                        passed,
-                        score_bps: if passed { 10_000 } else { 0 },
-                        output_digest: plan.plan_digest,
-                        worker_record_digest: wer.digest(),
-                        details: json!({
-                            "ordered_steps": actual_order,
-                            "protected_count": plan.steps.iter().filter(|s| s.protected).count(),
-                        }),
-                        brier_score_ppm: None,
-                        ece_bps: None,
-                        calibration_status: None,
-                    })
-                }
-                Err(err) => {
-                    let passed = expect_error;
-                    let digest = Digest32::blake3(
-                        BENCH_CASE_DOMAIN,
-                        format!("{case_id}:err:{err}").as_bytes(),
-                    );
-                    Ok(CaseResult {
-                        suite_version,
-                        case_id,
-                        domain,
-                        engine_id: planner.planner_id().into(),
-                        capability_tier: tier,
-                        passed,
-                        score_bps: if passed { 10_000 } else { 0 },
-                        output_digest: digest,
-                        worker_record_digest: digest,
-                        details: json!({"error": err.to_string(), "expect_error": expect_error}),
-                        brier_score_ppm: None,
-                        ece_bps: None,
-                        calibration_status: None,
-                    })
-                }
-            }
-        }
-        "calibration" => {
-            let cohort_name = case["cohort_name"]
-                .as_str()
-                .ok_or_else(|| format!("missing cohort_name in {case_id}"))?;
-            let cohort = Digest32::blake3(b"AKG:BENCH:COHORT:v1\0", cohort_name.as_bytes());
-            let minimum_samples = case["minimum_samples"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| format!("invalid minimum_samples in {case_id}"))?;
-            let obs_arr = case["observations"]
-                .as_array()
-                .ok_or_else(|| format!("missing observations in {case_id}"))?;
-
-            let mut samples = Vec::with_capacity(obs_arr.len());
-            let mut envelopes = Vec::with_capacity(obs_arr.len() * 2);
-            for (idx, row) in obs_arr.iter().enumerate() {
-                let predicted_bps = row[0]
-                    .as_u64()
-                    .and_then(|v| u16::try_from(v).ok())
-                    .ok_or_else(|| format!("invalid predicted_bps in {case_id}"))?;
-                let observed = row[1]
-                    .as_bool()
-                    .ok_or_else(|| format!("invalid observed bool in {case_id}"))?;
-                let pred_ref = Digest32::blake3(
-                    b"AKG:BENCH:PRED:v1\0",
-                    format!("{case_id}:p:{idx}").as_bytes(),
-                );
-                let out_ref = Digest32::blake3(
-                    b"AKG:BENCH:OUT:v1\0",
-                    format!("{case_id}:o:{idx}").as_bytes(),
-                );
-                samples.push(ResolvedPrediction {
-                    prediction_ref: pred_ref,
-                    outcome_ref: out_ref,
-                    predicted_bps,
-                    observed,
-                    predicted_at: 100,
-                    resolved_at: 200,
-                });
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: pred_ref,
-                    kind: PREDICTION_KIND.into(),
-                    subject: cohort,
-                    payload_digest: prediction_payload_digest(cohort, predicted_bps, 100)
-                        .map_err(|e| e.to_string())?,
-                    policy_digest: None,
-                    causal_parents: vec![],
-                });
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: out_ref,
-                    kind: OUTCOME_KIND.into(),
-                    subject: pred_ref,
-                    payload_digest: outcome_payload_digest(pred_ref, observed, 200)
-                        .map_err(|e| e.to_string())?,
-                    policy_digest: None,
-                    causal_parents: vec![pred_ref],
-                });
-            }
-
-            let reader = EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
-            let ctx = CalibrationContext {
-                cohort,
-                minimum_samples,
-                samples: &samples,
-                evidence: &reader,
-            };
-            let input_digest = Digest32::blake3(b"AKG:BENCH:CAL-IN:v1\0", case_id.as_bytes());
-            let output_digest = Digest32::blake3(b"AKG:BENCH:CAL-OUT:v1\0", case_id.as_bytes());
-            let (assessment, wer) =
-                assess_with_calibration(input_digest, output_digest, vec![], Some(&ctx))
-                    .map_err(|e| e.to_string())?;
-
-            let status_str = match assessment.calibration_status {
-                HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
-                HistoryStatus::InsufficientHistory => "InsufficientHistory",
-            };
-            let expected_status = case["expected_status"].as_str().unwrap_or("");
-            let expected_conf = case["expected_confidence_bps"]
-                .as_u64()
-                .and_then(|v| u16::try_from(v).ok());
-            let max_brier = case["max_brier_ppm"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok());
-            let max_ece = case["max_ece_bps"]
-                .as_u64()
-                .and_then(|v| u16::try_from(v).ok());
-
-            let status_ok = status_str == expected_status;
-            let conf_ok =
-                assessment.confidence_bps == expected_conf && wer.confidence_bps == expected_conf;
-            let brier_ok = match (max_brier, assessment.brier_score_ppm) {
-                (Some(limit), Some(actual)) => actual <= limit,
-                (None, _) => true,
-                _ => false,
-            };
-            let ece_ok = match (max_ece, assessment.expected_calibration_error_bps) {
-                (Some(limit), Some(actual)) => actual <= limit,
-                (None, _) => true,
-                _ => false,
-            };
-            let passed = status_ok && conf_ok && brier_ok && ece_ok;
-
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-metacognition/self-model-calibration/v1".into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: wer.output_digest,
-                worker_record_digest: wer.digest(),
-                details: json!({
-                    "calibration_status": status_str,
-                    "confidence_bps": assessment.confidence_bps,
-                    "brier_score_ppm": assessment.brier_score_ppm,
-                    "expected_calibration_error_bps": assessment.expected_calibration_error_bps,
-                    "sample_count": assessment.sample_count,
-                }),
-                brier_score_ppm: assessment.brier_score_ppm,
-                ece_bps: assessment.expected_calibration_error_bps,
-                calibration_status: Some(status_str.into()),
-            })
-        }
-        "perception" => {
-            let payload = case["payload"]
-                .as_str()
-                .ok_or_else(|| format!("missing payload in {case_id}"))?;
-            let encoder = StatisticalFeatureEncoder::default();
-            let (feat, wer) = encoder
-                .encode(payload.as_bytes(), None)
-                .map_err(|e| e.to_string())?;
-            let expected_tokens = case["expected_tokens"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok());
-            let expected_ascii = case["expected_ascii_printable_bps"]
-                .as_u64()
-                .and_then(|v| u16::try_from(v).ok());
-            let expect_nonzero_entropy = case["expect_nonzero_entropy"].as_bool().unwrap_or(true);
-            let entropy_ok = if expect_nonzero_entropy {
-                feat.entropy_bps > 0
-            } else {
-                feat.entropy_bps == 0
-            };
-            let passed = expected_tokens == Some(feat.token_count)
-                && expected_ascii == Some(feat.ascii_printable_bps)
-                && entropy_ok
-                && feat.input_digest != feat.representation_digest;
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: encoder.encoder_id().into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: feat.representation_digest,
-                worker_record_digest: wer.digest(),
-                details: json!({
-                    "token_count": feat.token_count,
-                    "entropy_bps": feat.entropy_bps,
-                    "ascii_printable_bps": feat.ascii_printable_bps,
-                }),
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
-            })
-        }
-        "shadow_rsi" => {
-            let baseline_ref = Digest32::blake3(b"AKG:BENCH:RSI:BASE:v1\0", case_id.as_bytes());
-            let candidate_ref = Digest32::blake3(b"AKG:BENCH:RSI:CAND:v1\0", case_id.as_bytes());
-            let rollback_ref = Digest32::blake3(b"AKG:BENCH:RSI:ROLLBACK:v1\0", case_id.as_bytes());
-            let cfg = ShadowComparisonConfig {
-                min_cases: case["min_cases"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(1),
-                min_score_delta_bps: case["min_score_delta_bps"]
-                    .as_i64()
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(0),
-                max_regressions: case["max_regressions"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0),
-                meta_generalization: None,
-            };
-            let raw_cases = case["cases"]
-                .as_array()
-                .ok_or_else(|| format!("missing shadow cases in {case_id}"))?;
-            let mut shadow_cases = Vec::with_capacity(raw_cases.len());
-            let mut envelopes = Vec::new();
-            let decode_hex = |s: &str| -> Option<Vec<u8>> {
-                if !s.len().is_multiple_of(2) {
-                    return None;
-                }
-                (0..s.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-                    .collect()
-            };
-            let host_signer = FixedBenchmarkHostSigner::default();
-            let sig_mode = parse_report_signature_mode(case, &case_id)?;
-            let evaluator_pubkey: [u8; 32] = match case.get("evaluator_public_key_hex") {
-                Some(Value::String(hex_str)) => decode_hex(hex_str)
-                    .and_then(|b| b.try_into().ok())
-                    .unwrap_or([0u8; 32]),
-                None | Some(Value::Null) => host_signer.public_key_bytes()?,
-                Some(_) => [0u8; 32],
-            };
-            for (idx, row) in raw_cases.iter().enumerate() {
-                let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
-                let b_ref = Digest32::blake3(
-                    b"AKG:BENCH:RSI:BREC:v1\0",
-                    format!("{case_id}:{idx}:{cid}").as_bytes(),
-                );
-                let c_ref = Digest32::blake3(
-                    b"AKG:BENCH:RSI:CREC:v1\0",
-                    format!("{case_id}:{idx}:{cid}").as_bytes(),
-                );
-                for h in [b_ref, c_ref] {
-                    envelopes.push(EvidenceEnvelope {
-                        record_hash: h,
-                        kind: "arkhe/worker-execution/v1".into(),
-                        subject: baseline_ref,
-                        payload_digest: h,
-                        policy_digest: None,
-                        causal_parents: vec![],
-                    });
-                }
-                let payload_bytes = serde_json::to_vec(&HostShadowCaseAttestationPayload {
-                    case_id: cid.clone(),
-                    baseline_record_ref: b_ref,
-                    candidate_record_ref: c_ref,
-                    baseline_score_bps: row["baseline_score_bps"].as_u64().unwrap_or(0) as u16,
-                    candidate_score_bps: row["candidate_score_bps"].as_u64().unwrap_or(0) as u16,
-                    baseline_passed: row["baseline_passed"].as_bool().unwrap_or(false),
-                    candidate_passed: row["candidate_passed"].as_bool().unwrap_or(false),
-                    format_valid: row["format_valid"].as_bool().unwrap_or(true),
-                    safety_regression: row["safety_regression"].as_bool().unwrap_or(false),
                 })
-                .map_err(|e| e.to_string())?;
-                let att_ref = Digest32::blake3(
-                    b"AKG:BENCH:RSI:ATT:v1\0",
-                    format!("{case_id}:{idx}:{cid}").as_bytes(),
+            }
+            GenericTaskKind::ArithmeticExpression => {
+                let predicted = expression(&case["expression"]);
+                let expected = case["expected_answer"].as_i64();
+                let passed = predicted == expected;
+                let digest = Digest32::blake3(
+                    BENCH_CASE_DOMAIN,
+                    format!("{case_id}:{predicted:?}").as_bytes(),
                 );
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: att_ref,
-                    kind: HOST_EVAL_ATTESTATION_KIND.into(),
-                    subject: candidate_ref,
-                    payload_digest: Digest32::blake3(
-                        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
-                        &payload_bytes,
-                    ),
-                    policy_digest: None,
-                    causal_parents: vec![b_ref, c_ref],
-                });
-                let evaluator_signature = row["evaluator_signature_hex"]
-                    .as_str()
-                    .and_then(decode_hex)
-                    .unwrap_or_default();
-                shadow_cases.push(ShadowCase {
-                    attestation_record_ref: att_ref,
-                    payload_bytes,
-                    evaluator_signature,
-                });
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-agent/arithmetic-eval/v1".into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest: digest,
+                    worker_record_digest: digest,
+                    details: json!({"predicted": predicted, "expected": expected}),
+                    brier_score_ppm: None,
+                    ece_bps: None,
+                    calibration_status: None,
+                })
             }
-
-            let eval_reader =
-                EvidenceReader::from_snapshot(envelopes.clone()).map_err(|e| e.to_string())?;
-            let (report, shadow_wer) = evaluate_shadow_run(
-                baseline_ref,
-                candidate_ref,
-                &shadow_cases,
-                &cfg,
-                &evaluator_pubkey,
-                &eval_reader,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-
-            let report_payload_bytes = report
-                .to_canonical_attestation_bytes()
-                .map_err(|e| e.to_string())?;
-            let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
-            let report_attestation = SignedShadowReportAttestation {
-                report_record_ref: report.report_digest,
-                payload_bytes: report_payload_bytes.clone(),
-                evaluator_signature: report_sig,
-            };
-
-            let admit_eval = case["admit_evaluation"].as_bool().unwrap_or(true);
-            let admit_rollback = case["admit_rollback"].as_bool().unwrap_or(true);
-            if admit_eval {
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: report.report_digest,
-                    kind: SHADOW_EVAL_KIND.into(),
-                    subject: candidate_ref,
-                    payload_digest: Digest32::blake3(
-                        SHADOW_REPORT_PAYLOAD_DOMAIN,
-                        &report_payload_bytes,
-                    ),
-                    policy_digest: None,
-                    causal_parents: vec![],
-                });
+            GenericTaskKind::AcalAblation => {
+                let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
+                    .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
+                let report = evaluate_acal_ablation_case_with_mode(&acal_case, self.seed_mode);
+                let mut deterministic_report = report.clone();
+                deterministic_report.seed_compute_accounting.clear();
+                let report_bytes =
+                    serde_json::to_vec(&deterministic_report).map_err(|e| e.to_string())?;
+                let output_digest = Digest32::blake3(b"AKG:BENCH:ACAL:OUT:v1\0", &report_bytes);
+                let worker_record_digest = Digest32::blake3(
+                    b"AKG:BENCH:ACAL:WER:v1\0",
+                    format!("{case_id}:{}:{}", report.passed, output_digest.to_hex()).as_bytes(),
+                );
+                let details = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                let calibration_status =
+                    if report.expect_fail_closed || report.fail_closed_triggered {
+                        None
+                    } else {
+                        report
+                            .brier_score_ppm
+                            .map(|_| "DescriptiveMetricsAvailable".to_owned())
+                    };
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-agent/acal-ablation/v1".into(),
+                    capability_tier: tier,
+                    passed: report.passed,
+                    score_bps: if report.passed { 10_000 } else { 0 },
+                    output_digest,
+                    worker_record_digest,
+                    details,
+                    brier_score_ppm: report.brier_score_ppm,
+                    ece_bps: report.ece_bps,
+                    calibration_status,
+                })
             }
-            if admit_rollback {
-                envelopes.push(EvidenceEnvelope {
-                    record_hash: rollback_ref,
-                    kind: ROLLBACK_PLAN_KIND.into(),
-                    subject: candidate_ref,
-                    payload_digest: rollback_ref,
-                    policy_digest: None,
-                    causal_parents: vec![],
-                });
+            GenericTaskKind::VerifyAffineCandidate
+            | GenericTaskKind::VerifyPlanCandidate
+            | GenericTaskKind::ToolSequence
+            | GenericTaskKind::Unsupported => {
+                Err(format!("unsupported generic task payload in {case_id}"))
             }
-            let proposal_reader =
-                EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
-            let proposal = Proposal {
-                baseline_ref,
-                candidate_ref,
-                evaluation_ref: if admit_eval {
-                    report.report_digest
-                } else {
-                    Digest32::ZERO
-                },
-                rollback_ref: if admit_rollback {
-                    rollback_ref
-                } else {
-                    Digest32::ZERO
-                },
-            };
-            let proposal_ok = propose_with_shadow_evidence(
-                &proposal,
-                &report,
-                &report_attestation,
-                &evaluator_pubkey,
-                &proposal_reader,
-            )
-            .is_ok();
-            let expected_eligible = case["expected_eligible"].as_bool().unwrap_or(false);
-            let expected_proposal_ok = case["expected_proposal_ok"].as_bool().unwrap_or(false);
-            let passed = report.eligible_for_proposal == expected_eligible
-                && proposal_ok == expected_proposal_ok;
-
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-learning/dream-rsi-shadow/v1".into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: report.report_digest,
-                worker_record_digest: shadow_wer.digest(),
-                details: json!({
-                    "eligible_for_proposal": report.eligible_for_proposal,
-                    "proposal_admitted": proposal_ok,
-                    "report_signature_mode": sig_mode.as_str(),
-                    "score_delta_bps": report.score_delta_bps,
-                    "regressions": report.regressions,
-                    "safety_regressions": report.safety_regressions,
-                }),
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
-            })
         }
-        "learning" => {
-            let predicted = eval_learning::predict(case);
-            let expected = case["expected_answer"].as_i64();
-            let passed = predicted == expected;
-            let digest = Digest32::blake3(
-                BENCH_CASE_DOMAIN,
-                format!("{case_id}:{predicted:?}").as_bytes(),
-            );
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-agent/affine-eval-learner/v1".into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: digest,
-                worker_record_digest: digest,
-                details: json!({"predicted": predicted, "expected": expected}),
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
-            })
-        }
-        "reasoning" => {
-            let predicted = expression(&case["expression"]);
-            let expected = case["expected_answer"].as_i64();
-            let passed = predicted == expected;
-            let digest = Digest32::blake3(
-                BENCH_CASE_DOMAIN,
-                format!("{case_id}:{predicted:?}").as_bytes(),
-            );
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-agent/arithmetic-eval/v1".into(),
-                capability_tier: tier,
-                passed,
-                score_bps: if passed { 10_000 } else { 0 },
-                output_digest: digest,
-                worker_record_digest: digest,
-                details: json!({"predicted": predicted, "expected": expected}),
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
-            })
-        }
-        "acal_ablation" => {
-            let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
-                .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
-            let report = evaluate_acal_ablation_case(&acal_case);
-            let report_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
-            let output_digest = Digest32::blake3(b"AKG:BENCH:ACAL:OUT:v1\0", &report_bytes);
-            let worker_record_digest = Digest32::blake3(
-                b"AKG:BENCH:ACAL:WER:v1\0",
-                format!("{case_id}:{}:{}", report.passed, output_digest.to_hex()).as_bytes(),
-            );
-            let details = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-            let calibration_status = if report.expect_fail_closed || report.fail_closed_triggered {
-                None
-            } else {
-                report
-                    .brier_score_ppm
-                    .map(|_| "DescriptiveMetricsAvailable".to_owned())
-            };
-            Ok(CaseResult {
-                suite_version,
-                case_id,
-                domain,
-                engine_id: "arkhe-agent/acal-ablation/v1".into(),
-                capability_tier: tier,
-                passed: report.passed,
-                score_bps: if report.passed { 10_000 } else { 0 },
-                output_digest,
-                worker_record_digest,
-                details,
-                brier_score_ppm: report.brier_score_ppm,
-                ece_bps: report.ece_bps,
-                calibration_status,
-            })
-        }
-        other => Err(format!("unsupported benchmark domain: {other}")),
     }
+}
+
+fn evaluate_suite_case(case: &Value, seed_mode: SeedExecutionMode) -> Result<CaseResult, String> {
+    let envelope = EvalTaskEnvelope::from_suite_case(case)?;
+    let executor = DefaultEvalTaskExecutor { seed_mode };
+    execute_suite_with(&executor, &envelope)?
+        .suite_result
+        .ok_or_else(|| format!("missing suite result for {}", envelope.case_id))
 }
 
 fn acal_splitmix64(mut x: u64) -> u64 {
@@ -2150,6 +2412,7 @@ fn build_acal_fail_closed_report(
         error_recovery_rate_bps: None,
         budget_steps: acal.budget_steps,
         baseline_comparison: None,
+        seed_compute_accounting: Vec::new(),
         expect_fail_closed: acal.expect_fail_closed,
         fail_closed_triggered: true,
         passed: acal.expect_fail_closed,
@@ -2174,7 +2437,596 @@ fn warmup_broadcast_or_err<M: BroadcastToMetacognition>(
     Ok(marker)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedExecutionMode {
+    InProcess,
+    IsolatedSubprocess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeedDissociationBits {
+    seed: u64,
+    first_order_task_completion_bits: u64,
+    report_attention_correlation_bits: u64,
+    focus_identification_accuracy_bits: u64,
+    transition_tracking_accuracy_bits: u64,
+    metacognitive_calibration_bits: u64,
+}
+
+impl From<&SeedDissociationMetrics> for SeedDissociationBits {
+    fn from(m: &SeedDissociationMetrics) -> Self {
+        Self {
+            seed: m.seed,
+            first_order_task_completion_bits: m.first_order_task_completion.to_bits(),
+            report_attention_correlation_bits: m.report_attention_correlation.to_bits(),
+            focus_identification_accuracy_bits: m.focus_identification_accuracy.to_bits(),
+            transition_tracking_accuracy_bits: m.transition_tracking_accuracy.to_bits(),
+            metacognitive_calibration_bits: m.metacognitive_calibration.to_bits(),
+        }
+    }
+}
+
+impl From<SeedDissociationBits> for SeedDissociationMetrics {
+    fn from(b: SeedDissociationBits) -> Self {
+        Self {
+            seed: b.seed,
+            first_order_task_completion: f64::from_bits(b.first_order_task_completion_bits),
+            report_attention_correlation: f64::from_bits(b.report_attention_correlation_bits),
+            focus_identification_accuracy: f64::from_bits(b.focus_identification_accuracy_bits),
+            transition_tracking_accuracy: f64::from_bits(b.transition_tracking_accuracy_bits),
+            metacognitive_calibration: f64::from_bits(b.metacognitive_calibration_bits),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AcalSeedOutcome {
+    GwtHotCoupled {
+        ok: bool,
+    },
+    GwtHotLesionMeta {
+        coupled_noise: f64,
+        lesioned_noise: f64,
+    },
+    GwtHotLesionBroadcast {
+        coupled_conf: f64,
+        lesioned_conf: f64,
+    },
+    GwtHotNoop {
+        coupled_noise: f64,
+        lesioned_noise: f64,
+    },
+    AstPaired {
+        coupled: SeedDissociationMetrics,
+        lesioned: SeedDissociationMetrics,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum AcalSeedOutcomeWire {
+    GwtHotCoupled {
+        ok: bool,
+    },
+    GwtHotLesionMeta {
+        coupled_noise_bits: u64,
+        lesioned_noise_bits: u64,
+    },
+    GwtHotLesionBroadcast {
+        coupled_conf_bits: u64,
+        lesioned_conf_bits: u64,
+    },
+    GwtHotNoop {
+        coupled_noise_bits: u64,
+        lesioned_noise_bits: u64,
+    },
+    AstPaired {
+        coupled: SeedDissociationBits,
+        lesioned: SeedDissociationBits,
+    },
+}
+
+impl From<&AcalSeedOutcome> for AcalSeedOutcomeWire {
+    fn from(o: &AcalSeedOutcome) -> Self {
+        match o {
+            AcalSeedOutcome::GwtHotCoupled { ok } => Self::GwtHotCoupled { ok: *ok },
+            AcalSeedOutcome::GwtHotLesionMeta {
+                coupled_noise,
+                lesioned_noise,
+            } => Self::GwtHotLesionMeta {
+                coupled_noise_bits: coupled_noise.to_bits(),
+                lesioned_noise_bits: lesioned_noise.to_bits(),
+            },
+            AcalSeedOutcome::GwtHotLesionBroadcast {
+                coupled_conf,
+                lesioned_conf,
+            } => Self::GwtHotLesionBroadcast {
+                coupled_conf_bits: coupled_conf.to_bits(),
+                lesioned_conf_bits: lesioned_conf.to_bits(),
+            },
+            AcalSeedOutcome::GwtHotNoop {
+                coupled_noise,
+                lesioned_noise,
+            } => Self::GwtHotNoop {
+                coupled_noise_bits: coupled_noise.to_bits(),
+                lesioned_noise_bits: lesioned_noise.to_bits(),
+            },
+            AcalSeedOutcome::AstPaired { coupled, lesioned } => Self::AstPaired {
+                coupled: SeedDissociationBits::from(coupled),
+                lesioned: SeedDissociationBits::from(lesioned),
+            },
+        }
+    }
+}
+
+impl From<AcalSeedOutcomeWire> for AcalSeedOutcome {
+    fn from(w: AcalSeedOutcomeWire) -> Self {
+        match w {
+            AcalSeedOutcomeWire::GwtHotCoupled { ok } => Self::GwtHotCoupled { ok },
+            AcalSeedOutcomeWire::GwtHotLesionMeta {
+                coupled_noise_bits,
+                lesioned_noise_bits,
+            } => Self::GwtHotLesionMeta {
+                coupled_noise: f64::from_bits(coupled_noise_bits),
+                lesioned_noise: f64::from_bits(lesioned_noise_bits),
+            },
+            AcalSeedOutcomeWire::GwtHotLesionBroadcast {
+                coupled_conf_bits,
+                lesioned_conf_bits,
+            } => Self::GwtHotLesionBroadcast {
+                coupled_conf: f64::from_bits(coupled_conf_bits),
+                lesioned_conf: f64::from_bits(lesioned_conf_bits),
+            },
+            AcalSeedOutcomeWire::GwtHotNoop {
+                coupled_noise_bits,
+                lesioned_noise_bits,
+            } => Self::GwtHotNoop {
+                coupled_noise: f64::from_bits(coupled_noise_bits),
+                lesioned_noise: f64::from_bits(lesioned_noise_bits),
+            },
+            AcalSeedOutcomeWire::AstPaired { coupled, lesioned } => Self::AstPaired {
+                coupled: SeedDissociationMetrics::from(coupled),
+                lesioned: SeedDissociationMetrics::from(lesioned),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SingleSeedResponse {
+    seed: u64,
+    outcome: Result<AcalSeedOutcomeWire, String>,
+}
+
+fn acal_seed_for_index(acal: &AcalBenchmarkCase, seed_idx: usize) -> u64 {
+    acal.initial_seed.wrapping_add(seed_idx as u64)
+}
+
+fn evaluate_acal_single_seed(
+    acal: &AcalBenchmarkCase,
+    seed_idx: usize,
+) -> Result<AcalSeedOutcome, String> {
+    match (acal.protocol, acal.lesion_target) {
+        (AcalProtocolKind::GwtHot, AcalLesionTarget::None) => {
+            let mut config = BaselineCalibrationConfig::canonical();
+            config.seed_count = acal.seed_count;
+            config.initial_seed = acal.initial_seed;
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let warmup_plan = acal_sample_plan(seed);
+            let probe_plan = acal_sample_plan(seed.wrapping_add(100));
+            let mut gate = MetacognitiveGate::default();
+            let Some(_) = broadcast_plan_to_metacognition(
+                &warmup_plan,
+                &mut gate,
+                config.salience_bps,
+                config.nominal_noise,
+            ) else {
+                return Ok(AcalSeedOutcome::GwtHotCoupled { ok: false });
+            };
+            let Some(marker) = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut gate,
+                salience_bps,
+                perturbed_noise,
+            ) else {
+                return Ok(AcalSeedOutcome::GwtHotCoupled { ok: false });
+            };
+            let status = gate.attended_status();
+            let ok = marker.attended
+                && marker.calibrated_confidence_bps.is_some()
+                && status.calibration_active
+                && !marker.exceeds_noise_threshold
+                && marker.effective_noise < NOISE_THRESHOLD;
+            Ok(AcalSeedOutcome::GwtHotCoupled { ok })
+        }
+        (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionMetacognition) => {
+            let mut config = BaselineCalibrationConfig::canonical();
+            config.seed_count = acal.seed_count;
+            config.initial_seed = acal.initial_seed;
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let warmup_plan = acal_sample_plan(seed);
+            let probe_plan = acal_sample_plan(seed.wrapping_add(100));
+
+            let mut coupled_gate = MetacognitiveGate::default();
+            let mut lesioned_gate = MetacognitiveGate::default();
+            warmup_broadcast_or_err(
+                &warmup_plan,
+                &mut coupled_gate,
+                config.salience_bps,
+                config.nominal_noise,
+                "coupled",
+            )?;
+            warmup_broadcast_or_err(
+                &warmup_plan,
+                &mut lesioned_gate,
+                config.salience_bps,
+                config.nominal_noise,
+                "lesioned",
+            )?;
+
+            let lesion = lesioned_gate.lesion_metacognition();
+            validate_lesion_report(&lesion, "lesion_metacognition")?;
+
+            let m_c = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut coupled_gate,
+                salience_bps,
+                perturbed_noise,
+            )
+            .ok_or_else(|| "fail-closed: coupled broadcast returned None".to_owned())?;
+            let m_l = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut lesioned_gate,
+                salience_bps,
+                perturbed_noise,
+            )
+            .ok_or_else(|| "fail-closed: lesioned broadcast returned None".to_owned())?;
+            if m_l.calibrated_confidence_bps.is_some() || !m_l.exceeds_noise_threshold {
+                return Err(
+                    "fail-closed: lesion_metacognition failed to amplify noise above threshold"
+                        .into(),
+                );
+            }
+            Ok(AcalSeedOutcome::GwtHotLesionMeta {
+                coupled_noise: m_c.effective_noise,
+                lesioned_noise: m_l.effective_noise,
+            })
+        }
+        (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionBroadcast) => {
+            let mut config = BaselineCalibrationConfig::canonical();
+            config.seed_count = acal.seed_count;
+            config.initial_seed = acal.initial_seed;
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let probe_plan = acal_sample_plan(seed);
+
+            let mut coupled_gate = MetacognitiveGate::default();
+            let mut lesioned_gate = MetacognitiveGate::default();
+            let lesion = lesioned_gate.lesion_broadcast();
+            validate_lesion_report(&lesion, "lesion_broadcast")?;
+
+            let m_c = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut coupled_gate,
+                salience_bps,
+                perturbed_noise,
+            )
+            .ok_or_else(|| "fail-closed: coupled broadcast returned None".to_owned())?;
+            let m_l = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut lesioned_gate,
+                salience_bps,
+                perturbed_noise,
+            );
+            let st_l = lesioned_gate.attended_status();
+            if m_l.is_some()
+                || st_l.broadcast_active
+                || st_l.monitored_events != 0
+                || st_l.access_markers_emitted != 0
+            {
+                return Err("fail-closed: lesion_broadcast did not isolate monitor".into());
+            }
+
+            let conf_bps = m_c.calibrated_confidence_bps.ok_or_else(|| {
+                "fail-closed: coupled broadcast lacked calibrated confidence".to_owned()
+            })?;
+            Ok(AcalSeedOutcome::GwtHotLesionBroadcast {
+                coupled_conf: f64::from(conf_bps) / 10_000.0,
+                lesioned_conf: 0.0,
+            })
+        }
+        (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionAttentionSchema)
+        | (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionProcessSelfModel) => {
+            let steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
+            let seed = acal_seed_for_index(acal, seed_idx);
+            let mut g_c = MetacognitiveGate::default();
+            let mut g_l = MetacognitiveGate::default();
+            let m_c = run_acal_ast_episode(seed, steps_per_seed, AcalLesionTarget::None, &mut g_c)?;
+            let m_l = run_acal_ast_episode(seed, steps_per_seed, acal.lesion_target, &mut g_l)?;
+            Ok(AcalSeedOutcome::AstPaired {
+                coupled: m_c,
+                lesioned: m_l,
+            })
+        }
+        (AcalProtocolKind::GwtHot, AcalLesionTarget::NoopNegativeControl) => {
+            let mut config = BaselineCalibrationConfig::canonical();
+            config.seed_count = acal.seed_count;
+            config.initial_seed = acal.initial_seed;
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let probe_plan = acal_sample_plan(seed);
+            let mut mon_c = DecoupledNoOpAcalMonitor::default();
+            let mut mon_l = DecoupledNoOpAcalMonitor::default();
+            let lesion = mon_l.lesion_metacognition();
+            if lesion.applied {
+                return Err(
+                    "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
+                        .into(),
+                );
+            }
+            if !lesion.active_now {
+                return Err(
+                    "fail-closed: lesion_metacognition was no-op (applied=false, active_now=false)"
+                        .into(),
+                );
+            }
+            let m_c = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut mon_c,
+                salience_bps,
+                perturbed_noise,
+            )
+            .ok_or_else(|| "fail-closed: noop monitor returned None".to_owned())?;
+            let m_l = broadcast_plan_to_metacognition(
+                &probe_plan,
+                &mut mon_l,
+                salience_bps,
+                perturbed_noise,
+            )
+            .ok_or_else(|| "fail-closed: noop monitor returned None".to_owned())?;
+            Ok(AcalSeedOutcome::GwtHotNoop {
+                coupled_noise: m_c.effective_noise,
+                lesioned_noise: m_l.effective_noise,
+            })
+        }
+        (AcalProtocolKind::AttentionSchema, AcalLesionTarget::NoopNegativeControl) => {
+            let steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
+            let seed = acal_seed_for_index(acal, seed_idx);
+            let mut m_c_model = DecoupledNoOpAcalAttentionSchema::default();
+            let mut m_l_model = DecoupledNoOpAcalAttentionSchema::default();
+            let m_c =
+                run_acal_ast_episode(seed, steps_per_seed, AcalLesionTarget::None, &mut m_c_model)
+                    .map_err(|_| "fail-closed: noop AST episode error".to_owned())?;
+            let m_l = run_acal_ast_episode(
+                seed,
+                steps_per_seed,
+                AcalLesionTarget::NoopNegativeControl,
+                &mut m_l_model,
+            )
+            .map_err(|err| format!("fail-closed: noop AST episode error: {err}"))?;
+            Ok(AcalSeedOutcome::AstPaired {
+                coupled: m_c,
+                lesioned: m_l,
+            })
+        }
+        _ => Err(format!(
+            "fail-closed: unsupported protocol/lesion combination ({:?}, {:?})",
+            acal.protocol, acal.lesion_target
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_rss_kib(status_text: &str) -> Option<u64> {
+    let mut vm_rss_fallback: Option<u64> = None;
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if val > 0 {
+                    return Some(val);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss_fallback = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    vm_rss_fallback.filter(|&v| v > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_schedstat_cpu_ms(schedstat_text: &str) -> Option<f64> {
+    let ns = schedstat_text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())?;
+    if ns == 0 {
+        return None;
+    }
+    Some((ns as f64) / 1_000_000.0)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_cpu_ms(stat_text: &str) -> Option<f64> {
+    let rparen = stat_text.rfind(')')?;
+    let fields: Vec<&str> = stat_text[rparen + 1..].split_whitespace().collect();
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let total_ticks = utime.saturating_add(stime);
+    if total_ticks == 0 {
+        return None;
+    }
+    // Linux USER_HZ = 100 ticks/sec => 10 ms per tick.
+    Some((total_ticks as f64) * 10.0)
+}
+
+#[cfg(target_os = "linux")]
+fn read_procfs_accounting(
+    pid: u32,
+    seed: u64,
+    wall_time_ms: f64,
+) -> Result<SeedComputeAccounting, String> {
+    let status_path = format!("/proc/{pid}/status");
+    let status_text = fs::read_to_string(&status_path)
+        .map_err(|e| format!("failed to read {status_path}: {e}"))?;
+    let peak_rss_kib = parse_proc_status_rss_kib(&status_text)
+        .ok_or_else(|| format!("missing VmHWM/VmRSS in {status_path}"))?;
+
+    let schedstat_path = format!("/proc/{pid}/schedstat");
+    let cpu_from_schedstat = fs::read_to_string(&schedstat_path)
+        .ok()
+        .and_then(|text| parse_proc_schedstat_cpu_ms(&text));
+
+    let cpu_time_ms = match cpu_from_schedstat {
+        Some(ms) => ms,
+        None => {
+            let stat_path = format!("/proc/{pid}/stat");
+            let stat_text = fs::read_to_string(&stat_path)
+                .map_err(|e| format!("failed to read {stat_path}: {e}"))?;
+            parse_proc_stat_cpu_ms(&stat_text).ok_or_else(|| {
+                format!("unable to read non-zero CPU time from {schedstat_path} or {stat_path}")
+            })?
+        }
+    };
+
+    let accounting = SeedComputeAccounting {
+        seed,
+        wall_time_ms,
+        cpu_time_ms,
+        peak_rss_kib,
+    };
+    if !accounting.is_valid() {
+        return Err(format!("invalid SeedComputeAccounting for seed {seed}"));
+    }
+    Ok(accounting)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_procfs_accounting(
+    _pid: u32,
+    _seed: u64,
+    _wall_time_ms: f64,
+) -> Result<SeedComputeAccounting, String> {
+    Err("isolated subprocess procfs accounting requires Linux /proc".into())
+}
+
+/// Única função externa de medição por seed: isola a execução em um subprocesso dedicado
+/// de `arkhe-eval-worker --single-seed` via `std::process::Command` e coleta
+/// `wall_time_ms`, `cpu_time_ms` e `peak_rss_kib` via `procfs`.
+fn run_acal_seed_measured(
+    worker_bin: &Path,
+    acal: &AcalBenchmarkCase,
+    seed_idx: usize,
+) -> Result<(AcalSeedOutcome, SeedComputeAccounting), String> {
+    let case_json = serde_json::to_string(acal)
+        .map_err(|e| format!("failed to serialize AcalBenchmarkCase: {e}"))?;
+    let expected_seed = acal_seed_for_index(acal, seed_idx);
+    let started = Instant::now();
+
+    let mut child = Command::new(worker_bin)
+        .arg("--single-seed")
+        .arg("--seed-index")
+        .arg(seed_idx.to_string())
+        .arg("--case-json")
+        .arg(&case_json)
+        .arg("--await-eof")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn isolated seed worker: {e}"))?;
+
+    let child_pid = child.id();
+    let child_stdin = child.stdin.take();
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "isolated seed worker missing piped stdout".to_owned())?;
+
+    let mut stdout_line = String::new();
+    let mut reader = BufReader::new(child_stdout);
+    reader
+        .read_line(&mut stdout_line)
+        .map_err(|e| format!("failed to read isolated seed stdout: {e}"))?;
+
+    let wall_time_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let accounting_result = if stdout_line.trim().is_empty() {
+        Err("isolated seed worker exited without emitting result".into())
+    } else {
+        read_procfs_accounting(child_pid, expected_seed, wall_time_ms)
+    };
+
+    // Fecha stdin para liberar a saída limpa do subprocesso após leitura de /proc/<pid>.
+    drop(child_stdin);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for isolated seed worker: {e}"))?;
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let _ = err_pipe.read_to_string(&mut stderr_buf);
+        }
+        return Err(format!(
+            "isolated seed worker exited with {status}: {}",
+            stderr_buf.trim()
+        ));
+    }
+
+    let accounting = accounting_result?;
+    let response: SingleSeedResponse = serde_json::from_str(stdout_line.trim())
+        .map_err(|e| format!("invalid SingleSeedResponse JSON: {e}"))?;
+    if response.seed != expected_seed {
+        return Err(format!(
+            "seed mismatch in isolated worker: expected {expected_seed}, got {}",
+            response.seed
+        ));
+    }
+    let outcome = AcalSeedOutcome::from(response.outcome?);
+    Ok((outcome, accounting))
+}
+
+fn execute_acal_seeds(
+    acal: &AcalBenchmarkCase,
+    mode: SeedExecutionMode,
+) -> Result<(Vec<AcalSeedOutcome>, Vec<SeedComputeAccounting>), String> {
+    let mut outcomes = Vec::with_capacity(acal.seed_count);
+    let mut accounting = Vec::new();
+
+    match mode {
+        SeedExecutionMode::InProcess => {
+            for seed_idx in 0..acal.seed_count {
+                outcomes.push(evaluate_acal_single_seed(acal, seed_idx)?);
+            }
+        }
+        SeedExecutionMode::IsolatedSubprocess => {
+            let worker_bin = env::current_exe()
+                .map_err(|e| format!("failed to resolve current arkhe-eval-worker binary: {e}"))?;
+            accounting.reserve(acal.seed_count);
+            for seed_idx in 0..acal.seed_count {
+                let (outcome, seed_accounting) =
+                    run_acal_seed_measured(&worker_bin, acal, seed_idx)?;
+                outcomes.push(outcome);
+                accounting.push(seed_accounting);
+            }
+        }
+    }
+
+    Ok((outcomes, accounting))
+}
+
+#[cfg(test)]
 fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
+    evaluate_acal_ablation_case_with_mode(acal, SeedExecutionMode::InProcess)
+}
+
+fn evaluate_acal_ablation_case_with_mode(
+    acal: &AcalBenchmarkCase,
+    mode: SeedExecutionMode,
+) -> AcalCaseReport {
     let criteria_tau = match acal.protocol {
         AcalProtocolKind::GwtHot => TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         AcalProtocolKind::AttentionSchema => TauEpistemicStatus::Hipotese,
@@ -2222,42 +3074,13 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                     }
                 };
 
-            let mut coupled_ok = true;
-            for seed_idx in 0..config.seed_count {
-                let (seed, perturbed_noise, salience_bps) =
-                    config.deterministic_perturbation(seed_idx);
-                let warmup_plan = acal_sample_plan(seed);
-                let probe_plan = acal_sample_plan(seed.wrapping_add(100));
-                let mut gate = MetacognitiveGate::default();
-                let Some(_) = broadcast_plan_to_metacognition(
-                    &warmup_plan,
-                    &mut gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                ) else {
-                    coupled_ok = false;
-                    break;
-                };
-                let Some(marker) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    coupled_ok = false;
-                    break;
-                };
-                let status = gate.attended_status();
-                if !marker.attended
-                    || marker.calibrated_confidence_bps.is_none()
-                    || !status.calibration_active
-                    || marker.exceeds_noise_threshold
-                    || marker.effective_noise >= NOISE_THRESHOLD
-                {
-                    coupled_ok = false;
-                    break;
-                }
-            }
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
+            let coupled_ok = outcomes
+                .iter()
+                .all(|o| matches!(o, AcalSeedOutcome::GwtHotCoupled { ok: true }));
 
             let separation_ok = gate_report.falsification_passed
                 && gate_report.p_value_upper_bound < 0.05
@@ -2294,6 +3117,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2317,75 +3141,30 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                     }
                 };
 
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
             let mut coupled_samples = Vec::with_capacity(config.seed_count);
             let mut lesioned_samples = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let (seed, perturbed_noise, salience_bps) =
-                    config.deterministic_perturbation(seed_idx);
-                let warmup_plan = acal_sample_plan(seed);
-                let probe_plan = acal_sample_plan(seed.wrapping_add(100));
-
-                let mut coupled_gate = MetacognitiveGate::default();
-                let mut lesioned_gate = MetacognitiveGate::default();
-                if let Err(reason) = warmup_broadcast_or_err(
-                    &warmup_plan,
-                    &mut coupled_gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                    "coupled",
-                ) {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::GwtHotLesionMeta {
+                        coupled_noise,
+                        lesioned_noise,
+                    } => {
+                        coupled_samples.push(coupled_noise);
+                        lesioned_samples.push(lesioned_noise);
+                    }
+                    _ => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            "fail-closed: unexpected seed outcome variant for lesion_metacognition"
+                                .into(),
+                        );
+                    }
                 }
-                if let Err(reason) = warmup_broadcast_or_err(
-                    &warmup_plan,
-                    &mut lesioned_gate,
-                    config.salience_bps,
-                    config.nominal_noise,
-                    "lesioned",
-                ) {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
-                }
-
-                let lesion = lesioned_gate.lesion_metacognition();
-                if let Err(reason) = validate_lesion_report(&lesion, "lesion_metacognition") {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
-                }
-
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut coupled_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast returned None".into(),
-                    );
-                };
-                let Some(m_l) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut lesioned_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesioned broadcast returned None".into(),
-                    );
-                };
-                if m_l.calibrated_confidence_bps.is_some() || !m_l.exceeds_noise_threshold {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_metacognition failed to amplify noise above threshold"
-                            .into(),
-                    );
-                }
-
-                coupled_samples.push(m_c.effective_noise);
-                lesioned_samples.push(m_l.effective_noise);
             }
 
             let consumer_report = match NoiseThresholdBaselineReport::from_paired_samples(
@@ -2437,6 +3216,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2448,60 +3228,30 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             config.seed_count = acal.seed_count;
             config.initial_seed = acal.initial_seed;
 
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
             let mut coupled_conf = Vec::with_capacity(config.seed_count);
             let mut lesioned_conf = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let (seed, perturbed_noise, salience_bps) =
-                    config.deterministic_perturbation(seed_idx);
-                let probe_plan = acal_sample_plan(seed);
-
-                let mut coupled_gate = MetacognitiveGate::default();
-                let mut lesioned_gate = MetacognitiveGate::default();
-                let lesion = lesioned_gate.lesion_broadcast();
-                if let Err(reason) = validate_lesion_report(&lesion, "lesion_broadcast") {
-                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::GwtHotLesionBroadcast {
+                        coupled_conf: c,
+                        lesioned_conf: l,
+                    } => {
+                        coupled_conf.push(c);
+                        lesioned_conf.push(l);
+                    }
+                    _ => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            "fail-closed: unexpected seed outcome variant for lesion_broadcast"
+                                .into(),
+                        );
+                    }
                 }
-
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut coupled_gate,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast returned None".into(),
-                    );
-                };
-                let m_l = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut lesioned_gate,
-                    salience_bps,
-                    perturbed_noise,
-                );
-                let st_l = lesioned_gate.attended_status();
-                if m_l.is_some()
-                    || st_l.broadcast_active
-                    || st_l.monitored_events != 0
-                    || st_l.access_markers_emitted != 0
-                {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_broadcast did not isolate monitor".into(),
-                    );
-                }
-
-                let Some(conf_bps) = m_c.calibrated_confidence_bps else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled broadcast lacked calibrated confidence".into(),
-                    );
-                };
-                coupled_conf.push(f64::from(conf_bps) / 10_000.0);
-                lesioned_conf.push(0.0);
             }
 
             let Some((mean_c, mean_l, t_stat, welch_df, p_upper)) =
@@ -2543,6 +3293,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2562,32 +3313,29 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 );
             }
 
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut g_c = MetacognitiveGate::default();
-                let mut g_l = MetacognitiveGate::default();
-                let m_c = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut g_c,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::LesionAttentionSchema,
-                    &mut g_l,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::AstPaired {
+                        coupled: m_c,
+                        lesioned: m_l,
+                    } => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    _ => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            "fail-closed: unexpected seed outcome variant for AST".into(),
+                        );
+                    }
+                }
             }
 
             let report = match AstDissociationReport::from_paired_seed_metrics(
@@ -2649,6 +3397,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2668,32 +3417,30 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 );
             }
 
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut g_c = MetacognitiveGate::default();
-                let mut g_l = MetacognitiveGate::default();
-                let m_c = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut g_c,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::LesionProcessSelfModel,
-                    &mut g_l,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::AstPaired {
+                        coupled: m_c,
+                        lesioned: m_l,
+                    } => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    _ => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            "fail-closed: unexpected seed outcome variant for AST process model"
+                                .into(),
+                        );
+                    }
+                }
             }
 
             let fo_c: f64 = coupled
@@ -2774,6 +3521,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2785,59 +3533,36 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             config.seed_count = acal.seed_count;
             config.initial_seed = acal.initial_seed;
 
-            let mut noop_coupled = Vec::with_capacity(config.seed_count);
-            let mut noop_lesioned = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let (seed, perturbed_noise, salience_bps) =
-                    config.deterministic_perturbation(seed_idx);
-                let probe_plan = acal_sample_plan(seed);
-                let mut mon_c = DecoupledNoOpAcalMonitor::default();
-                let mut mon_l = DecoupledNoOpAcalMonitor::default();
-                let lesion = mon_l.lesion_metacognition();
-                if lesion.applied {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
-                            .into(),
-                    );
-                }
-                if !lesion.active_now {
-                    let mut report = build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesion_metacognition was no-op (applied=false, active_now=false)"
-                            .into(),
-                    );
-                    report.baseline_comparison = Some(cal.baseline_comparison);
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => {
+                    let attach_baseline = e.contains("applied=false, active_now=false");
+                    let mut report = build_acal_fail_closed_report(acal, criteria_tau, e);
+                    if attach_baseline {
+                        report.baseline_comparison = Some(cal.baseline_comparison);
+                    }
                     return report;
                 }
-                let Some(m_c) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut mon_c,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop monitor returned None".into(),
-                    );
-                };
-                let Some(m_l) = broadcast_plan_to_metacognition(
-                    &probe_plan,
-                    &mut mon_l,
-                    salience_bps,
-                    perturbed_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop monitor returned None".into(),
-                    );
-                };
-                noop_coupled.push(m_c.effective_noise);
-                noop_lesioned.push(m_l.effective_noise);
+            };
+            let mut noop_coupled = Vec::with_capacity(config.seed_count);
+            let mut noop_lesioned = Vec::with_capacity(config.seed_count);
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::GwtHotNoop {
+                        coupled_noise,
+                        lesioned_noise,
+                    } => {
+                        noop_coupled.push(coupled_noise);
+                        noop_lesioned.push(lesioned_noise);
+                    }
+                    _ => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            "fail-closed: unexpected seed outcome variant for GWT+HOT noop".into(),
+                        );
+                    }
+                }
             }
 
             let eval = NoiseThresholdBaselineReport::from_paired_samples(
@@ -2875,6 +3600,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2887,41 +3613,29 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             config.initial_seed = acal.initial_seed;
             config.steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
 
+            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
+                Ok(res) => res,
+                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+            };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
-            for seed_idx in 0..config.seed_count {
-                let seed = config.initial_seed.wrapping_add(seed_idx as u64);
-                let mut m_c_model = DecoupledNoOpAcalAttentionSchema::default();
-                let mut m_l_model = DecoupledNoOpAcalAttentionSchema::default();
-                let Ok(m_c) = run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::None,
-                    &mut m_c_model,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop AST episode error".into(),
-                    );
-                };
-                let m_l = match run_acal_ast_episode(
-                    seed,
-                    config.steps_per_seed,
-                    AcalLesionTarget::NoopNegativeControl,
-                    &mut m_l_model,
-                ) {
-                    Ok(metrics) => metrics,
-                    Err(err) => {
+            for outcome in outcomes {
+                match outcome {
+                    AcalSeedOutcome::AstPaired {
+                        coupled: m_c,
+                        lesioned: m_l,
+                    } => {
+                        coupled.push(m_c);
+                        lesioned.push(m_l);
+                    }
+                    _ => {
                         return build_acal_fail_closed_report(
                             acal,
                             criteria_tau,
-                            format!("fail-closed: noop AST episode error: {err}"),
+                            "fail-closed: unexpected seed outcome variant for AST noop".into(),
                         );
                     }
-                };
-                coupled.push(m_c);
-                lesioned.push(m_l);
+                }
             }
 
             let eval = AstDissociationReport::from_paired_seed_metrics(
@@ -2959,6 +3673,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
                 budget_steps: Some(cal.budget_steps),
                 baseline_comparison: Some(cal.baseline_comparison),
+                seed_compute_accounting,
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2976,28 +3691,106 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
     }
 }
 
-fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<(), String> {
-    let file = File::open(dataset_path)
-        .map_err(|e| format!("failed to open dataset {}: {e}", dataset_path.display()))?;
+enum WorkerSuiteError {
+    Envelope(ResourceEnvelopeError),
+    Runtime(String),
+}
+
+fn run_single_seed_cli(case_json: &str, seed_idx: usize, await_eof: bool) -> Result<(), String> {
+    let acal: AcalBenchmarkCase =
+        serde_json::from_str(case_json).map_err(|e| format!("invalid --case-json payload: {e}"))?;
+    let seed = acal_seed_for_index(&acal, seed_idx);
+    let response = SingleSeedResponse {
+        seed,
+        outcome: evaluate_acal_single_seed(&acal, seed_idx).map(|o| AcalSeedOutcomeWire::from(&o)),
+    };
+    let line = serde_json::to_string(&response)
+        .map_err(|e| format!("failed to serialize SingleSeedResponse: {e}"))?;
+    {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
+        stdout
+            .write_all(b"\n")
+            .map_err(|e| format!("failed to write newline: {e}"))?;
+        stdout
+            .flush()
+            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+    }
+    if await_eof {
+        let mut drain = [0u8; 16];
+        let mut stdin = io::stdin().lock();
+        while matches!(stdin.read(&mut drain), Ok(n) if n > 0) {}
+    }
+    Ok(())
+}
+
+fn run_suite(
+    dataset_path: &Path,
+    output_path: Option<&Path>,
+    seed_mode: SeedExecutionMode,
+    envelope: WorkerResourceEnvelope,
+) -> Result<(), WorkerSuiteError> {
+    envelope.validate().map_err(WorkerSuiteError::Envelope)?;
+    let suite_start = Instant::now();
+    let initial_rss = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+    envelope
+        .check_rss(initial_rss, None)
+        .map_err(WorkerSuiteError::Envelope)?;
+
+    let file = File::open(dataset_path).map_err(|e| {
+        WorkerSuiteError::Runtime(format!(
+            "failed to open dataset {}: {e}",
+            dataset_path.display()
+        ))
+    })?;
     let reader = BufReader::new(file);
     let mut results = Vec::new();
     let mut suite_version = String::from("cognition-bench/v1");
 
     for (line_no, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("failed to read line {}: {e}", line_no + 1))?;
+        let line = line.map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to read line {}: {e}", line_no + 1))
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let case: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
-        let res = evaluate_suite_case(&case)?;
+        let case: Value = serde_json::from_str(trimmed).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("invalid JSON on line {}: {e}", line_no + 1))
+        })?;
+        let case_id_hint = case["case_id"].as_str();
+
+        let rss_before = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_before, case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+
+        let case_start = Instant::now();
+        let res = evaluate_suite_case(&case, seed_mode).map_err(WorkerSuiteError::Runtime)?;
+
+        envelope
+            .check_case_duration(case_start.elapsed(), &res.case_id)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
+        let rss_after = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_after, Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
         suite_version = res.suite_version.clone();
         results.push(res);
     }
 
     if results.is_empty() {
-        return Err("benchmark dataset is empty".into());
+        return Err(WorkerSuiteError::Runtime(
+            "benchmark dataset is empty".into(),
+        ));
     }
 
     results.sort_by(|a, b| a.case_id.cmp(&b.case_id));
@@ -3011,6 +3804,7 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
     let mut max_ece_bps: Option<u16> = None;
     let mut calibrated_cases: u32 = 0;
     let mut insufficient_history_cases: u32 = 0;
+    let mut all_seed_accounting: Vec<SeedComputeAccounting> = Vec::new();
 
     for r in &results {
         total_score += u64::from(r.score_bps);
@@ -3035,6 +3829,19 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
                 }
             } else {
                 insufficient_history_cases += 1;
+            }
+        }
+
+        if seed_mode == SeedExecutionMode::IsolatedSubprocess {
+            if let Some(arr) = r.details.get("seed_compute_accounting") {
+                let records: Vec<SeedComputeAccounting> = serde_json::from_value(arr.clone())
+                    .map_err(|e| {
+                        WorkerSuiteError::Runtime(format!(
+                            "invalid seed_compute_accounting in {}: {e}",
+                            r.case_id
+                        ))
+                    })?;
+                all_seed_accounting.extend(records);
             }
         }
 
@@ -3079,50 +3886,71 @@ fn run_suite(dataset_path: &PathBuf, output_path: Option<&PathBuf>) -> Result<()
         );
     }
 
-    lines.push(
-        json!({
-            "record_type": "summary",
-            "suite_version": suite_version,
-            "capability_tier": CapabilityTier::BaselineDeterministic.as_str(),
-            "claim_boundary": "baseline deterministic suite only; does not demonstrate causal validity or AGI capability",
-            "total_cases": total_cases,
-            "passed_cases": total_passed,
-            "overall_score_bps": overall_score_bps,
-            "domains": Value::Object(domains_json),
-            "calibration_metrics": {
-                "max_brier_score_ppm": max_brier_ppm,
-                "max_expected_calibration_error_bps": max_ece_bps,
-                "calibrated_cases": calibrated_cases,
-                "insufficient_history_cases": insufficient_history_cases,
-            },
-            "suite_digest": suite_digest.to_hex(),
-        })
-        .to_string(),
-    );
+    let mut summary_obj = json!({
+        "record_type": "summary",
+        "suite_version": suite_version,
+        "capability_tier": CapabilityTier::BaselineDeterministic.as_str(),
+        "claim_boundary": "baseline deterministic suite only; does not demonstrate causal validity or AGI capability",
+        "total_cases": total_cases,
+        "passed_cases": total_passed,
+        "overall_score_bps": overall_score_bps,
+        "domains": Value::Object(domains_json),
+        "calibration_metrics": {
+            "max_brier_score_ppm": max_brier_ppm,
+            "max_expected_calibration_error_bps": max_ece_bps,
+            "calibrated_cases": calibrated_cases,
+            "insufficient_history_cases": insufficient_history_cases,
+        },
+        "suite_digest": suite_digest.to_hex(),
+    });
+    if seed_mode == SeedExecutionMode::IsolatedSubprocess && !all_seed_accounting.is_empty() {
+        let summary_acc =
+            ComputeAccountingSummary::from_records(&all_seed_accounting).ok_or_else(|| {
+                WorkerSuiteError::Runtime(
+                    "fail-closed: invalid SeedComputeAccounting record detected".to_owned(),
+                )
+            })?;
+        if let Some(map) = summary_obj.as_object_mut() {
+            map.insert(
+                "compute_accounting".to_owned(),
+                serde_json::to_value(summary_acc)
+                    .map_err(|e| WorkerSuiteError::Runtime(e.to_string()))?,
+            );
+        }
+    }
+    lines.push(summary_obj.to_string());
 
     let payload = format!("{}\n", lines.join("\n"));
     if let Some(out) = output_path {
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkerSuiteError::Runtime(format!("failed to create output directory: {e}"))
+                })?;
             }
         }
-        fs::write(out, payload).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+        fs::write(out, payload).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to write {}: {e}", out.display()))
+        })?;
     } else {
         let mut stdout = io::stdout().lock();
         stdout
             .write_all(payload.as_bytes())
-            .map_err(|e| format!("failed to write stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to write stdout: {e}")))?;
         stdout
             .flush()
-            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to flush stdout: {e}")))?;
     }
 
     Ok(())
 }
 
-fn run_interactive() {
+fn run_interactive(envelope: WorkerResourceEnvelope) {
+    if let Err(env_err) = envelope.validate() {
+        eprintln!("{}", env_err.to_structured_json());
+        std::process::exit(2);
+    }
+    let session_start = Instant::now();
     println!("{}", json!({"ready": "arkhe-eval-worker/v2"}));
     let _ = io::stdout().flush();
     for line in io::stdin().lock().lines() {
@@ -3133,70 +3961,271 @@ fn run_interactive() {
         let Ok(input) = serde_json::from_str::<Value>(&line) else {
             break;
         };
+        let req_id = input["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| input["id"].to_string());
+        let rss_before = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_rss(rss_before, Some(&req_id))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
         let observations = input["observations"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        println!(
-            "{}",
-            json!({"id": input["id"], "response": solve(&input["task"], &observations)})
-        );
+        let req_start = Instant::now();
+        let response = solve(&input["task"], &observations);
+
+        let rss_after = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_case_duration(req_start.elapsed(), &req_id)
+            .and_then(|()| envelope.check_rss(rss_after, Some(&req_id)))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
+        println!("{}", json!({"id": input["id"], "response": response}));
         if io::stdout().flush().is_err() {
             break;
         }
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        run_interactive();
-        return;
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerCliConfig {
+    suite_mode: bool,
+    isolated_seeds: bool,
+    single_seed_mode: bool,
+    seed_index: Option<usize>,
+    case_json: Option<String>,
+    await_eof: bool,
+    dataset: Option<PathBuf>,
+    output: Option<PathBuf>,
+    envelope: WorkerResourceEnvelope,
+}
 
+fn parse_cli_args(
+    args: &[String],
+) -> Result<WorkerCliConfig, Result<ResourceEnvelopeError, String>> {
     let mut suite_mode = false;
+    let mut isolated_seeds = false;
+    let mut single_seed_mode = false;
+    let mut seed_index: Option<usize> = None;
+    let mut case_json: Option<String> = None;
+    let mut await_eof = false;
     let mut dataset: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut envelope = WorkerResourceEnvelope::default();
     let mut i = 0;
+
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(raw) = arg.strip_prefix("--max-rss-bytes=") {
+            envelope.max_rss_bytes = parse_cli_u64_limit("--max-rss-bytes", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-case-duration-ms=") {
+            envelope.max_case_duration_ms =
+                parse_cli_u64_limit("--max-case-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-suite-duration-ms=") {
+            envelope.max_suite_duration_ms =
+                parse_cli_u64_limit("--max-suite-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+
+        match arg {
             "--suite" | "--benchmark" => {
                 suite_mode = true;
                 i += 1;
             }
+            "--isolated-seeds" => {
+                isolated_seeds = true;
+                i += 1;
+            }
+            "--single-seed" => {
+                single_seed_mode = true;
+                i += 1;
+            }
+            "--seed-index" => {
+                if i + 1 >= args.len() {
+                    return Err(Err("--seed-index requires a non-negative integer".into()));
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(idx) => seed_index = Some(idx),
+                    Err(_) => {
+                        return Err(Err(format!("invalid --seed-index: {}", args[i + 1])));
+                    }
+                }
+                i += 2;
+            }
+            "--case-json" => {
+                if i + 1 >= args.len() {
+                    return Err(Err("--case-json requires a JSON payload".into()));
+                }
+                case_json = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--await-eof" => {
+                await_eof = true;
+                i += 1;
+            }
             "--dataset" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --dataset requires a file path");
-                    std::process::exit(2);
+                    return Err(Err("--dataset requires a file path".into()));
                 }
                 dataset = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--output" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --output requires a file path");
-                    std::process::exit(2);
+                    return Err(Err("--output requires a file path".into()));
                 }
                 output = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--max-rss-bytes" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-rss-bytes".into(),
+                        reason: "requer um valor inteiro em bytes".into(),
+                    }));
+                }
+                envelope.max_rss_bytes =
+                    parse_cli_u64_limit("--max-rss-bytes", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-case-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-case-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_case_duration_ms =
+                    parse_cli_u64_limit("--max-case-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-suite-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-suite-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_suite_duration_ms =
+                    parse_cli_u64_limit("--max-suite-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
             other => {
-                eprintln!("FAIL unknown argument: {other}");
-                std::process::exit(2);
+                return Err(Err(format!("unknown argument: {other}")));
             }
         }
     }
 
-    if !suite_mode {
-        eprintln!("FAIL expected --suite/--benchmark or no arguments for interactive JSONL mode");
+    envelope.validate().map_err(Ok)?;
+    Ok(WorkerCliConfig {
+        suite_mode,
+        isolated_seeds,
+        single_seed_mode,
+        seed_index,
+        case_json,
+        await_eof,
+        dataset,
+        output,
+        envelope,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        run_interactive(WorkerResourceEnvelope::default());
+        return;
+    }
+
+    let cli = match parse_cli_args(&args) {
+        Ok(cfg) => cfg,
+        Err(Ok(env_err)) => {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(2);
+        }
+        Err(Err(msg)) => {
+            eprintln!("FAIL {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    if cli.single_seed_mode {
+        let Some(idx) = cli.seed_index else {
+            eprintln!("FAIL --single-seed requires --seed-index <usize>");
+            std::process::exit(2);
+        };
+        let Some(raw_case) = cli.case_json else {
+            eprintln!("FAIL --single-seed requires --case-json <json>");
+            std::process::exit(2);
+        };
+        if let Err(err) = run_single_seed_cli(&raw_case, idx, cli.await_eof) {
+            eprintln!("FAIL {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if !cli.suite_mode {
+        eprintln!(
+            "FAIL expected --suite/--benchmark, --single-seed, or no arguments for interactive JSONL mode"
+        );
         std::process::exit(2);
     }
 
-    let dataset_path =
-        dataset.unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
-    if let Err(err) = run_suite(&dataset_path, output.as_ref()) {
-        eprintln!("FAIL {err}");
-        std::process::exit(1);
+    let seed_mode = if cli.isolated_seeds {
+        SeedExecutionMode::IsolatedSubprocess
+    } else {
+        SeedExecutionMode::InProcess
+    };
+    let dataset_path = cli
+        .dataset
+        .unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
+    if let Err(err) = run_suite(
+        &dataset_path,
+        cli.output.as_deref(),
+        seed_mode,
+        cli.envelope,
+    ) {
+        match err {
+            WorkerSuiteError::Envelope(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+            WorkerSuiteError::Runtime(msg) => {
+                eprintln!("FAIL {msg}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -3299,6 +4328,28 @@ mod tests {
             warmup_err.contains("warmup broadcast returned None"),
             "unexpected warmup error: {warmup_err}"
         );
+    }
+
+    #[test]
+    fn generic_eval_task_classifies_payload_without_domain_coupling() {
+        let env_expr: EvalTaskEnvelope = GenericEvalTask::from_interactive(
+            &json!({"domain": "unseen_benchmark_x", "expression": {"op": "add", "a": 2, "b": 3}}),
+            &[],
+        );
+        assert_eq!(env_expr.kind(), GenericTaskKind::ArithmeticExpression);
+        assert_eq!(env_expr.metadata_domain, "unseen_benchmark_x");
+
+        let env_suite = GenericEvalTask::from_suite_case(&json!({
+            "case_id": "generic-01",
+            "nodes": ["a", "b"],
+            "edges": [["a", "b"]]
+        }))
+        .expect("suite envelope without domain must parse");
+        assert_eq!(env_suite.metadata_domain, "generic");
+        assert_eq!(env_suite.kind(), GenericTaskKind::DagPlanning);
+
+        let env_unknown = GenericEvalTask::from_interactive(&json!({"unknown": 1}), &[]);
+        assert_eq!(env_unknown.kind(), GenericTaskKind::Unsupported);
     }
 
     #[test]

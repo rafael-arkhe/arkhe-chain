@@ -269,6 +269,38 @@
         "additionalProperties": false
       },
       {
+        "description": "Registra um compromisso imutável pré-registrado de protocolo ACAL (`CommitPrereg`) antes da ancoragem de qualquer recibo de avaliação/benchmark associado ao `prereg_id`.",
+        "type": "object",
+        "required": [
+          "commit_prereg"
+        ],
+        "properties": {
+          "commit_prereg": {
+            "type": "object",
+            "required": [
+              "prereg_id",
+              "protocol_hash",
+              "seed_count"
+            ],
+            "properties": {
+              "prereg_id": {
+                "type": "string"
+              },
+              "protocol_hash": {
+                "type": "string"
+              },
+              "seed_count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0.0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
         "description": "Atualiza a allowlist de relayers autorizados (restrito ao `admin`).",
         "type": "object",
         "required": [
@@ -452,12 +484,17 @@
         "type": "object",
         "required": [
           "evidence_digest",
+          "prereg_id",
           "provenance",
           "tau_label"
         ],
         "properties": {
           "evidence_digest": {
             "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+            "type": "string"
+          },
+          "prereg_id": {
+            "description": "Identificador obrigatório do compromisso pré-registrado (`CommitPrereg`) associado à avaliação/benchmark.",
             "type": "string"
           },
           "provenance": {
@@ -615,6 +652,28 @@
         "properties": {
           "get_trust_declaration": {
             "type": "object",
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna o compromisso imutável pré-registrado para o `prereg_id` informado, ou `None`.",
+        "type": "object",
+        "required": [
+          "prereg_commitment"
+        ],
+        "properties": {
+          "prereg_commitment": {
+            "type": "object",
+            "required": [
+              "prereg_id"
+            ],
+            "properties": {
+              "prereg_id": {
+                "type": "string"
+              }
+            },
             "additionalProperties": false
           }
         },
@@ -975,12 +1034,17 @@
           "type": "object",
           "required": [
             "evidence_digest",
+            "prereg_id",
             "provenance",
             "tau_label"
           ],
           "properties": {
             "evidence_digest": {
               "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+              "type": "string"
+            },
+            "prereg_id": {
+              "description": "Identificador obrigatório do compromisso pré-registrado (`CommitPrereg`) associado à avaliação/benchmark.",
               "type": "string"
             },
             "provenance": {
@@ -1121,12 +1185,17 @@
           "type": "object",
           "required": [
             "evidence_digest",
+            "prereg_id",
             "provenance",
             "tau_label"
           ],
           "properties": {
             "evidence_digest": {
               "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+              "type": "string"
+            },
+            "prereg_id": {
+              "description": "Identificador obrigatório do compromisso pré-registrado (`CommitPrereg`) associado à avaliação/benchmark.",
               "type": "string"
             },
             "provenance": {
@@ -1197,6 +1266,73 @@
             "voting_model": {
               "description": "Modelo de ponderação de votos (obrigatório: `\"quadratic_voting\"`).",
               "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "prereg_commitment": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "PreregCommitmentResponse",
+      "description": "Resposta da consulta `PreregCommitment`.",
+      "type": "object",
+      "properties": {
+        "commitment": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PreregCommitment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "definitions": {
+        "Addr": {
+          "description": "A human readable address.\n\nIn Cosmos, this is typically bech32 encoded. But for multi-chain smart contracts no assumptions should be made other than being UTF-8 encoded and of reasonable length.\n\nThis type represents a validated address. It can be created in the following ways 1. Use `Addr::unchecked(input)` 2. Use `let checked: Addr = deps.api.addr_validate(input)?` 3. Use `let checked: Addr = deps.api.addr_humanize(canonical_addr)?` 4. Deserialize from JSON. This must only be done from JSON that was validated before such as a contract's state. `Addr` must not be used in messages sent by the user because this would result in unvalidated instances.\n\nThis type is immutable. If you really need to mutate it (Really? Are you sure?), create a mutable copy using `let mut mutable = Addr::to_string()` and operate on that `String` instance.",
+          "type": "string"
+        },
+        "PreregCommitment": {
+          "description": "Compromisso imutável de pré-registro de protocolo de avaliação/benchmark ACAL.",
+          "type": "object",
+          "required": [
+            "committed_at",
+            "committed_by",
+            "prereg_id",
+            "protocol_hash",
+            "seed_count"
+          ],
+          "properties": {
+            "committed_at": {
+              "description": "Timestamp UNIX do bloco Juno (segundos) em que o pré-registro foi comprometido.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "committed_by": {
+              "description": "Endereço autorizado (`admin` ou relayer) que comprometeu o pré-registro on-chain.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Addr"
+                }
+              ]
+            },
+            "prereg_id": {
+              "description": "Identificador único do pré-registro (chave primária imutável WORM).",
+              "type": "string"
+            },
+            "protocol_hash": {
+              "description": "Hash criptográfico de 32 bytes (hex normalizado com prefixo `0x`) do protocolo pré-registrado.",
+              "type": "string"
+            },
+            "seed_count": {
+              "description": "Quantidade de sementes declaradas no protocolo pré-registrado (`>= 1`).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
             }
           },
           "additionalProperties": false

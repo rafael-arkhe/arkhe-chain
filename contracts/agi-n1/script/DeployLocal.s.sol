@@ -7,6 +7,7 @@ import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @title DeployLocal
@@ -34,6 +35,7 @@ contract DeployLocal is Script {
     bytes32 public constant ACTION_WRITE_ALLOWED = keccak256("WRITE_LEDGER");
     bytes32 public constant ACTION_WRITE_DENIED = keccak256("WRITE_ADMIN_OVERRIDE");
     bytes32 public constant DEFAULT_CONSENT_SCOPE = keccak256("consent-lgpd-v1");
+    bytes32 public constant DEFAULT_PREREG_HASH = keccak256("agi-n1-stage0-local-prereg-v1");
 
     function run()
         external
@@ -51,8 +53,9 @@ contract DeployLocal is Script {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        bytes32 modelId =
-            modelRegistry.registerModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL);
+        bytes32 modelId = modelRegistry.registerModelVersion(
+            DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL, DEFAULT_PREREG_HASH
+        );
         modelRegistry.pinModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(
@@ -67,7 +70,17 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(ANVIL_SAFETY_SIGNER, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: DEFAULT_POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-stage0-local-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(DEFAULT_CONSENT_SCOPE, true, uint64(block.timestamp + 365 days), bytes32(0));
 

@@ -32,10 +32,13 @@ contract SafetyPlane is ISafetyPlaneV2 {
     error InvalidProposalHash();
     error QuorumNotReached(bytes32 actionHash, uint8 currentApprovals, uint8 requiredApprovals);
     error AlreadyApproved(bytes32 actionHash, address warden);
+    error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
+    error InvalidPolicyBundleHash();
+    error FuturePolicyEpochActivation(uint64 providedActivatedAt, uint64 currentTimestamp);
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
-    event ActivePolicyUpdated(bytes32 indexed policyId, uint256 indexed version);
+    event ActiveEnvelopeDigestUpdated(bytes32 indexed envelopeDigest);
     event CircuitBreakerUpdated(bool tripped, address indexed guardian);
     event ModelPausedUpdated(bytes32 indexed modelId, bool paused, address indexed guardian);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed, address indexed guardian);
@@ -44,7 +47,6 @@ contract SafetyPlane is ISafetyPlaneV2 {
     event ModelWindowBudgetUpdated(bytes32 indexed modelId, uint256 budget);
     event DefaultMaxGasUpdated(uint256 defaultMaxGas);
     event ModelMaxGasUpdated(bytes32 indexed modelId, uint256 maxGas);
-    event RequireActionScopeUpdated(bool required);
     event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
     event HeartbeatRelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
     event HeartbeatRecorded(
@@ -54,7 +56,6 @@ contract SafetyPlane is ISafetyPlaneV2 {
         bytes32 indexed proofHash,
         address indexed relayer
     );
-    event RequireRegisteredClaimUpdated(bool required);
 
     event ConsentScopeRegistered(
         bytes32 indexed scope, bool active, bool allowsPii, uint64 expiresAt, bytes32 purposeHash
@@ -96,6 +97,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
 
     uint8 public constant WARDEN_QUORUM = 2;
     uint64 public constant RECOVERY_APPROVAL_TTL = 1 days;
+    uint64 public constant RECOVERY_PROOF_TTL = 1 hours;
     bytes32 public constant RECOVERY_DISARM_CIRCUIT_BREAKER = keccak256("DISARM_CIRCUIT_BREAKER");
     bytes32 public constant RECOVERY_UNPAUSE_MODEL = keccak256("UNPAUSE_MODEL");
     bytes32 public constant RECOVERY_RELEASE_HOLD = keccak256("RELEASE_HOLD");
@@ -124,10 +126,10 @@ contract SafetyPlane is ISafetyPlaneV2 {
     address public authorizedGate;
     ISignatureVerifier public signatureVerifier;
 
-    bytes32 public activePolicyId;
-    uint256 public activePolicyVersion;
-    bool public requireRegisteredClaim;
-    bool public requireActionScope;
+    bytes32 public activeEnvelopeDigest;
+    AtomicPolicyEpoch private _currentPolicyEpoch;
+    mapping(bytes32 => uint64) public proposalHoldEpochId;
+    mapping(bytes32 => uint64) public signedVetoEpochId;
 
     bool public circuitBreakerTripped;
     mapping(bytes32 => bool) public pausedModel;
@@ -268,6 +270,72 @@ contract SafetyPlane is ISafetyPlaneV2 {
         );
     }
 
+    /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryProofDigest(bytes32 envelopeDigest, bytes32 recoveryEvidenceDigest, uint64 measuredAt)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                "ENVELOPE_RECOVERY_PROOF",
+                block.chainid,
+                address(this),
+                wardenEpoch,
+                envelopeDigest,
+                recoveryEvidenceDigest,
+                measuredAt
+            )
+        );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Verifica em modo fail-closed se `proof` comprova retorno válido, fresco e assinado ao envelope operacional saudável.
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata proof) public view override returns (bool) {
+        if (address(signatureVerifier) == address(0)) {
+            return false;
+        }
+        if (
+            proof.envelopeDigest == bytes32(0) || proof.recoveryEvidenceDigest == bytes32(0) || proof.measuredAt == 0
+                || proof.signature.length == 0 || proof.pubkey.length == 0 || proof.signatureScheme == bytes32(0)
+        ) {
+            return false;
+        }
+        bytes32 expectedEnvelope = activeEnvelopeDigest;
+        if (expectedEnvelope != bytes32(0) && proof.envelopeDigest != expectedEnvelope) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (uint256(proof.measuredAt) > block.timestamp + uint256(MAX_HEARTBEAT_FUTURE_SKEW_SECONDS)) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(proof.measuredAt) + uint256(RECOVERY_PROOF_TTL)) {
+            return false;
+        }
+        if (proof.pubkey.length == 20) {
+            // Conversão segura para bytes20 porque proof.pubkey.length == 20 foi validado acima.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            address proofSigner = address(bytes20(proof.pubkey));
+            if (!isWarden(proofSigner)) {
+                return false;
+            }
+        }
+
+        bytes32 digest =
+            computeRecoveryProofDigest(proof.envelopeDigest, proof.recoveryEvidenceDigest, proof.measuredAt);
+        (bool valid, bytes32 verifyReason) =
+            signatureVerifier.verify(digest, proof.signature, proof.pubkey, proof.signatureScheme);
+        return valid && verifyReason == ReasonCodes.APPROVED;
+    }
+
+    /// @notice Define o digest esperado do envelope operacional saudável (`bytes32(0)` remove a restrição estrita de digest).
+    function setActiveEnvelopeDigest(bytes32 envelopeDigest) external onlyAdmin {
+        activeEnvelopeDigest = envelopeDigest;
+        emit ActiveEnvelopeDigestUpdated(envelopeDigest);
+    }
+
     /// @notice Autoriza ou revoga um atendente humano na lista governada central do `SafetyPlane`.
     function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
         if (attendant == address(0)) revert ZeroAddress();
@@ -301,27 +369,77 @@ contract SafetyPlane is ISafetyPlaneV2 {
         emit SignatureVerifierUpdated(address(verifier));
     }
 
-    /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
-    function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
-        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
+    /// @inheritdoc ISafetyPlane
+    /// @notice Efetiva em transação única a próxima época atômica de política (`AtomicPolicyEpoch`).
+    /// @dev Valida monotonicidade estrita de `epochId`, compromisso não nulo de `policyBundleHash`,
+    ///      timestamp de ativação não futuro e vigência em `policyRegistry.isPolicyVersionActive`.
+    ///      Preserva intactos todos os vetos e holds ativos entre épocas.
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyAdmin {
+        uint64 currentEpochId = _currentPolicyEpoch.epochId;
+        if (nextEpoch.epochId <= currentEpochId) {
+            revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
+        }
+        if (nextEpoch.policyBundleHash == bytes32(0)) {
+            revert InvalidPolicyBundleHash();
+        }
+        (bool active, bytes32 reasonCode) =
+            policyRegistry.isPolicyVersionActive(nextEpoch.policyId, nextEpoch.policyVersion);
         if (!active) {
             revert PolicyNotActive(reasonCode);
         }
-        activePolicyId = policyId;
-        activePolicyVersion = version;
-        emit ActivePolicyUpdated(policyId, version);
+
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        if (nextEpoch.activatedAt > nowTs) {
+            revert FuturePolicyEpochActivation(nextEpoch.activatedAt, nowTs);
+        }
+        uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? nowTs : nextEpoch.activatedAt;
+
+        _currentPolicyEpoch = AtomicPolicyEpoch({
+            epochId: nextEpoch.epochId,
+            policyId: nextEpoch.policyId,
+            policyVersion: nextEpoch.policyVersion,
+            requireRegisteredClaim: nextEpoch.requireRegisteredClaim,
+            requireActionScope: nextEpoch.requireActionScope,
+            policyBundleHash: nextEpoch.policyBundleHash,
+            activatedAt: effectiveActivatedAt
+        });
+
+        emit AtomicPolicyEpochCommitted(
+            nextEpoch.epochId,
+            nextEpoch.policyId,
+            nextEpoch.policyVersion,
+            nextEpoch.requireRegisteredClaim,
+            nextEpoch.requireActionScope,
+            nextEpoch.policyBundleHash,
+            effectiveActivatedAt
+        );
     }
 
-    /// @notice Ativa ou desativa o gancho opcional de verificação de alegação tipada AEGIS em `policyRegistry`.
-    function setRequireRegisteredClaim(bool required) external onlyAdmin {
-        requireRegisteredClaim = required;
-        emit RequireRegisteredClaimUpdated(required);
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _currentPolicyEpoch;
     }
 
-    /// @notice Ativa ou desativa a exigência estrita de `actionScope != bytes32(0)` quando a política ativa define escopo.
-    function setRequireActionScope(bool required) external onlyAdmin {
-        requireActionScope = required;
-        emit RequireActionScopeUpdated(required);
+    /// @notice Retorna o identificador da política ativa na época atômica corrente.
+    function activePolicyId() external view returns (bytes32) {
+        return _currentPolicyEpoch.policyId;
+    }
+
+    /// @notice Retorna a versão da política ativa na época atômica corrente.
+    function activePolicyVersion() external view returns (uint256) {
+        return _currentPolicyEpoch.policyVersion;
+    }
+
+    /// @notice Retorna se a época atômica corrente exige alegação tipada registrada em `policyRegistry`.
+    function requireRegisteredClaim() external view returns (bool) {
+        return _currentPolicyEpoch.requireRegisteredClaim;
+    }
+
+    /// @notice Retorna se a época atômica corrente exige `actionScope` explícito na avaliação.
+    function requireActionScope() external view returns (bool) {
+        return _currentPolicyEpoch.requireActionScope;
     }
 
     /// @inheritdoc IGuardianHierarchy
@@ -345,9 +463,11 @@ contract SafetyPlane is ISafetyPlaneV2 {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
+        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_HOLD : reasonCode;
         _proposalHoldState[proposalHash] = ProposalHoldState.HELD;
         proposalHoldReason[proposalHash] = effectiveReason;
+        proposalHoldEpochId[proposalHash] = epoch.epochId;
         emit ProposalHoldPlaced(proposalHash, msg.sender, getGuardianRole(msg.sender), effectiveReason);
     }
 
@@ -382,32 +502,68 @@ contract SafetyPlane is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Desarma o disjuntor global após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
-    function disarmCircuitBreaker() external override onlyWarden {
-        _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
+    /// @notice Desarma o disjuntor global após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external override onlyWarden {
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         circuitBreakerTripped = false;
         emit CircuitBreakerUpdated(false, msg.sender);
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_DISARM_CIRCUIT_BREAKER,
+            bytes32(0),
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Retoma um `modelId` pausado após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
-    function unpauseModel(bytes32 modelId) external override onlyWarden {
-        _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
+    /// @notice Retoma um `modelId` pausado após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external override onlyWarden {
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         pausedModel[modelId] = false;
         emit ModelPausedUpdated(modelId, false, msg.sender);
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_UNPAUSE_MODEL,
+            modelId,
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Libera uma proposta em `HOLD` após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
+    /// @notice Libera uma proposta em `HOLD` após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
     /// @dev Nunca permite liberar uma proposta já escalada para `SAFETY_VETO` assinado irreversível.
-    function releaseProposalHold(bytes32 proposalHash) external override onlyWarden {
+    function releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof calldata proof)
+        external
+        override
+        onlyWarden
+    {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
         bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_RELEASE_HOLD, proposalHash);
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
         proposalHoldReason[proposalHash] = bytes32(0);
-        emit ProposalHoldReleased(proposalHash, actionHash, msg.sender);
+        emit ProposalHoldReleased(
+            proposalHash, actionHash, msg.sender, proof.envelopeDigest, proof.recoveryEvidenceDigest
+        );
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_RELEASE_HOLD,
+            proposalHash,
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
@@ -494,11 +650,13 @@ contract SafetyPlane is ISafetyPlaneV2 {
             revert InvalidVetoSignature();
         }
 
+        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
         bool wasHeld = _proposalHoldState[proposalHash] == ProposalHoldState.HELD;
         vetoHash = digest;
         permanentSafetyVeto[proposalHash] = true;
         vetoedProposal[proposalHash] = true;
         _proposalHoldState[proposalHash] = ProposalHoldState.ESCALATED_VETO;
+        signedVetoEpochId[proposalHash] = epoch.epochId;
         _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
             active: true,
             vetoHash: vetoHash,
@@ -643,7 +801,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, bytes32(0), false);
+        return _isActionAllowed(proposalHash, modelId, bytes32(0), false, _currentPolicyEpoch);
     }
 
     /// @inheritdoc ISafetyPlane
@@ -654,15 +812,17 @@ contract SafetyPlane is ISafetyPlaneV2 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, actionScope, true);
+        return _isActionAllowed(proposalHash, modelId, actionScope, true, _currentPolicyEpoch);
     }
 
-    function _isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope, bool enforceScope)
-        internal
-        view
-        returns (bool allowed, bytes32 reasonCode)
-    {
-        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a qualquer liberação
+    function _isActionAllowed(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 actionScope,
+        bool enforceScope,
+        AtomicPolicyEpoch memory epoch
+    ) internal view returns (bool allowed, bytes32 reasonCode) {
+        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a qualquer liberação ou troca de época
         if (permanentSafetyVeto[proposalHash]) {
             return (false, ReasonCodes.SAFETY_VETO);
         }
@@ -688,8 +848,8 @@ contract SafetyPlane is ISafetyPlaneV2 {
         }
 
         // 4. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
-        bytes32 policyId = activePolicyId;
-        uint256 policyVersion = activePolicyVersion;
+        bytes32 policyId = epoch.policyId;
+        uint256 policyVersion = epoch.policyVersion;
         (bool policyActive, bytes32 policyReason) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
         if (!policyActive) {
             return (false, policyReason);
@@ -703,12 +863,12 @@ contract SafetyPlane is ISafetyPlaneV2 {
             if (actionScope == bytes32(0) || record.actionScope != actionScope) {
                 return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
             }
-        } else if (requireActionScope && record.actionScope != bytes32(0)) {
+        } else if (epoch.requireActionScope && record.actionScope != bytes32(0)) {
             return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         }
 
         // 5. Gancho opcional de alegações tipadas AEGIS (fail-closed quando habilitado)
-        if (requireRegisteredClaim) {
+        if (epoch.requireRegisteredClaim) {
             try policyRegistry.getClaim(proposalHash) returns (AegisPolicyRegistry.TypedClaim memory claim) {
                 if (claim.recordedAt == 0 || claim.policyId != policyId) {
                     return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
@@ -759,9 +919,10 @@ contract SafetyPlane is ISafetyPlaneV2 {
         internal
         returns (bool allowed, bytes32 reasonCode)
     {
-        (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope);
+        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
+        (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope, epoch);
         if (!allowed) {
-            emit SafetyVetoRecorded(proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode);
+            emit SafetyVetoRecorded(proposalHash, modelId, epoch.policyId, epoch.policyVersion, reasonCode);
             return (false, reasonCode);
         }
 
@@ -779,12 +940,13 @@ contract SafetyPlane is ISafetyPlaneV2 {
             revert Unauthorized();
         }
 
+        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
         uint256 budget = _effectiveBudget(modelId);
         if (windowDuration > 0 && budget > 0) {
             uint256 windowId = block.timestamp / windowDuration;
             if (windowActionCount[modelId][windowId] >= budget) {
                 emit SafetyVetoRecorded(
-                    proposalHash, modelId, activePolicyId, activePolicyVersion, ReasonCodes.REJECTED_RATE_LIMIT
+                    proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
                 );
                 return (false, ReasonCodes.REJECTED_RATE_LIMIT);
             }

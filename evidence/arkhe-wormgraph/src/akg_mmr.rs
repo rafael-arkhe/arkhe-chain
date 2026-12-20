@@ -4,6 +4,7 @@
 //! `evidence/arkhe-wormgraph`. Todos os hashes causais e provas de inclusão/consistência
 //! utilizam `BLAKE3` (`AKG-MMR-v2`), explicitamente separados de cadeias legadas `SHA-256`.
 
+pub use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
 pub use arkhe_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
     verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
@@ -15,11 +16,12 @@ use std::fmt;
 /// Separador de domínio canônico para payloads de [`RetractionEvent`] em `AKG-MMR-v2`.
 pub const RETRACTION_PAYLOAD_DOMAIN: &[u8] = b"AKG-WORMGRAPH-RETRACTION-v1:";
 
-/// Nó causal append-only comprometido no `AKG-MMR-v2`.
+/// Nó causal append-only comprometido no `AKG-MMR-v2`, vinculado a uma [`WorkloadIdentity`] canônica.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditNode {
     pub record_hash: [u8; 32],
     pub parent_hash: Option<[u8; 32]>,
+    pub workload_identity: WorkloadIdentity,
     pub payload: Vec<u8>,
     pub timestamp: u64,
 }
@@ -54,6 +56,8 @@ pub enum RetractionError {
         target_timestamp: u64,
         retraction_timestamp: u64,
     },
+    /// A [`WorkloadIdentity`] informada para a retratação é inválida.
+    InvalidWorkloadIdentity(WorkloadIdentityError),
 }
 
 impl fmt::Display for RetractionError {
@@ -77,6 +81,9 @@ impl fmt::Display for RetractionError {
                 f,
                 "timestamp da retratação ({retraction_timestamp}) não pode ser anterior ao timestamp do alvo ({target_timestamp})"
             ),
+            Self::InvalidWorkloadIdentity(err) => {
+                write!(f, "workload_identity inválida na retratação: {err}")
+            }
         }
     }
 }
@@ -117,8 +124,13 @@ impl MmrWormGraph {
         buf
     }
 
-    /// Calcula o hash causal BLAKE3 de um nó encadeado ao nó anterior.
-    pub fn compute_hash(parent: Option<[u8; 32]>, payload: &[u8], timestamp: u64) -> [u8; 32] {
+    /// Calcula o hash causal BLAKE3 de um nó encadeado ao nó anterior e vinculado à [`WorkloadIdentity`].
+    pub fn compute_hash(
+        parent: Option<[u8; 32]>,
+        workload_identity: &WorkloadIdentity,
+        payload: &[u8],
+        timestamp: u64,
+    ) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"AKG-WORMGRAPH-NODE-v2:");
         match parent {
@@ -130,32 +142,45 @@ impl MmrWormGraph {
                 hasher.update(&[0u8]);
             }
         }
+        let wi_bytes = workload_identity.canonical_bytes();
+        hasher.update(&(wi_bytes.len() as u64).to_le_bytes());
+        hasher.update(&wi_bytes);
         hasher.update(&timestamp.to_le_bytes());
         hasher.update(&(payload.len() as u64).to_le_bytes());
         hasher.update(payload);
         *hasher.finalize().as_bytes()
     }
 
-    /// Anexa um registro causal e insere seu `record_hash` BLAKE3 no `AKG-MMR-v2`.
-    pub fn append(&mut self, payload: Vec<u8>, timestamp: u64) -> [u8; 32] {
+    /// Anexa um registro causal vinculado a uma [`WorkloadIdentity`] validada em modo fail-closed
+    /// e insere seu `record_hash` BLAKE3 no `AKG-MMR-v2`.
+    pub fn append(
+        &mut self,
+        workload_identity: WorkloadIdentity,
+        payload: Vec<u8>,
+        timestamp: u64,
+    ) -> Result<[u8; 32], WorkloadIdentityError> {
+        workload_identity.validate()?;
         let parent = self.nodes.last().map(|n| n.record_hash);
-        let record_hash = Self::compute_hash(parent, &payload, timestamp);
+        let record_hash = Self::compute_hash(parent, &workload_identity, &payload, timestamp);
         self.nodes.push(AuditNode {
             record_hash,
             parent_hash: parent,
+            workload_identity,
             payload,
             timestamp,
         });
         self.mmr.append(record_hash);
-        record_hash
+        Ok(record_hash)
     }
 
     /// Anexa um [`RetractionEvent`] encadeado ao topo atual do grafo sem mutar folhas históricas.
     ///
-    /// Rejeita em modo fail-closed `target_record_hash` zerado ou inexistente, `reason` vazia
-    /// ou `timestamp` anterior ao da folha alvo, preservando o histórico e o acumulador MMR.
+    /// Rejeita em modo fail-closed [`WorkloadIdentity`] inválida, `target_record_hash` zerado ou
+    /// inexistente, `reason` vazia ou `timestamp` anterior ao da folha alvo, preservando o
+    /// histórico e o acumulador MMR.
     pub fn append_retraction(
         &mut self,
+        workload_identity: WorkloadIdentity,
         target_record_hash: [u8; 32],
         reason: impl Into<String>,
         timestamp: u64,
@@ -189,7 +214,9 @@ impl MmrWormGraph {
             .ok_or(RetractionError::TargetNotFound(target_record_hash))?;
         let retraction_leaf_index = self.nodes.len();
         let payload = Self::encode_retraction_payload(target_record_hash, &reason, timestamp);
-        let record_hash = self.append(payload, timestamp);
+        let record_hash = self
+            .append(workload_identity, payload, timestamp)
+            .map_err(RetractionError::InvalidWorkloadIdentity)?;
 
         let event = RetractionEvent {
             record_hash,
@@ -249,7 +276,8 @@ impl MmrWormGraph {
         self.mmr.generate_consistency_proof(old_size)
     }
 
-    /// Verifica a integridade causal de todos os nós e suas provas de inclusão contra a raiz atual.
+    /// Verifica a integridade causal de todos os nós, suas identidades de workload e suas
+    /// provas de inclusão contra a raiz atual.
     pub fn verify_chain(&self) -> Result<(), String> {
         if self.nodes.len() != self.mmr.len() {
             return Err(format!(
@@ -261,10 +289,18 @@ impl MmrWormGraph {
         let root = self.root();
         let mut expected_parent: Option<[u8; 32]> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
+            node.workload_identity
+                .validate()
+                .map_err(|e| format!("invalid workload_identity at node {idx}: {e}"))?;
             if node.parent_hash != expected_parent {
                 return Err(format!("parent hash mismatch at node {idx}"));
             }
-            let recomputed = Self::compute_hash(node.parent_hash, &node.payload, node.timestamp);
+            let recomputed = Self::compute_hash(
+                node.parent_hash,
+                &node.workload_identity,
+                &node.payload,
+                node.timestamp,
+            );
             if recomputed != node.record_hash {
                 return Err(format!("record hash mismatch at node {idx}"));
             }
@@ -332,15 +368,32 @@ impl MmrWormGraph {
 mod tests {
     use super::*;
 
+    fn test_workload(tag: &str) -> WorkloadIdentity {
+        WorkloadIdentity::new(
+            format!("spiffe://arkhe.local/ns/mmr/sa/{tag}"),
+            Digest32::blake3(b"TEST:MMR:BIN", tag.as_bytes()),
+            Some(Digest32::blake3(b"TEST:MMR:MODEL", tag.as_bytes())),
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"TEST:MMR:QUOTE", tag.as_bytes()),
+        )
+        .expect("workload identity válida")
+    }
+
     #[test]
     fn akg_mmr_v2_append_inclusion_and_consistency() {
         let mut wg = MmrWormGraph::new();
         assert!(wg.is_empty());
 
-        let h0 = wg.append(b"evento-0".to_vec(), 1000);
-        let h1 = wg.append(b"evento-1".to_vec(), 2000);
+        let h0 = wg
+            .append(test_workload("w0"), b"evento-0".to_vec(), 1000)
+            .expect("append 0");
+        let h1 = wg
+            .append(test_workload("w1"), b"evento-1".to_vec(), 2000)
+            .expect("append 1");
         let root_2 = wg.root();
-        let h2 = wg.append(b"evento-2".to_vec(), 3000);
+        let h2 = wg
+            .append(test_workload("w2"), b"evento-2".to_vec(), 3000)
+            .expect("append 2");
         let root_3 = wg.root();
 
         assert_eq!(wg.len(), 3);
@@ -358,21 +411,52 @@ mod tests {
     }
 
     #[test]
-    fn akg_mmr_v2_detects_tampered_node() {
+    fn akg_mmr_v2_detects_tampered_node_and_tampered_workload_identity() {
         let mut wg = MmrWormGraph::new();
-        wg.append(b"evento-0".to_vec(), 1000);
-        wg.append(b"evento-1".to_vec(), 2000);
+        wg.append(test_workload("w0"), b"evento-0".to_vec(), 1000)
+            .expect("append 0");
+        wg.append(test_workload("w1"), b"evento-1".to_vec(), 2000)
+            .expect("append 1");
         assert!(wg.verify_chain().is_ok());
 
         wg.nodes[0].payload = b"adulterado".to_vec();
         assert!(wg.verify_chain().is_err());
+
+        let mut wg_wi = MmrWormGraph::new();
+        wg_wi
+            .append(test_workload("w0"), b"evento-0".to_vec(), 1000)
+            .expect("append 0");
+        assert!(wg_wi.verify_chain().is_ok());
+        wg_wi.nodes[0].workload_identity.workload_id =
+            "spiffe://arkhe.local/ns/mmr/sa/forged".into();
+        assert!(wg_wi.verify_chain().is_err());
+    }
+
+    #[test]
+    fn akg_mmr_v2_rejects_invalid_workload_identity_fail_closed() {
+        let mut wg = MmrWormGraph::new();
+        let invalid = WorkloadIdentity {
+            workload_id: String::new(),
+            binary_digest: Digest32::blake3(b"TEST:BIN", b"bin"),
+            model_digest: None,
+            attestation_kind: WorkloadAttestationKind::Zkml,
+            attestation_quote_digest: Digest32::blake3(b"TEST:QUOTE", b"quote"),
+        };
+        assert_eq!(
+            wg.append(invalid, b"evento-invalido".to_vec(), 1000),
+            Err(WorkloadIdentityError::EmptyWorkloadId)
+        );
+        assert!(wg.is_empty());
+        assert!(wg.nodes().is_empty());
     }
 
     #[test]
     fn akg_mmr_v2_rejects_nodes_mmr_length_mismatch() {
         let mut wg = MmrWormGraph::new();
-        wg.append(b"evento-0".to_vec(), 1000);
-        wg.append(b"evento-1".to_vec(), 2000);
+        wg.append(test_workload("w0"), b"evento-0".to_vec(), 1000)
+            .expect("append 0");
+        wg.append(test_workload("w1"), b"evento-1".to_vec(), 2000)
+            .expect("append 1");
         assert!(wg.verify_chain().is_ok());
 
         // Simula desincronização onde o MMR possui mais folhas do que `nodes`.
@@ -388,10 +472,129 @@ mod tests {
 
         // Simula desincronização onde `nodes` possui mais elementos do que o MMR.
         let mut wg2 = MmrWormGraph::new();
-        wg2.append(b"evento-0".to_vec(), 1000);
+        wg2.append(test_workload("w0"), b"evento-0".to_vec(), 1000)
+            .expect("append 0");
         let extra = wg2.nodes[0].clone();
         wg2.nodes.push(extra);
         assert_ne!(wg2.nodes.len(), wg2.mmr.len());
         assert!(wg2.verify_chain().is_err());
+    }
+
+    #[test]
+    fn akg_mmr_v2_binds_workload_id_into_record_hash() {
+        let wid_a = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-a",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload A válida");
+        let wid_b_digest = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-a",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-b"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload B digest válida");
+        let wid_b_id = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-b",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload B id válida");
+
+        let mut wg_a = MmrWormGraph::new();
+        let h_a = wg_a
+            .append(wid_a.clone(), b"mesmo-payload".to_vec(), 4242)
+            .expect("append com workload A");
+
+        let mut wg_b_digest = MmrWormGraph::new();
+        let h_b_digest = wg_b_digest
+            .append(wid_b_digest, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com binary_digest divergente");
+
+        let mut wg_b_id = MmrWormGraph::new();
+        let h_b_id = wg_b_id
+            .append(wid_b_id, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com workload_id divergente");
+
+        assert_ne!(
+            h_a, h_b_digest,
+            "binary_digest distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_digest.root(),
+            "binary_digest distinto deve alterar a raiz AKG-MMR-v2"
+        );
+        assert_ne!(
+            h_a, h_b_id,
+            "workload_id distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_id.root(),
+            "workload_id distinto deve alterar a raiz AKG-MMR-v2"
+        );
+
+        // Adulterar binary_digest após inserção deve falhar fechado na verificação da cadeia.
+        assert!(wg_a.verify_chain().is_ok());
+        wg_a.nodes[0].workload_identity.binary_digest.0[0] ^= 0xFF;
+        assert!(
+            wg_a.verify_chain().is_err(),
+            "adulteração de binary_digest deve invalidar verify_chain()"
+        );
+
+        let mut wg_tamper_quote = MmrWormGraph::new();
+        wg_tamper_quote
+            .append(wid_a, b"mesmo-payload".to_vec(), 4242)
+            .expect("append válido");
+        wg_tamper_quote.nodes[0]
+            .workload_identity
+            .attestation_quote_digest
+            .0[0] ^= 0xFF;
+        assert!(
+            wg_tamper_quote.verify_chain().is_err(),
+            "adulteração de attestation_quote_digest deve invalidar verify_chain()"
+        );
+
+        // Identidades inválidas devem ser rejeitadas fail-closed antes de mutar o MMR.
+        let mut wg_invalid = MmrWormGraph::new();
+        assert_eq!(
+            wg_invalid.append(
+                WorkloadIdentity {
+                    workload_id: "spiffe://arkhe.local/ns/mmr/sa/zero-bin".into(),
+                    binary_digest: Digest32::ZERO,
+                    model_digest: None,
+                    attestation_kind: WorkloadAttestationKind::Tee,
+                    attestation_quote_digest: Digest32::blake3(b"Q", b"ok"),
+                },
+                b"payload".to_vec(),
+                1
+            ),
+            Err(WorkloadIdentityError::ZeroBinaryDigest)
+        );
+        assert_eq!(
+            wg_invalid.append(
+                WorkloadIdentity {
+                    workload_id: "spiffe://arkhe.local/ns/mmr/sa/zero-quote".into(),
+                    binary_digest: Digest32::blake3(b"B", b"ok"),
+                    model_digest: None,
+                    attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+                    attestation_quote_digest: Digest32::ZERO,
+                },
+                b"payload".to_vec(),
+                2
+            ),
+            Err(WorkloadIdentityError::ZeroAttestationQuoteDigest)
+        );
+        assert!(
+            wg_invalid.is_empty(),
+            "rejeições fail-closed não podem inserir folhas no MMR"
+        );
     }
 }

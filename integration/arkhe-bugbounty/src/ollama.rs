@@ -1,6 +1,10 @@
 //! Ollama performs analysis; approval and verified admission stay with Arkhe.
 use crate::classification::{ClassificationPolicy, TriageAnalysis};
-use crate::{LlmAnalyzer, ReportDetails, TriageParams};
+use crate::{
+    parse_triage_model_request, triage_model_request, triage_proposal_from_record, ModelFuture,
+    ModelProposal, ModelProvider, ModelProviderError, ModelRequest, ReportDetails, TriageParams,
+    WeightPin,
+};
 use arkhe_core::{
     canonical::encode_value,
     worker::{CognitiveOperation, WorkerExecutionRecord},
@@ -206,9 +210,51 @@ impl OllamaAnalyzer {
         }
         Ok(record)
     }
+    /// Executa análise de triagem para revisão via [`ModelProvider::propose`].
+    pub async fn analyze_for_review(
+        &self,
+        report: &ReportDetails,
+        params: TriageParams,
+    ) -> Result<(WorkerExecutionRecord, bool), String> {
+        let req = triage_model_request(report, params, true)?;
+        let proposal = self.propose(&req).await.map_err(|e| e.to_string())?;
+        let record = proposal
+            .worker_record
+            .ok_or_else(|| "missing WorkerExecutionRecord in proposal".to_string())?;
+        Ok((record, proposal.comparable.supports_proposal))
+    }
+
+    /// Executa análise de triagem via [`ModelProvider::propose`].
+    pub async fn analyze(
+        &self,
+        report: &ReportDetails,
+        params: TriageParams,
+    ) -> Result<WorkerExecutionRecord, String> {
+        let req = triage_model_request(report, params, false)?;
+        let proposal = self.propose(&req).await.map_err(|e| e.to_string())?;
+        proposal
+            .worker_record
+            .ok_or_else(|| "missing WorkerExecutionRecord in proposal".to_string())
+    }
 }
-#[async_trait]
-impl LlmAnalyzer for OllamaAnalyzer {
+
+impl ModelProvider for OllamaAnalyzer {
+    fn model_family(&self) -> &str {
+        "ollama"
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        let mut bytes = [0u8; 32];
+        if hex::decode_to_slice(&self.client.config().model_digest, &mut bytes).is_ok() {
+            WeightPin::LocalDigest(Digest32(bytes))
+        } else {
+            WeightPin::LocalDigest(Digest32::blake3(
+                b"AKG:OLLAMA:MODEL:v1\0",
+                self.client.config().model_digest.as_bytes(),
+            ))
+        }
+    }
+
     fn classification_evidence(&self) -> Option<arkhe_core::worker::ClassificationBinding> {
         self.classification.as_ref().map(|(analysis, policy)| {
             arkhe_core::worker::ClassificationBinding {
@@ -217,32 +263,38 @@ impl LlmAnalyzer for OllamaAnalyzer {
             }
         })
     }
-    async fn analyze_for_review(
-        &self,
-        report: &ReportDetails,
-        params: TriageParams,
-    ) -> Result<(WorkerExecutionRecord, bool), String> {
-        let (assessment, completion) = self.assess(report, params).await?;
-        let supports = assessment.supports_proposal;
-        Ok((
-            self.record_assessment(report, params, assessment, completion)
-                .await?,
-            supports,
-        ))
-    }
-    async fn analyze(
-        &self,
-        report: &ReportDetails,
-        params: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
-        let (assessment, completion) = self.assess(report, params).await?;
-        if !assessment.supports_proposal {
-            return Err(format!(
-                "Ollama does not support the proposal: {}",
-                assessment.reason
-            ));
-        }
-        self.record_assessment(report, params, assessment, completion)
-            .await
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        Box::pin(async move {
+            let payload = parse_triage_model_request(request)?;
+            let (assessment, completion) = self
+                .assess(&payload.report, payload.params)
+                .await
+                .map_err(ModelProviderError::InvalidOutput)?;
+            let supports = assessment.supports_proposal;
+            if !payload.for_review && !supports {
+                return Err(ModelProviderError::Rejected(format!(
+                    "Ollama does not support the proposal: {}",
+                    assessment.reason
+                )));
+            }
+            let model_id = completion.model.clone();
+            let record = self
+                .record_assessment(&payload.report, payload.params, assessment, completion)
+                .await
+                .map_err(ModelProviderError::Unavailable)?;
+            Ok(triage_proposal_from_record(
+                self.model_family(),
+                &model_id,
+                self.weight_pin(),
+                payload.params,
+                self.classification_evidence(),
+                supports,
+                record,
+            ))
+        })
     }
 }

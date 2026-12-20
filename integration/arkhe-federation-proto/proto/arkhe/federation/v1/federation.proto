@@ -34,6 +34,14 @@ enum AgiVerdictCode {
   AGI_VERDICT_CODE_UNKNOWN = 255;
 }
 
+// Canonical OOD-HOLD operational envelope state propagated between runtime and federated daemons.
+enum OodHoldState {
+  OOD_HOLD_STATE_UNSPECIFIED = 0;
+  OOD_HOLD_STATE_NOMINAL = 1;
+  OOD_HOLD_STATE_OOD_HOLD = 2;
+  OOD_HOLD_STATE_QUARANTINED = 3;
+}
+
 // Entry in a causal vector clock for distributed formal verification.
 message VectorClockEntry {
   string node_id = 1;
@@ -372,6 +380,7 @@ message CoherenceReport {
   bytes signer_public_key = 11;
   bytes signature = 12;
   AcalEpistemicAttestation acal_attestation = 13;
+  OodHoldState ood_hold_state = 14;
 }
 
 // Layer L10: Signed collective network quarantine order propagated across peer hubs.
@@ -389,6 +398,7 @@ message NetworkQuarantineOrder {
   bytes canonical_digest = 11;
   bytes signer_public_key = 12;
   bytes signature = 13;
+  OodHoldState ood_hold_state = 14;
 }
 
 // Layer L10: Signed acknowledgement of a coherence report or network quarantine order.
@@ -401,6 +411,7 @@ message QuarantineAck {
   int64 acked_at_unix = 6;
   bytes signer_public_key = 7;
   bytes signature = 8;
+  OodHoldState ood_hold_state = 9;
 }
 
 // Layer L10: Canonical cross-instance correlated audit record with BLAKE3 chain and Ed25519 signature.

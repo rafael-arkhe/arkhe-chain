@@ -1,12 +1,14 @@
 use arkhe_core::{CanonicalEncode, Digest32};
 use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, Mmr};
 use arkhe_wormgraph::binding::{
-    binding_envelope, binding_in_force, revocation_envelope, sign_arkhe, BindingRevocation,
-    BindingRole, BindingViolation, ExternalProof, SignedBinding, BINDING_KIND,
+    binding_envelope, binding_in_force, resolve_transitive_validity, revocation_envelope,
+    sign_arkhe, BindingRevocation, BindingRole, BindingViolation, ExternalProof, SignedBinding,
+    TransitiveRevocationStatus, BINDING_KIND,
 };
 use arkhe_wormgraph::roster::{
     sign_roster_approval, GovernanceRoster, RosterEntry, RosterViolation, VerifierRole,
 };
+use arkhe_wormgraph::WormGraph;
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
 
@@ -305,4 +307,203 @@ fn nostr_proof_never_verifies_under_the_wrong_kind() {
     m.arkhe_signature = sign_arkhe(&m.binding, &key(ARKHE_SEED));
     assert!(m.verify_signatures().is_err());
     let _ = k256::schnorr::SigningKey::from_bytes((&NOSTR_SECRET).into()).unwrap();
+}
+
+#[test]
+fn revoking_premise_transitively_invalidates_derived_claims() {
+    let (nostr, radicle, revocation) = fixtures();
+    let roster = roster();
+
+    // Cadeia causal append-only com profundidade N >= 2 a partir da premissa raiz.
+    let root_premise = binding_envelope(&nostr, vec![]);
+    let root_digest = root_premise.record_hash;
+    let derived_claim_d1 = WormGraph::build_canonical_envelope(
+        "DerivedClaim",
+        root_premise.subject,
+        Digest32([0x11; 32]),
+        None,
+        vec![root_digest],
+    );
+    let cached_auth_d2 = WormGraph::build_canonical_envelope(
+        "CachedAuthorization",
+        root_premise.subject,
+        Digest32([0x22; 32]),
+        None,
+        vec![derived_claim_d1.record_hash],
+    );
+    let downstream_claim_d3 = WormGraph::build_canonical_envelope(
+        "DownstreamClaim",
+        root_premise.subject,
+        Digest32([0x33; 32]),
+        None,
+        vec![cached_auth_d2.record_hash],
+    );
+
+    // Ramo independente não derivado da premissa revogada.
+    let independent_root = binding_envelope(&radicle, vec![]);
+    let independent_leaf = WormGraph::build_canonical_envelope(
+        "DerivedClaim",
+        independent_root.subject,
+        Digest32([0x44; 32]),
+        None,
+        vec![independent_root.record_hash],
+    );
+
+    // Topologia em diamante combinando o ramo revogado e o ramo independente.
+    let diamond_claim = WormGraph::build_canonical_envelope(
+        "DiamondClaim",
+        root_premise.subject,
+        Digest32([0x55; 32]),
+        None,
+        vec![independent_root.record_hash, derived_claim_d1.record_hash],
+    );
+
+    let mut envelopes = vec![
+        root_premise.clone(),
+        derived_claim_d1.clone(),
+        cached_auth_d2.clone(),
+        downstream_claim_d3.clone(),
+        independent_root.clone(),
+        independent_leaf.clone(),
+        diamond_claim.clone(),
+    ];
+    let original_len = envelopes.len();
+
+    // Antes da revogação (ou antes de REVOKED_AT), todos os claims permanecem válidos.
+    let revs = [revocation.clone()];
+    for target in [
+        root_digest,
+        derived_claim_d1.record_hash,
+        cached_auth_d2.record_hash,
+        downstream_claim_d3.record_hash,
+        diamond_claim.record_hash,
+        independent_leaf.record_hash,
+    ] {
+        assert_eq!(
+            resolve_transitive_validity(target, &envelopes, &revs, &roster, REVOKED_AT - 1),
+            TransitiveRevocationStatus::Valid
+        );
+    }
+
+    // Registra a revogação de forma estritamente append-only sem apagar histórico.
+    envelopes.push(revocation_envelope(&revocation, &nostr.binding));
+    assert_eq!(envelopes.len(), original_len + 1);
+    assert!(envelopes.contains(&root_premise));
+    assert!(envelopes.contains(&derived_claim_d1));
+    assert!(envelopes.contains(&cached_auth_d2));
+    assert!(envelopes.contains(&downstream_claim_d3));
+
+    // A partir de REVOKED_AT, a raiz fica diretamente revogada e os dependentes
+    // de profundidade N >= 1 (incluindo N = 2 e N = 3) são invalidados transitivamente.
+    assert_eq!(
+        resolve_transitive_validity(root_digest, &envelopes, &revs, &roster, REVOKED_AT),
+        TransitiveRevocationStatus::DirectlyRevoked {
+            revoked_at: REVOKED_AT,
+            revocation_digest: revocation.core_digest(),
+        }
+    );
+    assert_eq!(
+        resolve_transitive_validity(
+            derived_claim_d1.record_hash,
+            &envelopes,
+            &revs,
+            &roster,
+            REVOKED_AT
+        ),
+        TransitiveRevocationStatus::TransitivelyRevoked {
+            revoked_ancestor: root_digest,
+            depth: 1,
+            revoked_at: REVOKED_AT,
+            revocation_digest: revocation.core_digest(),
+        }
+    );
+    assert_eq!(
+        resolve_transitive_validity(
+            cached_auth_d2.record_hash,
+            &envelopes,
+            &revs,
+            &roster,
+            REVOKED_AT
+        ),
+        TransitiveRevocationStatus::TransitivelyRevoked {
+            revoked_ancestor: root_digest,
+            depth: 2,
+            revoked_at: REVOKED_AT,
+            revocation_digest: revocation.core_digest(),
+        }
+    );
+    assert_eq!(
+        resolve_transitive_validity(
+            downstream_claim_d3.record_hash,
+            &envelopes,
+            &revs,
+            &roster,
+            REVOKED_AT
+        ),
+        TransitiveRevocationStatus::TransitivelyRevoked {
+            revoked_ancestor: root_digest,
+            depth: 3,
+            revoked_at: REVOKED_AT,
+            revocation_digest: revocation.core_digest(),
+        }
+    );
+    assert_eq!(
+        resolve_transitive_validity(
+            diamond_claim.record_hash,
+            &envelopes,
+            &revs,
+            &roster,
+            REVOKED_AT
+        ),
+        TransitiveRevocationStatus::TransitivelyRevoked {
+            revoked_ancestor: root_digest,
+            depth: 2,
+            revoked_at: REVOKED_AT,
+            revocation_digest: revocation.core_digest(),
+        }
+    );
+
+    // O ramo independente permanece válido e revogação sem autoridade não o afeta.
+    let outsider_rev = BindingRevocation::sign(
+        independent_root.record_hash,
+        AT,
+        "unauthorized",
+        &key([0x77; 32]),
+    );
+    assert_eq!(
+        resolve_transitive_validity(
+            independent_leaf.record_hash,
+            &envelopes,
+            &[revocation.clone(), outsider_rev],
+            &roster,
+            REVOKED_AT
+        ),
+        TransitiveRevocationStatus::Valid
+    );
+
+    // Grafo com ciclo malformado termina deterministicamente sem loop infinito.
+    let cycle_a_hash = Digest32([0xA1; 32]);
+    let cycle_b_hash = Digest32([0xB2; 32]);
+    let cyclic_envelopes = vec![
+        arkhe_core::evidence::EvidenceEnvelope {
+            record_hash: cycle_a_hash,
+            kind: "CyclicClaim".into(),
+            subject: root_premise.subject,
+            payload_digest: Digest32([0xC1; 32]),
+            policy_digest: None,
+            causal_parents: vec![cycle_b_hash],
+        },
+        arkhe_core::evidence::EvidenceEnvelope {
+            record_hash: cycle_b_hash,
+            kind: "CyclicClaim".into(),
+            subject: root_premise.subject,
+            payload_digest: Digest32([0xC2; 32]),
+            policy_digest: None,
+            causal_parents: vec![cycle_a_hash],
+        },
+    ];
+    assert_eq!(
+        resolve_transitive_validity(cycle_a_hash, &cyclic_envelopes, &revs, &roster, REVOKED_AT),
+        TransitiveRevocationStatus::Valid
+    );
 }

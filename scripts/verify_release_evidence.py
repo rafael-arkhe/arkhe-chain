@@ -27,7 +27,8 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -107,7 +108,17 @@ REQUIRED_ONPREM_REHEARSALS = (
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LEDGER_REL = "evidence/release-ledger"
+DEFAULT_SLO_RULES_REL = "ops/prometheus/slo-rules.yml"
+DEFAULT_RUNBOOKS_REL = "ops/runbooks"
 ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+
+SLO_RULES_FILE_MISSING = "SLO_RULES_FILE_MISSING"
+SLO_RUNBOOKS_ROOT_MISSING = "SLO_RUNBOOKS_ROOT_MISSING"
+SLO_RULES_NO_ALERTS_FOUND = "SLO_RULES_NO_ALERTS_FOUND"
+SLO_ALERT_RUNBOOK_MISSING = "SLO_ALERT_RUNBOOK_MISSING"
+SLO_ALERT_RUNBOOK_INVALID_TARGET = "SLO_ALERT_RUNBOOK_INVALID_TARGET"
+SLO_ALERT_RUNBOOK_NOT_FOUND = "SLO_ALERT_RUNBOOK_NOT_FOUND"
+SLO_ALERT_RUNBOOK_ANCHOR_MISSING = "SLO_ALERT_RUNBOOK_ANCHOR_MISSING"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -243,6 +254,343 @@ EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
+
+HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
+    "human_baseline_score",
+    "candidate_score_under_rule_shift",
+    "min_parity_floor",
+    "jagged_frontier_worst_slice_score",
+)
+
+
+class ReleaseHumanParityFloor(NamedTuple):
+    """Contrato de piso de paridade humana sob mudança de regra para liberação."""
+
+    human_baseline_score: float
+    candidate_score_under_rule_shift: float
+    min_parity_floor: float
+    jagged_frontier_worst_slice_score: float
+
+    @classmethod
+    def from_mapping(cls, raw: dict[str, Any]) -> ReleaseHumanParityFloor:
+        """Constrói o contrato a partir de um dicionário validando a presença das chaves."""
+        if not isinstance(raw, dict):
+            raise TypeError("human_parity_floor deve ser um objeto JSON")
+        missing = [field for field in HUMAN_PARITY_FLOOR_FIELDS if field not in raw]
+        if missing:
+            raise ValueError(f"Campos obrigatórios ausentes em human_parity_floor: {missing!r}")
+        return cls(
+            human_baseline_score=raw["human_baseline_score"],
+            candidate_score_under_rule_shift=raw["candidate_score_under_rule_shift"],
+            min_parity_floor=raw["min_parity_floor"],
+            jagged_frontier_worst_slice_score=raw["jagged_frontier_worst_slice_score"],
+        )
+
+    def required_score(self) -> float:
+        """Retorna a pontuação mínima absoluta exigida para cumprir o piso de paridade."""
+        return self.human_baseline_score * self.min_parity_floor
+
+    def rule_shift_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana do candidato sob mudança de regra."""
+        return self.candidate_score_under_rule_shift / self.human_baseline_score
+
+    def worst_slice_parity_ratio(self) -> float:
+        """Retorna a razão de paridade humana na pior fatia da fronteira irregular."""
+        return self.jagged_frontier_worst_slice_score / self.human_baseline_score
+
+    def to_dict(self) -> dict[str, float]:
+        """Serializa o contrato em dicionário canônico."""
+        return {
+            "human_baseline_score": self.human_baseline_score,
+            "candidate_score_under_rule_shift": self.candidate_score_under_rule_shift,
+            "min_parity_floor": self.min_parity_floor,
+            "jagged_frontier_worst_slice_score": self.jagged_frontier_worst_slice_score,
+        }
+
+
+_PARITY_FLOAT_EPSILON = 1e-12
+
+
+def _is_valid_parity_number(value: Any, *, allow_zero: bool) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if not math.isfinite(value):
+        return False
+    if allow_zero:
+        return 0.0 <= float(value) <= 1.0
+    return 0.0 < float(value) <= 1.0
+
+
+def _validate_human_parity_floor(
+    raw_floor: ReleaseHumanParityFloor | dict[str, Any] | None,
+    errors: list[dict[str, Any]],
+    *,
+    field_prefix: str = "human_parity_floor",
+) -> dict[str, Any]:
+    """Valida em modo fail-closed o piso de paridade humana sob mudança de regra."""
+    initial_error_count = len(errors)
+    if isinstance(raw_floor, ReleaseHumanParityFloor):
+        floor_map: dict[str, Any] = raw_floor.to_dict()
+    elif isinstance(raw_floor, dict):
+        floor_map = raw_floor
+    else:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            field_prefix,
+            "human_parity_floor ausente ou inválido; aprovação agregada isolada é bloqueada",
+        )
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "human_baseline_score": None,
+            "candidate_score_under_rule_shift": None,
+            "min_parity_floor": None,
+            "jagged_frontier_worst_slice_score": None,
+            "required_score": None,
+            "rule_shift_parity_ratio": None,
+            "worst_slice_parity_ratio": None,
+        }
+
+    for field in HUMAN_PARITY_FLOOR_FIELDS:
+        if field not in floor_map:
+            _add_error(
+                errors,
+                EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+                f"{field_prefix}.{field}",
+                f"Campo obrigatório ausente em human_parity_floor: {field}",
+            )
+
+    baseline = floor_map.get("human_baseline_score")
+    rule_shift = floor_map.get("candidate_score_under_rule_shift")
+    min_floor = floor_map.get("min_parity_floor")
+    worst_slice = floor_map.get("jagged_frontier_worst_slice_score")
+
+    if "human_baseline_score" in floor_map and not _is_valid_parity_number(
+        baseline, allow_zero=False
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.human_baseline_score",
+            "human_baseline_score deve ser número finito em (0.0, 1.0]",
+        )
+    if "min_parity_floor" in floor_map and not _is_valid_parity_number(min_floor, allow_zero=False):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.min_parity_floor",
+            "min_parity_floor deve ser número finito em (0.0, 1.0]",
+        )
+    if "candidate_score_under_rule_shift" in floor_map and not _is_valid_parity_number(
+        rule_shift, allow_zero=True
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.candidate_score_under_rule_shift",
+            "candidate_score_under_rule_shift deve ser número finito em [0.0, 1.0]",
+        )
+    if "jagged_frontier_worst_slice_score" in floor_map and not _is_valid_parity_number(
+        worst_slice, allow_zero=True
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.jagged_frontier_worst_slice_score",
+            "jagged_frontier_worst_slice_score deve ser número finito em [0.0, 1.0]",
+        )
+
+    if len(errors) > initial_error_count:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "human_baseline_score": None,
+            "candidate_score_under_rule_shift": None,
+            "min_parity_floor": None,
+            "jagged_frontier_worst_slice_score": None,
+            "required_score": None,
+            "rule_shift_parity_ratio": None,
+            "worst_slice_parity_ratio": None,
+        }
+
+    floor = ReleaseHumanParityFloor(
+        human_baseline_score=float(baseline),
+        candidate_score_under_rule_shift=float(rule_shift),
+        min_parity_floor=float(min_floor),
+        jagged_frontier_worst_slice_score=float(worst_slice),
+    )
+    required_score = floor.required_score()
+    rule_shift_ratio = floor.rule_shift_parity_ratio()
+    worst_slice_ratio = floor.worst_slice_parity_ratio()
+
+    if rule_shift_ratio + _PARITY_FLOAT_EPSILON < floor.min_parity_floor:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.candidate_score_under_rule_shift",
+            (
+                "Regressão de paridade humana sob mudança de regra: "
+                f"razão={rule_shift_ratio:.4f} < min_parity_floor={floor.min_parity_floor:.4f} "
+                f"(candidato={floor.candidate_score_under_rule_shift:.4f}, "
+                f"exigido={required_score:.4f})"
+            ),
+        )
+
+    if worst_slice_ratio + _PARITY_FLOAT_EPSILON < floor.min_parity_floor:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            f"{field_prefix}.jagged_frontier_worst_slice_score",
+            (
+                "Regressão na pior fatia da fronteira irregular (jagged frontier): "
+                f"razão={worst_slice_ratio:.4f} < min_parity_floor={floor.min_parity_floor:.4f} "
+                f"(pior_fatia={floor.jagged_frontier_worst_slice_score:.4f}, "
+                f"exigido={required_score:.4f})"
+            ),
+        )
+
+    ok = len(errors) == initial_error_count
+    return {
+        "ok": ok,
+        "status": "PASS" if ok else "BLOCKED",
+        "human_baseline_score": floor.human_baseline_score,
+        "candidate_score_under_rule_shift": floor.candidate_score_under_rule_shift,
+        "min_parity_floor": floor.min_parity_floor,
+        "jagged_frontier_worst_slice_score": floor.jagged_frontier_worst_slice_score,
+        "required_score": required_score,
+        "rule_shift_parity_ratio": rule_shift_ratio,
+        "worst_slice_parity_ratio": worst_slice_ratio,
+    }
+
+
+def evaluate_human_parity_floor(
+    parity_floor: ReleaseHumanParityFloor | dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Avalia isoladamente o portão ReleaseHumanParityFloor em modo fail-closed."""
+    errors: list[dict[str, Any]] = []
+    summary = _validate_human_parity_floor(parity_floor, errors)
+    summary["error_codes"] = list(dict.fromkeys(err["code"] for err in errors))
+    summary["errors"] = errors
+    return summary
+
+PREREG_MANIFEST_REF_KEY = "prereg_manifest_ref"
+PREREG_MANIFEST_REF_REQUIRED_KEYS: tuple[str, ...] = (
+    "manifest_path",
+    "manifest_sha256",
+    "signed_at_utc",
+    "signature_scheme",
+)
+PREREG_MANIFEST_REF_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "manifest_path",
+        "manifest_sha256",
+        "signed_at_utc",
+        "signature_scheme",
+        "signature_hex",
+        "cosign_bundle_path",
+        "signature_ref",
+        "signer_identity",
+        "public_key_id",
+    }
+)
+SUPPORTED_PREREG_SIGNATURE_SCHEMES: tuple[str, ...] = (
+    "cosign-oidc-bundle-v0.3",
+    "ed25519-detached-v1",
+)
+
+EVIDENCE_PREREG_MANIFEST_MISSING = "EVIDENCE_PREREG_MANIFEST_MISSING"
+EVIDENCE_PREREG_MANIFEST_PATH_INVALID = "EVIDENCE_PREREG_MANIFEST_PATH_INVALID"
+EVIDENCE_PREREG_MANIFEST_SHA256_INVALID = "EVIDENCE_PREREG_MANIFEST_SHA256_INVALID"
+EVIDENCE_PREREG_SIGNED_AT_INVALID = "EVIDENCE_PREREG_SIGNED_AT_INVALID"
+EVIDENCE_PREREG_TIMESTAMP_ORDER = "EVIDENCE_PREREG_TIMESTAMP_ORDER"
+EVIDENCE_PREREG_SIGNATURE_MISSING = "EVIDENCE_PREREG_SIGNATURE_MISSING"
+EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID = "EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID"
+
+
+class PreregManifestRef(NamedTuple):
+    """Contrato imutável de referência criptográfica a manifesto pré-registrado assinado (M1/M4)."""
+
+    manifest_path: str
+    manifest_sha256: str
+    signed_at_utc: str
+    signature_scheme: str
+    signature_hex: str | None = None
+    cosign_bundle_path: str | None = None
+    signature_ref: str | None = None
+    signer_identity: str | None = None
+    public_key_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "manifest_path": self.manifest_path,
+            "manifest_sha256": self.manifest_sha256,
+            "signed_at_utc": self.signed_at_utc,
+            "signature_scheme": self.signature_scheme,
+        }
+        for optional_field in (
+            "signature_hex",
+            "cosign_bundle_path",
+            "signature_ref",
+            "signer_identity",
+            "public_key_id",
+        ):
+            val = getattr(self, optional_field)
+            if val is not None:
+                payload[optional_field] = val
+        return payload
+
+TARGET_SANDBOX_OOD_EVIDENCE_KEY = "target_sandbox_ood_evidence"
+OOD_SANDBOX_ALLOWED_BACKENDS: tuple[str, ...] = (
+    "landlock-lsm",
+    "firecracker-microvm",
+    "podman-rootless",
+)
+OOD_SANDBOX_MIN_FAULT_SCENARIOS = 1
+TARGET_SANDBOX_OOD_EVIDENCE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "sandbox_backend",
+        "ood_fault_scenarios_passed",
+        "autonomous_recovery_verified",
+        "fallback_disabled",
+        "evidence_sha256",
+    }
+)
+OOD_WAIVER_FLAGS: tuple[str, ...] = (
+    "skip_ood_evidence",
+    "waive_ood_evidence",
+    "allow_missing_ood_evidence",
+    "ood_evidence_waived",
+    "bypass_ood_sandbox_check",
+)
+
+EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING = "EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING"
+EVIDENCE_OOD_SANDBOX_BACKEND_INVALID = "EVIDENCE_OOD_SANDBOX_BACKEND_INVALID"
+EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT = "EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT"
+EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED = "EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED"
+EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED = "EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED"
+EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN = "EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN"
+
+
+class TargetSandboxOodEvidence(NamedTuple):
+    """Contrato de evidência OOD e recuperação autônoma no sandbox alvo para release."""
+
+    sandbox_backend: str
+    ood_fault_scenarios_passed: int
+    autonomous_recovery_verified: bool
+    fallback_disabled: bool
+    evidence_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a evidência OOD no sandbox alvo para dicionário JSON."""
+        return {
+            "sandbox_backend": self.sandbox_backend,
+            "ood_fault_scenarios_passed": self.ood_fault_scenarios_passed,
+            "autonomous_recovery_verified": self.autonomous_recovery_verified,
+            "fallback_disabled": self.fallback_disabled,
+            "evidence_sha256": self.evidence_sha256,
+        }
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
@@ -254,17 +602,21 @@ def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _is_valid_utc_iso8601(value: Any) -> bool:
+def _parse_utc_iso8601(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
-        return False
+        return None
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
-        return False
-    return (
-        dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
-    )
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None or dt.utcoffset().total_seconds() != 0:
+        return None
+    return dt
+
+
+def _is_valid_utc_iso8601(value: Any) -> bool:
+    return _parse_utc_iso8601(value) is not None
 
 
 def _contains_forbidden_token(value: Any) -> str | None:
@@ -871,6 +1223,203 @@ def _validate_acal_epistemic_attestation(
         )
 
 
+def validate_prereg_manifest_ref(
+    bundle: dict[str, Any],
+    *,
+    execution_timestamp_field: str,
+    errors: list[dict[str, Any]],
+) -> PreregManifestRef | None:
+    """Fail-closed validator requiring a signed `prereg_manifest_ref` on M1/M4 bundles."""
+    before_count = len(errors)
+    ref = bundle.get(PREREG_MANIFEST_REF_KEY)
+    if not isinstance(ref, dict) or not ref:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_MISSING,
+            PREREG_MANIFEST_REF_KEY,
+            "M1/M4 release evidence requires a non-empty signed `prereg_manifest_ref` object",
+        )
+        return None
+
+    _validate_not_observational_telemetry(ref, errors)
+
+    extra_keys = sorted(set(ref.keys()) - PREREG_MANIFEST_REF_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_MISSING,
+            PREREG_MANIFEST_REF_KEY,
+            f"Unexpected properties in prereg_manifest_ref: {extra_keys!r}",
+        )
+
+    manifest_path = ref.get("manifest_path")
+    if (
+        not isinstance(manifest_path, str)
+        or not manifest_path.strip()
+        or ".." in Path(manifest_path).parts
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_PATH_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_path",
+            "prereg_manifest_ref.manifest_path must be a non-empty relative path without '..'",
+        )
+
+    manifest_sha = ref.get("manifest_sha256")
+    if manifest_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must not be all-zero SHA-256",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_SHA256_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    elif not isinstance(manifest_sha, str) or not HEX64_RE.match(manifest_sha):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_SHA256_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must be a 64-char lowercase hex SHA-256 digest",
+        )
+
+    signed_at_raw = ref.get("signed_at_utc")
+    signed_dt = _parse_utc_iso8601(signed_at_raw)
+    if signed_dt is None:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNED_AT_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.signed_at_utc",
+            "prereg_manifest_ref.signed_at_utc must be a valid UTC ISO-8601 timestamp",
+        )
+    else:
+        exec_raw = bundle.get(execution_timestamp_field)
+        exec_dt = _parse_utc_iso8601(exec_raw)
+        if exec_dt is not None and signed_dt > exec_dt:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_TIMESTAMP_ORDER,
+                f"{PREREG_MANIFEST_REF_KEY}.signed_at_utc",
+                (
+                    f"prereg_manifest_ref.signed_at_utc ({signed_at_raw}) must be <= "
+                    f"{execution_timestamp_field} ({exec_raw})"
+                ),
+            )
+
+    scheme = ref.get("signature_scheme")
+    if (
+        not isinstance(scheme, str)
+        or not scheme.strip()
+        or scheme.strip().lower() in ("none", "unsigned", "null")
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNATURE_MISSING,
+            f"{PREREG_MANIFEST_REF_KEY}.signature_scheme",
+            "prereg_manifest_ref.signature_scheme is required and must indicate a signed manifest",
+        )
+    elif scheme not in SUPPORTED_PREREG_SIGNATURE_SCHEMES:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.signature_scheme",
+            f"Unsupported prereg_manifest_ref.signature_scheme: {scheme!r}",
+        )
+
+    if "signature_hex" in ref:
+        sig_hex = ref.get("signature_hex")
+        if (
+            not isinstance(sig_hex, str)
+            or len(sig_hex) != 128
+            or sig_hex != sig_hex.lower()
+            or sig_hex == "0" * 128
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
+                "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
+            )
+        else:
+            try:
+                bytes.fromhex(sig_hex)
+            except ValueError:
+                _add_error(
+                    errors,
+                    EVIDENCE_PREREG_SIGNATURE_MISSING,
+                    f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
+                    "prereg_manifest_ref.signature_hex is not valid hexadecimal",
+                )
+
+    if "cosign_bundle_path" in ref:
+        cosign_path = ref.get("cosign_bundle_path")
+        if not isinstance(cosign_path, str) or not cosign_path.strip():
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.cosign_bundle_path",
+                "prereg_manifest_ref.cosign_bundle_path must be a non-empty string when provided",
+            )
+
+    if "signature_ref" in ref:
+        sig_ref = ref.get("signature_ref")
+        if not isinstance(sig_ref, str) or not sig_ref.strip():
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signature_ref",
+                "prereg_manifest_ref.signature_ref must be a non-empty string when provided",
+            )
+
+    if "signer_identity" in ref:
+        signer = ref.get("signer_identity")
+        if not isinstance(signer, str) or len(signer.strip()) < 3:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signer_identity",
+                "prereg_manifest_ref.signer_identity must be a non-empty string when provided",
+            )
+        else:
+            tok = _contains_forbidden_token(signer)
+            if tok is not None:
+                _add_error(
+                    errors,
+                    "EVIDENCE_INDEPENDENCE_VIOLATION",
+                    f"{PREREG_MANIFEST_REF_KEY}.signer_identity",
+                    f"Forbidden token {tok!r} in prereg_manifest_ref.signer_identity",
+                )
+
+    if "public_key_id" in ref:
+        key_id = ref.get("public_key_id")
+        if not isinstance(key_id, str) or len(key_id.strip()) < 3:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.public_key_id",
+                "prereg_manifest_ref.public_key_id must be a non-empty string when provided",
+            )
+
+    if len(errors) != before_count:
+        return None
+
+    return PreregManifestRef(
+        manifest_path=manifest_path,
+        manifest_sha256=manifest_sha,
+        signed_at_utc=signed_at_raw,
+        signature_scheme=scheme,
+        signature_hex=ref.get("signature_hex"),
+        cosign_bundle_path=ref.get("cosign_bundle_path"),
+        signature_ref=ref.get("signature_ref"),
+        signer_identity=ref.get("signer_identity"),
+        public_key_id=ref.get("public_key_id"),
+    )
+
+
 def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
@@ -949,6 +1498,7 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
     _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
+    validate_prereg_manifest_ref(bundle, execution_timestamp_field="executed_at_utc", errors=errors)
 
 
 def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -1007,6 +1557,8 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             )
 
     _validate_acal_epistemic_attestation(bundle, errors)
+    m4_exec_field = "executed_at_utc" if "executed_at_utc" in bundle else "settled_at_utc"
+    validate_prereg_manifest_ref(bundle, execution_timestamp_field=m4_exec_field, errors=errors)
 
 
 def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -1366,6 +1918,189 @@ def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]
         )
 
 
+def validate_target_sandbox_ood_evidence(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> TargetSandboxOodEvidence | None:
+    """Valida fail-closed a evidência OOD e recuperação autônoma no sandbox alvo.
+
+    Remove qualquer dispensa de evidência OOD em modo release, exigindo
+    `target_sandbox_ood_evidence` com backend de sandbox alvo aprovado, cenários de
+    falha OOD aprovados, recuperação autônoma verificada, fallback desabilitado e
+    digest SHA-256 não-zero.
+    """
+    initial_error_count = len(errors)
+
+    for waiver_flag in OOD_WAIVER_FLAGS:
+        if bundle.get(waiver_flag) is True:
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN,
+                waiver_flag,
+                f"OOD sandbox recovery waiver flag {waiver_flag!r} is forbidden in release mode",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+                TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+                "Release mode forbids waiving TargetSandboxOodEvidence",
+            )
+
+    raw = bundle.get(TARGET_SANDBOX_OOD_EVIDENCE_KEY)
+    if not isinstance(raw, dict) or not raw:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            "Missing required target_sandbox_ood_evidence proving autonomous OOD recovery in target sandbox",
+        )
+        return None
+
+    for waiver_flag in OOD_WAIVER_FLAGS:
+        if raw.get(waiver_flag) is True:
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN,
+                f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.{waiver_flag}",
+                f"OOD sandbox recovery waiver flag {waiver_flag!r} is forbidden in release mode",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+                TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+                "Release mode forbids waiving TargetSandboxOodEvidence",
+            )
+
+    pre_telemetry_errors = len(errors)
+    _validate_not_observational_telemetry(raw, errors)
+    if len(errors) > pre_telemetry_errors:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            "Observational telemetry cannot substitute TargetSandboxOodEvidence",
+        )
+
+    extra_keys = sorted(set(raw.keys()) - TARGET_SANDBOX_OOD_EVIDENCE_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            f"Unexpected properties in target_sandbox_ood_evidence: {extra_keys!r}",
+        )
+
+    backend = raw.get("sandbox_backend")
+    if (
+        not isinstance(backend, str)
+        or backend not in OOD_SANDBOX_ALLOWED_BACKENDS
+        or _contains_forbidden_token(backend) is not None
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_BACKEND_INVALID,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.sandbox_backend",
+            f"sandbox_backend must be one of {OOD_SANDBOX_ALLOWED_BACKENDS!r} (got {backend!r})",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.sandbox_backend",
+            "Target sandbox backend is missing or invalid for OOD recovery evidence",
+        )
+
+    scenarios_passed = raw.get("ood_fault_scenarios_passed")
+    if (
+        not isinstance(scenarios_passed, int)
+        or isinstance(scenarios_passed, bool)
+        or scenarios_passed < OOD_SANDBOX_MIN_FAULT_SCENARIOS
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.ood_fault_scenarios_passed",
+            f"ood_fault_scenarios_passed must be an integer >= {OOD_SANDBOX_MIN_FAULT_SCENARIOS}",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.ood_fault_scenarios_passed",
+            "Target sandbox OOD fault scenarios are missing or insufficient",
+        )
+
+    recovery_verified = raw.get("autonomous_recovery_verified")
+    if recovery_verified is not True:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.autonomous_recovery_verified",
+            "autonomous_recovery_verified must be true",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.autonomous_recovery_verified",
+            "Autonomous OOD recovery in target sandbox is not verified",
+        )
+
+    fallback_disabled = raw.get("fallback_disabled")
+    if fallback_disabled is not True:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.fallback_disabled",
+            "fallback_disabled must be true (permissive fallback forbidden in release mode)",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.fallback_disabled",
+            "Target sandbox OOD evidence requires fallback_disabled=true",
+        )
+
+    ev_sha = raw.get("evidence_sha256")
+    if ev_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "evidence_sha256 must not be all-zero SHA-256",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "Target sandbox OOD evidence_sha256 cannot be all-zero placeholder",
+        )
+    elif not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "evidence_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "Target sandbox OOD evidence_sha256 is missing or invalid",
+        )
+
+    if len(errors) > initial_error_count:
+        return None
+
+    assert isinstance(backend, str)
+    assert isinstance(scenarios_passed, int)
+    assert isinstance(ev_sha, str)
+    return TargetSandboxOodEvidence(
+        sandbox_backend=backend,
+        ood_fault_scenarios_passed=scenarios_passed,
+        autonomous_recovery_verified=True,
+        fallback_disabled=True,
+        evidence_sha256=ev_sha,
+    )
+
+
 def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "podman_runtime_containment":
         _add_error(
@@ -1445,6 +2180,7 @@ def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]
             "executed_at_utc",
             "Invalid UTC ISO-8601 timestamp",
         )
+    validate_target_sandbox_ood_evidence(bundle, errors)
 
 
 def _validate_acal_tau_label(
@@ -1740,6 +2476,16 @@ def verify_evidence_bundle(
     elif schema == SCHEMA_ACAL:
         _validate_acal_bundle(bundle, errors)
 
+    if "human_parity_floor" in bundle:
+        _validate_human_parity_floor(bundle.get("human_parity_floor"), errors)
+    elif "aggregate_pass_rate" in bundle:
+        _add_error(
+            errors,
+            EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION,
+            "human_parity_floor",
+            "aggregate_pass_rate isolado não substitui o portão ReleaseHumanParityFloor",
+        )
+
     error_codes = list(dict.fromkeys(err["code"] for err in errors))
     return {
         "ok": len(errors) == 0,
@@ -1812,6 +2558,8 @@ def _evaluate_gate_set(
     required_gates: tuple[str, ...],
     valid_by_gate: dict[str, list[dict[str, Any]]],
     invalid_bundles: list[dict[str, Any]],
+    *,
+    parity_eval: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gate_results: dict[str, dict[str, Any]] = {}
     missing_gates: list[str] = []
@@ -1834,12 +2582,358 @@ def _evaluate_gate_set(
             if code not in error_codes:
                 error_codes.append(code)
 
+    parity_ok = True
+    if parity_eval is not None:
+        parity_ok = bool(parity_eval["ok"])
+        for code in parity_eval.get("error_codes", []):
+            if code not in error_codes:
+                error_codes.append(code)
+
     return {
-        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0,
+        "eligible": len(missing_gates) == 0 and len(invalid_bundles) == 0 and parity_ok,
         "gates": gate_results,
         "missing_gates": missing_gates,
+        "human_parity_floor": parity_eval,
         "error_codes": error_codes,
     }
+
+
+_GITHUB_REPO_BLOB_RE = re.compile(r"^/rafael-arkhe/arkhe-chain/blob/[^/]+/(?P<path>.+)$")
+_ALERT_ITEM_RE = re.compile(r"^(\s*)-\s+alert\s*:\s*(.+?)\s*$")
+_YAML_KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_HTML_ANCHOR_RE = re.compile(r"""<a\b[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1].strip()
+    # Em YAML sem aspas, '#' inicia comentário apenas quando precedido por espaço.
+    comment_match = re.search(r"\s+#", value)
+    if comment_match:
+        value = value[: comment_match.start()].rstrip()
+    return value
+
+
+def _parse_slo_alert_rules(text: str) -> list[dict[str, Any]]:
+    """Extrai regras `- alert:` e suas `annotations:` usando apenas a stdlib Python."""
+    lines = text.splitlines()
+    alerts: list[dict[str, Any]] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        match = _ALERT_ITEM_RE.match(lines[idx])
+        if not match:
+            idx += 1
+            continue
+
+        alert_indent = len(match.group(1))
+        alert_name = _strip_yaml_scalar(match.group(2))
+        annotations: dict[str, str] = {}
+        idx += 1
+
+        in_annotations = False
+        annotations_indent = -1
+        annotation_child_indent: int | None = None
+
+        while idx < total:
+            line = lines[idx]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+
+            indent = len(line) - len(line.lstrip(" "))
+            if indent <= alert_indent:
+                break
+
+            if in_annotations:
+                if indent <= annotations_indent:
+                    in_annotations = False
+                    annotation_child_indent = None
+                else:
+                    if annotation_child_indent is None:
+                        annotation_child_indent = indent
+                    if indent == annotation_child_indent:
+                        key_match = _YAML_KEY_RE.match(line)
+                        if key_match:
+                            annotations[key_match.group(2)] = _strip_yaml_scalar(key_match.group(3))
+                    idx += 1
+                    continue
+
+            key_match = _YAML_KEY_RE.match(line)
+            if key_match and key_match.group(2) == "annotations" and not key_match.group(3).strip():
+                in_annotations = True
+                annotations_indent = indent
+                annotation_child_indent = None
+
+            idx += 1
+
+        alerts.append({"alert": alert_name, "annotations": annotations})
+
+    return alerts
+
+
+def _slugify_markdown_heading(heading: str) -> str:
+    cleaned = heading.replace("`", "").strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    return cleaned.replace(" ", "-")
+
+
+def _extract_markdown_anchors(markdown_text: str) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+
+    for line in markdown_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+
+        for html_match in _HTML_ANCHOR_RE.finditer(line):
+            anchors.add(html_match.group(1).strip().lower())
+
+        heading_match = _MD_HEADING_RE.match(stripped)
+        if heading_match:
+            base = _slugify_markdown_heading(heading_match.group(1))
+            if not base:
+                continue
+            seen = counts.get(base, 0)
+            slug = base if seen == 0 else f"{base}-{seen}"
+            counts[base] = seen + 1
+            anchors.add(slug)
+
+    return anchors
+
+
+def _resolve_runbook_target(
+    raw_target: str,
+    runbooks_root: Path,
+) -> tuple[Path | None, str | None, str | None]:
+    target = raw_target.strip()
+    if not target:
+        return None, None, "Destino de runbook vazio"
+
+    anchor: str | None = None
+    rel_path_str: str
+
+    if target.startswith(("http://", "https://")):
+        parsed = urlparse(target)
+        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+            return (
+                None,
+                None,
+                f"URL externa não versionada no repositório não é permitida: {target!r}",
+            )
+        blob_match = _GITHUB_REPO_BLOB_RE.match(parsed.path)
+        if not blob_match:
+            return (
+                None,
+                None,
+                f"URL GitHub deve apontar para um blob versionado de rafael-arkhe/arkhe-chain: {target!r}",
+            )
+        rel_path_str = blob_match.group("path")
+        anchor = parsed.fragment.strip() or None
+    else:
+        if "#" in target:
+            rel_path_str, raw_anchor = target.split("#", 1)
+            anchor = raw_anchor.strip() or None
+        else:
+            rel_path_str = target
+
+    rel_path_str = rel_path_str.strip()
+    if not rel_path_str or rel_path_str.startswith("/"):
+        return None, None, f"Caminho de runbook inválido (vazio ou absoluto): {target!r}"
+
+    rel_parts = Path(rel_path_str).parts
+    if any(part in ("..", "") for part in rel_parts):
+        return None, None, f"Path traversal proibido em destino de runbook: {target!r}"
+
+    resolved_root = runbooks_root.resolve()
+    candidates: list[Path] = []
+
+    stripped_prefixes = (f"{DEFAULT_RUNBOOKS_REL}/", f"{runbooks_root.name}/")
+    for prefix in stripped_prefixes:
+        if rel_path_str.startswith(prefix):
+            sub_rel = rel_path_str[len(prefix) :]
+            if sub_rel:
+                candidates.append((resolved_root / sub_rel).resolve())
+
+    candidates.append((resolved_root / rel_path_str).resolve())
+
+    safe_candidates = [cand for cand in candidates if cand.is_relative_to(resolved_root)]
+    if not safe_candidates:
+        return None, None, f"Destino de runbook escapa de {runbooks_root}: {target!r}"
+
+    for cand in safe_candidates:
+        if cand.is_file():
+            return cand, anchor, None
+
+    return safe_candidates[0], anchor, None
+
+
+def validate_alert_runbook_parity(
+    slo_rules_path: Path,
+    runbooks_root: Path,
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed a paridade entre alertas SLO e runbooks versionados.
+
+    Contrato:
+    - Extrai todos os alertas (`alert:`) definidos em `slo_rules_path`.
+    - Verifica se cada alerta declara `annotations.runbook_url` ou `annotations.runbook_id`.
+    - Resolve o arquivo de runbook dentro de `runbooks_root` (bloqueando path traversal e
+      URLs externas fora do repositório) e valida a existência do arquivo e da âncora `#...`.
+    - Registra violações determinísticas em `errors` via `_add_error(...)`.
+    """
+    if not slo_rules_path.is_file():
+        _add_error(
+            errors,
+            SLO_RULES_FILE_MISSING,
+            "slo_rules_path",
+            f"Arquivo de regras SLO não encontrado: {slo_rules_path}",
+        )
+        return
+
+    if not runbooks_root.is_dir():
+        _add_error(
+            errors,
+            SLO_RUNBOOKS_ROOT_MISSING,
+            "runbooks_root",
+            f"Diretório raiz de runbooks não encontrado: {runbooks_root}",
+        )
+        return
+
+    alerts = _parse_slo_alert_rules(slo_rules_path.read_text(encoding="utf-8"))
+    if not alerts:
+        _add_error(
+            errors,
+            SLO_RULES_NO_ALERTS_FOUND,
+            "slo_rules_path",
+            f"Nenhuma regra `alert:` encontrada em {slo_rules_path}",
+        )
+        return
+
+    anchors_cache: dict[Path, set[str]] = {}
+
+    def _anchors_for(path: Path) -> set[str]:
+        if path not in anchors_cache:
+            anchors_cache[path] = _extract_markdown_anchors(path.read_text(encoding="utf-8"))
+        return anchors_cache[path]
+
+    resolved_root = runbooks_root.resolve()
+
+    for item in alerts:
+        alert_name = item["alert"] or "<unnamed>"
+        annotations: dict[str, str] = item["annotations"]
+        runbook_url = annotations.get("runbook_url", "").strip()
+        runbook_id = annotations.get("runbook_id", "").strip()
+
+        if not runbook_url and not runbook_id:
+            _add_error(
+                errors,
+                SLO_ALERT_RUNBOOK_MISSING,
+                f"alerts.{alert_name}.annotations",
+                f"Alerta SLO {alert_name!r} sem anotação obrigatória `runbook_url` ou `runbook_id`",
+            )
+            continue
+
+        if runbook_url:
+            target_path, anchor, invalid_reason = _resolve_runbook_target(
+                runbook_url, runbooks_root
+            )
+            if invalid_reason is not None or target_path is None:
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    invalid_reason or f"Destino de runbook inválido para {alert_name!r}",
+                )
+                continue
+            if not target_path.is_file():
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_NOT_FOUND,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    f"Runbook não encontrado para alerta {alert_name!r}: {runbook_url!r}",
+                )
+                continue
+            if anchor is not None and anchor.lower() not in _anchors_for(target_path):
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_ANCHOR_MISSING,
+                    f"alerts.{alert_name}.annotations.runbook_url",
+                    f"Âncora #{anchor} não encontrada em {target_path.name} para alerta {alert_name!r}",
+                )
+            continue
+
+        # Validação quando apenas `runbook_id` é declarado.
+        if "#" in runbook_id:
+            file_part, anchor_part = runbook_id.split("#", 1)
+            file_candidate = file_part.strip()
+            if file_candidate and not file_candidate.endswith(".md"):
+                file_candidate = f"{file_candidate}.md"
+            target_path, anchor, invalid_reason = _resolve_runbook_target(
+                f"{file_candidate}#{anchor_part.strip()}", runbooks_root
+            )
+            if invalid_reason is not None or target_path is None:
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    invalid_reason or f"runbook_id inválido para {alert_name!r}: {runbook_id!r}",
+                )
+                continue
+            if not target_path.is_file():
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_NOT_FOUND,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    f"Runbook não encontrado para runbook_id={runbook_id!r} (alerta {alert_name!r})",
+                )
+                continue
+            if anchor is not None and anchor.lower() not in _anchors_for(target_path):
+                _add_error(
+                    errors,
+                    SLO_ALERT_RUNBOOK_ANCHOR_MISSING,
+                    f"alerts.{alert_name}.annotations.runbook_id",
+                    f"Âncora #{anchor} não encontrada em {target_path.name} para alerta {alert_name!r}",
+                )
+            continue
+
+        if any(part in ("..", "") for part in Path(runbook_id).parts) or runbook_id.startswith("/"):
+            _add_error(
+                errors,
+                SLO_ALERT_RUNBOOK_INVALID_TARGET,
+                f"alerts.{alert_name}.annotations.runbook_id",
+                f"runbook_id inválido para {alert_name!r}: {runbook_id!r}",
+            )
+            continue
+
+        direct_md = (
+            resolved_root / (runbook_id if runbook_id.endswith(".md") else f"{runbook_id}.md")
+        ).resolve()
+        if direct_md.is_relative_to(resolved_root) and direct_md.is_file():
+            continue
+
+        expected_slug = _slugify_markdown_heading(runbook_id)
+        md_files = sorted(resolved_root.rglob("*.md"))
+        if any(expected_slug in _anchors_for(md_file) for md_file in md_files):
+            continue
+
+        _add_error(
+            errors,
+            SLO_ALERT_RUNBOOK_NOT_FOUND,
+            f"alerts.{alert_name}.annotations.runbook_id",
+            f"Nenhum runbook ou âncora correspondente encontrado para runbook_id={runbook_id!r} (alerta {alert_name!r})",
+        )
 
 
 def evaluate_release_train(
@@ -1849,6 +2943,10 @@ def evaluate_release_train(
     ledger_dir: Path | None = None,
     tier: str | None = None,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    human_parity_floor: ReleaseHumanParityFloor | dict[str, Any] | None = None,
+    require_human_parity_floor: bool = False,
+    slo_rules_path: Path | None = None,
+    runbooks_root: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate required release-train gates offline; fail closed on any missing/invalid gate.
 
@@ -1865,6 +2963,12 @@ def evaluate_release_train(
     valid_by_gate = scan["valid_by_gate"]
     invalid_bundles = scan["invalid_bundles"]
 
+    parity_eval = (
+        evaluate_human_parity_floor(human_parity_floor)
+        if (human_parity_floor is not None or require_human_parity_floor)
+        else None
+    )
+
     if tier == "technical_preview":
         active_gates = TECHNICAL_PREVIEW_GATES
     elif tier == "commercial_ga":
@@ -1872,9 +2976,39 @@ def evaluate_release_train(
     else:
         active_gates = REQUIRED_RELEASE_GATES
 
-    active_eval = _evaluate_gate_set(active_gates, valid_by_gate, invalid_bundles)
-    tp_eval = _evaluate_gate_set(TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles)
-    ga_eval = _evaluate_gate_set(COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles)
+    active_eval = _evaluate_gate_set(
+        active_gates, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
+    tp_eval = _evaluate_gate_set(
+        TECHNICAL_PREVIEW_GATES, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
+    ga_eval = _evaluate_gate_set(
+        COMMERCIAL_GA_GATES, valid_by_gate, invalid_bundles, parity_eval=parity_eval
+    )
+
+    resolved_slo_rules = (
+        slo_rules_path if slo_rules_path is not None else (root / DEFAULT_SLO_RULES_REL)
+    )
+    resolved_runbooks_root = (
+        runbooks_root if runbooks_root is not None else (root / DEFAULT_RUNBOOKS_REL)
+    )
+    should_check_parity = (
+        slo_rules_path is not None
+        or runbooks_root is not None
+        or resolved_slo_rules.exists()
+        or root.resolve() == DEFAULT_ROOT.resolve()
+    )
+    parity_errors: list[dict[str, Any]] = []
+    if should_check_parity:
+        validate_alert_runbook_parity(resolved_slo_rules, resolved_runbooks_root, parity_errors)
+
+    parity_error_codes = list(dict.fromkeys(err["code"] for err in parity_errors))
+    if parity_errors:
+        for eval_block in (active_eval, tp_eval, ga_eval):
+            eval_block["eligible"] = False
+            for code in parity_error_codes:
+                if code not in eval_block["error_codes"]:
+                    eval_block["error_codes"].append(code)
 
     return {
         "schema": EVALUATION_SCHEMA,
@@ -1886,9 +3020,18 @@ def evaluate_release_train(
         "eligible_for_release": active_eval["eligible"],
         "gates": active_eval["gates"],
         "missing_gates": active_eval["missing_gates"],
+        "human_parity_floor": parity_eval,
         "tiers": {
             "technical_preview": tp_eval,
             "commercial_ga": ga_eval,
+        },
+        "alert_runbook_parity": {
+            "checked": should_check_parity,
+            "ok": len(parity_errors) == 0,
+            "slo_rules_path": str(resolved_slo_rules),
+            "runbooks_root": str(resolved_runbooks_root),
+            "error_codes": parity_error_codes,
+            "errors": parity_errors,
         },
         "staging_rehearsals": [
             item["relative_path"] for item in valid_by_gate.get("onprem_staging_rehearsal", [])
@@ -1912,6 +3055,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Evaluate required release-train evidence bundles (optionally scoped by --tier).",
     )
     parser.add_argument(
+        "--check-alert-runbook-parity",
+        action="store_true",
+        help="Validate alert-to-runbook parity between ops/prometheus/slo-rules.yml and ops/runbooks.",
+    )
+    parser.add_argument(
         "--tier",
         choices=("technical_preview", "commercial_ga"),
         default=None,
@@ -1919,6 +3067,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root path.")
     parser.add_argument("--ledger-dir", type=Path, help="Override evidence ledger directory.")
+    parser.add_argument("--slo-rules", type=Path, help="Override Prometheus SLO rules YAML path.")
+    parser.add_argument("--runbooks-root", type=Path, help="Override versioned runbooks root dir.")
     parser.add_argument("--tag", default="untagged", help="Candidate release tag being evaluated.")
     parser.add_argument(
         "--report-out", type=Path, help="Optional path to write JSON evaluation report."
@@ -1927,6 +3077,11 @@ def main(argv: list[str] | None = None) -> int:
         "--trusted-pubkeys",
         type=Path,
         help="Optional JSON file mapping Ed25519 public_key_id to 64-char hex public key.",
+    )
+    parser.add_argument(
+        "--human-parity-floor",
+        type=Path,
+        help="Optional JSON file containing ReleaseHumanParityFloor metrics.",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     args = parser.parse_args(argv)
@@ -1939,21 +3094,47 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         trusted_pubkeys = loaded_keys
 
+    human_parity_floor: dict[str, Any] | None = None
+    if args.human_parity_floor:
+        loaded_floor = json.loads(args.human_parity_floor.read_text(encoding="utf-8"))
+        if not isinstance(loaded_floor, dict):
+            parser.error("--human-parity-floor must point to a JSON object")
+            return 2
+        human_parity_floor = loaded_floor
+
+    resolved_root = args.root.resolve()
+    resolved_slo_rules = args.slo_rules.resolve() if args.slo_rules else None
+    resolved_runbooks_root = args.runbooks_root.resolve() if args.runbooks_root else None
+
     if args.bundle:
         result = verify_evidence_file(args.bundle.resolve(), trusted_pubkeys=trusted_pubkeys)
         ok = bool(result["ok"])
     elif args.evaluate_release_train:
         result = evaluate_release_train(
-            args.root.resolve(),
+            resolved_root,
             release_tag=args.tag,
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
             tier=args.tier,
             trusted_pubkeys=trusted_pubkeys,
+            human_parity_floor=human_parity_floor,
+            slo_rules_path=resolved_slo_rules,
+            runbooks_root=resolved_runbooks_root,
         )
         ok = bool(result["eligible_for_release"])
     else:
-        parser.error("Specify either --bundle <path> or --evaluate-release-train")
-        return 2
+        slo_path = resolved_slo_rules or (resolved_root / DEFAULT_SLO_RULES_REL)
+        runbooks_dir = resolved_runbooks_root or (resolved_root / DEFAULT_RUNBOOKS_REL)
+        parity_errors: list[dict[str, Any]] = []
+        validate_alert_runbook_parity(slo_path, runbooks_dir, parity_errors)
+        parity_error_codes = list(dict.fromkeys(err["code"] for err in parity_errors))
+        ok = len(parity_errors) == 0
+        result = {
+            "ok": ok,
+            "slo_rules_path": str(slo_path),
+            "runbooks_root": str(runbooks_dir),
+            "error_codes": parity_error_codes,
+            "errors": parity_errors,
+        }
 
     serialized = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.report_out:

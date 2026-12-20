@@ -1,15 +1,40 @@
 use arkhe_wormgraph::akg_mmr::{
     verify_consistency_proof, verify_consistency_proof_checked, verify_inclusion_proof,
-    verify_inclusion_proof_checked, MmrWormGraph, RetractionError, RetractionEvent,
+    verify_inclusion_proof_checked, Digest32, MmrWormGraph, RetractionError, RetractionEvent,
+    WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError,
 };
+
+fn test_workload(tag: &str) -> WorkloadIdentity {
+    WorkloadIdentity::new(
+        format!("spiffe://arkhe.local/ns/mmr/sa/{tag}"),
+        Digest32::blake3(b"TEST:MMR:RETRACTION:BIN", tag.as_bytes()),
+        Some(Digest32::blake3(
+            b"TEST:MMR:RETRACTION:MODEL",
+            tag.as_bytes(),
+        )),
+        WorkloadAttestationKind::Tee,
+        Digest32::blake3(b"TEST:MMR:RETRACTION:QUOTE", tag.as_bytes()),
+    )
+    .expect("workload identity válida")
+}
 
 #[test]
 fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     let mut wg = MmrWormGraph::new();
 
-    let h0 = wg.append(b"evidencia-inicial-0".to_vec(), 1_000);
-    let h1 = wg.append(b"evidencia-alvo-1".to_vec(), 2_000);
-    let h2 = wg.append(b"evidencia-intermediaria-2".to_vec(), 3_000);
+    let h0 = wg
+        .append(test_workload("w0"), b"evidencia-inicial-0".to_vec(), 1_000)
+        .expect("append 0");
+    let h1 = wg
+        .append(test_workload("w1"), b"evidencia-alvo-1".to_vec(), 2_000)
+        .expect("append 1");
+    let h2 = wg
+        .append(
+            test_workload("w2"),
+            b"evidencia-intermediaria-2".to_vec(),
+            3_000,
+        )
+        .expect("append 2");
 
     let root_before = wg.root();
     let size_before = wg.len();
@@ -26,6 +51,7 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     // Mutação retroativa da folha 1 deve ser rejeitada pelas provas criptográficas AKG-MMR-v2.
     let forged_leaf_1 = MmrWormGraph::compute_hash(
         original_node_1.parent_hash,
+        &original_node_1.workload_identity,
         b"evidencia-alvo-1-mutada-retroativamente",
         original_node_1.timestamp,
     );
@@ -40,20 +66,38 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
 
     // Entradas inválidas ou retroativas em append_retraction devem falhar em modo fail-closed
     // sem alterar folhas históricas, tamanho ou raiz MMR.
+    let invalid_workload = WorkloadIdentity {
+        workload_id: String::new(),
+        binary_digest: Digest32::blake3(b"TEST:MMR:RETRACTION:BIN", b"invalid"),
+        model_digest: None,
+        attestation_kind: WorkloadAttestationKind::Tee,
+        attestation_quote_digest: Digest32::blake3(b"TEST:MMR:RETRACTION:QUOTE", b"invalid"),
+    };
     assert_eq!(
-        wg.append_retraction([0u8; 32], "hash zerado", 4_000),
+        wg.append_retraction(invalid_workload, h1, "workload invalida", 4_000),
+        Err(RetractionError::InvalidWorkloadIdentity(
+            WorkloadIdentityError::EmptyWorkloadId
+        ))
+    );
+    assert_eq!(
+        wg.append_retraction(test_workload("retract"), [0u8; 32], "hash zerado", 4_000),
         Err(RetractionError::ZeroTargetHash)
     );
     assert_eq!(
-        wg.append_retraction([0xEE; 32], "alvo inexistente", 4_000),
+        wg.append_retraction(
+            test_workload("retract"),
+            [0xEE; 32],
+            "alvo inexistente",
+            4_000
+        ),
         Err(RetractionError::TargetNotFound([0xEE; 32]))
     );
     assert_eq!(
-        wg.append_retraction(h1, "   ", 4_000),
+        wg.append_retraction(test_workload("retract"), h1, "   ", 4_000),
         Err(RetractionError::EmptyReason)
     );
     assert_eq!(
-        wg.append_retraction(h1, "timestamp retroativo", 1_999),
+        wg.append_retraction(test_workload("retract"), h1, "timestamp retroativo", 1_999),
         Err(RetractionError::RetroactiveTimestamp {
             target_timestamp: 2_000,
             retraction_timestamp: 1_999,
@@ -67,7 +111,7 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     // Anexa RetractionEvent estritamente append-only encadeado ao topo atual (`h2`).
     let reason = "retratacao auditavel: substitui evidencia-alvo-1 sem mutacao retroativa";
     let retraction: RetractionEvent = wg
-        .append_retraction(h1, reason, 4_000)
+        .append_retraction(test_workload("retract"), h1, reason, 4_000)
         .expect("append_retraction válido deve encadear RetractionEvent");
 
     assert_eq!(retraction.target_record_hash, h1);
@@ -141,7 +185,13 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     ));
 
     // Evento subsequente encadeia após o RetractionEvent preservando consistência M-para-N (3 -> 5 e 4 -> 5).
-    let h4 = wg.append(b"evidencia-pos-retratacao-4".to_vec(), 5_000);
+    let h4 = wg
+        .append(
+            test_workload("w4"),
+            b"evidencia-pos-retratacao-4".to_vec(),
+            5_000,
+        )
+        .expect("append 4");
     assert_eq!(wg.nodes()[4].parent_hash, Some(retraction.record_hash));
     assert_eq!(wg.nodes()[4].record_hash, h4);
     assert!(wg.verify_chain().is_ok());
