@@ -71,9 +71,7 @@ COMPUTE_GATE_HOLD: str = "HOLD"
 LOCAL_PROMOTABLE_EPISTEMIC_LABELS: frozenset[str] = frozenset({EPISTEMIC_LABEL_DERIVED})
 REASON_UNVERIFIED_CONFIRMED_SELF_REPORT: str = "unverified_confirmed_self_report"
 
-_PROMOTABLE_EPISTEMIC_LABELS: frozenset[str] = frozenset(
-    {EPISTEMIC_LABEL_DERIVED, EPISTEMIC_LABEL_CONFIRMED}
-)
+_LOCAL_PROMOTABLE_EPISTEMIC_LABELS: frozenset[str] = LOCAL_PROMOTABLE_EPISTEMIC_LABELS
 _REQUIRED_TELEMETRY_COST_FIELDS: tuple[str, ...] = (
     "prompt_tokens",
     "completion_tokens",
@@ -191,9 +189,22 @@ class EpisodeComputeLedger:
         manifest_digest = _require_hex64(self.manifest_digest, "manifest_digest")
 
         if (
+            isinstance(self.epistemic_label, str)
+            and self.epistemic_label.strip().upper() == EPISTEMIC_LABEL_CONFIRMED
+        ):
+            raise ComputeLedgerAuditError(
+                "Rótulo epistêmico 'CONFIRMADO' não pode ser auto-reportado em "
+                "EpisodeComputeLedger; reservado exclusivamente a recibos verificados por "
+                "replicação independente (verify_agi_def_01_receipt / AGIValidationGate).",
+                reason=REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
+                epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                gate_status=COMPUTE_GATE_HOLD,
+            )
+
+        if (
             not isinstance(self.promotable, bool)
             or not self.promotable
-            or self.epistemic_label not in _PROMOTABLE_EPISTEMIC_LABELS
+            or self.epistemic_label not in _LOCAL_PROMOTABLE_EPISTEMIC_LABELS
             or self.gate_status != COMPUTE_GATE_READY
         ):
             raise ComputeLedgerAuditError(
@@ -355,12 +366,44 @@ class EvaluatorInstrument:
                     "seed informada diverge do EpisodeComputeLedger retornado pelo runner.",
                     reason="seed_mismatch",
                 )
+            if (
+                isinstance(raw_telemetry.epistemic_label, str)
+                and raw_telemetry.epistemic_label.strip().upper() == EPISTEMIC_LABEL_CONFIRMED
+            ):
+                raise ComputeLedgerAuditError(
+                    "Runner não pode auto-declarar rótulo epistêmico 'CONFIRMADO' sem "
+                    "verificação por replicação independente.",
+                    reason=REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
+                    epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                    gate_status=COMPUTE_GATE_HOLD,
+                )
             return raw_telemetry
 
         if not isinstance(raw_telemetry, Mapping):
             raise ComputeLedgerAuditError(
                 f"Telemetria de custo computacional inválida: esperado EpisodeComputeLedger ou Mapping, recebido {type(raw_telemetry).__name__}.",
                 reason="invalid_compute_telemetry_type",
+            )
+
+        raw_epistemic_label = raw_telemetry.get("epistemic_label")
+        if (
+            isinstance(raw_epistemic_label, str)
+            and raw_epistemic_label.strip().upper() == EPISTEMIC_LABEL_CONFIRMED
+        ):
+            raise ComputeLedgerAuditError(
+                "Runner não pode auto-declarar rótulo epistêmico 'CONFIRMADO' em raw_telemetry; "
+                "o rótulo máximo local é 'DERIVADO'.",
+                reason=REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
+                epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                gate_status=COMPUTE_GATE_HOLD,
+            )
+        if "gate_status" in raw_telemetry or "promotable" in raw_telemetry:
+            raise ComputeLedgerAuditError(
+                "Runner não pode sobrescrever diretamente 'gate_status' ou 'promotable' em "
+                "raw_telemetry.",
+                reason=REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
+                epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+                gate_status=COMPUTE_GATE_HOLD,
             )
 
         raw_episode_id = raw_telemetry.get("episode_id") if "episode_id" in raw_telemetry else None
@@ -402,6 +445,12 @@ class EvaluatorInstrument:
         else:
             resolved_manifest_digest = manifest.artifact_digest()
 
+        resolved_epistemic_label = (
+            raw_telemetry["epistemic_label"]
+            if "epistemic_label" in raw_telemetry
+            else EPISTEMIC_LABEL_DERIVED
+        )
+
         return EpisodeComputeLedger(
             episode_id=resolved_episode_id,
             seed=resolved_seed,
@@ -410,9 +459,9 @@ class EvaluatorInstrument:
             inference_ms=raw_telemetry["inference_ms"],
             estimated_flops=raw_telemetry["estimated_flops"],
             manifest_digest=resolved_manifest_digest,
-            epistemic_label=raw_telemetry.get("epistemic_label", EPISTEMIC_LABEL_DERIVED),
-            gate_status=raw_telemetry.get("gate_status", COMPUTE_GATE_READY),
-            promotable=raw_telemetry.get("promotable", True),
+            epistemic_label=resolved_epistemic_label,
+            gate_status=COMPUTE_GATE_READY,
+            promotable=True,
         )
 
     def assess_episode_promotion(
