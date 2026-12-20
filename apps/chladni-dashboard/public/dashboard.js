@@ -1338,13 +1338,34 @@ function updateStatus(msg) {
   const topicCount = msg.topics.length;
   document.getElementById('topicCount').textContent = topicCount;
   const topicsList = document.getElementById('topicsList');
-  topicsList.innerHTML = msg.topics.map(t => `
-    <div class="topic-item">
-      <span class="name">${escapeHtml(t.topic)}</span>
-      <span class="count">${t.subscribers || 0} subs | ${t.signalCount || 0} sigs</span>
-      ${t.lastSignal ? `<span class="last-value">${escapeHtml(t.lastSignal.metric)}=${typeof t.lastSignal.value === 'number' ? t.lastSignal.value.toFixed(3) : escapeHtml(t.lastSignal.value)}</span>` : ''}
-    </div>
-  `).join('');
+  const topicNodes = msg.topics.map((topic) => {
+    const item = document.createElement('div');
+    item.className = 'topic-item';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'name';
+    nameEl.textContent = topic.topic == null ? '' : String(topic.topic);
+    item.appendChild(nameEl);
+
+    const countEl = document.createElement('span');
+    countEl.className = 'count';
+    countEl.textContent = `${topic.subscribers || 0} subs | ${topic.signalCount || 0} sigs`;
+    item.appendChild(countEl);
+
+    if (topic.lastSignal) {
+      const lastValueEl = document.createElement('span');
+      lastValueEl.className = 'last-value';
+      const metric = topic.lastSignal.metric == null ? '' : String(topic.lastSignal.metric);
+      const formattedValue = typeof topic.lastSignal.value === 'number'
+        ? topic.lastSignal.value.toFixed(3)
+        : (topic.lastSignal.value == null ? '' : String(topic.lastSignal.value));
+      lastValueEl.textContent = `${metric}=${formattedValue}`;
+      item.appendChild(lastValueEl);
+    }
+
+    return item;
+  });
+  topicsList.replaceChildren(...topicNodes);
   for(const topic of msg.topics){if(topic.lastSignal && !replayedTopics.has(topic.topic)){replayedTopics.add(topic.topic);if(replayedTopics.size>100)replayedTopics.delete(replayedTopics.values().next().value);updateSignal(topic.lastSignal);}}
   const chainBlocks = msg.topics.reduce((s, t) => s + (t.signalCount || 0), 0);
   const chainBlocksEl = document.getElementById('chainBlocks');

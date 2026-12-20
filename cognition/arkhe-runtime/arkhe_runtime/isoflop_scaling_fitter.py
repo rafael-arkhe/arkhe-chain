@@ -33,6 +33,7 @@ from arkhe_runtime.experiment_contract import (
 )
 
 ISOFLOP_SCALING_FITTER_VERSION = "arkhe.f4.isoflop-scaling-fitter.v1"
+ISOFLOP_EMPIRICAL_REPORT_VERSION = "arkhe.f4.isoflop-empirical-report.v1"
 
 REQUIRED_ISOFLOP_LADDER_SCALES_M: tuple[int, ...] = (50, 200, 500)
 TARGET_RUN_LADDER_GATE_MIN_PARAMS: int = 1_000_000_000
@@ -40,6 +41,7 @@ FLOPS_PER_PARAM_TOKEN: float = 6.0
 DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE: float = 0.05
 DEFAULT_ISOFLOP_CONFIDENCE_LEVEL: float = 0.95
 DEFAULT_INFERENCE_OVERTRAIN_MULTIPLIER: float = 5.0
+DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT: float = 2.0
 MIN_POINTS_PER_ISOFLOP_RUNG: int = 3
 _MIN_QUADRATIC_CURVATURE: float = 1e-12
 _MIN_LOSS_HALF_WIDTH: float = 0.01
@@ -165,6 +167,294 @@ def _format_scale_label(target_params: int, regime: AllocationRegime) -> str:
         millions = target_params / 1_000_000.0
         scale_str = f"{int(millions)}M" if millions.is_integer() else f"{millions:.2f}M"
     return f"{scale_str}:{regime.value}"
+
+
+def compute_isoflop_prediction_error_pct(predicted_loss: float, actual_loss: float) -> float:
+    """Calcula `|loss_actual - loss_predicted| / loss_predicted * 100` de forma determinística."""
+    pred = _require_finite_float(predicted_loss, "predicted_loss", strictly_positive=True)
+    actual = _require_finite_float(actual_loss, "actual_loss", strictly_positive=True)
+    return round(abs(actual - pred) / pred * 100.0, 6)
+
+
+def validate_required_ladder_scales_m(
+    present_scales_m: Sequence[int] | set[int] | frozenset[int],
+    *,
+    required_scales_m: Sequence[int] = REQUIRED_ISOFLOP_LADDER_SCALES_M,
+) -> tuple[int, ...]:
+    """Valida a cobertura obrigatória dos degraus IsoFLOP (50M -> 200M -> 500M) em fonte única."""
+    normalized = {_require_positive_int(scale, "rung_scale_m") for scale in present_scales_m}
+    missing = [scale for scale in required_scales_m if scale not in normalized]
+    if missing:
+        missing_str = ", ".join(f"{s}M" for s in missing)
+        raise IsoFlopScalingError(
+            "Gate F4 bloqueado: escada IsoFLOP obrigatória 50M -> 200M -> 500M incompleta "
+            f"(degraus ausentes: {missing_str}).",
+            reason="missing_required_isoflop_ladder_rungs",
+            invariant="F0-I03",
+        )
+    return tuple(sorted(normalized))
+
+
+def fit_log_log_loss_curve(
+    flop_budgets: Sequence[float],
+    validation_losses: Sequence[float],
+    *,
+    target_flop_budget: float,
+) -> tuple[float, float, float, float]:
+    """Ajusta `log(loss) = intercept + slope * log(C)` e extrapola para `target_flop_budget`."""
+    if len(flop_budgets) != len(validation_losses):
+        raise IsoFlopScalingError(
+            "flop_budgets e validation_losses devem ter o mesmo comprimento.",
+            reason="mismatched_isoflop_curve_lengths",
+            invariant="F0-I03",
+        )
+    clean_cs = [
+        _require_finite_float(c, "flop_budget", strictly_positive=True) for c in flop_budgets
+    ]
+    clean_ls = [
+        _require_finite_float(loss, "validation_loss", strictly_positive=True)
+        for loss in validation_losses
+    ]
+    target_c = _require_finite_float(
+        target_flop_budget, "target_flop_budget", strictly_positive=True
+    )
+    intercept, slope, _resid_std = _fit_log_log_ols(clean_cs, clean_ls)
+
+    lx = [math.log(c) for c in clean_cs]
+    ly = [math.log(loss) for loss in clean_ls]
+    y_bar = sum(ly) / float(len(ly))
+    sst = sum((y - y_bar) ** 2 for y in ly)
+    sse = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(lx, ly, strict=True))
+    r_squared = 1.0 - (sse / sst) if sst > 0.0 else 1.0
+    r_squared = min(1.0, max(0.0, r_squared))
+
+    extrapolated_log_loss = intercept + slope * math.log(target_c)
+    if not math.isfinite(extrapolated_log_loss) or extrapolated_log_loss > 700.0:
+        raise IsoFlopScalingError(
+            "Extrapolação IsoFLOP produziu perda não finita ou instável.",
+            reason="non_finite_isoflop_extrapolation",
+            invariant="F0-I08",
+        )
+    extrapolated_loss = math.exp(extrapolated_log_loss)
+    if not math.isfinite(extrapolated_loss) or extrapolated_loss <= 0.0:
+        raise IsoFlopScalingError(
+            "Extrapolação IsoFLOP produziu perda inválida.",
+            reason="invalid_isoflop_extrapolation",
+            invariant="F0-I08",
+        )
+    return (
+        round(intercept, 6),
+        round(slope, 6),
+        round(r_squared, 6),
+        round(extrapolated_loss, 6),
+    )
+
+
+@dataclass(frozen=True)
+class IsoFlopEmpiricalRunReport:
+    """Protocolo/contrato imutável de medição empírica de erro de extrapolação IsoFLOP F4."""
+
+    predicted_loss: float
+    actual_loss: float
+    prediction_error_pct: float
+    forecast_id: str
+    evidence_digest: str
+    max_allowed_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT
+    target_params: int | None = None
+    target_tokens: int | None = None
+    target_compute_flops: float | None = None
+    ladder_scales: tuple[int, ...] = ()
+    seed: int | None = None
+    schema_version: str = ISOFLOP_EMPIRICAL_REPORT_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem o campo `evidence_digest`."""
+        pred = _require_finite_float(self.predicted_loss, "predicted_loss", strictly_positive=True)
+        actual = _require_finite_float(self.actual_loss, "actual_loss", strictly_positive=True)
+        err_pct = _require_finite_float(
+            self.prediction_error_pct, "prediction_error_pct", min_value=0.0
+        )
+        max_err = _require_finite_float(
+            self.max_allowed_error_pct, "max_allowed_error_pct", strictly_positive=True
+        )
+        clean_fc_id = _require_non_empty_str(self.forecast_id, "forecast_id")
+        clean_schema = _require_non_empty_str(self.schema_version, "schema_version")
+        target_params = (
+            _require_positive_int(self.target_params, "target_params")
+            if self.target_params is not None
+            else None
+        )
+        target_tokens = (
+            _require_positive_int(self.target_tokens, "target_tokens")
+            if self.target_tokens is not None
+            else None
+        )
+        target_flops = (
+            _require_finite_float(
+                self.target_compute_flops, "target_compute_flops", strictly_positive=True
+            )
+            if self.target_compute_flops is not None
+            else None
+        )
+        scales = tuple(_require_positive_int(s, "ladder_scale") for s in self.ladder_scales)
+        seed_val = _require_non_neg_int(self.seed, "seed") if self.seed is not None else None
+        return {
+            "actual_loss": round(actual, 6),
+            "forecast_id": clean_fc_id,
+            "ladder_scales": list(scales),
+            "max_allowed_error_pct": round(max_err, 6),
+            "predicted_loss": round(pred, 6),
+            "prediction_error_pct": round(err_pct, 6),
+            "schema_version": clean_schema,
+            "seed": seed_val,
+            "target_compute_flops": (f"{target_flops:.12e}" if target_flops is not None else None),
+            "target_params": target_params,
+            "target_tokens": target_tokens,
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico deste relatório empírico IsoFLOP."""
+        return sha256_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_measurement(
+        cls,
+        *,
+        predicted_loss: float,
+        actual_loss: float,
+        forecast_id: str,
+        max_allowed_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+        target_params: int | None = None,
+        target_tokens: int | None = None,
+        target_compute_flops: float | None = None,
+        ladder_scales: Sequence[int] = (),
+        seed: int | None = None,
+    ) -> IsoFlopEmpiricalRunReport:
+        """Constrói relatório empírico assinado por digest SHA-256 canônico."""
+        pred = round(
+            _require_finite_float(predicted_loss, "predicted_loss", strictly_positive=True), 6
+        )
+        actual = round(_require_finite_float(actual_loss, "actual_loss", strictly_positive=True), 6)
+        err_pct = compute_isoflop_prediction_error_pct(pred, actual)
+        provisional = cls(
+            predicted_loss=pred,
+            actual_loss=actual,
+            prediction_error_pct=err_pct,
+            forecast_id=_require_non_empty_str(forecast_id, "forecast_id"),
+            evidence_digest="",
+            max_allowed_error_pct=round(
+                _require_finite_float(
+                    max_allowed_error_pct, "max_allowed_error_pct", strictly_positive=True
+                ),
+                6,
+            ),
+            target_params=target_params,
+            target_tokens=target_tokens,
+            target_compute_flops=target_compute_flops,
+            ladder_scales=tuple(int(s) for s in ladder_scales),
+            seed=seed,
+        )
+        return cls(
+            predicted_loss=provisional.predicted_loss,
+            actual_loss=provisional.actual_loss,
+            prediction_error_pct=provisional.prediction_error_pct,
+            forecast_id=provisional.forecast_id,
+            evidence_digest=provisional.canonical_digest(),
+            max_allowed_error_pct=provisional.max_allowed_error_pct,
+            target_params=provisional.target_params,
+            target_tokens=provisional.target_tokens,
+            target_compute_flops=provisional.target_compute_flops,
+            ladder_scales=provisional.ladder_scales,
+            seed=provisional.seed,
+            schema_version=provisional.schema_version,
+        )
+
+
+def verify_isoflop_empirical_report(
+    report: IsoFlopEmpiricalRunReport,
+    *,
+    forecast: IsoFlopScalingForecast | None = None,
+    max_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+) -> None:
+    """Verifica integridade, acoplamento ao forecast e limiar de erro empírico IsoFLOP."""
+    if not isinstance(report, IsoFlopEmpiricalRunReport):
+        raise IsoFlopScalingError(
+            "Relatório empírico IsoFLOP deve ser instância válida de IsoFlopEmpiricalRunReport.",
+            reason="invalid_isoflop_empirical_report",
+            invariant="F0-I08",
+        )
+    threshold = _require_finite_float(
+        max_prediction_error_pct, "max_prediction_error_pct", strictly_positive=True
+    )
+    canonical = report.to_canonical_dict()
+    digest = (
+        report.evidence_digest.strip().lower() if isinstance(report.evidence_digest, str) else ""
+    )
+    if len(digest) != 64 or digest == "0" * 64:
+        raise IsoFlopScalingError(
+            "evidence_digest do relatório empírico IsoFLOP ausente ou inválido.",
+            reason="invalid_isoflop_empirical_report_digest",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(digest)
+    except ValueError as exc:
+        raise IsoFlopScalingError(
+            "evidence_digest do relatório empírico IsoFLOP não é hexadecimal válido.",
+            reason="invalid_isoflop_empirical_report_digest",
+            invariant="F0-I03",
+        ) from exc
+
+    expected_digest = sha256_canonical(canonical)
+    if digest != expected_digest:
+        raise IsoFlopScalingError(
+            "evidence_digest do relatório empírico IsoFLOP diverge do conteúdo canônico.",
+            reason="isoflop_empirical_report_digest_mismatch",
+            invariant="F0-I03",
+        )
+
+    expected_err = compute_isoflop_prediction_error_pct(report.predicted_loss, report.actual_loss)
+    if abs(float(report.prediction_error_pct) - expected_err) > 1e-3:
+        raise IsoFlopScalingError(
+            f"prediction_error_pct ({report.prediction_error_pct:.6f}%) diverge do cálculo "
+            f"determinístico ({expected_err:.6f}%).",
+            reason="isoflop_prediction_error_mismatch",
+            invariant="F0-I10",
+        )
+
+    if forecast is not None:
+        if not isinstance(forecast, IsoFlopScalingForecast):
+            raise IsoFlopScalingError(
+                "forecast deve ser instância válida de IsoFlopScalingForecast.",
+                reason="invalid_isoflop_forecast_type",
+                invariant="F0-I08",
+            )
+        if report.forecast_id.strip() != forecast.forecast_record.forecast_id:
+            raise IsoFlopScalingError(
+                f"forecast_id do relatório empírico ({report.forecast_id!r}) diverge do "
+                f"IsoFlopScalingForecast ({forecast.forecast_record.forecast_id!r}).",
+                reason="isoflop_empirical_forecast_id_mismatch",
+                invariant="F0-I08",
+            )
+        if not math.isclose(
+            float(report.predicted_loss),
+            float(forecast.target_allocation.predicted_validation_loss),
+            rel_tol=1e-4,
+            abs_tol=1e-4,
+        ):
+            raise IsoFlopScalingError(
+                "predicted_loss do relatório empírico diverge de target_allocation.predicted_validation_loss.",
+                reason="isoflop_empirical_predicted_loss_mismatch",
+                invariant="F0-I08",
+            )
+
+    if float(report.prediction_error_pct) > threshold:
+        raise IsoFlopScalingError(
+            f"Erro empírico de extrapolação IsoFLOP ({report.prediction_error_pct:.4f}%) excede "
+            f"o limiar pré-registrado ({threshold:.4f}%).",
+            reason="isoflop_prediction_error_exceeded",
+            invariant="F0-I08",
+        )
 
 
 def _solve_3x3(matrix: list[list[float]], rhs: list[float]) -> tuple[float, float, float]:
@@ -1071,10 +1361,12 @@ def evaluate_isoflop_f4_gate(
     *,
     manifest: ExperimentManifest,
     target: IsoFlopTargetSpec,
-    ladder_rungs: Sequence[IsoFlopRungSpec],
+    ladder_rungs: Sequence[IsoFlopRungSpec] | None,
     frozen_forecast: IsoFlopScalingForecast | None,
     target_run_started_at: int,
     compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+    empirical_report: IsoFlopEmpiricalRunReport | None = None,
+    max_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
 ) -> IsoFlopGateDecision:
     """Executa o Gate F4 fail-closed exigindo escada `50M -> 200M -> 500M` e forecast congelado."""
     if not isinstance(manifest, ExperimentManifest):
@@ -1103,11 +1395,13 @@ def evaluate_isoflop_f4_gate(
     started_ts = _require_non_neg_int(target_run_started_at, "target_run_started_at")
 
     require_ladder = target_params >= TARGET_RUN_LADDER_GATE_MIN_PARAMS
-    ladder_scales_m, _optima = _validate_and_fit_ladder(
-        ladder_rungs,
-        require_mandatory_ladder=require_ladder,
-        compute_consistency_tolerance=compute_consistency_tolerance,
-    )
+    validated_ladder_scales_m: tuple[int, ...] | None = None
+    if ladder_rungs is not None:
+        validated_ladder_scales_m, _optima = _validate_and_fit_ladder(
+            ladder_rungs,
+            require_mandatory_ladder=require_ladder,
+            compute_consistency_tolerance=compute_consistency_tolerance,
+        )
 
     if frozen_forecast is None:
         raise IsoFlopScalingError(
@@ -1131,25 +1425,24 @@ def evaluate_isoflop_f4_gate(
     )
 
     if require_ladder:
-        missing_in_forecast = [
-            scale
-            for scale in REQUIRED_ISOFLOP_LADDER_SCALES_M
-            if scale not in frozen_forecast.ladder_scales_m
-        ]
-        if missing_in_forecast:
-            raise IsoFlopScalingError(
-                "Gate F4 bloqueado: forecast congelado não cobre a escada 50M -> 200M -> 500M.",
-                reason="missing_required_isoflop_ladder_rungs",
-                invariant="F0-I03",
-            )
+        validate_required_ladder_scales_m(frozen_forecast.ladder_scales_m)
 
-    if frozen_forecast.ladder_scales_m != ladder_scales_m:
+    if (
+        validated_ladder_scales_m is not None
+        and frozen_forecast.ladder_scales_m != validated_ladder_scales_m
+    ):
         raise IsoFlopScalingError(
             f"Gate F4 bloqueado: escada do forecast congelado ({frozen_forecast.ladder_scales_m}) "
-            f"diverge da escada validada ({ladder_scales_m}).",
+            f"diverge da escada validada ({validated_ladder_scales_m}).",
             reason="isoflop_ladder_forecast_mismatch",
             invariant="F0-I03",
         )
+
+    ladder_scales_m = (
+        validated_ladder_scales_m
+        if validated_ladder_scales_m is not None
+        else frozen_forecast.ladder_scales_m
+    )
 
     if (
         frozen_forecast.target_allocation.target_params != target_params
@@ -1161,6 +1454,23 @@ def evaluate_isoflop_f4_gate(
             invariant="F0-I03",
         )
 
+    reasons: list[str] = [
+        (
+            "isoflop_ladder_50m_200m_500m_verified"
+            if require_ladder
+            else "isoflop_sub_1b_ladder_verified"
+        ),
+        "frozen_f4_forecast_verified",
+    ]
+    if empirical_report is not None:
+        verify_isoflop_empirical_report(
+            empirical_report,
+            forecast=frozen_forecast,
+            max_prediction_error_pct=max_prediction_error_pct,
+        )
+        reasons.append("isoflop_empirical_prediction_error_verified")
+    reasons.append("conditional_forecast_not_demonstrated_evidence")
+
     return IsoFlopGateDecision(
         status=IsoFlopGateStatus.APPROVED_CONDITIONAL,
         allowed=True,
@@ -1170,13 +1480,7 @@ def evaluate_isoflop_f4_gate(
         ladder_scales_m=ladder_scales_m,
         forecast_id=frozen_forecast.forecast_record.forecast_id,
         frozen_digest=frozen_forecast.frozen_digest,
-        reasons=(
-            "isoflop_ladder_50m_200m_500m_verified"
-            if require_ladder
-            else "isoflop_sub_1b_ladder_verified",
-            "frozen_f4_forecast_verified",
-            "conditional_forecast_not_demonstrated_evidence",
-        ),
+        reasons=tuple(reasons),
         counts_as_evidence=False,
         can_trigger_promotion=False,
         can_grant_authority=False,
@@ -1188,12 +1492,15 @@ __all__ = [
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_INFERENCE_OVERTRAIN_MULTIPLIER",
     "DEFAULT_ISOFLOP_CONFIDENCE_LEVEL",
+    "DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT",
     "FLOPS_PER_PARAM_TOKEN",
+    "ISOFLOP_EMPIRICAL_REPORT_VERSION",
     "ISOFLOP_SCALING_FITTER_VERSION",
     "MIN_POINTS_PER_ISOFLOP_RUNG",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
     "AllocationRegime",
+    "IsoFlopEmpiricalRunReport",
     "IsoFlopGateDecision",
     "IsoFlopGateStatus",
     "IsoFlopPoint",
@@ -1204,8 +1511,12 @@ __all__ = [
     "IsoFlopScalingForecast",
     "IsoFlopTargetAllocation",
     "IsoFlopTargetSpec",
+    "compute_isoflop_prediction_error_pct",
     "evaluate_isoflop_f4_gate",
     "fit_isoflop_rung_optimum",
     "fit_isoflop_scaling_and_emit_forecast",
+    "fit_log_log_loss_curve",
+    "validate_required_ladder_scales_m",
+    "verify_isoflop_empirical_report",
     "verify_isoflop_scaling_forecast",
 ]
