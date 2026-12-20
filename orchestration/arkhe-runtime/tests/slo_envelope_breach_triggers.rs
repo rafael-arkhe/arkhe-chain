@@ -20,7 +20,7 @@ use arkhe_kernel::{
 };
 use arkhe_runtime::{
     acal_monitor::AcalMonitorService,
-    http_auth::JtiReplayCache,
+    http_auth::{FencingEpochGuard, JtiReplayCache},
     http_routes::instrument_with_metrics,
     policy::RuntimePolicyResolver,
     readiness_barrier::{PostCrashReconciliationBarrier, RuntimeReadinessGate},
@@ -108,6 +108,7 @@ fn build_test_live_state() -> Arc<LiveState> {
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
         #[cfg(feature = "cognition-full")]

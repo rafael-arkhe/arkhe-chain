@@ -4,11 +4,12 @@ use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SET
 #[cfg(any(feature = "local-prover", feature = "bonsai"))]
 use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
 use arkhe_zkvm_prover::{
-    afir_claim_payload, guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestError,
-    GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
+    afir_claim_payload, guest_image_id, hash_blake3, verify_journal_header, EmbeddedZkvmProver,
+    GuestError, GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
     SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT,
-    DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
+    DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID,
     SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN, SETTLEMENT_FIPS204_CONTEXT,
+    SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
 };
 #[cfg(feature = "local-prover")]
 use arkhe_zkvm_prover::{
@@ -174,7 +175,9 @@ fn settlement_domain_matches_between_sdk_and_zkvm_guest() {
     let abi = prover
         .preflight(&GuestRequest::SettlementBatch(batch))
         .expect("SDK-signed ML-DSA-65 vouchers must pass guest pre-flight verification");
-    assert_eq!(abi.len(), 192);
+    assert_eq!(abi.len(), 256);
+    let header = verify_journal_header(&abi, SETTLEMENT_WORKLOAD_ID).unwrap();
+    assert_eq!(header.abi_version, ZKVM_JOURNAL_ABI_VERSION);
 }
 
 #[test]
@@ -189,7 +192,9 @@ fn afir_fips204_context_matches_between_arkhe_afir_and_zkvm_guest() {
     let abi = prover
         .preflight(&GuestRequest::InferenceClaim(claim))
         .expect("Reivindicação AFiR assinada com contexto canônico deve passar no preflight");
-    assert_eq!(abi.len(), 256);
+    assert_eq!(abi.len(), 320);
+    let header = verify_journal_header(&abi, INFERENCE_CLAIM_WORKLOAD_ID).unwrap();
+    assert_eq!(header.abi_version, ZKVM_JOURNAL_ABI_VERSION);
 }
 
 #[test]
@@ -301,21 +306,21 @@ async fn pinned_image_id_matches_and_zkvm_executes_all_three_request_variants() 
         .execute_in_zkvm(GuestRequest::SettlementBatch(build_sdk_settlement_batch()))
         .await
         .expect("SettlementBatch guest execution in RISC Zero zkVM must succeed");
-    assert_eq!(settlement_abi.len(), 192);
+    assert_eq!(settlement_abi.len(), 256);
 
     // 2. BftQuorum (Ed25519 >2/3 quorum)
     let bft_abi = prover
         .execute_in_zkvm(GuestRequest::BftQuorum(build_bft_quorum_input()))
         .await
         .expect("BftQuorum guest execution in RISC Zero zkVM must succeed");
-    assert_eq!(bft_abi.len(), 320);
+    assert_eq!(bft_abi.len(), 384);
 
     // 3. InferenceClaim (ML-DSA-65 AFiR)
     let inference_abi = prover
         .execute_in_zkvm(GuestRequest::InferenceClaim(build_inference_claim_input()))
         .await
         .expect("InferenceClaim guest execution in RISC Zero zkVM must succeed");
-    assert_eq!(inference_abi.len(), 256);
+    assert_eq!(inference_abi.len(), 320);
 
     // 4. Verify RISC Zero 3.1.0 selector and ReceiptClaim::ok digest match ArkheZkVerifier.sol
     let params_digest = risc0_zkvm::sha::Digestible::digest(

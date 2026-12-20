@@ -263,8 +263,9 @@ impl ChunkStorage {
     /// com limite de concorrência (semáforo) e timeout.
     pub async fn get_by_cid_str_async(
         &self,
-        cid: String,
+        cid: impl Into<String>,
     ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        let cid = cid.into();
         let deadline = Instant::now() + self.read_timeout;
         let permit = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
