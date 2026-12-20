@@ -264,3 +264,68 @@ test('Pix API gates, live gateway settlement verification and tenant isolation',
     );
   });
 });
+
+test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_hex_key', () => {
+  const source = readFileSync(join(cwd, 'components/pix-verifier.tsx'), 'utf8');
+
+  // 1. Contrato da função pura normalizeHexPublicKey
+  const fnMatch = source.match(/export function normalizeHexPublicKey\([\s\S]*?\n\}/);
+  assert.ok(fnMatch, 'pix-verifier.tsx deve exportar normalizeHexPublicKey');
+  const normalizeHexPublicKey = new Function(
+    fnMatch[0].replace(
+      /^export function normalizeHexPublicKey\([\s\S]*?\)\s*:\s*string\s*\{/,
+      'return function normalizeHexPublicKey(raw) {',
+    ),
+  )();
+
+  const upperHex64 = 'ABCDEF0123456789'.repeat(4);
+  assert.equal(normalizeHexPublicKey(`  ${upperHex64}\n\t`), upperHex64.toLowerCase());
+  assert.equal(normalizeHexPublicKey('   \t\n '), '');
+  assert.equal(normalizeHexPublicKey('A1b2C3'), 'a1b2c3');
+
+  // 2. Contrato explícito de severidade negativa (isNegativeOutcome -> <Notice error={isNegativeOutcome}>)
+  assert.match(
+    source,
+    /const\s+isNegativeOutcome\s*=\s*!positive\s*&&\s*!result\?\.decision\s*;/,
+    'PixVerifier deve calcular explicitamente const isNegativeOutcome = !positive && !result?.decision;',
+  );
+  assert.ok(
+    source.includes('<Notice error={isNegativeOutcome}>'),
+    "Veredito negativo ('Não verificável.') deve ser renderizado em <Notice error={isNegativeOutcome}> com role='alert'",
+  );
+  assert.equal(
+    source.includes("<Notice>{positive?'Assinatura válida"),
+    false,
+    "PixVerifier não pode renderizar 'Não verificável.' em <Notice> neutro sem prop error",
+  );
+
+  // 3. Normalização efetiva da chave no verify() (validação regex + chamada WASM)
+  assert.match(
+    source,
+    /const\s+normalizedKey\s*=\s*normalizeHexPublicKey\(key\)/,
+    'verify() deve normalizar a chave com normalizeHexPublicKey(key)',
+  );
+  assert.ok(
+    source.includes('/^[a-f0-9]{64}$/.test(normalizedKey)'),
+    'verify() deve validar o formato hex 64 sobre normalizedKey',
+  );
+  assert.ok(
+    source.includes('verify_receipt_json(receipt,normalizedKey)') ||
+      source.includes('verify_receipt_json(receipt, normalizedKey)'),
+    'verify() deve passar normalizedKey para module.verify_receipt_json',
+  );
+
+  // 4. Ergonomia da entrada da chave pública e estado disabled do botão local
+  const keyInputMatch = source.match(/<input\s+id="pix-key"[^>]*>/);
+  assert.ok(keyInputMatch, 'PixVerifier deve conter <input id="pix-key">');
+  assert.equal(
+    /maxLength=\{64\}/.test(keyInputMatch[0]),
+    false,
+    '<input id="pix-key"> não deve impor maxLength={64} rígido que trunca espaços em colagens',
+  );
+  assert.match(
+    source,
+    /<button[^>]*disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[^>]*>Verificar localmente<\/button>/,
+    'Botão Verificar localmente deve ficar desabilitado quando !receipt || !normalizeHexPublicKey(key)',
+  );
+});
