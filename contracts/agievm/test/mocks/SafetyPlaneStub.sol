@@ -86,6 +86,45 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryProofDigest(bytes32 envelopeDigest, bytes32 recoveryEvidenceDigest, uint64 measuredAt)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                "ENVELOPE_RECOVERY_PROOF",
+                block.chainid,
+                address(this),
+                uint64(0),
+                envelopeDigest,
+                recoveryEvidenceDigest,
+                measuredAt
+            )
+        );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata proof) public view override returns (bool) {
+        if (
+            proof.envelopeDigest == bytes32(0) || proof.recoveryEvidenceDigest == bytes32(0) || proof.measuredAt == 0
+                || proof.signature.length == 0 || proof.pubkey.length == 0 || proof.signatureScheme == bytes32(0)
+        ) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (uint256(proof.measuredAt) > block.timestamp + 30) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(proof.measuredAt) + 1 hours) {
+            return false;
+        }
+        return true;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
     function tripCircuitBreaker() external override onlyDeployer {
         vetoAll = true;
         emit VetoAllUpdated(true);
@@ -113,24 +152,60 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function disarmCircuitBreaker() external override onlyDeployer {
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external override onlyDeployer {
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         vetoAll = false;
         emit VetoAllUpdated(false);
+        emit EnvelopeRecoveryExecuted(
+            keccak256("DISARM_CIRCUIT_BREAKER"),
+            bytes32(0),
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function unpauseModel(bytes32 modelId) external override onlyDeployer {
+    function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external override onlyDeployer {
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         vetoedModel[modelId] = false;
         emit ModelVetoUpdated(modelId, false);
+        emit EnvelopeRecoveryExecuted(
+            keccak256("UNPAUSE_MODEL"),
+            modelId,
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    function releaseProposalHold(bytes32 proposalHash) external override onlyDeployer {
+    function releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof calldata proof)
+        external
+        override
+        onlyDeployer
+    {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
-        emit ProposalHoldReleased(proposalHash, bytes32(0), msg.sender);
+        emit ProposalHoldReleased(
+            proposalHash, bytes32(0), msg.sender, proof.envelopeDigest, proof.recoveryEvidenceDigest
+        );
+        emit EnvelopeRecoveryExecuted(
+            keccak256("RELEASE_HOLD"),
+            proposalHash,
+            bytes32(0),
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy

@@ -19,6 +19,9 @@ pub enum ContractError {
     #[error("limite de gás EndBlocker inválido: deve estar entre 1 e {cap} (recebido {provided})")]
     InvalidEndBlockerGasCap { provided: u64, cap: u64 },
 
+    #[error("configuração de envelope de vivacidade inválida: max_heartbeat_ttl_secs deve ser maior que zero (recebido {max_heartbeat_ttl_secs})")]
+    InvalidLivenessEnvelope { max_heartbeat_ttl_secs: u64 },
+
     #[error("janela da guarda de partição inválida: max_block_gap={max_block_gap} e max_time_gap_secs={max_time_gap_secs} devem ser > 0")]
     InvalidPartitionGuardWindow {
         max_block_gap: u64,
