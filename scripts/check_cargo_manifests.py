@@ -268,12 +268,30 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
 
 _PATHS_BLOCK_RE = re.compile(r"^(\s*)(paths|paths-ignore)\s*:\s*(?:#.*)?$")
 _YAML_LIST_ITEM_RE = re.compile(r"^(\s*)-\s+(.+?)\s*$")
+_JOBS_HEADER_RE = re.compile(r"^jobs\s*:\s*(?:#.*)?$")
+_JOB_KEY_RE = re.compile(r"^(\s+)([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$")
+_CHECKOUT_USES_RE = re.compile(r"^(\s*(?:-\s+)?)uses\s*:\s*actions/checkout@")
+_WITH_KEY_VAL_RE = re.compile(r"^(\s*)(repository|path)\s*:\s*(.+?)\s*$")
 _MANIFEST_PATH_RE = re.compile(
     r"--manifest-path(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s'\"\\;#]+))"
 )
 _CHECK_MATCH_RE = re.compile(r"check_match\s+(['\"])(.*?)\1")
 _GLOB_META_RE = re.compile(r"[*?\[\{]")
 _REGEX_META_RE = re.compile(r"[*+?\[\]{}()\\]")
+
+
+def _is_under_external_checkout(manifest_arg: str, external_checkout_paths: set[str]) -> bool:
+    """Return True if manifest_arg stays strictly within a job-scoped external checkout dir."""
+    if not external_checkout_paths:
+        return False
+    candidate = Path(manifest_arg)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return False
+    normalized = candidate.as_posix().rstrip("/")
+    return any(
+        normalized == ext_dir or normalized.startswith(f"{ext_dir}/")
+        for ext_dir in external_checkout_paths
+    )
 
 
 def _strip_yaml_scalar(raw: str) -> str:
@@ -340,6 +358,14 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
 
         in_paths_block = False
         paths_indent = -1
+        in_jobs = False
+        job_indent: int | None = None
+        external_checkout_paths: set[str] = set()
+        checkout_uses_indent: int | None = None
+        in_checkout_with = False
+        checkout_with_indent = -1
+        checkout_has_repo = False
+        checkout_path = ""
 
         for lineno, line in enumerate(lines, start=1):
             stripped = line.strip()
@@ -347,6 +373,62 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
                 continue
 
             indent = len(line) - len(line.lstrip(" "))
+
+            if indent == 0:
+                if _JOBS_HEADER_RE.match(line):
+                    in_jobs = True
+                    job_indent = None
+                else:
+                    in_jobs = False
+                    job_indent = None
+                external_checkout_paths = set()
+                checkout_uses_indent = None
+                in_checkout_with = False
+                checkout_has_repo = False
+                checkout_path = ""
+            elif in_jobs:
+                job_match = _JOB_KEY_RE.match(line)
+                if job_match and (job_indent is None or indent == job_indent):
+                    job_indent = indent
+                    external_checkout_paths = set()
+                    checkout_uses_indent = None
+                    in_checkout_with = False
+                    checkout_has_repo = False
+                    checkout_path = ""
+
+            if checkout_uses_indent is not None:
+                if in_checkout_with and indent > checkout_with_indent:
+                    kv_match = _WITH_KEY_VAL_RE.match(line)
+                    if kv_match:
+                        key, raw_val = kv_match.group(2), kv_match.group(3)
+                        val = _strip_yaml_scalar(raw_val)
+                        if key == "repository" and val:
+                            checkout_has_repo = True
+                        elif key == "path" and val:
+                            path_obj = Path(val)
+                            if not path_obj.is_absolute() and ".." not in path_obj.parts:
+                                checkout_path = path_obj.as_posix().rstrip("/")
+                        if checkout_has_repo and checkout_path:
+                            external_checkout_paths.add(checkout_path)
+                else:
+                    in_checkout_with = False
+                    if indent == checkout_uses_indent and stripped.startswith("with:"):
+                        in_checkout_with = True
+                        checkout_with_indent = indent
+                    elif indent <= checkout_uses_indent:
+                        checkout_uses_indent = None
+                        checkout_has_repo = False
+                        checkout_path = ""
+
+            if in_jobs:
+                checkout_match = _CHECKOUT_USES_RE.match(line)
+                if checkout_match:
+                    checkout_uses_indent = len(checkout_match.group(1))
+                    in_checkout_with = False
+                    checkout_with_indent = -1
+                    checkout_has_repo = False
+                    checkout_path = ""
+
             if in_paths_block:
                 if indent <= paths_indent:
                     in_paths_block = False
@@ -374,6 +456,8 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
             for m in _MANIFEST_PATH_RE.finditer(line):
                 manifest_arg = next(g for g in m.groups() if g is not None)
                 if "$" in manifest_arg:
+                    continue
+                if _is_under_external_checkout(manifest_arg, external_checkout_paths):
                     continue
                 if not (repo_root / manifest_arg).is_file():
                     errors.append(
