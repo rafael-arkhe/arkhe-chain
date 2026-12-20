@@ -15,13 +15,15 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from arkhe_runtime.experiment_contract import DEFAULT_HUMANOID_ENVELOPE_PREREG
+
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - stdlib fallback for lightweight CI runners
     np = None  # type: ignore[assignment]
 
 ANCHORS = ("CRITICAL_STRESS", "NOMINAL_IDLE", "NOMINAL_ACTIVE")
-CONTROL_LOOP_BUDGET_US = 1000.0
+CONTROL_LOOP_BUDGET_US = DEFAULT_HUMANOID_ENVELOPE_PREREG.control_loop_max_us
 MAX_IMU_ACCEL_MPS2 = 200.0
 MAX_DELIVERED_FRAMES = 1024
 

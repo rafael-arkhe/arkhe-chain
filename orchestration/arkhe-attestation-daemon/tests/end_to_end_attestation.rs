@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkhe_attestation_daemon::{
-    send_ipc_command, AttestationIpcCommand, AttestationRequest, AuthorIdentity,
-    OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
+    send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationRequest,
+    AuthorIdentity, OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -327,12 +327,10 @@ fn build_fixture(
     (intent, worker, pol, envelope, MapEvidence(map))
 }
 
-fn gate_with_vk(
+fn gate_with_vk_unconfigured_safety(
     intent: &WorkIntent,
     pol: &PolicyBinding,
     vk: VerifyingKey,
-    safety_socket: &Path,
-    safety_vk: VerifyingKey,
 ) -> ContainmentGate<AllowPolicy> {
     ContainmentGate::with_capability_gate(
         AllowPolicy,
@@ -343,7 +341,16 @@ fn gate_with_vk(
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(vk)
-    .with_safety_plane_socket(
+}
+
+fn gate_with_vk(
+    intent: &WorkIntent,
+    pol: &PolicyBinding,
+    vk: VerifyingKey,
+    safety_socket: &Path,
+    safety_vk: VerifyingKey,
+) -> ContainmentGate<AllowPolicy> {
+    gate_with_vk_unconfigured_safety(intent, pol, vk).with_safety_plane_socket(
         safety_socket.to_path_buf(),
         Duration::from_secs(2),
         safety_vk,
@@ -445,6 +452,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel.clone(),
             worker: worker_rel.clone(),
             policy: pol_rel.clone(),
@@ -472,6 +480,31 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
     )
     .await
     .expect("daemon deve emitir atestação válida para ReleaseSoftware");
+
+    // 2a. ContainmentGate sem SafetyPlaneClient configurado deve continuar rejeitando fail-closed
+    // mesmo diante de uma atestação Ed25519 válida emitida pelo daemon.
+    let gate_without_safety_client = gate_with_vk_unconfigured_safety(&intent_rel, &pol_rel, vk);
+    match gate_without_safety_client
+        .authorize_admitted_with_attestation(
+            &intent_rel,
+            &worker_rel,
+            &pol_rel,
+            &ev_rel,
+            &att_rel,
+            1_020,
+        )
+        .await
+    {
+        AuthorizationDecision::Reject { reason } => {
+            assert!(
+                reason.contains("safety plane unreachable (fail-closed)"),
+                "ContainmentGate sem SafetyPlaneClient deve rejeitar fail-closed, obtido: {reason}"
+            );
+        }
+        AuthorizationDecision::Allow { .. } => {
+            panic!("ContainmentGate sem SafetyPlaneClient jamais deve autorizar intenção");
+        }
+    }
 
     let receipt_rel = gate_rel
         .authorize_admitted_with_attestation_and_receipt(
@@ -527,6 +560,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_agent.clone(),
             worker: worker_agent.clone(),
             policy: pol_agent.clone(),
@@ -631,6 +665,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rsi,
             worker: worker_rsi,
             policy: pol_rsi,
@@ -671,6 +706,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_down,
             worker: worker_down,
             policy: pol_down,
@@ -708,6 +744,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel,
             worker: worker_rel,
             policy: pol_rel,
@@ -739,6 +776,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_next.clone(),
             worker: worker_next.clone(),
             policy: pol_next.clone(),

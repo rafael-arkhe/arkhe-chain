@@ -15,6 +15,7 @@ const { handle } = await import('../lib/http.mjs');
 const {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
+  buildCallerTokenCurlSnippet,
   resolveCallerTokensViewState,
 } = await import('../lib/api-tokens.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
@@ -440,4 +441,68 @@ test('test_api_tokens_panel_hydrates_and_revokes_after_reload', async t => {
   assert.equal(panelSource.includes('sessionStorage'), false);
   assert.equal(/useState<SessionNonce\[\]>\(\[\]\)/.test(panelSource), false);
   assert.equal(/\bfetch\(/.test(panelSource), false);
+});
+
+test('test_api_tokens_panel_escapes_curl_payload_and_announces_copy_status', () => {
+  const verifyUrl = 'https://intra.arkhe.local/v1/verify';
+  const secretToken = 'arkhe_ct_sensitive_secret_9876';
+  const trickySeat = `prod-'core'-"01"\\edge`;
+  const trickySubject = `o'brien "ci-bot" \\path\\sub`;
+
+  // (a) Single quotes, double quotes, and backslashes in seat/subject produce valid shell-escaped JSON.
+  const revealedSnippet = buildCallerTokenCurlSnippet({
+    verifyUrl,
+    token: secretToken,
+    showToken: true,
+    seat: trickySeat,
+    subject: trickySubject,
+  });
+  assert.ok(revealedSnippet.includes(`Bearer ${secretToken}`));
+  const dataFlagMatch = revealedSnippet.match(/-d\s+('[\s\S]*')$/);
+  assert.ok(dataFlagMatch, 'cURL snippet deve conter argumento -d entre aspas simples');
+  const shellDecodedPayload = execFileSync('sh', ['-c', `printf '%s' ${dataFlagMatch[1]}`], {
+    encoding: 'utf8',
+  });
+  assert.deepEqual(JSON.parse(shellDecodedPayload), {
+    seat: trickySeat,
+    subject: trickySubject,
+  });
+
+  // (b) Bearer token is masked when showToken is false and uses placeholder when no token is issued.
+  const maskedSnippet = buildCallerTokenCurlSnippet({
+    verifyUrl,
+    token: secretToken,
+    showToken: false,
+    seat: 'prod-core-01',
+    subject: 'agent-verifier-ci',
+  });
+  assert.equal(maskedSnippet.includes(secretToken), false);
+  assert.ok(maskedSnippet.includes('Authorization: Bearer ••••••••••••'));
+
+  const placeholderSnippet = buildCallerTokenCurlSnippet({
+    verifyUrl,
+    token: null,
+    showToken: false,
+    seat: 'prod-core-01',
+    subject: '',
+  });
+  assert.ok(placeholderSnippet.includes('Authorization: Bearer <token-emitido>'));
+  const placeholderDataMatch = placeholderSnippet.match(/-d\s+('[\s\S]*')$/);
+  assert.ok(placeholderDataMatch);
+  const placeholderDecoded = execFileSync('sh', ['-c', `printf '%s' ${placeholderDataMatch[1]}`], {
+    encoding: 'utf8',
+  });
+  assert.deepEqual(JSON.parse(placeholderDecoded), {
+    seat: 'prod-core-01',
+    subject: 'agent-verifier-ci',
+  });
+
+  // (c) Panel consumer contract: uses buildCallerTokenCurlSnippet, CopyButton, aria-live="polite", and clearTimeout.
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  assert.match(panelSource, /buildCallerTokenCurlSnippet\(/);
+  assert.equal(panelSource.includes(`-d '{"seat": "`), false);
+  assert.match(panelSource, /<CopyButton[\s\S]*value=\{curlSnippet\}/);
+  assert.match(panelSource, /aria-live="polite"/);
+  assert.match(panelSource, /clearTimeout\(/);
+  assert.match(panelSource, /copyTimerRef/);
 });

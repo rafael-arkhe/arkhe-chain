@@ -16,6 +16,7 @@ arkhe-state = { path = "../../state/arkhe-state" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel", features = ["sqlite-broker"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
 arkhe-supervisor = { path = "../arkhe-supervisor" }
@@ -36,3 +37,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 arkhe-broker-daemon = { path = ".", features = ["test-utils"] }
+arkhe-probes = { path = "../../probes/arkhe-probes" }

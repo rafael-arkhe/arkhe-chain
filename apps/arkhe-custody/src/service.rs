@@ -790,12 +790,18 @@ pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
         .with_state(state)
 }
 
-/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
+/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`,
+/// Prometheus `/metrics` exposition, and W3C `traceparent` HTTP span instrumentation.
 pub fn build_router_with_health(
     state: Arc<CustodyAppState>,
     health_registry: Arc<HealthRegistry>,
 ) -> Router {
-    build_api_router(state).merge(arkhe_health::axum::router(health_registry))
+    let router = build_api_router(state).merge(arkhe_health::axum::router(health_registry));
+    arkhe_telemetry::bootstrap_router(arkhe_observability::bootstrap_http_router(
+        router,
+        "arkhe-custody",
+        None,
+    ))
 }
 
 /// Builds the authenticated Axum router for `arkhe-custody`.

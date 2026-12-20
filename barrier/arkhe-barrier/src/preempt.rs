@@ -54,8 +54,6 @@ pub trait PreemptionDriver: Send + Sync {
 /// Result of invoking barrier preemption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preemption {
-    /// Legacy no-target fallback.
-    NotImplemented,
     /// Preempted before any external request was transmitted.
     PreemptedBeforeDispatch { target_id: String },
     /// Preempted after dispatch began; external side-effect state is UNCERTAIN
@@ -73,11 +71,6 @@ impl Preemption {
     pub fn requires_reconciliation(&self) -> bool {
         matches!(self, Self::PreemptedUncertain { .. })
     }
-}
-
-/// Legacy parameterless entry point retained for fail-closed compatibility.
-pub fn preempt() -> Preemption {
-    Preemption::NotImplemented
 }
 
 /// Preempt a concrete in-flight target using the provided driver.
