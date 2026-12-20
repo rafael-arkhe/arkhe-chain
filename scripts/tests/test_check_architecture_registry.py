@@ -1314,8 +1314,8 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             msg=f"min_guard_workflow_rev={min_rev} não é ancestral do HEAD de arkhe-chain",
         )
 
-        # 2. Se os clones irmãos dos 4 satélites estiverem presentes no workspace, validar todos eles.
-        satellites = ("arkhe", "arkhe-os", "arkhe-solana", "quadratic-agi")
+        # 2. Se os clones irmãos dos satélites estiverem presentes no workspace, validar todos eles.
+        satellites = ("arkhe", "arkhe-os", "arkhe-solana", "quadratic-agi", "rbb-arkhe")
         for sat_name in satellites:
             sat_root = ROOT.parent / sat_name
             if not sat_root.is_dir():
