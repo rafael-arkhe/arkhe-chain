@@ -150,6 +150,7 @@ contract ActionGateTest is Test {
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -212,18 +213,20 @@ contract ActionGateTest is Test {
         );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        vm.expectEmit(true, true, true, true, address(gate));
+        vm.expectEmit(true, true, true, false, address(gate));
         emit ReceiptAnchored(
             expectedReceiptHash,
             PROPOSAL_HASH,
             MODEL_ID,
             FIXED_SEED,
+            0,
             expectedReplyHash,
             GATE_VERSION,
             POLICY_ID,
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
+        vm.recordLogs();
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
@@ -233,6 +236,23 @@ contract ActionGateTest is Test {
         assertEq(res.replyHash, expectedReplyHash);
         assertEq(res.receiptHash, expectedReceiptHash);
         assertEq(keccak256(res.reply), expectedReplyHash);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        (
+            bytes32 loggedSeed,
+            uint256 loggedGasUsed,
+            bytes32 loggedReplyHash,
+            bytes32 loggedGateVersion,
+            bytes32 loggedPolicyId,
+            bytes32 loggedScheme
+        ) = abi.decode(logs[0].data, (bytes32, uint256, bytes32, bytes32, bytes32, bytes32));
+        assertEq(loggedSeed, FIXED_SEED);
+        assertGt(loggedGasUsed, 0);
+        assertEq(loggedReplyHash, expectedReplyHash);
+        assertEq(loggedGateVersion, GATE_VERSION);
+        assertEq(loggedPolicyId, POLICY_ID);
+        assertEq(loggedScheme, ReasonCodes.SCHEME_ECDSA_SECP256K1);
     }
 
     /// 2. Assinatura inválida rejeita com REJECTED_INVALID_SIGNATURE e NÃO chama chat().
@@ -379,12 +399,14 @@ contract ActionGateTest is Test {
         assertEq(logs[0].emitter, address(gate));
         (
             bytes32 loggedSeed,
+            uint256 loggedGasUsed,
             bytes32 loggedReplyHash,
             bytes32 loggedGateVersion,
             bytes32 loggedPolicyId,
             bytes32 loggedScheme
-        ) = abi.decode(logs[0].data, (bytes32, bytes32, bytes32, bytes32, bytes32));
+        ) = abi.decode(logs[0].data, (bytes32, uint256, bytes32, bytes32, bytes32, bytes32));
         assertEq(loggedSeed, directAnswer.seed);
+        assertGt(loggedGasUsed, 0);
         assertEq(loggedReplyHash, keccak256(directAnswer.reply));
         assertEq(loggedGateVersion, GATE_VERSION);
         assertEq(loggedPolicyId, POLICY_ID);

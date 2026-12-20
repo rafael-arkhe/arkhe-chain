@@ -2180,6 +2180,12 @@
         },
         {
           "indexed": false,
+          "internalType": "uint256",
+          "name": "gasUsed",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
           "internalType": "bytes32",
           "name": "replyHash",
           "type": "bytes32"
@@ -2696,6 +2702,12 @@
         },
         {
           "indexed": false,
+          "internalType": "uint256",
+          "name": "gasUsed",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
           "internalType": "bytes32",
           "name": "replyHash",
           "type": "bytes32"
@@ -2935,7 +2947,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
+  "abi_sha256": "191a99dd3d433d695637a389ea94f481b3c30cf0d369746fadb8021a4ccd2713",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

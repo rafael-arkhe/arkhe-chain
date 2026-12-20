@@ -143,6 +143,7 @@ contract ChatEvmForkTest is Test {
         bytes32 loggedProposalHash;
         bytes32 loggedModelId;
         bytes32 loggedChatSeed;
+        uint256 loggedGasUsed;
         bytes32 loggedReplyHash;
         bytes32 loggedGateVersion;
         bytes32 loggedPolicyId;
@@ -157,8 +158,8 @@ contract ChatEvmForkTest is Test {
                 loggedReceiptHash = logs[i].topics[1];
                 loggedProposalHash = logs[i].topics[2];
                 loggedModelId = logs[i].topics[3];
-                (loggedChatSeed, loggedReplyHash, loggedGateVersion, loggedPolicyId, loggedScheme) =
-                    abi.decode(logs[i].data, (bytes32, bytes32, bytes32, bytes32, bytes32));
+                (loggedChatSeed, loggedGasUsed, loggedReplyHash, loggedGateVersion, loggedPolicyId, loggedScheme) =
+                    abi.decode(logs[i].data, (bytes32, uint256, bytes32, bytes32, bytes32, bytes32));
             }
         }
 
@@ -167,6 +168,7 @@ contract ChatEvmForkTest is Test {
         assertEq(loggedProposalHash, proposalHash, "proposalHash do evento deve coincidir com a proposta");
         assertEq(loggedModelId, modelId, "modelId do evento deve coincidir com o modelo registrado");
         assertEq(loggedChatSeed, res.chatSeed, "chatSeed do evento deve coincidir com GateResult");
+        assertGt(loggedGasUsed, 0, "gasUsed do evento deve ser positivo");
         assertEq(loggedReplyHash, res.replyHash, "replyHash do evento deve coincidir com GateResult");
         assertEq(loggedGateVersion, gateVersion, "gateVersion do evento deve coincidir com o gate");
         assertEq(loggedPolicyId, policyId, "policyId do evento deve coincidir com a politica ativa");
