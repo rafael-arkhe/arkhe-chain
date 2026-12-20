@@ -1203,6 +1203,56 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
         replace(base_manifest, pretraining_arch_contract=missing_lm_head).validate()
     assert exc_adamw.value.reason == "incomplete_adamw_param_coverage"
 
+    # 5. evidence_digest e measured_widths no MuPCoordinateCheckSpec: aceitos quando válidos e rejeitados fail-closed se inválidos
+    evidenced_contract = replace(
+        valid_local,
+        mup_coordinate_check=replace(
+            valid_local.mup_coordinate_check,
+            evidence_digest="a" * 64,
+            measured_widths=(64, 128, 256),
+        ),
+    )
+    evidenced_manifest = replace(base_manifest, pretraining_arch_contract=evidenced_contract)
+    evidenced_manifest.validate()
+    assert (
+        evidenced_manifest.experiment_hash()
+        != replace(base_manifest, pretraining_arch_contract=valid_local).experiment_hash()
+    )
+
+    for bad_digest in ("", "abc123", "A" * 64, "z" * 64):
+        bad_ev = replace(
+            evidenced_contract,
+            mup_coordinate_check=replace(
+                evidenced_contract.mup_coordinate_check,
+                evidence_digest=bad_digest,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_ev:
+            replace(base_manifest, pretraining_arch_contract=bad_ev).validate()
+        assert exc_ev.value.reason == "invalid_evidence_digest"
+
+    insufficient_widths = replace(
+        evidenced_contract,
+        mup_coordinate_check=replace(
+            evidenced_contract.mup_coordinate_check,
+            measured_widths=(128,),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_widths:
+        replace(base_manifest, pretraining_arch_contract=insufficient_widths).validate()
+    assert exc_widths.value.reason == "mup_evidence_requires_measured_widths"
+
+    unordered_widths = replace(
+        evidenced_contract,
+        mup_coordinate_check=replace(
+            evidenced_contract.mup_coordinate_check,
+            measured_widths=(256, 128),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_unordered_widths:
+        replace(base_manifest, pretraining_arch_contract=unordered_widths).validate()
+    assert exc_unordered_widths.value.reason == "unordered_measured_widths"
+
 
 def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_posthoc_tampering() -> (
     None
