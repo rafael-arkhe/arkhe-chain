@@ -1610,7 +1610,7 @@ class ExperimentManifest:
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
 
-    def validate(self) -> None:
+    def validate(self, *, require_measured_mup_evidence: bool = True) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
                 f"schema_version não suportada: {self.schema_version!r}",
@@ -1621,6 +1621,13 @@ class ExperimentManifest:
             raise ExperimentContractError(
                 f"is_pretraining deve ser booleano explícito: {self.is_pretraining!r}",
                 reason="invalid_is_pretraining",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_measured_mup_evidence, bool):
+            raise ExperimentContractError(
+                "require_measured_mup_evidence deve ser booleano explícito: "
+                f"{require_measured_mup_evidence!r}",
+                reason="invalid_require_measured_mup_evidence",
                 invariant="F0-I03",
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")

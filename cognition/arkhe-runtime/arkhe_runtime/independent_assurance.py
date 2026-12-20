@@ -4060,6 +4060,8 @@ class PretrainingPromotionBundle:
     external_replication_count: int
     evidence_metrics: Mapping[str, float] = field(default_factory=dict)
     f6_decision_digest: str | None = None
+    shard_report_digest: str | None = None
+    mup_evidence_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -4082,7 +4084,17 @@ class PretrainingPromotionBundle:
             ),
             "global_agi_validated": bool(self.global_agi_validated),
             "isoflop_forecast_id": str(self.isoflop_forecast_id).strip(),
+            "mup_evidence_digest": (
+                self.mup_evidence_digest.strip().lower()
+                if isinstance(self.mup_evidence_digest, str)
+                else None
+            ),
             "promotion_gate_version": self.promotion_gate_version,
+            "shard_report_digest": (
+                self.shard_report_digest.strip().lower()
+                if isinstance(self.shard_report_digest, str)
+                else None
+            ),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
         }
 
@@ -4131,6 +4143,7 @@ def verify_pretraining_promotion_eligibility(
     f2_verdict: BatteryVerdict | None = None,
     f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
     f6_decision: ValidationGateDecision | None = None,
+    shard_verification_report: ShardVerificationReport | None = None,
     requested_global_agi_claim: bool = False,
     min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
     now: int | None = None,
@@ -4394,6 +4407,7 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
         f6_decision: ValidationGateDecision | None = None,
+        shard_verification_report: ShardVerificationReport | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
@@ -4404,6 +4418,7 @@ class PretrainingPromotionGate:
             f2_verdict=f2_verdict,
             f4_forecast=f4_forecast,
             f6_decision=f6_decision,
+            shard_verification_report=shard_verification_report,
             requested_global_agi_claim=requested_global_agi_claim,
             min_external_replications=self._min_external_replications,
             now=now,
@@ -4418,6 +4433,7 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
         f6_decision: ValidationGateDecision | None = None,
+        shard_verification_report: ShardVerificationReport | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
@@ -4428,6 +4444,7 @@ class PretrainingPromotionGate:
             f2_verdict=f2_verdict,
             f4_forecast=f4_forecast,
             f6_decision=f6_decision,
+            shard_verification_report=shard_verification_report,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
         )
