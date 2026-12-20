@@ -9,5 +9,6 @@ export const OFFLINE_CSP = buildOfflineCsp({
 
 export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader('Content-Security-Policy', OFFLINE_CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   next();
 }

@@ -130,6 +130,7 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
   const directives = [
     "default-src 'self'",
     `script-src ${dedupe(scriptTokens).join(" ")}`,
+    "script-src-attr 'none'",
     `style-src ${dedupe(styleTokens).join(" ")}`,
     "font-src 'self'",
     `img-src ${dedupe(["'self'", ...imgSrc]).join(" ")}`,
@@ -143,7 +144,7 @@ export function buildOfflineCsp(options: CspOptions = {}): string {
   }
 
   directives.push(
-    "base-uri 'self'",
+    "base-uri 'none'",
     "object-src 'none'",
     "form-action 'self'",
   );
