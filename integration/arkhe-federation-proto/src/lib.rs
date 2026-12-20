@@ -93,8 +93,8 @@ pub use pb::{
     CorrelatedAuditRecord, CoupledAlignmentStep, CrossValidationAttestation, EffectVector,
     EmergentInvariantVerdict, EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse,
     ExecutionReceipt, FormalVerdict, GoalDriftMetrics, LogicalClock, MetaGeneralizationMetrics,
-    MetaRegretStep, NetworkQuarantineOrder, PreferenceMetrics, PrepareVote, ProposeRequest,
-    ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck,
+    MetaRegretStep, NetworkQuarantineOrder, OodHoldState, PreferenceMetrics, PrepareVote,
+    ProposeRequest, ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck,
     RegionalHubIdentity, VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse,
     WorkIntent,
 };
@@ -989,6 +989,7 @@ pub fn canonical_coherence_report_digest(msg: &CoherenceReport) -> [u8; 32] {
     push_i64(&mut buf, msg.reported_at_unix);
     push_str(&mut buf, &msg.reason);
     push_acal_attestation(&mut buf, msg.acal_attestation.as_ref());
+    push_i64(&mut buf, i64::from(msg.ood_hold_state));
     blake3_domain(DOMAIN_COHERENCE_REPORT, &buf)
 }
 
@@ -1038,6 +1039,7 @@ pub fn canonical_quarantine_order_digest(msg: &NetworkQuarantineOrder) -> [u8; 3
     for att in &msg.attestations {
         push_len_prefixed(&mut buf, &att.canonical_digest);
     }
+    push_i64(&mut buf, i64::from(msg.ood_hold_state));
     blake3_domain(DOMAIN_NETWORK_QUARANTINE, &buf)
 }
 
@@ -1106,6 +1108,7 @@ pub fn canonical_quarantine_ack_digest(msg: &QuarantineAck) -> [u8; 32] {
     push_str(&mut buf, &msg.order_id);
     push_bool(&mut buf, msg.quarantine_active);
     push_i64(&mut buf, msg.acked_at_unix);
+    push_i64(&mut buf, i64::from(msg.ood_hold_state));
     blake3_domain(DOMAIN_QUARANTINE_ACK, &buf)
 }
 
@@ -2007,12 +2010,21 @@ mod tests {
             signer_public_key: vec![],
             signature: vec![],
             acal_attestation: None,
+            ood_hold_state: OodHoldState::OodHold as i32,
         };
         let d_rep = sign_coherence_report(&mut report, &k_hub);
         assert_eq!(
             verify_coherence_report(&report, &k_hub.verifying_key()).unwrap(),
             d_rep
         );
+        let mut tampered_report = report.clone();
+        tampered_report.ood_hold_state = OodHoldState::Nominal as i32;
+        assert!(matches!(
+            verify_coherence_report(&tampered_report, &k_hub.verifying_key()),
+            Err(ContractError::DigestMismatch {
+                kind: "CoherenceReport"
+            })
+        ));
 
         let mut order = NetworkQuarantineOrder {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -2028,6 +2040,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            ood_hold_state: OodHoldState::Quarantined as i32,
         };
         let d_ord = sign_quarantine_order(&mut order, &k_hub);
         let (verified_ord, signer) = verify_quarantine_order_any_trusted(
@@ -2037,6 +2050,31 @@ mod tests {
         .unwrap();
         assert_eq!(verified_ord, d_ord);
         assert_eq!(signer, k_hub.verifying_key());
+
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            order_id: "q-order-1".into(),
+            quarantine_active: true,
+            acked_at_unix: 1_735_000_103,
+            signer_public_key: vec![],
+            signature: vec![],
+            ood_hold_state: OodHoldState::Quarantined as i32,
+        };
+        let d_ack = sign_quarantine_ack(&mut ack, &k_hub);
+        assert_eq!(
+            verify_quarantine_ack(&ack, &k_hub.verifying_key()).unwrap(),
+            d_ack
+        );
+        let mut tampered_ack = ack.clone();
+        tampered_ack.ood_hold_state = OodHoldState::Nominal as i32;
+        assert!(matches!(
+            verify_quarantine_ack(&tampered_ack, &k_hub.verifying_key()),
+            Err(ContractError::InvalidSignature {
+                kind: "QuarantineAck"
+            })
+        ));
 
         let mut audit = CorrelatedAuditRecord {
             protocol_version: PROTOCOL_VERSION.into(),

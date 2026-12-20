@@ -20,6 +20,13 @@ pub(crate) fn versioned_routes_raw<S: Clone + Send + Sync + 'static>(
         .route("/v1/retention", retention)
 }
 
+fn instrument_runtime_routes<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+    service: &'static str,
+) -> Router<S> {
+    arkhe_telemetry::trace_layer(arkhe_observability::instrument_router(router, service))
+}
+
 pub fn versioned_routes<S: Clone + Send + Sync + 'static>(
     health: MethodRouter<S>,
     work: MethodRouter<S>,
@@ -27,7 +34,7 @@ pub fn versioned_routes<S: Clone + Send + Sync + 'static>(
     objects: MethodRouter<S>,
     retention: MethodRouter<S>,
 ) -> Router<S> {
-    arkhe_observability::instrument_router(
+    instrument_runtime_routes(
         versioned_routes_raw(health, work, evidence, objects, retention),
         "arkhe-runtime",
     )
@@ -55,7 +62,7 @@ pub fn calibration_routes<S: Clone + Send + Sync + 'static>(
     snapshot: MethodRouter<S>,
     assess: MethodRouter<S>,
 ) -> Router<S> {
-    arkhe_observability::instrument_router(
+    instrument_runtime_routes(
         calibration_routes_raw(predictions, outcomes, pairs, snapshot, assess),
         "arkhe-runtime",
     )
@@ -75,7 +82,7 @@ pub fn edge_adapter_routes<S: Clone + Send + Sync + 'static>(
     work_simple: MethodRouter<S>,
     cognition_handoff: MethodRouter<S>,
 ) -> Router<S> {
-    arkhe_observability::instrument_router(
+    instrument_runtime_routes(
         edge_adapter_routes_raw(work_simple, cognition_handoff),
         "arkhe-runtime",
     )
@@ -101,15 +108,14 @@ pub fn cognition_routes<S: Clone + Send + Sync + 'static>(
     shadow_rsi: MethodRouter<S>,
     rag_ground: MethodRouter<S>,
 ) -> Router<S> {
-    arkhe_observability::instrument_router(
+    instrument_runtime_routes(
         cognition_routes_raw(simulate, plan, shadow_rsi, rag_ground),
         "arkhe-runtime",
     )
 }
 
-/// Instruments a finalized Axum router with the shared Prometheus `/metrics`
-/// endpoint and low-cardinality `http_requests_total` / `http_request_duration_seconds`
-/// middleware from `arkhe-observability`.
+/// Instrumenta um `Router` Axum finalizado com o endpoint `/metrics` (Prometheus)
+/// e a camada de spans HTTP/OTLP com propagação de `trace_id` e `workload_id` operacional.
 pub fn instrument_with_metrics(router: Router, service: &'static str) -> Router {
-    arkhe_observability::instrument_router(router, service)
+    instrument_runtime_routes(router, service)
 }
