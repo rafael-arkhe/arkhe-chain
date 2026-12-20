@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,9 @@ def required_traceability_ids(manifest: dict[str, Any]) -> list[str]:
     """Retorna a lista ordenada de IDs obrigatórios no grafo de rastreabilidade."""
     invariants = manifest.get("invariants")
     if not isinstance(invariants, dict) or not invariants:
-        raise RuntimeError("FAIL_CLOSED: seção 'invariants' ausente ou inválida no manifesto canônico")
+        raise RuntimeError(
+            "FAIL_CLOSED: seção 'invariants' ausente ou inválida no manifesto canônico"
+        )
     ids: list[str] = []
     for group_name, group_ids in invariants.items():
         if not isinstance(group_ids, list) or not group_ids:
@@ -100,14 +103,42 @@ def required_traceability_ids(manifest: dict[str, Any]) -> list[str]:
     return ids
 
 
+def _resolve_test_file(repo_root: Path, relative_test_file: str, inv_id: str) -> Path:
+    """Resolve `test_file` dentro de `repo_root` em modo fail-closed (bloqueia path traversal)."""
+    rel_path = Path(relative_test_file)
+    if rel_path.is_absolute():
+        raise RuntimeError(
+            f"FAIL_CLOSED: caminho absoluto proibido em 'test_file' para {inv_id!r}: {relative_test_file!r}"
+        )
+    repo_root_resolved = repo_root.resolve()
+    candidate = (repo_root_resolved / rel_path).resolve()
+    if not candidate.is_relative_to(repo_root_resolved):
+        raise RuntimeError(
+            f"FAIL_CLOSED: 'test_file' escapa da raiz do repositório para {inv_id!r}: {relative_test_file!r}"
+        )
+    if not candidate.is_file():
+        raise RuntimeError(
+            f"FAIL_CLOSED: arquivo de teste ausente para {inv_id!r}: {relative_test_file}"
+        )
+    return candidate
+
+
+def _source_defines_rust_fn(source_text: str, test_fn: str) -> bool:
+    """Verifica se o arquivo-fonte define o símbolo Rust `fn <test_fn>` fora de comentários."""
+    pattern = re.compile(
+        rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{re.escape(test_fn)}\s*(?:<[^>]*>)?\s*\(",
+        re.MULTILINE,
+    )
+    return pattern.search(source_text) is not None
+
+
 def validate_traceability_graph(
     manifest: dict[str, Any],
     repo_root: Path = REPO_ROOT,
     *,
     verify_files: bool = True,
 ) -> dict[str, dict[str, str]]:
-    """Valida em modo fail-closed o schema `traceability_graph` do manifesto canônico."""
-    _ = (repo_root, verify_files)
+    """Valida em modo fail-closed o schema `traceability_graph` e os testes reais no código-fonte."""
     graph = manifest.get("traceability_graph")
     if not isinstance(graph, dict):
         raise RuntimeError(
@@ -122,6 +153,7 @@ def validate_traceability_graph(
             + ", ".join(missing_ids)
         )
 
+    source_cache: dict[Path, str] = {}
     validated: dict[str, dict[str, str]] = {}
     for inv_id in expected_ids:
         entry = graph[inv_id]
@@ -142,6 +174,22 @@ def validate_traceability_graph(
                 f"FAIL_CLOSED: status de rastreabilidade inválido para {inv_id!r}: "
                 f"{normalized['status']!r} (esperado: {sorted(ALLOWED_TRACEABILITY_STATUSES)})"
             )
+        if verify_files:
+            test_path = _resolve_test_file(repo_root, normalized["test_file"], inv_id)
+            source_text = source_cache.get(test_path)
+            if source_text is None:
+                try:
+                    source_text = test_path.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: falha ao ler arquivo de teste para {inv_id!r} ({test_path}): {exc}"
+                    ) from exc
+                source_cache[test_path] = source_text
+            if not _source_defines_rust_fn(source_text, normalized["test_fn"]):
+                raise RuntimeError(
+                    f"FAIL_CLOSED: função de teste 'fn {normalized['test_fn']}' não encontrada em "
+                    f"{normalized['test_file']} para {inv_id!r}"
+                )
         validated[inv_id] = normalized
 
     return validated
