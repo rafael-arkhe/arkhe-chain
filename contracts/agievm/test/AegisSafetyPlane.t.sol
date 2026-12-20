@@ -12,6 +12,7 @@ import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
@@ -80,14 +81,23 @@ contract AegisSafetyPlaneTest is Test {
         verifier = new ECDSAVerifier();
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: true,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH_V1,
+                activatedAt: 0
+            })
+        );
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         safetyPlane.setWindowConfig(60, 3);
         safetyPlane.setModelWindowBudget(MODEL_ID, 2);
-        safetyPlane.setRequireRegisteredClaim(true);
 
         registry = new ModelRegistry();
         mockModel = new MockChatModel("mock-chatevm-stage3", DEFAULT_REPLY, keccak256("salt-s3"));
@@ -107,6 +117,37 @@ contract AegisSafetyPlaneTest is Test {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
+    }
+
+    function _signRecoveryProof(
+        uint256 signerPk,
+        bytes32 envelopeDigest,
+        bytes32 recoveryEvidenceDigest,
+        uint64 measuredAt
+    ) internal view returns (IGuardianHierarchy.EnvelopeRecoveryProof memory proof) {
+        bytes32 digest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, recoveryEvidenceDigest, measuredAt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
+        proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: recoveryEvidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(r, s, v),
+            pubkey: abi.encodePacked(vm.addr(signerPk)),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
+    }
+
+    function _validRecoveryProof(uint256 signerPk)
+        internal
+        view
+        returns (IGuardianHierarchy.EnvelopeRecoveryProof memory)
+    {
+        return _signRecoveryProof(
+            signerPk,
+            keccak256("healthy-operational-envelope-v1"),
+            keccak256("recovery-evidence-telemetry-ok-v1"),
+            uint64(block.timestamp)
+        );
     }
 
     function test_registered_claim_hook_blocks_unregistered_claim_before_chat() public {
@@ -231,8 +272,9 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.tripCircuitBreaker();
         assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve estar acionado");
 
-        // Durante os 2 bloqueios por circuit breaker, verifier e chat NÃO são chamados (1 chamada total apenas após desarme 2-de-3).
-        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
+        // Durante os 2 bloqueios por circuit breaker, verifier e chat NÃO são chamados
+        // (verifier é chamado 2 vezes apenas na recuperação + execução final; chat 1 vez).
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 2);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory blockedRes = gate.executeAction(
             PROPOSAL_HASH,
@@ -254,14 +296,16 @@ contract AegisSafetyPlaneTest is Test {
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
         safetyPlane.approveRecoveryAction(actionHash);
 
+        IGuardianHierarchy.EnvelopeRecoveryProof memory recoveryProof = _validRecoveryProof(WARDEN2_PK);
+
         vm.prank(GUARDIAN_ALPHA);
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
 
         // Um único Warden não consegue desarmar sem quórum 2-de-3 (0 ou 1 aprovação).
         vm.prank(warden1);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, actionHash, uint8(0), uint8(2)));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
 
         vm.prank(warden1);
         safetyPlane.approveRecoveryAction(actionHash);
@@ -274,7 +318,7 @@ contract AegisSafetyPlaneTest is Test {
         // Ainda com apenas 1 de 2 aprovações, desarme reverte e ActionGate continua bloqueando.
         vm.prank(warden1);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, actionHash, uint8(1), uint8(2)));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
 
         ActionGate.GateResult memory stillBlocked = gate.executeAction(
             PROPOSAL_HASH,
@@ -293,7 +337,7 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.approveRecoveryAction(actionHash);
 
         vm.prank(warden2);
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
         assertFalse(safetyPlane.circuitBreakerTripped(), "disjuntor deve estar desarmado apos quorum 2-de-3");
 
         ActionGate.GateResult memory okRes = gate.executeAction(
@@ -362,9 +406,10 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         safetyPlane.approveRecoveryAction(releaseHash);
 
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(WARDEN2_PK);
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_HASH));
-        safetyPlane.releaseProposalHold(PROPOSAL_HASH);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, proof);
     }
 
     function test_rotated_out_warden_pre_staged_approval_cannot_count_toward_quorum() public {
@@ -422,13 +467,16 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         safetyPlane.approveRecoveryAction(disarmHash);
 
+        IGuardianHierarchy.EnvelopeRecoveryProof memory recoveryProof = _validRecoveryProof(WARDEN2_PK);
+
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, disarmHash, uint8(1), uint8(2)));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
         assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve permanecer acionado com apenas 1 voto ativo");
 
-        // ActionGate continua bloqueando com REJECTED_CIRCUIT_BREAKER sem chamar verifier nem chat enquanto não houver quórum 2-de-3 ativo.
-        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
+        // ActionGate continua bloqueando com REJECTED_CIRCUIT_BREAKER sem chamar verifier nem chat enquanto não houver quórum 2-de-3 ativo
+        // (verifier é chamado 2 vezes apenas na recuperação + execução final; chat 1 vez).
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 2);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory blockedRes = gate.executeAction(
             PROPOSAL_HASH,
@@ -452,7 +500,7 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.approveRecoveryAction(disarmHash);
 
         vm.prank(newWarden);
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(recoveryProof);
         assertFalse(safetyPlane.circuitBreakerTripped(), "disjuntor deve desarmar apos quorum 2-de-3 ativo");
 
         ActionGate.GateResult memory okRes = gate.executeAction(
@@ -671,5 +719,179 @@ contract AegisSafetyPlaneTest is Test {
         assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
         assertEq(stage3Gate.lastTerminalState(), ReasonCodes.G_FAIL);
         assertEq(stage3Gate.lastNonce(signerKey), 1);
+    }
+
+    /// @notice Garante que mesmo com quórum 2-de-3 de Wardens, `releaseProposalHold`, `disarmCircuitBreaker`
+    ///         e `unpauseModel` revertem sem `EnvelopeRecoveryProof` assinado, fresco e compatível com o envelope ativo.
+    function testDeescalationRevertsWithoutSignedEnvelopeRecoveryProof() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 expectedEnvelope = keccak256("operational-envelope-healthy-v1");
+        bytes32 divergentEnvelope = keccak256("operational-envelope-divergent-v9");
+        bytes32 evidenceDigest = keccak256("recovery-evidence-digest-001");
+        uint64 nowTs = uint64(block.timestamp);
+
+        safetyPlane.setActiveEnvelopeDigest(expectedEnvelope);
+
+        // 1. Escala HOLD, circuitBreaker e pauseModel (contenção fail-closed imediata).
+        vm.startPrank(GUARDIAN_ALPHA);
+        safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
+        safetyPlane.tripCircuitBreaker();
+        safetyPlane.pauseModel(MODEL_ID);
+        vm.stopPrank();
+
+        // 2. Atinge quórum 2-de-3 para releaseProposalHold.
+        bytes32 releaseActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_RELEASE_HOLD(), PROPOSAL_HASH, safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(releaseActionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(releaseActionHash);
+
+        // 2a. Prova vazia / nula -> reverte InvalidRecoveryProof mesmo com quórum 2-de-3.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory emptyProof;
+        assertFalse(safetyPlane.verifyRecoveryProof(emptyProof), "prova vazia deve falhar fechado");
+        vm.prank(warden2);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, emptyProof);
+
+        // 2b. Prova expirada (measuredAt mais antigo que RECOVERY_PROOF_TTL) -> reverte InvalidRecoveryProof.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory expiredProof =
+            _signRecoveryProof(WARDEN1_PK, expectedEnvelope, evidenceDigest, nowTs - uint64(1 hours) - 1);
+        assertFalse(safetyPlane.verifyRecoveryProof(expiredProof), "prova expirada deve falhar fechado");
+        vm.prank(warden2);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, expiredProof);
+
+        // 2c. Prova com envelopeDigest divergente do envelope ativo -> reverte InvalidRecoveryProof.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory divergentProof =
+            _signRecoveryProof(WARDEN1_PK, divergentEnvelope, evidenceDigest, nowTs);
+        assertFalse(safetyPlane.verifyRecoveryProof(divergentProof), "envelopeDigest divergente deve falhar fechado");
+        vm.prank(warden2);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, divergentProof);
+
+        // 2d. Prova assinada por não-Warden (SIGNER_PK) -> reverte InvalidRecoveryProof.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory nonWardenProof =
+            _signRecoveryProof(SIGNER_PK, expectedEnvelope, evidenceDigest, nowTs);
+        assertFalse(safetyPlane.verifyRecoveryProof(nonWardenProof), "assinatura de nao-Warden deve falhar fechado");
+        vm.prank(warden2);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, nonWardenProof);
+
+        // 2e. Prova adulterada (evidenceDigest alterado após assinatura) -> reverte InvalidRecoveryProof.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory tamperedProof =
+            _signRecoveryProof(WARDEN1_PK, expectedEnvelope, evidenceDigest, nowTs);
+        tamperedProof.recoveryEvidenceDigest = keccak256("tampered-evidence-digest");
+        assertFalse(safetyPlane.verifyRecoveryProof(tamperedProof), "digest adulterado deve falhar fechado");
+        vm.prank(warden2);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, tamperedProof);
+
+        assertEq(
+            uint256(safetyPlane.getProposalHoldState(PROPOSAL_HASH)),
+            uint256(IGuardianHierarchy.ProposalHoldState.HELD),
+            "HOLD deve permanecer ativo apos todas as tentativas sem prova valida"
+        );
+
+        // 2f. Com EnvelopeRecoveryProof assinado por Warden e fresco -> libera HOLD e emite digests de auditoria.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory validProof =
+            _signRecoveryProof(WARDEN1_PK, expectedEnvelope, evidenceDigest, nowTs);
+        assertTrue(safetyPlane.verifyRecoveryProof(validProof), "prova assinada valida deve ser aceita");
+
+        vm.expectEmit(true, true, true, true, address(safetyPlane));
+        emit IGuardianHierarchy.ProposalHoldReleased(
+            PROPOSAL_HASH, releaseActionHash, warden2, expectedEnvelope, evidenceDigest
+        );
+        vm.expectEmit(true, true, true, true, address(safetyPlane));
+        emit IGuardianHierarchy.EnvelopeRecoveryExecuted(
+            safetyPlane.RECOVERY_RELEASE_HOLD(),
+            PROPOSAL_HASH,
+            releaseActionHash,
+            warden2,
+            expectedEnvelope,
+            evidenceDigest,
+            nowTs
+        );
+        vm.prank(warden2);
+        safetyPlane.releaseProposalHold(PROPOSAL_HASH, validProof);
+        assertEq(
+            uint256(safetyPlane.getProposalHoldState(PROPOSAL_HASH)),
+            uint256(IGuardianHierarchy.ProposalHoldState.RELEASED)
+        );
+
+        // 3. Atinge quórum 2-de-3 para disarmCircuitBreaker e valida bloqueio fail-closed sem prova válida.
+        bytes32 disarmActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(disarmActionHash);
+        vm.prank(warden3);
+        safetyPlane.approveRecoveryAction(disarmActionHash);
+
+        vm.prank(warden3);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.disarmCircuitBreaker(emptyProof);
+
+        vm.prank(warden3);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.disarmCircuitBreaker(divergentProof);
+
+        assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve permanecer acionado sem prova valida");
+
+        vm.expectEmit(true, true, true, true, address(safetyPlane));
+        emit IGuardianHierarchy.EnvelopeRecoveryExecuted(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(),
+            bytes32(0),
+            disarmActionHash,
+            warden3,
+            expectedEnvelope,
+            evidenceDigest,
+            nowTs
+        );
+        vm.prank(warden3);
+        safetyPlane.disarmCircuitBreaker(validProof);
+        assertFalse(safetyPlane.circuitBreakerTripped(), "disjuntor deve desarmar com prova valida");
+
+        // 4. Atinge quórum 2-de-3 para unpauseModel e valida bloqueio fail-closed sem prova válida.
+        bytes32 unpauseActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_UNPAUSE_MODEL(), MODEL_ID, safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(unpauseActionHash);
+        vm.prank(warden3);
+        safetyPlane.approveRecoveryAction(unpauseActionHash);
+
+        vm.prank(warden3);
+        vm.expectRevert(IGuardianHierarchy.InvalidRecoveryProof.selector);
+        safetyPlane.unpauseModel(MODEL_ID, emptyProof);
+        assertTrue(safetyPlane.pausedModel(MODEL_ID), "modelo deve permanecer pausado sem prova valida");
+
+        vm.expectEmit(true, true, true, true, address(safetyPlane));
+        emit IGuardianHierarchy.EnvelopeRecoveryExecuted(
+            safetyPlane.RECOVERY_UNPAUSE_MODEL(),
+            MODEL_ID,
+            unpauseActionHash,
+            warden3,
+            expectedEnvelope,
+            evidenceDigest,
+            nowTs
+        );
+        vm.prank(warden3);
+        safetyPlane.unpauseModel(MODEL_ID, validProof);
+        assertFalse(safetyPlane.pausedModel(MODEL_ID), "modelo deve ser despausado com prova valida");
+
+        // 5. Após todas as desescaladas com prova válida, ActionGate volta a aprovar execução.
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved, "ActionGate deve aprovar apos desescaladas com EnvelopeRecoveryProof");
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
     }
 }

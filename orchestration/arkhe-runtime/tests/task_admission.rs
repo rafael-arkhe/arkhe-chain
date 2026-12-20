@@ -1250,6 +1250,7 @@ async fn static_token_rejected_when_dev_mode_disabled_and_hmac_delegated_token_a
                 .uri("/v1/tasks")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {delegated_token}"))
+                .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "1")
                 .body(Body::from(payload))
                 .unwrap(),
         )
