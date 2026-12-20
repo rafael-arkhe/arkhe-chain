@@ -20,6 +20,7 @@
     "trust_root_purpose",
     "reconcile_ok",
     "witness",
+    "prereg_manifest_ref",
     "signature"
   ],
   "properties": {
@@ -150,6 +151,61 @@
           }
         }
       ]
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "prereg_manifest_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_path",
+        "manifest_sha256",
+        "signed_at_utc",
+        "signature_scheme"
+      ],
+      "properties": {
+        "manifest_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "signed_at_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "signature_scheme": {
+          "type": "string",
+          "enum": [
+            "cosign-oidc-bundle-v0.3",
+            "ed25519-detached-v1"
+          ]
+        },
+        "signature_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        },
+        "cosign_bundle_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signature_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signer_identity": {
+          "type": "string",
+          "minLength": 3
+        },
+        "public_key_id": {
+          "type": "string",
+          "minLength": 3
+        }
+      }
     },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"

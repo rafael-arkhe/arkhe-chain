@@ -215,10 +215,16 @@ class EvidenceHarnessesTests(unittest.TestCase):
             self.assertEqual(res["verdicts_checked"], 9)
             self.assertEqual(res["verdicts_passed"], 9)
 
-            # Attach external signature to exported M1 draft and verify with verify_release_evidence.py
+            # Attach prereg_manifest_ref and external signature to exported M1 draft and verify
             draft_obj = json.loads(m1_draft.read_text(encoding="utf-8"))
             self.assertEqual(draft_obj["schema"], ev.SCHEMA_M1)
             self.assertEqual(draft_obj["verdicts_passed"], 9)
+            draft_obj["prereg_manifest_ref"] = {
+                "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+                "manifest_sha256": LINUX_SHA256,
+                "signed_at_utc": "2026-01-01T00:00:00Z",
+                "signature_scheme": "ed25519-detached-v1",
+            }
             payload_sha = ev.compute_canonical_payload_sha256(draft_obj)
             pubkey_hex, sig_hex = _ed25519_sign_digest(TEST_ED25519_SEED, payload_sha)
             draft_obj["signature"] = {

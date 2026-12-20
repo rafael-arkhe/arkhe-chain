@@ -170,6 +170,12 @@ def _make_m4_bundle() -> dict:
             "trust_root_purpose": "acme-production-v1",
             "reconcile_ok": True,
             "witness": "CFO Acme Corp",
+            "prereg_manifest_ref": {
+                "manifest_path": "docs/preregistration/m4-payment-prereg.v1.json",
+                "manifest_sha256": VALID_SHA256,
+                "signed_at_utc": "2026-12-13T08:00:00Z",
+                "signature_scheme": "cosign-oidc-bundle-v0.3",
+            },
         },
         signer="cfo@acme.org",
     )
@@ -270,6 +276,12 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                prereg_manifest_ref={
+                    "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+                    "manifest_sha256": VALID_SHA256,
+                    "signed_at_utc": "2026-12-12T09:00:00Z",
+                    "signature_scheme": "cosign-oidc-bundle-v0.3",
+                },
             )
             tmp_bundle = _write_bundle_with_cosign(Path(td) / "m1-acme.json", bundle)
 
@@ -341,6 +353,12 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                prereg_manifest_ref={
+                    "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
+                    "manifest_sha256": VALID_SHA256,
+                    "signed_at_utc": "2026-12-12T09:00:00Z",
+                    "signature_scheme": "cosign-oidc-bundle-v0.3",
+                },
             )
             _write_bundle_with_cosign(tmp / "m1.json", m1_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])

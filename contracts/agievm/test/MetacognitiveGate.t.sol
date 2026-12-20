@@ -460,30 +460,32 @@ contract MetacognitiveGateTest {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_V1_ID, address(modelV1));
 
-        vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModel(MODEL_V1_ID, address(modelV1));
+        bytes32 preregHash = keccak256("prereg-metacognitive-gate-v1");
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1));
+        registry.registerModel(MODEL_V1_ID, address(modelV1), preregHash);
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1), preregHash);
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModelVersionWithScheme(
-            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, preregHash
         );
 
         // Atacante também não pode registrar.
         vm.prank(address(0xBEEF));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModel(MODEL_V1_ID, address(modelV1));
+        registry.registerModel(MODEL_V1_ID, address(modelV1), preregHash);
 
         vm.prank(address(0xBEEF));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1));
+        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1), preregHash);
 
         vm.prank(address(0xBEEF));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModelVersionWithScheme(
-            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, preregHash
         );
 
         // setGateAdapter não pode ser reconfigurado.
