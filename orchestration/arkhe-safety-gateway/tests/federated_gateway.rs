@@ -1186,3 +1186,289 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
     peer_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn federated_quarantine_broadcast_bounds_latency_under_stalled_peer() {
+    use arkhe_federation_proto::{
+        sign_quarantine_ack, verify_quarantine_order, CoherenceReport, FederationQuarantineService,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
+        PROTOCOL_VERSION,
+    };
+    use arkhe_safety_gateway::relayer::{
+        QuarantineMeshConfig, QuarantinePeerEndpoint, UnconfiguredSafetyPlaneClient,
+        UnconfiguredXClockObserver,
+    };
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        SanType,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    struct DelayingPeerServer {
+        peer_id: String,
+        region_id: String,
+        peer_key: SigningKey,
+        trusted_gateway: ed25519_dalek::VerifyingKey,
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        quarantined: Arc<AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl FederationQuarantineService for DelayingPeerServer {
+        async fn report_coherence(
+            &self,
+            _request: Request<CoherenceReport>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            Err(Status::unimplemented(
+                "peer only receives quarantine orders",
+            ))
+        }
+
+        async fn propagate_quarantine(
+            &self,
+            request: Request<NetworkQuarantineOrder>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+            struct InFlightGuard(Arc<AtomicUsize>);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+
+            let order = request.into_inner();
+            verify_quarantine_order(&order, &self.trusted_gateway)
+                .map_err(|e| Status::permission_denied(format!("invalid quarantine order: {e}")))?;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.quarantined.store(true, Ordering::SeqCst);
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: self.peer_id.clone(),
+                region_id: self.region_id.clone(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: 1_735_000_900,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_ack(&mut ack, &self.peer_key);
+            Ok(Response::new(ack))
+        }
+    }
+
+    // Emite PKI mTLS efêmera para o gateway e os peers simulados.
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "arkhe-stalled-peer-test-ca");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let issue_mtls = |dns: &str| -> MtlsMaterials {
+        let mut p = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns);
+        p.distinguished_name = dn;
+        p.subject_alt_names = vec![
+            SanType::DnsName(dns.try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        let k = KeyPair::generate().unwrap();
+        let c = p.signed_by(&k, &issuer).unwrap();
+        MtlsMaterials {
+            ca_cert_pem: ca_pem.clone(),
+            cert_pem: c.pem().into_bytes(),
+            key_pem: k.serialize_pem().into_bytes(),
+        }
+    };
+
+    let gateway_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let gateway_mtls = issue_mtls("gateway.arkhe.local");
+    let dir = unique_dir("stalled-peer-broadcast");
+    let daemon_client = SafetyDaemonClient::new(dir.join("unused.sock"), Duration::from_millis(50));
+
+    // Fase 1: 3 peers travados (delay 5s >> rpc_timeout 500ms) + 1 peer saudável.
+    // Despacho sequencial levaria >= 3 * 500ms = 1500ms; despacho paralelo via
+    // buffer_unordered(4) deve concluir em ~1 * rpc_timeout (< 1200ms) e entregar ao peer saudável.
+    let rpc_timeout = Duration::from_millis(500);
+    let in_flight_phase1 = Arc::new(AtomicUsize::new(0));
+    let max_in_flight_phase1 = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    let mut peers_phase1 = Vec::new();
+    let mut healthy_quarantined = Arc::new(AtomicBool::new(false));
+
+    for idx in 0..4usize {
+        let is_healthy = idx == 3;
+        let peer_id = if is_healthy {
+            "hub-healthy".to_string()
+        } else {
+            format!("hub-stalled-{idx}")
+        };
+        let domain = format!("{peer_id}.arkhe.local");
+        let peer_key = SigningKey::from_bytes(&[0x60u8 + idx as u8; 32]);
+        let quarantined = Arc::new(AtomicBool::new(false));
+        if is_healthy {
+            healthy_quarantined = Arc::clone(&quarantined);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_tls = issue_mtls(&domain);
+        let svc = DelayingPeerServer {
+            peer_id: peer_id.clone(),
+            region_id: format!("region-{idx}"),
+            peer_key: peer_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            delay: if is_healthy {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(5)
+            },
+            in_flight: Arc::clone(&in_flight_phase1),
+            max_in_flight: Arc::clone(&max_in_flight_phase1),
+            quarantined,
+        };
+        handles.push(tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(peer_tls.server_tls_config())
+                .unwrap()
+                .add_service(FederationQuarantineServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        }));
+        peers_phase1.push(QuarantinePeerEndpoint {
+            hub_id: peer_id,
+            region_id: format!("region-{idx}"),
+            url: format!("https://{addr}"),
+            server_domain: domain,
+            verifying_key: peer_key.verifying_key(),
+        });
+    }
+
+    let relayer_phase1 = HeartbeatRelayer::new(
+        Arc::new(UnconfiguredXClockObserver),
+        Arc::new(UnconfiguredSafetyPlaneClient),
+        daemon_client.clone(),
+        RelayerConfig::default(),
+    )
+    .with_quarantine_mesh(QuarantineMeshConfig {
+        issuer_hub_id: "gateway-parallel-test".into(),
+        region_id: "us-east-1".into(),
+        signing_key: gateway_key.clone(),
+        trusted_coherence_signers: vec![gateway_key.verifying_key()],
+        mtls: gateway_mtls.clone(),
+        peers: peers_phase1,
+        quarantine_ttl_secs: 3600,
+        rpc_timeout,
+        max_concurrent_peers: 4,
+    });
+
+    let started = Instant::now();
+    let acks = relayer_phase1
+        .broadcast_network_quarantine("stalled_peer_latency_test", 100_000, 750_000)
+        .await
+        .expect("broadcast deve retornar ACK do peer saudável mesmo com 3 peers travados");
+    let elapsed = started.elapsed();
+
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].hub_id, "hub-healthy");
+    assert!(acks[0].quarantine_active);
+    assert!(
+        healthy_quarantined.load(Ordering::SeqCst),
+        "peer saudável deve ser colocado em quarentena"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "latência do broadcast ({elapsed:?}) excedeu limite paralelo esperado (< 1200ms vs >= 1500ms sequencial)"
+    );
+    assert!(
+        max_in_flight_phase1.load(Ordering::SeqCst) >= 2,
+        "broadcast deve despachar peers concorrentemente (pico observado: {})",
+        max_in_flight_phase1.load(Ordering::SeqCst)
+    );
+
+    // Fase 2: valida que `max_concurrent_peers = 2` limita estritamente a concorrência entre 4 peers.
+    let in_flight_phase2 = Arc::new(AtomicUsize::new(0));
+    let max_in_flight_phase2 = Arc::new(AtomicUsize::new(0));
+    let mut peers_phase2 = Vec::new();
+    for idx in 0..4usize {
+        let peer_id = format!("hub-capped-{idx}");
+        let domain = format!("{peer_id}.arkhe.local");
+        let peer_key = SigningKey::from_bytes(&[0x70u8 + idx as u8; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_tls = issue_mtls(&domain);
+        let svc = DelayingPeerServer {
+            peer_id: peer_id.clone(),
+            region_id: format!("region-cap-{idx}"),
+            peer_key: peer_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            delay: Duration::from_millis(120),
+            in_flight: Arc::clone(&in_flight_phase2),
+            max_in_flight: Arc::clone(&max_in_flight_phase2),
+            quarantined: Arc::new(AtomicBool::new(false)),
+        };
+        handles.push(tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(peer_tls.server_tls_config())
+                .unwrap()
+                .add_service(FederationQuarantineServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        }));
+        peers_phase2.push(QuarantinePeerEndpoint {
+            hub_id: peer_id,
+            region_id: format!("region-cap-{idx}"),
+            url: format!("https://{addr}"),
+            server_domain: domain,
+            verifying_key: peer_key.verifying_key(),
+        });
+    }
+
+    let relayer_phase2 = HeartbeatRelayer::new(
+        Arc::new(UnconfiguredXClockObserver),
+        Arc::new(UnconfiguredSafetyPlaneClient),
+        daemon_client,
+        RelayerConfig::default(),
+    )
+    .with_quarantine_mesh(QuarantineMeshConfig {
+        issuer_hub_id: "gateway-cap-test".into(),
+        region_id: "us-east-1".into(),
+        signing_key: gateway_key.clone(),
+        trusted_coherence_signers: vec![gateway_key.verifying_key()],
+        mtls: gateway_mtls,
+        peers: peers_phase2,
+        quarantine_ttl_secs: 3600,
+        rpc_timeout: Duration::from_secs(2),
+        max_concurrent_peers: 2,
+    });
+
+    let capped_acks = relayer_phase2
+        .broadcast_network_quarantine("concurrency_cap_test", 100_000, 750_000)
+        .await
+        .expect("todos os 4 peers saudáveis devem retornar ACK sob limite de concorrência 2");
+    assert_eq!(capped_acks.len(), 4);
+    let observed_cap = max_in_flight_phase2.load(Ordering::SeqCst);
+    assert_eq!(
+        observed_cap, 2,
+        "buffer_unordered(2) deve limitar exatamente a 2 peers simultâneos (observado: {observed_cap})"
+    );
+
+    for handle in handles {
+        handle.abort();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2823,6 +2823,7 @@ dependencies = [
  "ciborium",
  "clap",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "libc",
  "metrics",

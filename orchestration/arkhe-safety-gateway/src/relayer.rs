@@ -23,6 +23,7 @@ pub use arkhe_lease_distributor::{
     XClockObserver,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::stream::{self, StreamExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -659,34 +660,54 @@ impl HeartbeatRelayer {
         };
         sign_quarantine_order(&mut order, &mesh.signing_key);
 
-        let mut acks = Vec::with_capacity(mesh.peers.len());
-        let mut errors = Vec::new();
-        for peer in &mesh.peers {
-            match connect_mtls_channel(&peer.url, &peer.server_domain, &mesh.mtls, mesh.rpc_timeout)
-                .await
-            {
-                Ok(ch) => {
-                    let mut client = FederationQuarantineServiceClient::new(ch);
-                    let mut req = tonic::Request::new(order.clone());
-                    req.set_timeout(mesh.rpc_timeout);
-                    match client.propagate_quarantine(req).await {
-                        Ok(resp) => {
-                            let ack = resp.into_inner();
-                            match verify_quarantine_ack(&ack, &peer.verifying_key) {
-                                Ok(_) => acks.push(ack),
-                                Err(err) => errors.push(format!(
-                                    "peer {} invalid QuarantineAck: {err}",
+        let max_concurrent = mesh.max_concurrent_peers.max(1);
+        let mtls = Arc::new(mesh.mtls.clone());
+        let rpc_timeout = mesh.rpc_timeout;
+        let order = Arc::new(order);
+        let outcomes: Vec<Result<QuarantineAck, String>> = stream::iter(mesh.peers.iter().cloned())
+            .map(|peer| {
+                let mtls = Arc::clone(&mtls);
+                let order = Arc::clone(&order);
+                async move {
+                    match connect_mtls_channel(&peer.url, &peer.server_domain, &mtls, rpc_timeout)
+                        .await
+                    {
+                        Ok(ch) => {
+                            let mut client = FederationQuarantineServiceClient::new(ch);
+                            let mut req = tonic::Request::new((*order).clone());
+                            req.set_timeout(rpc_timeout);
+                            match client.propagate_quarantine(req).await {
+                                Ok(resp) => {
+                                    let ack = resp.into_inner();
+                                    verify_quarantine_ack(&ack, &peer.verifying_key)
+                                        .map(|_| ack)
+                                        .map_err(|err| {
+                                            format!(
+                                                "peer {} invalid QuarantineAck: {err}",
+                                                peer.hub_id
+                                            )
+                                        })
+                                }
+                                Err(status) => Err(format!(
+                                    "peer {} propagate_quarantine failed: {status}",
                                     peer.hub_id
                                 )),
                             }
                         }
-                        Err(status) => errors.push(format!(
-                            "peer {} propagate_quarantine failed: {status}",
-                            peer.hub_id
-                        )),
+                        Err(err) => Err(format!("peer {} mTLS connect failed: {err}", peer.hub_id)),
                     }
                 }
-                Err(err) => errors.push(format!("peer {} mTLS connect failed: {err}", peer.hub_id)),
+            })
+            .buffer_unordered(max_concurrent)
+            .collect()
+            .await;
+
+        let mut acks = Vec::with_capacity(mesh.peers.len());
+        let mut errors = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                Ok(ack) => acks.push(ack),
+                Err(err) => errors.push(err),
             }
         }
         if !errors.is_empty() && acks.is_empty() {
