@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub use arkhe_core::WorkloadIdentity;
@@ -18,7 +18,6 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
-use arkhe_mmr::Mmr;
 use arkhe_wormgraph::WormGraph;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
@@ -28,7 +27,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Mutex as AsyncMutex,
+    sync::{oneshot, Mutex as AsyncMutex, Semaphore},
     task::JoinSet,
 };
 
@@ -641,13 +640,252 @@ fn preview_next_mmr_root_from_peaks(
     Digest32(arkhe_mmr::bag_peaks(next_leaf_count, &next_peaks))
 }
 
+struct PersistAppendPayload {
+    record_hash: Digest32,
+    record_hex: String,
+    envelope_json: String,
+    workload_identity_json: String,
+    next_mmr_root: Digest32,
+    mmr_root_hex: String,
+    next_leaf_index: usize,
+}
+
+type PersistedMetaResult = Result<(Digest32, usize, String, WorkloadIdentity), EvidentialError>;
+
+enum PersistenceActorCommand {
+    PersistAppend {
+        payload: PersistAppendPayload,
+        reply: oneshot::Sender<Result<String, EvidentialError>>,
+    },
+    LoadPersistedMeta {
+        record_hash: Digest32,
+        reply: oneshot::Sender<PersistedMetaResult>,
+    },
+    HealthCheck {
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
+    },
+    WalCheckpointTruncate {
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
+    },
+}
+
+/// Actor dedicado em thread bloqueante proprietário exclusivo da conexão SQLite WAL e da
+/// ancoragem síncrona, evitando bloqueio de workers do runtime Tokio.
+struct EvidentialPersistenceActor {
+    tx: Option<mpsc::SyncSender<PersistenceActorCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    max_in_flight: usize,
+}
+
+impl EvidentialPersistenceActor {
+    fn spawn(
+        conn: Connection,
+        anchor: Arc<dyn AnchorPersistence>,
+        max_in_flight: usize,
+    ) -> Result<Self, EvidentialError> {
+        let queue_capacity = max_in_flight.saturating_add(4);
+        let (tx, rx) = mpsc::sync_channel::<PersistenceActorCommand>(queue_capacity);
+        let handle = std::thread::Builder::new()
+            .name("evidential-persistence".into())
+            .spawn(move || {
+                let mut conn = conn;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        PersistenceActorCommand::PersistAppend { payload, reply } => {
+                            let res = execute_persist_append_blocking(
+                                &mut conn,
+                                anchor.as_ref(),
+                                payload,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        PersistenceActorCommand::LoadPersistedMeta { record_hash, reply } => {
+                            let res = execute_load_persisted_meta_blocking(&conn, record_hash);
+                            let _ = reply.send(res);
+                        }
+                        PersistenceActorCommand::HealthCheck { reply } => {
+                            let res = conn
+                                .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                                .map(|_| ())
+                                .map_err(|e| EvidentialError::WalSqlite(e.to_string()));
+                            let _ = reply.send(res);
+                        }
+                        PersistenceActorCommand::WalCheckpointTruncate { reply } => {
+                            let res = conn
+                                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                                .map_err(|e| EvidentialError::WalSqlite(e.to_string()));
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                EvidentialError::WalSqlite(format!(
+                    "falha ao iniciar thread do actor de persistência evidencial: {e}"
+                ))
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            max_in_flight,
+        })
+    }
+
+    fn try_send(&self, cmd: PersistenceActorCommand) -> Result<(), EvidentialError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(EvidentialError::PersistenceActorUnavailable)?;
+        tx.try_send(cmd).map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => EvidentialError::QueueSaturated {
+                max_in_flight: self.max_in_flight,
+            },
+            mpsc::TrySendError::Disconnected(_) => EvidentialError::PersistenceActorUnavailable,
+        })
+    }
+
+    async fn persist_append(
+        &self,
+        payload: PersistAppendPayload,
+    ) -> Result<String, EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.try_send(PersistenceActorCommand::PersistAppend {
+            payload,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| EvidentialError::PersistenceActorUnavailable)?
+    }
+
+    async fn load_persisted_meta(&self, record_hash: Digest32) -> PersistedMetaResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.try_send(PersistenceActorCommand::LoadPersistedMeta {
+            record_hash,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| EvidentialError::PersistenceActorUnavailable)?
+    }
+
+    async fn health_check(&self) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.try_send(PersistenceActorCommand::HealthCheck { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_| EvidentialError::PersistenceActorUnavailable)?
+    }
+
+    async fn wal_checkpoint_truncate(&self) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.try_send(PersistenceActorCommand::WalCheckpointTruncate { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_| EvidentialError::PersistenceActorUnavailable)?
+    }
+}
+
+impl Drop for EvidentialPersistenceActor {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn execute_persist_append_blocking(
+    conn: &mut Connection,
+    anchor: &dyn AnchorPersistence,
+    payload: PersistAppendPayload,
+) -> Result<String, EvidentialError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+
+    // Estagia o registro na transação SQLite WAL antes de persistir a âncora.
+    tx.execute(
+        "INSERT INTO evidential_records
+            (record_hash, envelope_json, workload_identity_json, mmr_root, leaf_index, anchor_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            payload.record_hex,
+            payload.envelope_json,
+            payload.workload_identity_json,
+            payload.mmr_root_hex,
+            i64::try_from(payload.next_leaf_index).unwrap_or(i64::MAX),
+            "PENDING_ANCHOR",
+        ],
+    )
+    .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+
+    // Ancoragem obrigatória ANTES do commit do WAL; qualquer falha provoca rollback atômico.
+    let anchor_ref = match anchor.persist_anchor(
+        payload.record_hash,
+        payload.next_mmr_root,
+        payload.next_leaf_index,
+    ) {
+        Ok(reference) => reference,
+        Err(anchor_err) => {
+            let _ = tx.rollback();
+            return Err(EvidentialError::AnchorPersistenceFailed(anchor_err));
+        }
+    };
+
+    tx.execute(
+        "UPDATE evidential_records SET anchor_ref = ?1 WHERE record_hash = ?2",
+        params![anchor_ref, payload.record_hex],
+    )
+    .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+
+    tx.commit()
+        .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+    Ok(anchor_ref)
+}
+
+fn execute_load_persisted_meta_blocking(
+    conn: &Connection,
+    record_hash: Digest32,
+) -> PersistedMetaResult {
+    let row: Option<(String, i64, String, String)> = conn
+        .query_row(
+            "SELECT mmr_root, leaf_index, anchor_ref, workload_identity_json FROM evidential_records WHERE record_hash = ?1",
+            params![record_hash.to_hex()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+    let (root_hex, leaf_idx, anchor_ref, wi_json) = row.ok_or_else(|| {
+        EvidentialError::WalSqlite("metadados de registro ausentes no WAL evidencial".into())
+    })?;
+    let root_bytes = hex::decode(root_hex)
+        .map_err(|e| EvidentialError::WalSqlite(format!("mmr_root hex inválido: {e}")))?;
+    let root_arr: [u8; 32] = root_bytes
+        .try_into()
+        .map_err(|_| EvidentialError::WalSqlite("mmr_root deve ter 32 bytes".into()))?;
+    let workload_identity: WorkloadIdentity = serde_json::from_str(&wi_json).map_err(|e| {
+        EvidentialError::WalSqlite(format!("WorkloadIdentity corrompida no WAL: {e}"))
+    })?;
+    workload_identity
+        .validate()
+        .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
+    let leaf_index = usize::try_from(leaf_idx).unwrap_or(0);
+    Ok((
+        Digest32(root_arr),
+        leaf_index,
+        anchor_ref,
+        workload_identity,
+    ))
+}
+
 /// Serviço evidencial isolado combinando `WormGraph`, SQLite WAL dedicado, âncora e `ML-DSA-65`.
 pub struct EvidentialService {
-    wal: StdMutex<Connection>,
+    persistence: EvidentialPersistenceActor,
+    in_flight_permits: Semaphore,
     graph: WormGraph,
     write_lock: AsyncMutex<()>,
     signing_key: EvidentialSigningKey,
-    anchor: Arc<dyn AnchorPersistence>,
     persistence_envelope: EvidentialPersistenceEnvelope,
 }
 
@@ -681,61 +919,68 @@ impl EvidentialService {
                 "max_in_flight deve ser maior ou igual a 1".into(),
             ));
         }
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+        let db_path_owned = db_path.to_path_buf();
+        let (conn, persisted_envelopes) = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = db_path_owned.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        EvidentialError::WalSqlite(format!(
+                            "falha ao criar diretório do WAL evidencial '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
+            let existed = db_path_owned.exists();
+            let conn = Connection::open(&db_path_owned).map_err(|e| {
+                EvidentialError::WalSqlite(format!("falha ao abrir WAL SQLite: {e}"))
+            })?;
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE IF NOT EXISTS evidential_records (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     record_hash TEXT UNIQUE NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     workload_identity_json TEXT NOT NULL,
+                     mmr_root TEXT NOT NULL,
+                     leaf_index INTEGER NOT NULL,
+                     anchor_ref TEXT NOT NULL
+                 );",
+            )
+            .map_err(|e| {
+                EvidentialError::WalSqlite(format!("falha ao inicializar esquema WAL: {e}"))
+            })?;
+            if !existed {
+                sync_parent_dir(&db_path_owned).map_err(|e| {
                     EvidentialError::WalSqlite(format!(
-                        "falha ao criar diretório do WAL evidencial '{}': {e}",
-                        parent.display()
+                        "falha ao sincronizar diretório pai do WAL evidencial '{}': {e}",
+                        db_path_owned.display()
                     ))
                 })?;
             }
-        }
-        let existed = db_path.exists();
-        let conn = Connection::open(db_path)
-            .map_err(|e| EvidentialError::WalSqlite(format!("falha ao abrir WAL SQLite: {e}")))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS evidential_records (
-                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                 record_hash TEXT UNIQUE NOT NULL,
-                 envelope_json TEXT NOT NULL,
-                 workload_identity_json TEXT NOT NULL,
-                 mmr_root TEXT NOT NULL,
-                 leaf_index INTEGER NOT NULL,
-                 anchor_ref TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| {
-            EvidentialError::WalSqlite(format!("falha ao inicializar esquema WAL: {e}"))
-        })?;
-        if !existed {
-            sync_parent_dir(db_path).map_err(|e| {
-                EvidentialError::WalSqlite(format!(
-                    "falha ao sincronizar diretório pai do WAL evidencial '{}': {e}",
-                    db_path.display()
-                ))
-            })?;
-        }
 
-        let mut persisted_envelopes: Vec<EvidenceEnvelope> = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT envelope_json FROM evidential_records ORDER BY seq ASC")
-                .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-            for row in rows {
-                let raw = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-                let env: EvidenceEnvelope = serde_json::from_str(&raw).map_err(|e| {
-                    EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
-                })?;
-                persisted_envelopes.push(env);
+            let mut persisted_envelopes: Vec<EvidenceEnvelope> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT envelope_json FROM evidential_records ORDER BY seq ASC")
+                    .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+                for row in rows {
+                    let raw = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+                    let env: EvidenceEnvelope = serde_json::from_str(&raw).map_err(|e| {
+                        EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
+                    })?;
+                    persisted_envelopes.push(env);
+                }
             }
-        }
+            Ok::<_, EvidentialError>((conn, persisted_envelopes))
+        })
+        .await
+        .map_err(|_| EvidentialError::PersistenceActorUnavailable)??;
 
         let graph = WormGraph::new();
         for env in persisted_envelopes {
@@ -746,9 +991,14 @@ impl EvidentialService {
         }
 
         let committed_leaf_count = graph.mmr_len().await;
-        let reconciled = anchor
-            .reconcile_with_wal_tip(committed_leaf_count)
-            .map_err(EvidentialError::AnchorPersistenceFailed)?;
+        let anchor_for_reconcile = Arc::clone(&anchor);
+        let reconciled = tokio::task::spawn_blocking(move || {
+            anchor_for_reconcile
+                .reconcile_with_wal_tip(committed_leaf_count)
+                .map_err(EvidentialError::AnchorPersistenceFailed)
+        })
+        .await
+        .map_err(|_| EvidentialError::PersistenceActorUnavailable)??;
         if reconciled > 0 {
             tracing::warn!(
                 reconciled_orphans = reconciled,
@@ -757,12 +1007,15 @@ impl EvidentialService {
             );
         }
 
+        let persistence =
+            EvidentialPersistenceActor::spawn(conn, anchor, persistence_envelope.max_in_flight)?;
+
         Ok(Self {
-            wal: StdMutex::new(conn),
+            persistence,
+            in_flight_permits: Semaphore::new(persistence_envelope.max_in_flight),
             graph,
             write_lock: AsyncMutex::new(()),
             signing_key,
-            anchor,
             persistence_envelope,
         })
     }
@@ -793,6 +1046,12 @@ impl EvidentialService {
         envelope: EvidenceEnvelope,
         workload_identity: Option<WorkloadIdentity>,
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
+        let _in_flight_permit =
+            self.in_flight_permits
+                .try_acquire()
+                .map_err(|_| EvidentialError::QueueSaturated {
+                    max_in_flight: self.persistence_envelope.max_in_flight,
+                })?;
         let _write_guard = self.write_lock.lock().await;
 
         let workload_identity =
@@ -815,7 +1074,8 @@ impl EvidentialService {
                     "same record_hash bound to different envelope".into(),
                 ));
             }
-            let (mmr_root, leaf_index, anchor_ref, persisted_wi) = self.load_persisted_meta(id)?;
+            let (mmr_root, leaf_index, anchor_ref, persisted_wi) =
+                self.load_persisted_meta(id).await?;
             if persisted_wi != workload_identity {
                 return Err(EvidentialError::WorkloadIdentityMismatch);
             }
@@ -823,16 +1083,10 @@ impl EvidentialService {
             return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref, persisted_wi);
         }
 
-        // Calcula a próxima raiz MMR determinística antes de abrir a transação WAL.
-        let existing_hashes = self.graph.record_hashes().await;
-        let next_leaf_index = existing_hashes.len();
+        // Calcula em O(log N) a próxima raiz MMR determinística a partir dos picos atuais.
+        let next_leaf_index = self.graph.mmr_len().await;
         let next_mmr_len = next_leaf_index + 1;
-        let mut preview_mmr = Mmr::new();
-        for h in &existing_hashes {
-            preview_mmr.append(h.0);
-        }
-        preview_mmr.append(id.0);
-        let next_mmr_root = Digest32(preview_mmr.root());
+        let next_mmr_root = self.preview_next_root(id).await;
 
         let envelope_json = serde_json::to_string(&envelope).map_err(|e| {
             EvidentialError::WalSqlite(format!("falha ao serializar envelope: {e}"))
@@ -843,50 +1097,18 @@ impl EvidentialService {
         let record_hex = id.to_hex();
         let mmr_root_hex = next_mmr_root.to_hex();
 
-        let anchor_ref = {
-            let mut conn = self.wal.lock().map_err(|_| EvidentialError::LockPoisoned)?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-
-            // Estagia o registro na transação SQLite WAL antes de persistir a âncora.
-            tx.execute(
-                "INSERT INTO evidential_records
-                    (record_hash, envelope_json, workload_identity_json, mmr_root, leaf_index, anchor_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    record_hex,
-                    envelope_json,
-                    workload_identity_json,
-                    mmr_root_hex,
-                    i64::try_from(next_leaf_index).unwrap_or(i64::MAX),
-                    "PENDING_ANCHOR",
-                ],
-            )
-            .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-
-            // Ancoragem obrigatória ANTES do commit do WAL; qualquer falha provoca rollback atômico.
-            let anchor_ref = match self
-                .anchor
-                .persist_anchor(id, next_mmr_root, next_leaf_index)
-            {
-                Ok(reference) => reference,
-                Err(anchor_err) => {
-                    let _ = tx.rollback();
-                    return Err(EvidentialError::AnchorPersistenceFailed(anchor_err));
-                }
-            };
-
-            tx.execute(
-                "UPDATE evidential_records SET anchor_ref = ?1 WHERE record_hash = ?2",
-                params![anchor_ref, record_hex],
-            )
-            .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-
-            tx.commit()
-                .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-            anchor_ref
-        };
+        let anchor_ref = self
+            .persistence
+            .persist_append(PersistAppendPayload {
+                record_hash: id,
+                record_hex,
+                envelope_json,
+                workload_identity_json,
+                next_mmr_root,
+                mmr_root_hex,
+                next_leaf_index,
+            })
+            .await?;
 
         self.graph
             .append_verified(envelope)
@@ -967,40 +1189,11 @@ impl EvidentialService {
         Ok(())
     }
 
-    fn load_persisted_meta(
+    async fn load_persisted_meta(
         &self,
         record_hash: Digest32,
     ) -> Result<(Digest32, usize, String, WorkloadIdentity), EvidentialError> {
-        let conn = self.wal.lock().map_err(|_| EvidentialError::LockPoisoned)?;
-        let row: Option<(String, i64, String, String)> = conn
-            .query_row(
-                "SELECT mmr_root, leaf_index, anchor_ref, workload_identity_json FROM evidential_records WHERE record_hash = ?1",
-                params![record_hash.to_hex()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-        let (root_hex, leaf_idx, anchor_ref, wi_json) = row.ok_or_else(|| {
-            EvidentialError::WalSqlite("metadados de registro ausentes no WAL evidencial".into())
-        })?;
-        let root_bytes = hex::decode(root_hex)
-            .map_err(|e| EvidentialError::WalSqlite(format!("mmr_root hex inválido: {e}")))?;
-        let root_arr: [u8; 32] = root_bytes
-            .try_into()
-            .map_err(|_| EvidentialError::WalSqlite("mmr_root deve ter 32 bytes".into()))?;
-        let workload_identity: WorkloadIdentity = serde_json::from_str(&wi_json).map_err(|e| {
-            EvidentialError::WalSqlite(format!("WorkloadIdentity corrompida no WAL: {e}"))
-        })?;
-        workload_identity
-            .validate()
-            .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
-        let leaf_index = usize::try_from(leaf_idx).unwrap_or(0);
-        Ok((
-            Digest32(root_arr),
-            leaf_index,
-            anchor_ref,
-            workload_identity,
-        ))
+        self.persistence.load_persisted_meta(record_hash).await
     }
 
     fn sign_receipt(
@@ -1047,21 +1240,14 @@ impl EvidentialService {
         (self.graph.mmr_root().await, self.graph.mmr_len().await)
     }
 
-    /// Verifica conectividade do SQLite WAL evidencial.
-    pub fn health_check(&self) -> Result<(), EvidentialError> {
-        let conn = self.wal.lock().map_err(|_| EvidentialError::LockPoisoned)?;
-        let _: i64 = conn
-            .query_row("SELECT 1", [], |row| row.get(0))
-            .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-        Ok(())
+    /// Verifica conectividade do SQLite WAL evidencial sem bloquear o runtime Tokio.
+    pub async fn health_check(&self) -> Result<(), EvidentialError> {
+        self.persistence.health_check().await
     }
 
-    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` no SQLite WAL evidencial.
-    pub fn wal_checkpoint_truncate(&self) -> Result<(), EvidentialError> {
-        let conn = self.wal.lock().map_err(|_| EvidentialError::LockPoisoned)?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-        Ok(())
+    /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` no SQLite WAL evidencial via actor dedicado.
+    pub async fn wal_checkpoint_truncate(&self) -> Result<(), EvidentialError> {
+        self.persistence.wal_checkpoint_truncate().await
     }
 }
 
@@ -1170,7 +1356,7 @@ where
         }
     }
 
-    if let Err(err) = service.wal_checkpoint_truncate() {
+    if let Err(err) = service.wal_checkpoint_truncate().await {
         tracing::warn!(error = %err, "falha no checkpoint WAL evidencial durante encerramento");
     }
 
@@ -1238,7 +1424,7 @@ async fn handle_evidential_connection(
         match serde_json::from_str::<EvidentialIpcCommand>(line.trim()) {
             Ok(EvidentialIpcCommand::Health) => {
                 let (mmr_root, mmr_len) = service.mmr_state().await;
-                match service.health_check() {
+                match service.health_check().await {
                     Ok(()) => EvidentialIpcResponse {
                         ok: true,
                         mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),

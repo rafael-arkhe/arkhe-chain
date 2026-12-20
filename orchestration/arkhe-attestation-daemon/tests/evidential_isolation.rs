@@ -885,3 +885,354 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
 
     daemon.stop();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn evidential_append_scales_sublinearly_and_does_not_starve_tokio_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    use arkhe_attestation_daemon::{
+        AnchorPersistence, EvidentialPersistenceEnvelope, EvidentialService,
+    };
+    use arkhe_mmr::Mmr;
+    use rusqlite::params;
+
+    struct BarrierAnchorStore {
+        started: AtomicBool,
+        gate: (Mutex<bool>, Condvar),
+    }
+
+    impl BarrierAnchorStore {
+        fn new() -> Self {
+            Self {
+                started: AtomicBool::new(false),
+                gate: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &self.gate;
+            let mut released = lock.lock().expect("lock gate");
+            *released = true;
+            cvar.notify_all();
+        }
+    }
+
+    impl AnchorPersistence for BarrierAnchorStore {
+        fn persist_anchor(
+            &self,
+            _record_hash: Digest32,
+            mmr_root: Digest32,
+            leaf_index: usize,
+        ) -> Result<String, String> {
+            self.started.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &self.gate;
+            let guard = lock.lock().expect("lock gate");
+            let (guard, timeout_res) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(2), |released| !*released)
+                .expect("wait_timeout_while");
+            if !*guard || timeout_res.timed_out() {
+                return Err(
+                    "timeout aguardando liberação de tarefa Tokio concorrente (worker bloqueado)"
+                        .into(),
+                );
+            }
+            Ok(format!("barrier-anchor:{leaf_index}:{}", mmr_root.to_hex()))
+        }
+    }
+
+    struct TimingAnchorStore {
+        append_started_at: Mutex<Option<Instant>>,
+        pre_anchor_total: Mutex<Duration>,
+    }
+
+    impl TimingAnchorStore {
+        fn new() -> Self {
+            Self {
+                append_started_at: Mutex::new(None),
+                pre_anchor_total: Mutex::new(Duration::ZERO),
+            }
+        }
+
+        fn mark_append_start(&self) {
+            *self.append_started_at.lock().expect("lock start") = Some(Instant::now());
+        }
+
+        fn take_pre_anchor_total(&self) -> Duration {
+            let mut total = self.pre_anchor_total.lock().expect("lock total");
+            let out = *total;
+            *total = Duration::ZERO;
+            out
+        }
+    }
+
+    impl AnchorPersistence for TimingAnchorStore {
+        fn persist_anchor(
+            &self,
+            _record_hash: Digest32,
+            mmr_root: Digest32,
+            leaf_index: usize,
+        ) -> Result<String, String> {
+            if let Some(started) = self.append_started_at.lock().expect("lock start").take() {
+                *self.pre_anchor_total.lock().expect("lock total") += started.elapsed();
+            }
+            Ok(format!("timing-anchor:{leaf_index}:{}", mmr_root.to_hex()))
+        }
+    }
+
+    fn seed_evidential_wal(db_path: &Path, count: usize) -> (Mmr, Digest32) {
+        let mut conn = Connection::open(db_path).expect("abrir SQLite WAL para seed");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS evidential_records (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 record_hash TEXT UNIQUE NOT NULL,
+                 envelope_json TEXT NOT NULL,
+                 workload_identity_json TEXT NOT NULL,
+                 mmr_root TEXT NOT NULL,
+                 leaf_index INTEGER NOT NULL,
+                 anchor_ref TEXT NOT NULL
+             );",
+        )
+        .expect("criar esquema WAL");
+
+        let wi = sample_workload_identity("seed-worker");
+        let wi_json = serde_json::to_string(&wi).expect("serializar wi");
+        let mut mmr = Mmr::new();
+        let mut last_hash = Digest32::ZERO;
+
+        let tx = conn.transaction().expect("abrir transação seed");
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO evidential_records
+                        (record_hash, envelope_json, workload_identity_json, mmr_root, leaf_index, anchor_ref)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .expect("preparar insert seed");
+            for idx in 0..count {
+                let tag = format!("seed-{idx}");
+                let env = WormGraph::build_canonical_envelope(
+                    "SublinearScaleSeed",
+                    Digest32::blake3(b"EV:SCALE:SUBJ", tag.as_bytes()),
+                    Digest32::blake3(b"EV:SCALE:PAY", tag.as_bytes()),
+                    None,
+                    vec![],
+                );
+                mmr.append(env.record_hash.0);
+                let root = Digest32(mmr.root());
+                let env_json = serde_json::to_string(&env).expect("serializar envelope");
+                let anchor_ref = format!("seed-anchor:{idx}:{}", root.to_hex());
+                stmt.execute(params![
+                    env.record_hash.to_hex(),
+                    env_json,
+                    &wi_json,
+                    root.to_hex(),
+                    i64::try_from(idx).expect("idx cabe em i64"),
+                    anchor_ref,
+                ])
+                .expect("inserir linha seed");
+                last_hash = env.record_hash;
+            }
+        }
+        tx.commit().expect("commit seed");
+        (mmr, last_hash)
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Validação de isolamento de I/O bloqueante (current_thread) e backpressure fail-closed.
+    assert!(
+        matches!(
+            EvidentialPersistenceEnvelope::new(0),
+            Err(EvidentialError::InvalidPersistenceEnvelope(_))
+        ),
+        "max_in_flight == 0 deve falhar fechado"
+    );
+
+    let barrier_anchor = Arc::new(BarrierAnchorStore::new());
+    let svc_barrier = Arc::new(
+        EvidentialService::open_with_envelope(
+            &tmp.path().join("barrier.sqlite"),
+            EvidentialSigningKey::generate().expect("keygen"),
+            Arc::clone(&barrier_anchor) as Arc<dyn AnchorPersistence>,
+            EvidentialPersistenceEnvelope::new(1).expect("envelope válido"),
+        )
+        .await
+        .expect("abrir serviço com BarrierAnchorStore"),
+    );
+
+    let env_blocking = WormGraph::build_canonical_envelope(
+        "BlockingOffloadCheck",
+        Digest32::blake3(b"EV:OFFLOAD:SUBJ", b"1"),
+        Digest32::blake3(b"EV:OFFLOAD:PAY", b"1"),
+        None,
+        vec![],
+    );
+    let env_overflow = WormGraph::build_canonical_envelope(
+        "BlockingOffloadOverflow",
+        Digest32::blake3(b"EV:OFFLOAD:SUBJ", b"2"),
+        Digest32::blake3(b"EV:OFFLOAD:PAY", b"2"),
+        None,
+        vec![],
+    );
+
+    let svc_bg = Arc::clone(&svc_barrier);
+    let append_task = tokio::spawn(async move {
+        svc_bg
+            .append(env_blocking, Some(sample_workload_identity("offload-1")))
+            .await
+    });
+
+    // Aguarda a thread bloqueante entrar em `persist_anchor` enquanto o worker único Tokio segue livre.
+    let mut observed_start = false;
+    for _ in 0..100 {
+        if barrier_anchor.started.load(Ordering::SeqCst) {
+            observed_start = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        observed_start,
+        "persist_anchor deve iniciar na thread dedicada sem travar o worker Tokio"
+    );
+
+    // Enquanto `persist_anchor` bloqueia, o runtime Tokio single-thread continua executando timers
+    // e a segunda chamada concorrente acima de `max_in_flight = 1` falha fechada com QueueSaturated.
+    let mut worker_ticks = 0usize;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        worker_ticks += 1;
+    }
+    assert_eq!(
+        worker_ticks, 5,
+        "worker Tokio não pode sofrer starvation durante I/O síncrono de persistência"
+    );
+
+    let saturated = svc_barrier
+        .append(env_overflow, Some(sample_workload_identity("offload-2")))
+        .await;
+    assert!(
+        matches!(saturated, Err(EvidentialError::QueueSaturated { max_in_flight: 1 })),
+        "fila saturada deve falhar fechada com QueueSaturated(max_in_flight=1), obtido: {saturated:?}"
+    );
+
+    // Libera a barreira a partir do worker Tokio (impossível se o I/O bloqueante estivesse inline).
+    barrier_anchor.release();
+    let receipt = append_task
+        .await
+        .expect("join append_task")
+        .expect("append deve completar após liberação da barreira");
+    assert_eq!(receipt.leaf_index, 0);
+    assert_eq!(receipt.mmr_len, 1);
+
+    // 2. Paridade criptográfica da prévia incremental O(log N) e escalabilidade sublinear.
+    const SMALL_N: usize = 16;
+    const LARGE_N: usize = 6_000;
+
+    let small_db = tmp.path().join("scale-small.sqlite");
+    let large_db = tmp.path().join("scale-large.sqlite");
+    let (mut small_ref_mmr, _) = seed_evidential_wal(&small_db, SMALL_N);
+    let (mut large_ref_mmr, _) = seed_evidential_wal(&large_db, LARGE_N);
+
+    let small_anchor = Arc::new(TimingAnchorStore::new());
+    let large_anchor = Arc::new(TimingAnchorStore::new());
+
+    let small_svc = EvidentialService::open(
+        &small_db,
+        EvidentialSigningKey::generate().expect("keygen small"),
+        Arc::clone(&small_anchor) as Arc<dyn AnchorPersistence>,
+    )
+    .await
+    .expect("abrir small_svc");
+    let large_svc = EvidentialService::open(
+        &large_db,
+        EvidentialSigningKey::generate().expect("keygen large"),
+        Arc::clone(&large_anchor) as Arc<dyn AnchorPersistence>,
+    )
+    .await
+    .expect("abrir large_svc");
+
+    // Verifica paridade exata de `preview_next_root` e `append` cruzando fronteiras de potência de 2 (16..34).
+    let mut small_envelopes = Vec::with_capacity(18);
+    for i in 0..18 {
+        let tag = format!("small-append-{i}");
+        small_envelopes.push(WormGraph::build_canonical_envelope(
+            "SublinearParityCheck",
+            Digest32::blake3(b"EV:PARITY:SUBJ", tag.as_bytes()),
+            Digest32::blake3(b"EV:PARITY:PAY", tag.as_bytes()),
+            None,
+            vec![],
+        ));
+    }
+    for (i, env) in small_envelopes.into_iter().enumerate() {
+        let preview = small_svc.preview_next_root(env.record_hash).await;
+        small_ref_mmr.append(env.record_hash.0);
+        let expected_root = Digest32(small_ref_mmr.root());
+        assert_eq!(
+            preview, expected_root,
+            "preview_next_root divergiu do MMR de referência na iteração {i}"
+        );
+        small_anchor.mark_append_start();
+        let rec = small_svc
+            .append(env, Some(sample_workload_identity("scale-small")))
+            .await
+            .expect("append small");
+        assert_eq!(rec.mmr_root, expected_root);
+    }
+    let small_pre_anchor_elapsed = small_anchor.take_pre_anchor_total();
+
+    // Mede 64 prévias incrementais em N=6_000 (O(log N) conclui em poucos milissegundos).
+    let preview_probe_start = Instant::now();
+    for i in 0..64u64 {
+        let probe_leaf = Digest32::blake3(b"EV:PREVIEW:PROBE", &i.to_le_bytes());
+        let _ = large_svc.preview_next_root(probe_leaf).await;
+    }
+    let large_preview_elapsed = preview_probe_start.elapsed();
+    assert!(
+        large_preview_elapsed < Duration::from_millis(100),
+        "64 chamadas a preview_next_root em N={LARGE_N} devem ser O(log N) (<100ms), obtido: {large_preview_elapsed:?}"
+    );
+
+    // Mede 18 appends em N=6_000 e valida paridade exata + escalabilidade sublinear frente a N=16.
+    let mut large_envelopes = Vec::with_capacity(18);
+    for i in 0..18 {
+        let tag = format!("large-append-{i}");
+        large_envelopes.push(WormGraph::build_canonical_envelope(
+            "SublinearScaleAppend",
+            Digest32::blake3(b"EV:LARGE:SUBJ", tag.as_bytes()),
+            Digest32::blake3(b"EV:LARGE:PAY", tag.as_bytes()),
+            None,
+            vec![],
+        ));
+    }
+    for (i, env) in large_envelopes.into_iter().enumerate() {
+        let preview = large_svc.preview_next_root(env.record_hash).await;
+        large_ref_mmr.append(env.record_hash.0);
+        let expected_root = Digest32(large_ref_mmr.root());
+        assert_eq!(
+            preview, expected_root,
+            "preview_next_root em N={LARGE_N} divergiu do MMR de referência na iteração {i}"
+        );
+        large_anchor.mark_append_start();
+        let rec = large_svc
+            .append(env, Some(sample_workload_identity("scale-large")))
+            .await
+            .expect("append large");
+        assert_eq!(rec.mmr_root, expected_root);
+    }
+    let large_pre_anchor_elapsed = large_anchor.take_pre_anchor_total();
+
+    // Isola a fase pré-âncora (sem ruído de fsync do COMMIT SQLite): com crescimento de 375x
+    // (16 -> 6_000), O(log N) permanece em poucos milissegundos (~1x), enquanto reconstrução O(N)
+    // explode linearmente em centenas de milissegundos.
+    let max_allowed = small_pre_anchor_elapsed.saturating_mul(5) + Duration::from_millis(40);
+    assert!(
+        large_pre_anchor_elapsed <= max_allowed,
+        "EvidentialService::append não escalou sublinearmente na prévia MMR entre N={SMALL_N} ({small_pre_anchor_elapsed:?}) e N={LARGE_N} ({large_pre_anchor_elapsed:?}); limite={max_allowed:?}"
+    );
+}

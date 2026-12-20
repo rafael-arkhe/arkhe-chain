@@ -16,7 +16,7 @@ pub use evidential::{
 };
 
 pub use ipc::{
-    build_health_registry, send_ipc_command, serve_unix_socket,
+    build_health_registry, build_health_registry_with_timeout, send_ipc_command, serve_unix_socket,
     serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_persistence_policy_and_shutdown,
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
@@ -25,7 +25,7 @@ pub use ipc::{
     AttestationPersistenceError, AuthorIdentity, DurablePersistenceProof,
     IndependentReplicatorIdentity, LedgerMmrPersistence, RealtimePolicyVersionProvider,
     RequestPolicyBindingProvider, SignedCoiDeclaration, ThirdPartyAttestationHeader,
-    COI_DECLARATION_DOMAIN, DEFAULT_SHUTDOWN_TIMEOUT,
+    COI_DECLARATION_DOMAIN, DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
 };
 pub use ledger::{
     AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilityPolicy,
