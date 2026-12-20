@@ -6,6 +6,7 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -229,8 +230,21 @@ contract ActionGateTrustDecayTest is Test {
         safetyPlane.approveRecoveryAction(disarmHash);
         vm.prank(address(0x2002));
         safetyPlane.approveRecoveryAction(disarmHash);
+        bytes32 envelopeDigest = keccak256("trust-decay-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("trust-decay-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(GUARDIAN_PK, proofDigest);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(pr, ps, pv),
+            pubkey: abi.encodePacked(guardian),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(address(0x2002));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(proof);
 
         // 4c. REJECTED_MODEL_NOT_ALLOWED bloqueia mesmo com confiança máxima e days == 0.
         bytes32 propUnlisted = keccak256("proposal-unlisted");

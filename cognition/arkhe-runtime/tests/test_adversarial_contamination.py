@@ -86,6 +86,16 @@ from arkhe_runtime.operational_governance import (
     issue_capability_token,
     sign_external_effect_receipt,
 )
+from arkhe_runtime.pretraining_shard_verifier import (
+    load_eval_suite_texts,
+    sha256_file,
+    validate_promoted_pretraining_pin,
+    verify_promoted_manifests,
+    verify_shards_on_disk,
+)
+from arkhe_runtime.pretraining_shard_verifier import (
+    main as shard_verifier_main,
+)
 from arkhe_runtime.viability_observatory import AvcObservationInput
 
 NOW = 1_760_100_000
@@ -973,6 +983,278 @@ def test_pretraining_manifest_blocks_contaminated_eval_overlap():
     assert ContaminationSignalKind.NGRAM_OVERLAP.value in report.reasons
 
 
+def test_pretraining_manifest_rejects_unpinned_model_pin_and_verifies_shards_on_disk(
+    tmp_path: Path,
+):
+    """Teste em consumidor: rejeita pin_id='unpinned' e verifica shards reais em disco contra suítes v1/v2."""
+    repo_root = Path(__file__).resolve().parents[3]
+    v1_suite = repo_root / "cognition" / "benchmarks" / "v1" / "suite.jsonl"
+    v2_suite = repo_root / "cognition" / "benchmarks" / "v2" / "suite.jsonl"
+    unpinned_pin_file = repo_root / "models" / "pins" / "unpinned.toml"
+    assert v1_suite.is_file()
+    assert v2_suite.is_file()
+    assert unpinned_pin_file.is_file()
+
+    fx = _make_full_assurance_fixture()
+    base_manifest = fx["manifest"]
+
+    shard_a = tmp_path / "pretrain-ptbr-001.jsonl"
+    shard_b = tmp_path / "pretrain-code-002.jsonl"
+    shard_a.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "sistema distribuido deterministico para verificacao formal de contratos "
+                    "em portugues brasileiro"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    shard_b.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "fn verificar_integridade_bloco(bytes: &[u8]) -> [u8; 32] { "
+                    "sha256_digest(bytes) }"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    valid_pin_file = tmp_path / "arkhe-7b-pinned-20261219.toml"
+    valid_pin_file.write_text(
+        'id = "arkhe-7b-pinned-20261219"\n'
+        f'snapshot = "sha256:{_hex64("f")}"\n'
+        "temperature = 0.0\n"
+        "seed = 17\n"
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
+
+    clean_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=7.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id="pretrain-ptbr-001",
+                sha256=sha256_file(shard_a),
+                token_count=256,
+            ),
+            ShardManifestEntry(
+                shard_id="pretrain-code-002",
+                sha256=sha256_file(shard_b),
+                token_count=192,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-cognition-bench-v1", "f6-cognition-bench-v2"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("3"),
+        ),
+        tokenizer=FrozenBpeTokenizerSpec(
+            kind="byte_level_bpe",
+            vocab_size=65_536,
+            frozen_sha256=_hex64("4"),
+            supported_domains=("pt-BR", "code"),
+            pt_br_fertility=1.42,
+            max_pt_br_fertility=1.8,
+        ),
+    )
+
+    # 1. ExperimentManifest de pré-treino rejeita explicitamente pin_id == "unpinned" e caminho unpinned.toml
+    for forbidden_pin in (
+        "unpinned",
+        "UNPINNED",
+        "models/pins/unpinned.toml",
+        "pins/unpinned.toml",
+    ):
+        unpinned_manifest = replace(
+            base_manifest,
+            is_pretraining=True,
+            pretraining_data_contract=clean_contract,
+            pin_id=forbidden_pin,
+        )
+        with pytest.raises(ExperimentContractError) as exc_unpinned:
+            unpinned_manifest.validate()
+        assert exc_unpinned.value.reason == "unpinned_model_pin_rejected"
+
+    unpinned_model_manifest = replace(
+        base_manifest,
+        model=replace(base_manifest.model, pin_id="unpinned"),
+        is_pretraining=True,
+        pretraining_data_contract=clean_contract,
+    )
+    with pytest.raises(ExperimentContractError) as exc_model_unpinned:
+        unpinned_model_manifest.validate()
+    assert exc_model_unpinned.value.reason == "unpinned_model_pin_rejected"
+
+    # 2. Manifesto de pré-treino com pin formal válido passa e altera experiment_hash()
+    pinned_manifest = replace(
+        base_manifest,
+        model=replace(base_manifest.model, pin_id="arkhe-7b-pinned-20261219"),
+        is_pretraining=True,
+        pretraining_data_contract=clean_contract,
+        pin_id="arkhe-7b-pinned-20261219",
+    )
+    pinned_manifest.validate()
+    assert (
+        pinned_manifest.experiment_hash()
+        != replace(
+            base_manifest,
+            is_pretraining=True,
+            pretraining_data_contract=clean_contract,
+        ).experiment_hash()
+    )
+
+    # 3. Verificação offline em disco: shards limpos + suítes reais v1/v2 + pin formal passam com 0% de contaminação
+    eval_suites = {
+        "f2-cognition-bench-v1": v1_suite,
+        "f6-cognition-bench-v2": v2_suite,
+    }
+    shard_map = {
+        "pretrain-ptbr-001": shard_a,
+        "pretrain-code-002": shard_b,
+    }
+    clean_report = verify_shards_on_disk(
+        clean_contract,
+        shard_map,
+        eval_suites,
+        pin_path=valid_pin_file,
+        manifest=pinned_manifest,
+        fail_closed=True,
+    )
+    assert isinstance(clean_report, ShardVerificationReport)
+    assert clean_report.passed is True
+    assert clean_report.verified_shards == ("pretrain-code-002", "pretrain-ptbr-001")
+    assert clean_report.total_tokens == 448
+    assert clean_report.eval_contamination_rate_pct == 0.0
+    assert clean_report.contaminated_shards == ()
+    assert clean_report.hash_mismatches == ()
+    assert clean_report.missing_shards == ()
+    assert clean_report.pin_id == "arkhe-7b-pinned-20261219"
+    assert len(clean_report.report_digest) == 64
+    assert clean_report.report_digest == clean_report.compute_digest()
+
+    # 4. Pinagem apontando para models/pins/unpinned.toml falha fechado
+    with pytest.raises(ExperimentContractError) as exc_pin_file:
+        validate_promoted_pretraining_pin(unpinned_pin_file)
+    assert exc_pin_file.value.reason == "unpinned_model_pin_rejected"
+
+    with pytest.raises(ExperimentContractError) as exc_disk_unpinned:
+        verify_shards_on_disk(
+            clean_contract,
+            shard_map,
+            eval_suites,
+            pin_path=unpinned_pin_file,
+            fail_closed=True,
+        )
+    assert exc_disk_unpinned.value.reason == "unpinned_model_pin_rejected"
+
+    # 5. Adulteração de 1 byte em shard em disco falha fechado por divergência SHA-256
+    shard_b.write_text(shard_b.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    tampered_report = verify_shards_on_disk(
+        clean_contract,
+        shard_map,
+        eval_suites,
+        pin_path=valid_pin_file,
+        fail_closed=False,
+    )
+    assert tampered_report.passed is False
+    assert tampered_report.hash_mismatches == ("pretrain-code-002",)
+    assert "shard_sha256_mismatch" in tampered_report.reasons
+
+    # 6. Contaminação real com amostra da suíte v2 em disco eleva eval_contamination_rate_pct > 0 e falha fechado
+    v2_texts = load_eval_suite_texts({"f6-cognition-bench-v2": v2_suite})["f6-cognition-bench-v2"]
+    leaked_v2_text = next(t for t in v2_texts if len(t.split()) >= 5)
+    contaminated_shard = tmp_path / "pretrain-leaked-v2.jsonl"
+    contaminated_shard.write_text(
+        json.dumps({"text": f"prefixo sintetico {leaked_v2_text} sufixo"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    contaminated_contract = replace(
+        clean_contract,
+        shards=(
+            ShardManifestEntry(
+                shard_id="pretrain-leaked-v2",
+                sha256=sha256_file(contaminated_shard),
+                token_count=64,
+            ),
+        ),
+    )
+    contaminated_report = verify_shards_on_disk(
+        contaminated_contract,
+        {"pretrain-leaked-v2": contaminated_shard},
+        eval_suites,
+        pin_path=valid_pin_file,
+        fail_closed=False,
+    )
+    assert contaminated_report.passed is False
+    assert contaminated_report.eval_contamination_rate_pct > 0.0
+    assert contaminated_report.contaminated_shards == ("pretrain-leaked-v2",)
+    assert "eval_contamination_detected" in contaminated_report.reasons
+
+    with pytest.raises(ExperimentContractError) as exc_contam:
+        verify_shards_on_disk(
+            contaminated_contract,
+            {"pretrain-leaked-v2": contaminated_shard},
+            eval_suites,
+            pin_path=valid_pin_file,
+            fail_closed=True,
+        )
+    assert exc_contam.value.reason == "eval_contamination_detected"
+
+    # 7. Auditoria de manifestos promovidos em disco rejeita JSON com pin_id="unpinned"
+    bad_manifest_json = tmp_path / "promoted-pretrain-bad.json"
+    bad_manifest_json.write_text(
+        json.dumps({"is_pretraining": True, "pin_id": "unpinned"}),
+        encoding="utf-8",
+    )
+    violations = verify_promoted_manifests([bad_manifest_json])
+    assert len(violations) == 1
+    assert "unpinned_model_pin_rejected" in violations[0]
+
+    # 8. CLI do gate de CI passa com --ci-fixture-check e falha ao validar unpinned.toml ou shard contaminado
+    assert (
+        shard_verifier_main(
+            [
+                "--ci-fixture-check",
+                "--v1-suite",
+                str(v1_suite),
+                "--v2-suite",
+                str(v2_suite),
+                "--unpinned-pin",
+                str(unpinned_pin_file),
+            ]
+        )
+        == 0
+    )
+    assert shard_verifier_main(["--pin-file", str(unpinned_pin_file)]) == 1
+    assert (
+        shard_verifier_main(
+            [
+                "--shard",
+                f"pretrain-leaked-v2={contaminated_shard}",
+                "--v1-suite",
+                str(v1_suite),
+                "--v2-suite",
+                str(v2_suite),
+                "--pin-file",
+                str(valid_pin_file),
+            ]
+        )
+        == 1
+    )
+
+
 def test_disk_shard_verifier_blocks_sha256_tampering_and_v2_suite_leakage(tmp_path: Path):
     """Verifica fail-closed em disco: SHA-256 streaming, MinHash/LSH, vazamento v2 e consumidor F6."""
     fx = _make_full_assurance_fixture()
@@ -1209,3 +1491,229 @@ def test_disk_shard_verifier_blocks_sha256_tampering_and_v2_suite_leakage(tmp_pa
     assert leaked_decision.status == AssuranceGateStatus.FAILED
     assert leaked_decision.protocol_assurance_passed is False
     assert "contamination_detected:ngram_overlap" in leaked_decision.reasons
+
+
+def test_verify_shards_on_disk_reports_item_level_and_per_suite_contamination(tmp_path: Path):
+    """Garante paridade de cálculo por item e preenchimento de suite_contamination_rates_pct em verify_shards_on_disk."""
+    # Suítes sintéticas controladas: 4 itens em f2-suite-alpha e 2 itens em f6-suite-beta (total = 6 itens).
+    # Cada item possui > 5 tokens para que a taxa por n-grama divirja da taxa por item (1/6 = 16.666667%).
+    suite_alpha = tmp_path / "f2-suite-alpha.jsonl"
+    suite_alpha.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "alpha-1",
+                        "prompt": (
+                            "resolva o sistema linear esparso usando fatoracao cholesky "
+                            "deterministica com precisao dupla em malha regular"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-2",
+                        "prompt": (
+                            "derive a complexidade assintotica do algoritmo de ordenacao "
+                            "por intercalacao externa em blocos sequenciais"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-3",
+                        "prompt": (
+                            "verifique a invariancia topologica de arvores rubro negras "
+                            "apos insercoes balanceadas consecutivas"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "alpha-4",
+                        "prompt": (
+                            "calcule o espectro de autovalores de matrizes simetricas "
+                            "tridiagonais por iteracao qr deslocada"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    suite_beta = tmp_path / "f6-suite-beta.jsonl"
+    suite_beta.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "beta-1",
+                        "prompt": (
+                            "modele a propagacao acustica em dutos cilindricos com "
+                            "condicoes de contorno absorventes estacionarias"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "id": "beta-2",
+                        "prompt": (
+                            "estime a taxa de decaimento radioativo em cadeias acopladas "
+                            "com integracao numerica simplética"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    eval_suites = {
+        "f2-suite-alpha": suite_alpha,
+        "f6-suite-beta": suite_beta,
+    }
+
+    valid_pin = tmp_path / "arkhe-item-parity-pin.toml"
+    valid_pin.write_text(
+        'id = "arkhe-item-parity-pin"\n'
+        f'snapshot = "sha256:{_hex64("c")}"\n'
+        "temperature = 0.0\n"
+        "seed = 17\n"
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
+
+    clean_shard = tmp_path / "shard-clean.jsonl"
+    clean_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "engenharia agricola tropical com irrigacao gotejada controlada "
+                    "por sensores capacitivos no cerrado brasileiro"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    leaked_shard = tmp_path / "shard-leaked.jsonl"
+    leaked_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "documento de pre treino contendo trecho vazado: "
+                    "resolva o sistema linear esparso usando fatoracao cholesky "
+                    "deterministica com precisao dupla em malha regular"
+                )
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _make_contract(shard_id: str, shard_path: Path) -> PretrainingDataTokenizerContract:
+        return PretrainingDataTokenizerContract(
+            model_scale_billions=7.0,
+            shards=(
+                ShardManifestEntry(
+                    shard_id=shard_id,
+                    sha256=sha256_file(shard_path),
+                    token_count=128,
+                ),
+            ),
+            minhash_lsh=MinHashLshConfig(num_perm=64, lsh_threshold=0.8, ngram_size=5, num_bands=8),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=("f2-suite-alpha", "f6-suite-beta"),
+                ngram_size=5,
+                blocked_ngrams_index_sha256=_hex64("3"),
+            ),
+            tokenizer=FrozenBpeTokenizerSpec(
+                kind="byte_level_bpe",
+                vocab_size=65_536,
+                frozen_sha256=_hex64("4"),
+                supported_domains=("pt-BR", "code"),
+                pt_br_fertility=1.42,
+                max_pt_br_fertility=1.8,
+            ),
+        )
+
+    # 1. Controle limpo: 0/6 itens contaminados e taxas por suíte preenchidas com 0.0
+    clean_contract = _make_contract("shard-clean", clean_shard)
+    clean_map = {"shard-clean": clean_shard}
+    clean_report = verify_shards_on_disk(
+        clean_contract,
+        clean_map,
+        eval_suites,
+        pin_path=valid_pin,
+        fail_closed=True,
+    )
+    clean_ref = verify_pretraining_shards_on_disk(
+        clean_contract,
+        clean_map,
+        benchmark_suite_paths=eval_suites,
+    )
+    assert clean_report.passed is True
+    assert clean_report.total_eval_items == 6
+    assert clean_report.contaminated_eval_items == 0
+    assert clean_report.eval_contamination_rate_pct == 0.0
+    assert clean_report.suite_contamination_rates_pct == {
+        "f2-suite-alpha": 0.0,
+        "f6-suite-beta": 0.0,
+    }
+    assert clean_report.eval_contamination_rate_pct == clean_ref.eval_contamination_rate_pct
+    assert clean_report.suite_contamination_rates_pct == clean_ref.suite_contamination_rates_pct
+    assert clean_report.contaminated_eval_items == clean_ref.contaminated_eval_items
+    assert clean_report.total_eval_items == clean_ref.total_eval_items
+    assert clean_report.documents_scanned == clean_ref.documents_scanned
+    assert clean_report.pin_id == "arkhe-item-parity-pin"
+    assert clean_report.report_digest == clean_report.compute_digest()
+
+    # 2. Vazamento de 1 item em f2-suite-alpha: taxa global = 1/6 (16.666667%), alpha = 25.0%, beta = 0.0%
+    leaked_contract = _make_contract("shard-leaked", leaked_shard)
+    leaked_map = {"shard-leaked": leaked_shard}
+    leaked_report = verify_shards_on_disk(
+        leaked_contract,
+        leaked_map,
+        eval_suites,
+        pin_path=valid_pin,
+        fail_closed=False,
+    )
+    with pytest.raises(ExperimentContractError) as exc_ref:
+        verify_pretraining_shards_on_disk(
+            leaked_contract,
+            leaked_map,
+            benchmark_suite_paths=eval_suites,
+        )
+    leaked_ref = exc_ref.value.report
+    assert leaked_ref is not None
+
+    assert leaked_report.passed is False
+    assert leaked_report.contaminated_shards == ("shard-leaked",)
+    assert "eval_contamination_detected" in leaked_report.reasons
+    assert leaked_report.total_eval_items == 6
+    assert leaked_report.contaminated_eval_items == 1
+    assert leaked_report.eval_contamination_rate_pct == round((1 / 6) * 100.0, 6)
+    assert leaked_report.suite_contamination_rates_pct == {
+        "f2-suite-alpha": 25.0,
+        "f6-suite-beta": 0.0,
+    }
+    assert leaked_report.eval_contamination_rate_pct == leaked_ref.eval_contamination_rate_pct
+    assert leaked_report.suite_contamination_rates_pct == leaked_ref.suite_contamination_rates_pct
+    assert leaked_report.contaminated_eval_items == leaked_ref.contaminated_eval_items
+    assert leaked_report.total_eval_items == leaked_ref.total_eval_items
+    assert leaked_report.documents_scanned == leaked_ref.documents_scanned
+    assert leaked_report.report_digest == leaked_report.compute_digest()

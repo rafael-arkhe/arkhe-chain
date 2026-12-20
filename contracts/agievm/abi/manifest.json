@@ -1,14 +1,14 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
+      "abi_sha256": "74667498883f7704e88fddba5256d487a102069d4739b892e3ab246d44e68b5e",
       "file": "ActionGate.json",
-      "file_sha256": "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937"
+      "file_sha256": "6981c48fbf69fdb6b10753a2adfa62b82f41c42cb55a093bdeb7d5f2d2c733a2"
     },
     "AegisPolicyRegistry": {
-      "abi_sha256": "48d8f1b8087aa477f74685aaff1bcac824559e3c87369a7ff4eeb568d34f3d7e",
+      "abi_sha256": "da39c3e0b0dff43766285b61f6b53a9489c31ec50c9fbdca56e0fd78a0fefc5f",
       "file": "AegisPolicyRegistry.json",
-      "file_sha256": "818455d1bb1c552cc5f9af42c358cb504205f7caf1aaced151886f5d1aeca2f7"
+      "file_sha256": "e6e7397a5dd86bb81ccdd7f624e91fcd281b8097e934c01506480cbdf3f0359f"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a",
+      "abi_sha256": "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
       "file": "ModelRegistry.json",
-      "file_sha256": "772b6ccbb9b7b304eef5b9501206c0fdc7100cc70109de0a389dd18675bd95e7"
+      "file_sha256": "323d9bce654d1f36bd3117979e1c59af6421e0ccf629d12f0d054de4d993ccd7"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "4a08fcd59bd20ebaf7a884ac248a4bfef32342ba3c3706c592735fd1d9a623ac",
+      "abi_sha256": "01fc1db6f0f710dd08f509746c8378e03a40ff056b93a1947eecc380f45f6789",
       "file": "SafetyPlane.json",
-      "file_sha256": "97cf4d448ba3388097a2728e5e5a0b62c98330a97cc82f14bb0e0dda08939790"
+      "file_sha256": "3b47174d8bcbf8973683c0c73da752c94478559d1013c21d1e39fda75ed5abc7"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -133,6 +133,7 @@
       "REJECTED_INVALID_SIGNATURE",
       "REJECTED_REPLAY_NONCE",
       "REJECTED_UNKNOWN_MODEL",
+      "REJECTED_MODEL_REFUTED",
       "REJECTED_CIRCUIT_BREAKER",
       "REJECTED_UNKNOWN_POLICY",
       "REJECTED_POLICY_EXPIRED",
@@ -144,6 +145,8 @@
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
       "REJECTED_HTN_VERIFIER_UNSET",
       "REJECTED_HTN_INVALID_PLAN",
+      "REJECTED_OOD_HORIZON_VIOLATION",
+      "REJECTED_PLAN_HALTED",
       "AUTHORIZED_FOR_INTEGRATION",
       "REJECTED_UNAUTHORIZED_SIGNER",
       "REJECTED_INVALID_METRICS",
@@ -212,11 +215,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "357119dcf9aa312cf918e77b83b862c805ae5076edd8f2e8d8c982b5bfaa935b",
+    "seams_sha256": "412be9e237a911877cce94b7e28b5855a0bed76940732f5fac61eb1ecbf75693",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "0da31705f44a6447523e6693845683fa3a30520f6db47775813f9c0485acaa36"
+        "sha256": "a6a2e39c7803499857c80c8f6483dbd1033e87f7d88785fb69ac9941bf96c33e"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -224,11 +227,11 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "763c350683d036f60162fedf0f05d1bcce3cb3e022ef4d83dbf245ee5aa61635"
+        "sha256": "76a8851c02ccfe8b5d5fdb6a435343f461a7bdefff7d8580feea976d460353ed"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "5575b1446321d04a09a14234c5d4b4bb96ed9cd14ac117b8629602d3d6d6dc55"
+        "sha256": "071d1b4365e793d3c16e9dac9b085b186722886cc184af1611da52719c5b830b"
       }
     }
   },

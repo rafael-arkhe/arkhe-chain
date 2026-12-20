@@ -372,12 +372,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ExecAdapterCapabilityExecutor::from_env_with_store(store.clone())
                 .map_err(std::io::Error::other)?,
         );
-        Arc::new(LiveDispatchPipeline::dual_rollout(
-            tenant_id.clone(),
-            dispatch_queue.clone(),
-            dispatch_journal,
-            dispatch_executor,
-        ))
+        let outbox_reconciliation = dispatch_executor.reconciliation_source();
+        Arc::new(
+            LiveDispatchPipeline::dual_rollout(
+                tenant_id.clone(),
+                dispatch_queue.clone(),
+                dispatch_journal,
+                dispatch_executor,
+            )
+            .with_outbox_reconciliation(outbox_reconciliation),
+        )
     } else {
         Arc::new(LiveDispatchPipeline::async_daemon(
             tenant_id.clone(),
@@ -455,6 +459,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "cognition-full"))]
     let trusted_evaluator_keys = std::collections::HashMap::new();
     let acal_monitor = Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new());
+    let jti_replay_cache = Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default());
+    let fencing_epoch_guard = Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default());
     #[cfg(feature = "cognition-full")]
     let cognitive_surface = {
         use arkhe_runtime::{
@@ -507,6 +513,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         static_dev_token: token.clone(),
                         static_dev_actor: actor.clone(),
                         allow_static_dev_token,
+                        jti_replay_cache: Arc::clone(&jti_replay_cache),
+                        fencing_epoch_guard: Arc::clone(&fencing_epoch_guard),
                     },
                     trusted_evaluator_keys.clone(),
                     Some(Arc::clone(&acal_monitor) as Arc<dyn AcalMonitor>),
@@ -538,7 +546,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
-        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        jti_replay_cache,
+        fencing_epoch_guard,
         #[cfg(feature = "cognition-full")]
         cognitive_surface,
         #[cfg(feature = "cognition-full")]

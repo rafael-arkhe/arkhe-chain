@@ -12,7 +12,7 @@ use crate::{
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     effect_ledger::{validate_effect_transition, EffectLedgerState},
     federation::FederationCoordinator,
-    http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
+    http_auth::{auth_middleware, AuthenticatedActor, EvidenceWriteScope, HttpAuthConfig},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -204,6 +204,99 @@ impl Default for SloEnvelopeConfig {
             enforce_hold_fail_closed: false,
         }
     }
+}
+
+/// Nome canônico do componente de envelope de SLO registrado no `HealthRegistry` de `/readyz`.
+pub const SLO_ENVELOPE_HEALTH_COMPONENT: &str = "slo_envelope";
+
+impl SloEnvelopeConfig {
+    /// Carrega a configuração do envelope de SLO a partir de variáveis de ambiente
+    /// opcionais (`ARKHE_SLO_*`), mantendo fallback determinístico para [`Self::default`]
+    /// quando ausentes ou inválidas.
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    fn from_env_with<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+
+        let parse_positive_usize = |key: &str, fallback: usize| -> usize {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(fallback)
+        };
+
+        let parse_non_negative_f64 = |key: &str, fallback: f64| -> f64 {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(fallback)
+        };
+
+        let parse_unit_rate = |key: &str, fallback: f64| -> f64 {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                .unwrap_or(fallback)
+        };
+
+        let parse_bool = |key: &str, fallback: bool| -> bool {
+            get(key)
+                .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Some(true),
+                    "false" | "0" | "no" | "off" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(fallback)
+        };
+
+        let window_size = parse_positive_usize("ARKHE_SLO_WINDOW_SIZE", defaults.window_size);
+        let min_samples =
+            parse_positive_usize("ARKHE_SLO_MIN_SAMPLES", defaults.min_samples).min(window_size);
+        let latency_p99_budget_ms = parse_non_negative_f64(
+            "ARKHE_SLO_LATENCY_P99_BUDGET_MS",
+            defaults.latency_p99_budget_ms,
+        );
+        let latency_p99_hold_ms = parse_non_negative_f64(
+            "ARKHE_SLO_LATENCY_P99_HOLD_MS",
+            defaults.latency_p99_hold_ms,
+        )
+        .max(latency_p99_budget_ms);
+        let error_rate_budget =
+            parse_unit_rate("ARKHE_SLO_ERROR_RATE_BUDGET", defaults.error_rate_budget);
+        let error_rate_hold =
+            parse_unit_rate("ARKHE_SLO_ERROR_RATE_HOLD", defaults.error_rate_hold)
+                .max(error_rate_budget);
+        let enforce_hold_fail_closed = parse_bool(
+            "ARKHE_SLO_ENFORCE_HOLD_FAIL_CLOSED",
+            defaults.enforce_hold_fail_closed,
+        );
+
+        Self {
+            window_size,
+            min_samples,
+            latency_p99_budget_ms,
+            latency_p99_hold_ms,
+            error_rate_budget,
+            error_rate_hold,
+            enforce_hold_fail_closed,
+        }
+    }
+}
+
+/// Constrói uma sonda síncrona para o `HealthRegistry` de `/readyz` que marca o
+/// componente `slo_envelope` como indisponível (`false`) quando o guard entra em
+/// [`SloEnvelopeState::Hold`].
+pub fn slo_envelope_health_check(
+    guard: Arc<SloEnvelopeGuard>,
+) -> arkhe_health::SyncHealthCheck<impl Fn() -> bool + Send + Sync + 'static> {
+    arkhe_health::SyncHealthCheck::new(SLO_ENVELOPE_HEALTH_COMPONENT, move || {
+        guard.state() != SloEnvelopeState::Hold
+    })
 }
 
 const MAX_RETAINED_SLO_BREACH_EVENTS: usize = 256;
@@ -499,6 +592,7 @@ pub enum LiveDispatchMode {
 /// and never in `arkhe-runtime` under `AsyncDaemon` mode).
 pub struct LiveDispatchPipeline {
     pub mode: LiveDispatchMode,
+    pub outbox_reconciliation: Option<Arc<dyn PostCrashReconciliationSource>>,
 }
 
 impl LiveDispatchPipeline {
@@ -511,6 +605,7 @@ impl LiveDispatchPipeline {
                 tenant_id: tenant_id.into(),
                 queue,
             },
+            outbox_reconciliation: None,
         }
     }
 
@@ -527,6 +622,7 @@ impl LiveDispatchPipeline {
                 journal,
                 executor,
             },
+            outbox_reconciliation: None,
         }
     }
 
@@ -536,7 +632,19 @@ impl LiveDispatchPipeline {
     ) -> Self {
         Self {
             mode: LiveDispatchMode::LegacySync { journal, executor },
+            outbox_reconciliation: None,
         }
+    }
+
+    /// Acopla uma fonte de reconciliação pós-crash do outbox durável
+    /// (por exemplo, [`crate::exec_dispatch::OutboxReconciliationSource`]) para que
+    /// entradas `RECONCILIATION_REQUIRED` bloqueiem a barreira `/readyz`.
+    pub fn with_outbox_reconciliation(
+        mut self,
+        source: Arc<dyn PostCrashReconciliationSource>,
+    ) -> Self {
+        self.outbox_reconciliation = Some(source);
+        self
     }
 
     pub fn async_queue(&self) -> Option<(&str, &Arc<dyn BrokerDispatchEnqueue>)> {
@@ -611,23 +719,28 @@ impl LiveDispatchPipeline {
 #[async_trait::async_trait]
 impl PostCrashReconciliationSource for LiveDispatchPipeline {
     async fn pending_reconciliation_count(&self) -> Result<usize, String> {
-        match &self.mode {
+        let base = match &self.mode {
             LiveDispatchMode::AsyncDaemon { queue, .. } => {
-                queue.pending_reconciliation_count().await
+                queue.pending_reconciliation_count().await?
             }
             LiveDispatchMode::LegacySync { journal, .. } => {
                 journal
                     .count_pending_reconciliation_dispatches_async()
-                    .await
+                    .await?
             }
             LiveDispatchMode::DualRollout { queue, journal, .. } => {
                 let queued = queue.pending_reconciliation_count().await?;
                 let persisted = journal
                     .count_pending_reconciliation_dispatches_async()
                     .await?;
-                Ok(queued.saturating_add(persisted))
+                queued.saturating_add(persisted)
             }
-        }
+        };
+        let outbox_pending = match &self.outbox_reconciliation {
+            Some(source) => source.pending_reconciliation_count().await?,
+            None => 0,
+        };
+        Ok(base.saturating_add(outbox_pending))
     }
 }
 
@@ -1044,6 +1157,7 @@ pub struct LiveState {
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<crate::http_auth::FencingEpochGuard>,
     #[cfg(feature = "cognition-full")]
     pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
     #[cfg(feature = "cognition-full")]
@@ -1564,11 +1678,11 @@ where
 async fn commit_proposed_work_inner(
     s: &LiveState,
     headers: &HeaderMap,
-    authenticated_actor: &str,
+    auth: &AuthenticatedActor,
     locale: Locale,
     work: ProposedWork,
 ) -> Result<Value, ApiError> {
-    if work.intent.requested_by != authenticated_actor {
+    if work.intent.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1739,7 +1853,9 @@ async fn commit_proposed_work_inner(
         return Ok(response);
     }
 
-    // Non-protected intents: optional cognitive proposal followed by standard work commit.
+    // Intenções não protegidas: proposta cognitiva observacional seguida de validação
+    // fail-closed que exige escopo explícito de escrita de evidência (`evidence:write`) e
+    // `SignedHostTelemetryBundle` verificado antes de gravar qualquer recibo epistêmico.
     if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
@@ -1796,6 +1912,49 @@ async fn commit_proposed_work_inner(
             snapshot.last_derived_noise_level,
             snapshot.last_tau_label.as_deref(),
         );
+
+        // Fronteira estrita de escopo e atestação: telemetria observacional sem escopo
+        // `evidence:write` e sem `SignedHostTelemetryBundle` válido jamais persiste recibo
+        // epistêmico nem origina evidência `CONFIRMADO` (fail-closed -> `HOLD`).
+        auth.require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, locale)?;
+
+        let Some(attestation) = work.telemetry_attestation.as_ref() else {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TELEMETRY_ATTESTATION_REQUIRED",
+                "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+            )
+            .with_field("tau_status", Value::String("HOLD".into()))
+            .with_field("authority", Value::String("observational_only".into()))
+            .with_field("epistemic_receipt_committed", Value::Bool(false)));
+        };
+        let Some(verifying_key) = s.telemetry_verifying_key.as_ref() else {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "FORMAL_VERIFIER_UNAVAILABLE",
+                "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+            )
+            .with_field("tau_status", Value::String("HOLD".into()))
+            .with_field("authority", Value::String("observational_only".into()))
+            .with_field("epistemic_receipt_committed", Value::Bool(false)));
+        };
+        let verified_metrics = attestation
+            .verify_and_extract(verifying_key, work.intent.digest())
+            .map_err(|err| {
+                HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "FORMAL_VERIFICATION_REJECTED",
+                    "http.error.FORMAL_VERIFICATION_REJECTED",
+                )
+                .with_field("reason", Value::String(err.to_string()))
+                .with_field("tau_status", Value::String("HOLD".into()))
+                .with_field("authority", Value::String("observational_only".into()))
+                .with_field("epistemic_receipt_committed", Value::Bool(false))
+            })?;
+
         let committed = persist_cognitive_acal_and_commit_work(
             &s.runtime,
             &*s.store,
@@ -1803,7 +1962,7 @@ async fn commit_proposed_work_inner(
             &s.policy,
             &eval,
             work.worker_record,
-            None,
+            Some(&verified_metrics),
         )
         .await
         .map_err(|e| match e {
@@ -1899,8 +2058,8 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
-    let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
+    let response = commit_proposed_work_inner(&s, &headers, &auth, locale, work).await?;
     Ok(Json(response))
 }
 
@@ -2007,7 +2166,7 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -2021,8 +2180,7 @@ async fn commit_simple(
         .with_field("reason", Value::String(reason.to_string()))
     })?;
 
-    let mut response =
-        commit_proposed_work_inner(&s, &headers, &auth.actor, locale, proposed).await?;
+    let mut response = commit_proposed_work_inner(&s, &headers, &auth, locale, proposed).await?;
     if let Some(obj) = response.as_object_mut() {
         let verdict = obj
             .get("formal_verdict")
@@ -2240,7 +2398,7 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -2639,7 +2797,7 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    auth.require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, locale)?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -2814,30 +2972,60 @@ async fn federated_work(
     })))
 }
 
+struct CompositePostCrashReconciliationSource {
+    sources: Vec<Arc<dyn PostCrashReconciliationSource>>,
+}
+
+#[async_trait::async_trait]
+impl PostCrashReconciliationSource for CompositePostCrashReconciliationSource {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        let mut total = 0usize;
+        for source in &self.sources {
+            total = total.saturating_add(source.pending_reconciliation_count().await?);
+        }
+        Ok(total)
+    }
+}
+
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let health_store = state.store.clone();
-    let health_registry =
-        Arc::new(
-            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+    let slo_guard = Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env()));
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-runtime")
+            .with_check(arkhe_health::AsyncHealthCheck::new(
+                "evidence_store",
+                move || {
                     let store = Arc::clone(&health_store);
                     async move {
                         arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
                     }
-                }),
-            ),
-        );
-    let reconciliation_barrier = match state.dispatch.as_ref() {
-        Some(pipeline) => Arc::new(PostCrashReconciliationBarrier::new(
-            Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>
-        )),
-        None => Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline()),
+                },
+            ))
+            .with_check(slo_envelope_health_check(Arc::clone(&slo_guard))),
+    );
+    let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
+    if let Some(pipeline) = state.dispatch.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    if let Some(federation) = state.federation.as_ref() {
+        reconciliation_sources
+            .push(Arc::clone(federation) as Arc<dyn PostCrashReconciliationSource>);
+    }
+    let reconciliation_barrier = if reconciliation_sources.is_empty() {
+        Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline())
+    } else {
+        Arc::new(PostCrashReconciliationBarrier::new(Arc::new(
+            CompositePostCrashReconciliationSource {
+                sources: reconciliation_sources,
+            },
+        )))
     };
     let readiness_gate = Arc::new(RuntimeReadinessGate::new(
         health_registry,
         reconciliation_barrier,
     ));
-    build_router_with_readiness(state, readiness_gate)
+    build_router_with_readiness_and_slo_guard(state, readiness_gate, slo_guard)
 }
 
 /// Constrói o router completo do `arkhe-runtime` com um [`RuntimeReadinessGate`]
@@ -2849,7 +3037,7 @@ pub fn build_router_with_readiness(
     build_router_with_readiness_and_slo_guard(
         state,
         readiness_gate,
-        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::default())),
+        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env())),
     )
 }
 
@@ -2890,12 +3078,16 @@ pub fn build_router_with_readiness_and_slo_guard(
             token: state.token.clone(),
             delegation_key: state.delegation_key.clone(),
             allow_static_dev_token: state.allow_static_dev_token,
+            jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         }));
         let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
             engine: cognition_orchestrator,
             token: state.token.clone(),
             delegation_key: state.delegation_key.clone(),
             allow_static_dev_token: state.allow_static_dev_token,
+            jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         }));
         Some(calibration_routes.merge(cognition_routes))
     } else {
@@ -2907,6 +3099,7 @@ pub fn build_router_with_readiness_and_slo_guard(
         allow_static_dev_token: state.allow_static_dev_token,
         delegation_key: state.delegation_key.clone(),
         jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+        fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
     });
     let runs = run_report::router_with_auth(
         Arc::new(RunEndpoint {
@@ -2946,6 +3139,7 @@ pub fn build_router_with_readiness_and_slo_guard(
             allow_static_dev_token: state.allow_static_dev_token,
             delegation_key: state.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         },
     );
     state.acal_monitor.sync_ablation_metrics();
@@ -3437,6 +3631,7 @@ mod probe_tests {
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(crate::http_auth::FencingEpochGuard::default()),
             #[cfg(feature = "cognition-full")]
             cognitive_surface: None,
             #[cfg(feature = "cognition-full")]
@@ -3711,6 +3906,7 @@ mod probe_tests {
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&s.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&s.fencing_epoch_guard),
         };
         let auth =
             crate::http_auth::authenticate_headers(&headers, &auth_cfg(&state), Locale::EnUs)
@@ -3904,6 +4100,7 @@ mod probe_tests {
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&s.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&s.fencing_epoch_guard),
         };
         let state = build_test_live_state(None, None);
         assert!(crate::http_auth::authenticate_headers(
@@ -3998,6 +4195,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -4035,6 +4233,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/cognition/handoff")
                     .header("authorization", format!("Bearer {handoff_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -4244,6 +4443,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {replay_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -4261,6 +4461,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {replay_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -4295,6 +4496,10 @@ mod probe_tests {
                         .method("POST")
                         .uri(*uri)
                         .header("authorization", format!("Bearer {readonly_token}"))
+                        .header(
+                            crate::http_auth::HEADER_FENCING_EPOCH,
+                            (idx + 2).to_string(),
+                        )
                         .header("content-type", "application/json")
                         .body(Body::from(payload.clone()))
                         .unwrap(),
@@ -4822,6 +5027,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {delegated_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(payload))
                     .unwrap(),
             )
@@ -4933,6 +5139,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {delegated_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(draft_payload.clone()))
                     .unwrap(),
             )
@@ -4963,6 +5170,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {other_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(draft_payload))
                     .unwrap(),
             )
@@ -5038,6 +5246,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {readonly_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(payload.clone()))
                     .unwrap(),
             )
@@ -5068,6 +5277,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(payload.clone()))
                     .unwrap(),
             )
@@ -5082,6 +5292,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .header("authorization", format!("Bearer {submit_token}"))
                     .body(Body::from(payload))
                     .unwrap(),

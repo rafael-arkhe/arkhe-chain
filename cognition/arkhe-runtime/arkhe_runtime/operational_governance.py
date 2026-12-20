@@ -33,7 +33,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -60,6 +60,15 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     VerdictRecord,
 )
+from arkhe_runtime.isoflop_scaling_fitter import (
+    AllocationRegime,
+    IsoFlopGateDecision,
+    IsoFlopRungSpec,
+    IsoFlopScalingError,
+    IsoFlopScalingForecast,
+    IsoFlopTargetSpec,
+    evaluate_isoflop_f4_gate,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -69,6 +78,9 @@ from arkhe_runtime.viability_observatory import (
     RegimeShiftReport,
     RegimeStatus,
 )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import BlindReplicationAttestation
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -112,6 +124,17 @@ TARGET_TRAINING_LAUNCH_ACTIONS: frozenset[str] = frozenset(
         "launch_target_training",
         "start_pretraining_run",
         "launch_pretraining_target",
+    }
+)
+
+AUTHORITY_PROMOTION_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_l8",
+        "promote_l9",
+        "promote_l8_authority",
+        "promote_l9_authority",
+        "promote_authority_l8",
+        "promote_authority_l9",
     }
 )
 
@@ -776,6 +799,346 @@ class EffectLedgerTransitionRecord:
         return hashlib.sha256(raw).hexdigest()
 
 
+def compute_key_fingerprint(pubkey_hex: str) -> str:
+    """Calcula o fingerprint SHA-256 determinístico de uma chave pública Ed25519 (64 hex)."""
+    if not isinstance(pubkey_hex, str):
+        raise CapabilityViolationError(
+            "Chave pública Ed25519 inválida para cálculo de fingerprint.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    normalized = _require_lower_hex(
+        pubkey_hex.strip().lower(),
+        64,
+        "pubkey_hex",
+        error_cls=CapabilityViolationError,
+        invariant="F0-I04",
+    )
+    return hashlib.sha256(bytes.fromhex(normalized)).hexdigest()
+
+
+@dataclass(frozen=True)
+class IndependentReplicationQuorum:
+    """Quórum fail-closed de replicação independente sem conflito de interesse (COI).
+
+    Exige confirmação de replicação cega (`BlindReplicationAttestation`) por terceiros
+    em ambiente isolado com `min_independent_verifiers >= 1` e separação estrita:
+    `verifier_org_id != trainer_org_id` e
+    `verifier_key_fingerprint != trainer_key_fingerprint`.
+    """
+
+    trainer_org_id: str
+    trainer_key_fingerprint: str
+    attestations: Sequence[BlindReplicationAttestation]
+    min_independent_verifiers: int = 1
+    trainer_environment_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trainer_org_id, str) or not self.trainer_org_id.strip():
+            raise CapabilityViolationError(
+                "F0-I04: trainer_org_id é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            not isinstance(self.trainer_key_fingerprint, str)
+            or not self.trainer_key_fingerprint.strip()
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: trainer_key_fingerprint é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            isinstance(self.min_independent_verifiers, bool)
+            or not isinstance(self.min_independent_verifiers, int)
+            or self.min_independent_verifiers < 1
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: min_independent_verifiers deve ser inteiro >= 1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if isinstance(self.attestations, (str, bytes)) or not isinstance(
+            self.attestations, Sequence
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: attestations deve ser uma sequência de BlindReplicationAttestation.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if self.trainer_environment_digest is not None:
+            _require_lower_hex(
+                self.trainer_environment_digest.strip().lower()
+                if isinstance(self.trainer_environment_digest, str)
+                else self.trainer_environment_digest,
+                64,
+                "trainer_environment_digest",
+                error_cls=CapabilityViolationError,
+                invariant="F0-I04",
+            )
+        object.__setattr__(self, "attestations", tuple(self.attestations))
+
+    def verify(
+        self,
+        *,
+        key_registry: EvaluatorKeyRegistry,
+        now: int,
+        expected_manifest_digest: str | None = None,
+        expected_dependency_root_digest: str | None = None,
+        executor_actor_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Valida em modo fail-closed o quórum de replicação independente sem COI."""
+        return verify_independent_replication_quorum(
+            self,
+            key_registry=key_registry,
+            now=now,
+            expected_manifest_digest=expected_manifest_digest,
+            expected_dependency_root_digest=expected_dependency_root_digest,
+            executor_actor_id=executor_actor_id,
+        )
+
+
+def _normalize_coi_id(value: str) -> str:
+    return value.strip().casefold()
+
+
+def _requires_independent_replication_quorum(request: OperationalActionRequest) -> bool:
+    action_norm = request.action.strip().lower()
+    scope_norm = request.scope.strip().lower()
+    if action_norm in AUTHORITY_PROMOTION_ACTIONS:
+        return True
+    if "promot" in action_norm and ("l8" in action_norm or "l9" in action_norm):
+        return True
+    if "promot" in action_norm and ("l8" in scope_norm or "l9" in scope_norm):
+        return True
+    return request.independent_replication_quorum is not None
+
+
+def verify_independent_replication_quorum(
+    quorum: IndependentReplicationQuorum | None,
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    now: int,
+    expected_manifest_digest: str | None = None,
+    expected_dependency_root_digest: str | None = None,
+    executor_actor_id: str | None = None,
+) -> tuple[str, ...]:
+    """Verifica em modo fail-closed o quórum independente sem COI para promoção L8/L9."""
+    if not isinstance(quorum, IndependentReplicationQuorum):
+        raise CapabilityViolationError(
+            "F0-I04: promoção de autoridade L8/L9 exige IndependentReplicationQuorum válido.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    if not isinstance(key_registry, EvaluatorKeyRegistry):
+        raise CapabilityViolationError(
+            "F0-I04: EvaluatorKeyRegistry obrigatório para verificar replicação independente.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    now_int = _require_strict_int(
+        now, "now", error_cls=CapabilityViolationError, invariant="F0-I04"
+    )
+    if len(quorum.attestations) < quorum.min_independent_verifiers:
+        raise CapabilityViolationError(
+            f"F0-I04: quórum de replicação independente insuficiente "
+            f"({len(quorum.attestations)} < {quorum.min_independent_verifiers}).",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+
+    from arkhe_runtime.independent_assurance import (
+        BLIND_REPLICATION_SIGNATURE_DOMAIN,
+        AssuranceGateStatus,
+        BlindReplicationAttestation,
+        ReplicationMode,
+    )
+
+    trainer_org_norm = _normalize_coi_id(quorum.trainer_org_id)
+    trainer_key_norm = quorum.trainer_key_fingerprint.strip().lower()
+    trainer_key_derived_fp: str | None = None
+    if len(trainer_key_norm) == 64:
+        try:
+            trainer_key_derived_fp = hashlib.sha256(bytes.fromhex(trainer_key_norm)).hexdigest()
+        except ValueError:
+            trainer_key_derived_fp = None
+    trainer_env_norm = (
+        quorum.trainer_environment_digest.strip().lower()
+        if quorum.trainer_environment_digest is not None
+        else None
+    )
+    executor_norm = _normalize_coi_id(executor_actor_id) if executor_actor_id else None
+
+    seen_orgs: set[str] = set()
+    seen_keys: set[str] = set()
+    verified_replication_ids: list[str] = []
+
+    for attestation in quorum.attestations:
+        if not isinstance(attestation, BlindReplicationAttestation):
+            raise CapabilityViolationError(
+                "F0-I04: atestado no quórum deve ser instância válida de BlindReplicationAttestation.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        verifier_org_norm = _normalize_coi_id(attestation.evaluator.organization)
+        verifier_pub_hex = attestation.evaluator.pubkey_hex.strip().lower()
+        verifier_key_fp = compute_key_fingerprint(verifier_pub_hex)
+
+        if verifier_org_norm == trainer_org_norm:
+            raise CapabilityViolationError(
+                f"F0-I04/COI: organização verificadora '{attestation.evaluator.organization}' "
+                "coincide com trainer_org_id (auto-aprovação proibida).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            verifier_key_fp == trainer_key_norm
+            or verifier_pub_hex == trainer_key_norm
+            or (trainer_key_derived_fp is not None and verifier_key_fp == trainer_key_derived_fp)
+        ):
+            raise CapabilityViolationError(
+                "F0-I04/COI: chave verificadora coincide com trainer_key_fingerprint "
+                "(auto-assinatura proibida).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            executor_norm is not None
+            and _normalize_coi_id(attestation.evaluator.evaluator_id) == executor_norm
+        ):
+            raise CapabilityViolationError(
+                "F0-I04/COI: executor operacional não pode atestar a própria replicação L8/L9.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if attestation.replication_mode != ReplicationMode.BLIND:
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' deve ocorrer em modo BLIND "
+                "(ambiente isolado).",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        env_digest = (
+            attestation.environment_digest.strip().lower()
+            if isinstance(attestation.environment_digest, str)
+            else ""
+        )
+        if len(env_digest) != 64 or env_digest == "0" * 64:
+            raise CapabilityViolationError(
+                "F0-I04: environment_digest inválido ou zerado na replicação independente.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        try:
+            bytes.fromhex(env_digest)
+        except ValueError as exc:
+            raise CapabilityViolationError(
+                "F0-I04: environment_digest hexadecimal inválido na replicação independente.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            ) from exc
+        if trainer_env_norm is not None and env_digest == trainer_env_norm:
+            raise CapabilityViolationError(
+                "F0-I04/COI: replicação independente não pode compartilhar environment_digest do treino.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            not attestation.criteria_satisfied
+            or attestation.replicated_verdict != AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' não satisfez critérios ou "
+                "veredito VERIFIED_IN_PROTOCOL_SCOPE.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            attestation.expires_at <= attestation.replicated_at
+            or now_int < attestation.replicated_at
+            or now_int > attestation.expires_at
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicação '{attestation.replication_id}' fora da janela temporal válida.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            expected_manifest_digest is not None
+            and attestation.replicated_artifact_digest.strip().lower()
+            != expected_manifest_digest.strip().lower()
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicated_artifact_digest de '{attestation.replication_id}' diverge do "
+                "ExperimentManifest F1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            expected_dependency_root_digest is not None
+            and attestation.replicated_dependency_root_digest.strip().lower()
+            != expected_dependency_root_digest.strip().lower()
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: replicated_dependency_root_digest de '{attestation.replication_id}' "
+                "diverge do grafo de dependências F1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if key_registry.is_revoked(verifier_pub_hex) or not key_registry.is_trusted(
+            verifier_pub_hex
+        ):
+            raise CapabilityViolationError(
+                f"F0-I04: chave do replicador '{attestation.evaluator.evaluator_id}' não confiável "
+                "ou revogada no EvaluatorKeyRegistry.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        sig_hex = (
+            attestation.signature_hex.strip().lower()
+            if isinstance(attestation.signature_hex, str)
+            else ""
+        )
+        if len(sig_hex) != 128:
+            raise CapabilityViolationError(
+                f"F0-I04: assinatura Ed25519 inválida em '{attestation.replication_id}'.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(verifier_pub_hex))
+            pub.verify(
+                bytes.fromhex(sig_hex),
+                BLIND_REPLICATION_SIGNATURE_DOMAIN
+                + canonical_json_bytes(attestation.canonical_signing_payload()),
+            )
+        except (InvalidSignature, ValueError) as exc:
+            raise CapabilityViolationError(
+                f"F0-I04: assinatura Ed25519 da replicação '{attestation.replication_id}' falhou.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            ) from exc
+
+        if verifier_org_norm in seen_orgs or verifier_key_fp in seen_keys:
+            raise CapabilityViolationError(
+                "F0-I04/COI: quórum exige organizações e chaves verificadoras distintas.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        seen_orgs.add(verifier_org_norm)
+        seen_keys.add(verifier_key_fp)
+        verified_replication_ids.append(attestation.replication_id.strip())
+
+    if len(verified_replication_ids) < quorum.min_independent_verifiers:
+        raise CapabilityViolationError(
+            "F0-I04: número de verificadores independentes sem COI abaixo do quórum mínimo.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    return tuple(verified_replication_ids)
+
+
 @dataclass(frozen=True)
 class OperationalActionRequest:
     """Solicitação imutável de ação operacional submetida ao `ActionGate` F5."""
@@ -797,7 +1160,10 @@ class OperationalActionRequest:
     envelope: OperationalEnvelope
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
-    isoflop_forecast: ForecastRecord | None = None
+    isoflop_forecast: ForecastRecord | IsoFlopScalingForecast | None = None
+    isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None
+    isoflop_target: IsoFlopTargetSpec | None = None
+    independent_replication_quorum: IndependentReplicationQuorum | None = None
     frontier_stability_requirement: FrontierStabilityRequirement | None = None
     domain_scores: Mapping[str, float] | None = None
     shifted_domain_scores: Mapping[str, float] | None = None
@@ -819,6 +1185,7 @@ class ActionGateDecision:
     decided_at: int
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
+    isoflop_gate_decision: IsoFlopGateDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -1828,6 +2195,9 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
+        isoflop_forecast: IsoFlopScalingForecast | None = None,
+        isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None,
+        isoflop_target: IsoFlopTargetSpec | None = None,
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
@@ -1847,6 +2217,34 @@ class OperationalGovernanceController:
                 "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
                 reason="invalid_isoflop_ladder",
             )
+        if isoflop_forecast is not None and not isinstance(
+            isoflop_forecast, IsoFlopScalingForecast
+        ):
+            raise OperationalGovernanceError(
+                "isoflop_forecast deve ser instância válida de IsoFlopScalingForecast.",
+                reason="invalid_isoflop_forecast",
+            )
+        normalized_rungs: tuple[IsoFlopRungSpec, ...] | None = None
+        if isoflop_ladder_rungs is not None:
+            if isinstance(isoflop_ladder_rungs, (str, bytes)) or not isinstance(
+                isoflop_ladder_rungs, Sequence
+            ):
+                raise OperationalGovernanceError(
+                    "isoflop_ladder_rungs deve ser sequência válida de IsoFlopRungSpec.",
+                    reason="invalid_isoflop_ladder_rungs",
+                )
+            for rung in isoflop_ladder_rungs:
+                if not isinstance(rung, IsoFlopRungSpec):
+                    raise OperationalGovernanceError(
+                        "Cada degrau em isoflop_ladder_rungs deve ser instância de IsoFlopRungSpec.",
+                        reason="invalid_isoflop_ladder_rungs",
+                    )
+            normalized_rungs = tuple(isoflop_ladder_rungs)
+        if isoflop_target is not None and not isinstance(isoflop_target, IsoFlopTargetSpec):
+            raise OperationalGovernanceError(
+                "isoflop_target deve ser instância válida de IsoFlopTargetSpec.",
+                reason="invalid_isoflop_target",
+            )
         if frontier_stability_requirement is not None and not isinstance(
             frontier_stability_requirement, FrontierStabilityRequirement
         ):
@@ -1862,6 +2260,9 @@ class OperationalGovernanceController:
             if isoflop_ladder is not None
             else IsoFlopPreregistrationLadder(key_registry=key_registry)
         )
+        self._isoflop_forecast: IsoFlopScalingForecast | None = isoflop_forecast
+        self._isoflop_ladder_rungs: tuple[IsoFlopRungSpec, ...] | None = normalized_rungs
+        self._isoflop_target: IsoFlopTargetSpec | None = isoflop_target
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
@@ -1880,6 +2281,11 @@ class OperationalGovernanceController:
     def authority_status(self) -> AuthorityStatus:
         """Retorna o estado atual de autoridade (`ACTIVE`, `HOLD` ou `REVOKED`)."""
         return self._authority_status
+
+    @property
+    def isoflop_forecast(self) -> IsoFlopScalingForecast | None:
+        """Retorna o forecast IsoFLOP F4 congelado vinculado ao controlador, se houver."""
+        return self._isoflop_forecast
 
     @property
     def transitions(self) -> tuple[EffectLedgerTransitionRecord, ...]:
@@ -2107,6 +2513,77 @@ class OperationalGovernanceController:
             effective_requirement,
         )
 
+    def _evaluate_isoflop_f4_gate_for_request(
+        self,
+        *,
+        request: OperationalActionRequest,
+        effective_forecast: ForecastRecord | IsoFlopScalingForecast | None,
+        effective_rungs: Sequence[IsoFlopRungSpec] | None,
+        effective_target: IsoFlopTargetSpec | None,
+        decided_at: int,
+    ) -> IsoFlopGateDecision:
+        """Delega a validação da escada IsoFLOP e do forecast congelado a `evaluate_isoflop_f4_gate`."""
+        if effective_forecast is not None and not isinstance(
+            effective_forecast, IsoFlopScalingForecast
+        ):
+            raise ActionGateRejectedError(
+                "Gate F4 IsoFLOP rejeitou forecast não ajustado: é obrigatório fornecer "
+                "IsoFlopScalingForecast congelado emitido pelo fitter IsoFLOP.",
+                reason="unfitted_isoflop_forecast_rejected",
+                invariant="F0-I08",
+            )
+
+        resolved_target = effective_target
+        if resolved_target is None:
+            if isinstance(effective_forecast, IsoFlopScalingForecast):
+                alloc = effective_forecast.target_allocation
+                resolved_target = IsoFlopTargetSpec(
+                    target_params=alloc.target_params,
+                    allocation_regime=alloc.allocation_regime,
+                    target_tokens_per_param=(
+                        alloc.target_tokens_per_param
+                        if alloc.allocation_regime is AllocationRegime.INFERENCE_OPTIMAL
+                        else None
+                    ),
+                    target_scale_label=alloc.target_scale_label,
+                )
+            elif request.isoflop_ladder_spec is not None:
+                spec = request.isoflop_ladder_spec
+                is_inf_opt = spec.target_tokens_per_param >= 100.0
+                resolved_target = IsoFlopTargetSpec(
+                    target_params=spec.target_total_params,
+                    allocation_regime=(
+                        AllocationRegime.INFERENCE_OPTIMAL
+                        if is_inf_opt
+                        else AllocationRegime.COMPUTE_OPTIMAL
+                    ),
+                    target_tokens_per_param=spec.target_tokens_per_param if is_inf_opt else None,
+                )
+            else:
+                raise ActionGateRejectedError(
+                    "Gate F4 IsoFLOP exige IsoFlopTargetSpec válido para avaliar o run-alvo.",
+                    reason="missing_isoflop_target_spec",
+                    invariant="F0-I03",
+                )
+
+        rungs_to_check: Sequence[IsoFlopRungSpec] = (
+            effective_rungs if effective_rungs is not None else ()
+        )
+        try:
+            return evaluate_isoflop_f4_gate(
+                manifest=request.manifest,
+                target=resolved_target,
+                ladder_rungs=rungs_to_check,
+                frozen_forecast=effective_forecast,
+                target_run_started_at=decided_at,
+            )
+        except IsoFlopScalingError as exc:
+            raise ActionGateRejectedError(
+                f"Gate F4 IsoFLOP bloqueou o treino alvo: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "F0-I08",
+            ) from exc
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
@@ -2161,33 +2638,89 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
 
+        effective_isoflop_forecast = (
+            request.isoflop_forecast
+            if request.isoflop_forecast is not None
+            else self._isoflop_forecast
+        )
+        effective_isoflop_rungs = (
+            request.isoflop_ladder_rungs
+            if request.isoflop_ladder_rungs is not None
+            else self._isoflop_ladder_rungs
+        )
+        effective_isoflop_target = (
+            request.isoflop_target if request.isoflop_target is not None else self._isoflop_target
+        )
+
         requires_isoflop_gate = (
             request.action in TARGET_TRAINING_LAUNCH_ACTIONS
             or request.manifest.is_pretraining
             or request.isoflop_ladder_spec is not None
-            or request.isoflop_forecast is not None
+            or effective_isoflop_forecast is not None
+            or effective_isoflop_rungs is not None
+            or effective_isoflop_target is not None
         )
+        isoflop_gate_decision: IsoFlopGateDecision | None = None
         if requires_isoflop_gate:
-            if request.isoflop_ladder_spec is None or request.isoflop_forecast is None:
+            use_fitter_f4_gate = (
+                isinstance(effective_isoflop_forecast, IsoFlopScalingForecast)
+                or effective_isoflop_rungs is not None
+                or effective_isoflop_target is not None
+            )
+            if use_fitter_f4_gate:
+                isoflop_gate_decision = self._evaluate_isoflop_f4_gate_for_request(
+                    request=request,
+                    effective_forecast=effective_isoflop_forecast,
+                    effective_rungs=effective_isoflop_rungs,
+                    effective_target=effective_isoflop_target,
+                    decided_at=decided_at,
+                )
+                if request.isoflop_ladder_spec is not None and isinstance(
+                    effective_isoflop_forecast, IsoFlopScalingForecast
+                ):
+                    try:
+                        self._isoflop_ladder.authorize_target_launch(
+                            request.isoflop_ladder_spec,
+                            effective_isoflop_forecast.forecast_record,
+                            launch_at=decided_at,
+                            manifest=request.manifest,
+                        )
+                    except IsoFlopPreregistrationError as exc:
+                        raise ActionGateRejectedError(
+                            f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
+                            reason=exc.reason,
+                            invariant=exc.invariant or "F0-I08",
+                        ) from exc
+            elif request.isoflop_ladder_spec is not None and isinstance(
+                effective_isoflop_forecast, ForecastRecord
+            ):
+                try:
+                    self._isoflop_ladder.authorize_target_launch(
+                        request.isoflop_ladder_spec,
+                        effective_isoflop_forecast,
+                        launch_at=decided_at,
+                        manifest=request.manifest,
+                    )
+                except IsoFlopPreregistrationError as exc:
+                    raise ActionGateRejectedError(
+                        f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
+                        reason=exc.reason,
+                        invariant=exc.invariant or "F0-I08",
+                    ) from exc
+            elif isinstance(effective_isoflop_forecast, ForecastRecord):
+                raise ActionGateRejectedError(
+                    "Lançamento de treino alvo rejeitado: ForecastRecord bruto sem ajuste "
+                    "IsoFLOP F4 (IsoFlopScalingForecast) não é aceito pelo Gate F4.",
+                    reason="unfitted_isoflop_forecast_rejected",
+                    invariant="F0-I08",
+                )
+            else:
                 raise ActionGateRejectedError(
                     "Lançamento de treino alvo exige escada IsoFLOP e ForecastRecord F4 "
                     "pré-registrados e congelados antes da execução.",
                     reason="missing_preregistered_isoflop_forecast",
                     invariant="F0-I08",
                 )
-            try:
-                self._isoflop_ladder.authorize_target_launch(
-                    request.isoflop_ladder_spec,
-                    request.isoflop_forecast,
-                    launch_at=decided_at,
-                    manifest=request.manifest,
-                )
-            except IsoFlopPreregistrationError as exc:
-                raise ActionGateRejectedError(
-                    f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
-                    reason=exc.reason,
-                    invariant=exc.invariant or "F0-I08",
-                ) from exc
 
         effective_frontier_req = (
             request.frontier_stability_requirement
@@ -2255,6 +2788,16 @@ class OperationalGovernanceController:
                 reason="capability_environment_mismatch",
             )
 
+        if _requires_independent_replication_quorum(request):
+            verify_independent_replication_quorum(
+                request.independent_replication_quorum,
+                key_registry=self._key_registry,
+                now=decided_at,
+                expected_manifest_digest=request.manifest.artifact_digest(),
+                expected_dependency_root_digest=request.manifest.dependency_graph().root_digest(),
+                executor_actor_id=actor_id,
+            )
+
         ctx = _PreparedOperationContext(
             operation_id=op_id,
             prepare_id=prep_id,
@@ -2281,6 +2824,7 @@ class OperationalGovernanceController:
             ledger_state=EffectLedgerState.PREPARE,
             reason="approved_prepare",
             decided_at=decided_at,
+            isoflop_gate_decision=isoflop_gate_decision,
         )
 
     def begin_execute(

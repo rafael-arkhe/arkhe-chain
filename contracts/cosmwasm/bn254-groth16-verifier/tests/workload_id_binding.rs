@@ -6,17 +6,18 @@ use bn254_groth16_verifier::contract::{
     compute_wavs_signing_hash, derive_tee_report_data, execute, instantiate, query,
 };
 use bn254_groth16_verifier::error::{
-    CODE_REJECTED_MISSING_WORKLOAD_ID, CODE_REJECTED_WORKLOAD_ID_MISMATCH,
+    CODE_REJECTED_MISSING_WORKLOAD_ID, CODE_REJECTED_SELF_REPLICATION,
+    CODE_REJECTED_WORKLOAD_ID_MISMATCH,
 };
 use bn254_groth16_verifier::msg::{
     ExecuteMsg, InstantiateMsg, QueryMsg, TeeAttestationMsg, VerifiedDigestResponse,
-    WavsSignatureMsg,
+    VerifyProofEnvelopeResponse, WavsSignatureMsg, PUBLIC_INPUTS_LEN,
 };
 use bn254_groth16_verifier::state::{
     G1PointHex, G2PointHex, TeePolicy, VerifyingKeyHex, DEFAULT_JUNO_BN254_GAS_BUDGET,
     PROOF_SCHEME_BN254_GROTH16_TEE_V1,
 };
-use cosmwasm_std::{Binary, Timestamp};
+use cosmwasm_std::{to_json_binary, Binary, Timestamp};
 use cw_multi_test::{App, ContractWrapper, Executor};
 use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 
@@ -45,7 +46,13 @@ fn g2_to_hex(p: G2Affine) -> G2PointHex {
 fn deterministic_groth16_fixture(
     digest: &[u8; 32],
     workload_id: &[u8; 32],
-) -> (VerifyingKeyHex, Groth16ProofHex, [String; 2]) {
+    publisher_id_hash: &[u8; 32],
+    replicator_id_hash: &[u8; 32],
+) -> (
+    VerifyingKeyHex,
+    Groth16ProofHex,
+    [String; PUBLIC_INPUTS_LEN],
+) {
     let g1 = G1Affine::generator();
     let g2 = G2Affine::generator();
 
@@ -57,6 +64,8 @@ fn deterministic_groth16_fixture(
     let c0 = Fr::from(19u64);
     let c1 = Fr::from(23u64);
     let c2 = Fr::from(29u64);
+    let c3 = Fr::from(31u64);
+    let c4 = Fr::from(43u64);
 
     let vk = VerifyingKeyHex {
         alpha1: g1_to_hex((g1 * tau_alpha).into_affine()),
@@ -67,14 +76,18 @@ fn deterministic_groth16_fixture(
             g1_to_hex((g1 * c0).into_affine()),
             g1_to_hex((g1 * c1).into_affine()),
             g1_to_hex((g1 * c2).into_affine()),
+            g1_to_hex((g1 * c3).into_affine()),
+            g1_to_hex((g1 * c4).into_affine()),
         ],
     };
 
     let in0 = Fr::from_be_bytes_mod_order(digest);
     let in1 = Fr::from_be_bytes_mod_order(workload_id);
+    let in2 = Fr::from_be_bytes_mod_order(publisher_id_hash);
+    let in3 = Fr::from_be_bytes_mod_order(replicator_id_hash);
     let a_scalar = Fr::from(37u64);
     let b_scalar = Fr::from(41u64);
-    let vk_x_scalar = c0 + c1 * in0 + c2 * in1;
+    let vk_x_scalar = c0 + c1 * in0 + c2 * in1 + c3 * in2 + c4 * in3;
     let c_scalar = (a_scalar * b_scalar - tau_alpha * tau_beta - vk_x_scalar * tau_gamma)
         * tau_delta.inverse().unwrap();
 
@@ -84,7 +97,16 @@ fn deterministic_groth16_fixture(
         c: g1_to_hex((g1 * c_scalar).into_affine()),
     };
 
-    (vk, proof, [fr_to_hex(in0), fr_to_hex(in1)])
+    (
+        vk,
+        proof,
+        [
+            fr_to_hex(in0),
+            fr_to_hex(in1),
+            fr_to_hex(in2),
+            fr_to_hex(in3),
+        ],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,10 +232,17 @@ fn rejects_valid_bn254_for_workload_a_with_valid_tee_for_workload_b_and_accepts_
     let digest_hex = format!("0x{}", hex::encode(digest));
     let workload_a = [0x0au8; 32];
     let workload_b = [0x0bu8; 32];
+    let publisher_id_hash = [0x1au8; 32];
+    let replicator_id_hash = [0x2bu8; 32];
     let workload_a_hex = format!("0x{}", hex::encode(workload_a));
     let workload_b_hex = format!("0x{}", hex::encode(workload_b));
 
-    let (vk, proof_a, public_inputs_a) = deterministic_groth16_fixture(&digest, &workload_a);
+    let (vk, proof_a, public_inputs_a) = deterministic_groth16_fixture(
+        &digest,
+        &workload_a,
+        &publisher_id_hash,
+        &replicator_id_hash,
+    );
     app.execute_contract(
         gov,
         contract_addr.clone(),
@@ -423,5 +452,196 @@ fn rejects_valid_bn254_for_workload_a_with_valid_tee_for_workload_b_and_accepts_
     assert_eq!(
         verified.workload_id.as_deref(),
         Some(hex::encode(workload_a).as_str())
+    );
+    assert_eq!(
+        verified.publisher_id_hash.as_deref(),
+        Some(hex::encode(publisher_id_hash).as_str())
+    );
+    assert_eq!(
+        verified.replicator_id_hash.as_deref(),
+        Some(hex::encode(replicator_id_hash).as_str())
+    );
+}
+
+#[test]
+fn rejects_self_replication_and_legacy_two_input_proofs_end_to_end() {
+    let mut app = App::default();
+    app.update_block(|b| {
+        b.chain_id = "juno-1".to_string();
+        b.time = Timestamp::from_seconds(1_797_156_960);
+    });
+
+    let code = ContractWrapper::new(execute, instantiate, query);
+    let code_id = app.store_code(Box::new(code));
+
+    let gov = app.api().addr_make("governance");
+    let relayer = app.api().addr_make("relayer");
+
+    let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+    let sk2 = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
+    let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
+    let pk2_hex = hex::encode(sk2.verifying_key().to_sec1_point(true).as_bytes());
+    let pinned_measurement = "aa".repeat(64);
+    let fetched_at = 1_797_156_900u64;
+
+    let contract_addr = app
+        .instantiate_contract(
+            code_id,
+            gov.clone(),
+            &InstantiateMsg {
+                governance: Some(gov.to_string()),
+                max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
+                tee_policy: TeePolicy {
+                    quorum_threshold: 2,
+                    max_collateral_age_secs: 3600,
+                    pinned_measurements: vec![pinned_measurement.clone()],
+                    wavs_signers: vec![pk1_hex, pk2_hex],
+                    allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                },
+            },
+            &[],
+            "bn254-self-replication-e2e",
+            None,
+        )
+        .unwrap();
+
+    let digest = [0x55u8; 32];
+    let digest_hex = format!("0x{}", hex::encode(digest));
+    let workload_id = [0x66u8; 32];
+    let workload_hex = format!("0x{}", hex::encode(workload_id));
+    let publisher_id_hash = [0x1du8; 32];
+    let distinct_replicator_hash = [0x2eu8; 32];
+
+    let (vk, self_rep_proof, self_rep_inputs) = deterministic_groth16_fixture(
+        &digest,
+        &workload_id,
+        &publisher_id_hash,
+        &publisher_id_hash,
+    );
+    app.execute_contract(
+        gov,
+        contract_addr.clone(),
+        &ExecuteMsg::SetVerifyingKey { vk },
+        &[],
+    )
+    .unwrap();
+
+    let valid_tee = build_valid_tee_attestation(
+        &sk1,
+        &sk2,
+        "juno-1",
+        contract_addr.as_str(),
+        &digest,
+        &workload_id,
+        &pinned_measurement,
+        fetched_at,
+    );
+
+    // 1. Auto-atestação (publisher_id_hash == replicator_id_hash) falha fechado em VerifyDualFactor.
+    let err_self_rep = app
+        .execute_contract(
+            relayer.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                workload_id: workload_hex.clone(),
+                proof: self_rep_proof.clone(),
+                public_inputs: self_rep_inputs.clone(),
+                tee_attestation: Some(valid_tee.clone()),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        err_self_rep
+            .root_cause()
+            .to_string()
+            .contains(CODE_REJECTED_SELF_REPLICATION),
+        "esperado {CODE_REJECTED_SELF_REPLICATION}, obtido: {err_self_rep:#}"
+    );
+
+    // 2. VerifyProofEnvelope rejeita auto-atestação com REJECTED_SELF_REPLICATION.
+    let self_rep_envelope: VerifyProofEnvelopeResponse = app
+        .wrap()
+        .query_wasm_smart(
+            contract_addr.clone(),
+            &QueryMsg::VerifyProofEnvelope {
+                proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                proof_envelope: to_json_binary(&self_rep_proof).unwrap(),
+                public_inputs_hex: self_rep_inputs.to_vec(),
+            },
+        )
+        .unwrap();
+    assert!(!self_rep_envelope.valid);
+    assert_eq!(
+        self_rep_envelope.reason_code,
+        CODE_REJECTED_SELF_REPLICATION
+    );
+
+    // 3. Layout legado de 2 sinais públicos (sem replicator_id_hash) é rejeitado fail-closed.
+    let legacy_envelope: VerifyProofEnvelopeResponse = app
+        .wrap()
+        .query_wasm_smart(
+            contract_addr.clone(),
+            &QueryMsg::VerifyProofEnvelope {
+                proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                proof_envelope: to_json_binary(&self_rep_proof).unwrap(),
+                public_inputs_hex: vec![self_rep_inputs[0].clone(), self_rep_inputs[1].clone()],
+            },
+        )
+        .unwrap();
+    assert!(!legacy_envelope.valid);
+    assert_eq!(legacy_envelope.reason_code, "REJECTED_INVALID_PROOF");
+
+    // 4. Digest não foi marcado como verificado após rejeições.
+    let not_verified: VerifiedDigestResponse = app
+        .wrap()
+        .query_wasm_smart(
+            contract_addr.clone(),
+            &QueryMsg::VerifiedDigest {
+                digest: digest_hex.clone(),
+            },
+        )
+        .unwrap();
+    assert!(!not_verified.verified);
+
+    // 5. Replicação independente válida (publisher_id_hash != replicator_id_hash) é aceita.
+    let (_, independent_proof, independent_inputs) = deterministic_groth16_fixture(
+        &digest,
+        &workload_id,
+        &publisher_id_hash,
+        &distinct_replicator_hash,
+    );
+    app.execute_contract(
+        relayer,
+        contract_addr.clone(),
+        &ExecuteMsg::VerifyDualFactor {
+            scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+            digest: digest_hex.clone(),
+            workload_id: workload_hex,
+            proof: independent_proof,
+            public_inputs: independent_inputs,
+            tee_attestation: Some(valid_tee),
+        },
+        &[],
+    )
+    .unwrap();
+
+    let verified: VerifiedDigestResponse = app
+        .wrap()
+        .query_wasm_smart(
+            contract_addr,
+            &QueryMsg::VerifiedDigest { digest: digest_hex },
+        )
+        .unwrap();
+    assert!(verified.verified);
+    assert_eq!(
+        verified.publisher_id_hash.as_deref(),
+        Some(hex::encode(publisher_id_hash).as_str())
+    );
+    assert_eq!(
+        verified.replicator_id_hash.as_deref(),
+        Some(hex::encode(distinct_replicator_hash).as_str())
     );
 }

@@ -94,6 +94,22 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
 
 ---
 
+## ArkheRuntimeSloEnvelopeBreach
+
+- **Grupo:** `arkhe_slo_burn_rate_alerts`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** Aumento `>= 1` em `sum by (kind, action) (increase(arkhe_slo_envelope_breach_total[5m]))` sustentado por `1m`, indicando violação do orçamento de latência (`latency_budget_exceeded`) ou de taxa de erro (`error_rate_budget_exceeded`) no middleware do envelope de SLO do `arkhe-runtime` com ação operacional `degraded` ou `hold`.
+- **Diagnóstico:**
+  1. Consulte os logs estruturados com `event="slo_envelope_breach"` (target `arkhe_runtime::slo_envelope`), correlacionando `kind`, `action`, `observed`, `budget`, `monotonic_ms` e o `workload_id` em execução.
+  2. Verifique o cabeçalho HTTP `x-arkhe-slo-state` retornado pelo runtime e consulte `arkhe:runtime_slo_envelope_breach:increase5m` junto aos traces OTLP para identificar o gargalo ou dependência degradada.
+  3. Inspecione `GET /v1/acal/snapshot` e `/readyz` para confirmar se a violação do envelope de SLO está acompanhada de contenção epistêmica ou degradação de armazenamento (`wormgraph.db` / PostgreSQL).
+- **Mitigação:**
+  1. Preserve a política *fail-closed* enquanto `action="hold"` ou `action="degraded"` estiver ativo; nunca desabilite o middleware de envelope de SLO para silenciar o alerta.
+  2. Reduza contenção (ajuste de *backpressure*, escala horizontal ou rollback de deploy recente associado ao `workload_id` afetado) e confirme estabilização de `arkhe_slo_envelope_breach_total` sem novos incrementos por pelo menos `5m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia do `arkhe-runtime`; promover para incidente P1 se `action="hold"` persistir por mais de 10 minutos.
+
+---
+
 ## ArkheAcalAblationModuleInactive
 
 - **Grupo:** `arkhe_acal_slo_rules`
@@ -151,3 +167,19 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   1. Confirme que ações de alto impacto permanecem bloqueadas em modo *fail-closed* enquanto o ruído estiver acima do limite.
   2. Isole a fonte de perturbação (carga anômala, drift de entrada ou regressão de versão) e valide retorno abaixo de `0.70`.
 - **Escalonamento:** Equipe `oncall-sre` e engenharia de cognição/ACAL.
+
+---
+
+## ArkheAcalOodHoldTriggered
+
+- **Grupo:** `arkhe_acal_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** Aumento `>= 1` em `increase(arkhe_acal_ood_hold_total[5m])` (`for: 1m`), indicando transição *fail-closed* para o estado `HOLD` (`RegimeShiftState::HoldOod`) por desvio fora de distribuição (*OOD drift*) ou entrada não finita (`NaN`/`Inf`).
+- **Diagnóstico:**
+  1. Consulte `GET /v1/acal/snapshot` no serviço `service` afetado para inspecionar `regime_shift` (`distribution_distance`, `threshold`, `state`, `hold_triggered_at_ms`) e confirmar o rótulo epistêmico corrente (`HOLD`).
+  2. Inspecione `arkhe_acal_ood_distance` (`arkhe:acal_ood_distance:max5m`) e os logs estruturados `event="acal_ood_regime_shift"` e `event="slo_envelope_breach"`, correlacionando `invalid_input`, `monotonic_ms` e o `workload_id` ativo.
+  3. Verifique se houve mudança recente de distribuição de tráfego, regressão de pré-processamento ou corrupção de entradas no pipeline que alimenta o monitor ACAL.
+- **Mitigação:**
+  1. Mantenha o rebaixamento epistêmico *fail-closed* em `HOLD` bloqueando promoções ou decisões `CONFIRMADO` enquanto `arkhe_acal_ood_distance` permanecer acima da banda de histerese configurada.
+  2. Isole ou corrija a fonte de entrada fora de distribuição/não finita (ou reverta o `workload_id` / versão recém-promovida) e aguarde o evento auditável `acal_ood_regime_recovered` confirmando retorno seguro ao regime nominal (`DERIVADO`).
+- **Escalonamento:** Equipe `oncall-sre` e responsáveis de segurança/governança ACAL imediatamente.
