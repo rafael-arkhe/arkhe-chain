@@ -102,4 +102,88 @@ describe('ReportExportService', () => {
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
   });
+
+  it('builds and clears the printable report DOM without assigning innerHTML', () => {
+    const existing = document.getElementById('arkhe-print-report-root');
+    existing?.remove();
+
+    const container = document.createElement('div');
+    container.id = 'arkhe-print-report-root';
+    container.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(container);
+
+    const innerHtmlSetter = vi.fn(() => {
+      throw new Error('innerHTML sink is forbidden in printReport()');
+    });
+    Object.defineProperty(container, 'innerHTML', {
+      configurable: true,
+      get: () => container.textContent ?? '',
+      set: innerHtmlSetter,
+    });
+
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => undefined);
+
+    try {
+      service.printReport({
+        report: {
+          ...sampleReport,
+          checks: [
+            {
+              id: 'XSS-1',
+              name: '<img src=x onerror=alert(1)>',
+              result: 'FAIL',
+              detail: '<script>window.__xss=1</script>',
+              severity: 'hard',
+              category: 'system',
+            },
+          ],
+        },
+        ledger: {
+          schema: 'arkhe-ledger/v1',
+          created_at: '2026-10-11T12:00:00Z',
+          target_a: {
+            title: '<b>Alvo A</b>',
+            artist: 'Artista A',
+            year: 2026,
+            sha256: 'a'.repeat(64),
+          },
+          target_b: {
+            title: 'Alvo B',
+            artist: 'Artista B',
+            year: 2026,
+            sha256: 'b'.repeat(64),
+          },
+        } as never,
+        audioMetrics: {
+          source: 'browser_dsp',
+          badgeLabel: 'DSP Local',
+          methodNote: 'Comparação determinística',
+          cards: [
+            {
+              id: 'rms',
+              label: 'RMS',
+              value: '0.0123',
+              detail: '<svg onload=alert(1)>',
+            },
+          ],
+        } as never,
+        appVersion: '24',
+      });
+
+      expect(innerHtmlSetter).not.toHaveBeenCalled();
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('article.arkhe-print-report')).not.toBeNull();
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.querySelector('script')).toBeNull();
+      expect(container.querySelector('svg')).toBeNull();
+      expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
+      expect(container.textContent).toContain('<script>window.__xss=1</script>');
+
+      window.dispatchEvent(new Event('afterprint'));
+      expect(innerHtmlSetter).not.toHaveBeenCalled();
+      expect(container.childNodes.length).toBe(0);
+    } finally {
+      container.remove();
+    }
+  });
 });

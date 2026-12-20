@@ -296,11 +296,15 @@ export function validateCspHeader(
   }
 
   const baseUri = directives.get("base-uri");
-  if (!baseUri || baseUri.length !== 1 || baseUri[0] !== "'self'") {
+  if (
+    !baseUri ||
+    baseUri.length !== 1 ||
+    (baseUri[0] !== "'none'" && baseUri[0] !== "'self'")
+  ) {
     violations.push({
       rule: "csp-strict-base-uri",
       file: sourceLabel,
-      message: `Diretiva base-uri deve ser exatamente "'self'" (atual: ${baseUri?.join(" ") ?? "ausente"}).`,
+      message: `Diretiva base-uri deve ser exatamente "'none'" ou "'self'" (atual: ${baseUri?.join(" ") ?? "ausente"}).`,
       severity: "error",
     });
   }
