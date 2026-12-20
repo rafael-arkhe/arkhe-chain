@@ -64,6 +64,41 @@ pub const SCOPE_CALIBRATION_READ: &str = "calibration:read";
 pub const SCOPE_COGNITION_EXECUTE: &str = "cognition:execute";
 /// Escopo HTTP exigido para leitura de snapshots observacionais ACAL (`/v1/acal/snapshot`).
 pub const SCOPE_ACAL_READ: &str = "acal:read";
+/// Escopo HTTP estritamente observacional para ingestão de telemetria sem autoridade de prova.
+pub const SCOPE_TELEMETRY_INGEST: &str = "telemetry:ingest";
+/// Escopo HTTP explícito para escrita e promoção de evidência/prova epistêmica assinada.
+pub const SCOPE_EVIDENCE_WRITE: &str = "evidence:write";
+/// Escopos estritamente observacionais que jamais podem gravar nem promover recibos epistêmicos `tau`.
+pub const OBSERVATIONAL_ONLY_SCOPES: &[&str] = &[SCOPE_ACAL_READ, SCOPE_TELEMETRY_INGEST];
+
+/// Contrato de fronteira de escopo que segrega telemetria observacional (`acal:read` /
+/// `telemetry:ingest`) da escrita e promoção de recibos epistêmicos assinados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceWriteScope {
+    /// Submissão de trabalho governado (`work:submit`), também satisfeita por `evidence:write`.
+    WorkSubmit,
+    /// Escrita e promoção de evidência epistêmica assinada (`evidence:write`), exigida ao
+    /// persistir recibos originados de telemetria com `SignedHostTelemetryBundle` verificado.
+    SignedEvidenceWrite,
+}
+
+impl EvidenceWriteScope {
+    /// Retorna o identificador textual canônico do escopo exigido.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkSubmit => arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+            Self::SignedEvidenceWrite => SCOPE_EVIDENCE_WRITE,
+        }
+    }
+
+    /// Indica se o escopo textual pertence à classe estritamente observacional
+    /// (`acal:read` ou `telemetry:ingest`), que jamais concede autoridade de prova.
+    #[must_use]
+    pub fn is_observational_only(scope: &str) -> bool {
+        OBSERVATIONAL_ONLY_SCOPES.contains(&scope)
+    }
+}
 
 /// Cache limitado em memória de identificadores `jti` com expiração por TTL para
 /// mitigar ataques de replay de tokens delegados dentro da janela de validade.
@@ -303,6 +338,30 @@ impl AuthenticatedActor {
     pub fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
+
+    /// Indica se o ator possui apenas escopos estritamente observacionais
+    /// (`acal:read` / `telemetry:ingest`), sem qualquer autoridade de escrita de prova.
+    #[must_use]
+    pub fn is_observational_only(&self) -> bool {
+        !self.scopes.is_empty()
+            && self
+                .scopes
+                .iter()
+                .all(|scope| EvidenceWriteScope::is_observational_only(scope))
+    }
+
+    /// Verifica se o ator detém o contrato de escrita de evidência exigido por `required`.
+    #[must_use]
+    pub fn has_evidence_write_scope(&self, required: EvidenceWriteScope) -> bool {
+        match required {
+            EvidenceWriteScope::WorkSubmit => {
+                self.has_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT)
+                    || self.has_scope(SCOPE_EVIDENCE_WRITE)
+            }
+            EvidenceWriteScope::SignedEvidenceWrite => self.has_scope(SCOPE_EVIDENCE_WRITE),
+        }
+    }
+
     pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
         if !self.has_scope(required_scope) {
             return Err(HttpApiError::new(
@@ -317,6 +376,35 @@ impl AuthenticatedActor {
             ));
         }
         Ok(())
+    }
+
+    /// Impõe a fronteira entre escopos observacionais (`acal:read` / `telemetry:ingest`)
+    /// e escopos de escrita de evidência/prova (`work:submit` / `evidence:write`) em modo fail-closed.
+    pub fn require_evidence_write_scope(
+        &self,
+        required: EvidenceWriteScope,
+        locale: Locale,
+    ) -> Result<(), HttpApiError> {
+        if self.has_evidence_write_scope(required) {
+            return Ok(());
+        }
+        let mut err = HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+        .with_field(
+            "required_scope",
+            serde_json::Value::String(required.as_str().to_string()),
+        );
+        if self.is_observational_only() {
+            err = err.with_field(
+                "scope_boundary",
+                serde_json::Value::String("observational_only".to_string()),
+            );
+        }
+        Err(err)
     }
 }
 
@@ -539,6 +627,7 @@ pub fn authenticate_delegated_bearer(
             scopes: vec![
                 arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
                 arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+                SCOPE_EVIDENCE_WRITE.into(),
                 SCOPE_CALIBRATION_WRITE.into(),
                 SCOPE_CALIBRATION_READ.into(),
                 SCOPE_COGNITION_EXECUTE.into(),
@@ -993,5 +1082,82 @@ mod tests {
             .expect_err("work:submit token must be rejected for evidence:read");
         assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
         assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
+    }
+
+    #[test]
+    fn evidence_write_scope_segregates_observational_telemetry_from_signed_proof_writes() {
+        use super::{
+            EvidenceWriteScope, SCOPE_ACAL_READ, SCOPE_EVIDENCE_WRITE, SCOPE_TELEMETRY_INGEST,
+        };
+
+        assert!(EvidenceWriteScope::is_observational_only(SCOPE_ACAL_READ));
+        assert!(EvidenceWriteScope::is_observational_only(
+            SCOPE_TELEMETRY_INGEST
+        ));
+        assert!(!EvidenceWriteScope::is_observational_only(
+            SCOPE_EVIDENCE_WRITE
+        ));
+        assert!(!EvidenceWriteScope::is_observational_only(
+            arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT
+        ));
+
+        for scopes in [
+            vec![SCOPE_ACAL_READ.to_string()],
+            vec![SCOPE_TELEMETRY_INGEST.to_string()],
+            vec![
+                SCOPE_ACAL_READ.to_string(),
+                SCOPE_TELEMETRY_INGEST.to_string(),
+            ],
+        ] {
+            let actor = AuthenticatedActor {
+                actor: "obs-collector".into(),
+                scopes,
+                issuer: "arkhe-control-plane".into(),
+                jti: "jti-obs-1".into(),
+            };
+            assert!(actor.is_observational_only());
+            assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::WorkSubmit));
+            assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite));
+
+            let err_work = actor
+                .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+                .expect_err("escopo observacional não pode submeter trabalho");
+            assert_eq!(err_work.status, StatusCode::FORBIDDEN);
+            assert_eq!(err_work.code, "INSUFFICIENT_SCOPE");
+
+            let err_signed = actor
+                .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+                .expect_err("escopo observacional não pode gravar evidência assinada");
+            assert_eq!(err_signed.status, StatusCode::FORBIDDEN);
+            assert_eq!(err_signed.code, "INSUFFICIENT_SCOPE");
+        }
+
+        let work_only = AuthenticatedActor {
+            actor: "worker-submit".into(),
+            scopes: vec![arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.to_string()],
+            issuer: "arkhe-control-plane".into(),
+            jti: "jti-work-1".into(),
+        };
+        assert!(!work_only.is_observational_only());
+        assert!(work_only
+            .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+            .is_ok());
+        assert!(work_only
+            .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+            .is_err());
+
+        let proof_writer = AuthenticatedActor {
+            actor: "proof-writer".into(),
+            scopes: vec![SCOPE_EVIDENCE_WRITE.to_string()],
+            issuer: "arkhe-control-plane".into(),
+            jti: "jti-proof-1".into(),
+        };
+        assert!(!proof_writer.is_observational_only());
+        assert!(proof_writer
+            .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+            .is_ok());
+        assert!(proof_writer
+            .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+            .is_ok());
     }
 }

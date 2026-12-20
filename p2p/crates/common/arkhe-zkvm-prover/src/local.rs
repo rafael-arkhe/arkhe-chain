@@ -1,6 +1,6 @@
 use crate::{
-    encode_canonical_risc0_seal, guest_image_id, guest_program_binary, sha256_bytes, ProofOutput,
-    ProverError,
+    encode_canonical_risc0_seal, guest_image_id, guest_program_binary, sha256_bytes,
+    verify_journal_header, ProofOutput, ProverError,
 };
 use risc0_zkvm::{Digest, Executor, ExecutorEnv, InnerReceipt, LocalProver, Prover, ProverOpts};
 
@@ -8,6 +8,7 @@ use risc0_zkvm::{Digest, Executor, ExecutorEnv, InnerReceipt, LocalProver, Prove
 /// shrink-wrapping. Used by tests and diagnostics to verify guest execution deterministically.
 pub(crate) async fn execute_in_zkvm(
     input_frame: Vec<u8>,
+    expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
 ) -> Result<Vec<u8>, ProverError> {
     tokio::task::spawn_blocking(move || {
@@ -21,6 +22,7 @@ pub(crate) async fn execute_in_zkvm(
             .map_err(|e| ProverError::ProvingFailed(format!("execução zkVM falhou: {e}")))?;
 
         let journal_bytes = session.journal.bytes;
+        verify_journal_header(&journal_bytes, expected_workload_id)?;
         if journal_bytes != expected_public_values {
             return Err(ProverError::JournalMismatch);
         }
@@ -36,6 +38,7 @@ pub(crate) async fn execute_in_zkvm(
 /// rejected.
 pub(crate) async fn prove_local_groth16(
     input_frame: Vec<u8>,
+    expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
     segment_limit_po2: Option<u32>,
 ) -> Result<ProofOutput, ProverError> {
@@ -77,6 +80,7 @@ pub(crate) async fn prove_local_groth16(
         };
 
         let public_values = receipt.journal.bytes;
+        verify_journal_header(&public_values, expected_workload_id)?;
         if public_values != expected_public_values {
             return Err(ProverError::JournalMismatch);
         }

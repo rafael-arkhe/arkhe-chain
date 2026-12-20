@@ -430,7 +430,21 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     let (_, _, perc_wer) = observe_verified_candidate(perc_ref, perc_raw, &reader).unwrap();
 
     // 2. Sandboxed plan candidate -> HostAdmission -> EvidenceReader -> llguidance + precondition verifier
-    let plan_raw = br#"{"intent_summary":"drain node-2","steps":[{"step_id":"s1","action":"drain","protected":true,"preconditions":["node_healthy"],"effects":["node_drained"]}],"rollback_action":"undrain","confidence_bps":8000}"#;
+    let workload_provenance = arkhe_agent::WorkloadProvenanceManifest::current_default();
+    let plan_raw = serde_json::to_vec(&serde_json::json!({
+        "intent_summary": "drain node-2",
+        "steps": [{
+            "step_id": "s1",
+            "action": "drain",
+            "protected": true,
+            "preconditions": ["node_healthy"],
+            "effects": ["node_drained"]
+        }],
+        "rollback_action": "undrain",
+        "confidence_bps": 8000,
+        "workload_provenance": workload_provenance
+    }))
+    .unwrap();
     let (plan_ref, reader) = host
         .admit_model_candidate(
             &UntrustedModelCandidate {
@@ -438,7 +452,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
                 model_revision: "rev-2026".into(),
                 kind: PLAN_CANDIDATE_KIND.into(),
                 grammar_schema_digest: plan_schema_digest(),
-                payload_bytes: plan_raw.to_vec(),
+                payload_bytes: plan_raw.clone(),
                 causal_parents: vec![perc_ref],
                 policy_digest: None,
             },
@@ -449,7 +463,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     let (_, plan_wer) = plan_verified(
         &intent,
         plan_ref,
-        plan_raw,
+        &plan_raw,
         &["node_healthy".into()],
         &reader,
     )
@@ -487,7 +501,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
             claimed_outcome: claimed,
         }],
     };
-    let (sim_verdict, _, world_wer) = verify_interventions(&scenario, plan_raw, &reader).unwrap();
+    let (sim_verdict, _, world_wer) = verify_interventions(&scenario, &plan_raw, &reader).unwrap();
     assert!(sim_verdict.valid);
     assert_eq!(sim_verdict.causal_score_bps, 10_000);
 
