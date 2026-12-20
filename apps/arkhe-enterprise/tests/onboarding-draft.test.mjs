@@ -513,3 +513,23 @@ test('formatAttachmentSize e formatAttachmentSummary formatam metadados sem vaza
   assert.equal('attachments' in parsed, false);
   assert.equal('attachmentSummaries' in parsed, false);
 });
+
+test('UI de onboarding e representação conecta stepper clicável e controles de anexo com remoção e reset', () => {
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(onboardingSource, /canJumpToOnboardingStep\(step, index\)/);
+  assert.match(onboardingSource, /className="ent-step-button"/);
+  assert.match(onboardingSource, /onClick=\{\(\) => go\(index\)\}/);
+
+  const representationSource = readFileSync(
+    join(root, 'components/enterprise-representation.tsx'),
+    'utf8',
+  );
+  assert.match(representationSource, /formatAttachmentSummary/);
+  assert.match(representationSource, /function AttachmentField/);
+  assert.match(representationSource, /event\.target\.value = ''/);
+  assert.match(representationSource, /resetFileInputs\(\)/);
+  assert.match(representationSource, /Remover/);
+});
