@@ -1,5 +1,5 @@
 xss_audit:
-  commit: "0b93190fc"
+  commit: "0db7e4837"
   gate_version: "0.6"
   gate_mode: "ratchet"
   framework:
