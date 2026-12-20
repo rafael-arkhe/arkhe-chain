@@ -45,6 +45,7 @@ fn setup_supervisor(
                     max_heartbeat_ttl_secs,
                     max_ood_drift_secs,
                 }),
+                ..InstantiateMsg::default()
             },
             &[],
             "xclock-heartbeat-supervisor",

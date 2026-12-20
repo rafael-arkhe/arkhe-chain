@@ -1,6 +1,8 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::Addr;
 
+pub use crate::state::PartitionRecoveryGuard;
+
 /// Configuração do envelope operacional de vivacidade do supervisor `x/clock` v2.
 #[cw_serde]
 pub struct LivenessEnvelopeConfig {
@@ -21,13 +23,21 @@ pub enum ClockLivenessStatus {
 
 /// Mensagem de instanciação do supervisor `x/clock` v2.
 #[cw_serde]
+#[derive(Default)]
 pub struct InstantiateMsg {
     /// Endereço administrativo opcional (padrão: `info.sender`).
     pub admin: Option<String>,
     /// Teto configurado de gás por contrato no EndBlocker (padrão: 100_000, máximo Juno x/clock v2).
     pub max_endblocker_gas: Option<u64>,
     /// Configuração opcional do envelope operacional de vivacidade (TTL máximo e deriva OOD).
+    #[serde(default)]
     pub liveness_envelope: Option<LivenessEnvelopeConfig>,
+    /// Salto máximo nominal de altura antes de ativar `HOLD` (padrão: 100 blocos).
+    #[serde(default)]
+    pub max_block_gap: Option<u64>,
+    /// Salto máximo nominal de tempo em segundos antes de ativar `HOLD` (padrão: 600s).
+    #[serde(default)]
+    pub max_time_gap_secs: Option<u64>,
 }
 
 /// Mensagens Sudo invocadas pelo módulo Juno `x/clock` v2.
@@ -69,6 +79,8 @@ pub struct LivenessEnvelopeResponse {
     pub jailed_since: Option<u64>,
     pub unjail_recovery_pending: bool,
     pub last_ood_drift_secs: u64,
+    #[serde(default)]
+    pub partition_guard: PartitionRecoveryGuard,
 }
 
 /// Resposta da consulta `JailRecoveryCapability`.
