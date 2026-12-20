@@ -136,6 +136,34 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
             continue
         parsed[manifest] = data
 
+        pkg_name = (
+            data.get("package", {}).get("name") if isinstance(data.get("package"), dict) else None
+        )
+        if pkg_name != "arkhe-pqc-core":
+            dep_tables: list[tuple[str, dict]] = []
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec = data.get(section)
+                if isinstance(sec, dict):
+                    dep_tables.append((section, sec))
+            ws_sec = data.get("workspace")
+            if isinstance(ws_sec, dict) and isinstance(ws_sec.get("dependencies"), dict):
+                dep_tables.append(("workspace.dependencies", ws_sec["dependencies"]))
+            target_sec = data.get("target")
+            if isinstance(target_sec, dict):
+                for target_cfg, target_body in target_sec.items():
+                    if not isinstance(target_body, dict):
+                        continue
+                    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        sec = target_body.get(section)
+                        if isinstance(sec, dict):
+                            dep_tables.append((f"target.{target_cfg}.{section}", sec))
+            for sec_name, sec_map in dep_tables:
+                if "fips204" in sec_map:
+                    errors.append(
+                        f"{rel}: dependência direta proibida de 'fips204' em [{sec_name}]; "
+                        "consuma exclusivamente via arkhe-pqc-core"
+                    )
+
     workspace_count = 0
     for manifest, data in parsed.items():
         workspace = data.get("workspace")
@@ -314,6 +342,77 @@ def _extract_regex_path_candidates(pattern: str) -> list[str]:
     return candidates
 
 
+_USES_CHECKOUT_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*actions/checkout@")
+_YAML_KV_RE = re.compile(r"^(\s*)([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$")
+
+
+def _extract_external_checkout_paths(lines: list[str]) -> set[str]:
+    """Extract normalized `path:` directories created by external `actions/checkout` steps."""
+    external_paths: set[str] = set()
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if not _USES_CHECKOUT_RE.match(line):
+            idx += 1
+            continue
+        stripped_uses = line.lstrip(" ")
+        uses_indent = len(line) - len(stripped_uses)
+        # If `- uses:` starts the step, sibling keys (`with:`) sit at `uses_indent + 2`;
+        # if `uses:` sits under `- name:`, sibling keys (`with:`) sit at `uses_indent`.
+        key_indent = uses_indent + 2 if stripped_uses.startswith("- ") else uses_indent
+        has_external_repo = False
+        checkout_path: str | None = None
+        in_with = False
+        with_indent = -1
+        idx += 1
+        while idx < total:
+            cur = lines[idx]
+            stripped = cur.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            cur_indent = len(cur) - len(cur.lstrip(" "))
+            if cur_indent < key_indent:
+                break
+            if stripped.startswith("- ") and cur_indent <= key_indent:
+                break
+            if in_with and cur_indent <= with_indent:
+                in_with = False
+            if not in_with:
+                if cur_indent == key_indent and stripped == "with:":
+                    in_with = True
+                    with_indent = cur_indent
+                idx += 1
+                continue
+            kv = _YAML_KV_RE.match(cur)
+            if kv:
+                key = kv.group(2)
+                val = _strip_yaml_scalar(kv.group(3))
+                if key == "repository" and val:
+                    has_external_repo = True
+                elif key == "path" and val and "$" not in val and "{{" not in val:
+                    norm = val.strip().rstrip("/")
+                    if norm and ".." not in Path(norm).parts:
+                        checkout_path = norm
+            idx += 1
+        if has_external_repo and checkout_path:
+            external_paths.add(checkout_path)
+    return external_paths
+
+
+def _is_under_external_checkout(manifest_arg: str, external_checkout_paths: set[str]) -> bool:
+    """Return True if `manifest_arg` targets a file inside a dynamically checked-out external repo."""
+    norm = manifest_arg.strip().lstrip("./")
+    if ".." in Path(norm).parts:
+        return False
+    for prefix in external_checkout_paths:
+        clean_prefix = prefix.lstrip("./").rstrip("/")
+        if norm == clean_prefix or norm.startswith(f"{clean_prefix}/"):
+            return True
+    return False
+
+
 def audit_all_workflows(repo_root: Path) -> list[str]:
     """Audit all .github/workflows/*.yml files for stale paths and --manifest-path targets.
 
@@ -338,6 +437,7 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
             errors.append(f"{rel}: failed to read workflow file: {exc}")
             continue
 
+        external_checkout_paths = _extract_external_checkout_paths(lines)
         in_paths_block = False
         paths_indent = -1
 
@@ -374,6 +474,8 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
             for m in _MANIFEST_PATH_RE.finditer(line):
                 manifest_arg = next(g for g in m.groups() if g is not None)
                 if "$" in manifest_arg:
+                    continue
+                if _is_under_external_checkout(manifest_arg, external_checkout_paths):
                     continue
                 if not (repo_root / manifest_arg).is_file():
                     errors.append(

@@ -129,18 +129,15 @@ pub fn verify_mldsa65_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fips204::{
-        ml_dsa_65,
-        traits::{KeyGen, SerDes, Signer},
-    };
+    use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
 
     #[test]
     fn facade_verifies_registered_context_and_enforces_policy() {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x31u8; 32]);
-        let pk_bytes = pk.into_bytes();
+        let (pk, sk) = keygen_ml_dsa_65_from_seed(&[0x31u8; 32]);
+        let pk_bytes = pk.to_bytes();
         let message = b"arkhe-pqc-facade-test";
         let sig = sk
-            .try_sign_with_seed(&[0x32u8; 32], message, Fips204Context::AidV1.as_bytes())
+            .sign_deterministic(message, Fips204Context::AidV1.as_bytes())
             .expect("sign");
 
         assert_eq!(

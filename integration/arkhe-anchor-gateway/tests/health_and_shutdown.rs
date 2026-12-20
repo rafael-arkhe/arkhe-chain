@@ -202,3 +202,76 @@ async fn anchor_gateway_graceful_shutdown_drains_inflight_request() {
     server_task.await.unwrap();
     assert!(draining.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn anchor_gateway_router_exposes_prometheus_metrics_and_accepts_w3c_traceparent() {
+    let (tsa_url, tsa_handle) =
+        spawn_mock_server(Router::new().route("/tsa", head(|| async { StatusCode::OK }))).await;
+    let gateway = Arc::new(AnchorGateway {
+        bitcoin_rpc: None,
+        ethereum_rpc: None,
+        solana_rpc: None,
+        timestamp_provider: Arc::new(HttpRfc3161TsaProvider {
+            tsa_id: "test-tsa".into(),
+            endpoint: format!("{tsa_url}/tsa"),
+            pinned_root_certs_der: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+            timeout_ms: 1_000,
+        }),
+        witness_collector: WitnessQuorumCollector { signers: vec![] },
+        trust_policy: AnchorTrustPolicy {
+            witness_public_keys: vec![],
+            witness_threshold: 0,
+            pinned_tsa_root_certs_der_hex: vec!["30030101ff".into()],
+            allow_rekor: false,
+        },
+    });
+
+    let registry = build_health_registry(Arc::clone(&gateway), Arc::new(AtomicBool::new(false)));
+    let app = router_with_health(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec!["gw-token".into()],
+            allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
+        },
+        registry,
+    );
+
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/healthz")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    let metrics_resp = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("http_requests_total"));
+    assert!(body.contains("http_request_duration_seconds_bucket"));
+    assert!(body.contains("service=\"arkhe-anchor-gateway\""));
+    assert!(body.contains("path=\"/healthz\""));
+
+    tsa_handle.abort();
+}
