@@ -259,7 +259,12 @@ impl ThirdPartyAttestationHeader {
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "command",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    from = "AttestationIpcCommandWire"
+)]
 pub enum AttestationIpcCommand {
     Health,
     GetPublicKey,
@@ -271,6 +276,42 @@ pub enum AttestationIpcCommand {
         /// regra/objetivo vigente no instante da inferência.
         policy_version_digest: Digest32,
     },
+}
+
+/// Representação interna de desserialização estrita para `AttestationIpcCommand`.
+///
+/// No `serde`, variantes unitárias de enums com tag interna (`#[serde(tag = "...")]`)
+/// ignoram `deny_unknown_fields`; modelá-las como variantes struct vazias garante que
+/// campos extras sejam rejeitados em `health`, `get_public_key` e `attest`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum AttestationIpcCommandWire {
+    Health {},
+    GetPublicKey {},
+    Attest {
+        request: Box<AttestationRequest>,
+        #[serde(default)]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
+        policy_version_digest: Digest32,
+    },
+}
+
+impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
+    fn from(wire: AttestationIpcCommandWire) -> Self {
+        match wire {
+            AttestationIpcCommandWire::Health {} => Self::Health,
+            AttestationIpcCommandWire::GetPublicKey {} => Self::GetPublicKey,
+            AttestationIpcCommandWire::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            } => Self::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            },
+        }
+    }
 }
 
 /// Código estruturado de erro fail-closed retornado pela fronteira IPC.
