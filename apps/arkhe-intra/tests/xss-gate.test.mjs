@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDompurifyVersion } from '../scripts/check-sanitizer-version.mjs';
+import { checkRootLayoutSource } from '../scripts/check-root-layout-dynamic.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -29,6 +30,42 @@ test('G3b reports not_installed honestly when dompurify is absent', () => {
   const res = checkDompurifyVersion(null);
   assert.equal(res.ok, true);
   assert.equal(res.status, 'not_installed');
+});
+
+test('G4 AST checker rejects static root layout', () => {
+  const staticLayout = `
+    export default function RootLayout({ children }: { children: React.ReactNode }) {
+      return <html><body>{children}</body></html>;
+    }
+  `;
+  const res = checkRootLayoutSource(staticLayout);
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'REJECTED_STATIC_LAYOUT_NONCE_SKIP');
+});
+
+test('G4 AST checker accepts root layout calling await headers()', () => {
+  const dynamicLayout = `
+    import { headers } from 'next/headers';
+    export default async function RootLayout({ children }: { children: React.ReactNode }) {
+      await headers();
+      return <html><body>{children}</body></html>;
+    }
+  `;
+  const res = checkRootLayoutSource(dynamicLayout);
+  assert.equal(res.ok, true);
+  assert.equal(res.hasAwaitHeaders, true);
+});
+
+test('G4 AST checker accepts root layout exporting force-dynamic', () => {
+  const forceDynamicLayout = `
+    export const dynamic = 'force-dynamic';
+    export default function RootLayout({ children }: { children: React.ReactNode }) {
+      return <html><body>{children}</body></html>;
+    }
+  `;
+  const res = checkRootLayoutSource(forceDynamicLayout);
+  assert.equal(res.ok, true);
+  assert.equal(res.hasForceDynamic, true);
 });
 
 test('G10 xss-gate exits non-zero on current Report-Only Trusted Types config', () => {
