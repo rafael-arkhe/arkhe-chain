@@ -16,13 +16,16 @@ pub use evidential::{
 
 pub use ipc::{
     build_health_registry, send_ipc_command, serve_unix_socket,
-    serve_unix_socket_with_persistence_and_shutdown, serve_unix_socket_with_shutdown,
-    AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
+    serve_unix_socket_with_persistence_and_shutdown,
+    serve_unix_socket_with_persistence_policy_and_shutdown,
+    serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
+    ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
+    AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
     AttestationPersistenceError, DurablePersistenceProof, LedgerMmrPersistence,
-    DEFAULT_SHUTDOWN_TIMEOUT,
+    RealtimePolicyVersionProvider, RequestPolicyBindingProvider, DEFAULT_SHUTDOWN_TIMEOUT,
 };
 pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
 pub use verifier::{
-    AttestationRequest, IsolatedAttestationService, VerifiedHostTelemetry, VerifierError,
-    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
+    AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
+    VerifiedHostTelemetry, VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };
