@@ -73,6 +73,8 @@ PRETRAINING_PIPELINE_VERSION = "arkhe.w3.pretraining-10m-1b-pipeline.v1"
 DEFAULT_ROPE_THETA = 10_000.0
 QAT_SCHEME_LABEL = "1.58-bit/BitLLM"
 QAT_WEIGHT_BITS = 1.58
+REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
+REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -835,7 +837,11 @@ class PretrainingModelRegistry:
     - `pin` exige `ModelArtifactManifest` assinado por chave confiável no `EvaluatorKeyRegistry`
       e verificação íntegra de `weights_sha256` (append-only por `model_id`).
     - `promote` falha fechado sem `pin` prévio, sem assinatura válida/não revogada, com
-      `weights_sha256` adulterado ou quando o `PretrainingPromotionGate` rejeitar o bundle.
+      `weights_sha256` adulterado, quando `promotion_bundle.shard_report_digest` divergir de
+      `pinned_manifest.shard_report_digest` (`shard_report_digest_manifest_mismatch`), quando
+      `promotion_bundle.mup_evidence_digest` divergir de `pinned_manifest.mup_coordinate_digest`
+      (`mup_evidence_digest_manifest_mismatch`) ou quando o `PretrainingPromotionGate` rejeitar
+      o bundle.
     - `resolve` rejeita aliases mutáveis (`latest`, `main`, etc.) e retorna exclusivamente um
       modelo pinado, promovido e com assinatura + `weights_sha256` verificados.
     """
@@ -943,7 +949,13 @@ class PretrainingModelRegistry:
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
-        """Promove modelo pinado exclusivamente após verificação de assinatura, hash e `PretrainingPromotionGate`."""
+        """Promove modelo pinado exclusivamente após verificação de assinatura, hash, digests F1/μP e `PretrainingPromotionGate`.
+
+        Antes de acionar o `PretrainingPromotionGate`, valida em tempo constante (`hmac.compare_digest`)
+        o cruzamento dos digests do `PretrainingPromotionBundle` contra o `ModelArtifactManifest` pinado,
+        rejeitando divergências com `ModelRegistryLifecycleError` (`INV-ARKHE-09`) e os reason codes
+        canônicos `shard_report_digest_manifest_mismatch` e `mup_evidence_digest_manifest_mismatch`.
+        """
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise ModelRegistryLifecycleError(
                 "actor_id obrigatório para promoção no ModelRegistry.",
@@ -1136,6 +1148,8 @@ __all__ = [
     "PRETRAINING_PIPELINE_VERSION",
     "QAT_SCHEME_LABEL",
     "QAT_WEIGHT_BITS",
+    "REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH",
+    "REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH",
     "SCALE_TIER_BLUEPRINTS",
     "PretrainingLadderResult",
     "PretrainingModelRegistry",
