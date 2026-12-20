@@ -386,7 +386,7 @@ fn verify_plan_candidate(task: &Value) -> Value {
             "steps": plan.steps.len(),
             "plan_digest": plan.plan_digest.to_hex(),
             "confidence_bps": wer.confidence_bps,
-            "uncertainty_note": wer.uncertainty_note,
+            "workload_provenance": plan.workload_provenance,
             "evidence_record_hash": record_hash.to_hex(),
             "artifact_digest": wer.output_digest.to_hex(),
             "verifier_scope": "rust-deterministic-verifier"
