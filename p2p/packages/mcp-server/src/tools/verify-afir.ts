@@ -72,11 +72,33 @@ export async function verifyAfirTool(
       };
     }
 
-    return {
-      valid: false,
-      error:
-        "Verificação criptográfica AFiR via WASM ainda não conectada nesta revisão (fail-closed)",
-    };
+    const rawVerdict = verifier.verify_afir_receipt_json(receiptJson, trustedKeysJson);
+    const verdict: unknown = JSON.parse(rawVerdict);
+    if (
+      typeof verdict !== "object" ||
+      verdict === null ||
+      Array.isArray(verdict) ||
+      typeof (verdict as Record<string, unknown>).valid !== "boolean"
+    ) {
+      return {
+        valid: false,
+        error: "Resposta malformada do verificador WASM AFiR (fail-closed)",
+      };
+    }
+
+    const valid = (verdict as Record<string, unknown>).valid as boolean;
+    const errorField = (verdict as Record<string, unknown>).error;
+    if (!valid) {
+      return {
+        valid: false,
+        error:
+          typeof errorField === "string" && errorField.length > 0
+            ? errorField
+            : "Verificação criptográfica AFiR rejeitada pelo módulo WASM",
+      };
+    }
+
+    return { valid: true };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return { valid: false, error: message };
