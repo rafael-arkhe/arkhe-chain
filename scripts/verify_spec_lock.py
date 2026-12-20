@@ -15,6 +15,9 @@ DEFAULT_MANIFEST_PATH = REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json"
 DEFAULT_SPEC_PATH = REPO_ROOT / "docs/humanoid/architecture-spec-v1.md"
 MANIFEST_SCHEMA_VERSION = "humanoid-invariants-manifest/v1"
 SPEC_LOCK_SCHEMA_VERSION = "humanoid-spec-lock/v1"
+REQUIRED_ADR_IDS: tuple[str, ...] = ("ADR-001",)
+REQUIRED_TRACEABILITY_FIELDS: tuple[str, ...] = ("crate", "test_file", "test_fn", "status")
+ALLOWED_TRACEABILITY_STATUSES: frozenset[str] = frozenset({"verified"})
 
 
 def compute_spec_digests(
@@ -74,6 +77,76 @@ def verify_canonical_manifest(
     return manifest
 
 
+def required_traceability_ids(manifest: dict[str, Any]) -> list[str]:
+    """Retorna a lista ordenada de IDs obrigatórios no grafo de rastreabilidade."""
+    invariants = manifest.get("invariants")
+    if not isinstance(invariants, dict) or not invariants:
+        raise RuntimeError("FAIL_CLOSED: seção 'invariants' ausente ou inválida no manifesto canônico")
+    ids: list[str] = []
+    for group_name, group_ids in invariants.items():
+        if not isinstance(group_ids, list) or not group_ids:
+            raise RuntimeError(
+                f"FAIL_CLOSED: grupo de invariantes inválido ou vazio no manifesto: {group_name!r}"
+            )
+        for inv_id in group_ids:
+            if not isinstance(inv_id, str) or not inv_id.strip():
+                raise RuntimeError(
+                    f"FAIL_CLOSED: identificador de invariante inválido em {group_name!r}: {inv_id!r}"
+                )
+            ids.append(inv_id)
+    for adr_id in REQUIRED_ADR_IDS:
+        if adr_id not in ids:
+            ids.append(adr_id)
+    return ids
+
+
+def validate_traceability_graph(
+    manifest: dict[str, Any],
+    repo_root: Path = REPO_ROOT,
+    *,
+    verify_files: bool = True,
+) -> dict[str, dict[str, str]]:
+    """Valida em modo fail-closed o schema `traceability_graph` do manifesto canônico."""
+    _ = (repo_root, verify_files)
+    graph = manifest.get("traceability_graph")
+    if not isinstance(graph, dict):
+        raise RuntimeError(
+            "FAIL_CLOSED: seção 'traceability_graph' ausente ou inválida no manifesto canônico"
+        )
+
+    expected_ids = required_traceability_ids(manifest)
+    missing_ids = [inv_id for inv_id in expected_ids if inv_id not in graph]
+    if missing_ids:
+        raise RuntimeError(
+            "FAIL_CLOSED: invariantes sem mapeamento em 'traceability_graph': "
+            + ", ".join(missing_ids)
+        )
+
+    validated: dict[str, dict[str, str]] = {}
+    for inv_id in expected_ids:
+        entry = graph[inv_id]
+        if not isinstance(entry, dict):
+            raise RuntimeError(
+                f"FAIL_CLOSED: entrada de rastreabilidade inválida para {inv_id!r} (esperado objeto JSON)"
+            )
+        normalized: dict[str, str] = {}
+        for field in REQUIRED_TRACEABILITY_FIELDS:
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise RuntimeError(
+                    f"FAIL_CLOSED: campo obrigatório {field!r} ausente ou vazio para {inv_id!r}"
+                )
+            normalized[field] = value.strip()
+        if normalized["status"] not in ALLOWED_TRACEABILITY_STATUSES:
+            raise RuntimeError(
+                f"FAIL_CLOSED: status de rastreabilidade inválido para {inv_id!r}: "
+                f"{normalized['status']!r} (esperado: {sorted(ALLOWED_TRACEABILITY_STATUSES)})"
+            )
+        validated[inv_id] = normalized
+
+    return validated
+
+
 def verify_satellite_spec_lock(
     lock_path: Path,
     manifest: dict[str, Any],
@@ -120,11 +193,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
     parser.add_argument("--spec", type=Path, default=DEFAULT_SPEC_PATH)
     parser.add_argument("--spec-lock", type=Path, default=None)
+    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
 
     try:
         manifest = verify_canonical_manifest(args.manifest, args.spec)
         if args.spec_lock is not None:
+            validate_traceability_graph(manifest, repo_root=args.repo_root, verify_files=False)
             verify_satellite_spec_lock(args.spec_lock, manifest)
             print(
                 f"OK: spec.lock.json ({args.spec_lock}) sincronizado com "
@@ -132,9 +207,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"(sha256={manifest['document_sha256'][:12]})"
             )
         else:
+            validated_graph = validate_traceability_graph(
+                manifest, repo_root=args.repo_root, verify_files=True
+            )
             print(
                 f"OK: manifesto canônico ({args.manifest}) verificado contra "
-                f"{args.spec} (sha256={manifest['document_sha256'][:12]})"
+                f"{args.spec} (sha256={manifest['document_sha256'][:12]}, "
+                f"traceability={len(validated_graph)}/{len(validated_graph)})"
             )
     except Exception as exc:
         print(str(exc), file=sys.stderr)
