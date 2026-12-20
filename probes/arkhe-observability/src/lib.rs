@@ -754,6 +754,7 @@ pub fn record_acal_snapshot_with_replication(
 /// Handle to a background synchronous loopback HTTP `/metrics` listener.
 pub struct SyncMetricsServerHandle {
     local_addr: SocketAddr,
+    thread_id: std::thread::ThreadId,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -761,6 +762,11 @@ pub struct SyncMetricsServerHandle {
 impl SyncMetricsServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Retorna o identificador da thread OS dedicada que atende requisições `/metrics`.
+    pub fn thread_id(&self) -> std::thread::ThreadId {
+        self.thread_id
     }
 
     pub fn shutdown(mut self) {
@@ -865,8 +871,10 @@ pub fn spawn_sync_metrics_server(
             }
         })?;
 
+    let thread_id = join.thread().id();
     Ok(SyncMetricsServerHandle {
         local_addr,
+        thread_id,
         stop,
         join: Some(join),
     })
@@ -909,6 +917,55 @@ pub fn spawn_loopback_sync_metrics_server(
         ));
     }
     spawn_sync_metrics_server(&addr.to_string(), service)
+}
+
+/// Resolve o endereço opcional de loopback para exposição `/metrics` de um daemon,
+/// priorizando argumento explícito, depois variável de ambiente e por fim padrão opcional.
+///
+/// Valores vazios ou `"off"` / `"disabled"` / `"none"` desabilitam o listener.
+pub fn resolve_loopback_metrics_bind(
+    explicit: Option<&str>,
+    env_var: Option<&str>,
+    default_addr: Option<&str>,
+) -> Option<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+
+    if let Some(raw) = explicit {
+        return normalize(raw);
+    }
+    if let Some(var) = env_var {
+        if let Ok(val) = std::env::var(var) {
+            return normalize(&val);
+        }
+    }
+    default_addr.and_then(normalize)
+}
+
+/// Inicializa o gravador Prometheus global e, quando `bind_addr` estiver definido, sobe um
+/// servidor `/metrics` síncrono estritamente em loopback em uma thread OS dedicada (sem `axum`).
+///
+/// Seguro para daemons com afinidade de CPU isolada (ex.: `arkhe-safety-daemon`) quando chamado
+/// antes do pinning da thread de segurança, evitando que scrapes atrasem ticks determinísticos.
+pub fn bootstrap_daemon_metrics_sync(
+    service: &'static str,
+    bind_addr: Option<&str>,
+) -> std::io::Result<Option<SyncMetricsServerHandle>> {
+    let _ = prometheus_handle();
+    let Some(addr) = bind_addr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    spawn_loopback_sync_metrics_server(addr, service).map(Some)
 }
 
 #[cfg(feature = "axum")]
@@ -986,6 +1043,19 @@ pub mod axum_metrics {
         }))
     }
 
+    /// Aplica o bootstrap canônico de observabilidade HTTP ao [`Router`], montando `GET /metrics`
+    /// (com autenticação Bearer opcional) e middleware de contadores e histogramas de baixa cardinalidade.
+    pub fn bootstrap_http_router<S>(
+        router: Router<S>,
+        service: &'static str,
+        bearer_token: Option<String>,
+    ) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        instrument_router_with_bearer(router, service, bearer_token)
+    }
+
     /// Registers `GET /metrics` and attaches low-cardinality HTTP metrics middleware.
     pub fn instrument_router<S>(router: Router<S>, service: &'static str) -> Router<S>
     where
@@ -1033,7 +1103,7 @@ pub mod axum_metrics {
 
 #[cfg(feature = "axum")]
 pub use axum_metrics::{
-    apply_http_metrics_layer, instrument_router, instrument_router_at,
+    apply_http_metrics_layer, bootstrap_http_router, instrument_router, instrument_router_at,
     instrument_router_with_bearer, metrics_handler, metrics_handler_with_bearer,
     track_http_metrics,
 };
@@ -1100,10 +1170,34 @@ pub mod tokio_server {
         });
         Ok((local_addr, task))
     }
+    /// Inicializa o gravador Prometheus global e, quando `bind_addr` estiver definido, sobe um
+    /// servidor `/metrics` assíncrono estritamente em loopback via Tokio (sem `axum`).
+    pub async fn bootstrap_daemon_metrics_tokio(
+        service: &'static str,
+        bind_addr: Option<&str>,
+    ) -> std::io::Result<Option<(SocketAddr, tokio::task::JoinHandle<()>)>> {
+        let _ = prometheus_handle();
+        let Some(raw) = bind_addr.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let addr: SocketAddr = raw.parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid loopback metrics address `{raw}`: {e}"),
+            )
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("metrics address must be loopback, got `{addr}`"),
+            ));
+        }
+        spawn_metrics_http_server(addr, service).await.map(Some)
+    }
 }
 
 #[cfg(feature = "tokio-server")]
-pub use tokio_server::spawn_metrics_http_server;
+pub use tokio_server::{bootstrap_daemon_metrics_tokio, spawn_metrics_http_server};
 
 #[cfg(all(test, feature = "axum"))]
 mod tests {
