@@ -33,10 +33,6 @@ export default {
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'Referrer-Policy', value: 'no-referrer' },
           { key: 'X-Frame-Options', value: 'DENY' },
-          {
-            key: 'Content-Security-Policy-Report-Only',
-            value: "require-trusted-types-for 'script'; trusted-types default nextjs nextjs#bundler",
-          },
         ],
       },
       {
@@ -44,7 +40,7 @@ export default {
         headers: [
           {
             key: 'Content-Security-Policy',
-            value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler app-html",
           },
         ],
       },
@@ -53,7 +49,7 @@ export default {
         headers: [
           {
             key: 'Content-Security-Policy',
-            value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; object-src 'none'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; object-src 'none'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler app-html",
           },
         ],
       },

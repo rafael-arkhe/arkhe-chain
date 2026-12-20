@@ -30,6 +30,8 @@ export function buildCsp(nonce: string, isDev = process.env.NODE_ENV === 'develo
     "frame-ancestors 'none'",
     "base-uri 'none'",
     "form-action 'self'",
+    "require-trusted-types-for 'script'",
+    "trusted-types nextjs nextjs#bundler app-html",
   ].join('; ');
 }
 

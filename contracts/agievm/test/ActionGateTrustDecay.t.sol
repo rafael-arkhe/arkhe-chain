@@ -100,7 +100,9 @@ contract ActionGateTrustDecayTest is Test {
         view
         returns (bytes memory sig)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -124,6 +126,7 @@ contract ActionGateTrustDecayTest is Test {
         req.actionType = actionType;
         req.dappName = dappName;
         req.skillHash = skillHash;
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
 
         bytes32 digest = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
@@ -205,7 +208,14 @@ contract ActionGateTrustDecayTest is Test {
 
         bytes memory sigVeto = _signAction(PROPOSAL_HASH, MODEL_ID, 1);
         ActionGate.GateResult memory rVeto = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sigVeto, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigVeto,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(rVeto.approved);
         assertEq(rVeto.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -216,8 +226,16 @@ contract ActionGateTrustDecayTest is Test {
         vm.prank(guardian);
         safetyPlane.tripCircuitBreaker();
         bytes memory sigCb = _signAction(propCb, MODEL_ID, 1);
-        ActionGate.GateResult memory rCb =
-            gate.executeAction(propCb, MODEL_ID, 1, PROMPT, sigCb, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory rCb = gate.executeAction(
+            propCb,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigCb,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assertFalse(rCb.approved);
         assertEq(rCb.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
         assertEq(gate.lastNonce(signerKey), 0);
@@ -270,7 +288,14 @@ contract ActionGateTrustDecayTest is Test {
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
         ActionGate.GateResult memory rUnlisted = gate.executeAction(
-            propUnlisted, UNLISTED_MODEL_ID, 1, PROMPT, sigUnlisted, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            propUnlisted,
+            UNLISTED_MODEL_ID,
+            1,
+            PROMPT,
+            sigUnlisted,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(rUnlisted.approved);
         assertEq(rUnlisted.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
@@ -287,7 +312,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(propRl1, MODEL_ID, 1),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(rOk.approved);
         assertEq(gate.lastNonce(signerKey), 1);
@@ -299,7 +325,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(propRl2, MODEL_ID, 2),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(rRl.approved);
         assertEq(rRl.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
@@ -324,7 +351,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(propDay0, MODEL_ID, 1),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved);
         assertEq(gate.lastNonce(signerKey), 1);
@@ -338,7 +366,14 @@ contract ActionGateTrustDecayTest is Test {
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory lowTrustRes = gate.executeAction(
-            propDay6, MODEL_ID, 2, PROMPT, sigDay6, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            propDay6,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sigDay6,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
 
         assertFalse(lowTrustRes.approved);
@@ -367,7 +402,14 @@ contract ActionGateTrustDecayTest is Test {
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resUnattested = gate.executeAction(
-            propUnattested, MODEL_ID, 1, PROMPT, sigUnattested, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            propUnattested,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigUnattested,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resUnattested.approved);
         assertEq(resUnattested.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
@@ -398,6 +440,7 @@ contract ActionGateTrustDecayTest is Test {
         req0.capabilityFlags = gate.CAP_SKILL_PIN();
         req0.skillId = skillId;
         req0.skillHash = skillHash;
+        req0.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         bytes32 digest0 = gate.computeRequestV2MessageHash(req0);
         (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
         req0.signature = abi.encodePacked(r0, s0, v0);
@@ -419,6 +462,7 @@ contract ActionGateTrustDecayTest is Test {
         req6.capabilityFlags = gate.CAP_SKILL_PIN();
         req6.skillId = skillId;
         req6.skillHash = skillHash;
+        req6.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         bytes32 digest6 = gate.computeRequestV2MessageHash(req6);
         (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
         req6.signature = abi.encodePacked(r6, s6, v6);
@@ -490,6 +534,7 @@ contract ActionGateTrustDecayTest is Test {
             reqSkill.capabilityFlags = gate.CAP_SKILL_PIN();
             reqSkill.skillId = skillId;
             reqSkill.skillHash = skillHash;
+            reqSkill.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
             bytes32 digestSkill = gate.computeRequestV2MessageHash(reqSkill);
             (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(SIGNER_PK, digestSkill);
             reqSkill.signature = abi.encodePacked(rs, ss, vs);
@@ -510,6 +555,7 @@ contract ActionGateTrustDecayTest is Test {
             reqHvReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
             reqHvReq.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
             reqHvReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+            reqHvReq.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
             bytes32 digestHvReq = gate.computeRequestV2MessageHash(reqHvReq);
             (uint8 vh, bytes32 rh, bytes32 sh) = vm.sign(SIGNER_PK, digestHvReq);
             reqHvReq.signature = abi.encodePacked(rh, sh, vh);
@@ -529,6 +575,7 @@ contract ActionGateTrustDecayTest is Test {
             reqHvDf.pubkey = signerPubkey;
             reqHvDf.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
             reqHvDf.capabilityFlags = gate.CAP_DUAL_FACTOR_BN254_TEE();
+            reqHvDf.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
             bytes32 digestHvDf = gate.computeRequestV2MessageHash(reqHvDf);
             (uint8 vd, bytes32 rd, bytes32 sd) = vm.sign(SIGNER_PK, digestHvDf);
             reqHvDf.signature = abi.encodePacked(rd, sd, vd);
@@ -557,7 +604,14 @@ contract ActionGateTrustDecayTest is Test {
         bytes32 propZeroDigest = keccak256("prop-zero-evidence-digest");
         bytes memory sigZeroDigest = _signAction(propZeroDigest, MODEL_ID, 1);
         ActionGate.GateResult memory resZero = gate.executeAction(
-            propZeroDigest, MODEL_ID, 1, PROMPT, sigZeroDigest, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            propZeroDigest,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigZeroDigest,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resZero.approved);
         assertEq(resZero.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
@@ -579,7 +633,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(keccak256("prop-tau-hipotese"), MODEL_ID, 1),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resHyp.approved);
         assertEq(resHyp.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
@@ -593,7 +648,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(keccak256("prop-tau-nao-encontrado"), MODEL_ID, 1),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resNotFound.approved);
         assertEq(resNotFound.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
@@ -617,7 +673,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(propOk, MODEL_ID, 1),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
@@ -636,7 +693,8 @@ contract ActionGateTrustDecayTest is Test {
             PROMPT,
             _signAction(propStaleHb, MODEL_ID, 2),
             signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resStale.approved);
         assertEq(resStale.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);

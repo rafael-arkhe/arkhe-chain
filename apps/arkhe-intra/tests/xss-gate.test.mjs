@@ -70,17 +70,100 @@ test('G4 AST checker accepts root layout exporting force-dynamic', () => {
   assert.equal(res.hasForceDynamic, true);
 });
 
-test('G10 xss-gate exits non-zero on current Report-Only Trusted Types config', () => {
-  assert.throws(
-    () => execFileSync('node', [XSS_GATE], { cwd: APP_ROOT, encoding: 'utf8', stdio: 'pipe' }),
-    'xss-gate without --report-only must fail closed while Trusted Types is Report-Only',
-  );
+test('G10 xss-gate reports PASS_STATIC_ONLY without Playwright artifact and mechanism_present: false', () => {
+  const missingArtifact = path.join(APP_ROOT, 'test-results', 'nonexistent-tt-evidence.json');
+  execFileSync('node', [XSS_GATE], {
+    cwd: APP_ROOT,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    env: { ...process.env, ARKHE_TT_EVIDENCE_PATH: missingArtifact },
+  });
   const report = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
   assert.match(report, /script_src_attr: "none"/);
   assert.match(report, /object_src_none: true/);
-  assert.match(report, /enforced_header: false/);
-  assert.match(report, /report_only: true/);
-  assert.match(report, /verdict: "FAIL_REPORT_ONLY"/);
+  assert.match(report, /enforced_header: true/);
+  assert.match(report, /report_only: false/);
+  assert.match(report, /policies_named: \["nextjs","nextjs#bundler","app-html"\]/);
+  assert.match(report, /allow_duplicates: false/);
+  assert.match(report, /mechanism_present: false/);
+  assert.match(report, /verdict: "PASS_STATIC_ONLY"/);
+});
+
+test('G15 xss-gate promotes verdict to PASS and mechanism_present: true only with fresh Playwright evidence (without_tt == 0)', () => {
+  const tmpEvidence = path.join(APP_ROOT, 'test-results', 'unit-test-tt-pass.json');
+  fs.mkdirSync(path.dirname(tmpEvidence), { recursive: true });
+  fs.writeFileSync(
+    tmpEvidence,
+    JSON.stringify({
+      schema: 'arkhe-intra/trusted-types-e2e/v1',
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+    }),
+    'utf8',
+  );
+  try {
+    execFileSync('node', [XSS_GATE], {
+      cwd: APP_ROOT,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      env: { ...process.env, ARKHE_TT_EVIDENCE_PATH: tmpEvidence },
+    });
+    const report = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+    assert.match(report, /mechanism_present: true/);
+    assert.match(report, /without_tt: 0/);
+    assert.match(report, /e2e_playwright: true/);
+    assert.match(report, /verdict: "PASS"/);
+  } finally {
+    fs.rmSync(tmpEvidence, { force: true });
+  }
+});
+
+test('G15 xss-gate fails closed (FAIL_ISOLATED_WORLDS) when Playwright artifact reports without_tt > 0', () => {
+  const tmpEvidence = path.join(APP_ROOT, 'test-results', 'unit-test-tt-fail.json');
+  fs.mkdirSync(path.dirname(tmpEvidence), { recursive: true });
+  fs.writeFileSync(
+    tmpEvidence,
+    JSON.stringify({
+      schema: 'arkhe-intra/trusted-types-e2e/v1',
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: false,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 1,
+      },
+    }),
+    'utf8',
+  );
+  try {
+    assert.throws(
+      () =>
+        execFileSync('node', [XSS_GATE], {
+          cwd: APP_ROOT,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: { ...process.env, ARKHE_TT_EVIDENCE_PATH: tmpEvidence },
+        }),
+      'xss-gate must fail closed when without_tt > 0',
+    );
+    const report = fs.readFileSync(path.join(APP_ROOT, 'xss_audit_report.yaml'), 'utf8');
+    assert.match(report, /mechanism_present: false/);
+    assert.match(report, /without_tt: 1/);
+    assert.match(report, /verdict: "FAIL_ISOLATED_WORLDS"/);
+  } finally {
+    fs.rmSync(tmpEvidence, { force: true });
+  }
 });
 
 async function loadMiddlewareModule() {
