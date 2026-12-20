@@ -12,7 +12,9 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 import time
 import unicodedata
@@ -42,6 +44,7 @@ EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
 PREREG_SIGNATURE_DOMAIN = b"ARKHE:F1:PREREG:v1\x00"
+SHARD_VERIFICATION_REPORT_DOMAIN = b"ARKHE:F1:SHARD_VERIFICATION_REPORT:v1\x00"
 GLOBAL_AGI_CLAIM_SCOPE = "global_agi_declaration"
 
 DEFAULT_F2_PREREG_METRICS: tuple[str, ...] = (
@@ -168,10 +171,14 @@ class ExperimentContractError(ValueError):
         *,
         reason: str = "contract_violation",
         invariant: str | None = None,
+        eval_contamination_rate_pct: float | None = None,
+        report: ShardVerificationReport | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+        self.eval_contamination_rate_pct = eval_contamination_rate_pct
+        self.report = report
 
 
 class SelfApprovalRejectedError(ExperimentContractError):
@@ -738,6 +745,49 @@ class MinHashLshConfig:
     num_perm: int
     lsh_threshold: float
     ngram_size: int
+    num_bands: int | None = None
+    seed: int = 0
+
+    @property
+    def num_permutations(self) -> int:
+        return self.num_perm
+
+    @property
+    def jaccard_threshold(self) -> float:
+        return self.lsh_threshold
+
+    def resolved_num_bands(self) -> int:
+        num_perm = _require_strict_pos_int(self.num_perm, "num_perm", min_value=1)
+        lsh_threshold = _require_finite_number(
+            self.lsh_threshold, "lsh_threshold", strictly_positive=True
+        )
+        if lsh_threshold >= 1.0:
+            raise ExperimentContractError(
+                f"lsh_threshold deve satisfazer 0 < lsh_threshold < 1: {self.lsh_threshold!r}",
+                reason="invalid_lsh_threshold",
+                invariant="F0-I03",
+            )
+        if self.num_bands is not None:
+            bands = _require_strict_pos_int(self.num_bands, "minhash_num_bands", min_value=1)
+            if bands > num_perm or num_perm % bands != 0:
+                raise ExperimentContractError(
+                    f"num_bands ({bands}) deve dividir exatamente num_perm ({num_perm}).",
+                    reason="invalid_minhash_num_bands",
+                    invariant="F0-I03",
+                )
+            return bands
+        best_bands = 1
+        best_distance = float("inf")
+        for candidate in range(1, num_perm + 1):
+            if num_perm % candidate != 0:
+                continue
+            rows_per_band = num_perm // candidate
+            approx_threshold = (1.0 / candidate) ** (1.0 / rows_per_band)
+            distance = abs(approx_threshold - lsh_threshold)
+            if distance < best_distance:
+                best_distance = distance
+                best_bands = candidate
+        return best_bands
 
     def to_canonical_dict(self) -> dict[str, Any]:
         num_perm = _require_strict_pos_int(self.num_perm, "num_perm", min_value=1)
@@ -751,10 +801,14 @@ class MinHashLshConfig:
                 invariant="F0-I03",
             )
         ngram_size = _require_strict_pos_int(self.ngram_size, "minhash_ngram_size", min_value=3)
+        num_bands = self.resolved_num_bands()
+        seed = _require_strict_non_neg_int(self.seed, "minhash_seed")
         return {
             "lsh_threshold": round(lsh_threshold, 6),
             "ngram_size": ngram_size,
+            "num_bands": num_bands,
             "num_perm": num_perm,
+            "seed": seed,
         }
 
 
@@ -1113,6 +1167,84 @@ def validate_pretraining_data_contract(
                     reason="pretraining_eval_contamination_detected",
                     invariant="F0-I03",
                 )
+
+
+@dataclass(frozen=True)
+class ShardVerificationReport:
+    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1)."""
+
+    verified_shards: tuple[str, ...]
+    duplicate_pairs_detected: int
+    eval_contamination_rate_pct: float
+    report_digest: str
+    contract_digest: str = ""
+    shard_digests: Mapping[str, str] = field(default_factory=dict)
+    suite_contamination_rates_pct: Mapping[str, float] = field(default_factory=dict)
+    documents_scanned: int = 0
+    contaminated_eval_items: int = 0
+    total_eval_items: int = 0
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "contaminated_eval_items": _require_strict_non_neg_int(
+                self.contaminated_eval_items, "contaminated_eval_items"
+            ),
+            "contract_digest": str(self.contract_digest).strip().lower(),
+            "documents_scanned": _require_strict_non_neg_int(
+                self.documents_scanned, "documents_scanned"
+            ),
+            "duplicate_pairs_detected": _require_strict_non_neg_int(
+                self.duplicate_pairs_detected, "duplicate_pairs_detected"
+            ),
+            "eval_contamination_rate_pct": round(
+                _require_finite_number(
+                    self.eval_contamination_rate_pct,
+                    "eval_contamination_rate_pct",
+                    min_value=0.0,
+                ),
+                6,
+            ),
+            "shard_digests": {
+                str(shard_id): str(digest).strip().lower()
+                for shard_id, digest in sorted(self.shard_digests.items())
+            },
+            "suite_contamination_rates_pct": {
+                str(suite_name): round(float(rate), 6)
+                for suite_name, rate in sorted(self.suite_contamination_rates_pct.items())
+            },
+            "total_eval_items": _require_strict_non_neg_int(
+                self.total_eval_items, "total_eval_items"
+            ),
+            "verified_shards": sorted(
+                _require_non_empty_str(shard_id, "verified_shard")
+                for shard_id in self.verified_shards
+            ),
+        }
+
+    def compute_digest(self) -> str:
+        return hashlib.sha256(
+            SHARD_VERIFICATION_REPORT_DOMAIN + canonical_json_bytes(self.to_canonical_dict())
+        ).hexdigest()
+
+
+def verify_pretraining_shards_on_disk(
+    contract: PretrainingDataTokenizerContract,
+    shard_paths: Mapping[str, str | os.PathLike[str]],
+    *,
+    benchmark_suite_paths: (
+        Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
+    ) = None,
+    chunk_size_bytes: int = 65_536,
+) -> ShardVerificationReport:
+    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH e contaminação F2/F6)."""
+    from arkhe_runtime.pretraining_shard_verifier import verify_pretraining_shards_on_disk_impl
+
+    return verify_pretraining_shards_on_disk_impl(
+        contract,
+        shard_paths,
+        benchmark_suite_paths=benchmark_suite_paths,
+        chunk_size_bytes=chunk_size_bytes,
+    )
 
 
 @dataclass(frozen=True)
@@ -2177,6 +2309,7 @@ __all__ = [
     "REQUIRED_CONTAMINATION_EVAL_FAMILIES",
     "REQUIRED_TOKENIZER_DOMAINS",
     "REQUIRED_TOKENIZER_KIND",
+    "SHARD_VERIFICATION_REPORT_DOMAIN",
     "AcceptanceCriteria",
     "ActorIdentity",
     "ArtifactKind",
@@ -2207,6 +2340,7 @@ __all__ = [
     "ScopeAuthorityViolationError",
     "SelfApprovalRejectedError",
     "ShardManifestEntry",
+    "ShardVerificationReport",
     "TaskRecord",
     "TaskState",
     "VerdictRecord",
@@ -2221,4 +2355,5 @@ __all__ = [
     "validate_pretraining_data_contract",
     "verify_cognitive_prereg_contract",
     "verify_measurement",
+    "verify_pretraining_shards_on_disk",
 ]
