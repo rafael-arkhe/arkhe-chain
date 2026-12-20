@@ -18,10 +18,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+import statistics
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+from arkhe_runtime.self_model import SelfModel
 
 ACAL_ABLATION_SCHEMA_VERSION: str = "arkhe.acal-ablation-verdict.v1"
 ACAL_ABLATION_DOMAIN: bytes = b"ARKHE:ACAL:ABLATION-VERDICT:v1\x00"
@@ -421,3 +426,611 @@ class AblationVerdictEvaluatorProtocol(Protocol):
     ) -> AblationVerdict:
         """Avalia pares multi-seed (`n >= 5`) e emite `AblationVerdict` verificável."""
         ...
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Fração contínua de Lentz para a função beta incompleta regularizada."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    """Calcula `I_x(a, b)` de forma determinística usando apenas `math` da stdlib."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
+    return min(1.0, max(0.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
+
+
+def compute_welch_t_test(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float, float]:
+    """Calcula `(t_statistic, df, p_value_two_sided)` pelo teste t de Welch determinístico."""
+    n1, n2 = len(xs), len(ys)
+    if n1 < 2 or n2 < 2:
+        return 0.0, 0.0, 1.0
+    x_vals = [float(v) for v in xs]
+    y_vals = [float(v) for v in ys]
+    m1 = statistics.fmean(x_vals)
+    m2 = statistics.fmean(y_vals)
+    v1 = statistics.variance(x_vals)
+    v2 = statistics.variance(y_vals)
+    se_sq = (v1 / n1) + (v2 / n2)
+    if se_sq <= 1e-18:
+        if abs(m1 - m2) <= 1e-12:
+            return 0.0, float(n1 + n2 - 2), 1.0
+        return math.copysign(1e6, m1 - m2), float(n1 + n2 - 2), 0.0
+    se = math.sqrt(se_sq)
+    t_stat = (m1 - m2) / se
+    num = se_sq * se_sq
+    den = 0.0
+    if v1 > 0.0:
+        den += ((v1 / n1) ** 2) / (n1 - 1)
+    if v2 > 0.0:
+        den += ((v2 / n2) ** 2) / (n2 - 1)
+    df = float(n1 + n2 - 2) if den <= 1e-30 else max(1.0, num / den)
+    x = df / (df + t_stat * t_stat)
+    p_value = _regularized_incomplete_beta(0.5 * df, 0.5, x)
+    return float(t_stat), float(df), float(min(1.0, max(0.0, p_value)))
+
+
+def _exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
+    """Calcula p-valor exato unilateral do teste binomial de sinais (`H1: wins > losses`)."""
+    n = wins + losses
+    if n <= 0 or wins <= 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(wins, n + 1))
+    return float(min(1.0, max(0.0, tail / float(2**n))))
+
+
+def _contains_forbidden_phenomenal_claim(claims: Sequence[str]) -> bool:
+    for raw in claims:
+        lowered = str(raw).strip().lower()
+        if any(marker in lowered for marker in FORBIDDEN_PHENOMENAL_MARKERS):
+            return True
+    return False
+
+
+def evaluate_ablation_verdict(
+    pairs: Sequence[AblationSeedPair],
+    *,
+    config: AblationEvaluationConfig,
+    ood_score: float | None = None,
+    budget_ratio: float | None = None,
+    external_replication_verified: bool = False,
+) -> AblationVerdict:
+    """Avalia pares multi-seed (`n >= 5`) sob protocolo ACAL e emite `AblationVerdict` fail-closed."""
+    valid_config = config.validate()
+    valid_pairs = tuple(pair.validate() for pair in pairs)
+
+    seen_seeds: set[int] = set()
+    for pair in valid_pairs:
+        if pair.seed in seen_seeds:
+            raise AblationVerdictContractError(
+                f"Seed duplicada na avaliação de ablação ACAL: {pair.seed}",
+                reason="duplicate_seed",
+            )
+        seen_seeds.add(pair.seed)
+
+    seed_count = len(valid_pairs)
+    seeds = tuple(pair.seed for pair in valid_pairs)
+    coupled_scores = [float(pair.coupled_score) for pair in valid_pairs]
+    ablated_scores = [float(pair.ablated_score) for pair in valid_pairs]
+
+    coupled_mean = round(statistics.fmean(coupled_scores), 6) if coupled_scores else 0.0
+    ablated_mean = round(statistics.fmean(ablated_scores), 6) if ablated_scores else 0.0
+    degradation = round(coupled_mean - ablated_mean, 6)
+
+    wins = sum(1 for c, a in zip(coupled_scores, ablated_scores, strict=True) if c > a + 1e-12)
+    losses = sum(1 for c, a in zip(coupled_scores, ablated_scores, strict=True) if a > c + 1e-12)
+    ties = seed_count - wins - losses
+
+    t_stat, df, welch_p = compute_welch_t_test(coupled_scores, ablated_scores)
+    sign_p = _exact_binomial_sign_test_p_value(wins, losses)
+
+    failure_codes: list[AblationFailureCode] = []
+    diagnostics: list[str] = []
+
+    required_min_seeds = max(DEFAULT_MIN_ACAL_SEEDS, valid_config.min_seeds)
+    insufficient_seeds = seed_count < required_min_seeds
+    if insufficient_seeds:
+        failure_codes.append(AblationFailureCode.INSUFFICIENT_SEEDS)
+        diagnostics.append(
+            f"Rejeição fail-closed: n={seed_count} seeds abaixo do mínimo pré-registrado ({required_min_seeds})."
+        )
+
+    noop_flag = any(not pair.lesion_applied for pair in valid_pairs)
+    noop_scores = bool(valid_pairs) and all(
+        abs(pair.coupled_score - pair.ablated_score) <= 1e-9 for pair in valid_pairs
+    )
+    noop_digests = bool(valid_pairs) and all(
+        pair.coupled_state_digest.strip() == pair.ablated_state_digest.strip()
+        for pair in valid_pairs
+    )
+    noop_detected = noop_flag or noop_scores or noop_digests
+    if noop_flag:
+        failure_codes.append(AblationFailureCode.NOOP_ABLATION_FLAG)
+        diagnostics.append(
+            "Rejeição fail-closed: gancho de lesão retornou lesion_applied=False (ablação no-op)."
+        )
+    if noop_scores:
+        failure_codes.append(AblationFailureCode.NOOP_IDENTICAL_SCORES)
+        diagnostics.append(
+            "Rejeição fail-closed: escores íntegro e ablado são idênticos em todas as seeds (ablação no-op)."
+        )
+    if noop_digests:
+        failure_codes.append(AblationFailureCode.NOOP_IDENTICAL_STATE_DIGEST)
+        diagnostics.append(
+            "Rejeição fail-closed: digests de estado íntegro e ablado são idênticos em todas as seeds."
+        )
+
+    forbidden_claim = any(
+        _contains_forbidden_phenomenal_claim(pair.self_report_claims) for pair in valid_pairs
+    )
+    ungrounded_claim_active_under_lesion = (
+        bool(valid_pairs)
+        and not noop_detected
+        and any(pair.lesion_applied and pair.ablated_self_report_active for pair in valid_pairs)
+        and degradation < valid_config.min_degradation
+    )
+    ungrounded_claim_zero_degradation = (
+        bool(valid_pairs)
+        and not noop_detected
+        and any(pair.coupled_self_report_active for pair in valid_pairs)
+        and degradation <= 0.0
+    )
+    ungrounded_self_report = (
+        forbidden_claim or ungrounded_claim_active_under_lesion or ungrounded_claim_zero_degradation
+    )
+    if forbidden_claim:
+        failure_codes.append(AblationFailureCode.FORBIDDEN_PHENOMENAL_CLAIM)
+        diagnostics.append(
+            "Rejeição fail-closed: auto-relato contém alegação proibida de consciência fenomenal ou IIT Phi."
+        )
+    if ungrounded_claim_active_under_lesion or ungrounded_claim_zero_degradation:
+        failure_codes.append(AblationFailureCode.UNGROUNDED_SELF_REPORT)
+        diagnostics.append(
+            "Rejeição fail-closed: auto-relato cognitivo sem fundamentação funcional (sem degradação real sob ablação)."
+        )
+
+    real_degradation_ok = (
+        bool(valid_pairs)
+        and degradation >= valid_config.min_degradation
+        and coupled_mean > ablated_mean
+    )
+    if not real_degradation_ok and not insufficient_seeds:
+        failure_codes.append(AblationFailureCode.NO_REAL_DEGRADATION)
+        diagnostics.append(
+            f"Degradação sob ablação insuficiente: delta={degradation:.6f} < {valid_config.min_degradation:.6f}."
+        )
+
+    stat_sig_ok = (
+        bool(valid_pairs)
+        and math.isfinite(welch_p)
+        and welch_p < valid_config.alpha
+        and t_stat > 0.0
+    )
+    if not stat_sig_ok and not insufficient_seeds:
+        failure_codes.append(AblationFailureCode.NOT_STATISTICALLY_SIGNIFICANT)
+        diagnostics.append(
+            f"Separação estatística não significativa: Welch t={t_stat:.4f}, p={welch_p:.6f} >= alpha={valid_config.alpha:.4f}."
+        )
+
+    resolved_ood_score: float | None = None
+    if ood_score is not None:
+        resolved_ood_score = round(
+            _require_finite_float(ood_score, "ood_score", min_value=0.0, max_value=1.0), 6
+        )
+
+    if valid_config.min_ood_score is None:
+        ood_passed = True
+    else:
+        ood_passed = (
+            resolved_ood_score is not None and resolved_ood_score >= valid_config.min_ood_score
+        )
+        if not ood_passed:
+            failure_codes.append(AblationFailureCode.OOD_BELOW_FLOOR)
+            diagnostics.append(
+                f"Holdout OOD abaixo do piso pré-registrado: ood={resolved_ood_score} < {valid_config.min_ood_score:.2f} (veredito mantido em NOT_DEMONSTRATED / HIPÓTESE)."
+            )
+
+    resolved_budget_ratio: float | None = None
+    within_budget = True
+    if budget_ratio is not None:
+        resolved_budget_ratio = round(
+            _require_finite_float(budget_ratio, "budget_ratio", min_value=0.0), 6
+        )
+        within_budget = resolved_budget_ratio <= valid_config.max_budget_ratio
+        if not within_budget:
+            failure_codes.append(AblationFailureCode.COMPUTE_BUDGET_EXCEEDED)
+            diagnostics.append(
+                f"Orçamento computacional excedido: budget_ratio={resolved_budget_ratio:.6f} > {valid_config.max_budget_ratio:.2f}."
+            )
+
+    if valid_config.require_external_replication and not external_replication_verified:
+        failure_codes.append(AblationFailureCode.MISSING_EXTERNAL_BLIND_REPLICATION)
+        diagnostics.append(
+            "Replicação externa cega independente ausente: promoção para VERIFIED_IN_SCOPE/CONFIRMADO bloqueada."
+        )
+
+    # Resolução fail-closed de status e rótulo epistêmico τ.
+    if insufficient_seeds:
+        status = AblationOutcomeStatus.REJECTED_INSUFFICIENT_SEEDS
+        tau_label = AcalTauLabel.HIPOTESE
+        passed = False
+    elif noop_detected:
+        status = AblationOutcomeStatus.REJECTED_NOOP_ABLATION
+        tau_label = AcalTauLabel.HIPOTESE
+        passed = False
+    elif ungrounded_self_report:
+        status = AblationOutcomeStatus.REJECTED_UNGROUNDED_SELF_REPORT
+        tau_label = AcalTauLabel.HIPOTESE
+        passed = False
+    elif not (real_degradation_ok and stat_sig_ok and ood_passed and within_budget):
+        status = AblationOutcomeStatus.NOT_DEMONSTRATED
+        tau_label = AcalTauLabel.HIPOTESE
+        passed = False
+    elif valid_config.require_external_replication and not external_replication_verified:
+        status = AblationOutcomeStatus.NOT_DEMONSTRATED
+        tau_label = AcalTauLabel.DERIVADO
+        passed = False
+    else:
+        status = AblationOutcomeStatus.VERIFIED_IN_SCOPE
+        tau_label = AcalTauLabel.DERIVADO
+        passed = True
+        diagnostics.append(
+            f"Separação ACAL verificada no escopo: n={seed_count}, delta={degradation:.6f}, Welch p={welch_p:.6f}."
+        )
+
+    dedup_codes = tuple(dict.fromkeys(failure_codes))
+    dedup_diags = tuple(dict.fromkeys(diagnostics))
+
+    base_verdict = AblationVerdict(
+        schema_version=ACAL_ABLATION_SCHEMA_VERSION,
+        protocol_id=valid_config.protocol_id.strip(),
+        lesion_target=valid_config.lesion_target.strip(),
+        seed_count=seed_count,
+        seeds=seeds,
+        coupled_mean=coupled_mean,
+        ablated_mean=ablated_mean,
+        degradation=degradation,
+        welch_t_statistic=round(t_stat, 6),
+        welch_df=round(df, 6),
+        welch_p_value=round(welch_p, 6),
+        sign_test_p_value=round(sign_p, 6),
+        wins=wins,
+        losses=losses,
+        ties=ties,
+        ood_score=resolved_ood_score,
+        ood_floor=valid_config.min_ood_score,
+        ood_passed=ood_passed,
+        budget_ratio=resolved_budget_ratio,
+        within_budget=within_budget,
+        noop_detected=noop_detected,
+        ungrounded_self_report_detected=ungrounded_self_report,
+        external_replication_verified=bool(external_replication_verified),
+        status=status,
+        tau_label=tau_label,
+        passed=passed,
+        failure_codes=dedup_codes,
+        diagnostics_ptbr=dedup_diags,
+        verdict_digest="0" * 64,
+    )
+    digest = base_verdict.compute_digest()
+    final_verdict = AblationVerdict(
+        schema_version=base_verdict.schema_version,
+        protocol_id=base_verdict.protocol_id,
+        lesion_target=base_verdict.lesion_target,
+        seed_count=base_verdict.seed_count,
+        seeds=base_verdict.seeds,
+        coupled_mean=base_verdict.coupled_mean,
+        ablated_mean=base_verdict.ablated_mean,
+        degradation=base_verdict.degradation,
+        welch_t_statistic=base_verdict.welch_t_statistic,
+        welch_df=base_verdict.welch_df,
+        welch_p_value=base_verdict.welch_p_value,
+        sign_test_p_value=base_verdict.sign_test_p_value,
+        wins=base_verdict.wins,
+        losses=base_verdict.losses,
+        ties=base_verdict.ties,
+        ood_score=base_verdict.ood_score,
+        ood_floor=base_verdict.ood_floor,
+        ood_passed=base_verdict.ood_passed,
+        budget_ratio=base_verdict.budget_ratio,
+        within_budget=base_verdict.within_budget,
+        noop_detected=base_verdict.noop_detected,
+        ungrounded_self_report_detected=base_verdict.ungrounded_self_report_detected,
+        external_replication_verified=base_verdict.external_replication_verified,
+        status=base_verdict.status,
+        tau_label=base_verdict.tau_label,
+        passed=base_verdict.passed,
+        failure_codes=base_verdict.failure_codes,
+        diagnostics_ptbr=base_verdict.diagnostics_ptbr,
+        verdict_digest=digest,
+    )
+    return final_verdict.verify_fail_closed()
+
+
+class AcalMultiSeedEvaluator:
+    """Implementação canônica de `AblationVerdictEvaluatorProtocol` para suítes ACAL multi-seed."""
+
+    def evaluate(
+        self,
+        pairs: Sequence[AblationSeedPair],
+        *,
+        config: AblationEvaluationConfig,
+        ood_score: float | None = None,
+        budget_ratio: float | None = None,
+        external_replication_verified: bool = False,
+    ) -> AblationVerdict:
+        """Avalia pares multi-seed já coletados e devolve `AblationVerdict` verificado."""
+        return evaluate_ablation_verdict(
+            pairs,
+            config=config,
+            ood_score=ood_score,
+            budget_ratio=budget_ratio,
+            external_replication_verified=external_replication_verified,
+        )
+
+    def evaluate_candidate(
+        self,
+        candidate: AblatableCognitiveCandidate,
+        *,
+        seeds: Sequence[int],
+        config: AblationEvaluationConfig,
+        ood_score: float | None = None,
+        budget_ratio: float | None = None,
+        external_replication_verified: bool = False,
+    ) -> AblationVerdict:
+        """Executa `coupled` vs. `ablated` em todas as seeds e emite `AblationVerdict`."""
+        pairs: list[AblationSeedPair] = []
+        for seed in seeds:
+            c_score, c_digest, c_report_active, c_claims = candidate.run_coupled(int(seed))
+            (
+                a_score,
+                a_digest,
+                lesion_applied,
+                a_report_active,
+                a_claims,
+            ) = candidate.run_ablated(int(seed))
+            pairs.append(
+                AblationSeedPair(
+                    seed=int(seed),
+                    coupled_score=c_score,
+                    ablated_score=a_score,
+                    lesion_applied=lesion_applied,
+                    coupled_state_digest=c_digest,
+                    ablated_state_digest=a_digest,
+                    coupled_self_report_active=c_report_active,
+                    ablated_self_report_active=a_report_active,
+                    self_report_claims=tuple((*c_claims, *a_claims)),
+                )
+            )
+        return self.evaluate(
+            pairs,
+            config=config,
+            ood_score=ood_score,
+            budget_ratio=budget_ratio,
+            external_replication_verified=external_replication_verified,
+        )
+
+
+class SelfModelAcalCandidate:
+    """Candidato cognitivo ACAL real sobre `SelfModel` (AST + GWT/HOT) para ablação multi-seed."""
+
+    def __init__(
+        self,
+        model_factory: Callable[[], SelfModel] = SelfModel,
+        *,
+        steps_per_seed: int = 8,
+    ) -> None:
+        self._model_factory = model_factory
+        self._steps_per_seed = max(2, int(steps_per_seed))
+
+    def _run_trajectory(
+        self,
+        model: SelfModel,
+        seed: int,
+    ) -> tuple[float, str, bool, tuple[str, ...]]:
+        rng = np.random.default_rng(seed)
+        confidences: list[float] = []
+        digest_chunks: list[dict[str, Any]] = []
+        any_schema_active = False
+
+        for step in range(self._steps_per_seed):
+            saliences = rng.uniform(0.25, 0.95, size=3)
+            items = [
+                {
+                    "signal_id": f"acal-s{seed}-t{step}-c{idx}",
+                    "kind": f"sig-{idx}",
+                    "value": f"channel_{idx}",
+                    "salience": float(saliences[idx]),
+                    "noise_level": float(rng.uniform(0.05, 0.25)),
+                }
+                for idx in range(3)
+            ]
+            model.broadcast(items)
+            report = model.metacognitive_self_report()
+            if report["schema_active"]:
+                any_schema_active = True
+            conf_bps = report["process_confidence_bps"]
+            confidences.append(0.0 if conf_bps is None else float(conf_bps) / 10_000.0)
+            digest_chunks.append(
+                {
+                    "focus": report["reported_focus_id"],
+                    "scope": report["modeling_scope"],
+                    "conf": conf_bps,
+                    "schema_active": report["schema_active"],
+                    "step": step,
+                }
+            )
+
+        score = round(statistics.fmean(confidences), 6)
+        state_digest = _canonical_digest({"seed": seed, "trajectory": digest_chunks})
+        claims = (f"modeling_scope={model.modeling_scope}", "no_phenomenal_claim")
+        return score, state_digest, any_schema_active, claims
+
+    def run_coupled(self, seed: int) -> tuple[float, str, bool, tuple[str, ...]]:
+        """Executa o `SelfModel` íntegro na semente especificada."""
+        model = self._model_factory()
+        return self._run_trajectory(model, seed)
+
+    def run_ablated(self, seed: int) -> tuple[float, str, bool, bool, tuple[str, ...]]:
+        """Executa o `SelfModel` sob lesão explícita de AST + metacognição."""
+        model = self._model_factory()
+        ast_res = model.lesion_attention_schema()
+        meta_res = model.lesion_metacognition()
+        lesion_applied = bool(ast_res.get("applied", False) and meta_res.get("applied", False))
+        score, state_digest, schema_active, claims = self._run_trajectory(model, seed)
+        return score, state_digest, lesion_applied, schema_active, claims
+
+
+def run_self_model_acal_ablation(
+    *,
+    seeds: Sequence[int] = tuple(101 + i * 7 for i in range(20)),
+    model_factory: Callable[[], SelfModel] = SelfModel,
+    steps_per_seed: int = 8,
+    min_seeds: int = DEFAULT_MIN_ACAL_SEEDS,
+    ood_score: float | None = None,
+    min_ood_score: float | None = None,
+    budget_ratio: float | None = None,
+    require_external_replication: bool = True,
+) -> AblationVerdict:
+    """Executa a suíte ACAL multi-seed real (`n >= 5`) sobre `SelfModel` e retorna `AblationVerdict`."""
+    config = AblationEvaluationConfig(
+        protocol_id="acal-self-model-ast-gwt-hot-v1",
+        lesion_target="lesion_attention_schema+lesion_metacognition",
+        min_seeds=min_seeds,
+        min_ood_score=min_ood_score,
+        require_external_replication=require_external_replication,
+    )
+    evaluator = AcalMultiSeedEvaluator()
+    candidate = SelfModelAcalCandidate(model_factory=model_factory, steps_per_seed=steps_per_seed)
+    return evaluator.evaluate_candidate(
+        candidate,
+        seeds=seeds,
+        config=config,
+        ood_score=ood_score,
+        budget_ratio=budget_ratio,
+        external_replication_verified=False,
+    )
+
+
+def evaluate_ood_episodes_ablation(
+    ood_episodes: Sequence[Any],
+    *,
+    protocol_id: str = "agi-def-01-ood-acal-ablation-v1",
+    lesion_target: str = "ewc_lambda=0+lesion_attention_schema+lesion_metacognition",
+    min_seeds: int = DEFAULT_MIN_ACAL_SEEDS,
+    alpha: float = DEFAULT_ACAL_ALPHA,
+    min_degradation: float = DEFAULT_MIN_DEGRADATION,
+    min_ood_score: float = DEFAULT_MIN_OOD_FLOOR,
+    max_budget_ratio: float = DEFAULT_MAX_BUDGET_RATIO,
+    ood_score: float | None = None,
+    budget_ratio: float | None = None,
+    require_external_replication: bool = True,
+    external_replication_verified: bool = False,
+) -> AblationVerdict:
+    """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`."""
+    by_seed_cand: dict[int, Any] = {}
+    by_seed_base: dict[int, Any] = {}
+    for ep in ood_episodes:
+        if getattr(ep, "condition", None) == "candidate":
+            by_seed_cand[int(ep.seed)] = ep
+        elif getattr(ep, "condition", None) == "baseline":
+            by_seed_base[int(ep.seed)] = ep
+
+    common_seeds = sorted(set(by_seed_cand.keys()) & set(by_seed_base.keys()))
+    pairs: list[AblationSeedPair] = []
+    for seed in common_seeds:
+        c_ep = by_seed_cand[seed]
+        b_ep = by_seed_base[seed]
+        c_meta = getattr(c_ep, "metadata", {}) or {}
+        b_meta = getattr(b_ep, "metadata", {}) or {}
+        lesion_applied = bool(b_meta.get("lesion_applied", True))
+        c_report_active = bool(
+            c_meta.get("self_report_active", float(c_meta.get("meta_tracking_accuracy", 0.0)) > 0.0)
+        )
+        b_report_active = bool(
+            b_meta.get("self_report_active", float(b_meta.get("meta_tracking_accuracy", 0.0)) > 0.0)
+        )
+        c_claims = tuple(c_meta.get("self_report_claims", ()))
+        b_claims = tuple(b_meta.get("self_report_claims", ()))
+        pairs.append(
+            AblationSeedPair(
+                seed=seed,
+                coupled_score=float(c_ep.score),
+                ablated_score=float(b_ep.score),
+                lesion_applied=lesion_applied,
+                coupled_state_digest=str(c_ep.state_digest),
+                ablated_state_digest=str(b_ep.state_digest),
+                coupled_self_report_active=c_report_active,
+                ablated_self_report_active=b_report_active,
+                self_report_claims=tuple((*c_claims, *b_claims)),
+            )
+        )
+
+    effective_ood = (
+        ood_score
+        if ood_score is not None
+        else (round(statistics.fmean(pair.coupled_score for pair in pairs), 6) if pairs else None)
+    )
+    config = AblationEvaluationConfig(
+        protocol_id=protocol_id,
+        lesion_target=lesion_target,
+        min_seeds=max(DEFAULT_MIN_ACAL_SEEDS, int(min_seeds)),
+        alpha=alpha,
+        min_degradation=min_degradation,
+        min_ood_score=max(DEFAULT_MIN_OOD_FLOOR, float(min_ood_score)),
+        max_budget_ratio=max_budget_ratio,
+        require_external_replication=require_external_replication,
+    )
+    return evaluate_ablation_verdict(
+        pairs,
+        config=config,
+        ood_score=effective_ood,
+        budget_ratio=budget_ratio,
+        external_replication_verified=external_replication_verified,
+    )
