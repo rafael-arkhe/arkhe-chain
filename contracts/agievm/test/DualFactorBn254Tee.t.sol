@@ -49,6 +49,7 @@ contract DualFactorBn254TeeTest is Test {
     bytes32 private constant UNPINNED_MR_ENCLAVE = bytes32(uint256(0xcccc));
     bytes32 private constant TCB_UP_TO_DATE = keccak256("UpToDate");
     bytes32 private constant TCB_REVOKED = keccak256("Revoked");
+    bytes32 private constant DEFAULT_WORKLOAD_ID = keccak256("agievm-dual-factor-workload-v1");
     bytes private constant DEFAULT_DCAP_QUOTE = hex"03000200000000000102030405060708";
 
     Groth16Verifier private zkVerifier;
@@ -413,10 +414,24 @@ contract DualFactorBn254TeeTest is Test {
         req.skillId = skillId;
         req.skillHash = skillHash;
         req.proofSchemeId = proofSchemeId;
+        req.workloadId = DEFAULT_WORKLOAD_ID;
 
         msgHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, msgHash);
         req.signature = abi.encodePacked(r, s, v);
+    }
+
+    function _computeDualFactorTeeDigest(
+        bytes32 proofSchemeId,
+        bytes32 msgHash,
+        uint256[2] memory a,
+        uint256[2][2] memory b,
+        uint256[2] memory c,
+        uint256[2] memory pubInputs,
+        bytes32 workloadId
+    ) internal view returns (bytes32) {
+        bytes32 proofDigest = keccak256(abi.encode(a, b, c, pubInputs));
+        return teeVerifier.computeReportDataDigest(proofSchemeId, msgHash, proofDigest, workloadId);
     }
 
     /// 4. ActionGate: ação de alto valor exige BN254 + TEE simultâneos e bloqueia chamada single-factor.
@@ -452,10 +467,13 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
 
-        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
         (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes32 teeDigest = _computeDualFactorTeeDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash, a, b, c, pubInputs, DEFAULT_WORKLOAD_ID
+        );
         bytes memory validTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -468,7 +486,12 @@ contract DualFactorBn254TeeTest is Test {
         // Ao longo de todas as tentativas rejeitadas + 1 tentativa válida, chat() só pode ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         baseReq.dualFactor = ActionGate.DualFactorProof({
-            a: [a[0] ^ 1, a[1]], b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee
+            a: [a[0] ^ 1, a[1]],
+            b: b,
+            c: c,
+            publicInputs: pubInputs,
+            workloadId: DEFAULT_WORKLOAD_ID,
+            teeAttestation: validTee
         });
         ActionGate.GateResult memory forgedRes = gate.executeRequestV2(baseReq);
         assertFalse(forgedRes.approved);
@@ -477,7 +500,7 @@ contract DualFactorBn254TeeTest is Test {
 
         // TEE com TCB revogado -> REJECTED_INVALID_TEE_ATTESTATION sem consumir nonce
         bytes memory revokedTcbTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -485,8 +508,9 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             WAVS_PK_2
         );
-        baseReq.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: revokedTcbTee});
+        baseReq.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: revokedTcbTee
+        });
         ActionGate.GateResult memory revokedRes = gate.executeRequestV2(baseReq);
         assertFalse(revokedRes.approved);
         assertEq(revokedRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
@@ -494,7 +518,7 @@ contract DualFactorBn254TeeTest is Test {
 
         // TEE com assinante duplicado no quórum -> REJECTED_INVALID_TEE_ATTESTATION
         bytes memory dupSignerTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -502,8 +526,9 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             WAVS_PK_1
         );
-        baseReq.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: dupSignerTee});
+        baseReq.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: dupSignerTee
+        });
         ActionGate.GateResult memory dupRes = gate.executeRequestV2(baseReq);
         assertFalse(dupRes.approved);
         assertEq(dupRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
@@ -511,7 +536,7 @@ contract DualFactorBn254TeeTest is Test {
 
         // TEE com assinante não autorizado -> REJECTED_INVALID_TEE_ATTESTATION
         bytes memory rogueTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -519,15 +544,17 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             ROGUE_PK
         );
-        baseReq.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: rogueTee});
+        baseReq.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: rogueTee
+        });
         ActionGate.GateResult memory rogueRes = gate.executeRequestV2(baseReq);
         assertFalse(rogueRes.approved);
         assertEq(rogueRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
 
         // Ambos fatores válidos -> aprovado, nonce consumido, chat() invocado (única chamada esperada)
-        baseReq.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+        baseReq.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: validTee
+        });
         ActionGate.GateResult memory okRes = gate.executeRequestV2(baseReq);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
@@ -565,10 +592,13 @@ contract DualFactorBn254TeeTest is Test {
             uint8(ModelRegistry.ProofSchemeStatus.DEPRECATED)
         );
 
-        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
         (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes32 teeDigest = _computeDualFactorTeeDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash, a, b, c, pubInputs, DEFAULT_WORKLOAD_ID
+        );
         bytes memory validTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -580,8 +610,9 @@ contract DualFactorBn254TeeTest is Test {
         // Qualquer execução mirando o modelo depreciado retorna REJECTED_DEPRECATED_PROOF_SCHEME
         // antes de consumir nonce ou invocar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
-        req.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+        req.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: validTee
+        });
         ActionGate.GateResult memory res = gate.executeRequestV2(req);
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
@@ -617,7 +648,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16
             );
-            uint256[2] memory inputs = [uint256(msgBls) % BN254_R, uint256(modelBls) % BN254_R];
+            uint256[2] memory inputs = [uint256(msgBls) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
             bytes memory tee = _makeTeeAttestation(
                 msgBls,
@@ -628,8 +659,9 @@ contract DualFactorBn254TeeTest is Test {
                 WAVS_PK_1,
                 WAVS_PK_2
             );
-            reqBls.dualFactor =
-                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            reqBls.dualFactor = ActionGate.DualFactorProof({
+                a: a, b: b, c: c, publicInputs: inputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee
+            });
             ActionGate.GateResult memory resBls = gate.executeRequestV2(reqBls);
             assertFalse(resBls.approved);
             assertEq(resBls.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
@@ -646,7 +678,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 bytes32(0)
             );
-            uint256[2] memory inputsZero = [uint256(msgBlsZero) % BN254_R, uint256(modelBls) % BN254_R];
+            uint256[2] memory inputsZero = [uint256(msgBlsZero) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory az, uint256[2][2] memory bz, uint256[2] memory cz) =
                 _makeValidProof(inputsZero[0], inputsZero[1]);
             bytes memory teeZero = _makeTeeAttestation(
@@ -658,8 +690,9 @@ contract DualFactorBn254TeeTest is Test {
                 WAVS_PK_1,
                 WAVS_PK_2
             );
-            reqBlsZero.dualFactor =
-                ActionGate.DualFactorProof({a: az, b: bz, c: cz, publicInputs: inputsZero, teeAttestation: teeZero});
+            reqBlsZero.dualFactor = ActionGate.DualFactorProof({
+                a: az, b: bz, c: cz, publicInputs: inputsZero, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: teeZero
+            });
             ActionGate.GateResult memory resBlsZero = gate.executeRequestV2(reqBlsZero);
             assertFalse(resBlsZero.approved);
             assertEq(resBlsZero.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
@@ -679,7 +712,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
             );
-            uint256[2] memory inputs = [uint256(msgPq) % BN254_R, uint256(modelPq) % BN254_R];
+            uint256[2] memory inputs = [uint256(msgPq) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
             bytes memory tee = _makeTeeAttestation(
                 msgPq,
@@ -690,7 +723,9 @@ contract DualFactorBn254TeeTest is Test {
                 WAVS_PK_1,
                 WAVS_PK_2
             );
-            reqPq.dualFactor = ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            reqPq.dualFactor = ActionGate.DualFactorProof({
+                a: a, b: b, c: c, publicInputs: inputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee
+            });
             ActionGate.GateResult memory resPq = gate.executeRequestV2(reqPq);
             assertFalse(resPq.approved);
             assertEq(resPq.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
@@ -710,7 +745,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16
             );
-            uint256[2] memory inputs = [uint256(msgUnboundBls) % BN254_R, uint256(modelUnbound) % BN254_R];
+            uint256[2] memory inputs = [uint256(msgUnboundBls) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
             bytes memory tee = _makeTeeAttestation(
                 msgUnboundBls,
@@ -721,8 +756,9 @@ contract DualFactorBn254TeeTest is Test {
                 WAVS_PK_1,
                 WAVS_PK_2
             );
-            reqUnboundBls.dualFactor =
-                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            reqUnboundBls.dualFactor = ActionGate.DualFactorProof({
+                a: a, b: b, c: c, publicInputs: inputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee
+            });
             ActionGate.GateResult memory resUnboundBls = gate.executeRequestV2(reqUnboundBls);
             assertFalse(resUnboundBls.approved);
             assertEq(resUnboundBls.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
@@ -743,7 +779,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 bytes32(0)
             );
-            uint256[2] memory inputs = [uint256(msgDeprecated) % BN254_R, uint256(modelUnbound) % BN254_R];
+            uint256[2] memory inputs = [uint256(msgDeprecated) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
             bytes memory tee = _makeTeeAttestation(
                 msgDeprecated,
@@ -754,8 +790,9 @@ contract DualFactorBn254TeeTest is Test {
                 WAVS_PK_1,
                 WAVS_PK_2
             );
-            reqDeprecated.dualFactor =
-                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            reqDeprecated.dualFactor = ActionGate.DualFactorProof({
+                a: a, b: b, c: c, publicInputs: inputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee
+            });
             ActionGate.GateResult memory resDeprecated = gate.executeRequestV2(reqDeprecated);
             assertFalse(resDeprecated.approved);
             assertEq(resDeprecated.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
@@ -789,10 +826,13 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
 
-        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
         (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes32 teeDigest = _computeDualFactorTeeDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash, a, b, c, pubInputs, DEFAULT_WORKLOAD_ID
+        );
         bytes memory validTee = _makeTeeAttestation(
-            msgHash,
+            teeDigest,
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             uint64(block.timestamp - 30),
@@ -800,8 +840,9 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             WAVS_PK_2
         );
-        req.dualFactor =
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+        req.dualFactor = ActionGate.DualFactorProof({
+            a: a, b: b, c: c, publicInputs: pubInputs, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: validTee
+        });
 
         // 1. Sem atestação de confiança -> REJECTED_LOW_TRUST mesmo com BN254 + TEE válidos.
         ActionGate.GateResult memory noTrustRes = gate.executeRequestV2(req);
@@ -868,11 +909,17 @@ contract DualFactorBn254TeeTest is Test {
             bytes32(0),
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
-        uint256[2] memory gateInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        uint256[2] memory gateInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
         (uint256[2] memory ga, uint256[2][2] memory gb, uint256[2] memory gc) =
             _makeValidProof(gateInputs[0], gateInputs[1]);
-        req.dualFactor =
-            ActionGate.DualFactorProof({a: ga, b: gb, c: gc, publicInputs: gateInputs, teeAttestation: teeAttestation});
+        req.dualFactor = ActionGate.DualFactorProof({
+            a: ga,
+            b: gb,
+            c: gc,
+            publicInputs: gateInputs,
+            workloadId: DEFAULT_WORKLOAD_ID,
+            teeAttestation: teeAttestation
+        });
         return gate.executeRequestV2(req);
     }
 
@@ -935,6 +982,15 @@ contract DualFactorBn254TeeTest is Test {
             bytes32(0),
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
+        bytes32 gateTeeDigest;
+        {
+            uint256[2] memory gateInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
+            (uint256[2] memory ga, uint256[2][2] memory gb, uint256[2] memory gc) =
+                _makeValidProof(gateInputs[0], gateInputs[1]);
+            gateTeeDigest = _computeDualFactorTeeDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash, ga, gb, gc, gateInputs, DEFAULT_WORKLOAD_ID
+            );
+        }
 
         uint256 blockNum = 200;
         bytes32 stateRoot = keccak256("state-root-block-200");
@@ -947,7 +1003,7 @@ contract DualFactorBn254TeeTest is Test {
         ActionGate.GateResult memory unboundRes = _execHighValueActionWithTee(
             1,
             _makeTeeAttestationCustom(
-                msgHash,
+                gateTeeDigest,
                 unboundReportData,
                 PINNED_MR_ENCLAVE,
                 PINNED_MR_SIGNER,
@@ -985,7 +1041,7 @@ contract DualFactorBn254TeeTest is Test {
         ActionGate.GateResult memory disallowedTcbRes = _execHighValueActionWithTee(
             1,
             _makeTeeAttestation(
-                msgHash, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, fetchedAt, tcbSwHardening, WAVS_PK_1, WAVS_PK_2
+                gateTeeDigest, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, fetchedAt, tcbSwHardening, WAVS_PK_1, WAVS_PK_2
             )
         );
         assertFalse(disallowedTcbRes.approved);
@@ -1007,8 +1063,8 @@ contract DualFactorBn254TeeTest is Test {
 
         bytes memory sampleQuote = hex"0102030405060708";
         bytes memory gateQuoteTee = _makeTeeAttestationCustom(
-            msgHash,
-            abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", msgHash)), bytes32(0)),
+            gateTeeDigest,
+            abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", gateTeeDigest)), bytes32(0)),
             PINNED_MR_ENCLAVE,
             PINNED_MR_SIGNER,
             fetchedAt,
@@ -1043,7 +1099,7 @@ contract DualFactorBn254TeeTest is Test {
         defaultFreshTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
         defaultFreshTee.setWavsSigner(wavs1, true);
         defaultFreshTee.setWavsSigner(wavs2, true);
-        assertFalse(defaultFreshTee.verifyAttestation(msgHash, gateQuoteTee));
+        assertFalse(defaultFreshTee.verifyAttestation(gateTeeDigest, gateQuoteTee));
         assertFalse(defaultFreshTee.verifyAttestation(settlementDigest, bridgeQuoteTee));
 
         gate.setDualFactorVerifiers(address(zkVerifier), address(teeVerifier));
@@ -1056,8 +1112,8 @@ contract DualFactorBn254TeeTest is Test {
         ActionGate.GateResult memory emptyQuoteRes = _execHighValueActionWithTee(
             1,
             _makeTeeAttestationCustom(
-                msgHash,
-                abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", msgHash)), bytes32(0)),
+                gateTeeDigest,
+                abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", gateTeeDigest)), bytes32(0)),
                 PINNED_MR_ENCLAVE,
                 PINNED_MR_SIGNER,
                 fetchedAt,
@@ -1159,14 +1215,18 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
             );
-            uint256[2] memory pubInputs1 = [uint256(msgHash1) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+            uint256[2] memory pubInputs1 = [uint256(msgHash1) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a1, uint256[2][2] memory b1, uint256[2] memory c1) =
                 _makeValidProof(pubInputs1[0], pubInputs1[1]);
-            bytes memory tee1 = _makeTeeAttestation(
-                msgHash1, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t0 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            bytes32 teeDigest1 = _computeDualFactorTeeDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash1, a1, b1, c1, pubInputs1, DEFAULT_WORKLOAD_ID
             );
-            req1.dualFactor =
-                ActionGate.DualFactorProof({a: a1, b: b1, c: c1, publicInputs: pubInputs1, teeAttestation: tee1});
+            bytes memory tee1 = _makeTeeAttestation(
+                teeDigest1, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t0 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            );
+            req1.dualFactor = ActionGate.DualFactorProof({
+                a: a1, b: b1, c: c1, publicInputs: pubInputs1, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee1
+            });
             ActionGate.GateResult memory okDf = gate.executeRequestV2(req1);
             assertTrue(okDf.approved);
             assertEq(gate.lastNonce(signerKey), 1);
@@ -1185,7 +1245,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16
             );
-            uint256[2] memory pubInputs2 = [uint256(msgHash2) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            uint256[2] memory pubInputs2 = [uint256(msgHash2) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a2, uint256[2][2] memory b2, uint256[2] memory c2) =
                 _makeValidProof(pubInputs2[0], pubInputs2[1]);
             bytes memory proofEnvelope2 = abi.encode(a2, b2, c2);
@@ -1193,7 +1253,10 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs2[0] = bytes32(pubInputs2[0]);
             proofInputs2[1] = bytes32(pubInputs2[1]);
             bytes32 reportData2 = structTeeVerifier.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash2, keccak256(abi.encode(proofEnvelope2, proofInputs2))
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                msgHash2,
+                keccak256(abi.encode(proofEnvelope2, proofInputs2)),
+                DEFAULT_WORKLOAD_ID
             );
             bytes32 attestDigest2 = structTeeVerifier.computeCoAttestationDigestV2(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData2, t0, TCB_UP_TO_DATE
@@ -1238,14 +1301,18 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
             );
-            uint256[2] memory pubInputs3 = [uint256(msgHash3) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+            uint256[2] memory pubInputs3 = [uint256(msgHash3) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a3, uint256[2][2] memory b3, uint256[2] memory c3) =
                 _makeValidProof(pubInputs3[0], pubInputs3[1]);
-            bytes memory tee3 = _makeTeeAttestation(
-                msgHash3, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t6 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            bytes32 teeDigest3 = _computeDualFactorTeeDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, msgHash3, a3, b3, c3, pubInputs3, DEFAULT_WORKLOAD_ID
             );
-            req3.dualFactor =
-                ActionGate.DualFactorProof({a: a3, b: b3, c: c3, publicInputs: pubInputs3, teeAttestation: tee3});
+            bytes memory tee3 = _makeTeeAttestation(
+                teeDigest3, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t6 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            );
+            req3.dualFactor = ActionGate.DualFactorProof({
+                a: a3, b: b3, c: c3, publicInputs: pubInputs3, workloadId: DEFAULT_WORKLOAD_ID, teeAttestation: tee3
+            });
             ActionGate.GateResult memory rejectedDf = gate.executeRequestV2(req3);
             assertFalse(rejectedDf.approved);
             assertEq(rejectedDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
@@ -1265,7 +1332,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16
             );
-            uint256[2] memory pubInputs4 = [uint256(msgHash4) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            uint256[2] memory pubInputs4 = [uint256(msgHash4) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a4, uint256[2][2] memory b4, uint256[2] memory c4) =
                 _makeValidProof(pubInputs4[0], pubInputs4[1]);
             bytes memory proofEnvelope4 = abi.encode(a4, b4, c4);
@@ -1273,7 +1340,10 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs4[0] = bytes32(pubInputs4[0]);
             proofInputs4[1] = bytes32(pubInputs4[1]);
             bytes32 reportData4 = structTeeVerifier.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash4, keccak256(abi.encode(proofEnvelope4, proofInputs4))
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                msgHash4,
+                keccak256(abi.encode(proofEnvelope4, proofInputs4)),
+                DEFAULT_WORKLOAD_ID
             );
             bytes32 attestDigest4 = structTeeVerifier.computeCoAttestationDigestV2(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData4, t6, TCB_UP_TO_DATE
@@ -1350,11 +1420,14 @@ contract DualFactorBn254TeeTest is Test {
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest,
+        bytes32 workloadId,
         uint64 issuedAt,
         bytes32 tcbStatusHash,
         bytes memory rawDcapQuote
     ) internal view returns (bytes memory) {
-        bytes32 reportDataDigest = targetTee.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 reportDataDigest = targetTee.computeReportDataDigest(
+            proofSchemeId, actionDigest, proofDigest, workloadId
+        );
         bytes32 digest = keccak256(
             abi.encode(
                 targetTee.TEE_CO_ATTESTATION_DOMAIN(),
@@ -1433,7 +1506,7 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16
         );
         (fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs) =
-            _makeBn254Envelope(uint256(fx.v2MsgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R);
+            _makeBn254Envelope(uint256(fx.v2MsgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R);
 
         fx.blockNum = 777;
         fx.stateRoot = keccak256("state-root-dcap-seam-777");
@@ -1459,6 +1532,7 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.v2MsgHash,
             keccak256(abi.encode(fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs)),
+            DEFAULT_WORKLOAD_ID,
             fx.nowTs,
             tcbStatusHash,
             rawQuote
@@ -1473,6 +1547,7 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.bridgeDigest,
             keccak256(fx.brEnvelope),
+            bytes32(fx.blockNum),
             fx.nowTs,
             tcbStatusHash,
             rawQuote
@@ -1520,6 +1595,7 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.v2MsgHash,
             keccak256(abi.encode(fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs)),
+            DEFAULT_WORKLOAD_ID,
             fx.nowTs,
             TCB_UP_TO_DATE,
             sampleQuote
@@ -1535,6 +1611,7 @@ contract DualFactorBn254TeeTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.bridgeDigest,
             keccak256(fx.brEnvelope),
+            bytes32(fx.blockNum),
             fx.nowTs,
             TCB_UP_TO_DATE,
             sampleQuote
@@ -1604,7 +1681,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16
             );
-            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
                 _makeValidProof(pubInputs[0], pubInputs[1]);
             bytes memory proofEnvelope = abi.encode(a, b, c);
@@ -1613,7 +1690,10 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = freshTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                msgHash,
+                keccak256(abi.encode(proofEnvelope, proofInputs)),
+                DEFAULT_WORKLOAD_ID
             );
             bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
             (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
@@ -1643,7 +1723,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = freshTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope), bytes32(blockNum)
             );
             bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
             (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
@@ -1678,7 +1758,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16
             );
-            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
                 _makeValidProof(pubInputs[0], pubInputs[1]);
             bytes memory proofEnvelope = abi.encode(a, b, c);
@@ -1687,7 +1767,10 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = freshTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                msgHash,
+                keccak256(abi.encode(proofEnvelope, proofInputs)),
+                DEFAULT_WORKLOAD_ID
             );
             bytes32 coDigest = freshTee.computeCoAttestationDigest(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
@@ -1819,7 +1902,7 @@ contract DualFactorBn254TeeTest is Test {
                 bytes32(0),
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16
             );
-            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(DEFAULT_WORKLOAD_ID) % BN254_R];
             (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
                 _makeValidProof(pubInputs[0], pubInputs[1]);
             bytes memory proofEnvelope = abi.encode(a, b, c);
@@ -1828,7 +1911,10 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = automataTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                msgHash,
+                keccak256(abi.encode(proofEnvelope, proofInputs)),
+                DEFAULT_WORKLOAD_ID
             );
             bytes32 coDigest = automataTee.computeCoAttestationDigest(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
@@ -1888,7 +1974,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = automataTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope), bytes32(blockNum)
             );
             bytes32 coDigest = automataTee.computeCoAttestationDigest(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE

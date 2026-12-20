@@ -238,7 +238,7 @@ async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality(
                 anchor_state: Some("CRITICAL_STRESS".into()),
                 action: Some("SHED_LIGHT_LOAD".into()),
                 outcome: Some("APPROVED".into()),
-                prereg_manifest_hash: None,
+                ..EpisodicReceiptMetadata::default()
             },
         )
         .await
@@ -282,7 +282,7 @@ async fn wormgraph_episodic_read_api_filters_by_goal_anchor_parent_and_finality(
                 anchor_state: Some("CRITICAL_STRESS".into()),
                 action: Some("SCALE_UP_RESOURCES".into()),
                 outcome: Some("APPROVED".into()),
-                prereg_manifest_hash: None,
+                ..EpisodicReceiptMetadata::default()
             },
         )
         .await

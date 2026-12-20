@@ -925,11 +925,12 @@ contract ActionGateTest is Test {
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest,
+        bytes32 workloadId,
         uint64 issuedAt,
         bytes32 tcbStatusHash,
         bytes memory rawDcapQuote
     ) internal view returns (bytes memory) {
-        bytes32 reportDataDigest = tee.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 reportDataDigest = tee.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
         bytes32 digest = keccak256(
             abi.encode(
                 tee.TEE_CO_ATTESTATION_DOMAIN(),
@@ -990,6 +991,7 @@ contract ActionGateTest is Test {
         bytes memory proofEnvelope = abi.encode(bytes32(uint256(1)));
         uint64 nowTs = uint64(block.timestamp);
 
+        bytes32 workloadId = keccak256("agievm-seam-workload-001");
         ActionGate.ActionRequestV2 memory v2Req;
         v2Req.proposalHash = PROPOSAL_HASH;
         v2Req.modelId = MODEL_ID_ALT;
@@ -999,10 +1001,12 @@ contract ActionGateTest is Test {
         v2Req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
         v2Req.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
         v2Req.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        v2Req.workloadId = workloadId;
         v2Req.proofEnvelope = proofEnvelope;
         bytes32 v2MsgHash = gate.computeRequestV2MessageHash(v2Req);
-        bytes32[] memory proofInputs =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, MODEL_ID_ALT);
+        bytes32[] memory proofInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, MODEL_ID_ALT, workloadId
+        );
         v2Req.proofPublicInputs = proofInputs;
         bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, proofInputs));
         (uint8 v2v, bytes32 v2r, bytes32 v2s) = vm.sign(SIGNER_PK, v2MsgHash);
@@ -1015,6 +1019,7 @@ contract ActionGateTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
             proofDigest,
+            workloadId,
             nowTs,
             tcbUpToDate,
             sampleQuote
@@ -1035,7 +1040,7 @@ contract ActionGateTest is Test {
 
         {
             bytes32 rdLegacy =
-                tee.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, proofDigest);
+                tee.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, proofDigest, workloadId);
             bytes32 legacyDigest = tee.computeAttestationDigest(mrEnclave, rdLegacy, nowTs);
             (uint8 lv, bytes32 lr, bytes32 ls) = vm.sign(attestorPk, legacyDigest);
             v2Req.teeAttestation = abi.encode(mrEnclave, rdLegacy, nowTs, abi.encodePacked(lr, ls, lv));
@@ -1055,6 +1060,7 @@ contract ActionGateTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
             proofDigest,
+            workloadId,
             nowTs,
             tcbUpToDate,
             ""
@@ -1073,6 +1079,7 @@ contract ActionGateTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
             proofDigest,
+            workloadId,
             nowTs,
             tcbRevoked,
             sampleQuote
@@ -1091,6 +1098,7 @@ contract ActionGateTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
             proofDigest,
+            workloadId,
             nowTs,
             tcbUpToDate,
             sampleQuote
@@ -1281,6 +1289,7 @@ contract ActionGateTest is Test {
             actionType: ActionGate.ActionType.CHAT,
             dappName: "",
             proofSchemeId: bytes32(0),
+            workloadId: bytes32(0),
             proofEnvelope: "",
             proofPublicInputs: new bytes32[](0),
             teeAttestation: "",

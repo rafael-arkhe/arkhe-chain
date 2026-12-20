@@ -12,6 +12,92 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
 const REPORT_PATH = path.join(APP_ROOT, 'xss_audit_report.yaml');
+const DEFAULT_E2E_EVIDENCE_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
+const DEFAULT_TELEMETRY_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-telemetry-7d.json');
+const DEFAULT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function readRecentPlaywrightEvidence() {
+  const evidencePath = process.env.ARKHE_TT_EVIDENCE_PATH || DEFAULT_E2E_EVIDENCE_PATH;
+  const maxAgeMs = Number(process.env.ARKHE_TT_EVIDENCE_MAX_AGE_MS || DEFAULT_EVIDENCE_MAX_AGE_MS);
+  if (!fs.existsSync(evidencePath)) {
+    return {
+      present: false,
+      fresh: false,
+      mechanismPresent: false,
+      withoutTt: 0,
+      hydrationViolations: null,
+      reason: 'no_playwright_artifact',
+      path: rel(evidencePath),
+    };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+    if (raw?.schema !== 'arkhe-intra/trusted-types-e2e/v1') {
+      return {
+        present: true,
+        fresh: false,
+        mechanismPresent: false,
+        withoutTt: 0,
+        hydrationViolations: null,
+        reason: 'invalid_schema',
+        path: rel(evidencePath),
+      };
+    }
+    const ts = Date.parse(String(raw.timestamp || ''));
+    const ageMs = Number.isFinite(ts) ? Date.now() - ts : Infinity;
+    const fresh = ageMs >= -60_000 && ageMs <= maxAgeMs;
+    const iw = raw.isolated_worlds || {};
+    const withoutTt = Number(iw.without_tt ?? -1);
+    const hydrationViolations = Number(raw.hydration_violations ?? -1);
+    const probeOk =
+      fresh &&
+      iw.iframe_about_blank_probed === true &&
+      iw.inner_html_blocked === true &&
+      iw.script_text_blocked === true &&
+      iw.worker_plain_string_blocked === true &&
+      withoutTt === 0 &&
+      hydrationViolations === 0;
+    return {
+      present: true,
+      fresh,
+      mechanismPresent: probeOk,
+      withoutTt: Number.isFinite(withoutTt) && withoutTt >= 0 ? withoutTt : 0,
+      hydrationViolations: Number.isFinite(hydrationViolations) ? hydrationViolations : null,
+      reason: probeOk ? 'verified_playwright_e2e' : (!fresh ? 'stale_playwright_artifact' : 'probe_failed'),
+      path: rel(evidencePath),
+    };
+  } catch {
+    return {
+      present: true,
+      fresh: false,
+      mechanismPresent: false,
+      withoutTt: 0,
+      hydrationViolations: null,
+      reason: 'unreadable_playwright_artifact',
+      path: rel(evidencePath),
+    };
+  }
+}
+
+function readTelemetry7dEvidence() {
+  const telemetryPath = process.env.ARKHE_TT_TELEMETRY_PATH || DEFAULT_TELEMETRY_PATH;
+  if (!fs.existsSync(telemetryPath)) {
+    return { verified: false, windowDays: 0, violationsLegitimate: null };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(telemetryPath, 'utf8'));
+    const windowDays = Number(raw?.window_days ?? 0);
+    const violationsLegitimate = Number(raw?.violations_legitimate ?? -1);
+    const verified = windowDays >= 7 && violationsLegitimate === 0;
+    return {
+      verified,
+      windowDays: Number.isFinite(windowDays) ? windowDays : 0,
+      violationsLegitimate: Number.isFinite(violationsLegitimate) && violationsLegitimate >= 0 ? violationsLegitimate : null,
+    };
+  } catch {
+    return { verified: false, windowDays: 0, violationsLegitimate: null };
+  }
+}
 
 const args = process.argv.slice(2);
 const flags = new Set(args);
@@ -221,7 +307,7 @@ function run() {
     violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file: 'next.config.mjs', match: 'same nonce shared between script-src and style-src' });
   }
 
-  // v0.6: React >= 19.3 + named Trusted Types policies check (XSS-I63, XSS-I64)
+  // v0.6/v0.7: React >= 19.3 + explicit named Trusted Types policies check (XSS-I63, XSS-I64, G2)
   const reactVer = String(pkg.dependencies?.react ?? '');
   const reactParts = reactVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
   const reactTtOk = reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
@@ -229,12 +315,42 @@ function run() {
   const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
   const hasNextjsPolicy = ttPolicies.includes('nextjs');
   const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
+  const hasAppHtmlPolicy = ttPolicies.includes('app-html');
+  const hasDefaultPolicy = ttPolicies.includes('default');
+  const hasAllowDuplicates = /allow-duplicates/i.test(allCsp);
   if (!reactTtOk) {
     violations.push({ gate: 'G2', code: 'REJECTED_REACT_VERSION_TRUSTED_TYPES', file: 'package.json', match: `react@${reactVer} < 19.3` });
   }
-  if (!hasNextjsPolicy || !hasBundlerPolicy) {
+  if (!hasNextjsPolicy || !hasBundlerPolicy || !hasAppHtmlPolicy) {
     violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file: 'next.config.mjs', match: `policies=${ttPolicies.join(',')}` });
   }
+  if (hasDefaultPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_WILDCARD_DEFAULT_POLICY', file: 'next.config.mjs', match: "wildcard 'default' policy must be replaced by explicit named policies" });
+  }
+  if (hasAllowDuplicates) {
+    violations.push({ gate: 'G2', code: 'REJECTED_TRUSTED_TYPES_ALLOW_DUPLICATES', file: 'next.config.mjs', match: "'allow-duplicates' is forbidden in trusted-types" });
+  }
+
+  // G15-G18: live Playwright E2E isolated-worlds & hydration evidence + 3-source promotion contract
+  const e2eEvidence = readRecentPlaywrightEvidence();
+  const telemetry7d = readTelemetry7dEvidence();
+  if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.withoutTt > 0) {
+    violations.push({
+      gate: 'G15',
+      code: 'REJECTED_ISOLATED_WORLDS_BYPASS',
+      file: e2eEvidence.path,
+      match: `without_tt=${e2eEvidence.withoutTt} (expected 0)`,
+    });
+  }
+  if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.hydrationViolations !== null && e2eEvidence.hydrationViolations > 0) {
+    violations.push({
+      gate: 'G15',
+      code: 'REJECTED_TRUSTED_TYPES_HYDRATION_VIOLATION',
+      file: e2eEvidence.path,
+      match: `hydration_violations=${e2eEvidence.hydrationViolations} (expected 0)`,
+    });
+  }
+  const staticGateGreen = violations.filter(v => !['G10', 'G15'].includes(v.gate)).length === 0;
 
   // v0.5.1 truthful runtime-surface checks (never fabricate true without code evidence)
   const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
@@ -256,16 +372,20 @@ function run() {
           ? 'FAIL_CSP'
           : violations.some(v => v.gate === 'G10')
             ? 'FAIL_REPORT_ONLY'
-            : violations.some(v => v.gate === 'G6')
-              ? 'FAIL_PROBE'
-              : violations.length > 0
-                ? 'FAIL_ESCAPE_HATCH'
-                : 'PASS_STATIC_ONLY';
+            : violations.some(v => v.gate === 'G15')
+              ? 'FAIL_ISOLATED_WORLDS'
+              : violations.some(v => v.gate === 'G6')
+                ? 'FAIL_PROBE'
+                : violations.length > 0
+                  ? 'FAIL_ESCAPE_HATCH'
+                  : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
+                    ? 'PASS'
+                    : 'PASS_STATIC_ONLY';
 
   const yaml = [
     'xss_audit:',
     `  commit: "${gitCommit()}"`,
-    '  gate_version: "0.6"',
+    '  gate_version: "0.7"',
     '  gate_mode: "ratchet"',
     '  framework:',
     `    nextjs_version: "${nextVer}"`,
@@ -281,9 +401,16 @@ function run() {
     `    enforced_header: ${hasTrustedTypesEnforced}`,
     `    report_only: ${hasTrustedTypesReportOnly}`,
     `    policies_named: ${JSON.stringify(ttPolicies)}`,
+    `    allow_duplicates: ${hasAllowDuplicates}`,
     '  isolated_worlds:',
-    '    mechanism_present: false # requires live iframe Playwright probe',
-    '    without_tt: 0',
+    `    mechanism_present: ${e2eEvidence.mechanismPresent} # ${e2eEvidence.reason}`,
+    `    without_tt: ${e2eEvidence.withoutTt}`,
+    '  promotion_sources:',
+    `    static_gate: ${staticGateGreen}`,
+    `    e2e_playwright: ${e2eEvidence.mechanismPresent}`,
+    `    telemetry_7d: ${telemetry7d.verified}`,
+    `    telemetry_window_days: ${telemetry7d.windowDays}`,
+    `    violations_legitimate: ${telemetry7d.violationsLegitimate === null ? 'null' : telemetry7d.violationsLegitimate}`,
     '  sanitizer:',
     `    engine: "${sanitizer}"`,
     '    dtd_pre_strip: false # not applicable until sanitizer installed',

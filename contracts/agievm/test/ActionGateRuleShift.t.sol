@@ -131,6 +131,24 @@ contract RevertingEpochSafetyPlane is ISafetyPlane {
     {
         return (true, ReasonCodes.APPROVED, bytes32(0));
     }
+
+    function isStrictContextAllowed(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
+
+    function evaluateStrictAction(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
 }
 
 /// @title ActionGateRuleShiftTest
