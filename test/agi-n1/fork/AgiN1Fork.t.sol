@@ -7,6 +7,7 @@ import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @notice Interface mínima do precompile ArbSys (0x64) da Arbitrum para ler o bloco L2.
@@ -58,7 +59,9 @@ contract AgiN1ForkTest is Test {
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
         ModelRegistry modelRegistry = new ModelRegistry();
 
-        bytes32 modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        bytes32 modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, MODEL_IMPL, keccak256("agi-n1-m4-fork-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(
@@ -73,7 +76,17 @@ contract AgiN1ForkTest is Test {
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-m4-fork-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
 
         AgiN1GateFacade gate =

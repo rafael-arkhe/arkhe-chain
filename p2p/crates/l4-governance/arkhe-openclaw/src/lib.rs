@@ -16,8 +16,8 @@ pub use arkhe_rsi_verifier::{
     SignedRsiEvidenceEnvelope,
 };
 pub use bft::{
-    BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof,
-    QuorumCertificate, ValidatorSet,
+    BftApprovalReceipt, BftConsensusSimulator, BftError, BftOperationalEnvelope, BftRoundState,
+    BftVote, EquivocationProof, QuorumCertificate, ValidatorSet, DEFAULT_MAX_ROUND_LATENCY_MS,
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
