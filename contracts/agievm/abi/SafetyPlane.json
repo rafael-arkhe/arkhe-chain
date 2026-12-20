@@ -65,6 +65,19 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_PROOF_TTL",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "RECOVERY_RELEASE_HOLD",
       "outputs": [
         {
@@ -240,6 +253,19 @@
           "internalType": "uint8",
           "name": "",
           "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "activeEnvelopeDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -473,6 +499,35 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "measuredAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeRecoveryProofDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
         },
@@ -646,7 +701,45 @@
       "type": "function"
     },
     {
-      "inputs": [],
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
+        }
+      ],
       "name": "disarmCircuitBreaker",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -1623,6 +1716,43 @@
           "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
         }
       ],
       "name": "releaseProposalHold",
@@ -1696,6 +1826,19 @@
         }
       ],
       "name": "rotateWarden",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setActiveEnvelopeDigest",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1980,11 +2123,99 @@
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
         }
       ],
       "name": "unpauseModel",
       "outputs": [],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "envelopeDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "recoveryEvidenceDigest",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "measuredAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes",
+              "name": "signature",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "pubkey",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signatureScheme",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct IGuardianHierarchy.EnvelopeRecoveryProof",
+          "name": "proof",
+          "type": "tuple"
+        }
+      ],
+      "name": "verifyRecoveryProof",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -2055,6 +2286,19 @@
       ],
       "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ActiveEnvelopeDigestUpdated",
+      "type": "event"
     },
     {
       "anonymous": false,
@@ -2223,6 +2467,55 @@
         }
       ],
       "name": "DefaultMaxGasUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionType",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "targetId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "address",
+          "name": "executor",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "measuredAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "EnvelopeRecoveryExecuted",
       "type": "event"
     },
     {
@@ -2502,6 +2795,18 @@
           "internalType": "address",
           "name": "executor",
           "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "recoveryEvidenceDigest",
+          "type": "bytes32"
         }
       ],
       "name": "ProposalHoldReleased",
@@ -2824,6 +3129,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidRecoveryProof",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidVetoSignature",
       "type": "error"
     },
@@ -2950,7 +3260,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "4a08fcd59bd20ebaf7a884ac248a4bfef32342ba3c3706c592735fd1d9a623ac",
+  "abi_sha256": "01fc1db6f0f710dd08f509746c8378e03a40ff056b93a1947eecc380f45f6789",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -1166,6 +1166,10 @@ impl EpisodicReceiptReader for PgWormGraph {
                     .get("outcome")
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                prereg_manifest_hash: raw_env
+                    .get("prereg_manifest_hash")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 causal_parents: envelope
                     .causal_parents
                     .iter()

@@ -21,6 +21,7 @@ chrono.workspace = true
 ciborium.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 libc = "0.2"
 metrics.workspace = true

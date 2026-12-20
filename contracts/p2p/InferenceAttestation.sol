@@ -36,6 +36,8 @@ contract InferenceAttestation {
     }
 
     struct InferencePublicValues {
+        bytes32 workloadId;
+        uint64 abiVersion;
         uint256 chainId;
         address verifyingContract;
         bytes32 inferenceRoot;
@@ -45,6 +47,10 @@ contract InferenceAttestation {
         bytes32 measurementDigest;
         bytes32 proverPubkeyHash;
     }
+
+    uint64 public constant ZKVM_JOURNAL_ABI_VERSION = 1;
+    bytes32 public constant INFERENCE_CLAIM_WORKLOAD_ID =
+        0x0661f0a2a20e7de53755b1370e4dc5d49ca5eaf47ac41ec24a9464c74dd057f3;
 
     IZkVerifier public immutable verifier;
     address public immutable governance;
@@ -60,6 +66,8 @@ contract InferenceAttestation {
     error EmptyModelWeightsCid();
     error InvalidChainId();
     error InvalidVerifyingContract();
+    error WorkloadIdMismatch();
+    error UnsupportedAbiVersion();
     error ModelWeightsCidMismatch();
     error RouteVKeyNotConfigured();
     error InvalidProof();
@@ -135,6 +143,8 @@ contract InferenceAttestation {
 
         InferencePublicValues memory pv = abi.decode(publicValues, (InferencePublicValues));
 
+        if (pv.workloadId != INFERENCE_CLAIM_WORKLOAD_ID) revert WorkloadIdMismatch();
+        if (pv.abiVersion != ZKVM_JOURNAL_ABI_VERSION) revert UnsupportedAbiVersion();
         if (pv.chainId != block.chainid) revert InvalidChainId();
         if (pv.verifyingContract != address(this)) revert InvalidVerifyingContract();
         if (pv.modelWeightsCidHash != keccak256(bytes(modelWeightsCid))) {
