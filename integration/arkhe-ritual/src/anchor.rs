@@ -24,7 +24,139 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+/// Resultado de uma inserção incremental O(log N) de folha no MMR de um tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalAppend {
+    pub position: u64,
+    pub root: Hash,
+    pub proof: InclusionProof,
+    /// Novos nós pós-ordem `(node_index, node_hash)` a persistir (`1 + trailing_ones`).
+    pub new_nodes: Vec<(u64, Hash)>,
+}
+
+/// Estado incremental de picos MMR mantido por tenant para evitar varredura completa
+/// de `ritual_log_leaves` e reconstrução duplicada em memória.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantMmrState {
+    pub tenant: Uuid,
+    pub leaf_count: u64,
+    pub mmr_size: u64,
+    pub peaks: Vec<Hash>,
+    pub last_record_hash: Option<Hash>,
+}
+
+impl TenantMmrState {
+    /// Cria um estado MMR vazio para um tenant sem folhas persistidas.
+    pub fn empty(tenant: Uuid) -> Self {
+        Self {
+            tenant,
+            leaf_count: 0,
+            mmr_size: 0,
+            peaks: Vec::new(),
+            last_record_hash: None,
+        }
+    }
+
+    /// Reconstrói e valida o estado incremental carregado do banco de dados.
+    pub fn from_persisted(
+        tenant: Uuid,
+        leaf_count: u64,
+        mmr_size: u64,
+        peaks: Vec<Hash>,
+        last_record_hash: Option<Hash>,
+    ) -> Result<Self> {
+        let expected_mmr_size = leaf_count
+            .saturating_mul(2)
+            .saturating_sub(leaf_count.count_ones() as u64);
+        require(
+            mmr_size == expected_mmr_size,
+            "persisted tenant MMR size mismatch",
+        )?;
+        require(
+            peaks.len() == leaf_count.count_ones() as usize,
+            "persisted tenant MMR peak count mismatch",
+        )?;
+        require(
+            (leaf_count == 0 && last_record_hash.is_none())
+                || (leaf_count > 0 && last_record_hash.is_some()),
+            "persisted tenant MMR covered_up_to mismatch",
+        )?;
+        Ok(Self {
+            tenant,
+            leaf_count,
+            mmr_size,
+            peaks,
+            last_record_hash,
+        })
+    }
+
+    /// Retorna a raiz MMR atual obtida pelo empacotamento dos picos.
+    pub fn root(&self) -> Hash {
+        arkhe_verify_core::mmr::bag_peaks(self.leaf_count, &self.peaks)
+    }
+
+    /// Constrói o [`CheckpointBinding`] correspondente ao estado atual do tenant.
+    pub fn checkpoint_binding(&self) -> Result<CheckpointBinding> {
+        let covered_up_to = self.last_record_hash.ok_or(Error::Rejected("empty log"))?;
+        let profile: Hash = hex::decode(PROFILE_DIGEST_HEX)
+            .map_err(|_| Error::Rejected("profile hex"))?
+            .try_into()
+            .map_err(|_| Error::Rejected("profile length"))?;
+        Ok(CheckpointBinding {
+            tenant_id: self.tenant.to_string(),
+            stream_id: "ritual-receipts-v1".into(),
+            leaf_count: self.leaf_count,
+            mmr_size: self.mmr_size,
+            root: Digest32(self.root()),
+            peaks: self.peaks.iter().copied().map(Digest32).collect(),
+            profile_digest: Digest32(profile),
+            covered_up_to: Digest32(covered_up_to),
+        })
+    }
+
+    /// Anexa uma nova folha em O(log N), atualizando os picos e devolvendo a prova de
+    /// inclusão e os nós pós-ordem recém-criados.
+    pub fn append_leaf_incremental(&mut self, _record: Hash) -> Result<IncrementalAppend> {
+        Err(Error::Rejected(
+            "incremental MMR append interface pending implementation",
+        ))
+    }
+
+    /// Calcula os índices de nós irmãos pós-ordem (`<= log2(N)`) necessários para gerar a
+    /// prova de inclusão da folha em `position`.
+    pub fn sibling_node_indices(&self, _position: u64) -> Result<Vec<(u64, &'static str)>> {
+        Err(Error::Rejected(
+            "incremental MMR sibling lookup interface pending implementation",
+        ))
+    }
+
+    /// Monta a prova de inclusão `AKG-MMR-v2` em O(log N) para `position` a partir dos nós
+    /// irmãos recuperados e dos picos atuais do tenant.
+    pub fn proof_for_position(
+        &self,
+        _position: u64,
+        _sibling_nodes: &BTreeMap<u64, Hash>,
+    ) -> Result<InclusionProof> {
+        Err(Error::Rejected(
+            "incremental MMR proof_for_position interface pending implementation",
+        ))
+    }
+}
+
+/// Folha de recibo já persistida e commitada no PostgreSQL, pronta para atestação externa
+/// no `arkhe-anchor-gateway` sem reter locks de banco de dados.
+#[derive(Debug, Clone)]
+pub struct PersistedReceiptLeaf {
+    pub binding: CheckpointBinding,
+    pub position: u64,
+    pub record: Hash,
+    pub proof: InclusionProof,
+    pub receipt: Envelope,
+    pub authorization: Envelope,
+}
 
 /// External attestation attached to a [`SignedCheckpoint`] before committing.
 #[derive(Debug, Clone)]
@@ -385,6 +517,40 @@ pub async fn sign_and_attest_checkpoint<G: RitualAnchorGateway>(
     Ok(checkpoint)
 }
 
+/// Persiste a folha de recibo e atualiza o estado MMR incremental do tenant em uma
+/// transação curta com lock `FOR UPDATE` por tenant, liberando o banco antes da atestação
+/// externa no gateway.
+pub async fn persist_receipt_leaf(
+    _pool: &PgPool,
+    _tenant: Uuid,
+    _effect: Hash,
+    _audit_key: &VerifyingKey,
+) -> Result<PersistedReceiptLeaf> {
+    Err(Error::Rejected(
+        "persist_receipt_leaf interface pending implementation",
+    ))
+}
+
+/// Atesta no `arkhe-anchor-gateway` um recibo já persistido e commitado, sem manter
+/// transação ou lock de banco de dados aberto durante o RPC externo.
+pub async fn attest_persisted_receipt<G: RitualAnchorGateway>(
+    persisted: PersistedReceiptLeaf,
+    log_id: Hash,
+    checkpoint_key: &SigningKey,
+    gateway: &G,
+) -> Result<InclusionPackage> {
+    let checkpoint =
+        sign_and_attest_checkpoint(&persisted.binding, log_id, checkpoint_key, gateway).await?;
+    Ok(InclusionPackage {
+        checkpoint,
+        position: persisted.position,
+        record: persisted.record,
+        proof: persisted.proof,
+        receipt: persisted.receipt,
+        authorization: persisted.authorization,
+    })
+}
+
 /// Experimental SQL-backed append log, with serialization shared with admission.
 /// Host must protect DB permissions; checkpoint time and witness cosignatures are
 /// sourced from `arkhe-anchor-gateway` (RFC 3161 CMS + Ed25519 witness quorum).
@@ -501,12 +667,8 @@ pub fn verify(
         receipt.commitment()? == package.record,
         "receipt record mismatch",
     )?;
-    verify_inclusion_proof_bytes_checked(
-        &package.record,
-        &package.proof,
-        &package.checkpoint.root,
-    )
-    .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
+    verify_inclusion_proof_bytes_checked(&package.record, &package.proof, &package.checkpoint.root)
+        .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
     Ok(())
 }
 /// Verify signed gate authorization separately from membership. Policy revocation
