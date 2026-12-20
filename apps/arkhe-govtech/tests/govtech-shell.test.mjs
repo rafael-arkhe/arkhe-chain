@@ -105,8 +105,8 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
 
   assert.match(appSrc, /useSearchParams/);
   assert.match(appSrc, /useRouter/);
-  assert.match(appSrc, /parseGovTechTab/);
-  assert.match(appSrc, /buildGovTechUrl/);
+  assert.match(appSrc, /parseGovTechQueryState/);
+  assert.match(appSrc, /buildGovTechQueryUrl/);
   assert.doesNotMatch(appSrc, /useState\(\s*['"]overview['"]\s*\)/);
 });
 
@@ -204,6 +204,18 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     buildGovTechQueryUrl({ tab: 'cases', caseId: 'case-2026-001' }),
     '/?tab=cases&case=case-2026-001',
   );
+
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /\[\s*selected\s*,\s*setSelected\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*filter\s*,\s*setFilter\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*agency\s*,\s*setAgency\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*status\s*,\s*setStatus\s*\]\s*=\s*useState/);
+  assert.match(appSrc, /router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /missingCaseNotice/);
+  assert.match(appSrc, /Copiar link do processo/);
+  assert.match(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
