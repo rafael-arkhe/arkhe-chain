@@ -25,6 +25,28 @@ from arkhe_runtime.episodic_memory import (
     keccak256,
     keccak256_hex,
 )
+from arkhe_runtime.inference_envelope import (
+    REASON_REJECTED_INDETERMINATE_HEX,
+    REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+    REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
+    SECP256K1_HALF_N,
+    UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    BitLlmGatewayError,
+    BitLlmGatewayProtocol,
+    BitLlmInferenceBackendProtocol,
+    BitLlmInferenceReceiptPayload,
+    BitLlmInferenceTimeoutError,
+    EnvelopeValidationResult,
+    InferenceEnvelope,
+    ModelWeightsRegistryProtocol,
+    compute_accounted_tokens,
+    compute_bitllm_receipt_digest,
+    compute_inference_envelope_digest,
+    compute_sha256_hex,
+    is_valid_hardware_quote,
+    normalize_bytes32_strict,
+    normalize_evm_address_strict,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -34,11 +56,13 @@ CAP_HTN_STEP = 1 << 4
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
 REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
+REASON_REJECTED_REPLAY_NONCE_HEX = keccak256_hex(b"REJECTED_REPLAY_NONCE")
 REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
 REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
 REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
 REASON_RECEIPT_BINDING_MISMATCH_HEX = keccak256_hex(b"RECEIPT_BINDING_MISMATCH")
 REASON_ANCHOR_ADDRESS_UNBOUND_HEX = keccak256_hex(b"ANCHOR_ADDRESS_UNBOUND")
+MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
@@ -49,6 +73,9 @@ _ACTION_REQUEST_V2_TYPE = (
     "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes),"
     "bytes32,bytes32,uint256,bytes32)"
 )
+_BITLLM_INFERENCE_RECEIPT_TYPE = (
+    "(bytes32,bytes,bytes32,uint64,uint64,uint64,address,address,bytes,bytes)"
+)
 _EXECUTE_REQUEST_V2_SELECTOR = keccak256(
     f"executeRequestV2({_ACTION_REQUEST_V2_TYPE})".encode("ascii")
 )[:4]
@@ -58,6 +85,14 @@ _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR = keccak256(
 _EXECUTE_ACTION_SELECTOR = keccak256(
     b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
 )[:4]
+_EXECUTE_ACTION_WITH_BITLLM_RECEIPT_SELECTOR = keccak256(
+    f"executeActionWithBitLlmReceipt(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,{_BITLLM_INFERENCE_RECEIPT_TYPE})".encode(
+        "ascii"
+    )
+)[:4]
+BITLLM_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(
+    b"BitLlmReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)"
+)
 _COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(b"computeMessageHash(bytes32,bytes32,uint256,bytes)")[:4]
 _RECEIPT_ANCHOR_SELECTOR = keccak256(b"receiptAnchor()")[:4]
 _ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
@@ -132,6 +167,7 @@ class ActionGateReceipt:
     seam_s7_approved: bool = False
     seam_s7_digest: str = ZERO_BYTES32_HEX
     terminal_state: str = ""
+    inference_envelope: InferenceEnvelope | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -165,6 +201,9 @@ class ActionGateReceipt:
             "step_index": self.step_index,
             "parent_receipt_hash": self.parent_receipt_hash,
             "causal_parents": list(self.causal_parents),
+            "inference_envelope": (
+                self.inference_envelope.to_dict() if self.inference_envelope is not None else None
+            ),
         }
 
 
@@ -469,6 +508,523 @@ def encode_execute_action_calldata(
     return "0x" + (_EXECUTE_ACTION_SELECTOR + head + prompt_enc + sig_enc + pubkey_enc).hex()
 
 
+def _encode_address(address_hex: str) -> bytes:
+    cleaned = address_hex[2:] if address_hex.startswith(("0x", "0X")) else address_hex
+    raw = bytes.fromhex(cleaned)
+    if len(raw) != 20:
+        raise ValueError(f"endereço EVM inválido: esperado 20 bytes, obtido {len(raw)}")
+    return (b"\x00" * 12) + raw
+
+
+def _encode_bitllm_inference_receipt_struct(receipt: BitLlmInferenceReceiptPayload) -> bytes:
+    """Codifica a tupla dinâmica `IBitLlmReceiptValidator.BitLlmInferenceReceipt`."""
+    response_enc = _encode_dynamic_bytes(receipt.response_bytes)
+    client_sig_enc = _encode_dynamic_bytes(receipt.client_sig)
+    server_sig_enc = _encode_dynamic_bytes(receipt.server_sig)
+
+    head_size = 32 * 10
+    response_offset = head_size
+    client_sig_offset = response_offset + len(response_enc)
+    server_sig_offset = client_sig_offset + len(client_sig_enc)
+
+    head = (
+        _encode_bytes32(receipt.weights)
+        + _encode_uint256(response_offset)
+        + _encode_bytes32(receipt.response_sha256)
+        + _encode_uint256(receipt.prompt_tokens)
+        + _encode_uint256(receipt.completion_tokens)
+        + _encode_uint256(receipt.accounted_tokens)
+        + _encode_address(receipt.client_signer)
+        + _encode_address(receipt.server_signer)
+        + _encode_uint256(client_sig_offset)
+        + _encode_uint256(server_sig_offset)
+    )
+    return head + response_enc + client_sig_enc + server_sig_enc
+
+
+def encode_execute_action_with_bitllm_receipt_calldata(
+    *,
+    proposal_hash: str,
+    model_id: str,
+    nonce: int,
+    prompt: bytes,
+    signature: bytes,
+    pubkey: bytes,
+    bitllm_receipt: BitLlmInferenceReceiptPayload,
+    signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
+) -> str:
+    """Codifica calldata ABI para `ActionGate.executeActionWithBitLlmReceipt(...)` (camada G4)."""
+    prompt_enc = _encode_dynamic_bytes(prompt)
+    sig_enc = _encode_dynamic_bytes(signature)
+    pubkey_enc = _encode_dynamic_bytes(pubkey)
+    receipt_enc = _encode_bitllm_inference_receipt_struct(bitllm_receipt)
+
+    head_size = 32 * 8
+    prompt_offset = head_size
+    sig_offset = prompt_offset + len(prompt_enc)
+    pubkey_offset = sig_offset + len(sig_enc)
+    receipt_offset = pubkey_offset + len(pubkey_enc)
+
+    head = (
+        _encode_bytes32(proposal_hash)
+        + _encode_bytes32(model_id)
+        + _encode_uint256(nonce)
+        + _encode_uint256(prompt_offset)
+        + _encode_uint256(sig_offset)
+        + _encode_uint256(pubkey_offset)
+        + _encode_bytes32(signature_scheme)
+        + _encode_uint256(receipt_offset)
+    )
+    tail = prompt_enc + sig_enc + pubkey_enc + receipt_enc
+    return "0x" + (_EXECUTE_ACTION_WITH_BITLLM_RECEIPT_SELECTOR + head + tail).hex()
+
+
+def _verify_low_s_ecdsa(digest_hex: str, signature: bytes, expected_signer: str) -> bool:
+    """Verifica assinatura ECDSA secp256k1 fail-closed (65 bytes, `v in {27, 28}`, low-s)."""
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 65:
+        return False
+    normalized_expected = normalize_evm_address_strict(expected_signer)
+    normalized_digest = normalize_bytes32_strict(digest_hex)
+    if normalized_expected is None or normalized_digest is None:
+        return False
+
+    v = signature[64]
+    if v not in (27, 28):
+        return False
+    r = int.from_bytes(signature[0:32], "big")
+    s = int.from_bytes(signature[32:64], "big")
+    if r == 0 or s == 0 or s > SECP256K1_HALF_N:
+        return False
+
+    try:
+        from eth_keys import keys  # type: ignore[import-not-found]
+
+        sig = keys.Signature(vrs=(v - 27, r, s))
+        recovered = sig.recover_public_key_from_msg_hash(bytes.fromhex(normalized_digest[2:]))
+        return recovered.to_checksum_address().lower() == normalized_expected
+    except Exception:
+        return False
+
+
+def validate_inference_envelope(
+    envelope: InferenceEnvelope,
+    *,
+    model_registry: ModelWeightsRegistryProtocol | None,
+    expected_proposal_hash: str | None = None,
+    expected_model_id: str | None = None,
+    require_tee_attestation: bool = False,
+) -> EnvelopeValidationResult:
+    """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
+
+    Espelha `BitLlmReceiptValidator.validateInferenceReceipt` e valida adicionalmente o
+    envelope assinado (`seed`, `quantization_profile`, `workload_id`, `hardware_quote` e
+    `envelope_sig`).
+    """
+    proposal_hash = normalize_bytes32_strict(envelope.proposal_hash)
+    model_id = normalize_bytes32_strict(envelope.model_id)
+    seed = normalize_bytes32_strict(envelope.seed)
+    if (
+        proposal_hash is None
+        or proposal_hash == ZERO_BYTES32_HEX
+        or model_id is None
+        or model_id == ZERO_BYTES32_HEX
+        or seed is None
+        or seed == ZERO_BYTES32_HEX
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="proposal_hash, model_id ou seed ausente/inválido no InferenceEnvelope",
+        )
+
+    if expected_proposal_hash is not None:
+        norm_expected_prop = normalize_bytes32_strict(expected_proposal_hash)
+        if norm_expected_prop is None or proposal_hash != norm_expected_prop:
+            return EnvelopeValidationResult(
+                valid=False,
+                reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+                detail="proposal_hash do InferenceEnvelope diverge da proposta submetida",
+            )
+
+    if expected_model_id is not None:
+        norm_expected_mid = normalize_bytes32_strict(expected_model_id)
+        if norm_expected_mid is None or model_id != norm_expected_mid:
+            return EnvelopeValidationResult(
+                valid=False,
+                reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+                detail="model_id do InferenceEnvelope diverge do modelo alvo",
+            )
+
+    if (
+        not isinstance(envelope.quantization_profile, str)
+        or not envelope.quantization_profile.strip()
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="quantization_profile ausente no InferenceEnvelope",
+        )
+
+    if not isinstance(envelope.workload_id, str) or not envelope.workload_id.strip():
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="workload_id ausente no InferenceEnvelope",
+        )
+
+    if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="hardware_quote inválido ou atestação TEE ausente quando exigida",
+        )
+
+    receipt = envelope.receipt
+    weights_hex = normalize_bytes32_strict(envelope.weights_sha256)
+    receipt_weights_hex = normalize_bytes32_strict(receipt.weights)
+    if (
+        weights_hex is None
+        or weights_hex == ZERO_BYTES32_HEX
+        or receipt_weights_hex is None
+        or receipt_weights_hex == ZERO_BYTES32_HEX
+        or weights_hex != receipt_weights_hex
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
+            detail="weights_sha256 ausente, zerado ou divergente entre envelope e recibo",
+        )
+
+    response_sha = normalize_bytes32_strict(receipt.response_sha256)
+    if (
+        not isinstance(receipt.response_bytes, (bytes, bytearray))
+        or len(receipt.response_bytes) == 0
+        or response_sha is None
+        or response_sha == ZERO_BYTES32_HEX
+        or compute_sha256_hex(bytes(receipt.response_bytes)) != response_sha
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="SHA-256(response_bytes) diverge de response_sha256",
+        )
+
+    if (
+        receipt.prompt_tokens < 0
+        or receipt.completion_tokens < 0
+        or (receipt.prompt_tokens == 0 and receipt.completion_tokens == 0)
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="contagem de tokens inválida no recibo BitLLM",
+        )
+
+    expected_tokens = compute_accounted_tokens(receipt.prompt_tokens, receipt.completion_tokens)
+    if int(receipt.accounted_tokens) != expected_tokens:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="accounted_tokens diverge da fórmula canônica prompt_tokens // 4 + completion_tokens",
+        )
+
+    client_signer = normalize_evm_address_strict(receipt.client_signer)
+    server_signer = normalize_evm_address_strict(receipt.server_signer)
+    envelope_signer = normalize_evm_address_strict(envelope.envelope_signer)
+    if (
+        client_signer is None
+        or server_signer is None
+        or envelope_signer is None
+        or client_signer == server_signer
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="signatários do recibo BitLLM inválidos ou coincidentes",
+        )
+
+    expected_receipt_digest = compute_bitllm_receipt_digest(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        weights_sha256=weights_hex,
+        response_sha256=response_sha,
+        prompt_tokens=receipt.prompt_tokens,
+        completion_tokens=receipt.completion_tokens,
+        accounted_tokens=receipt.accounted_tokens,
+        client_signer=client_signer,
+        server_signer=server_signer,
+    )
+    if normalize_bytes32_strict(envelope.receipt_digest) != expected_receipt_digest:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="receipt_digest declarado diverge do digest canônico BitLLM",
+        )
+
+    if not _verify_low_s_ecdsa(expected_receipt_digest, receipt.client_sig, client_signer):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="assinatura client_sig inválida ou não normalizada em low-s",
+        )
+    if not _verify_low_s_ecdsa(expected_receipt_digest, receipt.server_sig, server_signer):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="assinatura server_sig inválida ou não normalizada em low-s",
+        )
+
+    expected_envelope_digest = compute_inference_envelope_digest(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        weights_sha256=weights_hex,
+        seed=seed,
+        quantization_profile=envelope.quantization_profile,
+        workload_id=envelope.workload_id,
+        hardware_quote=envelope.hardware_quote,
+        receipt_digest=expected_receipt_digest,
+    )
+    if normalize_bytes32_strict(envelope.envelope_digest) != expected_envelope_digest:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="envelope_digest declarado diverge do digest canônico do InferenceEnvelope",
+        )
+    if not _verify_low_s_ecdsa(expected_envelope_digest, envelope.envelope_sig, envelope_signer):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="assinatura envelope_sig inválida ou não normalizada em low-s",
+        )
+
+    if model_registry is None:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INDETERMINATE_HEX,
+            detail="ModelRegistry indisponível para verificação de weights_sha256",
+        )
+
+    try:
+        registered_raw = model_registry.model_weights_hash(model_id)
+    except Exception:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INDETERMINATE_HEX,
+            detail="falha ao consultar ModelRegistry.modelWeightsHash",
+        )
+
+    registered_weights = normalize_bytes32_strict(registered_raw)
+    if (
+        registered_weights is None
+        or registered_weights == ZERO_BYTES32_HEX
+        or weights_hex != registered_weights
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
+            detail="weights_sha256 ausente no ModelRegistry ou divergente do hash registrado",
+        )
+
+    return EnvelopeValidationResult(
+        valid=True,
+        reason_code=REASON_APPROVED_HEX,
+        receipt_digest=expected_receipt_digest,
+        envelope_digest=expected_envelope_digest,
+    )
+
+
+class InMemoryModelWeightsRegistry:
+    """Registro append-only em memória compatível com `ModelRegistry.modelWeightsHash`."""
+
+    def __init__(self, initial_weights: Mapping[str, str] | None = None) -> None:
+        self._weights_by_model_id: dict[str, str] = {}
+        if initial_weights is not None:
+            for model_id, weights_sha256 in initial_weights.items():
+                self.bind_model_weights_hash(model_id, weights_sha256)
+
+    def bind_model_weights_hash(self, model_id: str, weights_sha256: str) -> None:
+        norm_mid = normalize_bytes32_strict(model_id)
+        norm_weights = normalize_bytes32_strict(weights_sha256)
+        if norm_mid is None or norm_mid == ZERO_BYTES32_HEX:
+            raise ValueError("model_id inválido para vínculo no ModelRegistry")
+        if norm_weights is None or norm_weights == ZERO_BYTES32_HEX:
+            raise ValueError("weights_sha256 inválido para vínculo no ModelRegistry")
+        if norm_mid in self._weights_by_model_id:
+            raise ValueError(f"weights_sha256 já vinculado de forma imutável para {norm_mid}")
+        self._weights_by_model_id[norm_mid] = norm_weights
+
+    def model_weights_hash(self, model_id: str) -> str | None:
+        norm_mid = normalize_bytes32_strict(model_id)
+        if norm_mid is None:
+            return None
+        return self._weights_by_model_id.get(norm_mid)
+
+
+class BitLlmGatewayAdapter:
+    """Adaptador de gateway BitLLM que executa inferência e assina `InferenceEnvelope` para G4."""
+
+    def __init__(
+        self,
+        *,
+        backend: BitLlmInferenceBackendProtocol,
+        client_private_key: str,
+        server_private_key: str,
+        default_quantization_profile: str = "bitnet-b1.58-ternary",
+        default_timeout_secs: float = 10.0,
+        hardware_quote: str | None = None,
+    ) -> None:
+        self.backend = backend
+        self.client_private_key = client_private_key
+        self.server_private_key = server_private_key
+        self.default_quantization_profile = default_quantization_profile
+        self.default_timeout_secs = float(default_timeout_secs)
+        self.hardware_quote = hardware_quote
+
+    def infer_and_sign(
+        self,
+        *,
+        proposal_hash: str,
+        model_id: str,
+        prompt: bytes,
+        seed: str,
+        quantization_profile: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> InferenceEnvelope:
+        resolved_proposal = normalize_bytes32_strict(proposal_hash)
+        resolved_model_id = normalize_bytes32_strict(model_id)
+        resolved_seed = _normalize_bytes32_or_hash(seed)
+        if resolved_proposal is None or resolved_proposal == ZERO_BYTES32_HEX:
+            raise BitLlmGatewayError("proposal_hash inválido para inferência BitLLM")
+        if resolved_model_id is None or resolved_model_id == ZERO_BYTES32_HEX:
+            raise BitLlmGatewayError("model_id inválido para inferência BitLLM")
+
+        resolved_profile = (quantization_profile or self.default_quantization_profile).strip()
+        resolved_timeout = float(
+            self.default_timeout_secs if timeout_secs is None else timeout_secs
+        )
+        if resolved_timeout <= 0.0:
+            raise BitLlmInferenceTimeoutError("timeout_secs deve ser positivo")
+
+        started = time.monotonic()
+        try:
+            output = self.backend.infer(
+                prompt=prompt,
+                model_id=resolved_model_id,
+                seed=resolved_seed,
+                quantization_profile=resolved_profile,
+                timeout_secs=resolved_timeout,
+            )
+        except BitLlmInferenceTimeoutError:
+            raise
+        except TimeoutError as exc:
+            raise BitLlmInferenceTimeoutError(
+                f"timeout de inferência BitLLM após {resolved_timeout:.3f}s"
+            ) from exc
+        except Exception as exc:
+            raise BitLlmGatewayError(f"falha no backend BitLLM: {exc}") from exc
+
+        elapsed = time.monotonic() - started
+        if elapsed > resolved_timeout:
+            raise BitLlmInferenceTimeoutError(
+                f"inferência BitLLM excedeu o orçamento de tempo ({elapsed:.3f}s > {resolved_timeout:.3f}s)"
+            )
+
+        weights_hex = normalize_bytes32_strict(output.weights_sha256)
+        if weights_hex is None or weights_hex == ZERO_BYTES32_HEX:
+            weights_hex = ZERO_BYTES32_HEX
+
+        resolved_quote = (
+            output.hardware_quote.strip()
+            if isinstance(output.hardware_quote, str) and output.hardware_quote.strip()
+            else (
+                self.hardware_quote.strip()
+                if isinstance(self.hardware_quote, str) and self.hardware_quote.strip()
+                else UNATTESTED_LOCAL_HARDWARE_QUOTE
+            )
+        )
+
+        response_sha = compute_sha256_hex(output.response_bytes)
+        accounted_tokens = compute_accounted_tokens(output.prompt_tokens, output.completion_tokens)
+
+        _, client_addr_bytes = _sign_digest_secp256k1(self.client_private_key, resolved_proposal)
+        _, server_addr_bytes = _sign_digest_secp256k1(self.server_private_key, resolved_proposal)
+        client_signer = "0x" + client_addr_bytes.hex()
+        server_signer = "0x" + server_addr_bytes.hex()
+
+        receipt_digest = compute_bitllm_receipt_digest(
+            proposal_hash=resolved_proposal,
+            model_id=resolved_model_id,
+            weights_sha256=weights_hex,
+            response_sha256=response_sha,
+            prompt_tokens=output.prompt_tokens,
+            completion_tokens=output.completion_tokens,
+            accounted_tokens=accounted_tokens,
+            client_signer=client_signer,
+            server_signer=server_signer,
+        )
+        client_sig, _ = _sign_digest_secp256k1(self.client_private_key, receipt_digest)
+        server_sig, _ = _sign_digest_secp256k1(self.server_private_key, receipt_digest)
+
+        envelope_digest = compute_inference_envelope_digest(
+            proposal_hash=resolved_proposal,
+            model_id=resolved_model_id,
+            weights_sha256=weights_hex,
+            seed=resolved_seed,
+            quantization_profile=output.quantization_profile or resolved_profile,
+            workload_id=output.workload_id,
+            hardware_quote=resolved_quote,
+            receipt_digest=receipt_digest,
+        )
+        envelope_sig, _ = _sign_digest_secp256k1(self.server_private_key, envelope_digest)
+
+        receipt_payload = BitLlmInferenceReceiptPayload(
+            weights=weights_hex,
+            response_bytes=output.response_bytes,
+            response_sha256=response_sha,
+            prompt_tokens=int(output.prompt_tokens),
+            completion_tokens=int(output.completion_tokens),
+            accounted_tokens=int(accounted_tokens),
+            client_signer=client_signer,
+            server_signer=server_signer,
+            client_sig=client_sig,
+            server_sig=server_sig,
+        )
+        return InferenceEnvelope(
+            proposal_hash=resolved_proposal,
+            model_id=resolved_model_id,
+            weights_sha256=weights_hex,
+            seed=resolved_seed,
+            quantization_profile=output.quantization_profile or resolved_profile,
+            workload_id=output.workload_id,
+            hardware_quote=resolved_quote,
+            receipt=receipt_payload,
+            receipt_digest=receipt_digest,
+            envelope_digest=envelope_digest,
+            envelope_sig=envelope_sig,
+            envelope_signer=server_signer,
+        )
+
+    def replay(
+        self,
+        *,
+        proposal_hash: str,
+        model_id: str,
+        prompt: bytes,
+        seed: str,
+        quantization_profile: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> InferenceEnvelope:
+        """Executa replay determinístico no backend BitLLM com os mesmos parâmetros de inferência."""
+        return self.infer_and_sign(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            prompt=prompt,
+            seed=seed,
+            quantization_profile=quantization_profile,
+            timeout_secs=timeout_secs,
+        )
+
+
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
@@ -535,11 +1091,17 @@ class ActionGateClient:
         timeout_secs: float = 10.0,
         receipt_poll_attempts: int = 5,
         receipt_poll_interval_secs: float = 0.2,
+        bitllm_gateway: BitLlmGatewayProtocol | None = None,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+        require_tee_attestation: bool = False,
+        bitllm_executor: Callable[[str, str, int, bytes, InferenceEnvelope], ActionGateReceipt]
+        | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
         self.anchor_address = anchor_address.lower() if anchor_address else None
-        self.model_id = model_id or keccak256_hex(b"chatevm-mock-v0")
+        self._model_id_explicit = model_id is not None
+        self.model_id = model_id or MOCK_CHATEVM_MODEL_ID_HEX
         self.private_key = private_key
         self.sender_address = sender_address
         self.action_scope = (
@@ -550,6 +1112,10 @@ class ActionGateClient:
         self.default_plan_id = self.plan_id
         self.enable_htn_step = bool(enable_htn_step)
         self._executor = executor
+        self._bitllm_executor = bitllm_executor
+        self.bitllm_gateway = bitllm_gateway
+        self.model_registry = model_registry
+        self.require_tee_attestation = bool(require_tee_attestation)
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
@@ -1015,6 +1581,418 @@ class ActionGateClient:
             terminal_state=TERMINAL_STATE_E_EXEC,
         )
 
+    def _rejected_bitllm_receipt(
+        self,
+        *,
+        reason_code: str,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        tx_hash: str | None = None,
+        inference_envelope: InferenceEnvelope | None = None,
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=self.model_id,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=tx_hash,
+            action_scope=resolved_scope,
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            parent_receipt_hash=resolved_parent_receipt,
+            causal_parents=resolved_parents,
+            seam_s7_approved=False,
+            seam_s7_digest=ZERO_BYTES32_HEX,
+            terminal_state=TERMINAL_STATE_G_FAIL,
+            inference_envelope=inference_envelope,
+        )
+
+    def execute_action_with_bitllm(
+        self,
+        *,
+        action: str,
+        goal: str,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+        seed: str,
+        causal_parents: tuple[str, ...] = (),
+        action_scope: str | None = None,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        quantization_profile: str | None = None,
+        inference_timeout_secs: float | None = None,
+        gateway: BitLlmGatewayProtocol | None = None,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+        precomputed_envelope: InferenceEnvelope | None = None,
+        proposal_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
+
+        Enforça `INV-ARKHE-09`:
+        - Nunca cai silenciosamente em `chatevm-mock-v0` ou modelo não registrado;
+        - Timeout ou indisponibilidade de gateway/ModelRegistry retorna `REJECTED_INDETERMINATE`;
+        - Ausência ou divergência de `weights_sha256` contra `ModelRegistry` retorna `REJECTED_MODEL_WEIGHTS_MISMATCH`;
+        - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
+        - Nonce monotônico só avança quando o recibo é aprovado e ancorado.
+        """
+        candidate_nonce = self._nonce + 1
+        resolved_step_index = int(step_index)
+        resolved_parents = tuple(str(parent) for parent in causal_parents)
+        resolved_scope = (
+            _normalize_bytes32_or_hash(action_scope) if action_scope else self.action_scope
+        )
+        resolved_plan_id = (
+            _normalize_bytes32_or_hash(plan_id)
+            if plan_id
+            else (self.plan_id or keccak256_hex(f"{goal}:{anchor}".encode()))
+        )
+        resolved_parent_receipt = _resolve_parent_receipt_hash(
+            parent_receipt_hash, resolved_parents
+        )
+        prompt = self.build_prompt(
+            action=action,
+            goal=goal,
+            anchor=anchor,
+            telemetry=telemetry,
+            step_index=resolved_step_index,
+        )
+        resolved_proposal = (
+            _normalize_bytes32_or_hash(proposal_hash)
+            if proposal_hash
+            else keccak256_hex(
+                f"{goal}:{anchor}:{action}:{resolved_step_index}:{candidate_nonce}".encode()
+            )
+        )
+
+        # Falha fechada: nunca usar fallback silencioso de modelo mock/não registrado no caminho G4.
+        if not self._model_id_explicit or self.model_id in ("", ZERO_BYTES32_HEX):
+            return self._rejected_bitllm_receipt(
+                reason_code=REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+            )
+
+        active_registry = model_registry if model_registry is not None else self.model_registry
+        active_gateway = gateway if gateway is not None else self.bitllm_gateway
+
+        envelope = precomputed_envelope
+        if envelope is None:
+            if active_gateway is None:
+                return self._rejected_bitllm_receipt(
+                    reason_code=REASON_REJECTED_INDETERMINATE_HEX,
+                    proposal_hash=resolved_proposal,
+                    nonce=candidate_nonce,
+                    prompt=prompt,
+                    action=action,
+                    resolved_scope=resolved_scope,
+                    resolved_plan_id=resolved_plan_id,
+                    resolved_step_index=resolved_step_index,
+                    resolved_parent_receipt=resolved_parent_receipt,
+                    resolved_parents=resolved_parents,
+                )
+            try:
+                envelope = active_gateway.infer_and_sign(
+                    proposal_hash=resolved_proposal,
+                    model_id=self.model_id,
+                    prompt=prompt,
+                    seed=seed,
+                    quantization_profile=quantization_profile,
+                    timeout_secs=(
+                        self.timeout_secs
+                        if inference_timeout_secs is None
+                        else float(inference_timeout_secs)
+                    ),
+                )
+            except (BitLlmInferenceTimeoutError, TimeoutError, BitLlmGatewayError):
+                return self._rejected_bitllm_receipt(
+                    reason_code=REASON_REJECTED_INDETERMINATE_HEX,
+                    proposal_hash=resolved_proposal,
+                    nonce=candidate_nonce,
+                    prompt=prompt,
+                    action=action,
+                    resolved_scope=resolved_scope,
+                    resolved_plan_id=resolved_plan_id,
+                    resolved_step_index=resolved_step_index,
+                    resolved_parent_receipt=resolved_parent_receipt,
+                    resolved_parents=resolved_parents,
+                )
+
+        validation = validate_inference_envelope(
+            envelope,
+            model_registry=active_registry,
+            expected_proposal_hash=resolved_proposal,
+            expected_model_id=self.model_id,
+            require_tee_attestation=self.require_tee_attestation,
+        )
+        if not validation.valid:
+            return self._rejected_bitllm_receipt(
+                reason_code=validation.reason_code,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        if self._bitllm_executor is not None:
+            receipt = self._bitllm_executor(
+                resolved_proposal, action, candidate_nonce, prompt, envelope
+            )
+            if receipt.approved:
+                self._nonce = candidate_nonce
+            return replace(
+                receipt,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        if not self.rpc_url or not self.gate_address or not self.private_key:
+            return self._rejected_bitllm_receipt(
+                reason_code=REASON_REJECTED_INDETERMINATE_HEX,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        if self._resolve_anchor_address() is None:
+            return self._rejected_bitllm_receipt(
+                reason_code=REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        msg_hash_calldata = encode_compute_message_hash_calldata(
+            resolved_proposal,
+            self.model_id,
+            candidate_nonce,
+            prompt,
+        )
+        digest_hex = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"to": self.gate_address, "data": msg_hash_calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        signature, pubkey = _sign_digest_secp256k1(self.private_key, digest_hex)
+
+        tx_calldata = encode_execute_action_with_bitllm_receipt_calldata(
+            proposal_hash=resolved_proposal,
+            model_id=self.model_id,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            signature=signature,
+            pubkey=pubkey,
+            bitllm_receipt=envelope.receipt,
+            signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
+        )
+        from_addr = self.sender_address or ("0x" + pubkey.hex())
+
+        call_result_hex = _json_rpc(
+            self.rpc_url,
+            "eth_call",
+            [{"from": from_addr, "to": self.gate_address, "data": tx_calldata}, "latest"],
+            timeout_secs=self.timeout_secs,
+        )
+        approved, reason_code, receipt_hash, chat_seed, reply_hash, reply = _decode_gate_result(
+            call_result_hex
+        )
+        if not approved:
+            return self._rejected_bitllm_receipt(
+                reason_code=reason_code,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        tx_hash = _json_rpc(
+            self.rpc_url,
+            "eth_sendTransaction",
+            [{"from": from_addr, "to": self.gate_address, "data": tx_calldata, "gas": "0x2dc6c0"}],
+            timeout_secs=self.timeout_secs,
+        )
+        tx_hash_str = str(tx_hash) if tx_hash else None
+        if not tx_hash_str:
+            return self._rejected_bitllm_receipt(
+                reason_code=REASON_RECEIPT_UNMINED_HEX,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                inference_envelope=envelope,
+            )
+
+        (
+            verified,
+            verify_reason,
+            anchored_receipt_hash,
+            parent_hash,
+            anchored_model_id,
+            anchored_chat_seed,
+            sequence,
+            mmr_root,
+        ) = self._verify_mined_receipt(
+            tx_hash_str,
+            expected_receipt_hash=receipt_hash,
+            expected_model_id=self.model_id,
+            expected_chat_seed=chat_seed,
+        )
+        if not verified:
+            return self._rejected_bitllm_receipt(
+                reason_code=verify_reason,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                tx_hash=tx_hash_str,
+                inference_envelope=envelope,
+            )
+
+        self._nonce = candidate_nonce
+        return ActionGateReceipt(
+            approved=True,
+            reason_code=reason_code,
+            receipt_hash=anchored_receipt_hash,
+            parent_hash=parent_hash,
+            model_id=anchored_model_id,
+            chat_seed=anchored_chat_seed,
+            reply_hash=reply_hash,
+            reply=reply,
+            sequence=sequence,
+            mmr_root=mmr_root,
+            proposal_hash=resolved_proposal,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=tx_hash_str,
+            action_scope=resolved_scope,
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            parent_receipt_hash=resolved_parent_receipt,
+            causal_parents=resolved_parents,
+            seam_s7_approved=True,
+            seam_s7_digest=keccak256_hex(
+                b"SEAM_S7:"
+                + _encode_bytes32(anchored_receipt_hash)
+                + _encode_bytes32(self.model_id)
+            ),
+            terminal_state=TERMINAL_STATE_E_EXEC,
+            inference_envelope=envelope,
+        )
+
+    def replay_bitllm_receipt(
+        self,
+        receipt: ActionGateReceipt,
+        *,
+        gateway: BitLlmGatewayProtocol | None = None,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+    ) -> tuple[bool, InferenceEnvelope | None, str]:
+        """Executa replay determinístico de um recibo G4 BitLLM e valida integridade ponta a ponta."""
+        if not receipt.approved or receipt.inference_envelope is None:
+            return False, None, REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+
+        active_gateway = gateway if gateway is not None else self.bitllm_gateway
+        active_registry = model_registry if model_registry is not None else self.model_registry
+        if active_gateway is None:
+            return False, None, REASON_REJECTED_INDETERMINATE_HEX
+
+        original_env = receipt.inference_envelope
+        try:
+            replayed = active_gateway.replay(
+                proposal_hash=receipt.proposal_hash,
+                model_id=receipt.model_id,
+                prompt=receipt.prompt,
+                seed=original_env.seed,
+                quantization_profile=original_env.quantization_profile,
+                timeout_secs=self.timeout_secs,
+            )
+        except (BitLlmInferenceTimeoutError, TimeoutError, BitLlmGatewayError):
+            return False, None, REASON_REJECTED_INDETERMINATE_HEX
+
+        validation = validate_inference_envelope(
+            replayed,
+            model_registry=active_registry,
+            expected_proposal_hash=receipt.proposal_hash,
+            expected_model_id=receipt.model_id,
+            require_tee_attestation=self.require_tee_attestation,
+        )
+        if not validation.valid:
+            return False, replayed, validation.reason_code
+
+        if (
+            replayed.receipt.response_sha256 != receipt.reply_hash
+            or replayed.receipt_digest != receipt.chat_seed
+            or replayed.envelope_digest != original_env.envelope_digest
+        ):
+            return False, replayed, REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+
+        return True, replayed, REASON_APPROVED_HEX
+
 
 def _decode_gate_result(raw_hex: str) -> tuple[bool, str, str, str, str, bytes]:
     data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
@@ -1047,15 +2025,193 @@ class LocalActionGateSimulator:
         seed_salt: bytes = b"local-agievm-salt",
         veto_actions: set[str] | None = None,
         seam_s7_enabled: bool = True,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+        require_tee_attestation: bool = False,
+        gate_version: bytes = b"agievm-stage0",
+        policy_id: bytes = b"policy:default",
     ) -> None:
-        self.model_id = model_id or keccak256_hex(b"chatevm-mock-v0")
+        self.model_id = model_id or MOCK_CHATEVM_MODEL_ID_HEX
         self.reply = reply
         self.seed_salt = seed_salt
         self.veto_actions = set(veto_actions or set())
         self.seam_s7_enabled = bool(seam_s7_enabled)
+        self.model_registry = model_registry
+        self.require_tee_attestation = bool(require_tee_attestation)
+        self.gate_version_hash = keccak256_hex(gate_version)
+        self.policy_id_hash = keccak256_hex(policy_id)
+        self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
         self._latest_receipt_hash = ZERO_BYTES32_HEX
+
+    def execute_with_bitllm_receipt(
+        self,
+        proposal_hash: str,
+        action: str,
+        nonce: int,
+        prompt: bytes,
+        envelope: InferenceEnvelope,
+    ) -> ActionGateReceipt:
+        """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
+        if action in self.veto_actions:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=keccak256_hex(b"REJECTED_SAFETY_PLANE"),
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                inference_envelope=envelope,
+            )
+
+        if nonce <= self.last_nonce:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_REPLAY_NONCE_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                inference_envelope=envelope,
+            )
+
+        validation = validate_inference_envelope(
+            envelope,
+            model_registry=self.model_registry,
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=self.model_id,
+            require_tee_attestation=self.require_tee_attestation,
+        )
+        if not validation.valid:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=validation.reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                inference_envelope=envelope,
+            )
+
+        if not getattr(self, "seam_s7_enabled", True):
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_SEAM_S7_FAILED_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                inference_envelope=envelope,
+            )
+
+        self.last_nonce = int(nonce)
+        chat_seed = validation.receipt_digest
+        reply_hash = envelope.receipt.response_sha256
+        reply_bytes = envelope.receipt.response_bytes
+        seam_s7_digest = keccak256_hex(
+            b"SEAM_S7:" + _encode_bytes32(proposal_hash) + _encode_bytes32(self.model_id)
+        )
+        # Paridade com `ActionGate.sol` (Stage 0 8-field `receiptHash` para `executeActionWithBitLlmReceipt`).
+        receipt_hash = keccak256_hex(
+            _encode_bytes32(proposal_hash)
+            + _encode_bytes32(self.model_id)
+            + _encode_uint256(nonce)
+            + _encode_bytes32(chat_seed)
+            + _encode_bytes32(reply_hash)
+            + _encode_bytes32(self.gate_version_hash)
+            + _encode_bytes32(self.policy_id_hash)
+            + _encode_bytes32(SCHEME_ECDSA_SECP256K1_HEX)
+        )
+        parent_hash = self._latest_receipt_hash
+        self._leaves.append(receipt_hash)
+        sequence = len(self._leaves)
+        mmr_root = compute_mmr_root(self._leaves)
+        self._latest_receipt_hash = receipt_hash
+
+        data_bytes = (
+            _encode_bytes32(chat_seed) + _encode_uint256(sequence) + _encode_bytes32(mmr_root)
+        )
+        tx_hash = keccak256_hex(f"tx-bitllm:{sequence}:{receipt_hash}".encode())
+        self.logs.append(
+            {
+                "address": "0x000000000000000000000000000000000000a11c",
+                "blockNumber": hex(sequence),
+                "transactionHash": tx_hash,
+                "topics": [
+                    RECEIPT_ANCHORED_TOPIC0,
+                    receipt_hash,
+                    parent_hash,
+                    self.model_id,
+                ],
+                "data": "0x" + data_bytes.hex(),
+            }
+        )
+
+        return ActionGateReceipt(
+            approved=True,
+            reason_code=REASON_APPROVED_HEX,
+            receipt_hash=receipt_hash,
+            parent_hash=parent_hash,
+            model_id=self.model_id,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            reply=reply_bytes,
+            sequence=sequence,
+            mmr_root=mmr_root,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=tx_hash,
+            seam_s7_approved=True,
+            seam_s7_digest=seam_s7_digest,
+            terminal_state=TERMINAL_STATE_E_EXEC,
+            inference_envelope=envelope,
+        )
 
     def execute(
         self, proposal_hash: str, action: str, nonce: int, prompt: bytes
