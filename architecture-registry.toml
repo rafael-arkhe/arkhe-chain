@@ -204,6 +204,30 @@ license = "Apache-2.0 OR MIT"
 layer = "probes"
 description = "Exposição compartilhada de métricas Prometheus, middleware HTTP Axum de baixa cardinalidade e listeners internos de métricas"
 
+[reserved_crates.arkhe-barrier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "barrier/arkhe-barrier"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "barrier"
+description = "Barreira mediada barrier -> world fail-closed (EffectBarrier) exigindo AuthorizedAction e emitindo WorkerExecutionRecord assinado"
+
+[reserved_crates.arkhe-state]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "state/arkhe-state"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "state"
+description = "Estado durável content-addressed (DurableState) com WAL, retomada idempotente e rollback compensatório sem duplicação de efeitos externos"
+
+[reserved_crates.arkhe-probes]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "probes/arkhe-probes"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "probes"
+description = "Sondas pós-efeito determinísticas (EffectProbe) para verificação real do estado externo independente de auto-relato do agente"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
