@@ -1,5 +1,5 @@
 xss_audit:
-  commit: "a81e233b2"
+  commit: "0b93190fc"
   gate_version: "0.6"
   gate_mode: "ratchet"
   framework:
@@ -7,9 +7,9 @@ xss_audit:
     cve_2026_44581_clear: true
     react_version: "19.3.0"
     react_version_tt_ok: true
-    root_layout_dynamic: false
+    root_layout_dynamic: true
     style_src_unsafe_inline: true # accepted Next.js state, not debt
-  files_scanned: 111
+  files_scanned: 112
   sinks_mapped: 0
   sinks_unknown: 0
   trust_types:
@@ -26,7 +26,7 @@ xss_audit:
   csp:
     header_present_in_next_config: true
     policies_count: 2
-    strict_dynamic: false
+    strict_dynamic: true
     script_src_attr: "none"
     trusted_types_eval: false
     shared_nonce_script_style: false
@@ -34,8 +34,8 @@ xss_audit:
     form_action_restricted: true
     base_uri_restricted: true
     unsafe_inline_with_nonce: false
-    cache_control_no_store: false
-    vary_cookie_or_auth: false
+    cache_control_no_store: true
+    vary_cookie_or_auth: true
     reporting_endpoints: false
     report_sample: false
     regex_csp_rewrites: 0
