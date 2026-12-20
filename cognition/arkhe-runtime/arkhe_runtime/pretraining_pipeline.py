@@ -15,6 +15,7 @@ PyTorch no caminho padrão):
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import struct
 import time
@@ -80,6 +81,22 @@ _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
     {"embed", "lm_head", "attn_norm_w", "ffn_norm_w", "final_norm_w", "q_norm_w", "k_norm_w"}
 )
+
+
+def _normalize_digest_hex(value: Any) -> str | None:
+    """Normaliza digest hexadecimal de 64 caracteres não-nulo (com prefixo `0x` opcional)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64 or cleaned == "0" * 64:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -1025,6 +1042,37 @@ class PretrainingModelRegistry:
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote exige PretrainingPromotionBundle válido.",
                 reason="missing_promotion_bundle",
+            )
+
+        pinned_shard_digest = _normalize_digest_hex(pinned_manifest.shard_report_digest)
+        pinned_mup_digest = _normalize_digest_hex(pinned_manifest.mup_coordinate_digest)
+        digest_mismatch_reasons: list[str] = []
+
+        if promotion_bundle.shard_report_digest is not None:
+            bundle_shard_digest = _normalize_digest_hex(promotion_bundle.shard_report_digest)
+            if (
+                pinned_shard_digest is None
+                or bundle_shard_digest is None
+                or not hmac.compare_digest(bundle_shard_digest, pinned_shard_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH)
+
+        if promotion_bundle.mup_evidence_digest is not None:
+            bundle_mup_digest = _normalize_digest_hex(promotion_bundle.mup_evidence_digest)
+            if (
+                pinned_mup_digest is None
+                or bundle_mup_digest is None
+                or not hmac.compare_digest(bundle_mup_digest, pinned_mup_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
+
+        if digest_mismatch_reasons:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: digests de shards/μP do PretrainingPromotionBundle divergem do "
+                f"ModelArtifactManifest pinado: {', '.join(digest_mismatch_reasons)}.",
+                reason=digest_mismatch_reasons[0],
+                reasons=tuple(digest_mismatch_reasons),
+                invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
         effective_now = int(time.time()) if now is None else int(now)
