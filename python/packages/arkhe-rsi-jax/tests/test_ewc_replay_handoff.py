@@ -39,24 +39,24 @@ def test_ewc_and_experience_replay_hooks_execute_and_constrain_drift() -> None:
     ref_params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     fisher_ones = jax.tree_util.tree_map(jnp.ones_like, ref_params)
 
+    protocol = rsi_core.RsiPreregProtocol.create(steps=6, lr=0.05)
     hist_free = rsi_core.run_training_loop(
         state,
         k_free,
         loss_fn=_simple_loss,
-        steps=6,
-        lr=0.05,
+        prereg_protocol=protocol,
         n_samples=8,
         warmup_steps=0,
     )
     assert not hist_free["aborted"]
+    assert hist_free["prereg_protocol_digest"] == protocol.protocol_digest
     assert "ewc_metadata" not in hist_free
 
     hist_ewc = rsi_core.run_training_loop(
         state,
         k_ewc,
         loss_fn=_simple_loss,
-        steps=6,
-        lr=0.05,
+        prereg_protocol=protocol,
         n_samples=8,
         warmup_steps=0,
         ewc_lambda=25.0,
@@ -116,12 +116,12 @@ def test_handoff_exports_and_validates_ewc_metadata(tmp_path: Path) -> None:
     ref_params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     fisher_ones = jax.tree_util.tree_map(jnp.ones_like, ref_params)
 
+    protocol = rsi_core.RsiPreregProtocol.create(steps=4, lr=0.02)
     hist = rsi_core.run_training_loop(
         state,
         k_train,
         loss_fn=_simple_loss,
-        steps=4,
-        lr=0.02,
+        prereg_protocol=protocol,
         n_samples=8,
         warmup_steps=0,
         ewc_lambda=10.0,
