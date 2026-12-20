@@ -165,6 +165,8 @@ PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
     }
 )
 
+UNMEASURED_TOKENIZER_FERTILITY_REASON = "unmeasured_tokenizer_fertility"
+
 
 ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
     TaskState.OPEN: frozenset({TaskState.IN_PROGRESS, TaskState.BLOCKED}),
@@ -2561,7 +2563,12 @@ class ExperimentManifest:
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
-    def validate(self, *, require_measured_mup_evidence: bool = True) -> None:
+    def validate(
+        self,
+        *,
+        require_measured_mup_evidence: bool = True,
+        require_measured_tokenizer_fertility: bool = False,
+    ) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
                 f"schema_version não suportada: {self.schema_version!r}",
@@ -2579,6 +2586,13 @@ class ExperimentManifest:
                 "require_measured_mup_evidence deve ser booleano explícito: "
                 f"{require_measured_mup_evidence!r}",
                 reason="invalid_require_measured_mup_evidence",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_measured_tokenizer_fertility, bool):
+            raise ExperimentContractError(
+                "require_measured_tokenizer_fertility deve ser booleano explícito: "
+                f"{require_measured_tokenizer_fertility!r}",
+                reason="invalid_require_measured_tokenizer_fertility",
                 invariant="F0-I03",
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
@@ -2622,6 +2636,23 @@ class ExperimentManifest:
                 invariant="F0-I03",
             )
         if self.pretraining_data_contract is not None:
+            if (
+                self.is_pretraining
+                and require_measured_tokenizer_fertility
+                and isinstance(self.pretraining_data_contract, PretrainingDataTokenizerContract)
+                and isinstance(self.pretraining_data_contract.tokenizer, FrozenBpeTokenizerSpec)
+                and (
+                    self.pretraining_data_contract.tokenizer.measured_from_report is not True
+                    or self.pretraining_data_contract.tokenizer.fertility_report_digest is None
+                )
+            ):
+                raise ExperimentContractError(
+                    "Manifesto de pré-treino exige FrozenBpeTokenizerSpec construído via "
+                    "from_measured_report() com fertility_report_digest íntegro "
+                    "(fertilidade pt-BR autodeclarada é rejeitada fail-closed).",
+                    reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
+                    invariant="F0-I03",
+                )
             validate_pretraining_data_contract(self.pretraining_data_contract)
         if self.pretraining_arch_contract is not None:
             from arkhe_runtime.pretraining_arch_contract import (
@@ -3896,6 +3927,7 @@ __all__ = [
     "TokenizerFertilityBenchmarkReport",
     "TokenizerFertilityEntry",
     "TokenizerFertilityReport",
+    "UNMEASURED_TOKENIZER_FERTILITY_REASON",
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
