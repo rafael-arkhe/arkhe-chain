@@ -18,7 +18,7 @@ use arkhe_wormgraph::{
         CheckpointTrust, SignedCheckpoint, TimestampProof, WitnessCosignature, WitnessQuorumTrust,
         WITNESS_SIG_DOMAIN,
     },
-    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
+    regenerate::{CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -385,18 +385,25 @@ pub async fn sign_and_attest_checkpoint<G: RitualAnchorGateway>(
     Ok(checkpoint)
 }
 
-/// Experimental SQL-backed append log, with serialization shared with admission.
-/// Host must protect DB permissions; checkpoint time and witness cosignatures are
-/// sourced from `arkhe-anchor-gateway` (RFC 3161 CMS + Ed25519 witness quorum).
-pub async fn append_receipt<G: RitualAnchorGateway>(
+/// Resultado comitado da folha de recibo e do binding MMR prontos para atestação externa.
+#[derive(Debug, Clone)]
+pub struct CommittedReceiptBinding {
+    pub binding: CheckpointBinding,
+    pub position: u64,
+    pub record: Hash,
+    pub proof: InclusionProof,
+    pub receipt: Envelope,
+    pub authorization: Envelope,
+}
+
+/// Persiste a folha de recibo no log SQL, calcula o binding e a prova MMR
+/// e encerra a transação `FOR UPDATE` antes de qualquer chamada externa ao gateway.
+pub async fn commit_receipt_leaf_and_binding(
     pool: &PgPool,
     tenant: Uuid,
     effect: Hash,
-    log_id: Hash,
-    checkpoint_key: &SigningKey,
     audit_key: &VerifyingKey,
-    gateway: &G,
-) -> Result<InclusionPackage> {
+) -> Result<CommittedReceiptBinding> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT singleton FROM ritual_control WHERE singleton FOR UPDATE")
         .fetch_one(&mut *tx)
@@ -427,9 +434,15 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     require(n < 100_000, "log export limit")?;
     sqlx::query("INSERT INTO ritual_log_leaves(tenant,position,effect,record_hash) VALUES($1,$2,$3,$4) ON CONFLICT(tenant,effect) DO NOTHING")
         .bind(tenant).bind(n).bind(effect.as_slice()).bind(record.as_slice()).execute(&mut *tx).await?;
-    let rows=sqlx::query("SELECT effect,position,record_hash FROM ritual_log_leaves WHERE tenant=$1 ORDER BY position").bind(tenant).fetch_all(&mut *tx).await?;
+    let rows = sqlx::query(
+        "SELECT effect,position,record_hash FROM ritual_log_leaves WHERE tenant=$1 ORDER BY position",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut target = None;
-    let mut records = Vec::new();
+    let mut mmr = Mmr::new();
+    let mut covered_up_to = None;
     for (i, r) in rows.iter().enumerate() {
         require(r.get::<i64, _>("position") == i as i64, "noncontiguous log")?;
         let bytes: Vec<u8> = r.get("record_hash");
@@ -440,17 +453,14 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
             require(h == record, "stored receipt hash mismatch")?;
             target = Some(i);
         }
-        records.push(Digest32(h));
+        mmr.append(h);
+        covered_up_to = Some(Digest32(h));
     }
     let target = target.ok_or(Error::Rejected("record absent"))?;
-    let snapshot = rebuild(&records).map_err(|_| Error::Rejected("MMR regeneration failed"))?;
-    let leaves: Vec<Vec<u8>> = records.iter().map(|h| h.0.to_vec()).collect();
-    let mmr = Mmr::from_raw_leaves(&leaves);
-    let root = mmr.root();
+    let covered_up_to = covered_up_to.ok_or(Error::Rejected("empty log"))?;
     let proof = mmr
         .generate_proof(target)
         .map_err(|_| Error::Rejected("MMR proof failed"))?;
-    require(root == snapshot.root.0, "MMR profile mismatch")?;
     let profile: Hash = hex::decode(PROFILE_DIGEST_HEX)
         .map_err(|_| Error::Rejected("profile hex"))?
         .try_into()
@@ -458,23 +468,58 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     let binding = CheckpointBinding {
         tenant_id: tenant.to_string(),
         stream_id: "ritual-receipts-v1".into(),
-        leaf_count: snapshot.leaf_count,
-        mmr_size: snapshot.mmr_size,
-        root: snapshot.root,
-        peaks: snapshot.peaks,
+        leaf_count: mmr.leaf_count(),
+        mmr_size: mmr.node_count() as u64,
+        root: Digest32(mmr.root()),
+        peaks: mmr.peaks().into_iter().map(Digest32).collect(),
         profile_digest: Digest32(profile),
-        covered_up_to: *records.last().ok_or(Error::Rejected("empty log"))?,
+        covered_up_to,
     };
-    let checkpoint = sign_and_attest_checkpoint(&binding, log_id, checkpoint_key, gateway).await?;
     tx.commit().await?;
-    Ok(InclusionPackage {
-        checkpoint,
+    Ok(CommittedReceiptBinding {
+        binding,
         position: target as u64,
         record,
         proof,
         receipt: signed,
         authorization,
     })
+}
+
+/// Assina e atesta um [`CommittedReceiptBinding`] já comitado junto ao
+/// `arkhe-anchor-gateway`, devolvendo o [`InclusionPackage`] completo.
+pub async fn attest_committed_checkpoint<G: RitualAnchorGateway>(
+    committed: CommittedReceiptBinding,
+    log_id: Hash,
+    checkpoint_key: &SigningKey,
+    gateway: &G,
+) -> Result<InclusionPackage> {
+    let checkpoint =
+        sign_and_attest_checkpoint(&committed.binding, log_id, checkpoint_key, gateway).await?;
+    Ok(InclusionPackage {
+        checkpoint,
+        position: committed.position,
+        record: committed.record,
+        proof: committed.proof,
+        receipt: committed.receipt,
+        authorization: committed.authorization,
+    })
+}
+
+/// Experimental SQL-backed append log, with serialization shared with admission.
+/// Host must protect DB permissions; checkpoint time and witness cosignatures are
+/// sourced from `arkhe-anchor-gateway` (RFC 3161 CMS + Ed25519 witness quorum).
+pub async fn append_receipt<G: RitualAnchorGateway>(
+    pool: &PgPool,
+    tenant: Uuid,
+    effect: Hash,
+    log_id: Hash,
+    checkpoint_key: &SigningKey,
+    audit_key: &VerifyingKey,
+    gateway: &G,
+) -> Result<InclusionPackage> {
+    let committed = commit_receipt_leaf_and_binding(pool, tenant, effect, audit_key).await?;
+    attest_committed_checkpoint(committed, log_id, checkpoint_key, gateway).await
 }
 pub fn verify(
     package: &InclusionPackage,
@@ -541,6 +586,7 @@ mod tests {
         build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
     };
     use arkhe_wormgraph::anchor::{TimestampAuthorityTrust, WitnessQuorumTrust};
+    use arkhe_wormgraph::regenerate::rebuild;
     use std::collections::BTreeMap;
 
     struct MockRitualGateway {
