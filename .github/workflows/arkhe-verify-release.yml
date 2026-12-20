@@ -32,6 +32,40 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            packaging/core/crates/arkhe-anonymize/Cargo.toml
+            packaging/core/crates/arkhe-flow/Cargo.toml
+            packaging/core/crates/arkhe-platform/Cargo.toml
+            packaging/core/crates/arkhe-provenance-mcp/Cargo.toml
+            packaging/core/crates/arkhe-storage/Cargo.toml
+            verification/crates/arkhe-verify-cli/Cargo.toml
+          extra-paths: |
+            packaging/core/**
+            scripts/generate-sbom.sh
+            config/license-policy.signed.json
+            config/license-policy-trust.json
+            integrations/cosign/**
+            .github/workflows/arkhe-verify-release.yml
+            LICENSE-APACHE
+            LICENSE-MIT
+
   verify-and-package:
     name: build-${{ matrix.target }}
     runs-on: ${{ matrix.os }}
