@@ -13,8 +13,8 @@ use arkhe_federation_proto::{
     connect_mtls_channel, sign_quarantine_ack, sign_quarantine_order,
     validate_request_peer_identity, verify_coherence_report, verify_quarantine_ack,
     CoherenceReport, FederationQuarantineService, FederationQuarantineServiceClient,
-    FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
-    DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
+    QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
@@ -23,6 +23,7 @@ pub use arkhe_lease_distributor::{
     XClockObserver,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use futures_util::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub struct QuarantineMeshConfig {
     pub peers: Vec<QuarantinePeerEndpoint>,
     pub quarantine_ttl_secs: i64,
     pub rpc_timeout: Duration,
+    /// Limite fixo de peers consultados concorrentemente em `broadcast_network_quarantine`.
     pub max_concurrent_peers: usize,
 }
 
@@ -162,6 +164,7 @@ pub struct QuarantineMeshEnvArgs {
     pub mtls_key_path: Option<std::path::PathBuf>,
     pub quarantine_ttl_secs: Option<i64>,
     pub rpc_timeout_ms: Option<u64>,
+    pub max_concurrent_peers: Option<usize>,
 }
 
 impl QuarantineMeshConfig {
@@ -346,7 +349,10 @@ impl QuarantineMeshConfig {
                 .filter(|&ms| ms > 0)
                 .map(Duration::from_millis)
                 .unwrap_or_else(Self::default_timeout),
-            max_concurrent_peers: Self::default_max_concurrent_peers(),
+            max_concurrent_peers: args
+                .max_concurrent_peers
+                .filter(|&n| n > 0)
+                .unwrap_or_else(Self::default_max_concurrent_peers),
         };
         cfg.validate()?;
         Ok(Some(cfg))
@@ -436,6 +442,11 @@ impl FederationQuarantineService for GatewayQuarantineRelayService {
             acked_at_unix: now,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if active {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::Nominal as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.signing_key);
         Ok(tonic::Response::new(ack))
@@ -466,6 +477,11 @@ impl FederationQuarantineService for GatewayQuarantineRelayService {
             acked_at_unix: now,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if !acks.is_empty() {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::OodHold as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.signing_key);
         Ok(tonic::Response::new(ack))
@@ -707,6 +723,7 @@ impl HeartbeatRelayer {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
         };
         sign_quarantine_order(&mut order, &mesh.signing_key);
 
@@ -714,27 +731,29 @@ impl HeartbeatRelayer {
             .peer_channels
             .clone()
             .unwrap_or_else(|| Arc::new(PeerChannelPool::new(mesh.mtls.clone(), mesh.rpc_timeout)));
-        let max_concurrency = mesh.max_concurrent_peers.max(1);
-        let mut in_flight: tokio::task::JoinSet<Result<QuarantineAck, String>> =
-            tokio::task::JoinSet::new();
+        let max_concurrent = mesh.max_concurrent_peers.max(1);
+        let rpc_timeout = mesh.rpc_timeout;
+        let order = Arc::new(order);
+        let outcomes: Vec<Result<QuarantineAck, String>> = stream::iter(mesh.peers.iter().cloned())
+            .map(|peer| {
+                let pool = Arc::clone(&pool);
+                let order = Arc::clone(&order);
+                async move {
+                    Self::propagate_quarantine_to_peer(pool, peer, (*order).clone(), rpc_timeout)
+                        .await
+                }
+            })
+            .buffer_unordered(max_concurrent)
+            .collect()
+            .await;
+
         let mut acks = Vec::with_capacity(mesh.peers.len());
         let mut errors = Vec::new();
-
-        for peer in mesh.peers.iter().cloned() {
-            if in_flight.len() >= max_concurrency {
-                if let Some(joined) = in_flight.join_next().await {
-                    Self::collect_peer_quarantine_result(joined, &mut acks, &mut errors);
-                }
+        for outcome in outcomes {
+            match outcome {
+                Ok(ack) => acks.push(ack),
+                Err(err) => errors.push(err),
             }
-            let pool = Arc::clone(&pool);
-            let order = order.clone();
-            let rpc_timeout = mesh.rpc_timeout;
-            in_flight.spawn(async move {
-                Self::propagate_quarantine_to_peer(pool, peer, order, rpc_timeout).await
-            });
-        }
-        while let Some(joined) = in_flight.join_next().await {
-            Self::collect_peer_quarantine_result(joined, &mut acks, &mut errors);
         }
         if !errors.is_empty() && acks.is_empty() {
             let joined = errors.join("; ");
@@ -823,18 +842,6 @@ impl HeartbeatRelayer {
         verify_quarantine_ack(&ack, &peer.verifying_key)
             .map_err(|err| format!("peer {} invalid QuarantineAck: {err}", peer.hub_id))?;
         Ok(ack)
-    }
-
-    fn collect_peer_quarantine_result(
-        joined: Result<Result<QuarantineAck, String>, tokio::task::JoinError>,
-        acks: &mut Vec<QuarantineAck>,
-        errors: &mut Vec<String>,
-    ) {
-        match joined {
-            Ok(Ok(ack)) => acks.push(ack),
-            Ok(Err(err)) => errors.push(err),
-            Err(join_err) => errors.push(format!("peer task join failed: {join_err}")),
-        }
     }
 
     /// Registra falha de IPC ao despachar `trigger_e_stop`, incrementa os contadores

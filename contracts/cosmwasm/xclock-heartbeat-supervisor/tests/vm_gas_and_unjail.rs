@@ -6,7 +6,8 @@ use cosmwasm_vm::{call_instantiate_raw, call_query_raw, call_sudo_raw};
 use serde_json::Value;
 
 use xclock_heartbeat_supervisor::msg::{
-    HeartbeatStateResponse, InstantiateMsg, JailRecoveryCapabilityResponse, QueryMsg, SudoMsg,
+    ClockLivenessStatus, InstantiateMsg, JailRecoveryCapabilityResponse, LivenessEnvelopeResponse,
+    QueryMsg, SudoMsg,
 };
 
 /// Multiplicador conservador de gás CosmWasm VM -> Cosmos SDK (100_000 VM gas por 1 Cosmos gas).
@@ -129,6 +130,7 @@ fn vm_clock_end_block_gas_is_well_under_100k_cap_and_sudo_unjail_succeeds() {
     let init_msg = serde_json::to_vec(&InstantiateMsg {
         admin: None,
         max_endblocker_gas: Some(JUNO_XCLOCK_V2_GAS_CAP),
+        ..InstantiateMsg::default()
     })
     .unwrap();
     let init_raw = call_instantiate_raw(&mut instance, &env_bytes, &info_bytes, &init_msg).unwrap();
@@ -181,13 +183,18 @@ fn vm_clock_end_block_gas_is_well_under_100k_cap_and_sudo_unjail_succeeds() {
     let warm_vm_gas = gas_before_warm - gas_after_warm;
     let warm_cosmos_gas = warm_vm_gas.div_ceil(CONSERVATIVE_VM_GAS_PER_COSMOS_GAS);
 
-    // Verifica estado final após os dois ticks.
-    let state_query = serde_json::to_vec(&QueryMsg::HeartbeatState {}).unwrap();
+    // Verifica estado final e envelope saudável após os dois ticks.
+    let state_query = serde_json::to_vec(&QueryMsg::EvaluateLivenessEnvelope {
+        now_secs: env.block.time.seconds(),
+    })
+    .unwrap();
     let state_raw = call_query_raw(&mut instance, &warm_env_bytes, &state_query).unwrap();
-    let state_ok = assert_contract_result_ok(&state_raw, "Query(HeartbeatState)");
+    let state_ok = assert_contract_result_ok(&state_raw, "Query(EvaluateLivenessEnvelope)");
     let state_b64 = state_ok.as_str().expect("resposta query deve ser base64");
     let state_bytes = cosmwasm_std::Binary::from_base64(state_b64).unwrap();
-    let state: HeartbeatStateResponse = cosmwasm_std::from_json(state_bytes).unwrap();
+    let state: LivenessEnvelopeResponse = cosmwasm_std::from_json(state_bytes).unwrap();
+    assert_eq!(state.status, ClockLivenessStatus::Healthy);
+    assert_eq!(state.decision_code, "HEALTHY");
     assert_eq!(state.tick_count, 2);
     assert_eq!(state.last_block_height, 10_002);
     assert_eq!(state.last_hash, "f0e1d2c3".repeat(8));
