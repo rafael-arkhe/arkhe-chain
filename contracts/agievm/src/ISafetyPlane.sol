@@ -43,6 +43,22 @@ interface ISafetyPlane is IGuardianHierarchy {
         bool lgpdAnonymizationOpinion;
     }
 
+    /// @notice Contexto estrito vinculado ao ambiente de execução (fail-closed contra entradas OOD ou omissas).
+    /// @dev Nenhum campo crítico pode ser omitido ou zerado; qualquer divergência de política, cadeia, escopo,
+    ///      signatário, teto de gás ou conformidade resulta em veto determinístico.
+    struct StrictSafetyContext {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        bytes32 signerKey;
+        bytes32 actionScope;
+        bytes32 policyId;
+        uint256 policyVersion;
+        uint256 chainId;
+        uint256 requestedMaxGas;
+        bytes32 actionType;
+        ComplianceContext compliance;
+    }
+
     /// @notice Emitido quando uma nova época atômica de política é efetivada em transação única.
     event AtomicPolicyEpochCommitted(
         uint64 indexed epochId,
@@ -186,6 +202,28 @@ interface ISafetyPlane is IGuardianHierarchy {
         bytes calldata payload,
         ComplianceContext calldata compliance
     ) external view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
+
+    /// @notice Avaliação somente leitura sob `StrictSafetyContext` (fail-closed, sem aprovação por omissão).
+    /// @param ctx Contexto estrito completo da proposta, política, cadeia, escopo, gás e conformidade.
+    /// @param payload Carga útil pseudonimizada submetida para guarda anti-PII bruto.
+    /// @return allowed Verdadeiro apenas quando todos os invariantes de segurança e conformidade são satisfeitos.
+    /// @return reasonCode Código canônico `APPROVED`, `SAFETY_VETO`, `SAFETY_HOLD` ou `REJECTED_*`.
+    /// @return vetoReason Razão detalhada do veto quando rejeitada (`bytes32(0)` se aprovada).
+    function isStrictContextAllowed(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        view
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
+
+    /// @notice Avaliação transacional sob `StrictSafetyContext` (fail-closed, sem aprovação por omissão).
+    /// @dev Emite `SafetyVetoRecorded` em caso de rejeição e nunca muta o orçamento de rate-limit.
+    /// @param ctx Contexto estrito completo da proposta, política, cadeia, escopo, gás e conformidade.
+    /// @param payload Carga útil pseudonimizada submetida para guarda anti-PII bruto.
+    /// @return allowed Verdadeiro apenas quando todos os invariantes de segurança e conformidade são satisfeitos.
+    /// @return reasonCode Código canônico `APPROVED`, `SAFETY_VETO`, `SAFETY_HOLD` ou `REJECTED_*`.
+    /// @return vetoReason Razão detalhada do veto quando rejeitada (`bytes32(0)` se aprovada).
+    function evaluateStrictAction(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
 }
 
 /// @title ISafetyPlaneV2
