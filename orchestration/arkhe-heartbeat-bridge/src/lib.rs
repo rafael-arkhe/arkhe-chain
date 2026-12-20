@@ -575,7 +575,7 @@ pub async fn run_bridge_loop(
     ready: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let _ = &ready;
+    ready.store(false, Ordering::SeqCst);
     let mut interval = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
     loop {
         tokio::select! {
@@ -592,6 +592,7 @@ pub async fn run_bridge_loop(
                         daemon_ttl_remaining_ms,
                         ..
                     }) => {
+                        ready.store(true, Ordering::SeqCst);
                         tracing::info!(
                             juno_height,
                             %contract_tx_hash,
@@ -608,6 +609,7 @@ pub async fn run_bridge_loop(
                         }
                     }
                     Ok(RelayOutcome::NoNewTick { .. }) => {
+                        ready.store(true, Ordering::SeqCst);
                         metrics::counter!(
                             "arkhe_heartbeat_bridge_cycles_total",
                             "outcome" => "no_new_tick"
@@ -618,6 +620,7 @@ pub async fn run_bridge_loop(
                         }
                     }
                     Err(err) => {
+                        ready.store(false, Ordering::SeqCst);
                         metrics::counter!(
                             "arkhe_heartbeat_bridge_cycles_total",
                             "outcome" => "error"
@@ -632,6 +635,7 @@ pub async fn run_bridge_loop(
             }
         }
     }
+    ready.store(false, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -651,5 +655,176 @@ mod tests {
             1_700_000_000
         );
         assert_eq!(&data[68..100], &proof);
+    }
+
+    struct ToggleableXClockSource {
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl XClockSource for ToggleableXClockSource {
+        async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, BridgeError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(BridgeError::XClockQuery("erro simulado no x/clock".into()));
+            }
+            Ok(XClockHeartbeatState {
+                tick_count: 0,
+                last_block_height: 0,
+                last_block_time: 0,
+                last_hash: String::new(),
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            })
+        }
+    }
+
+    struct NoopSafetyPlaneSink;
+
+    #[async_trait]
+    impl SafetyPlaneContractSink for NoopSafetyPlaneSink {
+        async fn record_heartbeat(
+            &self,
+            juno_height: u64,
+            juno_timestamp: u64,
+            proof_hash: [u8; 32],
+        ) -> Result<RecordHeartbeatReceipt, BridgeError> {
+            Ok(RecordHeartbeatReceipt {
+                juno_height,
+                juno_timestamp,
+                proof_hash_hex: hex::encode(proof_hash),
+                calldata_hex: String::new(),
+                tx_hash: "0x00".into(),
+            })
+        }
+    }
+
+    async fn http_get_readyz(addr: std::net::SocketAddr) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    async fn wait_for_readyz(addr: std::net::SocketAddr, expected: u16) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (status, body) = http_get_readyz(addr).await;
+            if status == expected {
+                return serde_json::from_str(&body).unwrap();
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "timeout aguardando /readyz HTTP {expected}; último status={status}, body={body}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_bridge_readyz_flips_503_on_relay_error() {
+        let xclock = Arc::new(ToggleableXClockSource {
+            fail: AtomicBool::new(false),
+        });
+        let contract = Arc::new(NoopSafetyPlaneSink);
+        let bridge = Arc::new(HeartbeatBridge::new(
+            "bridge-readyz-test",
+            SigningKey::from_bytes(&[0x55u8; 32]),
+            PathBuf::from("/tmp/nonexistent-safety-daemon.sock"),
+            15_000,
+            xclock.clone(),
+            contract,
+        ));
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-heartbeat-bridge").with_check(
+                arkhe_health::SyncHealthCheck::new("heartbeat_relay", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                }),
+            ),
+        );
+
+        let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            admin_shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Antes do primeiro ciclo de relay, /readyz deve responder HTTP 503.
+        let (initial_status, initial_body) = http_get_readyz(addr).await;
+        assert_eq!(
+            initial_status, 503,
+            "deve iniciar não pronto: {initial_body}"
+        );
+        let initial_json: serde_json::Value = serde_json::from_str(&initial_body).unwrap();
+        assert_eq!(initial_json["ready"], false);
+        assert_eq!(initial_json["components"]["heartbeat_relay"], "unavailable");
+
+        let (loop_shutdown_tx, loop_shutdown_rx) = tokio::sync::watch::channel(false);
+        let bridge_clone = Arc::clone(&bridge);
+        let loop_ready = Arc::clone(&ready);
+        let loop_handle = tokio::spawn(async move {
+            run_bridge_loop(
+                &bridge_clone,
+                Duration::from_millis(50),
+                None,
+                loop_ready,
+                loop_shutdown_rx,
+            )
+            .await;
+        });
+
+        // 1. Ciclo saudável (NoNewTick) -> HTTP 200.
+        let ok_json = wait_for_readyz(addr, 200).await;
+        assert_eq!(ok_json["ready"], true);
+        assert_eq!(ok_json["components"]["heartbeat_relay"], "ready");
+
+        // 2. Erro de relay -> HTTP 503 imediato.
+        xclock.fail.store(true, Ordering::SeqCst);
+        let err_json = wait_for_readyz(addr, 503).await;
+        assert_eq!(err_json["ready"], false);
+        assert_eq!(err_json["components"]["heartbeat_relay"], "unavailable");
+
+        // 3. Recuperação -> HTTP 200, e shutdown -> HTTP 503.
+        xclock.fail.store(false, Ordering::SeqCst);
+        let recovered_json = wait_for_readyz(addr, 200).await;
+        assert_eq!(recovered_json["ready"], true);
+
+        let _ = loop_shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("run_bridge_loop deve encerrar no shutdown")
+            .unwrap();
+
+        let (shutdown_status, _) = http_get_readyz(addr).await;
+        assert_eq!(
+            shutdown_status, 503,
+            "/readyz deve retornar HTTP 503 após shutdown do loop"
+        );
+
+        let _ = admin_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
     }
 }
