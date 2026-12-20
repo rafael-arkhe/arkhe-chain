@@ -10,7 +10,7 @@
 % repository URLs, or project names that reveal identity appear in the compiled PDF.
 
 \documentclass[letterpaper,twocolumn,10pt]{article}
-\usepackage[letterpaper,margin=0.75in,columnsep=0.33in]{geometry}
+\usepackage{usenix2019_v3}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{amsmath,amssymb}
@@ -23,7 +23,6 @@
 \usepackage{xcolor}
 \usepackage{listings}
 \usepackage{url}
-\usepackage[hidelinks]{hyperref}
 
 \lstset{
   basicstyle=\ttfamily\scriptsize,
@@ -87,6 +86,7 @@ The NIST AI RMF 1.0~\cite{nist2023airmf}, the EU AI Act (Regulation (EU) 2024/16
 \caption{Qualitative positioning against representative prior work (``---'' indicates out of scope for that paper/standard).}
 \label{tab:related}
 \scriptsize
+\setlength{\tabcolsep}{3.5pt}
 \begin{tabular}{@{}lcccc@{}}
 \toprule
 \textbf{Work / Standard} & \textbf{Agent} & \textbf{TLA+ Concur.} & \textbf{PQC /} & \textbf{ZK Audit} \\
@@ -173,6 +173,8 @@ To validate domain generality without hard-coding agency-specific logic into the
 \caption{Declarative sovereign verticals validated via CLI.}
 \label{tab:verticals}
 \scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}lccccl@{}}
 \toprule
 \textbf{Vertical} & \textbf{Types} & \textbf{Links} & \textbf{Act.} & \textbf{Data} & \textbf{Domain Control Focus} \\
@@ -183,7 +185,8 @@ To validate domain generality without hard-coding agency-specific logic into the
 \texttt{justica-criminal} & 10 & 8 & 5 & 3 & Chain of custody, due process \\
 \texttt{defesa-nacional} & 9 & 7 & 5 & 4 & Secrecy tiers, mandatory TEE policy \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \subsection{Containment Mechanisms}
@@ -356,7 +359,7 @@ We specify seven top-level safety invariants (where \texttt{Safety} bundles \tex
 \centering
 \caption{Exhaustive \textsc{TLC2} model-checking results across 1, 2, and 3 concurrent requests ($\mathit{MaxConcurrentHitl} = 1$).}
 \label{tab:tlc}
-\small
+\scriptsize
 \begin{tabular}{@{}lrrrrcl@{}}
 \toprule
 \textbf{Model / Configuration} & \textbf{Generated} & \textbf{Distinct} & \textbf{Depth} & \textbf{Time} & \textbf{Errors} & \textbf{Verified Properties} \\
@@ -481,6 +484,8 @@ Table~\ref{tab:bench} summarizes measured latencies and throughput. Structural v
 \caption{Measured \texttt{--release} performance of the Rust reference verifier.}
 \label{tab:bench}
 \scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}lrr@{}}
 \toprule
 \textbf{Operation} & \textbf{Latency} & \textbf{Throughput} \\
@@ -498,7 +503,8 @@ Table~\ref{tab:bench} summarizes measured latencies and throughput. Structural v
 \texttt{Attestation} attest / verify$^\dagger$ & 0.90 / 2.23~$\mu$s & 1.11M / 448k~ops/s \\
 \bottomrule
 \multicolumn{3}{@{}l}{\tiny $^\dagger$Local software adapters; production HSM/TEE latency will be higher.}
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \subsection{Envelope Efficiency and Signature Deduplication}
