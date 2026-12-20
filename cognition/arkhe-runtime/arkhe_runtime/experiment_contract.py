@@ -42,6 +42,11 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION = "arkhe.f1.humanoid-envelope-prereg.v1"
+HUMANOID_CONTROL_LOOP_MAX_MS: float = 1.0
+HUMANOID_PERCEPTION_MIN_MS: float = 14.0
+HUMANOID_PERCEPTION_MAX_MS: float = 25.0
+HUMANOID_AAE_P99_MAX_US: float = 100.0
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
 PREREG_SIGNATURE_DOMAIN = b"ARKHE:F1:PREREG:v1\x00"
 SHARD_VERIFICATION_REPORT_DOMAIN = b"ARKHE:F1:SHARD_VERIFICATION_REPORT:v1\x00"
@@ -1589,6 +1594,64 @@ class LatencyBudgetSpec:
 
 
 @dataclass(frozen=True)
+class HumanoidEnvelopePrereg:
+    """Perfil imutável de pré-registro do envelope operacional em tempo real humanóide (F1).
+
+    Trava os dois orçamentos independentes da especificação canônica humanóide
+    (`docs/humanoid/architecture-spec-v1.md` §4 e §7):
+    - Loop proprioceptivo 1 kHz: `control_loop_max_ms <= 1.0` ms (`PC-3`);
+    - Pipeline de percepção assíncrono: `14.0 <= perception_min_ms <= perception_max_ms <= 25.0` ms;
+    - Caminho crítico de autorização no broker: `aae_p99_max_us <= 100.0` us (`AAE-6`).
+    """
+
+    control_loop_max_ms: float = HUMANOID_CONTROL_LOOP_MAX_MS
+    perception_min_ms: float = HUMANOID_PERCEPTION_MIN_MS
+    perception_max_ms: float = HUMANOID_PERCEPTION_MAX_MS
+    aae_p99_max_us: float = HUMANOID_AAE_P99_MAX_US
+    schema_version: str = HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION
+
+    @property
+    def control_loop_max_us(self) -> float:
+        """Retorna o teto do loop de controle 1 kHz em microssegundos."""
+        return round(float(self.control_loop_max_ms) * 1000.0, 6)
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed os limites normativos do envelope humanóide."""
+        raise NotImplementedError("Validação fail-closed implementada no commit de implementação.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística vinculável ao hash do manifesto."""
+        raise NotImplementedError("Serialização canônica implementada no commit de implementação.")
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do perfil HumanoidEnvelopePrereg."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+DEFAULT_HUMANOID_ENVELOPE_PREREG = HumanoidEnvelopePrereg()
+
+
+def verify_humanoid_envelope_prereg(
+    manifest: ExperimentManifest,
+    *,
+    candidate_envelope: HumanoidEnvelopePrereg | None = None,
+    expected_manifest_digest: str | None = None,
+    observed_control_loop_ms: float | None = None,
+    observed_perception_ms: float | None = None,
+    observed_aae_p99_us: float | None = None,
+) -> HumanoidEnvelopePrereg:
+    """Verifica fail-closed o perfil `HumanoidEnvelopePrereg` vinculado ao manifesto F1.
+
+    Rejeita com `PosthocMetricRedefinitionError` qualquer tentativa de relaxamento
+    post hoc dos limites pré-registrados, divergência do hash canônico do manifesto
+    ou violação dos critérios explícitos de refutação em tempo real.
+    """
+    raise NotImplementedError(
+        "Verificação fail-closed de HumanoidEnvelopePrereg implementada no commit seguinte."
+    )
+
+
+@dataclass(frozen=True)
 class ExperimentManifest:
     """Manifesto imutável de experimento e artefato da Fase F1."""
 
@@ -1609,6 +1672,7 @@ class ExperimentManifest:
     pin_id: str | None = None
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
+    humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -2852,12 +2916,18 @@ __all__ = [
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_F2_PREREG_METRICS",
     "DEFAULT_F2_PREREG_THRESHOLDS",
+    "DEFAULT_HUMANOID_ENVELOPE_PREREG",
     "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "HUMANOID_AAE_P99_MAX_US",
+    "HUMANOID_CONTROL_LOOP_MAX_MS",
+    "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
+    "HUMANOID_PERCEPTION_MAX_MS",
+    "HUMANOID_PERCEPTION_MIN_MS",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
@@ -2886,6 +2956,7 @@ __all__ = [
     "ExperimentManifest",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "HumanoidEnvelopePrereg",
     "InvalidStateTransitionError",
     "LatencyBudgetSpec",
     "MeasurementRecord",
@@ -2915,6 +2986,7 @@ __all__ = [
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",
+    "verify_humanoid_envelope_prereg",
     "verify_measurement",
     "verify_pretraining_shards_on_disk",
 ]
