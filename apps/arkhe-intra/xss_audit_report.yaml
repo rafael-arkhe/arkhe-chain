@@ -1,10 +1,12 @@
 xss_audit:
-  commit: "6a3adae1a"
-  gate_version: "0.5.1"
+  commit: "a81e233b2"
+  gate_version: "0.6"
   gate_mode: "ratchet"
   framework:
     nextjs_version: "15.5.28"
     cve_2026_44581_clear: true
+    react_version: "19.3.0"
+    react_version_tt_ok: true
     root_layout_dynamic: false
     style_src_unsafe_inline: true # accepted Next.js state, not debt
   files_scanned: 111
@@ -13,6 +15,7 @@ xss_audit:
   trust_types:
     enforced_header: false
     report_only: true
+    policies_named: ["default","nextjs","nextjs#bundler"]
   isolated_worlds:
     mechanism_present: false # requires live iframe Playwright probe
     without_tt: 0

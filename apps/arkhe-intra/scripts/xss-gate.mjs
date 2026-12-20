@@ -221,6 +221,21 @@ function run() {
     violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file: 'next.config.mjs', match: 'same nonce shared between script-src and style-src' });
   }
 
+  // v0.6: React >= 19.3 + named Trusted Types policies check (XSS-I63, XSS-I64)
+  const reactVer = String(pkg.dependencies?.react ?? '');
+  const reactParts = reactVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
+  const reactTtOk = reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
+  const ttMatch = allCsp.match(/trusted-types\s+([^;]+)/i);
+  const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
+  const hasNextjsPolicy = ttPolicies.includes('nextjs');
+  const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
+  if (!reactTtOk) {
+    violations.push({ gate: 'G2', code: 'REJECTED_REACT_VERSION_TRUSTED_TYPES', file: 'package.json', match: `react@${reactVer} < 19.3` });
+  }
+  if (!hasNextjsPolicy || !hasBundlerPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file: 'next.config.mjs', match: `policies=${ttPolicies.join(',')}` });
+  }
+
   // v0.5.1 truthful runtime-surface checks (never fabricate true without code evidence)
   const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
   const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
@@ -250,11 +265,13 @@ function run() {
   const yaml = [
     'xss_audit:',
     `  commit: "${gitCommit()}"`,
-    '  gate_version: "0.5.1"',
+    '  gate_version: "0.6"',
     '  gate_mode: "ratchet"',
     '  framework:',
     `    nextjs_version: "${nextVer}"`,
     `    cve_2026_44581_clear: ${nextOk}`,
+    `    react_version: "${reactVer}"`,
+    `    react_version_tt_ok: ${reactTtOk}`,
     `    root_layout_dynamic: ${rootLayoutDynamic}`,
     `    style_src_unsafe_inline: ${styleSrcUnsafeInline} # accepted Next.js state, not debt`,
     `  files_scanned: ${srcFiles.length}`,
@@ -263,6 +280,7 @@ function run() {
     '  trust_types:',
     `    enforced_header: ${hasTrustedTypesEnforced}`,
     `    report_only: ${hasTrustedTypesReportOnly}`,
+    `    policies_named: ${JSON.stringify(ttPolicies)}`,
     '  isolated_worlds:',
     '    mechanism_present: false # requires live iframe Playwright probe',
     '    without_tt: 0',
