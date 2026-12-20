@@ -1384,6 +1384,7 @@ dependencies = [
 name = "arkhe-bugbounty"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
@@ -2743,6 +2744,7 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
 ]
 

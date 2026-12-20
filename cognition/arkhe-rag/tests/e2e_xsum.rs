@@ -12,15 +12,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arkhe_cognition_sdk::Digest32;
+use arkhe_cognition_sdk::{
+    ComparableProposal, Digest32, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, WeightPin,
+};
 use arkhe_governance::policy_bundle::{
     sign_policy_bundle, PolicyBundleError, PolicyPayload, SignaturePolicy, TrustStore,
 };
 use arkhe_rag::citation::{Evidence, OverlapVerifier};
 use arkhe_rag::decoder::{ConstrainedDecoder, Target};
 use arkhe_rag::ncm_harness::{
-    compute_level_digest, AnchorProof, ClaimData, NcmError, NcmGenerator, NcmHarness, NcmLevel,
-    NcmOutput, ProofAnchor,
+    compute_level_digest, AnchorProof, ClaimData, NcmError, NcmHarness, NcmLevel, NcmOutput,
+    ProofAnchor,
 };
 use ed25519_dalek::SigningKey;
 use llguidance::toktrie::ApproximateTokEnv;
@@ -79,17 +82,49 @@ impl MockNcmGenerator {
     }
 }
 
-impl NcmGenerator for MockNcmGenerator {
-    fn generate(&self, prompt: &str) -> Result<NcmOutput, NcmError> {
-        self.responses
-            .get(prompt)
-            .cloned()
-            .ok_or_else(|| NcmError::GeneratorFailed(format!("no mock for {prompt:?}")))
+impl ModelProvider for MockNcmGenerator {
+    fn model_family(&self) -> &str {
+        "arkhe-ncm"
     }
 
-    fn model_digest(&self) -> Digest32 {
+    fn weight_pin(&self) -> WeightPin {
         // In production: BLAKE3 over generator.pt + config.yaml + tokenizer.pt.
-        Digest32([0x42; 32])
+        WeightPin::LocalDigest(Digest32([0x42; 32]))
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let result = self
+            .responses
+            .get(&request.prompt)
+            .cloned()
+            .ok_or_else(|| {
+                ModelProviderError::Unavailable(format!("no mock for {:?}", request.prompt))
+            })
+            .and_then(|output| {
+                let payload = serde_json::to_string(&output)
+                    .map_err(|e| ModelProviderError::InvalidOutput(e.to_string()))?;
+                let proposal_digest =
+                    Digest32::blake3(b"AKG:NCM:PROPOSAL:v1\0", payload.as_bytes());
+                Ok(ModelProposal {
+                    model_family: self.model_family().to_string(),
+                    model_id: "ncm-xsum-mock-v1".to_string(),
+                    weight_pin: self.weight_pin(),
+                    finish_reason: FinishReason::Stop,
+                    comparable: ComparableProposal {
+                        proposal_digest,
+                        supports_proposal: true,
+                        action_class: "ncm:xsum".to_string(),
+                    },
+                    confidence_bps: Some(10_000),
+                    unattested_remote_inference: false,
+                    output_payload: payload,
+                    worker_record: None,
+                })
+            });
+        Box::pin(std::future::ready(result))
     }
 }
 

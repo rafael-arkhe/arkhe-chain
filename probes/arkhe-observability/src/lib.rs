@@ -47,6 +47,12 @@ pub const ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC: &str = "arkhe_acal_schema_rejecti
 /// Canonical Prometheus counter name for ACAL epistemic `τ` decisions.
 pub const ACAL_TAU_DECISIONS_TOTAL_METRIC: &str = "arkhe_acal_tau_decisions_total";
 
+/// Canonical Prometheus/OTLP gauge name for ACAL out-of-distribution (OOD) shift distance.
+pub const ACAL_OOD_DISTANCE_METRIC: &str = "arkhe_acal_ood_distance";
+
+/// Canonical Prometheus/OTLP counter name for fail-closed ACAL transitions into `HOLD` on OOD shift.
+pub const ACAL_OOD_HOLD_TOTAL_METRIC: &str = "arkhe_acal_ood_hold_total";
+
 /// Nome canônico do `Meter` OpenTelemetry usado para exportar as séries `arkhe_acal_*`.
 pub const ACAL_OTLP_METER_NAME: &str = "arkhe-acal";
 
@@ -138,7 +144,7 @@ impl ReplicationContext {
 }
 
 /// Contrato de instrumentos OpenTelemetry (`opentelemetry::metrics`) correspondente às
-/// cinco séries canônicas `arkhe_acal_*` exigidas por `ops/prometheus/slo-rules.yml`.
+/// séries canônicas `arkhe_acal_*` exigidas por `ops/prometheus/slo-rules.yml` e telemetria OOD.
 #[derive(Debug, Clone)]
 pub struct AcalOtlpInstruments {
     calibration_error: Gauge<f64>,
@@ -146,10 +152,12 @@ pub struct AcalOtlpInstruments {
     ablation_module_active: Gauge<f64>,
     schema_rejections_total: Counter<u64>,
     tau_decisions_total: Counter<u64>,
+    ood_distance: Gauge<f64>,
+    ood_hold_total: Counter<u64>,
 }
 
 impl AcalOtlpInstruments {
-    /// Instancia os cinco instrumentos `arkhe_acal_*` a partir de um [`Meter`] explícito.
+    /// Instancia os instrumentos `arkhe_acal_*` a partir de um [`Meter`] explícito.
     pub fn from_meter(meter: &Meter) -> Self {
         Self {
             calibration_error: meter
@@ -180,6 +188,18 @@ impl AcalOtlpInstruments {
                 .u64_counter(ACAL_TAU_DECISIONS_TOTAL_METRIC)
                 .with_description(
                     "Total ACAL evaluations classified by epistemic tau status, labeled by service and status.",
+                )
+                .build(),
+            ood_distance: meter
+                .f64_gauge(ACAL_OOD_DISTANCE_METRIC)
+                .with_description(
+                    "Latest ACAL out-of-distribution (OOD) shift distance, labeled by service.",
+                )
+                .build(),
+            ood_hold_total: meter
+                .u64_counter(ACAL_OOD_HOLD_TOTAL_METRIC)
+                .with_description(
+                    "Total fail-closed ACAL transitions into HOLD due to OOD regime shift, labeled by service.",
                 )
                 .build(),
         }
@@ -249,6 +269,20 @@ impl AcalOtlpInstruments {
             ],
         );
     }
+
+    /// Registra o gauge `arkhe_acal_ood_distance` com o atributo `service`.
+    pub fn record_ood_distance(&self, service: &'static str, distance: f64) {
+        self.ood_distance.record(
+            sanitize_ood_distance(distance),
+            &[KeyValue::new(ACAL_SERVICE_ATTR, service)],
+        );
+    }
+
+    /// Incrementa o contador `arkhe_acal_ood_hold_total` com o atributo `service`.
+    pub fn record_ood_hold(&self, service: &'static str) {
+        self.ood_hold_total
+            .add(1, &[KeyValue::new(ACAL_SERVICE_ATTR, service)]);
+    }
 }
 
 /// Bounded low-cardinality label values for `arkhe_acal_ablation_module_active{module}`.
@@ -309,6 +343,7 @@ pub enum AcalTauDecisionStatus {
     Derivado,
     Hipotese,
     NaoEncontrado,
+    Hold,
     Unknown,
 }
 
@@ -323,6 +358,7 @@ impl AcalTauDecisionStatus {
             "NÃO ENCONTRADO" | "NAO ENCONTRADO" | "NAO_ENCONTRADO" | "nao_encontrado" => {
                 Self::NaoEncontrado
             }
+            "HOLD" | "hold" => Self::Hold,
             _ => Self::Unknown,
         }
     }
@@ -335,6 +371,7 @@ impl AcalTauDecisionStatus {
             Self::Derivado => "DERIVADO",
             Self::Hipotese => "HIPOTESE",
             Self::NaoEncontrado => "NAO_ENCONTRADO",
+            Self::Hold => "HOLD",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -364,6 +401,14 @@ fn sanitize_unit_interval(value: f64) -> f64 {
         value.clamp(0.0, 1.0)
     } else {
         1.0
+    }
+}
+
+fn sanitize_ood_distance(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        f64::MAX
     }
 }
 
@@ -442,6 +487,14 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
         metrics::describe_counter!(
             ACAL_TAU_DECISIONS_TOTAL_METRIC,
             "Total ACAL evaluations classified by epistemic tau status, labeled by service and status."
+        );
+        metrics::describe_gauge!(
+            ACAL_OOD_DISTANCE_METRIC,
+            "Latest ACAL out-of-distribution (OOD) shift distance, labeled by service."
+        );
+        metrics::describe_counter!(
+            ACAL_OOD_HOLD_TOTAL_METRIC,
+            "Total fail-closed ACAL transitions into HOLD due to OOD regime shift, labeled by service."
         );
         handle
     })
@@ -585,6 +638,31 @@ pub fn record_acal_tau_decision(service: &'static str, status: AcalTauDecisionSt
     )
     .increment(1);
     AcalOtlpInstruments::global().record_tau_decision(service, status);
+}
+
+/// Registra a distância distribucional OOD (`arkhe_acal_ood_distance`) no recorder
+/// Prometheus compartilhado e no `Meter` OpenTelemetry `arkhe-acal`.
+pub fn record_acal_ood_distance(service: &'static str, distance: f64) {
+    let _ = prometheus_handle();
+    let sanitized = sanitize_ood_distance(distance);
+    metrics::gauge!(
+        ACAL_OOD_DISTANCE_METRIC,
+        "service" => service,
+    )
+    .set(sanitized);
+    AcalOtlpInstruments::global().record_ood_distance(service, sanitized);
+}
+
+/// Incrementa o contador de transições fail-closed para `HOLD` por shift OOD
+/// (`arkhe_acal_ood_hold_total`) no Prometheus e no `Meter` OpenTelemetry `arkhe-acal`.
+pub fn record_acal_ood_hold(service: &'static str) {
+    let _ = prometheus_handle();
+    metrics::counter!(
+        ACAL_OOD_HOLD_TOTAL_METRIC,
+        "service" => service,
+    )
+    .increment(1);
+    AcalOtlpInstruments::global().record_ood_hold(service);
 }
 
 /// Records a full canonical ACAL metric snapshot with bounded low-cardinality labels
@@ -1223,6 +1301,8 @@ mod tests {
             "test-acal-otlp-svc",
             AcalSchemaRejectionReason::InvalidProvenanceTau,
         );
+        record_acal_ood_distance("test-acal-otlp-svc", 0.92);
+        record_acal_ood_hold("test-acal-otlp-svc");
 
         provider
             .force_flush()
@@ -1248,6 +1328,8 @@ mod tests {
             ACAL_ABLATION_MODULE_ACTIVE_METRIC,
             ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
             ACAL_TAU_DECISIONS_TOTAL_METRIC,
+            ACAL_OOD_DISTANCE_METRIC,
+            ACAL_OOD_HOLD_TOTAL_METRIC,
         ] {
             assert!(
                 exported_names.contains(expected),
@@ -1256,5 +1338,18 @@ mod tests {
         }
 
         let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn records_ood_distance_and_hold_total_on_prometheus() {
+        record_acal_ood_distance("test-ood-svc", 0.875);
+        record_acal_ood_hold("test-ood-svc");
+        record_acal_tau_decision("test-ood-svc", AcalTauDecisionStatus::from_label("HOLD"));
+
+        let body = render_metrics();
+        assert!(body.contains(ACAL_OOD_DISTANCE_METRIC));
+        assert!(body.contains(ACAL_OOD_HOLD_TOTAL_METRIC));
+        assert!(body.contains("service=\"test-ood-svc\""));
+        assert!(body.contains("status=\"HOLD\""));
     }
 }
