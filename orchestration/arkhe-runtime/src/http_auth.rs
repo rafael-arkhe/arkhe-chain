@@ -1114,6 +1114,7 @@ mod tests {
                 scopes,
                 issuer: "arkhe-control-plane".into(),
                 jti: "jti-obs-1".into(),
+                fencing_epoch: None,
             };
             assert!(actor.is_observational_only());
             assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::WorkSubmit));
@@ -1137,6 +1138,7 @@ mod tests {
             scopes: vec![arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.to_string()],
             issuer: "arkhe-control-plane".into(),
             jti: "jti-work-1".into(),
+            fencing_epoch: None,
         };
         assert!(!work_only.is_observational_only());
         assert!(work_only
@@ -1151,6 +1153,7 @@ mod tests {
             scopes: vec![SCOPE_EVIDENCE_WRITE.to_string()],
             issuer: "arkhe-control-plane".into(),
             jti: "jti-proof-1".into(),
+            fencing_epoch: None,
         };
         assert!(!proof_writer.is_observational_only());
         assert!(proof_writer

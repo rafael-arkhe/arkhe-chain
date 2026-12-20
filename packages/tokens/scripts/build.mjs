@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,9 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const primitives = JSON.parse(readFileSync(join(dtcgDir, 'primitives.tokens.json'), 'utf8'));
 const semantic = JSON.parse(readFileSync(join(dtcgDir, 'semantic.tokens.json'), 'utf8'));
 const surfacesConfig = JSON.parse(readFileSync(join(dtcgDir, 'surfaces.tokens.json'), 'utf8'));
+const dashboardCraftRaw = readFileSync(join(dtcgDir, 'dashboard-craft.tokens.json'), 'utf8');
+const dashboardCraft = JSON.parse(dashboardCraftRaw);
+const dashboardCraftSpecHash = createHash('sha256').update(dashboardCraftRaw, 'utf8').digest('hex');
 
 const LITERAL_COLOR_RE = /#[0-9a-f]{3,8}\b|\brgba?\(/i;
 
@@ -111,6 +115,41 @@ function buildTokensCss() {
   const darkSemanticLines = buildSemanticDecls(semantic.themes.dark);
   const lightSemanticLines = buildSemanticDecls(semantic.themes.light);
 
+  const craftMotionLines = [
+    `  --craft-duration-instant: ${dashboardCraft.motion.duration.instant.$value};`,
+    `  --craft-duration-fast: ${dashboardCraft.motion.duration.fast.$value};`,
+    `  --craft-duration-base: ${dashboardCraft.motion.duration.base.$value};`,
+    `  --craft-duration-deliberate: ${dashboardCraft.motion.duration.deliberate.$value};`,
+    `  --craft-ease-standard: ${dashboardCraft.motion.easing.standard.$value};`,
+    `  --craft-ease-decelerate: ${dashboardCraft.motion.easing.decelerate.$value};`,
+    `  --craft-ease-tactile: ${dashboardCraft.motion.easing.tactile.$value};`,
+    `  --craft-numeric-variant: ${dashboardCraft.numeric.fontVariantNumeric.$value};`,
+    `  --craft-skeleton-duration: ${dashboardCraft.loading.duration.$value};`,
+    `  --craft-font-size-min: ${dashboardCraft.typography.minBodySize.$value};`,
+    `  --craft-space-unit: ${dashboardCraft.layout.spacingUnit.$value};`,
+    `  --craft-radius-none: ${dashboardCraft.layout.radius.none.$value};`,
+    `  --craft-radius-control: ${dashboardCraft.layout.radius.control.$value};`,
+    `  --craft-radius-panel: ${dashboardCraft.layout.radius.panel.$value};`,
+  ];
+
+  const buildCraftThemeLines = (mode) => [
+    `  --craft-chart-surface: ${dashboardCraft.chart[mode].surface.$value};`,
+    `  --craft-chart-border: ${dashboardCraft.chart[mode].border.$value};`,
+    `  --craft-chart-gridline: ${dashboardCraft.chart[mode].gridline.$value};`,
+    `  --craft-chart-axis: ${dashboardCraft.chart[mode].axis.$value};`,
+    `  --craft-chart-primary: ${dashboardCraft.chart[mode].seriesPrimary.$value};`,
+    `  --craft-chart-secondary: ${dashboardCraft.chart[mode].seriesSecondary.$value};`,
+    `  --craft-chart-success: ${dashboardCraft.chart[mode].seriesSuccess.$value};`,
+    `  --craft-chart-warning: ${dashboardCraft.chart[mode].seriesWarning.$value};`,
+    `  --craft-chart-danger: ${dashboardCraft.chart[mode].seriesDanger.$value};`,
+    `  --craft-skeleton-base: ${dashboardCraft.loading[mode].skeletonBase.$value};`,
+    `  --craft-skeleton-highlight: ${dashboardCraft.loading[mode].skeletonHighlight.$value};`,
+    `  --craft-skeleton-border: ${dashboardCraft.loading[mode].skeletonBorder.$value};`,
+  ];
+
+  const darkCraftLines = buildCraftThemeLines('dark');
+  const lightCraftLines = buildCraftThemeLines('light');
+
   const arkheAliasLines = Object.entries(semantic.arkheAliases).map(
     ([name, value]) => `  --${name}: ${value};`,
   );
@@ -167,21 +206,36 @@ function buildTokensCss() {
     '',
     ...scaleLines,
     '',
+    ...craftMotionLines,
+    ...darkCraftLines,
+    '',
     ...defaultSurfaceLines,
     '}',
     '',
     '[data-theme="dark"] {',
     ...darkSemanticLines,
+    ...darkCraftLines,
     '}',
     '',
     '/* CAMADA 2 — SEMÂNTICOS (tema claro: reatribui somente camada semântica) */',
     '[data-theme="light"] {',
     ...lightSemanticLines,
+    ...lightCraftLines,
     '}',
     '',
     '@media (prefers-color-scheme: light) {',
     '  :root:not([data-theme]) {',
     ...lightSemanticLines.map((line) => `  ${line}`),
+    ...lightCraftLines.map((line) => `  ${line}`),
+    '  }',
+    '}',
+    '',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  :root {',
+    `    --craft-duration-fast: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-duration-base: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-duration-deliberate: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-skeleton-duration: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
     '  }',
     '}',
     '',
@@ -422,6 +476,414 @@ export const TYPOGRAPHY_STACKS = Object.freeze({
   mono: ${JSON.stringify(primitives.typography['font-mono'].$value)},
 });
 
+export const DASHBOARD_CRAFT_TOKENS = Object.freeze(${JSON.stringify(
+    {
+      motion: {
+        duration: {
+          instant: dashboardCraft.motion.duration.instant.$value,
+          fast: dashboardCraft.motion.duration.fast.$value,
+          base: dashboardCraft.motion.duration.base.$value,
+          deliberate: dashboardCraft.motion.duration.deliberate.$value,
+        },
+        easing: {
+          standard: dashboardCraft.motion.easing.standard.$value,
+          decelerate: dashboardCraft.motion.easing.decelerate.$value,
+          tactile: dashboardCraft.motion.easing.tactile.$value,
+        },
+        reducedMotionDuration: dashboardCraft.motion.reducedMotion.duration.$value,
+      },
+      chart: {
+        dark: Object.fromEntries(
+          Object.entries(dashboardCraft.chart.dark).map(([k, v]) => [k, v.$value]),
+        ),
+        light: Object.fromEntries(
+          Object.entries(dashboardCraft.chart.light).map(([k, v]) => [k, v.$value]),
+        ),
+      },
+      numeric: {
+        fontVariantNumeric: dashboardCraft.numeric.fontVariantNumeric.$value,
+      },
+      loading: {
+        states: dashboardCraft.loading.states,
+        dataAttribute: dashboardCraft.loading.dataAttribute,
+        ariaBusyAttribute: dashboardCraft.loading.ariaBusyAttribute,
+        duration: dashboardCraft.loading.duration.$value,
+      },
+      budget: dashboardCraft.budget,
+    },
+    null,
+    2,
+  )});
+
+export const SLOP_SPEC_CONTRACT = Object.freeze(${JSON.stringify(dashboardCraft.slopSpec, null, 2)});
+
+export const SLOP_DIMENSIONS = Object.freeze(SLOP_SPEC_CONTRACT.dimensions);
+
+export const SLOP_INVARIANTS = Object.freeze(SLOP_SPEC_CONTRACT.invariants);
+
+export const SLOP_GATES = Object.freeze(SLOP_SPEC_CONTRACT.gates);
+
+export const SLOP_AUDIT_REPORT_SCHEMA = Object.freeze(SLOP_SPEC_CONTRACT.auditReportSchema);
+
+export const SLOP_DESIGN_SPEC_HASH = ${JSON.stringify(dashboardCraftSpecHash)};
+
+export const SLOP_REJECTION_CODES = Object.freeze({
+  invariants: Object.freeze(
+    Object.fromEntries(SLOP_SPEC_CONTRACT.invariants.map((inv) => [inv.id, inv.rejectionCode])),
+  ),
+  gates: Object.freeze(
+    Object.fromEntries(SLOP_SPEC_CONTRACT.gates.map((gate) => [gate.id, gate.rejectionCode])),
+  ),
+});
+
+function parseHexRgb(hex) {
+  if (typeof hex !== 'string') return null;
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function wcagContrastRatio(fgHex, bgHex) {
+  const fg = parseHexRgb(fgHex);
+  const bg = parseHexRgb(bgHex);
+  if (!fg || !bg) return 0;
+  const lum = (rgb) => {
+    const [r, g, b] = rgb.map((c) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const l1 = lum(fg);
+  const l2 = lum(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function nonEmptyList(value) {
+  return Array.isArray(value) && value.length > 0;
+}
+
+/**
+ * Avalia deterministicamente e em modo fail-closed todos os 28 invariantes (SLOP-I1..I28)
+ * e os 7 gates (SLOP-G0..G6), retornando o relatório canônico de auditoria.
+ */
+export function evaluateSlopGates(snapshot) {
+  const dimensions = Object.fromEntries(SLOP_DIMENSIONS.map((d) => [d, 0]));
+  const invariantResults = [];
+  const invariantMap = new Map(SLOP_INVARIANTS.map((inv) => [inv.id, inv]));
+
+  if (!snapshot || typeof snapshot !== 'object') {
+    const gates = SLOP_GATES.map((g) => ({
+      id: g.id,
+      name: g.name,
+      passed: false,
+      rejectionCode: g.rejectionCode,
+      failedInvariants: [...g.invariants],
+    }));
+    return {
+      report: {
+        commit: 'unknown',
+        design_spec_hash: SLOP_DESIGN_SPEC_HASH,
+        tell_score: 100,
+        dimensions,
+        verdict: 'FAIL_SLOP',
+      },
+      gates,
+      invariants: SLOP_INVARIANTS.map((inv) => ({
+        id: inv.id,
+        dimension: inv.dimension,
+        gate: inv.gate,
+        passed: false,
+        rejectionCode: inv.rejectionCode,
+        evidence: ['snapshot ausente ou inválido (fail-closed)'],
+      })),
+    };
+  }
+
+  const recordInvariant = (id, passed, evidence = []) => {
+    const spec = invariantMap.get(id);
+    if (!passed) {
+      dimensions[spec.dimension] += 1;
+    }
+    const res = {
+      id: spec.id,
+      dimension: spec.dimension,
+      gate: spec.gate,
+      passed: Boolean(passed),
+      rejectionCode: passed ? null : spec.rejectionCode,
+      evidence: passed ? [] : (evidence.length > 0 ? evidence : [spec.description]),
+    };
+    invariantResults.push(res);
+    return res;
+  };
+
+  // SLOP-G0: Build & tokens (fail-closed)
+  const build = snapshot.build ?? {};
+  const requiredVars = Array.isArray(build.requiredCssVars) ? build.requiredCssVars : [];
+  const missingBuildVars = typeof build.tokensCss === 'string'
+    ? requiredVars.filter((v) => !build.tokensCss.includes(v))
+    : requiredVars;
+  const g0Passed = build.tokensCssPresent === true && build.tokensDistPresent === true && missingBuildVars.length === 0;
+
+  // D1 — Tokens (SLOP-I1..I3)
+  const tok = snapshot.tokens ?? {};
+  recordInvariant('SLOP-I1', !nonEmptyList(tok.hardcodedViolations), tok.hardcodedViolations ?? []);
+  recordInvariant('SLOP-I2', tok.contractDrift !== true, ['Drift detectado entre contrato DTCG e dist/tokens.css']);
+  recordInvariant('SLOP-I3', !nonEmptyList(tok.removedBaselineTokens), tok.removedBaselineTokens ?? []);
+
+  // D2 — Tipografia (SLOP-I4..I7)
+  const typ = snapshot.typography ?? {};
+  const minBodyOk = typeof typ.minBodyFontPx === 'number' && typ.minBodyFontPx >= 13;
+  recordInvariant('SLOP-I4', minBodyOk, ['minBodyFontPx=' + String(typ.minBodyFontPx) + ' < 13px']);
+  recordInvariant('SLOP-I5', !nonEmptyList(typ.dimBodyMatches), typ.dimBodyMatches ?? []);
+  const scaleOk = typeof typ.typeScaleSteps === 'number' && typ.typeScaleSteps >= 4 && typ.typeScaleSteps <= 6;
+  recordInvariant('SLOP-I6', scaleOk, ['typeScaleSteps=' + String(typ.typeScaleSteps) + ' fora de 4..6']);
+  recordInvariant('SLOP-I7', !nonEmptyList(typ.gradientHeadingMatches), typ.gradientHeadingMatches ?? []);
+
+  // D3 — Cor (SLOP-I8..I11)
+  const col = snapshot.color ?? {};
+  recordInvariant('SLOP-I8', !nonEmptyList(col.defaultPaletteBrandMatches), col.defaultPaletteBrandMatches ?? []);
+  recordInvariant('SLOP-I9', !nonEmptyList(col.unjustifiedAiColors), col.unjustifiedAiColors ?? []);
+  const contrastPairs = Array.isArray(col.contrastPairs) ? col.contrastPairs : [];
+  const contrastFailures = [];
+  if (contrastPairs.length === 0) {
+    contrastFailures.push('Nenhum par de contraste WCAG fornecido (fail-closed)');
+  } else {
+    for (const pair of contrastPairs) {
+      const ratio = wcagContrastRatio(pair.fg, pair.bg);
+      const min = typeof pair.minRatio === 'number' ? pair.minRatio : 4.5;
+      if (ratio < min) {
+        const pairLabel = pair.label ?? (String(pair.fg) + '/' + String(pair.bg));
+        contrastFailures.push(pairLabel + ': ' + ratio.toFixed(2) + ':1 < ' + String(min) + ':1');
+      }
+    }
+  }
+  recordInvariant('SLOP-I10', contrastFailures.length === 0, contrastFailures);
+  const darkSlopFailures = [];
+  if (nonEmptyList(col.pureBlackGlowMatches)) darkSlopFailures.push(...col.pureBlackGlowMatches);
+  if (col.hasThemeToggle !== true) darkSlopFailures.push('Toggle de tema dark/light ausente');
+  recordInvariant('SLOP-I11', darkSlopFailures.length === 0, darkSlopFailures);
+
+  // D4 — Layout e forma (SLOP-I12..I15)
+  const lay = snapshot.layout ?? {};
+  const shapeFailures = [];
+  const radiusMap = lay.radiusScalesPerSurface && typeof lay.radiusScalesPerSurface === 'object'
+    ? Object.entries(lay.radiusScalesPerSurface)
+    : [];
+  if (radiusMap.length === 0) {
+    shapeFailures.push('Escalas de border-radius por superfície não informadas (fail-closed)');
+  } else {
+    for (const [surface, count] of radiusMap) {
+      if (typeof count !== 'number' || count > 3) {
+        shapeFailures.push(surface + ': ' + String(count) + ' escalas de raio (> 3)');
+      }
+    }
+  }
+  recordInvariant('SLOP-I12', shapeFailures.length === 0, shapeFailures);
+  recordInvariant(
+    'SLOP-I13',
+    !nonEmptyList(lay.offScaleSpacings),
+    (lay.offScaleSpacings ?? []).map((v) => 'Espaçamento fora da escala 8-pt: ' + String(v) + 'px'),
+  );
+  recordInvariant('SLOP-I14', !nonEmptyList(lay.nestedCardMatches), lay.nestedCardMatches ?? []);
+  const skeletonFailures = [];
+  if (nonEmptyList(lay.boilerplateSkeletonMatches)) skeletonFailures.push(...lay.boilerplateSkeletonMatches);
+  if (lay.hasStructuredLoading !== true) skeletonFailures.push('Contrato data-loading-state/aria-busy ausente');
+  recordInvariant('SLOP-I15', skeletonFailures.length === 0, skeletonFailures);
+
+  // D5 — Movimento (SLOP-I16..I19)
+  const mot = snapshot.motion ?? {};
+  recordInvariant('SLOP-I16', !nonEmptyList(mot.unjustifiedMotionMatches), mot.unjustifiedMotionMatches ?? []);
+  recordInvariant('SLOP-I17', !nonEmptyList(mot.inconsistentMotionMatches), mot.inconsistentMotionMatches ?? []);
+  recordInvariant(
+    'SLOP-I18',
+    mot.reducedMotionCollapsesTo0ms === true,
+    ['prefers-reduced-motion: reduce não colapsa durações para 0ms'],
+  );
+  const allowedProps = new Set(SLOP_SPEC_CONTRACT.policy.allowedAnimatedProperties);
+  const badAnimProps = (Array.isArray(mot.layoutAnimationProperties) ? mot.layoutAnimationProperties : [])
+    .filter((p) => !allowedProps.has(String(p).trim().toLowerCase()));
+  recordInvariant(
+    'SLOP-I19',
+    badAnimProps.length === 0,
+    badAnimProps.map((p) => 'Propriedade animada fora de transform/opacity: ' + String(p)),
+  );
+
+  // D6 — Acessibilidade (SLOP-I20..I23)
+  const a11y = snapshot.a11y ?? {};
+  recordInvariant('SLOP-I20', !nonEmptyList(a11y.interactiveDivMatches), a11y.interactiveDivMatches ?? []);
+  recordInvariant('SLOP-I21', !nonEmptyList(a11y.headingSkips), a11y.headingSkips ?? []);
+  recordInvariant('SLOP-I22', !nonEmptyList(a11y.unlabeledInputs), a11y.unlabeledInputs ?? []);
+  recordInvariant('SLOP-I23', !nonEmptyList(a11y.missingAriaStates), a11y.missingAriaStates ?? []);
+
+  // D7 — Propriedade e governança (SLOP-I24..I26)
+  const own = snapshot.ownership ?? {};
+  const registry = SLOP_SPEC_CONTRACT.policy.ownershipRegistry;
+  const surfaces = Array.isArray(own.surfaces) ? own.surfaces : [];
+  const unowned = surfaces.length === 0
+    ? ['Nenhuma superfície registrada no snapshot (fail-closed)']
+    : surfaces.filter((s) => !Object.prototype.hasOwnProperty.call(registry, s));
+  recordInvariant('SLOP-I24', unowned.length === 0, unowned);
+  recordInvariant('SLOP-I25', !nonEmptyList(own.inventedProps), own.inventedProps ?? []);
+  recordInvariant('SLOP-I26', !nonEmptyList(own.duplicatedPatterns), own.duplicatedPatterns ?? []);
+
+  // D8 — Fragmentação e detecção (SLOP-I27..I28)
+  const frag = snapshot.fragmentation ?? {};
+  recordInvariant('SLOP-I27', !nonEmptyList(frag.competingLibraries), frag.competingLibraries ?? []);
+
+  let rawScore = g0Passed ? 0 : 15;
+  for (const res of invariantResults) {
+    if (!res.passed) {
+      rawScore += invariantMap.get(res.id).weight;
+    }
+  }
+  const tellScore = Math.max(0, Math.min(100, Math.round(rawScore)));
+  const maxAllowed = typeof frag.tellScoreMaxAllowed === 'number'
+    ? frag.tellScoreMaxAllowed
+    : SLOP_SPEC_CONTRACT.tellScoreMaxAllowed;
+  recordInvariant('SLOP-I28', tellScore <= maxAllowed, ['tell_score=' + String(tellScore) + ' > limiar ' + String(maxAllowed)]);
+
+  const resultById = new Map(invariantResults.map((r) => [r.id, r]));
+  const gates = SLOP_GATES.map((gateSpec) => {
+    if (gateSpec.id === 'SLOP-G0') {
+      return {
+        id: gateSpec.id,
+        name: gateSpec.name,
+        passed: g0Passed,
+        rejectionCode: g0Passed ? null : gateSpec.rejectionCode,
+        failedInvariants: g0Passed ? [] : ['SLOP-G0'],
+      };
+    }
+    const failedInvs = gateSpec.invariants.filter((invId) => !resultById.get(invId)?.passed);
+    const passed = failedInvs.length === 0;
+    return {
+      id: gateSpec.id,
+      name: gateSpec.name,
+      passed,
+      rejectionCode: passed ? null : gateSpec.rejectionCode,
+      failedInvariants: failedInvs,
+    };
+  });
+
+  const gateById = new Map(gates.map((g) => [g.id, g]));
+  let verdict = 'PASS';
+  if (!gateById.get('SLOP-G5').passed) {
+    verdict = 'FAIL_A11Y';
+  } else if (!gateById.get('SLOP-G3').passed) {
+    verdict = 'FAIL_STRUCTURE';
+  } else if (gates.some((g) => !g.passed)) {
+    verdict = 'FAIL_SLOP';
+  }
+
+  const report = {
+    commit: typeof snapshot.commit === 'string' && snapshot.commit.trim().length > 0 ? snapshot.commit.trim() : 'HEAD',
+    design_spec_hash: typeof snapshot.designSpecHash === 'string' && /^[0-9a-f]{64}$/i.test(snapshot.designSpecHash)
+      ? snapshot.designSpecHash.toLowerCase()
+      : SLOP_DESIGN_SPEC_HASH,
+    tell_score: tellScore,
+    dimensions,
+    verdict,
+  };
+
+  return { report, gates, invariants: invariantResults };
+}
+
+/**
+ * Serializa deterministicamente o relatório no formato slop_audit_report.yaml.
+ */
+export function serializeSlopAuditReportYaml(report) {
+  const validated = validateSlopAuditReport(report);
+  const lines = [
+    'commit: ' + JSON.stringify(validated.commit),
+    'design_spec_hash: ' + JSON.stringify(validated.design_spec_hash),
+    'tell_score: ' + String(validated.tell_score),
+    'dimensions:',
+    ...SLOP_DIMENSIONS.map((dim) => '  ' + dim + ': ' + String(validated.dimensions[dim])),
+    'verdict: ' + validated.verdict,
+    '',
+  ];
+  return lines.join('\\n');
+}
+
+/**
+ * Faz parsing determinístico do artefato slop_audit_report.yaml.
+ */
+export function parseSlopAuditReportYaml(yamlText) {
+  if (typeof yamlText !== 'string' || yamlText.trim().length === 0) {
+    throw new Error('slop_audit_report.yaml vazio ou inválido');
+  }
+  const out = { dimensions: {} };
+  let inDimensions = false;
+  for (const rawLine of yamlText.split(/\\r?\\n/)) {
+    const line = rawLine.replace(/#.*$/, '');
+    if (line.trim().length === 0) continue;
+    if (/^dimensions:\\s*$/.test(line)) {
+      inDimensions = true;
+      continue;
+    }
+    if (inDimensions && /^\\s{2,}([a-z0-9_]+):\\s*(.+)\\s*$/.test(line)) {
+      const [, key, val] = /^\\s{2,}([a-z0-9_]+):\\s*(.+)\\s*$/.exec(line);
+      out.dimensions[key] = Number(val.trim());
+      continue;
+    }
+    inDimensions = false;
+    const match = /^([a-z0-9_]+):\\s*(.+)\\s*$/.exec(line);
+    if (!match) {
+      throw new Error('Linha YAML inválida em slop_audit_report.yaml: ' + rawLine);
+    }
+    const [, key, rawVal] = match;
+    const cleaned = rawVal.trim().replace(/^["']|["']$/g, '');
+    out[key] = key === 'tell_score' ? Number(cleaned) : cleaned;
+  }
+  return out;
+}
+
+/**
+ * Valida em modo fail-closed o schema completo de slop_audit_report.yaml.
+ */
+export function validateSlopAuditReport(reportOrYaml) {
+  const report = typeof reportOrYaml === 'string'
+    ? parseSlopAuditReportYaml(reportOrYaml)
+    : reportOrYaml;
+  if (!report || typeof report !== 'object') {
+    throw new Error('Relatório slop_audit_report.yaml ausente');
+  }
+  if (typeof report.commit !== 'string' || report.commit.trim().length === 0) {
+    throw new Error('Campo obrigatório inválido: commit');
+  }
+  if (typeof report.design_spec_hash !== 'string' || !/^[0-9a-f]{64}$/i.test(report.design_spec_hash)) {
+    throw new Error('Campo obrigatório inválido: design_spec_hash (esperado SHA-256 hex de 64 caracteres)');
+  }
+  if (!Number.isInteger(report.tell_score) || report.tell_score < 0 || report.tell_score > 100) {
+    throw new Error('Campo obrigatório inválido: tell_score=' + String(report.tell_score) + ' (esperado inteiro 0..100)');
+  }
+  if (!report.dimensions || typeof report.dimensions !== 'object') {
+    throw new Error('Campo obrigatório inválido: dimensions');
+  }
+  for (const dim of SLOP_DIMENSIONS) {
+    const val = report.dimensions[dim];
+    if (!Number.isInteger(val) || val < 0) {
+      throw new Error('Contador de dimensão inválido em dimensions.' + dim + ': ' + String(val));
+    }
+  }
+  if (!SLOP_AUDIT_REPORT_SCHEMA.verdicts.includes(report.verdict)) {
+    throw new Error('Veredito inválido em slop_audit_report.yaml: ' + String(report.verdict));
+  }
+  if (
+    report.verdict === 'PASS' &&
+    (report.tell_score > SLOP_SPEC_CONTRACT.tellScoreMaxAllowed ||
+      report.dimensions.a11y > 0 ||
+      report.dimensions.layout > 0)
+  ) {
+    throw new Error('Relatório inconsistente: verdict=PASS com violações bloqueantes ou tell_score acima do limiar');
+  }
+  return report;
+}
+
 /**
  * Resolve o identificador da superfície ativa a partir do caminho da rota.
  * @param {string} pathname
@@ -481,6 +943,133 @@ export declare const TYPOGRAPHY_STACKS: Readonly<{
   display: string;
   mono: string;
 }>;
+
+export declare const DASHBOARD_CRAFT_TOKENS: Readonly<{
+  motion: Readonly<{
+    duration: Readonly<Record<'instant' | 'fast' | 'base' | 'deliberate', string>>;
+    easing: Readonly<Record<'standard' | 'decelerate' | 'tactile', string>>;
+    reducedMotionDuration: string;
+  }>;
+  chart: Readonly<Record<ThemeMode, Readonly<Record<string, string>>>>;
+  numeric: Readonly<{ fontVariantNumeric: string }>;
+  loading: Readonly<{
+    states: readonly string[];
+    dataAttribute: string;
+    ariaBusyAttribute: string;
+    duration: string;
+  }>;
+  budget: Readonly<{ melodicLabMaxInitialKb: number }>;
+}>;
+
+export type SlopDimension =
+  | 'tokens'
+  | 'typography'
+  | 'color'
+  | 'layout'
+  | 'motion'
+  | 'a11y'
+  | 'ownership'
+  | 'fragmentation';
+
+export type SlopVerdict = 'PASS' | 'FAIL_SLOP' | 'FAIL_A11Y' | 'FAIL_STRUCTURE';
+
+export type SlopGateId =
+  | 'SLOP-G0'
+  | 'SLOP-G1'
+  | 'SLOP-G2'
+  | 'SLOP-G3'
+  | 'SLOP-G4'
+  | 'SLOP-G5'
+  | 'SLOP-G6';
+
+export type SlopInvariantId =
+  | 'SLOP-I1' | 'SLOP-I2' | 'SLOP-I3' | 'SLOP-I4' | 'SLOP-I5' | 'SLOP-I6' | 'SLOP-I7'
+  | 'SLOP-I8' | 'SLOP-I9' | 'SLOP-I10' | 'SLOP-I11' | 'SLOP-I12' | 'SLOP-I13' | 'SLOP-I14'
+  | 'SLOP-I15' | 'SLOP-I16' | 'SLOP-I17' | 'SLOP-I18' | 'SLOP-I19' | 'SLOP-I20' | 'SLOP-I21'
+  | 'SLOP-I22' | 'SLOP-I23' | 'SLOP-I24' | 'SLOP-I25' | 'SLOP-I26' | 'SLOP-I27' | 'SLOP-I28';
+
+export interface SlopInvariantSpec {
+  readonly id: SlopInvariantId;
+  readonly dimension: SlopDimension;
+  readonly gate: SlopGateId;
+  readonly rejectionCode: string;
+  readonly severity: 'P0' | 'P1';
+  readonly weight: number;
+  readonly description: string;
+}
+
+export interface SlopGateSpec {
+  readonly id: SlopGateId;
+  readonly name: string;
+  readonly rejectionCode: string;
+  readonly invariants: readonly SlopInvariantId[];
+  readonly verdictOnFail: Exclude<SlopVerdict, 'PASS'>;
+}
+
+export type SlopAuditReportDimensions = Readonly<Record<SlopDimension, number>>;
+
+export interface SlopAuditReport {
+  readonly commit: string;
+  readonly design_spec_hash: string;
+  readonly tell_score: number;
+  readonly dimensions: SlopAuditReportDimensions;
+  readonly verdict: SlopVerdict;
+}
+
+export declare const SLOP_SPEC_CONTRACT: Readonly<{
+  version: string;
+  tellScoreMaxAllowed: number;
+  dimensions: readonly SlopDimension[];
+  verdicts: readonly SlopVerdict[];
+  invariants: readonly SlopInvariantSpec[];
+  gates: readonly SlopGateSpec[];
+  auditReportSchema: Readonly<{
+    format: 'yaml';
+    filename: 'slop_audit_report.yaml';
+    requiredFields: readonly string[];
+    dimensionKeys: readonly SlopDimension[];
+    verdicts: readonly SlopVerdict[];
+    tellScoreRange: readonly [number, number];
+  }>;
+}>;
+
+export declare const SLOP_DIMENSIONS: readonly SlopDimension[];
+export declare const SLOP_INVARIANTS: readonly SlopInvariantSpec[];
+export declare const SLOP_GATES: readonly SlopGateSpec[];
+export declare const SLOP_AUDIT_REPORT_SCHEMA: typeof SLOP_SPEC_CONTRACT.auditReportSchema;
+export declare const SLOP_DESIGN_SPEC_HASH: string;
+export declare const SLOP_REJECTION_CODES: Readonly<{
+  invariants: Readonly<Record<SlopInvariantId, string>>;
+  gates: Readonly<Record<SlopGateId, string>>;
+}>;
+
+export interface SlopInvariantResult {
+  readonly id: SlopInvariantId;
+  readonly dimension: SlopDimension;
+  readonly gate: SlopGateId;
+  readonly passed: boolean;
+  readonly rejectionCode: string | null;
+  readonly evidence: readonly string[];
+}
+
+export interface SlopGateResult {
+  readonly id: SlopGateId;
+  readonly name: string;
+  readonly passed: boolean;
+  readonly rejectionCode: string | null;
+  readonly failedInvariants: readonly string[];
+}
+
+export interface SlopEvaluationOutput {
+  readonly report: SlopAuditReport;
+  readonly gates: readonly SlopGateResult[];
+  readonly invariants: readonly SlopInvariantResult[];
+}
+
+export declare function evaluateSlopGates(snapshot: Record<string, unknown>): SlopEvaluationOutput;
+export declare function serializeSlopAuditReportYaml(report: SlopAuditReport): string;
+export declare function parseSlopAuditReportYaml(yamlText: string): SlopAuditReport;
+export declare function validateSlopAuditReport(reportOrYaml: SlopAuditReport | string): SlopAuditReport;
 
 export declare function resolveSurfaceFromPathname(pathname: string): SurfaceId;
 `;

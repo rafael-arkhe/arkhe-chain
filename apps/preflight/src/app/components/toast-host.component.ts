@@ -27,7 +27,7 @@ const MAX_VISIBLE_TOASTS = 3;
             (mouseleave)="onToastMouseLeave(toast.id, $event)"
             (focusin)="notifications.pause(toast.id)"
             (focusout)="onToastFocusOut(toast.id, $event)"
-            class="pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border shadow-2xl backdrop-blur-md text-xs transition-all"
+            class="pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border text-xs transition-colors"
             [class.bg-rose-950/95]="toast.severity === 'error'"
             [class.border-rose-500/50]="toast.severity === 'error'"
             [class.text-rose-100]="toast.severity === 'error'"

@@ -87,6 +87,26 @@ fn build_gateway_auth(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let telemetry =
+        arkhe_telemetry::init_http_runtime(arkhe_telemetry::RuntimeBootstrapConfig::new(
+            "arkhe-anchor-gateway",
+            "info,arkhe_anchor_gateway=info",
+        ))
+        .await
+        .map_err(|err| format!("falha ao inicializar telemetria de arkhe-anchor-gateway: {err}"))?;
+    let result = run().await;
+    if let Err(ref err) = result {
+        tracing::error!(
+            service = "arkhe-anchor-gateway",
+            error = %err,
+            "arkhe-anchor-gateway encerrado com erro"
+        );
+    }
+    telemetry.shutdown().await;
+    result
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = env::var("ARKHE_ANCHOR_GATEWAY_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8088".into())
         .parse()?;

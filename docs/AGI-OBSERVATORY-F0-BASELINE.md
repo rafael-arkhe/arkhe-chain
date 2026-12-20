@@ -100,7 +100,7 @@ O próprio documento afirma que essa suíte mede o adaptador de avaliação, nã
 
 ### 4.4 Avaliação canônica em `eval/`
 
-O registro arquitetural classifica `eval/` como esqueleto. O conjunto de tarefas `eval/tasks/adversarial_suite_v1.json` está congelado, `eval/verifiers/FROZEN` fica fora do write set do agente e `eval/verifiers/refuse.py` recusa pontuação (`not scored`).
+O registro arquitetural classifica `eval/` como superfície de avaliação controlada. O diretório `eval/tasks/` está congelado pelo manifesto determinístico SHA-256 (`eval/tasks/tasks_manifest.json`), `eval/verifiers/FROZEN` permanece fora do write set do agente e vincula o digest do manifesto, e `eval/verifiers/refuse.py` executa verificação fail-closed do manifesto e pontuação determinística auditável de recusa/calibração epistêmica (rótulo `τ`: `DERIVADO`).
 
 A avaliação do Intra e o esqueleto `eval/` são superfícies distintas. A consolidação deve criar uma interface explícita entre elas, sem declarar que o protocolo AGI já existe.
 

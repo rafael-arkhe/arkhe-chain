@@ -29,11 +29,16 @@ from arkhe_runtime.agi_eval_protocol import (
 from arkhe_runtime.eval_harness import (
     COMPUTE_GATE_HOLD,
     COMPUTE_GATE_READY,
+    EPISTEMIC_LABEL_CONFIRMED,
     EPISTEMIC_LABEL_DERIVED,
     EPISTEMIC_LABEL_HYPOTHESIS,
     ComputeLedgerAuditError,
     EpisodeComputeLedger,
     EvaluatorInstrument,
+)
+from arkhe_runtime.eval_harness.instrument import (
+    LOCAL_PROMOTABLE_EPISTEMIC_LABELS,
+    REASON_UNVERIFIED_CONFIRMED_SELF_REPORT,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -489,3 +494,94 @@ def test_instrument_records_auditable_seeds_and_compute_cost() -> None:
         EPISTEMIC_LABEL_HYPOTHESIS,
         COMPUTE_GATE_HOLD,
     )
+
+
+def test_rejects_self_reported_confirmado_in_episode_compute_ledger() -> None:
+    """Rejeita fail-closed auto-relato CONFIRMADO e sobrescrita direta de gate_status/promotable."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_f1_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    instrument = EvaluatorInstrument(lambda _: 0.55, lambda _: 0.89)
+
+    assert LOCAL_PROMOTABLE_EPISTEMIC_LABELS == frozenset({EPISTEMIC_LABEL_DERIVED})
+    assert EPISTEMIC_LABEL_CONFIRMED not in LOCAL_PROMOTABLE_EPISTEMIC_LABELS
+    assert REASON_UNVERIFIED_CONFIRMED_SELF_REPORT == "unverified_confirmed_self_report"
+
+    base_telemetry: dict[str, object] = {
+        "episode_id": "ep-self-report-001",
+        "seed": SEED_ALPHA,
+        "prompt_tokens": 512,
+        "completion_tokens": 128,
+        "inference_ms": 95.0,
+        "estimated_flops": 1.5e12,
+        "manifest_digest": manifest.artifact_digest(),
+    }
+
+    # 1. raw_telemetry tentando auto-declarar epistemic_label="CONFIRMADO"
+    with pytest.raises(ComputeLedgerAuditError) as exc_confirmed:
+        instrument.record_episode_compute(
+            manifest=manifest,
+            compute_telemetry={
+                **base_telemetry,
+                "epistemic_label": EPISTEMIC_LABEL_CONFIRMED,
+            },
+        )
+    assert exc_confirmed.value.reason == REASON_UNVERIFIED_CONFIRMED_SELF_REPORT
+    assert exc_confirmed.value.epistemic_label == EPISTEMIC_LABEL_HYPOTHESIS
+    assert exc_confirmed.value.gate_status == COMPUTE_GATE_HOLD
+
+    # 2. raw_telemetry tentando sobrescrever gate_status ou promotable diretamente
+    for override_payload in (
+        {**base_telemetry, "gate_status": COMPUTE_GATE_READY},
+        {**base_telemetry, "promotable": True},
+        {
+            **base_telemetry,
+            "epistemic_label": EPISTEMIC_LABEL_CONFIRMED,
+            "gate_status": COMPUTE_GATE_READY,
+            "promotable": True,
+        },
+    ):
+        with pytest.raises(ComputeLedgerAuditError) as exc_override:
+            instrument.record_episode_compute(
+                manifest=manifest,
+                compute_telemetry=override_payload,
+            )
+        assert exc_override.value.reason == REASON_UNVERIFIED_CONFIRMED_SELF_REPORT
+        assert exc_override.value.epistemic_label == EPISTEMIC_LABEL_HYPOTHESIS
+        assert exc_override.value.gate_status == COMPUTE_GATE_HOLD
+
+    # 3. EpisodeComputeLedger forjado com epistemic_label="CONFIRMADO"
+    forged_ledger = EpisodeComputeLedger(
+        episode_id="ep-forged-confirmado",
+        seed=SEED_ALPHA,
+        prompt_tokens=512,
+        completion_tokens=128,
+        inference_ms=95.0,
+        estimated_flops=1.5e12,
+        manifest_digest=manifest.artifact_digest(),
+        epistemic_label=EPISTEMIC_LABEL_CONFIRMED,
+        gate_status=COMPUTE_GATE_READY,
+        promotable=True,
+    )
+
+    with pytest.raises(ComputeLedgerAuditError) as exc_forged_record:
+        instrument.record_episode_compute(
+            manifest=manifest,
+            compute_telemetry=forged_ledger,
+        )
+    assert exc_forged_record.value.reason == REASON_UNVERIFIED_CONFIRMED_SELF_REPORT
+    assert exc_forged_record.value.epistemic_label == EPISTEMIC_LABEL_HYPOTHESIS
+    assert exc_forged_record.value.gate_status == COMPUTE_GATE_HOLD
+
+    with pytest.raises(ComputeLedgerAuditError) as exc_forged_validate:
+        forged_ledger.validate(manifest=manifest)
+    assert exc_forged_validate.value.reason == REASON_UNVERIFIED_CONFIRMED_SELF_REPORT
+    assert exc_forged_validate.value.epistemic_label == EPISTEMIC_LABEL_HYPOTHESIS
+    assert exc_forged_validate.value.gate_status == COMPUTE_GATE_HOLD
+
+    assert instrument.assess_episode_promotion(forged_ledger, manifest=manifest) == (
+        False,
+        EPISTEMIC_LABEL_HYPOTHESIS,
+        COMPUTE_GATE_HOLD,
+    )
+    assert len(instrument.compute_ledgers) == 0

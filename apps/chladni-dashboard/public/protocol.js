@@ -8,6 +8,49 @@ const RATIOS=new Set(['phiInterop','phi','rTeam','r_dsa','confidence','phi_confi
 const BOOLS=new Set(['wer_linked','safety_approved','identity_verified','deadman_active','multiplicity_passed']);
 const TEXTS=new Set(['route','safety_reason','orchestrator_status','threat_level','biometric_status','contingency_status','gate_reason','mmr_profile']);
 const HASHES=new Set(['mmr_root','wer_last_hash']);
+const MAX_ADAPTATION_LATENCY_MS = 3600000;
+const nonEmptyId = (v, max = 128) => text(v, max) && v.trim().length > 0;
+export function validGoalShiftMarker(value) {
+  if (!isObject(value) || !boundedValue(value)) return false;
+  if (!count(value.timestampMs)) return false;
+  if (!nonEmptyId(value.previousGoalId, 128) || !nonEmptyId(value.nextGoalId, 128)) return false;
+  if (value.previousGoalId.trim() === value.nextGoalId.trim()) return false;
+  if (typeof value.adaptationLatencyMs !== 'number' || !Number.isFinite(value.adaptationLatencyMs) || value.adaptationLatencyMs < 0 || value.adaptationLatencyMs > MAX_ADAPTATION_LATENCY_MS) return false;
+  if (typeof value.stabilized !== 'boolean') return false;
+  return true;
+}
+export function parseGoalShiftMarker(raw) {
+  if (!validGoalShiftMarker(raw)) return null;
+  return Object.freeze({
+    timestampMs: raw.timestampMs,
+    previousGoalId: raw.previousGoalId.trim(),
+    nextGoalId: raw.nextGoalId.trim(),
+    adaptationLatencyMs: raw.adaptationLatencyMs,
+    stabilized: raw.stabilized,
+  });
+}
+export const GoalShiftTimelineMarker = Object.freeze({
+  schema: 'GoalShiftTimelineMarker',
+  fields: Object.freeze(['timestampMs', 'previousGoalId', 'nextGoalId', 'adaptationLatencyMs', 'stabilized']),
+  validate: validGoalShiftMarker,
+  parse: parseGoalShiftMarker,
+});
+export function extractGoalShiftMarker(frameOrRaw) {
+  let frame = frameOrRaw;
+  if (typeof frameOrRaw === 'string') {
+    try {
+      frame = parseFrame(frameOrRaw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isObject(frame)) return null;
+  if (frame.type === 'goal_shift') return parseGoalShiftMarker(frame.data);
+  if (frame.type === 'signal' && isObject(frame.data) && frame.data.metric === 'goal_shift') {
+    return parseGoalShiftMarker(frame.data.value);
+  }
+  return null;
+}
 export const OOD_RECOVERY_STATUS=Object.freeze({
   NO_EVIDENCE:'SEM_EVIDENCIA_OOD',
   HEALTHY:'ESTAVEL_OOD',
@@ -332,6 +375,7 @@ export function validMetric(metric,value) {
   if(HASHES.has(metric))return typeof value==='string'&&/^[a-fA-F0-9]{64}$/.test(value);
   if(metric==='latency_ms')return typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=3600000;
   if(metric==='gate_status')return ['UNKNOWN','FAIL_CLOSED','REJECTED','ALLOWED','DENIED','OPEN','CLOSED','VERIFIED'].includes(value);
+  if(metric==='goal_shift')return validGoalShiftMarker(value);
   if(metric==='cycle_stats')return isObject(value)&&Object.entries(value).every(([k,v])=>v===null||validMetric(k,v));
   if(metric==='replication_diff')return validReplicationDiffPayload(value);
   if(metric==='replication_run')return validReplicationRunPayload(value);
@@ -347,6 +391,7 @@ const FRAME_ERRORS = {
   invalid_signal: { key: 'chladni.runtime.err_invalid_signal', fallback: 'Sinal de telemetria inválido.' },
   invalid_history: { key: 'chladni.runtime.err_invalid_history', fallback: 'Histórico de sinais inválido.' },
   invalid_status: { key: 'chladni.runtime.err_invalid_status', fallback: 'Payload de status do barramento inválido.' },
+  invalid_goal_shift: { key: 'chladni.runtime.err_invalid_goal_shift', fallback: 'Marcador de realinhamento de objetivo inválido.' },
   unsupported_frame: { key: 'chladni.runtime.err_unsupported_frame', fallback: 'Tipo de quadro WebSocket não suportado.' },
   invalid_json: { key: 'chladni.runtime.err_invalid_json', fallback: 'JSON inválido na mensagem WebSocket.' },
 };
@@ -417,7 +462,8 @@ export function parseFrame(raw) {
   if(m.type==='signal'){if(!validSignal(m.data))throw frameError('invalid_signal');normalizeSignal(m.data);}
   if(m.type==='history'){if(!Array.isArray(m.signals)||m.signals.length>100||!m.signals.every(validSignal))throw frameError('invalid_history');m.signals.forEach(normalizeSignal);}
   if(m.type==='status'){if(!Array.isArray(m.topics)||m.topics.length>100||m.topics.some(t=>!isObject(t)||!text(t.topic)||!count(t.subscribers)||!count(t.signalCount)||(t.lastSignal!==null&&t.lastSignal!==undefined&&!validSignal(t.lastSignal)))||typeof m.chainValid!=='boolean')throw frameError('invalid_status');m.topics.forEach(t=>{if(t.lastSignal)normalizeSignal(t.lastSignal);});}
-  if(!['signal','history','status','subscribed','unsubscribed'].includes(m.type))throw frameError('unsupported_frame');
+  if(m.type==='goal_shift'&&!validGoalShiftMarker(m.data))throw frameError('invalid_goal_shift');
+  if(!['signal','history','status','subscribed','unsubscribed','goal_shift'].includes(m.type))throw frameError('unsupported_frame');
   return m;
 }
 export function reconnectDelay(attempt,random=Math.random()) {return Math.min(30000,1000*2**Math.min(10,Math.max(0,attempt-1)))*(0.8+0.2*Math.max(0,Math.min(1,random)));}
