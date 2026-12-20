@@ -81,6 +81,8 @@ contract GovernanceTest is ZkTestHelper {
     ) internal view returns (bytes memory) {
         return abi.encode(
             Governance.BftQuorumPublicValues({
+                workloadId: governance.BFT_QUORUM_WORKLOAD_ID(),
+                abiVersion: governance.ZKVM_JOURNAL_ABI_VERSION(),
                 chainId: block.chainid,
                 governanceContract: address(governance),
                 validatorSetHash: valSetHash,
