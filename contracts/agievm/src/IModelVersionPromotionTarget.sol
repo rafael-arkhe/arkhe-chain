@@ -7,19 +7,28 @@ pragma solidity 0.8.28;
 interface IModelVersionPromotionTarget {
     error InvalidPreregCommitment();
     error ModelPreregCommitmentAlreadyBound(bytes32 modelId);
+    error InvalidRefutationHash();
+    error ModelAlreadyRefuted(bytes32 modelId);
 
     event ModelAssuranceBundleHashBound(
         bytes32 indexed modelId, bytes32 indexed weightsHash, bytes32 indexed assuranceBundleHash
     );
     event ModelPreregCommitmentBound(bytes32 indexed modelId, bytes32 indexed preregHash);
+    event ModelRefuted(bytes32 indexed modelId, bytes32 indexed refutationHash);
 
     function computeModelId(string calldata modelName, string calldata modelVersion) external pure returns (bytes32);
+
+    function isModelRefuted(bytes32 modelId) external view returns (bool);
+
+    function modelRefutationHash(bytes32 modelId) external view returns (bytes32);
 
     function modelPreregHash(bytes32 modelId) external view returns (bytes32);
 
     function modelAssuranceBundleHash(bytes32 modelId) external view returns (bytes32);
 
     function assuranceBundleHashFor(bytes32 modelId, bytes32 weightsHash) external view returns (bytes32);
+
+    function refuteModel(bytes32 modelId, bytes32 refutationHash) external;
 
     function registerModel(bytes32 modelId, address model, bytes32 preregHash) external;
 
