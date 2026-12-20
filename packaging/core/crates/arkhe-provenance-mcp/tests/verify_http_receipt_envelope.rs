@@ -21,7 +21,6 @@ use arkhe_provenance_mcp::{
 use arkhe_verify_core::mmr::Mmr;
 use arkhe_wormgraph::WormGraph;
 use ed25519_dalek::{Signer as _, SigningKey};
-use fips204::traits::{KeyGen, SerDes, Signer as _};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -58,7 +57,7 @@ struct TenantFixture {
     receipt: Receipt,
     trust: Trust,
     ed_seed: [u8; 32],
-    mldsa_sk: fips204::ml_dsa_65::PrivateKey,
+    mldsa_sk: arkhe_pqc_core::MlDsa65PrivateKey,
 }
 
 fn build_tenant_fixture(tenant: &str, seed_tag: u8) -> TenantFixture {
@@ -71,10 +70,10 @@ fn build_tenant_fixture(tenant: &str, seed_tag: u8) -> TenantFixture {
         trust_from_secrets(&purpose, &[flow.clone(), storage, anchor]).expect("trust roster");
 
     let (mldsa_pk, mldsa_sk) =
-        fips204::ml_dsa_65::KG::keygen_from_seed(&[seed_tag.wrapping_add(0x40); 32]);
+        arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[seed_tag.wrapping_add(0x40); 32]);
     trust.keys.insert(
         "flow:ml-dsa-65".to_string(),
-        hex::encode(mldsa_pk.into_bytes()),
+        hex::encode(mldsa_pk.to_bytes()),
     );
 
     let subject_sha256 = sha256_hex(format!("subject-{tenant}").as_bytes());
@@ -98,7 +97,7 @@ fn build_tenant_fixture(tenant: &str, seed_tag: u8) -> TenantFixture {
 }
 
 fn sign_mldsa65_envelope(
-    sk: &fips204::ml_dsa_65::PrivateKey,
+    sk: &arkhe_pqc_core::MlDsa65PrivateKey,
     payload_digest: [u8; 32],
     mmr_proof: Option<MmrProofRef>,
 ) -> ReceiptEnvelope {
@@ -110,7 +109,7 @@ fn sign_mldsa65_envelope(
     );
     let digest = env.canonical_digest();
     env.signature = sk
-        .try_sign_with_seed(&[0u8; 32], &digest, env.context.as_bytes())
+        .sign_deterministic(&digest, env.context.as_bytes())
         .expect("sign ml-dsa-65 envelope")
         .to_vec();
     env
@@ -186,7 +185,7 @@ async fn verify_http_rejects_self_signed_receipt_envelope_not_in_trust_roster() 
     let payload_digest = canonical_receipt_payload_digest(&fixture.receipt);
 
     // 1. Atacante gera chave ML-DSA-65 própria e assina envelope válido para o mesmo recibo.
-    let (attacker_pk, attacker_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0xEEu8; 32]);
+    let (attacker_pk, attacker_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0xEEu8; 32]);
     let forged_env = sign_mldsa65_envelope(&attacker_sk, payload_digest, None);
 
     // 1a. Com o Trust legítimo do tenant: chave do atacante não corresponde à chave fixada no roster.
@@ -206,7 +205,7 @@ async fn verify_http_rejects_self_signed_receipt_envelope_not_in_trust_roster() 
     let mut forged_trust = fixture.trust.clone();
     forged_trust.keys.insert(
         "flow:ml-dsa-65".to_string(),
-        hex::encode(attacker_pk.into_bytes()),
+        hex::encode(attacker_pk.to_bytes()),
     );
     let mut req_forged_trust = base_request(&fixture);
     req_forged_trust.trust = forged_trust;

@@ -44,6 +44,9 @@ exceptions = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+deny = [
+    { name = "fips204", wrappers = ["arkhe-pqc-core"], reason = "Dependência direta de fips204 é proibida no workspace; consuma exclusivamente via arkhe-pqc-core." },
+]
 
 [sources]
 unknown-registry = "deny"
