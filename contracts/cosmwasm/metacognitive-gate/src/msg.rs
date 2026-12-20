@@ -4,6 +4,24 @@ use cosmwasm_std::Binary;
 /// Escala canônica de ponto fixo (1e6) em paridade com `MetacognitiveGate.sol`.
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
 
+/// Janela canônica de timelock de 48 horas (172.800 segundos) em paridade com
+/// `AegisPolicyRegistry.sol::EMERGENCY_REVOKE_TIMELOCK`.
+pub const EMERGENCY_REVOKE_TIMELOCK_SECS: u64 = 48 * 60 * 60;
+
+/// Envelope canônico de revogação emergencial de skill emitido por
+/// `AegisPolicyRegistry.sol::emergencyRevokeSkill` no domínio EVM.
+#[cw_serde]
+pub struct SkillRevocationEvent {
+    /// Identificador canônico da skill revogada (`bytes32` em hex ou identificador de escopo).
+    pub skill_id: String,
+    /// Timestamp Unix (em segundos) em que `emergencyRevokeSkill` foi registrado na EVM.
+    pub revoked_at: u64,
+    /// Timestamp Unix (em segundos) de efetivação do timelock (`revoked_at + 48h`).
+    pub timelock_until: u64,
+    /// Hash da transação EVM (`0x` + 64 hex) que agendou a revogação emergencial.
+    pub evm_tx_hash: String,
+}
+
 /// Política imutável de limiares em ponto fixo (escala 1e6) do gate (MG-6).
 #[cw_serde]
 pub struct GatePolicyMsg {
@@ -156,6 +174,13 @@ pub enum ExecuteMsg {
     },
     /// Revoga unilateralmente um mandato de governança por qualquer uma das duas DAOs.
     RevokeMandate { proposal_id: String },
+    /// Sincroniza uma revogação emergencial de skill originada em
+    /// `AegisPolicyRegistry.sol::emergencyRevokeSkill` (timelock de 48h), exigindo
+    /// quórum M-de-N de assinaturas Ed25519 dos validadores autorizados.
+    SyncEmergencySkillRevocation {
+        event: SkillRevocationEvent,
+        signatures: Vec<ValidatorSignature>,
+    },
     /// Avalia uma proposta aplicando MG-1..MG-7 em ponto fixo e mandato conjunto DAODAO + Agents DAO.
     EvaluateAndPromote { proposal: GateProposalMsg },
 }
@@ -179,6 +204,8 @@ pub enum QueryMsg {
     GetGateLedgerEntry { sequence: u64 },
     #[returns(MandateResponse)]
     GetMandate { proposal_id: String },
+    #[returns(RevokedSkillResponse)]
+    GetRevokedSkill { skill_id: String },
 }
 
 /// Entrada append-only espelhando um snapshot validado do hub EVM.
@@ -250,4 +277,11 @@ pub struct GateLedgerEntryResponse {
 #[cw_serde]
 pub struct MandateResponse {
     pub mandate: Option<GovernanceMandateMsg>,
+}
+
+#[cw_serde]
+pub struct RevokedSkillResponse {
+    pub revocation: Option<SkillRevocationEvent>,
+    pub is_revoked: bool,
+    pub pending_reconciliation: bool,
 }
