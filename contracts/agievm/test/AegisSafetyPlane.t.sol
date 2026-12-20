@@ -9,6 +9,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {ISeamS6} from "../src/ISeamS6.sol";
+import {ISeamS7} from "../src/ISeamS7.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -623,9 +624,18 @@ contract AegisSafetyPlaneTest is Test {
 
         // 2. Com AuthorityToken L9 válido registrado: aprova e ancora digest S7 no recibo.
         uint64 expiresAt = uint64(vm.getBlockTimestamp() + 1 hours);
+        bytes32 preregHash = keccak256("prereg-refutation-stage3-l9-001");
         vm.prank(guardian);
         bytes32 authorityDigest = deployedS7.registerAuthorityToken(
-            proposalHash, modelId, msgHash1, signerKey, keccak256("commit-cert-l9-001"), expiresAt
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash1,
+                signerKey: signerKey,
+                tokenDigest: keccak256("commit-cert-l9-001"),
+                expiresAt: expiresAt,
+                preregRefutationHash: preregHash
+            })
         );
 
         ActionGate.GateResult memory resOk = deployedGate.executeAction(
@@ -652,7 +662,15 @@ contract AegisSafetyPlaneTest is Test {
 
         vm.startPrank(guardian);
         deployedS7.registerAuthorityToken(
-            proposalHash, modelId, msgHash2, signerKey, keccak256("commit-cert-l9-002"), expiresAt
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash2,
+                signerKey: signerKey,
+                tokenDigest: keccak256("commit-cert-l9-002"),
+                expiresAt: expiresAt,
+                preregRefutationHash: preregHash
+            })
         );
         deployedS7.revokeAuthorityToken(proposalHash, modelId, msgHash2, signerKey);
         vm.stopPrank();
@@ -680,7 +698,15 @@ contract AegisSafetyPlaneTest is Test {
 
         vm.prank(guardian);
         deployedS7.registerAuthorityToken(
-            proposalHash, modelId, msgHash3, signerKey, keccak256("commit-cert-l9-003"), expiresAt
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash3,
+                signerKey: signerKey,
+                tokenDigest: keccak256("commit-cert-l9-003"),
+                expiresAt: expiresAt,
+                preregRefutationHash: preregHash
+            })
         );
         vm.warp(uint256(expiresAt) + 1);
 
@@ -738,14 +764,18 @@ contract AegisSafetyPlaneTest is Test {
 
         vm.expectCall(address(stage3Model), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
+        bytes32 preregHash2 = keccak256("prereg-refutation-stage3-l9-002");
         vm.prank(guardian);
         seamS7.registerAuthority(
-            proposalHash,
-            modelId,
-            messageHash1,
-            signerKey,
-            keccak256("authority-token-l9-001"),
-            uint64(block.timestamp + 3600)
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: messageHash1,
+                signerKey: signerKey,
+                tokenDigest: keccak256("authority-token-l9-001"),
+                expiresAt: uint64(block.timestamp + 3600),
+                preregRefutationHash: preregHash2
+            })
         );
 
         // Pausa global L10 bloqueia mesmo com autoridade válida registrada.
@@ -790,7 +820,17 @@ contract AegisSafetyPlaneTest is Test {
         bytes memory sig2 = abi.encodePacked(r2, s2, v2);
 
         vm.startPrank(guardian);
-        seamS7.registerAuthority(proposalHash, modelId, messageHash2, signerKey, keccak256("authority-token-l9-002"), 0);
+        seamS7.registerAuthority(
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: messageHash2,
+                signerKey: signerKey,
+                tokenDigest: keccak256("authority-token-l9-002"),
+                expiresAt: 0,
+                preregRefutationHash: preregHash2
+            })
+        );
         seamS7.revokeAuthority(proposalHash, modelId, messageHash2, signerKey, ReasonCodes.REJECTED_SEAM_S7_FAILED);
         vm.stopPrank();
 

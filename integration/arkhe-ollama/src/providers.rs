@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -372,8 +373,12 @@ impl RemoteProviderConfig {
         let parsed = Url::parse(&self.base_url).map_err(|_| {
             ModelProviderError::InvalidRequest("base_url inválida para provedor remoto".into())
         })?;
+        let Some(host_raw) = parsed.host_str() else {
+            return Err(ModelProviderError::InvalidRequest(
+                "base_url deve ser HTTP(S) sem credenciais embutidas, query ou fragmento".into(),
+            ));
+        };
         if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host_str().is_none()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
             || !parsed.username().is_empty()
@@ -381,6 +386,19 @@ impl RemoteProviderConfig {
         {
             return Err(ModelProviderError::InvalidRequest(
                 "base_url deve ser HTTP(S) sem credenciais embutidas, query ou fragmento".into(),
+            ));
+        }
+        let host = unbracket_host(host_raw);
+        if host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
+            return Err(ModelProviderError::InvalidRequest(
+                "base_url não pode apontar para endereços link-local, metadata ou indefinidos"
+                    .into(),
+            ));
+        }
+        if parsed.scheme() != "https" && !is_explicit_loopback_host(host) {
+            return Err(ModelProviderError::InvalidRequest(
+                "base_url deve usar HTTPS fora de loopback explícito (127.0.0.1, ::1, localhost)"
+                    .into(),
             ));
         }
         if self.model_id.trim().is_empty()
@@ -430,6 +448,38 @@ impl RemoteProviderConfig {
         let base = self.base_url.trim_end_matches('/');
         let path = suffix.trim_start_matches('/');
         format!("{base}/{path}")
+    }
+}
+
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified()
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+        }
+    }
+}
+
+fn is_explicit_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4 == Ipv4Addr::LOCALHOST,
+        Ok(IpAddr::V6(v6)) => v6 == Ipv6Addr::LOCALHOST,
+        Err(_) => false,
     }
 }
 

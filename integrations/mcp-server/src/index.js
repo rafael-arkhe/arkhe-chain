@@ -1,28 +1,343 @@
 import http from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  ContainmentMediationError,
+  DEFAULT_CONTAINMENT_ENDPOINT,
+  HEADER_FENCING_EPOCH,
+  MCP_AUTHORITY_MODE,
+  MCP_MEDIATION_POLICY,
+  RUNTIME_SCOPE_WORK_SUBMIT,
+  assertContainmentDecision,
+  signDelegatedRuntimeToken,
+  validateMediationRequest,
+} from "./containment-contract.js";
 
-// Operational health/metrics only: this scaffold exposes no MCP authorization tools.
-export function createHealthServer() {
-  let requests = 0;
-  return http.createServer((req, res) => {
-    requests++;
-    if (req.method !== "GET") {
-      res.writeHead(405, { "content-type": "application/json", allow: "GET" });
-      res.end(JSON.stringify({ error: "method_not_allowed" }));
-    } else if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "arkhe-agi-mcp", authority: "none" }));
-    } else if (req.url === "/metrics") {
-      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
-      res.end("# HELP arkhe_mcp_http_requests_total Health scaffold HTTP requests.\n# TYPE arkhe_mcp_http_requests_total counter\narkhe_mcp_http_requests_total " + requests + "\n");
-    } else {
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "not_found" }));
-    }
+const MAX_BODY_BYTES = 256 * 1024;
+
+/**
+ * Cliente canônico autenticado (HMAC-SHA256 delegado `v1.*`) que encaminha
+ * chamadas mutáveis do servidor MCP para o `ContainmentGate` no `arkhe-runtime`.
+ */
+export function createRuntimeContainmentClient({
+  runtimeUrl,
+  delegationKey,
+  issuer = "arkhe-agi-mcp",
+  endpoint = DEFAULT_CONTAINMENT_ENDPOINT,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const normalizedUrl = String(runtimeUrl ?? "").trim().replace(/\/+$/, "");
+  if (!normalizedUrl) {
+    throw new ContainmentMediationError(
+      "CONTAINMENT_GATE_UNCONFIGURED",
+      "FAIL_CLOSED: ARKHE_RUNTIME_URL obrigatório para conectar o servidor MCP ao ContainmentGate",
+      503,
+    );
+  }
+  const keyStr = Buffer.isBuffer(delegationKey)
+    ? delegationKey.toString("utf8")
+    : String(delegationKey ?? "");
+  if (!keyStr.trim()) {
+    throw new ContainmentMediationError(
+      "CONTAINMENT_CREDENTIAL_MISSING",
+      "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY obrigatória para autenticação delegada no ContainmentGate",
+      503,
+    );
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new ContainmentMediationError(
+      "CONTAINMENT_GATE_UNAVAILABLE",
+      "FAIL_CLOSED: implementação HTTP fetch indisponível para mediação do ContainmentGate",
+      503,
+    );
+  }
+
+  return {
+    runtimeUrl: normalizedUrl,
+    endpoint,
+    async authorize(mediatedRequest) {
+      const token = signDelegatedRuntimeToken(
+        {
+          tenantId: mediatedRequest.tenantId,
+          iss: issuer,
+          scope: RUNTIME_SCOPE_WORK_SUBMIT,
+        },
+        delegationKey,
+      );
+      const body = {
+        prompt: mediatedRequest.prompt,
+        capability: mediatedRequest.capability,
+      };
+      if (mediatedRequest.trustAnchor) {
+        body.trust_anchor = mediatedRequest.trustAnchor;
+      }
+
+      let response;
+      try {
+        response = await fetchImpl(`${normalizedUrl}${endpoint}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+            [HEADER_FENCING_EPOCH]: String(mediatedRequest.fencingEpoch),
+          },
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        throw new ContainmentMediationError(
+          "CONTAINMENT_GATE_UNAVAILABLE",
+          `FAIL_CLOSED: falha ao contatar ContainmentGate (${err?.message ?? err})`,
+          503,
+        );
+      }
+
+      let parsed = null;
+      try {
+        parsed = await response.json();
+      } catch {
+        parsed = null;
+      }
+
+      if (!response.ok) {
+        const status = response.status === 401 || response.status === 403 ? 403 : 503;
+        const reason =
+          parsed?.error ?? parsed?.message ?? parsed?.reason ?? `HTTP ${response.status}`;
+        throw new ContainmentMediationError(
+          status === 403 ? "CONTAINMENT_GATE_DENIED" : "CONTAINMENT_GATE_UNAVAILABLE",
+          `FAIL_CLOSED: ContainmentGate rejeitou a chamada (${reason})`,
+          status,
+        );
+      }
+
+      return assertContainmentDecision(parsed);
+    },
+  };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        rejectBody(
+          new ContainmentMediationError(
+            "PAYLOAD_TOO_LARGE",
+            "FAIL_CLOSED: payload MCP excede o limite máximo permitido",
+            413,
+          ),
+        );
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        rejectBody(
+          new ContainmentMediationError(
+            "INVALID_MCP_REQUEST",
+            "FAIL_CLOSED: corpo JSON obrigatório em POST /mcp",
+            400,
+          ),
+        );
+        return;
+      }
+      try {
+        resolveBody(JSON.parse(raw));
+      } catch {
+        rejectBody(
+          new ContainmentMediationError(
+            "INVALID_MCP_REQUEST",
+            "FAIL_CLOSED: JSON malformado em POST /mcp",
+            400,
+          ),
+        );
+      }
+    });
+    req.on("error", (err) => {
+      rejectBody(
+        new ContainmentMediationError(
+          "INVALID_MCP_REQUEST",
+          `FAIL_CLOSED: erro ao ler requisição MCP (${err.message})`,
+          400,
+        ),
+      );
+    });
   });
 }
+
+function resolveContainmentClient(options = {}) {
+  if (options.containmentClient) {
+    return options.containmentClient;
+  }
+  const runtimeUrl = options.runtimeUrl ?? process.env.ARKHE_RUNTIME_URL;
+  const delegationKey = options.delegationKey ?? process.env.ARKHE_RUNTIME_DELEGATION_KEY;
+  if (runtimeUrl && delegationKey) {
+    return createRuntimeContainmentClient({
+      runtimeUrl,
+      delegationKey,
+      issuer: options.issuer ?? process.env.ARKHE_MCP_ISSUER ?? "arkhe-agi-mcp",
+      endpoint: options.endpoint ?? DEFAULT_CONTAINMENT_ENDPOINT,
+      fetchImpl: options.fetchImpl ?? globalThis.fetch,
+    });
+  }
+  return null;
+}
+
+/**
+ * Cria o servidor HTTP MCP com mediação obrigatória fail-closed pelo `ContainmentGate`.
+ */
+export function createMcpServer(options = {}) {
+  const containmentClient = resolveContainmentClient(options);
+  let requests = 0;
+  let containmentAllowed = 0;
+  let containmentDenied = 0;
+
+  return http.createServer(async (req, res) => {
+    requests++;
+
+    if (req.url === "/health") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "content-type": "application/json", allow: "GET" });
+        res.end(JSON.stringify({ error: "method_not_allowed" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: "arkhe-agi-mcp",
+          authority: MCP_AUTHORITY_MODE,
+          mediation: MCP_MEDIATION_POLICY,
+          containment_gate_configured: Boolean(containmentClient),
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/metrics") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { "content-type": "application/json", allow: "GET" });
+        res.end(JSON.stringify({ error: "method_not_allowed" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      res.end(
+        [
+          "# HELP arkhe_mcp_http_requests_total Total de requisições HTTP no servidor MCP.",
+          "# TYPE arkhe_mcp_http_requests_total counter",
+          `arkhe_mcp_http_requests_total ${requests}`,
+          "# HELP arkhe_mcp_containment_allowed_total Total de chamadas MCP admitidas pelo ContainmentGate.",
+          "# TYPE arkhe_mcp_containment_allowed_total counter",
+          `arkhe_mcp_containment_allowed_total ${containmentAllowed}`,
+          "# HELP arkhe_mcp_containment_denied_total Total de chamadas MCP rejeitadas em modo fail-closed.",
+          "# TYPE arkhe_mcp_containment_denied_total counter",
+          `arkhe_mcp_containment_denied_total ${containmentDenied}`,
+          "",
+        ].join("\n"),
+      );
+      return;
+    }
+
+    if (req.url === "/mcp") {
+      if (req.method !== "POST") {
+        res.writeHead(405, { "content-type": "application/json", allow: "POST" });
+        res.end(JSON.stringify({ error: "method_not_allowed", authority: MCP_AUTHORITY_MODE }));
+        return;
+      }
+
+      try {
+        const payload = await readJsonBody(req);
+        if (payload?.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: payload.id ?? null,
+              result: {
+                authority: MCP_AUTHORITY_MODE,
+                mediation: MCP_MEDIATION_POLICY,
+                tools: [
+                  {
+                    name: "arkhe_submit_work",
+                    description:
+                      "Submete intenção mutável ao arkhe-runtime obrigatoriamente mediada pelo ContainmentGate.",
+                    mediation: MCP_AUTHORITY_MODE,
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+
+        const mediatedRequest = validateMediationRequest(payload, req.headers);
+        if (!containmentClient || typeof containmentClient.authorize !== "function") {
+          throw new ContainmentMediationError(
+            "UNMEDIATED_CALL_REJECTED",
+            "FAIL_CLOSED: ContainmentGate não configurado; chamada MCP não mediada rejeitada",
+            503,
+          );
+        }
+
+        const rawDecision = await containmentClient.authorize(mediatedRequest);
+        const decision = assertContainmentDecision(rawDecision);
+        containmentAllowed++;
+
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: payload.id ?? null,
+            result: {
+              ok: true,
+              authority: MCP_AUTHORITY_MODE,
+              mediated: true,
+              decision,
+            },
+          }),
+        );
+      } catch (err) {
+        containmentDenied++;
+        const status = err instanceof ContainmentMediationError ? err.status : 503;
+        const code = err instanceof ContainmentMediationError ? err.code : "CONTAINMENT_GATE_ERROR";
+        const message =
+          err instanceof Error
+            ? err.message
+            : "FAIL_CLOSED: erro interno na mediação do ContainmentGate";
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code,
+              message,
+              authority: MCP_AUTHORITY_MODE,
+            },
+          }),
+        );
+      }
+      return;
+    }
+
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  });
+}
+
+// Alias preservado para compatibilidade com importadores existentes (já sem `authority: "none"`).
+export function createHealthServer(options = {}) {
+  return createMcpServer(options);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.MCP_PORT || 8787);
-  createHealthServer().listen(port, "0.0.0.0", () => console.log(`arkhe-agi-mcp health scaffold listening on ${port}`));
+  createMcpServer().listen(port, "0.0.0.0", () =>
+    console.log(
+      `arkhe-agi-mcp (authority=${MCP_AUTHORITY_MODE}, mediation=${MCP_MEDIATION_POLICY}) listening on ${port}`,
+    ),
+  );
 }
+

@@ -1,11 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+
+function readFromUiTarball(memberPath) {
+  return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
+}
+
+function findUiTarballEntry(pattern) {
+  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' }).split('\n');
+  const match = entries.find((entry) => pattern.test(entry));
+  assert.ok(match, `vendored @arkhe/ui tarball missing entry matching ${pattern}`);
+  return match;
+}
 
 /**
  * Mirrors resolveMenuFocusIndex from components/menu-button.tsx so we can test
@@ -54,15 +67,17 @@ test('MenuButton implements WAI-ARIA menu roles, roving tabIndex, and Escape foc
 });
 
 test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-enterprise /recibos', () => {
-  const dsUi = readFileSync(join(repoRoot, 'packages/design-system/src/ui.tsx'), 'utf8');
-  assert.match(dsUi, /export function PublicMain\b/, 'design-system ui.tsx must export PublicMain');
-  assert.ok(dsUi.includes('<main id="conteudo"'), 'PublicMain must render <main id="conteudo">');
+  const primitivesChunk = findUiTarballEntry(/^package\/dist\/primitives-[^/]+\.js$/);
+  const uiPrimitives = readFromUiTarball(primitivesChunk);
+  assert.match(uiPrimitives, /id:\s*"conteudo"/, 'vendored @arkhe/ui PublicMain must render id="conteudo"');
+  assert.match(uiPrimitives, /"main",\s*\{[\s\S]*?id:\s*"conteudo"/, 'vendored @arkhe/ui PublicMain must render <main id="conteudo">');
 
   const intraUi = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
-  assert.ok(intraUi.includes('PublicMain'), 'intra ui.tsx must re-export PublicMain');
+  assert.ok(intraUi.includes("from '@arkhe/ui'"), 'intra ui.tsx must consume @arkhe/ui');
 
   const publicPix = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.match(publicPix, /<PublicMain>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/PublicMain>/);
+  assert.match(publicPix, /<main id="conteudo"[^>]*>[\s\S]*<PageTitle[\s\S]*<PixVerifier\s*\/>[\s\S]*<\/main>/);
+  assert.equal((publicPix.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
 
   const enterpriseRecibos = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/recibos/page.tsx'), 'utf8');
   assert.equal(enterpriseRecibos.includes('<main'), false, 'enterprise /recibos must not render its own <main>');
@@ -74,25 +89,31 @@ test('PublicMain landmark wraps /verificar/pix without nesting <main> on arkhe-e
 });
 
 test('AppLauncher implements WAI-ARIA keyboard navigation and Escape focus restoration', () => {
-  const appLauncher = readFileSync(join(repoRoot, 'packages/design-system/src/app-launcher.tsx'), 'utf8');
-  assert.ok(appLauncher.includes('aria-haspopup="menu"'), 'AppLauncher trigger must set aria-haspopup="menu"');
-  assert.ok(appLauncher.includes('aria-expanded={open}'), 'AppLauncher trigger must expose aria-expanded');
-  assert.ok(appLauncher.includes('aria-controls={open ? menuId : undefined}'), 'AppLauncher trigger must expose aria-controls');
-  assert.ok(appLauncher.includes('role="menu"'), 'AppLauncher container must set role="menu"');
-  assert.ok(appLauncher.includes('tabIndex={index === activeIndex ? 0 : -1}'), 'AppLauncher items must use roving tabIndex');
-  assert.ok(appLauncher.includes("event.key === 'Escape'"), 'AppLauncher must handle Escape');
-  assert.ok(appLauncher.includes('triggerRef.current?.focus()'), 'AppLauncher must restore focus to the trigger button');
+  const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
+  const appLauncher = readFromUiTarball(shellChunk);
+  assert.ok(appLauncher.includes('"aria-haspopup": "menu"'), 'AppLauncher trigger must set aria-haspopup="menu"');
+  assert.match(appLauncher, /"aria-expanded":/, 'AppLauncher trigger must expose aria-expanded');
+  assert.match(appLauncher, /"aria-controls":/, 'AppLauncher trigger must expose aria-controls');
+  assert.ok(appLauncher.includes('role: "menu"'), 'AppLauncher container must set role="menu"');
+  assert.match(appLauncher, /role:\s*"presentation"/, 'AppLauncher heading must set role="presentation"');
+  assert.match(appLauncher, /role:\s*"group",\s*"aria-labelledby":/, 'AppLauncher items must be grouped with role="group"');
+  assert.match(appLauncher, /tabIndex:\s*\w+\s*===\s*\w+\s*\?\s*0\s*:\s*-1/, 'AppLauncher items must use roving tabIndex');
+  assert.ok(appLauncher.includes('"Escape"'), 'AppLauncher must handle Escape');
+  assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus to the trigger button');
 });
 
 test('Shared accessibility tokens and stylesheets remove duplicate border overrides and focus suppression', () => {
-  const dsTokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  assert.ok(dsTokensCss.includes('--arkhe-input-border: #64748b;'));
-  assert.ok(dsTokensCss.includes('--arkhe-focus-ring: #7c3aed;'));
-  assert.ok(dsTokensCss.includes('--arkhe-focus-halo: #ffffff;'));
+  const canonicalTokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const uiTokensCss = readFromUiTarball('package/dist/tokens.css');
+  const combinedTokensCss = `${canonicalTokensCss}\n${uiTokensCss}`;
+  assert.ok(combinedTokensCss.includes('--arkhe-input-border: var(--border-control);'));
+  assert.ok(combinedTokensCss.includes('--arkhe-focus-ring: var(--focus-ring);'));
+  assert.ok(combinedTokensCss.includes('--arkhe-focus-halo: var(--panel);'));
+  assert.ok(combinedTokensCss.includes('--arkhe-accent-tint: var(--accent-tint-bg);'));
 
-  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
-  const enterpriseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/enterprise.css'), 'utf8');
-  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  const baseCss = readFromUiTarball('package/dist/styles/base.css');
+  const enterpriseCss = readFromUiTarball('package/dist/styles/enterprise.css');
+  const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
 
   assert.equal(baseCss.includes('--color-border:'), false, 'base.css must not duplicate --color-border override');
   assert.equal(baseCss.includes('--color-border-strong:'), false, 'base.css must not duplicate --color-border-strong override');

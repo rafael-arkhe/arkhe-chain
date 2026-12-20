@@ -657,10 +657,10 @@ def main():
                 "to": "world",
                 "carries": "effect",
                 "releases_effect": True,
-                "status": "unwired",
+                "status": "mediated",
             }
         ],
-        "only an unwired barrier may release an effect",
+        "only the mediated barrier -> world edge may release an effect",
     )
     for edge in edges:
         check(

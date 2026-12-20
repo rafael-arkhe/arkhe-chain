@@ -23,6 +23,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
     bytes32 private constant HW_PROFILE_SGX_H100 = keccak256("ARKHE_HW_TEE_SGX_H100_V1");
     bytes32 private constant HW_PROFILE_UNTRUSTED = keccak256("ARKHE_HW_UNTRUSTED_HOST_V1");
     bytes32 private constant OTHER_MODEL_ID = keccak256("arkhe-model-rogue-v99");
+    bytes32 private constant PREREG_REFUTATION_HASH = keccak256("ARKHE_PREREG_REFUTATION_PROTOCOL_L8_V1");
     uint64 private constant MAX_LATENCY_MS = 250;
 
     DeployLocal private deployLocal;
@@ -98,7 +99,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
 
         vm.prank(governance);
         authorityDigest = seamS7.registerAuthorityTokenWithEnvelope(
-            proposalHash, modelId, msgHash, signerKey, commitCertDigest, expiresAt, env
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash,
+                signerKey: signerKey,
+                tokenDigest: commitCertDigest,
+                expiresAt: expiresAt,
+                preregRefutationHash: PREREG_REFUTATION_HASH
+            }),
+            env
         );
     }
 
@@ -420,7 +430,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         vm.prank(governance);
         vm.expectRevert(ISeamS7OperationalEnvelope.InvalidOperationalEnvelope.selector);
         seamS7.registerAuthorityTokenWithEnvelope(
-            proposalHash, modelId, msgHash, signerKey, keccak256("cert-invalid-1"), expiresAt, zeroLatencyEnv
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash,
+                signerKey: signerKey,
+                tokenDigest: keccak256("cert-invalid-1"),
+                expiresAt: expiresAt,
+                preregRefutationHash: PREREG_REFUTATION_HASH
+            }),
+            zeroLatencyEnv
         );
 
         // 2. hardwareProfileHash == bytes32(0) deve reverter com InvalidOperationalEnvelope.
@@ -430,7 +449,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         vm.prank(governance);
         vm.expectRevert(ISeamS7OperationalEnvelope.InvalidOperationalEnvelope.selector);
         seamS7.registerAuthorityTokenWithEnvelope(
-            proposalHash, modelId, msgHash, signerKey, keccak256("cert-invalid-2"), expiresAt, zeroHwEnv
+            ISeamS7.AuthorityGrant({
+                proposalHash: proposalHash,
+                modelId: modelId,
+                messageHash: msgHash,
+                signerKey: signerKey,
+                tokenDigest: keccak256("cert-invalid-2"),
+                expiresAt: expiresAt,
+                preregRefutationHash: PREREG_REFUTATION_HASH
+            }),
+            zeroHwEnv
         );
 
         // 3. Chamador nao autorizado nao pode invocar enforceSeamS7WithEnvelope.

@@ -80,13 +80,13 @@ O binário mínimo `genomic_eval_bridge` (em `cognition/arkhe-cognition-sdk/src/
 - **Versão de schema da bridge:** `"genomic-eval-bridge/v0.1.0"` (`GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION`).
 - **Teto de entrada (`stdin`):** `1_048_576` bytes (`GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES`, 1 MiB) — qualquer payload maior falha fechado sem alocar memória arbitrária.
 - **Regras *fail-closed* de entrada:**
-  - Rejeita `stdin` vazio, JSON malformado, campos desconhecidos (`#[serde(deny_unknown_fields)]`), `schema_version` incompatível, floats brutos em qualquer campo numérico, bytes não-ASCII em sequências, `review_policy_digest_hex` inválido e argumentos CLI inesperados.
+  - Rejeita `stdin` vazio, JSON malformado, campos desconhecidos (`#[serde(deny_unknown_fields)]`), `schema_version` incompatível, floats brutos em qualquer campo numérico, bytes não-ASCII em sequências, overrides de `policy` via `stdin` (`UntrustedPolicyOverride`) e argumentos CLI inesperados.
   - Aceita `sequence` e `reference_sequence` como string ASCII (ergonomia direta com Python) ou vetor de bytes ASCII.
   - Aceita votos externos explícitos via `screen_judge` (família padrão `"screen_judge"`), `guards4` (família padrão `"guards4"`) e/ou lista `adjudicator_votes`, todos deduplicados por família sob a regra `GEN-I2`.
-  - Quando `policy` é omitido, aplica `GenomicEvalPolicy::default()` (`automation_approved = false`).
+  - A bridge CLI aplica sempre `GenomicEvalPolicy::default()` (`automation_approved = false`) e deriva `review_policy_digest` exclusivamente de `GenomicEvalPolicy::digest()` (BLAKE3 canônico sobre todos os campos efetivos da política). Somente o host confiável fora do `stdin` pode fornecer uma política alternativa via `evaluate_genomic_bridge_json_with_policy`.
 - **Códigos de saída determinísticos (`exit_code`):**
   - `0` (`GENOMIC_EVAL_BRIDGE_EXIT_OK`): entrada válida avaliada; emite `ok: true`, `report` (`v0.3.3`, `NOT_FROZEN`, `RATTLE / AnTT NOT_RUN`) e `review_decision` (`AutoAccept`, `ReviewRequired` ou `AutoReject`).
-  - `2` (`GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT`): falha de protocolo/validação (`EmptyInput`, `InvalidJson`, `RawFloatRejected`, `IncompatibleSchemaVersion`, `InvalidPolicyDigest`, `NonAsciiSequence`, `UnexpectedCliArguments`); emite `ok: false`, `report: null`, `review_decision: null` e `error` estruturado.
+  - `2` (`GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT`): falha de protocolo/validação (`EmptyInput`, `InvalidJson`, `RawFloatRejected`, `IncompatibleSchemaVersion`, `InvalidPolicyDigest`, `UntrustedPolicyOverride`, `NonAsciiSequence`, `UnexpectedCliArguments`); emite `ok: false`, `report: null`, `review_decision: null` e `error` estruturado.
   - `3` (`GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE`): entrada excedeu `1 MiB` (`InputTooLarge`).
   - `4` (`GENOMIC_EVAL_BRIDGE_EXIT_IO_ERROR`): falha de leitura/escrita em `stdin`/`stdout` (`IoError`).
 

@@ -261,6 +261,55 @@ export function applyOptimisticTokenRevoke(
   };
 }
 
+/**
+ * @typedef {Object} CallerTokenCurlSnippetOptions
+ * @property {string} verifyUrl
+ * @property {string | null | undefined} [token]
+ * @property {boolean} [showToken]
+ * @property {string} seat
+ * @property {string} subject
+ */
+
+/**
+ * Constrói o comando cURL para `POST /v1/verify` com payload JSON serializado e
+ * escapamento seguro para shell POSIX.
+ * @param {CallerTokenCurlSnippetOptions} options
+ * @returns {string}
+ */
+export function buildCallerTokenCurlSnippet({
+  verifyUrl,
+  token,
+  showToken = false,
+  seat,
+  subject,
+}) {
+  const resolvedVerifyUrl =
+    typeof verifyUrl === 'string' && verifyUrl.trim()
+      ? verifyUrl.trim()
+      : 'https://intra.arkhe.local/v1/verify';
+  const hasToken = typeof token === 'string' && token.length > 0;
+  const bearerValue = hasToken
+    ? showToken
+      ? token
+      : '••••••••••••'
+    : '<token-emitido>';
+  const safeBearer = bearerValue.replace(/["\\$`]/g, '\\$&');
+  const normalizedSeat = typeof seat === 'string' ? seat : '';
+  const normalizedSubject =
+    typeof subject === 'string' && subject.length > 0 ? subject : 'agent-verifier-ci';
+  const payloadJson = JSON.stringify({
+    seat: normalizedSeat,
+    subject: normalizedSubject,
+  });
+  const shellSafePayload = payloadJson.replace(/'/g, "'\\''");
+  return (
+    `curl -X POST ${resolvedVerifyUrl} \\\n` +
+    `  -H "Authorization: Bearer ${safeBearer}" \\\n` +
+    `  -H "Content-Type: application/json" \\\n` +
+    `  -d '${shellSafePayload}'`
+  );
+}
+
 export function apiTokensConfig() {
   const rawUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim();
   return {

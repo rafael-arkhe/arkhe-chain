@@ -31,6 +31,7 @@ pub use ledger::{
     SqliteDurabilitySnapshot,
 };
 pub use verifier::{
-    AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
-    VerifiedHostTelemetry, VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
+    AttestationIdentity, AttestationRequest, CoiDeclaration, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry, VerifierError,
+    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };

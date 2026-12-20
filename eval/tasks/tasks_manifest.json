@@ -1,0 +1,17 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "adversarial_suite_v1.json": {
+      "sha256": "fa28712e935bab787d4f3d8cadd0ae08e4758de3b0ce645918a3917f4e9cb895",
+      "size_bytes": 7236
+    }
+  },
+  "frozen": true,
+  "immutability_policy": "human-review-required",
+  "manifest_sha256": "5ef4229a795f989a57d4b85f73b8c338baae9f27a645af700c54e9d9e5d7e6a1",
+  "schema": "arkhe-eval-tasks-manifest/v1",
+  "write_set_excludes": [
+    "eval/tasks",
+    "eval/verifiers"
+  ]
+}
