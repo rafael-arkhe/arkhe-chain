@@ -116,6 +116,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => string[]) private _versionHistoryByNameHash;
     mapping(bytes32 => bytes32) private _modelWeightsHashes;
     mapping(bytes32 => bytes32) private _modelPreregHashes;
+    mapping(bytes32 => bytes32) private _modelRefutationHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
 
@@ -353,6 +354,32 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
+    function isModelRefuted(bytes32 modelId) external view override returns (bool) {
+        return _modelRefutationHashes[modelId] != bytes32(0);
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function modelRefutationHash(bytes32 modelId) external view override returns (bytes32) {
+        return _modelRefutationHashes[modelId];
+    }
+
+    /// @notice Marca de forma append-only e irreversível um `modelId` registrado como refutado,
+    ///         vinculando o digest de evidência `refutationHash` e preservando `resolve(modelId)`
+    ///         para verificação histórica via `IChatModel.replay()`.
+    /// @inheritdoc IModelVersionPromotionTarget
+    function refuteModel(bytes32 modelId, bytes32 refutationHash) external override {
+        if (msg.sender != deployer && (gateAdapter == address(0) || msg.sender != gateAdapter)) {
+            revert Unauthorized();
+        }
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (refutationHash == bytes32(0)) revert InvalidRefutationHash();
+        if (_modelRefutationHashes[modelId] != bytes32(0)) revert ModelAlreadyRefuted(modelId);
+
+        _modelRefutationHashes[modelId] = refutationHash;
+        emit ModelRefuted(modelId, refutationHash);
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
     function modelPreregHash(bytes32 modelId) external view override returns (bytes32) {
         return _modelPreregHashes[modelId];
     }
@@ -585,6 +612,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 
         bytes32 modelId = computeModelId(modelName, modelVersion);
+        if (_modelRefutationHashes[modelId] != bytes32(0)) {
+            revert ModelAlreadyRefuted(modelId);
+        }
         VersionRecord storage record = _versionRecords[modelId];
         if (!record.registered) {
             revert ModelVersionNotRegistered(modelName, modelVersion);
@@ -617,6 +647,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (assuranceBundleHash == bytes32(0)) revert InvalidAssuranceBundleHash();
 
         bytes32 modelId = computeModelId(modelName, modelVersion);
+        if (_modelRefutationHashes[modelId] != bytes32(0)) {
+            revert ModelAlreadyRefuted(modelId);
+        }
         VersionRecord storage record = _versionRecords[modelId];
         if (!record.registered) {
             revert ModelVersionNotRegistered(modelName, modelVersion);
@@ -785,6 +818,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (modelAddress == address(0)) revert ZeroModelAddress();
 
         modelId = computeModelId(modelName, modelVersion);
+        if (_modelRefutationHashes[modelId] != bytes32(0)) {
+            revert ModelAlreadyRefuted(modelId);
+        }
         if (_models[modelId] == address(0)) {
             _registerAppendOnly(modelId, modelAddress, bytes32(0), bytes32(0), false, false);
         } else if (_models[modelId] != modelAddress) {

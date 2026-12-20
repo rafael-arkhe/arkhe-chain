@@ -122,7 +122,29 @@ def _sign_bundle(
     return bundle
 
 
+def _make_tcb_manifest(gate_id: str, *, tau_classification: str = "DERIVADO") -> dict:
+    return {
+        "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+        "gate_id": gate_id,
+        "source_hash": VALID_SHA256,
+        "binary_hash": VALID_ATTESTATION_DIGEST,
+        "proof_hash": VALID_SHA256,
+        "compiler_version": "rustc 1.100.1",
+        "trusted_keys": [
+            {
+                "key_id": "acme-kms-key-01",
+                "algorithm": "ed25519",
+                "public_key_sha256": VALID_SHA256,
+            }
+        ],
+        "tau_classification": tau_classification,
+    }
+
+
 def _make_m1_payload(**overrides) -> dict:
+    tau_cls = overrides.get("epistemic_label")
+    if tau_cls not in ev.TAU_CLASSIFICATIONS:
+        tau_cls = "DERIVADO"
     base = {
         "schema": ev.SCHEMA_M1,
         "authority": False,
@@ -150,12 +172,16 @@ def _make_m1_payload(**overrides) -> dict:
             "signed_at_utc": "2026-12-12T09:00:00Z",
             "signature_scheme": "cosign-oidc-bundle-v0.3",
         },
+        "trusted_base_manifest": _make_tcb_manifest(ev.GATE_ID_M1, tau_classification=tau_cls),
     }
     base.update(overrides)
     return base
 
 
 def _make_m4_payload(**overrides) -> dict:
+    tau_cls = overrides.get("epistemic_label")
+    if tau_cls not in ev.TAU_CLASSIFICATIONS:
+        tau_cls = "DERIVADO"
     base = {
         "schema": ev.SCHEMA_M4,
         "authority": False,
@@ -178,6 +204,7 @@ def _make_m4_payload(**overrides) -> dict:
             "signed_at_utc": "2026-12-12T10:00:00Z",
             "signature_scheme": "cosign-oidc-bundle-v0.3",
         },
+        "trusted_base_manifest": _make_tcb_manifest(ev.GATE_ID_M4, tau_classification=tau_cls),
     }
     base.update(overrides)
     return base
