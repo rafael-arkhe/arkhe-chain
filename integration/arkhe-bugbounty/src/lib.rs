@@ -158,29 +158,110 @@ pub trait HackenProofMcpClient: Send + Sync {
         operation_id: Digest32,
     ) -> Result<TriageResponse, HackenProofError>;
 }
-#[async_trait]
-pub trait LlmAnalyzer: Send + Sync {
-    /// Review workflow may retain an explicit negative opinion for human examination.
-    /// Legacy adapters only return their supported candidate; unknown signals still escalate.
-    async fn analyze_for_review(
-        &self,
-        report: &ReportDetails,
-        params: TriageParams,
-    ) -> Result<(WorkerExecutionRecord, bool), String> {
-        self.analyze(report, params)
-            .await
-            .map(|record| (record, true))
+pub use arkhe_cognition_sdk::{
+    ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, WeightPin,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriageModelPayload {
+    pub report: ReportDetails,
+    pub params: TriageParams,
+    pub for_review: bool,
+}
+
+/// Constrói um [`ModelRequest`] canônico para triagem de relatório via [`ModelProvider`].
+pub fn triage_model_request(
+    report: &ReportDetails,
+    params: TriageParams,
+    for_review: bool,
+) -> Result<ModelRequest, String> {
+    let payload = TriageModelPayload {
+        report: report.clone(),
+        params,
+        for_review,
+    };
+    let payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    Ok(ModelRequest {
+        request_digest: report.digest(),
+        prompt: format!(
+            "triage:{}:{}",
+            report.report_id,
+            format!("{:?}", params.severity).to_ascii_lowercase()
+        ),
+        system_prompt: None,
+        payload_json: Some(payload_json),
+        max_output_tokens: None,
+    })
+}
+
+/// Extrai o payload tipado de triagem de um [`ModelRequest`].
+pub fn parse_triage_model_request(
+    request: &ModelRequest,
+) -> Result<TriageModelPayload, ModelProviderError> {
+    let raw = request.payload_json.as_deref().ok_or_else(|| {
+        ModelProviderError::InvalidRequest("missing triage payload_json in ModelRequest".into())
+    })?;
+    serde_json::from_str(raw).map_err(|e| {
+        ModelProviderError::InvalidRequest(format!("invalid triage payload_json: {e}"))
+    })
+}
+
+/// Constrói um [`ModelProposal`] a partir de um `WorkerExecutionRecord` de triagem.
+#[allow(clippy::too_many_arguments)]
+pub fn triage_proposal_from_record(
+    model_family: &str,
+    model_id: &str,
+    weight_pin: WeightPin,
+    params: TriageParams,
+    classification: Option<arkhe_core::worker::ClassificationBinding>,
+    supports_proposal: bool,
+    record: WorkerExecutionRecord,
+) -> ModelProposal {
+    let unattested_remote_inference = weight_pin.unattested_remote_inference();
+    let confidence_bps = record.confidence_bps;
+    ModelProposal {
+        model_family: model_family.to_string(),
+        model_id: model_id.to_string(),
+        weight_pin,
+        finish_reason: FinishReason::Stop,
+        comparable: ComparableProposal {
+            proposal_digest: params.digest_for(classification),
+            supports_proposal,
+            action_class: format!(
+                "triage:{}",
+                format!("{:?}", params.severity).to_ascii_lowercase()
+            ),
+        },
+        confidence_bps,
+        unattested_remote_inference,
+        output_payload: record.uncertainty_note.clone().unwrap_or_default(),
+        worker_record: Some(record),
     }
-    fn classification_evidence(&self) -> Option<arkhe_core::worker::ClassificationBinding> {
-        None
+}
+
+async fn run_provider_triage(
+    provider: &dyn ModelProvider,
+    report: &ReportDetails,
+    params: TriageParams,
+    for_review: bool,
+) -> Result<(WorkerExecutionRecord, bool), String> {
+    let request = triage_model_request(report, params, for_review)?;
+    let proposal = provider
+        .propose(&request)
+        .await
+        .map_err(|e| e.to_string())?;
+    if proposal.finish_reason != FinishReason::Stop {
+        return Err(format!(
+            "incomplete model generation: finish_reason={:?}",
+            proposal.finish_reason
+        ));
     }
-    /// Record must bind report.digest() as input and params.digest() as output.
-    /// Admission must validate provenance and successful execution independently.
-    async fn analyze(
-        &self,
-        report: &ReportDetails,
-        params: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String>;
+    let record = proposal.worker_record.ok_or_else(|| {
+        "model provider returned proposal without WorkerExecutionRecord".to_string()
+    })?;
+    Ok((record, proposal.comparable.supports_proposal))
 }
 #[async_trait]
 pub trait Kernel: EvidenceReader {
@@ -210,8 +291,13 @@ pub struct TriageExecutor<C, L, K, O, R: PolicyResolver> {
     pub requested_by: String,
     pub journal: Arc<dyn Journal>,
 }
-impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: PolicyResolver>
-    TriageExecutor<C, L, K, O, R>
+impl<
+        C: HackenProofMcpClient,
+        L: ModelProvider,
+        K: Kernel,
+        O: OperationalLog,
+        R: PolicyResolver,
+    > TriageExecutor<C, L, K, O, R>
 {
     async fn fail(&self, id: &str, op: Option<Digest32>, stage: &str, error: Error) -> Error {
         let error = if let Some(operation) = op.filter(|_| stage != "claim") {
@@ -339,7 +425,7 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
                 Error::ReviewRequired("case has no independently admissible analysis".into())
             })?
         } else {
-            match self.analyzer.analyze_for_review(&report, params).await {
+            match run_provider_triage(&self.analyzer, &report, params, true).await {
                 Ok((record, supports)) => {
                     signals.supports_proposal = supports;
                     record
@@ -461,7 +547,7 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
         id: &str,
         params: TriageParams,
         request_identity: RequestIdentity,
-        analyzer: &dyn LlmAnalyzer,
+        analyzer: &dyn ModelProvider,
         routed: Option<(
             &review::ReviewDecision,
             Option<&review::HumanReviewEvidence>,
@@ -533,8 +619,8 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
             kind: ContextKind::SourceReport,
             hash: report.digest(),
         });
-        let analysis = match analyzer.analyze(&report, params).await {
-            Ok(a) => a,
+        let analysis = match run_provider_triage(analyzer, &report, params, false).await {
+            Ok((a, _)) => a,
             Err(e) => {
                 return Err(self
                     .fail(id, Some(op), "analyze", Error::Admission(e))
