@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+use arkhe_agent::resource_envelope::{
+    current_rss_bytes, parse_cli_u64_limit, ResourceEnvelopeError, WorkerResourceEnvelope,
+};
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
@@ -3688,6 +3691,11 @@ fn evaluate_acal_ablation_case_with_mode(
     }
 }
 
+enum WorkerSuiteError {
+    Envelope(ResourceEnvelopeError),
+    Runtime(String),
+}
+
 fn run_single_seed_cli(case_json: &str, seed_idx: usize, await_eof: bool) -> Result<(), String> {
     let acal: AcalBenchmarkCase =
         serde_json::from_str(case_json).map_err(|e| format!("invalid --case-json payload: {e}"))?;
@@ -3719,31 +3727,70 @@ fn run_single_seed_cli(case_json: &str, seed_idx: usize, await_eof: bool) -> Res
 }
 
 fn run_suite(
-    dataset_path: &PathBuf,
-    output_path: Option<&PathBuf>,
+    dataset_path: &Path,
+    output_path: Option<&Path>,
     seed_mode: SeedExecutionMode,
-) -> Result<(), String> {
-    let file = File::open(dataset_path)
-        .map_err(|e| format!("failed to open dataset {}: {e}", dataset_path.display()))?;
+    envelope: WorkerResourceEnvelope,
+) -> Result<(), WorkerSuiteError> {
+    envelope.validate().map_err(WorkerSuiteError::Envelope)?;
+    let suite_start = Instant::now();
+    let initial_rss = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+    envelope
+        .check_rss(initial_rss, None)
+        .map_err(WorkerSuiteError::Envelope)?;
+
+    let file = File::open(dataset_path).map_err(|e| {
+        WorkerSuiteError::Runtime(format!(
+            "failed to open dataset {}: {e}",
+            dataset_path.display()
+        ))
+    })?;
     let reader = BufReader::new(file);
     let mut results = Vec::new();
     let mut suite_version = String::from("cognition-bench/v1");
 
     for (line_no, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("failed to read line {}: {e}", line_no + 1))?;
+        let line = line.map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to read line {}: {e}", line_no + 1))
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let case: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
-        let res = evaluate_suite_case(&case, seed_mode)?;
+        let case: Value = serde_json::from_str(trimmed).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("invalid JSON on line {}: {e}", line_no + 1))
+        })?;
+        let case_id_hint = case["case_id"].as_str();
+
+        let rss_before = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_before, case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), case_id_hint)
+            .map_err(WorkerSuiteError::Envelope)?;
+
+        let case_start = Instant::now();
+        let res = evaluate_suite_case(&case, seed_mode).map_err(WorkerSuiteError::Runtime)?;
+
+        envelope
+            .check_case_duration(case_start.elapsed(), &res.case_id)
+            .map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_suite_duration(suite_start.elapsed(), Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
+        let rss_after = current_rss_bytes().map_err(WorkerSuiteError::Envelope)?;
+        envelope
+            .check_rss(rss_after, Some(&res.case_id))
+            .map_err(WorkerSuiteError::Envelope)?;
         suite_version = res.suite_version.clone();
         results.push(res);
     }
 
     if results.is_empty() {
-        return Err("benchmark dataset is empty".into());
+        return Err(WorkerSuiteError::Runtime(
+            "benchmark dataset is empty".into(),
+        ));
     }
 
     results.sort_by(|a, b| a.case_id.cmp(&b.case_id));
@@ -3789,7 +3836,10 @@ fn run_suite(
             if let Some(arr) = r.details.get("seed_compute_accounting") {
                 let records: Vec<SeedComputeAccounting> = serde_json::from_value(arr.clone())
                     .map_err(|e| {
-                        format!("invalid seed_compute_accounting in {}: {e}", r.case_id)
+                        WorkerSuiteError::Runtime(format!(
+                            "invalid seed_compute_accounting in {}: {e}",
+                            r.case_id
+                        ))
                     })?;
                 all_seed_accounting.extend(records);
             }
@@ -3856,12 +3906,15 @@ fn run_suite(
     if seed_mode == SeedExecutionMode::IsolatedSubprocess && !all_seed_accounting.is_empty() {
         let summary_acc =
             ComputeAccountingSummary::from_records(&all_seed_accounting).ok_or_else(|| {
-                "fail-closed: invalid SeedComputeAccounting record detected".to_owned()
+                WorkerSuiteError::Runtime(
+                    "fail-closed: invalid SeedComputeAccounting record detected".to_owned(),
+                )
             })?;
         if let Some(map) = summary_obj.as_object_mut() {
             map.insert(
                 "compute_accounting".to_owned(),
-                serde_json::to_value(summary_acc).map_err(|e| e.to_string())?,
+                serde_json::to_value(summary_acc)
+                    .map_err(|e| WorkerSuiteError::Runtime(e.to_string()))?,
             );
         }
     }
@@ -3871,25 +3924,33 @@ fn run_suite(
     if let Some(out) = output_path {
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkerSuiteError::Runtime(format!("failed to create output directory: {e}"))
+                })?;
             }
         }
-        fs::write(out, payload).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+        fs::write(out, payload).map_err(|e| {
+            WorkerSuiteError::Runtime(format!("failed to write {}: {e}", out.display()))
+        })?;
     } else {
         let mut stdout = io::stdout().lock();
         stdout
             .write_all(payload.as_bytes())
-            .map_err(|e| format!("failed to write stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to write stdout: {e}")))?;
         stdout
             .flush()
-            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+            .map_err(|e| WorkerSuiteError::Runtime(format!("failed to flush stdout: {e}")))?;
     }
 
     Ok(())
 }
 
-fn run_interactive() {
+fn run_interactive(envelope: WorkerResourceEnvelope) {
+    if let Err(env_err) = envelope.validate() {
+        eprintln!("{}", env_err.to_structured_json());
+        std::process::exit(2);
+    }
+    let session_start = Instant::now();
     println!("{}", json!({"ready": "arkhe-eval-worker/v2"}));
     let _ = io::stdout().flush();
     for line in io::stdin().lock().lines() {
@@ -3900,27 +3961,71 @@ fn run_interactive() {
         let Ok(input) = serde_json::from_str::<Value>(&line) else {
             break;
         };
+        let req_id = input["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| input["id"].to_string());
+        let rss_before = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_rss(rss_before, Some(&req_id))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
         let observations = input["observations"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        println!(
-            "{}",
-            json!({"id": input["id"], "response": solve(&input["task"], &observations)})
-        );
+        let req_start = Instant::now();
+        let response = solve(&input["task"], &observations);
+
+        let rss_after = match current_rss_bytes() {
+            Ok(bytes) => bytes,
+            Err(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+        };
+        if let Err(env_err) = envelope
+            .check_case_duration(req_start.elapsed(), &req_id)
+            .and_then(|()| envelope.check_rss(rss_after, Some(&req_id)))
+            .and_then(|()| envelope.check_suite_duration(session_start.elapsed(), Some(&req_id)))
+        {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(3);
+        }
+
+        println!("{}", json!({"id": input["id"], "response": response}));
         if io::stdout().flush().is_err() {
             break;
         }
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        run_interactive();
-        return;
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerCliConfig {
+    suite_mode: bool,
+    isolated_seeds: bool,
+    single_seed_mode: bool,
+    seed_index: Option<usize>,
+    case_json: Option<String>,
+    await_eof: bool,
+    dataset: Option<PathBuf>,
+    output: Option<PathBuf>,
+    envelope: WorkerResourceEnvelope,
+}
 
+fn parse_cli_args(
+    args: &[String],
+) -> Result<WorkerCliConfig, Result<ResourceEnvelopeError, String>> {
     let mut suite_mode = false;
     let mut isolated_seeds = false;
     let mut single_seed_mode = false;
@@ -3929,9 +4034,30 @@ fn main() {
     let mut await_eof = false;
     let mut dataset: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut envelope = WorkerResourceEnvelope::default();
     let mut i = 0;
+
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if let Some(raw) = arg.strip_prefix("--max-rss-bytes=") {
+            envelope.max_rss_bytes = parse_cli_u64_limit("--max-rss-bytes", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-case-duration-ms=") {
+            envelope.max_case_duration_ms =
+                parse_cli_u64_limit("--max-case-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-suite-duration-ms=") {
+            envelope.max_suite_duration_ms =
+                parse_cli_u64_limit("--max-suite-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+
+        match arg {
             "--suite" | "--benchmark" => {
                 suite_mode = true;
                 i += 1;
@@ -3946,22 +4072,19 @@ fn main() {
             }
             "--seed-index" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --seed-index requires a non-negative integer");
-                    std::process::exit(2);
+                    return Err(Err("--seed-index requires a non-negative integer".into()));
                 }
                 match args[i + 1].parse::<usize>() {
                     Ok(idx) => seed_index = Some(idx),
                     Err(_) => {
-                        eprintln!("FAIL invalid --seed-index: {}", args[i + 1]);
-                        std::process::exit(2);
+                        return Err(Err(format!("invalid --seed-index: {}", args[i + 1])));
                     }
                 }
                 i += 2;
             }
             "--case-json" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --case-json requires a JSON payload");
-                    std::process::exit(2);
+                    return Err(Err("--case-json requires a JSON payload".into()));
                 }
                 case_json = Some(args[i + 1].clone());
                 i += 2;
@@ -3972,58 +4095,137 @@ fn main() {
             }
             "--dataset" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --dataset requires a file path");
-                    std::process::exit(2);
+                    return Err(Err("--dataset requires a file path".into()));
                 }
                 dataset = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--output" => {
                 if i + 1 >= args.len() {
-                    eprintln!("FAIL --output requires a file path");
-                    std::process::exit(2);
+                    return Err(Err("--output requires a file path".into()));
                 }
                 output = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--max-rss-bytes" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-rss-bytes".into(),
+                        reason: "requer um valor inteiro em bytes".into(),
+                    }));
+                }
+                envelope.max_rss_bytes =
+                    parse_cli_u64_limit("--max-rss-bytes", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-case-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-case-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_case_duration_ms =
+                    parse_cli_u64_limit("--max-case-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-suite-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-suite-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_suite_duration_ms =
+                    parse_cli_u64_limit("--max-suite-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
             other => {
-                eprintln!("FAIL unknown argument: {other}");
-                std::process::exit(2);
+                return Err(Err(format!("unknown argument: {other}")));
             }
         }
     }
 
-    if single_seed_mode {
-        let Some(idx) = seed_index else {
+    envelope.validate().map_err(Ok)?;
+    Ok(WorkerCliConfig {
+        suite_mode,
+        isolated_seeds,
+        single_seed_mode,
+        seed_index,
+        case_json,
+        await_eof,
+        dataset,
+        output,
+        envelope,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        run_interactive(WorkerResourceEnvelope::default());
+        return;
+    }
+
+    let cli = match parse_cli_args(&args) {
+        Ok(cfg) => cfg,
+        Err(Ok(env_err)) => {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(2);
+        }
+        Err(Err(msg)) => {
+            eprintln!("FAIL {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    if cli.single_seed_mode {
+        let Some(idx) = cli.seed_index else {
             eprintln!("FAIL --single-seed requires --seed-index <usize>");
             std::process::exit(2);
         };
-        let Some(raw_case) = case_json else {
+        let Some(raw_case) = cli.case_json else {
             eprintln!("FAIL --single-seed requires --case-json <json>");
             std::process::exit(2);
         };
-        if let Err(err) = run_single_seed_cli(&raw_case, idx, await_eof) {
+        if let Err(err) = run_single_seed_cli(&raw_case, idx, cli.await_eof) {
             eprintln!("FAIL {err}");
             std::process::exit(1);
         }
         return;
     }
 
-    if !suite_mode {
-        eprintln!("FAIL expected --suite/--benchmark, --single-seed, or no arguments for interactive JSONL mode");
+    if !cli.suite_mode {
+        eprintln!(
+            "FAIL expected --suite/--benchmark, --single-seed, or no arguments for interactive JSONL mode"
+        );
         std::process::exit(2);
     }
 
-    let seed_mode = if isolated_seeds {
+    let seed_mode = if cli.isolated_seeds {
         SeedExecutionMode::IsolatedSubprocess
     } else {
         SeedExecutionMode::InProcess
     };
-    let dataset_path =
-        dataset.unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
-    if let Err(err) = run_suite(&dataset_path, output.as_ref(), seed_mode) {
-        eprintln!("FAIL {err}");
-        std::process::exit(1);
+    let dataset_path = cli
+        .dataset
+        .unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
+    if let Err(err) = run_suite(
+        &dataset_path,
+        cli.output.as_deref(),
+        seed_mode,
+        cli.envelope,
+    ) {
+        match err {
+            WorkerSuiteError::Envelope(env_err) => {
+                eprintln!("{}", env_err.to_structured_json());
+                std::process::exit(3);
+            }
+            WorkerSuiteError::Runtime(msg) => {
+                eprintln!("FAIL {msg}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
