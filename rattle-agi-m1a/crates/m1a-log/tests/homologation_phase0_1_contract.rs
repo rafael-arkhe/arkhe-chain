@@ -887,3 +887,183 @@ fn p1_19_all_pre_freeze_artifacts_preserve_draft_suffix_and_never_declare_frozen
         );
     }
 }
+
+#[test]
+fn consolidated_invariants_sections_0_to_5_and_agi_i1_to_i8_contract() {
+    let invariants = read_text(&workspace_root().join("docs/INVARIANTS.md"));
+
+    // 1. Presença e ordem crescente das Seções 0 a 5
+    let required_sections = ["## 0. ", "## 1. ", "## 2. ", "## 3. ", "## 4. ", "## 5. "];
+    let mut prev_pos: Option<usize> = None;
+    for heading in required_sections {
+        let pos = invariants
+            .find(heading)
+            .unwrap_or_else(|| panic!("INVARIANTS.md deve conter a seção obrigatória '{heading}'"));
+        if let Some(prev) = prev_pos {
+            assert!(
+                pos > prev,
+                "seção '{heading}' em INVARIANTS.md está fora de ordem"
+            );
+        }
+        prev_pos = Some(pos);
+    }
+
+    // 2. Seção 0: Taxonomia de 5 estados e os 7 vereditos epistêmicos honestos
+    let five_states = [
+        "`OPEN`",
+        "`SPECIFICATION_DRAFT`",
+        "`SPECIFICATION_REVIEWED`",
+        "`VERIFIED`",
+        "`INDEPENDENTLY_REPRODUCED`",
+    ];
+    for state in five_states {
+        assert!(
+            invariants.contains(state),
+            "INVARIANTS.md deve definir explicitamente o estado epistêmico {state}"
+        );
+    }
+    let honest_verdicts = [
+        "NOT_FROZEN",
+        "NOT_IMPLEMENTED",
+        "RATTLE / AnTT NOT_RUN",
+        "POST_FREEZE_VECTOR_PENDING",
+        "M1-B / M5: CLOSED",
+        "EMPIRICAL AGI: NOT_DEMONSTRATED",
+        "Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION",
+    ];
+    for verdict in honest_verdicts {
+        assert!(
+            invariants.contains(verdict),
+            "INVARIANTS.md deve preservar o veredito epistêmico honesto '{verdict}'"
+        );
+    }
+
+    // 3. Presença integral de todos os invariantes AGI-I1..8, ARC-01..10, M1A-I1..8, M0-I1..9, WAL-I1..8, TX-I1..6
+    for idx in 1..=8 {
+        let id = format!("`AGI-I{idx}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve formalizar o invariante {id}"
+        );
+    }
+    for idx in 1..=10 {
+        let id = format!("`ARC-{idx:02}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve manter o invariante {id}"
+        );
+    }
+    for idx in 1..=8 {
+        let id = format!("`M1A-I{idx}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve manter o invariante {id}"
+        );
+    }
+    for idx in 1..=9 {
+        let id = format!("`M0-I{idx}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve manter o invariante {id}"
+        );
+    }
+    for idx in 1..=8 {
+        let id = format!("`WAL-I{idx}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve manter o invariante {id}"
+        );
+    }
+    for idx in 1..=6 {
+        let id = format!("`TX-I{idx}`");
+        assert!(
+            invariants.contains(&id),
+            "INVARIANTS.md deve manter o invariante {id}"
+        );
+    }
+
+    // 4. Requisitos normativos obrigatórios de AGI-I1..AGI-I8 (F0-F6 -> AGIValidationGate)
+    let required_agi_identifiers = [
+        "F0–F6",
+        "AGIValidationGate",
+        "candidate_generator",
+        "independent_evaluator",
+        "promotion_governor",
+        "operational_executor",
+        "operational_authority_granted == false",
+        "ForecastRecord",
+    ];
+    for token in required_agi_identifiers {
+        assert!(
+            invariants.contains(token),
+            "INVARIANTS.md deve especificar '{token}' nos invariantes AGI-I1..AGI-I8"
+        );
+    }
+    let invariants_lower = invariants.to_lowercase();
+    let required_agi_prose = [
+        "autoaprovação",
+        "baseline congelado",
+        "rollback atômico",
+        "invalidação transitiva",
+        "oráculo diferencial",
+    ];
+    for token in required_agi_prose {
+        assert!(
+            invariants_lower.contains(token),
+            "INVARIANTS.md deve especificar '{token}' nos invariantes AGI-I1..AGI-I8"
+        );
+    }
+
+    // 5. Cobertura de AGI-I1..AGI-I8 na matriz de 9 colunas (P0-16)
+    let expected_header = "| Invariante | Evento | Pré-condição | Transição | Pós-condição | Teste+ | Teste- | Falha | Recovery |";
+    let mut in_matrix = false;
+    let mut matrix_invariants: BTreeSet<String> = BTreeSet::new();
+    for line in invariants.lines() {
+        let trimmed = line.trim();
+        if trimmed == expected_header {
+            in_matrix = true;
+            continue;
+        }
+        if in_matrix {
+            if !trimmed.starts_with('|') {
+                break;
+            }
+            if trimmed.starts_with("| ---") {
+                continue;
+            }
+            let first_col = trimmed
+                .trim_matches('|')
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('`')
+                .to_string();
+            matrix_invariants.insert(first_col);
+        }
+    }
+    for idx in 1..=8 {
+        let id = format!("AGI-I{idx}");
+        assert!(
+            matrix_invariants.contains(&id),
+            "matriz de 9 colunas (P0-16) em INVARIANTS.md deve cobrir '{id}'"
+        );
+    }
+
+    // 6. Seção 5: Escopo formal (hipóteses criptográficas externas vs formal/lean e formal/antt) e critério de saída
+    let formal_and_exit_tokens = [
+        "SHA-256",
+        "resistência a colisões",
+        "infalsificabilidade",
+        "formal/lean",
+        "formal/antt",
+        "Critério de Saída",
+        "Portão 8.3: PENDING_INDEPENDENT_REPRODUCTION",
+    ];
+    for token in formal_and_exit_tokens {
+        assert!(
+            invariants.to_lowercase().contains(&token.to_lowercase()),
+            "Seção 5 de INVARIANTS.md deve cobrir explicitamente '{token}'"
+        );
+    }
+}
