@@ -59,7 +59,9 @@ contract AgiN1ForkTest is Test {
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
         ModelRegistry modelRegistry = new ModelRegistry();
 
-        bytes32 modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        bytes32 modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, MODEL_IMPL, keccak256("agi-n1-m4-fork-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(

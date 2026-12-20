@@ -31,6 +31,8 @@ contract PaymentChannelTest is ZkTestHelper {
     {
         return abi.encode(
             PaymentChannel.SettlementPublicValues({
+                workloadId: channelContract.SETTLEMENT_WORKLOAD_ID(),
+                abiVersion: channelContract.ZKVM_JOURNAL_ABI_VERSION(),
                 chainId: block.chainid,
                 verifyingContract: address(channelContract),
                 channelId: channelId,

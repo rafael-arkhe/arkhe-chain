@@ -10,7 +10,10 @@ use arkhe_core::Digest32;
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
-use arkhe_verify_core::mmr::{verify_inclusion_proof_bytes_checked, InclusionProof, Mmr};
+use arkhe_verify_core::mmr::{
+    bag_peaks, leaf_hash, mountain_layout, node_hash, verify_inclusion_proof_bytes_checked,
+    InclusionProof, AKG_MMR_V2_PROFILE_ID,
+};
 use arkhe_verify_core::release_keyset::{admit_with_domain, DelegateSignature};
 use arkhe_verify_core::rfc3161::verify_rfc3161_cms_token;
 use arkhe_wormgraph::{
@@ -24,7 +27,266 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+/// Resultado de uma inserção incremental O(log N) de folha no MMR de um tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalAppend {
+    pub position: u64,
+    pub root: Hash,
+    pub proof: InclusionProof,
+    /// Novos nós pós-ordem `(node_index, node_hash)` a persistir (`1 + trailing_ones`).
+    pub new_nodes: Vec<(u64, Hash)>,
+}
+
+/// Estado incremental de picos MMR mantido por tenant para evitar varredura completa
+/// de `ritual_log_leaves` e reconstrução duplicada em memória.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantMmrState {
+    pub tenant: Uuid,
+    pub leaf_count: u64,
+    pub mmr_size: u64,
+    pub peaks: Vec<Hash>,
+    pub last_record_hash: Option<Hash>,
+}
+
+impl TenantMmrState {
+    /// Cria um estado MMR vazio para um tenant sem folhas persistidas.
+    pub fn empty(tenant: Uuid) -> Self {
+        Self {
+            tenant,
+            leaf_count: 0,
+            mmr_size: 0,
+            peaks: Vec::new(),
+            last_record_hash: None,
+        }
+    }
+
+    /// Reconstrói e valida o estado incremental carregado do banco de dados.
+    pub fn from_persisted(
+        tenant: Uuid,
+        leaf_count: u64,
+        mmr_size: u64,
+        peaks: Vec<Hash>,
+        last_record_hash: Option<Hash>,
+    ) -> Result<Self> {
+        let expected_mmr_size = leaf_count
+            .saturating_mul(2)
+            .saturating_sub(leaf_count.count_ones() as u64);
+        require(
+            mmr_size == expected_mmr_size,
+            "persisted tenant MMR size mismatch",
+        )?;
+        require(
+            peaks.len() == leaf_count.count_ones() as usize,
+            "persisted tenant MMR peak count mismatch",
+        )?;
+        require(
+            (leaf_count == 0 && last_record_hash.is_none())
+                || (leaf_count > 0 && last_record_hash.is_some()),
+            "persisted tenant MMR covered_up_to mismatch",
+        )?;
+        Ok(Self {
+            tenant,
+            leaf_count,
+            mmr_size,
+            peaks,
+            last_record_hash,
+        })
+    }
+
+    /// Retorna a raiz MMR atual obtida pelo empacotamento dos picos.
+    pub fn root(&self) -> Hash {
+        bag_peaks(self.leaf_count, &self.peaks)
+    }
+
+    /// Constrói o [`CheckpointBinding`] correspondente ao estado atual do tenant.
+    pub fn checkpoint_binding(&self) -> Result<CheckpointBinding> {
+        let covered_up_to = self.last_record_hash.ok_or(Error::Rejected("empty log"))?;
+        let profile: Hash = hex::decode(PROFILE_DIGEST_HEX)
+            .map_err(|_| Error::Rejected("profile hex"))?
+            .try_into()
+            .map_err(|_| Error::Rejected("profile length"))?;
+        Ok(CheckpointBinding {
+            tenant_id: self.tenant.to_string(),
+            stream_id: "ritual-receipts-v1".into(),
+            leaf_count: self.leaf_count,
+            mmr_size: self.mmr_size,
+            root: Digest32(self.root()),
+            peaks: self.peaks.iter().copied().map(Digest32).collect(),
+            profile_digest: Digest32(profile),
+            covered_up_to: Digest32(covered_up_to),
+        })
+    }
+
+    /// Anexa uma nova folha em O(log N), atualizando os picos e devolvendo a prova de
+    /// inclusão e os nós pós-ordem recém-criados.
+    pub fn append_leaf_incremental(&mut self, record: Hash) -> Result<IncrementalAppend> {
+        require(self.leaf_count < 100_000, "log export limit")?;
+        let prev_leaf_count = self.leaf_count;
+        let prev_mmr_size = self.mmr_size;
+        let merges = prev_leaf_count.trailing_ones() as usize;
+        require(
+            self.peaks.len() == prev_leaf_count.count_ones() as usize && self.peaks.len() >= merges,
+            "persisted tenant MMR peak count mismatch",
+        )?;
+
+        let remaining_count = self.peaks.len() - merges;
+        let mut hashes = Vec::with_capacity(merges + remaining_count);
+        let mut directions = Vec::with_capacity(merges + remaining_count);
+        let mut new_nodes = Vec::with_capacity(1 + merges);
+
+        let mut current = leaf_hash(&record);
+        let mut next_node_index = prev_mmr_size;
+        new_nodes.push((next_node_index, current));
+        next_node_index += 1;
+
+        for k in 0..merges {
+            let left_sibling = self.peaks[self.peaks.len() - 1 - k];
+            hashes.push(left_sibling);
+            directions.push("left".to_string());
+            current = node_hash(&left_sibling, &current);
+            new_nodes.push((next_node_index, current));
+            next_node_index += 1;
+        }
+
+        let mut new_peaks = Vec::with_capacity(remaining_count + 1);
+        for (peak_idx, &peak) in self.peaks[..remaining_count].iter().enumerate() {
+            new_peaks.push(peak);
+            hashes.push(peak);
+            directions.push(format!("bag_peak_{peak_idx}"));
+        }
+        new_peaks.push(current);
+
+        let total_leaves = prev_leaf_count
+            .checked_add(1)
+            .ok_or(Error::Rejected("MMR leaf count overflow"))?;
+        let root = bag_peaks(total_leaves, &new_peaks);
+        let proof = InclusionProof {
+            profile: AKG_MMR_V2_PROFILE_ID.to_string(),
+            leaf_index: prev_leaf_count,
+            total_leaves,
+            hashes,
+            directions,
+        };
+
+        self.leaf_count = total_leaves;
+        self.mmr_size = next_node_index;
+        self.peaks = new_peaks;
+        self.last_record_hash = Some(record);
+
+        Ok(IncrementalAppend {
+            position: prev_leaf_count,
+            root,
+            proof,
+            new_nodes,
+        })
+    }
+
+    /// Calcula os índices de nós irmãos pós-ordem (`<= log2(N)`) necessários para gerar a
+    /// prova de inclusão da folha em `position`.
+    pub fn sibling_node_indices(&self, position: u64) -> Result<Vec<(u64, &'static str)>> {
+        require(position < self.leaf_count, "proof position out of range")?;
+        let layout = mountain_layout(self.leaf_count);
+        let mut mountain_offset = 0u64;
+        let mut target_mountain_offset = 0u64;
+        let mut target_height = 0u32;
+        let mut local_leaf_idx = 0u64;
+        let mut found = false;
+
+        for (start_leaf, size, height) in layout {
+            if position >= start_leaf && position - start_leaf < size {
+                target_mountain_offset = mountain_offset;
+                target_height = height;
+                local_leaf_idx = position - start_leaf;
+                found = true;
+                break;
+            }
+            mountain_offset += (1u64 << (height + 1)) - 1;
+        }
+        require(found, "proof position mountain not found")?;
+
+        let mut siblings = Vec::with_capacity(target_height as usize);
+        let mut offset = target_mountain_offset;
+        for h in (1..=target_height).rev() {
+            let child_nodes = (1u64 << h) - 1;
+            let go_right = ((local_leaf_idx >> (h - 1)) & 1) == 1;
+            if go_right {
+                siblings.push((offset + child_nodes - 1, "left"));
+                offset += child_nodes;
+            } else {
+                siblings.push((offset + 2 * child_nodes - 1, "right"));
+            }
+        }
+        siblings.reverse();
+        Ok(siblings)
+    }
+
+    /// Monta a prova de inclusão `AKG-MMR-v2` em O(log N) para `position` a partir dos nós
+    /// irmãos recuperados e dos picos atuais do tenant.
+    pub fn proof_for_position(
+        &self,
+        position: u64,
+        sibling_nodes: &BTreeMap<u64, Hash>,
+    ) -> Result<InclusionProof> {
+        require(position < self.leaf_count, "proof position out of range")?;
+        let layout = mountain_layout(self.leaf_count);
+        require(
+            self.peaks.len() == layout.len(),
+            "persisted tenant MMR peak count mismatch",
+        )?;
+        let mut target_peak_idx = None;
+        for (i, &(start_leaf, size, _)) in layout.iter().enumerate() {
+            if position >= start_leaf && position - start_leaf < size {
+                target_peak_idx = Some(i);
+                break;
+            }
+        }
+        let target_peak_idx =
+            target_peak_idx.ok_or(Error::Rejected("proof position mountain not found"))?;
+
+        let siblings = self.sibling_node_indices(position)?;
+        let mut hashes = Vec::with_capacity(siblings.len() + self.peaks.len().saturating_sub(1));
+        let mut directions =
+            Vec::with_capacity(siblings.len() + self.peaks.len().saturating_sub(1));
+
+        for (node_idx, dir) in siblings {
+            let hash = sibling_nodes
+                .get(&node_idx)
+                .copied()
+                .ok_or(Error::Rejected("missing persisted MMR sibling node"))?;
+            hashes.push(hash);
+            directions.push(dir.to_string());
+        }
+        for (i, &peak) in self.peaks.iter().enumerate() {
+            if i != target_peak_idx {
+                hashes.push(peak);
+                directions.push(format!("bag_peak_{i}"));
+            }
+        }
+
+        Ok(InclusionProof {
+            profile: AKG_MMR_V2_PROFILE_ID.to_string(),
+            leaf_index: position,
+            total_leaves: self.leaf_count,
+            hashes,
+            directions,
+        })
+    }
+}
+
+/// Folha de recibo já persistida e commitada no PostgreSQL, pronta para atestação externa
+/// no `arkhe-anchor-gateway` sem reter locks de banco de dados.
+#[derive(Debug, Clone)]
+pub struct PersistedReceiptLeaf {
+    pub binding: CheckpointBinding,
+    pub position: u64,
+    pub record: Hash,
+    pub proof: InclusionProof,
+    pub receipt: Envelope,
+    pub authorization: Envelope,
+}
 
 /// External attestation attached to a [`SignedCheckpoint`] before committing.
 #[derive(Debug, Clone)]
@@ -385,29 +647,29 @@ pub async fn sign_and_attest_checkpoint<G: RitualAnchorGateway>(
     Ok(checkpoint)
 }
 
-/// Resultado comitado da folha de recibo e do binding MMR prontos para atestação externa.
-#[derive(Debug, Clone)]
-pub struct CommittedReceiptBinding {
-    pub binding: CheckpointBinding,
-    pub position: u64,
-    pub record: Hash,
-    pub proof: InclusionProof,
-    pub receipt: Envelope,
-    pub authorization: Envelope,
-}
-
-/// Persiste a folha de recibo no log SQL, calcula o binding e a prova MMR
-/// e encerra a transação `FOR UPDATE` antes de qualquer chamada externa ao gateway.
-pub async fn commit_receipt_leaf_and_binding(
+/// Persiste a folha de recibo e atualiza o estado MMR incremental do tenant em uma
+/// transação curta com lock `FOR UPDATE` por tenant, liberando o banco antes da atestação
+/// externa no gateway.
+pub async fn persist_receipt_leaf(
     pool: &PgPool,
     tenant: Uuid,
     effect: Hash,
     audit_key: &VerifyingKey,
-) -> Result<CommittedReceiptBinding> {
+) -> Result<PersistedReceiptLeaf> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT singleton FROM ritual_control WHERE singleton FOR UPDATE")
-        .fetch_one(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO ritual_tenant_mmr_state(tenant) VALUES($1) ON CONFLICT(tenant) DO NOTHING",
+    )
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await?;
+    let state_row = sqlx::query(
+        "SELECT leaf_count, mmr_size, peaks, last_record_hash FROM ritual_tenant_mmr_state WHERE tenant=$1 FOR UPDATE",
+    )
+    .bind(tenant)
+    .fetch_one(&mut *tx)
+    .await?;
+
     let row = sqlx::query(
         "SELECT tenant,state,receipt,auth_id FROM ritual_effects WHERE id=$1 FOR UPDATE",
     )
@@ -427,58 +689,130 @@ pub async fn commit_receipt_leaf_and_binding(
             .await?;
     let authorization = serde_json::from_value(auth_json)?;
     let record = receipt.commitment()?;
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ritual_log_leaves WHERE tenant=$1")
-        .bind(tenant)
-        .fetch_one(&mut *tx)
-        .await?;
-    require(n < 100_000, "log export limit")?;
-    sqlx::query("INSERT INTO ritual_log_leaves(tenant,position,effect,record_hash) VALUES($1,$2,$3,$4) ON CONFLICT(tenant,effect) DO NOTHING")
-        .bind(tenant).bind(n).bind(effect.as_slice()).bind(record.as_slice()).execute(&mut *tx).await?;
-    let rows = sqlx::query(
-        "SELECT effect,position,record_hash FROM ritual_log_leaves WHERE tenant=$1 ORDER BY position",
+
+    let raw_leaf_count: i64 = state_row.get("leaf_count");
+    let raw_mmr_size: i64 = state_row.get("mmr_size");
+    require(
+        raw_leaf_count >= 0 && raw_mmr_size >= 0,
+        "negative persisted tenant MMR counters",
+    )?;
+    let raw_peaks: Vec<Vec<u8>> = state_row.get("peaks");
+    let mut peaks = Vec::with_capacity(raw_peaks.len());
+    for p in raw_peaks {
+        let h: Hash = p
+            .try_into()
+            .map_err(|_| Error::Rejected("persisted peak digest length"))?;
+        peaks.push(h);
+    }
+    let last_record_hash: Option<Hash> =
+        match state_row.get::<Option<Vec<u8>>, _>("last_record_hash") {
+            Some(bytes) => Some(
+                bytes
+                    .try_into()
+                    .map_err(|_| Error::Rejected("persisted covered_up_to digest length"))?,
+            ),
+            None => None,
+        };
+    let mut state = TenantMmrState::from_persisted(
+        tenant,
+        raw_leaf_count as u64,
+        raw_mmr_size as u64,
+        peaks,
+        last_record_hash,
+    )?;
+
+    let existing = sqlx::query(
+        "SELECT position, record_hash FROM ritual_log_leaves WHERE tenant=$1 AND effect=$2",
     )
     .bind(tenant)
-    .fetch_all(&mut *tx)
+    .bind(effect.as_slice())
+    .fetch_optional(&mut *tx)
     .await?;
-    let mut target = None;
-    let mut mmr = Mmr::new();
-    let mut covered_up_to = None;
-    for (i, r) in rows.iter().enumerate() {
-        require(r.get::<i64, _>("position") == i as i64, "noncontiguous log")?;
-        let bytes: Vec<u8> = r.get("record_hash");
-        let h: Hash = bytes
+
+    let (position, proof) = if let Some(existing_row) = existing {
+        let raw_pos: i64 = existing_row.get("position");
+        require(raw_pos >= 0, "negative stored leaf position")?;
+        let position = raw_pos as u64;
+        let stored_hash: Hash = existing_row
+            .get::<Vec<u8>, _>("record_hash")
             .try_into()
             .map_err(|_| Error::Rejected("log digest length"))?;
-        if r.get::<Vec<u8>, _>("effect") == effect {
-            require(h == record, "stored receipt hash mismatch")?;
-            target = Some(i);
+        require(stored_hash == record, "stored receipt hash mismatch")?;
+
+        let needed = state.sibling_node_indices(position)?;
+        let mut sibling_nodes = BTreeMap::new();
+        if !needed.is_empty() {
+            let needed_indices: Vec<i64> = needed.iter().map(|&(idx, _)| idx as i64).collect();
+            let node_rows = sqlx::query(
+                "SELECT node_index, node_hash FROM ritual_log_mmr_nodes WHERE tenant=$1 AND node_index = ANY($2)",
+            )
+            .bind(tenant)
+            .bind(&needed_indices)
+            .fetch_all(&mut *tx)
+            .await?;
+            for nr in node_rows {
+                let idx: i64 = nr.get("node_index");
+                let h: Hash = nr
+                    .get::<Vec<u8>, _>("node_hash")
+                    .try_into()
+                    .map_err(|_| Error::Rejected("MMR node digest length"))?;
+                sibling_nodes.insert(idx as u64, h);
+            }
         }
-        mmr.append(h);
-        covered_up_to = Some(Digest32(h));
-    }
-    let target = target.ok_or(Error::Rejected("record absent"))?;
-    let covered_up_to = covered_up_to.ok_or(Error::Rejected("empty log"))?;
-    let proof = mmr
-        .generate_proof(target)
-        .map_err(|_| Error::Rejected("MMR proof failed"))?;
-    let profile: Hash = hex::decode(PROFILE_DIGEST_HEX)
-        .map_err(|_| Error::Rejected("profile hex"))?
-        .try_into()
-        .map_err(|_| Error::Rejected("profile length"))?;
-    let binding = CheckpointBinding {
-        tenant_id: tenant.to_string(),
-        stream_id: "ritual-receipts-v1".into(),
-        leaf_count: mmr.leaf_count(),
-        mmr_size: mmr.node_count() as u64,
-        root: Digest32(mmr.root()),
-        peaks: mmr.peaks().into_iter().map(Digest32).collect(),
-        profile_digest: Digest32(profile),
-        covered_up_to,
+        let proof = state.proof_for_position(position, &sibling_nodes)?;
+        (position, proof)
+    } else {
+        let appended = state.append_leaf_incremental(record)?;
+        sqlx::query(
+            "INSERT INTO ritual_log_leaves(tenant,position,effect,record_hash) VALUES($1,$2,$3,$4)",
+        )
+        .bind(tenant)
+        .bind(appended.position as i64)
+        .bind(effect.as_slice())
+        .bind(record.as_slice())
+        .execute(&mut *tx)
+        .await?;
+
+        let node_indices: Vec<i64> = appended
+            .new_nodes
+            .iter()
+            .map(|&(idx, _)| idx as i64)
+            .collect();
+        let node_hashes: Vec<Vec<u8>> = appended
+            .new_nodes
+            .iter()
+            .map(|&(_, h)| h.to_vec())
+            .collect();
+        sqlx::query(
+            "INSERT INTO ritual_log_mmr_nodes(tenant,node_index,node_hash) SELECT $1, idx, h FROM UNNEST($2::bigint[], $3::bytea[]) AS t(idx, h)",
+        )
+        .bind(tenant)
+        .bind(&node_indices)
+        .bind(&node_hashes)
+        .execute(&mut *tx)
+        .await?;
+
+        let updated_peaks: Vec<Vec<u8>> = state.peaks.iter().map(|p| p.to_vec()).collect();
+        sqlx::query(
+            "UPDATE ritual_tenant_mmr_state SET leaf_count=$2, mmr_size=$3, peaks=$4, last_record_hash=$5 WHERE tenant=$1",
+        )
+        .bind(tenant)
+        .bind(state.leaf_count as i64)
+        .bind(state.mmr_size as i64)
+        .bind(&updated_peaks)
+        .bind(record.as_slice())
+        .execute(&mut *tx)
+        .await?;
+
+        (appended.position, appended.proof)
     };
+
+    let binding = state.checkpoint_binding()?;
     tx.commit().await?;
-    Ok(CommittedReceiptBinding {
+
+    Ok(PersistedReceiptLeaf {
         binding,
-        position: target as u64,
+        position,
         record,
         proof,
         receipt: signed,
@@ -486,29 +820,28 @@ pub async fn commit_receipt_leaf_and_binding(
     })
 }
 
-/// Assina e atesta um [`CommittedReceiptBinding`] já comitado junto ao
-/// `arkhe-anchor-gateway`, devolvendo o [`InclusionPackage`] completo.
-pub async fn attest_committed_checkpoint<G: RitualAnchorGateway>(
-    committed: CommittedReceiptBinding,
+/// Atesta no `arkhe-anchor-gateway` um recibo já persistido e commitado, sem manter
+/// transação ou lock de banco de dados aberto durante o RPC externo.
+pub async fn attest_persisted_receipt<G: RitualAnchorGateway>(
+    persisted: PersistedReceiptLeaf,
     log_id: Hash,
     checkpoint_key: &SigningKey,
     gateway: &G,
 ) -> Result<InclusionPackage> {
     let checkpoint =
-        sign_and_attest_checkpoint(&committed.binding, log_id, checkpoint_key, gateway).await?;
+        sign_and_attest_checkpoint(&persisted.binding, log_id, checkpoint_key, gateway).await?;
     Ok(InclusionPackage {
         checkpoint,
-        position: committed.position,
-        record: committed.record,
-        proof: committed.proof,
-        receipt: committed.receipt,
-        authorization: committed.authorization,
+        position: persisted.position,
+        record: persisted.record,
+        proof: persisted.proof,
+        receipt: persisted.receipt,
+        authorization: persisted.authorization,
     })
 }
 
-/// Experimental SQL-backed append log, with serialization shared with admission.
-/// Host must protect DB permissions; checkpoint time and witness cosignatures are
-/// sourced from `arkhe-anchor-gateway` (RFC 3161 CMS + Ed25519 witness quorum).
+/// Persiste o recibo no log MMR incremental por tenant (em O(log N) e com lock `FOR UPDATE`
+/// isolado por tenant) e solicita a atestação externa no `arkhe-anchor-gateway` após o commit.
 pub async fn append_receipt<G: RitualAnchorGateway>(
     pool: &PgPool,
     tenant: Uuid,
@@ -518,8 +851,8 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     audit_key: &VerifyingKey,
     gateway: &G,
 ) -> Result<InclusionPackage> {
-    let committed = commit_receipt_leaf_and_binding(pool, tenant, effect, audit_key).await?;
-    attest_committed_checkpoint(committed, log_id, checkpoint_key, gateway).await
+    let persisted = persist_receipt_leaf(pool, tenant, effect, audit_key).await?;
+    attest_persisted_receipt(persisted, log_id, checkpoint_key, gateway).await
 }
 pub fn verify(
     package: &InclusionPackage,
@@ -546,12 +879,8 @@ pub fn verify(
         receipt.commitment()? == package.record,
         "receipt record mismatch",
     )?;
-    verify_inclusion_proof_bytes_checked(
-        &package.record,
-        &package.proof,
-        &package.checkpoint.root,
-    )
-    .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
+    verify_inclusion_proof_bytes_checked(&package.record, &package.proof, &package.checkpoint.root)
+        .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
     Ok(())
 }
 /// Verify signed gate authorization separately from membership. Policy revocation
@@ -581,6 +910,7 @@ pub fn verify_authorization(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_verify_core::mmr::Mmr;
     use arkhe_verify_core::release_keyset::message_with_domain;
     use arkhe_verify_core::rfc3161::{
         build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
@@ -726,5 +1056,76 @@ mod tests {
         assert!(HttpRitualAnchorGateway::new("http://gw.example:8080", "tok").is_err());
         assert!(HttpRitualAnchorGateway::new("https://gw.example", "tok").is_ok());
         assert!(HttpRitualAnchorGateway::new("http://127.0.0.1:8080", "tok").is_ok());
+    }
+
+    #[test]
+    fn tenant_mmr_state_matches_full_rebuild_and_proofs_bit_for_bit() {
+        let tenant = Uuid::new_v4();
+        let mut state = TenantMmrState::empty(tenant);
+        let mut nodes = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut raw_leaves = Vec::new();
+
+        for i in 0..65u64 {
+            let mut rec = [0u8; 32];
+            rec[..8].copy_from_slice(&i.to_le_bytes());
+            rec[8..16].copy_from_slice(&(i.wrapping_mul(31) ^ 0xA5A5).to_le_bytes());
+
+            let appended = state.append_leaf_incremental(rec).unwrap();
+            assert_eq!(appended.position, i);
+            for (idx, h) in appended.new_nodes {
+                assert!(nodes.insert(idx, h).is_none());
+            }
+
+            records.push(Digest32(rec));
+            raw_leaves.push(rec.to_vec());
+
+            let rebuilt = rebuild(&records).unwrap();
+            let full_mmr = Mmr::from_raw_leaves(&raw_leaves);
+
+            assert_eq!(state.leaf_count, rebuilt.leaf_count);
+            assert_eq!(state.mmr_size, rebuilt.mmr_size);
+            assert_eq!(appended.root, rebuilt.root.0);
+            assert_eq!(state.root(), full_mmr.root());
+            assert_eq!(
+                state
+                    .peaks
+                    .iter()
+                    .copied()
+                    .map(Digest32)
+                    .collect::<Vec<_>>(),
+                rebuilt.peaks
+            );
+
+            let full_latest_proof = full_mmr.generate_proof(i as usize).unwrap();
+            assert_eq!(appended.proof, full_latest_proof);
+            verify_inclusion_proof_bytes_checked(&rec, &appended.proof, &appended.root).unwrap();
+
+            // Verifica paridade de proof_for_position para todas as posições históricas em
+            // fronteiras representativas.
+            if i < 16 || i == 31 || i == 32 || i == 63 || i == 64 {
+                for pos in 0..=i {
+                    let needed = state.sibling_node_indices(pos).unwrap();
+                    let mut subset = BTreeMap::new();
+                    for (idx, _) in needed {
+                        subset.insert(idx, nodes[&idx]);
+                    }
+                    let hist_proof = state.proof_for_position(pos, &subset).unwrap();
+                    let full_hist_proof = full_mmr.generate_proof(pos as usize).unwrap();
+                    assert_eq!(
+                        hist_proof,
+                        full_hist_proof,
+                        "divergência de prova na posição {pos} para total_leaves={}",
+                        i + 1
+                    );
+                    verify_inclusion_proof_bytes_checked(
+                        &records[pos as usize].0,
+                        &hist_proof,
+                        &appended.root,
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
 }

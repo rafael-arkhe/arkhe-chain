@@ -17,7 +17,7 @@ use arkhe_runtime::{
         ap2_role_service_router, Ap2RoleVerifier, PgAp2NonceStore, DEFAULT_CHALLENGE_TTL_SECS,
     },
     canonical_submission::CanonicalRuntimeSubmissionConfig,
-    http_auth::{HttpAuthConfig, JtiReplayCache},
+    http_auth::{FencingEpochGuard, HttpAuthConfig, JtiReplayCache},
     portable_wer::{HttpKmsBackend, KmsHsmSigner, WerSigner},
 };
 use clap::Parser;
@@ -124,6 +124,7 @@ fn load_delegation_auth_config(cli_key: Option<String>) -> Result<Arc<HttpAuthCo
         allow_static_dev_token: false,
         delegation_key: Some(key_bytes),
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
     }))
 }
 

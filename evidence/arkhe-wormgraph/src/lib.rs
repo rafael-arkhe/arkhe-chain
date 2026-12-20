@@ -1,4 +1,5 @@
 use crate::episodic::OnChainAnchorRef;
+pub use crate::episodic::{KIND_EVAL_RESULT, KIND_PREREG_MANIFEST};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader, WorkEvidenceCommitter},
     work::WorkIntent,
@@ -8,9 +9,38 @@ use arkhe_core::{
 use arkhe_mmr::{verify_inclusion_proof_checked, InclusionProof, Mmr};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use tokio::sync::RwLock;
 
 const WORMGRAPH_ENVELOPE_DOMAIN: &[u8] = b"AKG:WORMGRAPH:ENVELOPE:v1\0";
+
+/// Erros tipados de admissão evidencial no `WormGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WormGraphError {
+    /// Envelope `KIND_EVAL_RESULT` rejeitado por não possuir ancestral
+    /// `KIND_PREREG_MANIFEST` previamente admitido no `WormGraph`.
+    MissingPreregManifestAncestor { record_hash: Digest32 },
+}
+
+impl fmt::Display for WormGraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPreregManifestAncestor { record_hash } => write!(
+                f,
+                "envelope `{KIND_EVAL_RESULT}` ({}) exige ancestral prévio `{KIND_PREREG_MANIFEST}` no WormGraph",
+                record_hash.to_hex()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WormGraphError {}
+
+impl From<WormGraphError> for String {
+    fn from(err: WormGraphError) -> Self {
+        err.to_string()
+    }
+}
 
 /// Armazenamento evidencial em memória (`WormGraph`).
 ///
@@ -173,6 +203,25 @@ impl WormGraph {
         self.insertion_order.read().await.clone()
     }
 
+    /// Verifica se `prereg_manifest_hash` corresponde a um nó ancestral `KIND_PREREG_MANIFEST`
+    /// previamente admitido no `WormGraph` e alcançável a partir de `causal_parents`.
+    pub async fn has_prereg_manifest_ancestor(
+        &self,
+        causal_parents: &[Digest32],
+        prereg_manifest_hash: Digest32,
+    ) -> bool {
+        if prereg_manifest_hash == Digest32::ZERO {
+            return false;
+        }
+        let records = self.records.read().await;
+        has_specific_ancestor_of_kind(
+            &records,
+            causal_parents,
+            prereg_manifest_hash,
+            KIND_PREREG_MANIFEST,
+        )
+    }
+
     /// Registra a referência de ancoragem on-chain (raiz MMR + hash de transação EVM)
     /// para um recibo somente após verificar a prova de inclusão MMR e os campos de transação.
     pub async fn mark_onchain_anchored(
@@ -221,6 +270,49 @@ impl WormGraph {
             .insert(record_hash, anchor_ref);
         Ok(())
     }
+}
+
+fn has_ancestor_of_kind(
+    records: &HashMap<Digest32, EvidenceEnvelope>,
+    causal_parents: &[Digest32],
+    target_kind: &str,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<Digest32> = causal_parents.to_vec();
+    while let Some(parent_hash) = stack.pop() {
+        if !visited.insert(parent_hash) {
+            continue;
+        }
+        if let Some(parent_env) = records.get(&parent_hash) {
+            if parent_env.kind == target_kind {
+                return true;
+            }
+            stack.extend(parent_env.causal_parents.iter().copied());
+        }
+    }
+    false
+}
+
+fn has_specific_ancestor_of_kind(
+    records: &HashMap<Digest32, EvidenceEnvelope>,
+    causal_parents: &[Digest32],
+    target_hash: Digest32,
+    target_kind: &str,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<Digest32> = causal_parents.to_vec();
+    while let Some(parent_hash) = stack.pop() {
+        if !visited.insert(parent_hash) {
+            continue;
+        }
+        if let Some(parent_env) = records.get(&parent_hash) {
+            if parent_hash == target_hash && parent_env.kind == target_kind {
+                return true;
+            }
+            stack.extend(parent_env.causal_parents.iter().copied());
+        }
+    }
+    false
 }
 
 fn validate_evm_tx_hash(tx_hash: &str) -> Result<(), String> {
@@ -310,6 +402,11 @@ impl EvidenceCommitter for WormGraph {
                     parent.to_hex()
                 ));
             }
+        }
+        if evidence.kind == KIND_EVAL_RESULT
+            && !has_ancestor_of_kind(&records, &evidence.causal_parents, KIND_PREREG_MANIFEST)
+        {
+            return Err(WormGraphError::MissingPreregManifestAncestor { record_hash: id }.into());
         }
 
         let mut mmr = self.mmr.write().await;
@@ -478,6 +575,7 @@ mod tests {
                     anchor_state: Some("NOMINAL".into()),
                     action: Some("MAINTAIN".into()),
                     outcome: Some("APPROVED".into()),
+                    prereg_manifest_hash: None,
                 },
             )
             .await

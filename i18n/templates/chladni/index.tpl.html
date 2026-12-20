@@ -57,15 +57,27 @@
       </div>
       <canvas id="mmr-canvas" role="img" aria-label="{{t "chladni.a11y.mmr_canvas_label"}}"></canvas>
     </div>
-    <div class="card">
+    <div class="card" data-testid="ood-recovery-panel">
       <h3><span aria-hidden="true">📜</span> {{t "common.evidence_chain"}}</h3>
       <div class="evidence-row">
         <span class="evidence-label">{{t "common.records"}}</span>
         <span class="evidence-value" id="evidenceCount">—</span>
       </div>
       <div class="evidence-row">
-        <span class="evidence-label">{{t "common.verified"}}</span>
-        <span class="evidence-value" id="evidenceVerified">—</span>
+        <span class="evidence-label">{{t "chladni.evidence.nominal_success_rate"}}</span>
+        <span class="evidence-value" id="nominalSuccessRate" data-testid="nominal-success-rate">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "chladni.evidence.ood_recovery_rate"}}</span>
+        <span class="evidence-value text-warning" id="oodRecoveryRate" data-testid="ood-recovery-rate">SEM_EVIDENCIA_OOD</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "chladni.evidence.ood_episodes"}}</span>
+        <span class="evidence-value text-dim" id="oodRecoveryEpisodes" data-testid="ood-recovery-episodes">0/0</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">{{t "chladni.evidence.ood_status"}}</span>
+        <span class="evidence-value text-warning" id="oodRecoveryStatus" data-testid="ood-recovery-status" data-ood-status="SEM_EVIDENCIA_OOD">{{t "chladni.evidence.ood_status_no_evidence"}}</span>
       </div>
       <div class="evidence-row">
         <span class="evidence-label">{{t "common.pending"}}</span>

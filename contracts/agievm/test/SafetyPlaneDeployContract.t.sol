@@ -137,6 +137,26 @@ contract SafetyPlaneDeployContractTest is Test {
         realPlane.approveRecoveryAction(actionHash);
     }
 
+    function _validRecoveryProof(ISafetyPlane plane)
+        internal
+        view
+        returns (IGuardianHierarchy.EnvelopeRecoveryProof memory)
+    {
+        bytes32 envelopeDigest = keccak256("deploy-contract-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("deploy-contract-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 digest = plane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(GUARDIAN_PK, digest);
+        return IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(r, s, v),
+            pubkey: guardianPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
+    }
+
     function _setModelPause(ISafetyPlane plane, bool isStub, bytes32 modelId, bool paused) internal {
         if (isStub) {
             vm.prank(guardian);
@@ -147,8 +167,9 @@ contract SafetyPlaneDeployContractTest is Test {
         } else {
             SafetyPlane realPlane = SafetyPlane(address(plane));
             _approveQuorum(realPlane, realPlane.RECOVERY_UNPAUSE_MODEL(), modelId);
+            IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(plane);
             vm.prank(warden2);
-            plane.unpauseModel(modelId);
+            plane.unpauseModel(modelId, proof);
         }
     }
 
@@ -162,18 +183,21 @@ contract SafetyPlaneDeployContractTest is Test {
         } else {
             SafetyPlane realPlane = SafetyPlane(address(plane));
             _approveQuorum(realPlane, realPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0));
+            IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(plane);
             vm.prank(warden2);
-            plane.disarmCircuitBreaker();
+            plane.disarmCircuitBreaker(proof);
         }
     }
 
     function _setProposalHold(ISafetyPlane plane, bool isStub, bytes32 proposalHash, bool held) internal {
         if (isStub) {
-            vm.prank(guardian);
             if (held) {
+                vm.prank(guardian);
                 plane.placeProposalHold(proposalHash, ReasonCodes.SAFETY_HOLD);
             } else {
-                plane.releaseProposalHold(proposalHash);
+                IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(plane);
+                vm.prank(guardian);
+                plane.releaseProposalHold(proposalHash, proof);
             }
         } else if (held) {
             vm.prank(guardian);
@@ -181,8 +205,9 @@ contract SafetyPlaneDeployContractTest is Test {
         } else {
             SafetyPlane realPlane = SafetyPlane(address(plane));
             _approveQuorum(realPlane, realPlane.RECOVERY_RELEASE_HOLD(), proposalHash);
+            IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(plane);
             vm.prank(warden2);
-            plane.releaseProposalHold(proposalHash);
+            plane.releaseProposalHold(proposalHash, proof);
         }
     }
 
@@ -267,18 +292,19 @@ contract SafetyPlaneDeployContractTest is Test {
         assertEq(reasonEval, ReasonCodes.SAFETY_VETO, "evaluateAction deve retornar SAFETY_VETO");
 
         // Irreversibilidade append-only: nem releaseProposalHold com quórum nem regravação podem desfazer.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(plane);
         if (!isStub) {
             SafetyPlane realPlane = SafetyPlane(address(plane));
             _approveQuorum(realPlane, realPlane.RECOVERY_RELEASE_HOLD(), PROPOSAL_SIGNED_VETO);
             vm.prank(warden2);
             vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_SIGNED_VETO));
-            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO);
+            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO, proof);
         } else {
             vm.prank(guardian);
             vm.expectRevert(
                 abi.encodeWithSelector(SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_SIGNED_VETO)
             );
-            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO);
+            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO, proof);
         }
 
         vm.prank(guardian);
@@ -419,9 +445,11 @@ contract SafetyPlaneDeployContractTest is Test {
         vm.prank(guardian);
         prodPlane.approveRecoveryAction(releaseHash);
 
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = _validRecoveryProof(prodPlane);
+
         vm.prank(guardian);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, releaseHash, uint8(1), uint8(2)));
-        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED);
+        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED, proof);
         assertEq(
             uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),
             uint256(IGuardianHierarchy.ProposalHoldState.HELD)
@@ -432,7 +460,7 @@ contract SafetyPlaneDeployContractTest is Test {
         prodPlane.approveRecoveryAction(releaseHash);
 
         vm.prank(warden3);
-        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED);
+        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED, proof);
         assertEq(
             uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),
             uint256(IGuardianHierarchy.ProposalHoldState.RELEASED)

@@ -192,7 +192,9 @@ contract ChatEvmForkTest is Test {
         bytes32 policyId = keccak256("agi-n1-fork-policy-v1");
 
         ModelRegistry modelRegistry = new ModelRegistry();
-        bytes32 modelId = modelRegistry.registerModelVersion("chatevm-arbitrum-sepolia", "0.1.0+fork", chatModelAddress);
+        bytes32 modelId = modelRegistry.registerModelVersion(
+            "chatevm-arbitrum-sepolia", "0.1.0+fork", chatModelAddress, keccak256("chatevm-fork-prereg-v1")
+        );
         modelRegistry.pinModelVersion("chatevm-arbitrum-sepolia", "0.1.0+fork");
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();

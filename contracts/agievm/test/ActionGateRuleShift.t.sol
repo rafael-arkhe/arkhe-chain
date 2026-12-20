@@ -44,13 +44,21 @@ contract RevertingEpochSafetyPlane is ISafetyPlane {
         return bytes32(0);
     }
 
+    function computeRecoveryProofDigest(bytes32, bytes32, uint64) external pure override returns (bytes32) {
+        return bytes32(0);
+    }
+
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata) external pure override returns (bool) {
+        return false;
+    }
+
     function tripCircuitBreaker() external pure override {}
     function pauseModel(bytes32) external pure override {}
     function placeProposalHold(bytes32, bytes32) external pure override {}
     function approveRecoveryAction(bytes32) external pure override {}
-    function disarmCircuitBreaker() external pure override {}
-    function unpauseModel(bytes32) external pure override {}
-    function releaseProposalHold(bytes32) external pure override {}
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata) external pure override {}
+    function unpauseModel(bytes32, EnvelopeRecoveryProof calldata) external pure override {}
+    function releaseProposalHold(bytes32, EnvelopeRecoveryProof calldata) external pure override {}
     function rotateWarden(uint8, address) external pure override {}
 
     function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata) external pure override {

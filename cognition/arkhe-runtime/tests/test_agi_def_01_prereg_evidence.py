@@ -1,0 +1,318 @@
+"""Testes de consumidor e integração ponta a ponta do harness pré-registrado `AGI-DEF-01`.
+
+Exercita o pipeline canônico F1–F6 (`experiment_contract`, `agi_eval_protocol`,
+`cognitive_candidate_pipeline`, `independent_assurance`) consumindo diretamente
+`agi_def_01_harness` nos 4 pilares obrigatórios:
+1. Generalização OOD (`LifelongProjector` + `SelfModel`);
+2. Transferência entre tarefas/domínios multi-seed (`n >= 20`);
+3. Retenção de estado/memória pós-restart real em SQLite + cadeia episódica;
+4. Orçamento computacional comparável (operações, `estimated_flops`, `inference_ms`, `budget_ratio`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from arkhe_runtime.agi_def_01_harness import (
+    DEFAULT_MIN_SEEDS,
+    DEFAULT_PREREG_SEEDS,
+    AgiDef01Dimension,
+    AgiDef01PreregSpec,
+    AgiDef01ReceiptVerificationError,
+    AgiDef01TauLabel,
+    AgiDef01Verdict,
+    _sign_agi_def_01_receipt,
+    build_agi_def_01_prereg_contract,
+    evaluate_agi_def_01_with_f1_to_f6,
+    run_agi_def_01_prereg_harness,
+    verify_agi_def_01_receipt,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import PosthocMetricRedefinitionError
+from arkhe_runtime.independent_assurance import AssuranceGateStatus
+
+NOW = 1_760_200_000
+
+
+def _make_default_spec(
+    experiment_id: str = "exp-agi-def-01-canonical",
+    *,
+    fast: bool = False,
+) -> AgiDef01PreregSpec:
+    if fast:
+        return AgiDef01PreregSpec(
+            experiment_id=experiment_id,
+            contract_id=f"prereg-{experiment_id}",
+            seeds=DEFAULT_PREREG_SEEDS,
+            min_seeds=DEFAULT_MIN_SEEDS,
+            source_steps=32,
+            target_steps=12,
+            eval_samples=24,
+            require_external_replication=True,
+        )
+    return AgiDef01PreregSpec(
+        experiment_id=experiment_id,
+        contract_id=f"prereg-{experiment_id}",
+        seeds=DEFAULT_PREREG_SEEDS,
+        min_seeds=DEFAULT_MIN_SEEDS,
+        require_external_replication=True,
+    )
+
+
+def test_agi_def_01_end_to_end_f1_to_f6_and_epistemic_discipline(tmp_path: Path) -> None:
+    """Executa AGI-DEF-01 real em 20 seeds conectado a F1–F6 e verifica disciplina epistêmica τ."""
+    spec = _make_default_spec()
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+
+    result = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "sqlite_run",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    receipt = result.receipt
+    assert result.f1_to_f6 is not None
+    assert receipt.seed_count == 20
+    assert receipt.prereg_digest == spec.canonical_digest()
+    assert receipt.manifest_digest == result.f1_to_f6.manifest.artifact_digest()
+    assert receipt.f2_measurement_digest == result.f1_to_f6.f6_bundle.f2_measurement_digest
+    assert receipt.f6_bundle_digest == result.f1_to_f6.f6_bundle.bundle_digest
+
+    # Verifica assinatura criptográfica Ed25519 e invariantes epistêmicos no recibo.
+    verified = verify_agi_def_01_receipt(
+        receipt,
+        key_registry=registry,
+        expected_prereg_digest=spec.canonical_digest(),
+        expected_manifest_digest=result.f1_to_f6.manifest.artifact_digest(),
+    )
+    assert verified.receipt_digest() == receipt.receipt_digest()
+
+    # Todos os 4 pilares foram efetivamente executados em 20 seeds (2 condições por pilar).
+    assert len(result.episodes) == 20 * 3 * 2
+    assert receipt.ood_outcome.dimension is AgiDef01Dimension.OOD_GENERALIZATION
+    assert receipt.transfer_outcome.dimension is AgiDef01Dimension.CROSS_TASK_TRANSFER
+    assert receipt.post_restart_outcome.dimension is AgiDef01Dimension.POST_RESTART_RETENTION
+    assert receipt.compute_budget_outcome.dimension is AgiDef01Dimension.COMPARABLE_COMPUTE_BUDGET
+
+    # Retenção pós-restart real em SQLite deve ser verificável e superior ao controle efêmero.
+    assert receipt.post_restart_outcome.passed is True
+    assert receipt.post_restart_outcome.candidate_mean >= spec.min_post_restart_retention
+    assert receipt.post_restart_outcome.gain > 0.0
+
+    # Telemetria de orçamento computacional completa e dentro do teto comparável.
+    assert receipt.compute_budget.telemetry_complete is True
+    assert receipt.compute_budget.within_budget is True
+    assert receipt.compute_budget.candidate_operations > 0
+    assert receipt.compute_budget.candidate_estimated_flops > 0
+    assert receipt.compute_budget.candidate_inference_ms > 0.0
+    assert receipt.compute_budget.budget_ratio <= spec.max_budget_ratio
+
+    # Disciplina epistêmica estrita: sem replicação cega externa por terceiros,
+    # o veredito NUNCA pode ser DEMONSTRATED nem CONFIRMADO, e F6 deve bloquear.
+    assert receipt.external_replication_verified is False
+    assert receipt.global_agi_validated is False
+    assert receipt.verdict in (AgiDef01Verdict.NOT_DEMONSTRATED, AgiDef01Verdict.INCONCLUSIVE)
+    assert receipt.verdict is not AgiDef01Verdict.DEMONSTRATED
+    assert receipt.tau_label in (AgiDef01TauLabel.DERIVADO, AgiDef01TauLabel.HIPOTESE)
+    assert receipt.tau_label is not AgiDef01TauLabel.CONFIRMADO
+    assert "missing_independent_external_blind_replication" in receipt.refuted_criteria
+    assert result.f1_to_f6.f6_decision.status is AssuranceGateStatus.NOT_DEMONSTRATED
+    assert result.f1_to_f6.f6_decision.global_agi_validated is False
+
+
+def test_agi_def_01_deterministic_reproducibility_across_runs(tmp_path: Path) -> None:
+    """Duas execuções independentes com a mesma spec e seeds reproduzem digests e métricas exatas."""
+    spec = _make_default_spec("exp-agi-def-01-repro", fast=True)
+    eval_priv, _ = generate_evaluator_keypair()
+
+    res_a = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "run_a",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+    res_b = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "run_b",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    assert res_a.receipt.prereg_digest == res_b.receipt.prereg_digest
+    assert res_a.receipt.manifest_digest == res_b.receipt.manifest_digest
+    assert res_a.receipt.ood_outcome == res_b.receipt.ood_outcome
+    assert res_a.receipt.transfer_outcome == res_b.receipt.transfer_outcome
+    assert res_a.receipt.post_restart_outcome == res_b.receipt.post_restart_outcome
+    assert res_a.receipt.compute_budget.candidate_operations == (
+        res_b.receipt.compute_budget.candidate_operations
+    )
+    assert res_a.receipt.compute_budget.candidate_estimated_flops == (
+        res_b.receipt.compute_budget.candidate_estimated_flops
+    )
+    assert res_a.receipt.verdict == res_b.receipt.verdict
+
+
+def test_agi_def_01_post_restart_sqlite_corruption_fails_closed(tmp_path: Path) -> None:
+    """Controle negativo: corrupção no SQLite antes do reload zera retenção sem fallback silencioso."""
+    spec = _make_default_spec("exp-agi-def-01-corrupt-sqlite", fast=True)
+    result = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "corrupt_run",
+        now=NOW,
+        corrupt_sqlite_before_reload=True,
+    )
+
+    assert result.receipt.post_restart_outcome.passed is False
+    assert result.receipt.post_restart_outcome.candidate_mean == 0.0
+    assert "post_restart_retention_below_threshold" in result.receipt.refuted_criteria
+    assert result.receipt.verdict is AgiDef01Verdict.NOT_DEMONSTRATED
+    assert result.receipt.tau_label is AgiDef01TauLabel.HIPOTESE
+
+
+def test_agi_def_01_compute_budget_overrun_and_omitted_telemetry_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Estouro de orçamento comparável ou omissão de telemetria força rejeição fail-closed."""
+    spec_overrun = _make_default_spec("exp-agi-def-01-budget-overrun", fast=True)
+    res_overrun = evaluate_agi_def_01_with_f1_to_f6(
+        spec_overrun,
+        storage_dir=tmp_path / "overrun",
+        now=NOW,
+        candidate_budget_multiplier=1.60,
+    )
+    assert res_overrun.receipt.compute_budget.within_budget is False
+    assert res_overrun.receipt.compute_budget.budget_ratio > spec_overrun.max_budget_ratio
+    assert res_overrun.receipt.compute_budget_outcome.passed is False
+    assert "comparable_compute_budget_exceeded" in res_overrun.receipt.refuted_criteria
+    assert res_overrun.receipt.verdict is AgiDef01Verdict.NOT_DEMONSTRATED
+    assert res_overrun.receipt.tau_label is AgiDef01TauLabel.HIPOTESE
+
+    spec_missing = _make_default_spec("exp-agi-def-01-missing-telemetry", fast=True)
+    res_missing = evaluate_agi_def_01_with_f1_to_f6(
+        spec_missing,
+        storage_dir=tmp_path / "missing_tel",
+        now=NOW,
+        omit_candidate_telemetry=True,
+    )
+    assert res_missing.receipt.compute_budget.telemetry_complete is False
+    assert res_missing.receipt.compute_budget.within_budget is False
+    assert "missing_or_invalid_compute_telemetry" in res_missing.receipt.refuted_criteria
+    assert res_missing.receipt.verdict is AgiDef01Verdict.NOT_DEMONSTRATED
+
+
+def test_agi_def_01_insufficient_seeds_never_approved(tmp_path: Path) -> None:
+    """Número insuficiente de seeds (< 20) bloqueia aprovação em modo fail-closed."""
+    short_spec = AgiDef01PreregSpec(
+        experiment_id="exp-agi-def-01-short-seeds",
+        contract_id="prereg-exp-agi-def-01-short-seeds",
+        seeds=(11, 22, 33, 44, 55, 66),
+        min_seeds=DEFAULT_MIN_SEEDS,
+    )
+    result = evaluate_agi_def_01_with_f1_to_f6(
+        short_spec,
+        storage_dir=tmp_path / "short_seeds",
+        now=NOW,
+    )
+    assert "insufficient_seed_count" in result.receipt.refuted_criteria
+    assert result.receipt.verdict in (
+        AgiDef01Verdict.INCONCLUSIVE,
+        AgiDef01Verdict.NOT_DEMONSTRATED,
+    )
+    assert result.receipt.verdict is not AgiDef01Verdict.DEMONSTRATED
+    assert result.receipt.tau_label is AgiDef01TauLabel.HIPOTESE
+
+
+def test_agi_def_01_rejects_posthoc_threshold_redefinition(tmp_path: Path) -> None:
+    """Alterar limiares após assinar o `CognitivePreregContract` falha fechado (F0-I10)."""
+    spec = _make_default_spec("exp-agi-def-01-posthoc", fast=True)
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+
+    signed_prereg = build_agi_def_01_prereg_contract(
+        spec,
+        signer_private_key_hex=eval_priv,
+        registered_at=NOW - 100,
+    )
+    base_result = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "base",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+    assert base_result.f1_to_f6 is not None
+
+    # Relaxar limiar de OOD pós-registro deve levantar PosthocMetricRedefinitionError.
+    relaxed_spec = replace(spec, min_ood_score=0.20)
+    with pytest.raises(PosthocMetricRedefinitionError) as exc_info:
+        run_agi_def_01_prereg_harness(
+            relaxed_spec,
+            manifest=base_result.f1_to_f6.manifest,
+            prereg_contract=signed_prereg,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+            storage_dir=tmp_path / "posthoc",
+            issued_at=NOW,
+        )
+    assert exc_info.value.reason == "posthoc_metric_redefinition_rejected"
+
+
+def test_agi_def_01_receipt_verifier_blocks_forged_demonstrated_and_confirmado(
+    tmp_path: Path,
+) -> None:
+    """Verificador rejeita recibos adulterados ou forjados como DEMONSTRATED/CONFIRMADO."""
+    spec = _make_default_spec("exp-agi-def-01-antiforgery", fast=True)
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+
+    result = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "antiforgery",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+    valid_receipt = result.receipt
+
+    # 1. Adulterar campo sem reassinar -> assinatura Ed25519 inválida.
+    tampered_unsigned = replace(valid_receipt, seed_count=999)
+    with pytest.raises(AgiDef01ReceiptVerificationError) as exc_sig:
+        verify_agi_def_01_receipt(tampered_unsigned, key_registry=registry)
+    assert exc_sig.value.reason == "invalid_receipt_signature"
+
+    # 2. Forjar DEMONSTRATED sem replicação externa (mesmo reassinado com chave confiável).
+    forged_demo = _sign_agi_def_01_receipt(
+        unsigned_receipt=replace(
+            valid_receipt,
+            verdict=AgiDef01Verdict.DEMONSTRATED,
+            external_replication_verified=False,
+        ),
+        evaluator_private_key_hex=eval_priv,
+    )
+    with pytest.raises(AgiDef01ReceiptVerificationError) as exc_demo:
+        verify_agi_def_01_receipt(forged_demo, key_registry=registry)
+    assert exc_demo.value.reason == "forged_demonstrated_without_external_replication"
+
+    # 3. Forjar CONFIRMADO sem replicação externa.
+    forged_confirmado = _sign_agi_def_01_receipt(
+        unsigned_receipt=replace(
+            valid_receipt,
+            tau_label=AgiDef01TauLabel.CONFIRMADO,
+            external_replication_verified=False,
+        ),
+        evaluator_private_key_hex=eval_priv,
+    )
+    with pytest.raises(AgiDef01ReceiptVerificationError) as exc_conf:
+        verify_agi_def_01_receipt(forged_confirmado, key_registry=registry)
+    assert exc_conf.value.reason == "forged_confirmado_without_external_replication"
+
+    # 4. Forjar global_agi_validated=True.
+    forged_global = _sign_agi_def_01_receipt(
+        unsigned_receipt=replace(valid_receipt, global_agi_validated=True),
+        evaluator_private_key_hex=eval_priv,
+    )
+    with pytest.raises(AgiDef01ReceiptVerificationError) as exc_global:
+        verify_agi_def_01_receipt(forged_global, key_registry=registry)
+    assert exc_global.value.reason == "forbidden_global_agi_claim"
