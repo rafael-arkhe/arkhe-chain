@@ -14,9 +14,11 @@ pub mod release;
 pub mod review;
 pub mod work;
 pub mod worker;
+pub mod workload_identity;
 
 pub use digest::Digest32;
 pub use error::CoreCompatError;
+pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
 
 #[cfg(feature = "compat-l4")]
 pub mod compat_l4;

@@ -6,6 +6,7 @@ import {DeployLocal} from "../script/DeployLocal.s.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -192,8 +193,21 @@ contract DeployLocalSeamTest is Test {
         realPlane.approveRecoveryAction(disarmHash);
         vm.prank(wardens[1]);
         realPlane.approveRecoveryAction(disarmHash);
+        bytes32 envelopeDigest = keccak256("deploy-local-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("deploy-local-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = realPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(ANVIL_DEFAULT_PK, proofDigest);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(pr, ps, pv),
+            pubkey: anvilPubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(wardens[1]);
-        realPlane.disarmCircuitBreaker();
+        realPlane.disarmCircuitBreaker(proof);
         (bool allowedRestored, bytes32 reasonRestored) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedRestored, "desarme do disjuntor deve restaurar aprovacao");
         assertEq(reasonRestored, ReasonCodes.APPROVED, "desarme do disjuntor deve retornar APPROVED");
@@ -212,7 +226,7 @@ contract DeployLocalSeamTest is Test {
         vm.prank(wardens[1]);
         realPlane.approveRecoveryAction(unpauseHash);
         vm.prank(wardens[1]);
-        realPlane.unpauseModel(modelId);
+        realPlane.unpauseModel(modelId, proof);
         (bool allowedUnpaused, bytes32 reasonUnpaused) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedUnpaused, "retomada do modelo deve restaurar aprovacao");
         assertEq(reasonUnpaused, ReasonCodes.APPROVED, "retomada do modelo deve retornar APPROVED");
@@ -324,9 +338,10 @@ contract DeployLocalSeamTest is Test {
         assertEq(stored.reasonCode, ReasonCodes.SAFETY_VETO, "reasonCode deve ser SAFETY_VETO");
 
         // Irreversibilidade no SafetyPlane real: releaseProposalHold deve reverter com SignedVetoIrreversible.
+        IGuardianHierarchy.EnvelopeRecoveryProof memory dummyProof;
         vm.prank(anvilDeployer);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED));
-        SafetyPlane(address(safetyPlane)).releaseProposalHold(PROPOSAL_VETOED);
+        SafetyPlane(address(safetyPlane)).releaseProposalHold(PROPOSAL_VETOED, dummyProof);
 
         // Aprova o Seam S6 para a proposta vetada a fim de exercitar o bloqueio pelo SAFETY_VETO no SafetyPlane.
         SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));

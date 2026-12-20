@@ -58,15 +58,23 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function disarmCircuitBreaker() external pure override {
+    function computeRecoveryProofDigest(bytes32, bytes32, uint64) external pure override returns (bytes32) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function unpauseModel(bytes32) external pure override {
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata) external pure override returns (bool) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function releaseProposalHold(bytes32) external pure override {
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function unpauseModel(bytes32, EnvelopeRecoveryProof calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function releaseProposalHold(bytes32, EnvelopeRecoveryProof calldata) external pure override {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
@@ -215,7 +223,9 @@ contract ActionGateFailClosedTest is Test {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, MODEL_IMPL, keccak256("agi-n1-fail-closed-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(

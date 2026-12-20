@@ -10,7 +10,16 @@
 //!   external provider with an idempotency key derived from `WorkIntent::operation_id()`.
 //! - Unconfigured providers fail closed.
 
-use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
+use crate::{
+    control_plane::{BrokerDispatchEnqueue, FencedDispatchJob},
+    effect_ledger::{
+        validate_effect_transition, EffectLedgerError, EffectLedgerState,
+        EffectLedgerTransitionRecord,
+    },
+    readiness_barrier::{
+        PostCrashReconciliationSource, DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED,
+    },
+};
 use arkhe_core::{
     evidence::EvidenceCommitter,
     work::{WorkIntent, WorkIntentType},
@@ -24,7 +33,15 @@ use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// Returns `true` for work intents that trigger governed external effects and
 /// must be routed to the isolated broker daemon via `PgBrokerDispatchEnqueue`.
@@ -70,6 +87,714 @@ pub trait ExternalProviderClient: Send + Sync {
         &self,
         request: &ExternalProviderRequest,
     ) -> Result<ExternalProviderReceipt, String>;
+}
+
+/// Separador de domínio criptográfico para o digest `SHA-256` de recibos do provedor no outbox.
+pub const EXEC_DISPATCH_RECEIPT_DIGEST_DOMAIN: &[u8] = b"ARKHE:EXEC_DISPATCH:RECEIPT:v1\0";
+
+/// Deriva a chave de idempotência determinística (64 caracteres hexadecimais minúsculos)
+/// diretamente de [`WorkIntent::operation_id()`].
+pub fn deterministic_idempotency_key(intent: &WorkIntent) -> String {
+    intent.operation_id().to_hex()
+}
+
+/// Calcula o digest `SHA-256` determinístico (64 hex minúsculos) de um
+/// [`ExternalProviderReceipt`] para ancoragem no registro de transição `Commit`
+/// do Effect Ledger.
+pub fn compute_provider_receipt_digest(
+    receipt: &ExternalProviderReceipt,
+) -> Result<String, EffectLedgerError> {
+    let encoded =
+        serde_json::to_vec(receipt).map_err(|e| EffectLedgerError::InvalidJson(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(EXEC_DISPATCH_RECEIPT_DIGEST_DOMAIN);
+    hasher.update(&encoded);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Registro persistido no outbox durável de despacho direto, ancorado ao ciclo de vida
+/// canônico [`EffectLedgerState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchOutboxEntry {
+    /// Chave de idempotência determinística derivada de `WorkIntent::operation_id().to_hex()`.
+    pub idempotency_key: String,
+    /// Estado canônico atual da operação no Effect Ledger.
+    pub state: EffectLedgerState,
+    /// Contador monotônico (`>= 1`) incrementado a cada transição validada.
+    pub fence: u64,
+    /// Requisição externa vinculada à operação para auditoria e detecção de conflito.
+    pub request: ExternalProviderRequest,
+    /// Digest `SHA-256` (64 hex minúsculos) do recibo confirmado quando `state == Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<String>,
+    /// Recibo retornado pelo provedor externo quando `state == Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ExternalProviderReceipt>,
+    /// Motivo operacional quando `state == RECONCILIATION_REQUIRED` ou `Compensate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Histórico auditável de transições canônicas validadas pelo contrato do Effect Ledger.
+    #[serde(default)]
+    pub transitions: Vec<EffectLedgerTransitionRecord>,
+}
+
+/// Resultado da tentativa de reserva/início (`Prepare -> Execute`) no [`DurableDispatchOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxReserveOutcome {
+    /// Transição `Prepare -> Execute` persistida com sucesso; o chamador pode disparar o HTTP.
+    ExecuteAcquired(DispatchOutboxEntry),
+    /// A operação já foi confirmada em `Commit`; retorna o registro existente sem reenviar HTTP.
+    AlreadyCommitted(DispatchOutboxEntry),
+}
+
+/// Erros fail-closed do contrato [`DurableDispatchOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DispatchOutboxError {
+    #[error("FAIL_CLOSED: violação do contrato do Effect Ledger no outbox: {0}")]
+    Ledger(#[from] EffectLedgerError),
+    #[error("FAIL_CLOSED: operação {idempotency_key} bloqueada em {state} ({DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED}); reenvio duplicado proibido sem reconciliação: {reason}")]
+    ReconciliationRequired {
+        idempotency_key: String,
+        state: EffectLedgerState,
+        reason: String,
+    },
+    #[error("FAIL_CLOSED: operação {idempotency_key} já compensada ({reason}); reenvio duplicado proibido")]
+    Compensated {
+        idempotency_key: String,
+        reason: String,
+    },
+    #[error("FAIL_CLOSED: conflito de payload para idempotency_key={idempotency_key} (intent_digest esperado {expected}, recebido {actual})")]
+    ConflictingRequest {
+        idempotency_key: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("FAIL_CLOSED: entrada ausente no outbox durável para idempotency_key={0}")]
+    NotFound(String),
+    #[error("FAIL_CLOSED: erro de persistência no outbox durável: {0}")]
+    Storage(String),
+}
+
+/// Contrato de outbox durável para o despacho HTTP direto em [`ExecAdapterCapabilityExecutor`].
+///
+/// Reutiliza estritamente os estados canônicos [`EffectLedgerState`] e a chave de idempotência
+/// determinística derivada de [`WorkIntent::operation_id()`]:
+/// - `Prepare -> Execute` deve ser persistido antes da chamada HTTP ao provedor externo;
+/// - `Execute -> Commit` registra o recibo confirmado e habilita replay idempotente;
+/// - `Execute -> RECONCILIATION_REQUIRED` marca timeout ou erro ambíguo, bloqueando
+///   qualquer reenvio duplicado até reconciliação explícita (`Commit` ou `Compensate`).
+#[async_trait]
+pub trait DurableDispatchOutbox: Send + Sync {
+    /// Registra `Prepare -> Execute` de forma durável para `idempotency_key` antes da
+    /// chamada HTTP.
+    ///
+    /// - Se a chave não existir: cria em `Prepare` e persiste a transição `Prepare -> Execute`.
+    /// - Se já estiver em `Commit`: retorna [`OutboxReserveOutcome::AlreadyCommitted`].
+    /// - Se já estiver em `Execute` ou `RECONCILIATION_REQUIRED`: falha fechado com
+    ///   [`DispatchOutboxError::ReconciliationRequired`], impedindo reenvio duplicado.
+    async fn begin_execute(
+        &self,
+        idempotency_key: &str,
+        request: &ExternalProviderRequest,
+    ) -> Result<OutboxReserveOutcome, DispatchOutboxError>;
+
+    /// Transita `Execute -> Commit` (ou `RECONCILIATION_REQUIRED -> Commit` na reconciliação),
+    /// persistindo o recibo confirmado e seu digest `SHA-256`.
+    async fn mark_committed(
+        &self,
+        idempotency_key: &str,
+        receipt: &ExternalProviderReceipt,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Transita `Execute -> RECONCILIATION_REQUIRED` em caso de timeout ou erro ambíguo/incerto
+    /// do provedor externo.
+    async fn mark_reconciliation_required(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Transita `Execute -> Compensate` ou `RECONCILIATION_REQUIRED -> Compensate` quando o
+    /// despacho não chegou a ser enviado ou foi explicitamente compensado na reconciliação.
+    async fn mark_compensated(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Consulta o estado atual persistido para `idempotency_key`.
+    async fn get_entry(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError>;
+
+    /// Retorna o total de entradas pendentes em estados incertos (`Execute` ou
+    /// `RECONCILIATION_REQUIRED`) para integração direta com a barreira `/readyz`.
+    async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError>;
+}
+
+fn validate_outbox_entry(
+    key: &str,
+    entry: &DispatchOutboxEntry,
+) -> Result<(), DispatchOutboxError> {
+    if entry.idempotency_key != key {
+        return Err(DispatchOutboxError::Storage(format!(
+            "chave do mapa ({key}) diverge de idempotency_key persistida ({})",
+            entry.idempotency_key
+        )));
+    }
+    if entry.request.idempotency_key != key {
+        return Err(DispatchOutboxError::Storage(format!(
+            "request.idempotency_key ({}) diverge de idempotency_key persistida ({key})",
+            entry.request.idempotency_key
+        )));
+    }
+    if entry.fence == 0 || entry.transitions.is_empty() {
+        return Err(DispatchOutboxError::Storage(format!(
+            "entrada {key} possui fence ou histórico de transições inválido"
+        )));
+    }
+    let mut prev_fence = 0u64;
+    for tr in &entry.transitions {
+        tr.validate()?;
+        if tr.operation_id != key {
+            return Err(DispatchOutboxError::Storage(format!(
+                "transição com operation_id={} diverge de {key}",
+                tr.operation_id
+            )));
+        }
+        if tr.fence <= prev_fence {
+            return Err(DispatchOutboxError::Storage(format!(
+                "fence não monotônico na entrada {key}: {} <= {prev_fence}",
+                tr.fence
+            )));
+        }
+        prev_fence = tr.fence;
+    }
+    let last = entry.transitions.last().expect("transitions não é vazio");
+    if last.to_state != entry.state || last.fence != entry.fence {
+        return Err(DispatchOutboxError::Storage(format!(
+            "estado/fence final da entrada {key} ({}, fence={}) diverge da última transição ({}, fence={})",
+            entry.state, entry.fence, last.to_state, last.fence
+        )));
+    }
+    match entry.state {
+        EffectLedgerState::Commit => {
+            let receipt = entry.receipt.as_ref().ok_or_else(|| {
+                DispatchOutboxError::Storage(format!("entrada Commit {key} sem recibo persistido"))
+            })?;
+            let expected_digest = compute_provider_receipt_digest(receipt)?;
+            if entry.receipt_digest.as_deref() != Some(expected_digest.as_str()) {
+                return Err(DispatchOutboxError::Storage(format!(
+                    "receipt_digest inconsistente na entrada Commit {key}"
+                )));
+            }
+        }
+        EffectLedgerState::ReconciliationRequired => {
+            if entry
+                .reason
+                .as_deref()
+                .map(|r| r.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(DispatchOutboxError::Storage(format!(
+                    "entrada RECONCILIATION_REQUIRED {key} sem motivo não vazio"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_begin_execute(
+    entries: &mut BTreeMap<String, DispatchOutboxEntry>,
+    idempotency_key: &str,
+    request: &ExternalProviderRequest,
+) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
+    if request.idempotency_key != idempotency_key {
+        return Err(DispatchOutboxError::ConflictingRequest {
+            idempotency_key: idempotency_key.to_owned(),
+            expected: idempotency_key.to_owned(),
+            actual: request.idempotency_key.clone(),
+        });
+    }
+
+    if let Some(existing) = entries.get_mut(idempotency_key) {
+        if existing.request.intent_digest != request.intent_digest {
+            return Err(DispatchOutboxError::ConflictingRequest {
+                idempotency_key: idempotency_key.to_owned(),
+                expected: existing.request.intent_digest.clone(),
+                actual: request.intent_digest.clone(),
+            });
+        }
+        match existing.state {
+            EffectLedgerState::Commit => {
+                return Ok(OutboxReserveOutcome::AlreadyCommitted(existing.clone()));
+            }
+            EffectLedgerState::Execute | EffectLedgerState::ReconciliationRequired => {
+                let reason = existing.reason.clone().unwrap_or_else(|| {
+                    "despacho anterior em voo ou sem confirmação definitiva".to_owned()
+                });
+                return Err(DispatchOutboxError::ReconciliationRequired {
+                    idempotency_key: idempotency_key.to_owned(),
+                    state: existing.state,
+                    reason,
+                });
+            }
+            EffectLedgerState::Compensate => {
+                let reason = existing
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "operação compensada".to_owned());
+                return Err(DispatchOutboxError::Compensated {
+                    idempotency_key: idempotency_key.to_owned(),
+                    reason,
+                });
+            }
+            EffectLedgerState::Prepare => {
+                validate_effect_transition(existing.state, EffectLedgerState::Execute)?;
+                let next_fence = existing.fence.checked_add(1).ok_or_else(|| {
+                    DispatchOutboxError::Storage("overflow no contador de fence do outbox".into())
+                })?;
+                let transition = EffectLedgerTransitionRecord::new(
+                    idempotency_key,
+                    EffectLedgerState::Prepare,
+                    EffectLedgerState::Execute,
+                    next_fence,
+                    None,
+                    None,
+                )?;
+                existing.state = EffectLedgerState::Execute;
+                existing.fence = next_fence;
+                existing.transitions.push(transition);
+                return Ok(OutboxReserveOutcome::ExecuteAcquired(existing.clone()));
+            }
+        }
+    }
+
+    validate_effect_transition(EffectLedgerState::Prepare, EffectLedgerState::Execute)?;
+    let transition = EffectLedgerTransitionRecord::new(
+        idempotency_key,
+        EffectLedgerState::Prepare,
+        EffectLedgerState::Execute,
+        1,
+        None,
+        None,
+    )?;
+    let entry = DispatchOutboxEntry {
+        idempotency_key: idempotency_key.to_owned(),
+        state: EffectLedgerState::Execute,
+        fence: 1,
+        request: request.clone(),
+        receipt_digest: None,
+        receipt: None,
+        reason: None,
+        transitions: vec![transition],
+    };
+    entries.insert(idempotency_key.to_owned(), entry.clone());
+    Ok(OutboxReserveOutcome::ExecuteAcquired(entry))
+}
+
+fn apply_mark_committed(
+    entries: &mut BTreeMap<String, DispatchOutboxEntry>,
+    idempotency_key: &str,
+    receipt: &ExternalProviderReceipt,
+) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+    let entry = entries
+        .get_mut(idempotency_key)
+        .ok_or_else(|| DispatchOutboxError::NotFound(idempotency_key.to_owned()))?;
+    validate_effect_transition(entry.state, EffectLedgerState::Commit)?;
+    let receipt_digest = compute_provider_receipt_digest(receipt)?;
+    let next_fence = entry.fence.checked_add(1).ok_or_else(|| {
+        DispatchOutboxError::Storage("overflow no contador de fence do outbox".into())
+    })?;
+    let transition = EffectLedgerTransitionRecord::new(
+        idempotency_key,
+        entry.state,
+        EffectLedgerState::Commit,
+        next_fence,
+        Some(receipt_digest.clone()),
+        None,
+    )?;
+    entry.state = EffectLedgerState::Commit;
+    entry.fence = next_fence;
+    entry.receipt_digest = Some(receipt_digest);
+    entry.receipt = Some(receipt.clone());
+    entry.reason = None;
+    entry.transitions.push(transition);
+    Ok(entry.clone())
+}
+
+fn apply_mark_reconciliation_required(
+    entries: &mut BTreeMap<String, DispatchOutboxEntry>,
+    idempotency_key: &str,
+    reason: &str,
+) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+    let entry = entries
+        .get_mut(idempotency_key)
+        .ok_or_else(|| DispatchOutboxError::NotFound(idempotency_key.to_owned()))?;
+    validate_effect_transition(entry.state, EffectLedgerState::ReconciliationRequired)?;
+    let next_fence = entry.fence.checked_add(1).ok_or_else(|| {
+        DispatchOutboxError::Storage("overflow no contador de fence do outbox".into())
+    })?;
+    let transition = EffectLedgerTransitionRecord::new(
+        idempotency_key,
+        entry.state,
+        EffectLedgerState::ReconciliationRequired,
+        next_fence,
+        None,
+        Some(reason.to_owned()),
+    )?;
+    entry.state = EffectLedgerState::ReconciliationRequired;
+    entry.fence = next_fence;
+    entry.reason = Some(reason.to_owned());
+    entry.transitions.push(transition);
+    Ok(entry.clone())
+}
+
+fn apply_mark_compensated(
+    entries: &mut BTreeMap<String, DispatchOutboxEntry>,
+    idempotency_key: &str,
+    reason: &str,
+) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+    let entry = entries
+        .get_mut(idempotency_key)
+        .ok_or_else(|| DispatchOutboxError::NotFound(idempotency_key.to_owned()))?;
+    validate_effect_transition(entry.state, EffectLedgerState::Compensate)?;
+    let next_fence = entry.fence.checked_add(1).ok_or_else(|| {
+        DispatchOutboxError::Storage("overflow no contador de fence do outbox".into())
+    })?;
+    let transition = EffectLedgerTransitionRecord::new(
+        idempotency_key,
+        entry.state,
+        EffectLedgerState::Compensate,
+        next_fence,
+        None,
+        Some(reason.to_owned()),
+    )?;
+    entry.state = EffectLedgerState::Compensate;
+    entry.fence = next_fence;
+    entry.reason = Some(reason.to_owned());
+    entry.transitions.push(transition);
+    Ok(entry.clone())
+}
+
+fn count_pending_reconciliation(entries: &BTreeMap<String, DispatchOutboxEntry>) -> usize {
+    entries
+        .values()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EffectLedgerState::Execute | EffectLedgerState::ReconciliationRequired
+            )
+        })
+        .count()
+}
+
+/// Implementação em memória do [`DurableDispatchOutbox`] com validação estrita das
+/// transições do Effect Ledger (usada como padrão seguro em testes e instâncias locais).
+#[derive(Debug, Default)]
+pub struct InMemoryDurableDispatchOutbox {
+    entries: Mutex<BTreeMap<String, DispatchOutboxEntry>>,
+}
+
+impl InMemoryDurableDispatchOutbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_entries(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, DispatchOutboxEntry>>, DispatchOutboxError>
+    {
+        self.entries
+            .lock()
+            .map_err(|_| DispatchOutboxError::Storage("mutex do outbox envenenado".into()))
+    }
+}
+
+#[async_trait]
+impl DurableDispatchOutbox for InMemoryDurableDispatchOutbox {
+    async fn begin_execute(
+        &self,
+        idempotency_key: &str,
+        request: &ExternalProviderRequest,
+    ) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        apply_begin_execute(&mut guard, idempotency_key, request)
+    }
+
+    async fn mark_committed(
+        &self,
+        idempotency_key: &str,
+        receipt: &ExternalProviderReceipt,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        apply_mark_committed(&mut guard, idempotency_key, receipt)
+    }
+
+    async fn mark_reconciliation_required(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        apply_mark_reconciliation_required(&mut guard, idempotency_key, reason)
+    }
+
+    async fn mark_compensated(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        apply_mark_compensated(&mut guard, idempotency_key, reason)
+    }
+
+    async fn get_entry(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError> {
+        let guard = self.lock_entries()?;
+        Ok(guard.get(idempotency_key).cloned())
+    }
+
+    async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError> {
+        let guard = self.lock_entries()?;
+        Ok(count_pending_reconciliation(&guard))
+    }
+}
+
+#[async_trait]
+impl PostCrashReconciliationSource for InMemoryDurableDispatchOutbox {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        DurableDispatchOutbox::pending_reconciliation_count(self)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Implementação durável em arquivo do [`DurableDispatchOutbox`] com escrita atômica
+/// (`arquivo temporário + sync_all + rename`) e recarga fail-closed pós-crash.
+#[derive(Debug)]
+pub struct FileDurableDispatchOutbox {
+    path: PathBuf,
+    entries: Mutex<BTreeMap<String, DispatchOutboxEntry>>,
+}
+
+impl FileDurableDispatchOutbox {
+    /// Abre (ou inicializa) um outbox durável no caminho especificado, validando em modo
+    /// fail-closed todas as entradas persistidas anteriormente.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchOutboxError> {
+        let path = path.as_ref().to_path_buf();
+        let entries = if path.exists() {
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "falha ao ler arquivo do outbox durável ({}): {e}",
+                    path.display()
+                ))
+            })?;
+            if raw.trim().is_empty() {
+                BTreeMap::new()
+            } else {
+                let loaded: BTreeMap<String, DispatchOutboxEntry> = serde_json::from_str(&raw)
+                    .map_err(|e| {
+                        DispatchOutboxError::Storage(format!(
+                            "JSON corrompido no outbox durável ({}): {e}",
+                            path.display()
+                        ))
+                    })?;
+                for (key, entry) in &loaded {
+                    validate_outbox_entry(key, entry)?;
+                }
+                loaded
+            }
+        } else {
+            BTreeMap::new()
+        };
+
+        Ok(Self {
+            path,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn lock_entries(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, DispatchOutboxEntry>>, DispatchOutboxError>
+    {
+        self.entries
+            .lock()
+            .map_err(|_| DispatchOutboxError::Storage("mutex do outbox durável envenenado".into()))
+    }
+
+    fn persist_atomic(
+        &self,
+        entries: &BTreeMap<String, DispatchOutboxEntry>,
+    ) -> Result<(), DispatchOutboxError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    DispatchOutboxError::Storage(format!(
+                        "falha ao criar diretório do outbox durável ({}): {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(entries).map_err(|e| {
+            DispatchOutboxError::Storage(format!("falha ao serializar outbox durável: {e}"))
+        })?;
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            self.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("exec-outbox"),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        let mut file = fs::File::create(&tmp_path).map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha ao criar arquivo temporário do outbox ({}): {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(&encoded).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchOutboxError::Storage(format!(
+                "falha ao gravar arquivo temporário do outbox ({}): {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchOutboxError::Storage(format!(
+                "falha ao sincronizar (fsync) outbox durável ({}): {e}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(file);
+        fs::rename(&tmp_path, &self.path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchOutboxError::Storage(format!(
+                "falha ao renomear atomicamente outbox durável para {}: {e}",
+                self.path.display()
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DurableDispatchOutbox for FileDurableDispatchOutbox {
+    async fn begin_execute(
+        &self,
+        idempotency_key: &str,
+        request: &ExternalProviderRequest,
+    ) -> Result<OutboxReserveOutcome, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        let mut staged = guard.clone();
+        let outcome = apply_begin_execute(&mut staged, idempotency_key, request)?;
+        if matches!(outcome, OutboxReserveOutcome::ExecuteAcquired(_)) {
+            self.persist_atomic(&staged)?;
+            *guard = staged;
+        }
+        Ok(outcome)
+    }
+
+    async fn mark_committed(
+        &self,
+        idempotency_key: &str,
+        receipt: &ExternalProviderReceipt,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        let mut staged = guard.clone();
+        let entry = apply_mark_committed(&mut staged, idempotency_key, receipt)?;
+        self.persist_atomic(&staged)?;
+        *guard = staged;
+        Ok(entry)
+    }
+
+    async fn mark_reconciliation_required(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        let mut staged = guard.clone();
+        let entry = apply_mark_reconciliation_required(&mut staged, idempotency_key, reason)?;
+        self.persist_atomic(&staged)?;
+        *guard = staged;
+        Ok(entry)
+    }
+
+    async fn mark_compensated(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError> {
+        let mut guard = self.lock_entries()?;
+        let mut staged = guard.clone();
+        let entry = apply_mark_compensated(&mut staged, idempotency_key, reason)?;
+        self.persist_atomic(&staged)?;
+        *guard = staged;
+        Ok(entry)
+    }
+
+    async fn get_entry(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError> {
+        let guard = self.lock_entries()?;
+        Ok(guard.get(idempotency_key).cloned())
+    }
+
+    async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError> {
+        let guard = self.lock_entries()?;
+        Ok(count_pending_reconciliation(&guard))
+    }
+}
+
+#[async_trait]
+impl PostCrashReconciliationSource for FileDurableDispatchOutbox {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        DurableDispatchOutbox::pending_reconciliation_count(self)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Adaptador que expõe qualquer [`DurableDispatchOutbox`] como [`PostCrashReconciliationSource`]
+/// para acoplamento direto à barreira `/readyz` (`PostCrashReconciliationBarrier`).
+pub struct OutboxReconciliationSource {
+    outbox: Arc<dyn DurableDispatchOutbox>,
+}
+
+impl OutboxReconciliationSource {
+    pub fn new(outbox: Arc<dyn DurableDispatchOutbox>) -> Self {
+        Self { outbox }
+    }
+}
+
+#[async_trait]
+impl PostCrashReconciliationSource for OutboxReconciliationSource {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        self.outbox
+            .pending_reconciliation_count()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn is_pre_dispatch_unconfigured_error(err: &str) -> bool {
+    err.contains("external provider not configured")
 }
 
 /// Fail-closed default provider client used when no external provider is configured.
@@ -290,8 +1015,8 @@ pub fn load_provider_client_from_env() -> Result<Arc<dyn ExternalProviderClient>
     Ok(Arc::new(client))
 }
 
-/// Host-owned executor that couples `LiveDispatchPipeline` to `arkhe-exec-adapter`
-/// and a configured [`ExternalProviderClient`].
+/// Host-owned executor that couples `LiveDispatchPipeline` to `arkhe-exec-adapter`,
+/// a [`DurableDispatchOutbox`], and a configured [`ExternalProviderClient`].
 pub struct ExecAdapterCapabilityExecutor<C: EvidenceCommitter + Send + Sync + 'static> {
     store: Arc<C>,
     registry: Registry,
@@ -299,6 +1024,7 @@ pub struct ExecAdapterCapabilityExecutor<C: EvidenceCommitter + Send + Sync + 's
     module_id: String,
     module_version: String,
     provider: Arc<dyn ExternalProviderClient>,
+    outbox: Arc<dyn DurableDispatchOutbox>,
 }
 
 impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor<C> {
@@ -316,6 +1042,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
             module_id: module_id.into(),
             module_version: module_version.into(),
             provider: Arc::new(UnconfiguredProviderClient),
+            outbox: Arc::new(InMemoryDurableDispatchOutbox::new()),
         }
     }
 
@@ -323,6 +1050,19 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
     pub fn with_provider(mut self, provider: Arc<dyn ExternalProviderClient>) -> Self {
         self.provider = provider;
         self
+    }
+
+    /// Acopla um [`DurableDispatchOutbox`] explícito (por exemplo, [`FileDurableDispatchOutbox`])
+    /// para persistir `Prepare -> Execute` antes da chamada HTTP e marcar
+    /// `RECONCILIATION_REQUIRED` em caso de timeout ou erro ambíguo.
+    pub fn with_outbox(mut self, outbox: Arc<dyn DurableDispatchOutbox>) -> Self {
+        self.outbox = outbox;
+        self
+    }
+
+    /// Retorna referência ao [`DurableDispatchOutbox`] acoplado a este executor.
+    pub fn outbox(&self) -> &Arc<dyn DurableDispatchOutbox> {
+        &self.outbox
     }
 
     /// Default host executor configured with `NoDirectIdentifier` deterministic invariant
@@ -344,10 +1084,18 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
 
     /// Build the default host executor wired to external providers loaded from
     /// `ARKHE_EXEC_PROVIDERS_PATH` or `ARKHE_EXEC_PROVIDERS_JSON` (failing closed
-    /// on dispatch if unconfigured).
+    /// on dispatch if unconfigured), and optionally backed by `ARKHE_EXEC_OUTBOX_PATH`.
     pub fn from_env_with_store(store: Arc<C>) -> Result<Self, String> {
         let provider = load_provider_client_from_env()?;
-        Ok(Self::default_with_store(store).with_provider(provider))
+        let mut executor = Self::default_with_store(store).with_provider(provider);
+        if let Ok(path) = env::var("ARKHE_EXEC_OUTBOX_PATH") {
+            if !path.trim().is_empty() {
+                let outbox = FileDurableDispatchOutbox::open(path.trim())
+                    .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
+                executor = executor.with_outbox(Arc::new(outbox));
+            }
+        }
+        Ok(executor)
     }
 
     /// Returns the default `InvariantProfile` matching [`Self::default_with_store`].
@@ -376,8 +1124,60 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
         }
 
         let intent_digest = intent.digest();
-        let operation_id = intent.operation_id();
-        let operation_id_hex = operation_id.to_hex();
+        let operation_id_hex = deterministic_idempotency_key(intent);
+        let idempotency_key = operation_id_hex.clone();
+
+        // Fail-closed: bloqueia reenvio duplicado antes mesmo de readmitir artefatos
+        // se a operação já estiver em Execute, RECONCILIATION_REQUIRED ou Compensate,
+        // e retorna replay idempotente quando já confirmada em Commit.
+        if let Some(existing) = self
+            .outbox
+            .get_entry(&idempotency_key)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if existing.request.intent_digest != intent_digest.to_hex() {
+                return Err(DispatchOutboxError::ConflictingRequest {
+                    idempotency_key,
+                    expected: existing.request.intent_digest,
+                    actual: intent_digest.to_hex(),
+                }
+                .to_string());
+            }
+            match existing.state {
+                EffectLedgerState::Commit => {
+                    let provider_receipt = existing.receipt.ok_or_else(|| {
+                        format!(
+                            "FAIL_CLOSED: entrada Commit sem recibo persistido no outbox (idempotency_key={idempotency_key})"
+                        )
+                    })?;
+                    return encode_local_execution_receipt(&existing.request, &provider_receipt);
+                }
+                EffectLedgerState::Execute | EffectLedgerState::ReconciliationRequired => {
+                    let reason = existing.reason.unwrap_or_else(|| {
+                        "despacho anterior em voo ou sem confirmação definitiva".to_owned()
+                    });
+                    return Err(DispatchOutboxError::ReconciliationRequired {
+                        idempotency_key,
+                        state: existing.state,
+                        reason,
+                    }
+                    .to_string());
+                }
+                EffectLedgerState::Compensate => {
+                    let reason = existing
+                        .reason
+                        .unwrap_or_else(|| "operação compensada".to_owned());
+                    return Err(DispatchOutboxError::Compensated {
+                        idempotency_key,
+                        reason,
+                    }
+                    .to_string());
+                }
+                EffectLedgerState::Prepare => {}
+            }
+        }
+
         let intent_type_str = format!("{:?}", intent.intent_type);
         let artifact = serde_json::to_vec(&json!({
             "intent_digest": intent_digest.to_hex(),
@@ -410,7 +1210,7 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
         let provider_request = ExternalProviderRequest {
             intent_digest: intent_digest.to_hex(),
             operation_id: operation_id_hex.clone(),
-            idempotency_key: operation_id_hex.clone(),
+            idempotency_key: idempotency_key.clone(),
             requested_by: intent.requested_by.clone(),
             intent_type: intent_type_str,
             target: intent.target.to_hex(),
@@ -422,25 +1222,79 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> AsyncCapabilityExecutor
             module_id: self.module_id.clone(),
         };
 
-        let provider_receipt = self.provider.dispatch(&provider_request).await?;
+        let provider_receipt = match self
+            .outbox
+            .begin_execute(&idempotency_key, &provider_request)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            OutboxReserveOutcome::AlreadyCommitted(entry) => {
+                let receipt = entry.receipt.ok_or_else(|| {
+                    format!(
+                        "FAIL_CLOSED: entrada Commit sem recibo persistido no outbox (idempotency_key={idempotency_key})"
+                    )
+                })?;
+                return encode_local_execution_receipt(&entry.request, &receipt);
+            }
+            OutboxReserveOutcome::ExecuteAcquired(_) => {
+                match self.provider.dispatch(&provider_request).await {
+                    Ok(receipt) => {
+                        self.outbox
+                            .mark_committed(&idempotency_key, &receipt)
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "FAIL_CLOSED: falha ao confirmar Commit no outbox durável após resposta do provedor (idempotency_key={idempotency_key}): {e}"
+                                )
+                            })?;
+                        receipt
+                    }
+                    Err(err) => {
+                        if is_pre_dispatch_unconfigured_error(&err) {
+                            let _ = self.outbox.mark_compensated(&idempotency_key, &err).await;
+                            return Err(err);
+                        }
+                        let reason = format!("{DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED}: {err}");
+                        self.outbox
+                            .mark_reconciliation_required(&idempotency_key, &reason)
+                            .await
+                            .map_err(|outbox_err| {
+                                format!(
+                                    "FAIL_CLOSED: falha ao registrar RECONCILIATION_REQUIRED no outbox durável (idempotency_key={idempotency_key}): {outbox_err}; erro original: {err}"
+                                )
+                            })?;
+                        return Err(format!(
+                            "FAIL_CLOSED: {DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED} (idempotency_key={idempotency_key}): {err}"
+                        ));
+                    }
+                }
+            }
+        };
 
-        serde_json::to_vec(&json!({
-            "execution_mode": "local_artifact_admission",
-            "intent_digest": intent_digest.to_hex(),
-            "operation_id": operation_id_hex,
-            "idempotency_key": provider_request.idempotency_key,
-            "analysis_digest": admission.analysis_hash().to_hex(),
-            "source_digest": admission.source.to_hex(),
-            "output_digest": admission.output.to_hex(),
-            "invariant_id": self.invariant_id,
-            "module_id": self.module_id,
-            "provider_id": provider_receipt.provider_id,
-            "provider_receipt_id": provider_receipt.receipt_id,
-            "provider_status": provider_receipt.status,
-            "provider_receipt": provider_receipt.raw,
-        }))
-        .map_err(|e| format!("falha ao codificar recibo de execução local: {e}"))
+        encode_local_execution_receipt(&provider_request, &provider_receipt)
     }
+}
+
+fn encode_local_execution_receipt(
+    provider_request: &ExternalProviderRequest,
+    provider_receipt: &ExternalProviderReceipt,
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&json!({
+        "execution_mode": "local_artifact_admission",
+        "intent_digest": provider_request.intent_digest,
+        "operation_id": provider_request.operation_id,
+        "idempotency_key": provider_request.idempotency_key,
+        "analysis_digest": provider_request.analysis_digest,
+        "source_digest": provider_request.source_digest,
+        "output_digest": provider_request.output_digest,
+        "invariant_id": provider_request.invariant_id,
+        "module_id": provider_request.module_id,
+        "provider_id": provider_receipt.provider_id,
+        "provider_receipt_id": provider_receipt.receipt_id,
+        "provider_status": provider_receipt.status,
+        "provider_receipt": provider_receipt.raw,
+    }))
+    .map_err(|e| format!("falha ao codificar recibo de execução local: {e}"))
 }
 
 /// Fenced broker enqueue executor for external/protected effects.
