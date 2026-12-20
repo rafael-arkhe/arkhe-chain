@@ -67,6 +67,8 @@ from arkhe_rsi_jax.rsi_core import (  # noqa: E402, F401
     STEP_BOUND_MARGIN,
     AdamState,
     R_operator,
+    RsiPreregProtocol,
+    RsiPreregProtocolError,
     RSIState,
     SgdState,
     _all_finite,
@@ -156,19 +158,31 @@ def train(
     eval_key=None,
     train_key_mode=None,
     max_backtrack_steps=DEFAULT_MAX_BACKTRACK_STEPS,
+    prereg_protocol: RsiPreregProtocol | None = None,
 ):
     if train_key_mode is None:
         train_key_mode = "fixed" if mode == "explore" else "stochastic"
+    protocol = (
+        prereg_protocol
+        if prereg_protocol is not None
+        else RsiPreregProtocol.create(
+            steps=steps,
+            lr=lr,
+            max_weight_norm=max_weight_norm,
+            max_spectral_norm=max_spectral_norm,
+            max_1d_rms=max_1d_rms,
+            protocol_id=f"arkhe.rsi.prereg.{SCRIPT_VERSION.lower()}.{mode}",
+        )
+    )
     return rsi_core.run_training_loop(
         state,
         key,
         loss_fn=_loss,
+        prereg_protocol=protocol,
         loss_extra_args=(mode, eig_jitter),
         value_and_grad_fn=value_and_grad,
         sample_pair_fn=sample_pair,
         density_matrix_fn=density_matrix,
-        steps=steps,
-        lr=lr,
         mode=mode,
         optimizer=optimizer,
         n_samples=n_samples,
@@ -176,9 +190,6 @@ def train(
         clip_norm=clip_norm,
         eig_jitter=eig_jitter,
         weight_decay=weight_decay,
-        max_weight_norm=max_weight_norm,
-        max_spectral_norm=max_spectral_norm,
-        max_1d_rms=max_1d_rms,
         warmup_steps=warmup_steps,
         max_backtrack_steps=max_backtrack_steps,
         eval_key=eval_key,
