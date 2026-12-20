@@ -11,13 +11,12 @@ Sem acoplamento a PyTorch/JAX e sem replicar acumuladores de `arkhe-rsi-jax`.
 
 from __future__ import annotations
 
-import hashlib
 import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentContractError
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
@@ -145,6 +144,22 @@ def _normalize_param_groups(groups: Any, field_name: str) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
+def _require_optional_hex64(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) != 64:
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve ser um digest SHA-256 hexadecimal minúsculo de 64 chars: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    if any(ch not in "0123456789abcdef" for ch in value):
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' contém caracteres fora de hexadecimal minúsculo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
 def _validate_strictly_increasing_ints(values: Any, field_name: str) -> tuple[int, ...]:
     if not isinstance(values, (tuple, list)):
         raise PretrainingArchContractError(
@@ -221,6 +236,8 @@ class MuPCoordinateCheckSpec:
     optimal_lr_drift: float = 0.0
     max_optimal_lr_drift: float = 0.15
     hyperparams_exported: bool = False
+    evidence_digest: str | None = None
+    measured_widths: tuple[int, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação de coordinate check μP em formato canônico."""
@@ -232,10 +249,19 @@ class MuPCoordinateCheckSpec:
         widths = _validate_strictly_increasing_ints(
             self.transfer_ladder_widths, "transfer_ladder_widths"
         )
+        measured_widths = _validate_strictly_increasing_ints(
+            self.measured_widths, "measured_widths"
+        )
         if widths and scales and len(widths) != len(scales):
             raise PretrainingArchContractError(
                 "transfer_ladder_widths deve ter o mesmo comprimento que transfer_ladder_scales_m.",
                 reason="mup_ladder_width_scale_length_mismatch",
+            )
+        evidence_digest = _require_optional_hex64(self.evidence_digest, "evidence_digest")
+        if evidence_digest is not None and coord_passed and len(measured_widths) < 2:
+            raise PretrainingArchContractError(
+                "evidence_digest de coordinate check aprovado exige ao menos 2 larguras em measured_widths.",
+                reason="mup_evidence_requires_measured_widths",
             )
         drift = _require_finite_float(self.optimal_lr_drift, "optimal_lr_drift", min_value=0.0)
         max_drift = _require_finite_float(
@@ -244,8 +270,10 @@ class MuPCoordinateCheckSpec:
         exported = _require_bool(self.hyperparams_exported, "hyperparams_exported")
         return {
             "coordinate_check_passed": coord_passed,
+            "evidence_digest": evidence_digest,
             "hyperparams_exported": exported,
             "max_optimal_lr_drift": round(max_drift, 9),
+            "measured_widths": list(measured_widths),
             "mup_enabled": mup_enabled,
             "optimal_lr_drift": round(drift, 9),
             "transfer_ladder_scales_m": list(scales),
@@ -327,7 +355,7 @@ class PretrainingArchitectureOptimizerContract:
 
     def contract_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do contrato validado."""
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+        return sha256_canonical(self.to_canonical_dict())
 
 
 def _validate_scale_tier_and_architecture(
