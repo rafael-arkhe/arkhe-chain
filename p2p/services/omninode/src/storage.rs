@@ -1,5 +1,5 @@
 use arkhe_omninode_client::CidV1;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,10 +43,13 @@ pub trait ChunkStore: Send + Sync {
 }
 
 /// Implementação SQLite WAL durável de [`ChunkStore`] usando `PRAGMA journal_mode = WAL`,
-/// `PRAGMA synchronous = FULL` e transações `BEGIN IMMEDIATE`.
+/// `PRAGMA synchronous = FULL`, transações `BEGIN IMMEDIATE` e conexões somente-leitura
+/// dedicadas para leituras e sondas de saúde sem contenção com o escritor.
 pub struct SqliteChunkStore {
     path: Option<PathBuf>,
     conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
+    health_conn: Option<Mutex<Connection>>,
 }
 
 impl SqliteChunkStore {
@@ -69,6 +72,16 @@ impl SqliteChunkStore {
         let conn = Connection::open_in_memory()
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         Self::configure_and_init(conn, None)
+    }
+
+    fn open_read_only_connection(path: &Path) -> Result<Connection, ChunkStorageError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        Ok(conn)
     }
 
     fn configure_and_init(
@@ -97,9 +110,20 @@ impl SqliteChunkStore {
         )
         .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
 
+        let (read_conn, health_conn) = if let Some(ref db_path) = path {
+            (
+                Some(Mutex::new(Self::open_read_only_connection(db_path)?)),
+                Some(Mutex::new(Self::open_read_only_connection(db_path)?)),
+            )
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             path,
             conn: Mutex::new(conn),
+            read_conn,
+            health_conn,
         })
     }
 
@@ -128,8 +152,8 @@ impl ChunkStore for SqliteChunkStore {
     }
 
     fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
-        let conn = self
-            .conn
+        let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
             .lock()
             .map_err(|_| ChunkStorageError::LockPoisoned)?;
         conn.query_row(
@@ -142,8 +166,11 @@ impl ChunkStore for SqliteChunkStore {
     }
 
     fn health_check(&self) -> Result<(), ChunkStorageError> {
-        let conn = self
-            .conn
+        if self.conn.is_poisoned() {
+            return Err(ChunkStorageError::LockPoisoned);
+        }
+        let conn_mutex = self.health_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
             .lock()
             .map_err(|_| ChunkStorageError::LockPoisoned)?;
         let _: i64 = conn
@@ -232,13 +259,14 @@ impl ChunkStorage {
         self.store.get_chunk(cid)
     }
 
-    /// Lê um chunk por CID de forma assíncrona com limite de concorrência (semáforo) e timeout.
+    /// Lê um chunk por CID de forma assíncrona via `spawn_blocking`,
+    /// com limite de concorrência (semáforo) e timeout.
     pub async fn get_by_cid_str_async(
         &self,
         cid: String,
     ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
         let deadline = Instant::now() + self.read_timeout;
-        let _permit = tokio::time::timeout_at(
+        let permit = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             Arc::clone(&self.read_semaphore).acquire_owned(),
         )
@@ -246,7 +274,21 @@ impl ChunkStorage {
         .map_err(|_| ChunkStorageError::Timeout)?
         .map_err(|_| ChunkStorageError::LockPoisoned)?;
 
-        self.store.get_chunk(&cid)
+        let store = Arc::clone(&self.store);
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.get_chunk(&cid)
+        });
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout(remaining, handle)
+            .await
+            .map_err(|_| ChunkStorageError::Timeout)?
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de leitura de chunk: {err}"
+                ))
+            })?
     }
 
     /// Verifica se o armazenamento local de chunks SQLite WAL está saudável e acessível.
@@ -254,10 +296,11 @@ impl ChunkStorage {
         self.store.health_check().is_ok()
     }
 
-    /// Verifica de forma assíncrona se o armazenamento local de chunks está saudável dentro do timeout.
+    /// Verifica de forma assíncrona via `spawn_blocking` se o armazenamento local de chunks
+    /// está saudável dentro do timeout configurado.
     pub async fn is_healthy_async(&self) -> bool {
         let deadline = Instant::now() + self.health_check_timeout;
-        let Ok(Ok(_permit)) = tokio::time::timeout_at(
+        let Ok(Ok(permit)) = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             Arc::clone(&self.health_semaphore).acquire_owned(),
         )
@@ -266,7 +309,17 @@ impl ChunkStorage {
             return false;
         };
 
-        self.store.health_check().is_ok()
+        let store = Arc::clone(&self.store);
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.health_check()
+        });
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        matches!(
+            tokio::time::timeout(remaining, handle).await,
+            Ok(Ok(Ok(())))
+        )
     }
 }
 
