@@ -1,6 +1,6 @@
 xss_audit:
-  commit: "a81e233b2"
-  gate_version: "0.6"
+  commit: "57e1dac2a"
+  gate_version: "1.0"
   gate_mode: "ratchet"
   framework:
     nextjs_version: "15.5.28"
@@ -9,12 +9,13 @@ xss_audit:
     react_version_tt_ok: true
     root_layout_dynamic: false
     style_src_unsafe_inline: true # accepted Next.js state, not debt
-  files_scanned: 111
+  files_scanned: 112
   sinks_mapped: 0
   sinks_unknown: 0
   trust_types:
     enforced_header: false
     report_only: true
+    allow_duplicates: false
     policies_named: ["default","nextjs","nextjs#bundler"]
   isolated_worlds:
     mechanism_present: false # requires live iframe Playwright probe
@@ -33,6 +34,8 @@ xss_audit:
     object_src_none: true
     form_action_restricted: true
     base_uri_restricted: true
+    frame_ancestors_restricted: true
+    x_content_type_options_nosniff: true
     unsafe_inline_with_nonce: false
     cache_control_no_store: false
     vary_cookie_or_auth: false
@@ -45,6 +48,8 @@ xss_audit:
     passthrough_policies: 0
     escape_hatches: 0
     dangerous_schemes: 0
+    exfil_gadgets: 0
+    dompurify_config_violations: 0
   probes:
     - context: "HTML_BODY"
       canary: "71025223"
