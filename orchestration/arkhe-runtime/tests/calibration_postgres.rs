@@ -157,6 +157,8 @@ async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
         token: token.into(),
         delegation_key: None,
         allow_static_dev_token: true,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     }));
 
     // Unauthenticated request must return 401.
@@ -428,6 +430,8 @@ async fn calibration_burst_coalesces_reconciliations_and_matches_v1_digest() {
         token: token.into(),
         delegation_key: None,
         allow_static_dev_token: true,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     }));
 
     // Submit 20 resolved pairs in a tight concurrent burst.
@@ -695,6 +699,8 @@ async fn calibration_pairs_http_latency_constant_from_100_to_10000_pairs() {
         token: token.into(),
         delegation_key: None,
         allow_static_dev_token: true,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     }));
 
     async fn seed_pairs(store: &PgWormGraph, cohort_digest: Digest32, start: u32, end: u32) {

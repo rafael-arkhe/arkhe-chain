@@ -1,6 +1,8 @@
-//! Testes de consumidor/integração na fronteira IPC validando a separação
-//! criptográfica de chaves autor/replicador e a declaração fail-closed de COI
-//! em [`IsolatedAttestationService`] e `ipc.rs`.
+//! Testes de consumidor/integração validando a separação criptográfica de chaves
+//! autor/replicador e declarações fail-closed de conflito de interesse (COI) tanto
+//! na fronteira IPC (`ThirdPartyAttestationHeader` -> `ConflictOfInterestRejected`)
+//! quanto em [`IsolatedAttestationService`] (`AttestationIdentity` / `CoiDeclaration`
+//! -> `CoiViolation`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,9 +13,10 @@ use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationPersistence,
-    AttestationPersistenceError, AttestationRequest, CoiDeclaration, DurablePersistenceProof,
-    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
-    DEFAULT_WINDOW_SECS,
+    AttestationPersistenceError, AttestationRequest, AuthorIdentity, CoiDeclaration,
+    DurablePersistenceProof, IndependentReplicatorIdentity, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState, SignedCoiDeclaration,
+    ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -23,7 +26,7 @@ use arkhe_core::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState, SignedConstitutionalAttestation};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
@@ -39,7 +42,7 @@ impl CountingPersistence {
         }
     }
 
-    fn count(&self) -> usize {
+    fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
 }
@@ -52,7 +55,7 @@ impl AttestationPersistence for CountingPersistence {
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         let leaf_index = u64::try_from(self.calls.fetch_add(1, Ordering::SeqCst)).unwrap_or(0);
         let op_hex = attestation.payload.operation_id.to_hex();
-        let root = Digest32::blake3(b"TEST:COI-MMR-ROOT:v1\0", op_hex.as_bytes());
+        let root = Digest32::blake3(b"TEST:COI-PERSIST-ROOT:v1\0", op_hex.as_bytes());
         Ok(DurablePersistenceProof {
             operation_id_hex: op_hex,
             mmr_root_hex: root.to_hex(),
@@ -80,7 +83,7 @@ fn build_service(db_path: &Path) -> Arc<IsolatedAttestationService> {
         .expect("semear estado gênese");
     Arc::new(
         IsolatedAttestationService::new(
-            SigningKey::from_bytes(&[0x42u8; 32]),
+            SigningKey::from_bytes(&[0x5Bu8; 32]),
             ledger,
             DEFAULT_WINDOW_SECS,
         )
@@ -102,11 +105,11 @@ fn build_request(
     let policy = PolicyBinding {
         policy_id: "ipc-third-party-coi-policy".into(),
         version: 1,
-        policy_digest: Digest32::blake3(b"COI:POLICY", b"ipc-third-party-coi-policy"),
+        policy_digest: Digest32::blake3(b"IPC:COI:POLICY", b"ipc-third-party-coi-policy"),
     };
-    let source = Digest32::blake3(b"COI:SOURCE", req_id);
-    let params = Digest32::blake3(b"COI:PARAMS", req_id);
-    let target = Digest32::blake3(b"COI:TARGET", req_id);
+    let source = Digest32::blake3(b"IPC:COI:SOURCE", req_id);
+    let params = Digest32::blake3(b"IPC:COI:PARAMS", req_id);
+    let target = Digest32::blake3(b"IPC:COI:TARGET", req_id);
     let worker = WorkerExecutionRecord {
         classification: None,
         operation: Some(CognitiveOperation::Analyze),
@@ -169,6 +172,34 @@ fn build_request(
     }
 }
 
+fn build_valid_request(
+    req_id: &[u8],
+    claimed_created_at: i64,
+    now_epoch: i64,
+) -> AttestationRequest {
+    build_request(
+        req_id,
+        AttestationIdentity::Internal,
+        claimed_created_at,
+        now_epoch,
+    )
+}
+
+fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttestationHeader {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_010),
+    )
+    .expect("assinar declaração de COI válida")
+}
+
 async fn wait_for_socket(socket_path: &Path) {
     for _ in 0..80 {
         if socket_path.exists() {
@@ -208,10 +239,89 @@ async fn rejects_replication_attestation_with_same_author_key() {
     });
     wait_for_socket(&socket_path).await;
 
+    // 1. Mesmo par de chaves Ed25519 no ThirdPartyAttestationHeader (fronteira IPC).
+    let req_header_coi = build_valid_request(b"req-coi-same-key-1", 1_000, 1_010);
+    let op_id = req_header_coi.intent.operation_id();
+    let shared_sk = SigningKey::from_bytes(&[0x42u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &shared_sk.verifying_key());
+    let mut header_same_key = ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-masquerade",
+        &shared_sk,
+        op_id,
+        "Declaro ausência de conflito de interesse.",
+        1_010,
+    )
+    .expect("assinar cabeçalho com mesma chave");
+
+    let policy_version_digest = req_header_coi.policy.policy_digest;
+    let resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req_header_coi.clone()),
+            third_party_header: Some(header_same_key.clone()),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC estruturada em COI por chave coincidente");
+
+    assert!(
+        !resp.ok,
+        "atestação com author_pubkey == replicator_pubkey deve ser rejeitada fail-closed"
+    );
+    assert_eq!(
+        resp.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp.attestation.is_none());
+    assert!(resp.persistence_proof.is_none());
+    assert!(resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FAIL_CLOSED"));
+    assert_eq!(
+        persistence.call_count(),
+        0,
+        "persistência jamais deve ser invocada quando COI é rejeitado"
+    );
+    assert!(
+        !service
+            .ledger()
+            .has_replayed(op_id)
+            .expect("consultar replay journal"),
+        "rejeição de COI na fronteira IPC não pode mutar o ledger SQLite"
+    );
+
+    // Tentativa de evasão mudando caixa hexadecimal (uppercase) também deve ser rejeitada.
+    header_same_key.replicator.replicator_pubkey_hex = header_same_key
+        .replicator
+        .replicator_pubkey_hex
+        .to_uppercase();
+    let resp_upper = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req_header_coi),
+            third_party_header: Some(header_same_key),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC estruturada em COI com hex maiúsculo");
+
+    assert!(!resp_upper.ok);
+    assert_eq!(
+        resp_upper.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_upper.attestation.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    // 2. Mesmo material de chave em AttestationIdentity::ThirdPartyReplication (camada verifier.rs).
     let author_key = key_hex_from_seed(0x11);
-    // Mesmo material de chave em maiúsculas com espaços para garantir normalização criptográfica.
     let same_key_upper = format!("  {}  ", author_key.to_uppercase());
-    let req = build_request(
+    let req_verifier_coi = build_request(
         b"req-coi-same-key-1",
         AttestationIdentity::ThirdPartyReplication {
             author_key_hex: author_key.clone(),
@@ -224,41 +334,44 @@ async fn rejects_replication_attestation_with_same_author_key() {
         1_000,
         1_010,
     );
-
-    let policy_version_digest = req.policy.policy_digest;
-    let resp = send_ipc_command(
+    let valid_header = build_valid_third_party_header(&req_verifier_coi);
+    let resp_verifier = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
-            request: Box::new(req),
+            request: Box::new(req_verifier_coi),
+            third_party_header: Some(valid_header),
             policy_version_digest,
         },
     )
     .await
-    .expect("resposta IPC estruturada ao rejeitar mesma chave autor/replicador");
+    .expect("resposta IPC estruturada ao rejeitar mesma chave autor/replicador no verificador");
 
     assert!(
-        !resp.ok,
+        !resp_verifier.ok,
         "atestação de replicação com mesma chave de autor e replicador deve falhar fechada"
     );
     assert!(
-        resp.attestation.is_none(),
+        resp_verifier.attestation.is_none(),
         "recibo assinado jamais deve ser emitido quando autor == replicador"
     );
-    assert!(resp.persistence_proof.is_none());
-    assert!(resp.verifying_key_hex.is_none());
-    assert_eq!(resp.error_code, Some(AttestationIpcErrorCode::CoiViolation));
-    let err_msg = resp.error.as_deref().unwrap_or_default();
+    assert!(resp_verifier.persistence_proof.is_none());
+    assert!(resp_verifier.verifying_key_hex.is_none());
+    assert_eq!(
+        resp_verifier.error_code,
+        Some(AttestationIpcErrorCode::CoiViolation)
+    );
+    let err_msg = resp_verifier.error.as_deref().unwrap_or_default();
     assert!(
         err_msg.contains("FAIL_CLOSED") && err_msg.contains(&author_key),
         "erro deve reportar FAIL_CLOSED e a chave coincidente, obtido: {err_msg}"
     );
     assert_eq!(
-        persistence.count(),
+        persistence.call_count(),
         0,
         "barreira de persistência não deve ser acionada quando COI falha"
     );
 
-    // Garantir que a rejeição não consumiu o diário de replay para a mesma operação ao reenviar com chave distinta.
+    // 3. Garantir que nenhuma rejeição consumiu o diário de replay para a mesma operação ao reenviar com chaves distintas.
     let distinct_replicator_key = key_hex_from_seed(0x22);
     let valid_retry = build_request(
         b"req-coi-same-key-1",
@@ -273,11 +386,13 @@ async fn rejects_replication_attestation_with_same_author_key() {
         1_000,
         1_010,
     );
+    let retry_header = build_valid_third_party_header(&valid_retry);
     let retry_policy_version_digest = valid_retry.policy.policy_digest;
     let retry_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(valid_retry),
+            third_party_header: Some(retry_header),
             policy_version_digest: retry_policy_version_digest,
         },
     )
@@ -288,7 +403,7 @@ async fn rejects_replication_attestation_with_same_author_key() {
         "requisição válida com chaves distintas deve ser aceita após rejeição anterior: {:?}",
         retry_resp.error
     );
-    assert_eq!(persistence.count(), 1);
+    assert_eq!(persistence.call_count(), 1);
 
     let _ = shutdown_tx.send(());
     server.await.expect("join server").expect("clean shutdown");
@@ -333,12 +448,13 @@ async fn rejects_replication_attestation_when_coi_conflict_is_declared() {
         1_000,
         1_010,
     );
-
+    let header = build_valid_third_party_header(&req);
     let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: Some(header),
             policy_version_digest,
         },
     )
@@ -354,7 +470,7 @@ async fn rejects_replication_attestation_when_coi_conflict_is_declared() {
         .as_deref()
         .unwrap_or_default()
         .contains("FAIL_CLOSED"));
-    assert_eq!(persistence.count(), 0);
+    assert_eq!(persistence.call_count(), 0);
 
     let _ = shutdown_tx.send(());
     server.await.expect("join server").expect("clean shutdown");
@@ -396,12 +512,13 @@ async fn rejects_replication_attestation_with_empty_coi_statement() {
         1_000,
         1_010,
     );
-
+    let header = build_valid_third_party_header(&req);
     let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: Some(header),
             policy_version_digest,
         },
     )
@@ -468,11 +585,13 @@ async fn rejects_replication_attestation_with_malformed_keys() {
             1_000,
             1_010,
         );
+        let header = build_valid_third_party_header(&req);
         let policy_version_digest = req.policy.policy_digest;
         let resp = send_ipc_command(
             &socket_path,
             &AttestationIpcCommand::Attest {
                 request: Box::new(req),
+                third_party_header: Some(header),
                 policy_version_digest,
             },
         )
@@ -517,9 +636,11 @@ async fn rejects_ipc_payload_missing_identity_fail_closed() {
         1_000,
         1_010,
     );
+    let header = build_valid_third_party_header(&req);
     let policy_version_digest = req.policy.policy_digest;
     let mut cmd_json = serde_json::to_value(AttestationIpcCommand::Attest {
         request: Box::new(req),
+        third_party_header: Some(header),
         policy_version_digest,
     })
     .expect("serializar comando");
@@ -555,10 +676,314 @@ async fn rejects_ipc_payload_missing_identity_fail_closed() {
 }
 
 #[tokio::test]
+async fn rejects_replication_attestation_with_missing_header_or_coi_declaration() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("coi_missing.sqlite");
+    let socket_path = tmp.path().join("coi_missing.sock");
+    let service = build_service(&db_path);
+    let persistence = Arc::new(CountingPersistence::new());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let persist_srv: Arc<dyn AttestationPersistence> = persistence.clone();
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_persistence_and_shutdown(
+            &sock_srv,
+            svc_srv,
+            persist_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    wait_for_socket(&socket_path).await;
+
+    let req = build_valid_request(b"req-coi-missing-1", 1_000, 1_010);
+    let policy_version_digest = req.policy.policy_digest;
+
+    // 1. Cabeçalho ThirdPartyAttestationHeader completamente ausente.
+    let resp_no_header = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req.clone()),
+            third_party_header: None,
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC sem cabeçalho");
+
+    assert!(!resp_no_header.ok);
+    assert_eq!(
+        resp_no_header.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_no_header.attestation.is_none());
+    assert!(resp_no_header.persistence_proof.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    // 2. Cabeçalho presente com chaves distintas, mas sem declaração assinada de COI.
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let header_without_coi = ThirdPartyAttestationHeader {
+        author: AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key()),
+        replicator: IndependentReplicatorIdentity::from_verifying_key(
+            "replicator-bob",
+            &replicator_sk.verifying_key(),
+        ),
+        coi_declaration: None,
+    };
+
+    let resp_no_coi = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req),
+            third_party_header: Some(header_without_coi),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC sem declaração de COI");
+
+    assert!(!resp_no_coi.ok);
+    assert_eq!(
+        resp_no_coi.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_no_coi.attestation.is_none());
+    assert!(resp_no_coi.persistence_proof.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    let _ = shutdown_tx.send(());
+    server.await.expect("join server").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn rejects_replication_attestation_with_invalid_coi_signature() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("coi_bad_sig.sqlite");
+    let socket_path = tmp.path().join("coi_bad_sig.sock");
+    let service = build_service(&db_path);
+    let persistence = Arc::new(CountingPersistence::new());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let persist_srv: Arc<dyn AttestationPersistence> = persistence.clone();
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_persistence_and_shutdown(
+            &sock_srv,
+            svc_srv,
+            persist_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    wait_for_socket(&socket_path).await;
+
+    let req = build_valid_request(b"req-coi-bad-sig-1", 1_000, 1_010);
+    let op_id = req.intent.operation_id();
+    let policy_version_digest = req.policy.policy_digest;
+
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    let replicator = IndependentReplicatorIdentity::from_verifying_key(
+        "replicator-bob",
+        &replicator_sk.verifying_key(),
+    );
+
+    // 1. Assinatura gerada pela chave do AUTOR em vez da chave do REPLICADOR.
+    let statement = "Declaro ausência de conflito de interesse com o autor original.";
+    let digest = ThirdPartyAttestationHeader::coi_signing_digest(
+        &author,
+        &replicator,
+        op_id,
+        statement,
+        1_010,
+    )
+    .expect("calcular resumo COI");
+    let wrong_signer_sig = author_sk.sign(&digest.0);
+    let header_wrong_signer = ThirdPartyAttestationHeader {
+        author: author.clone(),
+        replicator: replicator.clone(),
+        coi_declaration: Some(SignedCoiDeclaration {
+            statement: statement.into(),
+            declared_at_epoch: 1_010,
+            signature_hex: hex::encode(wrong_signer_sig.to_bytes()),
+        }),
+    };
+
+    let resp_wrong_signer = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req.clone()),
+            third_party_header: Some(header_wrong_signer),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC com signatário incorreto");
+    assert!(!resp_wrong_signer.ok);
+    assert_eq!(
+        resp_wrong_signer.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_wrong_signer.attestation.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    // 2. Declaração adulterada após assinatura válida do replicador.
+    let mut header_tampered = ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        op_id,
+        statement,
+        1_010,
+    )
+    .expect("assinar COI válido");
+    header_tampered
+        .coi_declaration
+        .as_mut()
+        .expect("coi_declaration")
+        .statement = "Texto adulterado após assinatura.".into();
+
+    let resp_tampered = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req.clone()),
+            third_party_header: Some(header_tampered),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC com declaração adulterada");
+    assert!(!resp_tampered.ok);
+    assert_eq!(
+        resp_tampered.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_tampered.attestation.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    // 3. Assinatura hex corrompida/truncada.
+    let header_corrupt = ThirdPartyAttestationHeader {
+        author: AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key()),
+        replicator,
+        coi_declaration: Some(SignedCoiDeclaration {
+            statement: statement.into(),
+            declared_at_epoch: 1_010,
+            signature_hex: "deadbeef".into(),
+        }),
+    };
+    let resp_corrupt = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req),
+            third_party_header: Some(header_corrupt),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC com assinatura corrompida");
+    assert!(!resp_corrupt.ok);
+    assert_eq!(
+        resp_corrupt.error_code,
+        Some(AttestationIpcErrorCode::ConflictOfInterestRejected)
+    );
+    assert!(resp_corrupt.attestation.is_none());
+    assert_eq!(persistence.call_count(), 0);
+
+    let _ = shutdown_tx.send(());
+    server.await.expect("join server").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn accepts_replication_attestation_with_distinct_identities_and_valid_signed_coi() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("coi_valid_signed.sqlite");
+    let socket_path = tmp.path().join("coi_valid_signed.sock");
+    let service = build_service(&db_path);
+    let persistence = Arc::new(CountingPersistence::new());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let persist_srv: Arc<dyn AttestationPersistence> = persistence.clone();
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_persistence_and_shutdown(
+            &sock_srv,
+            svc_srv,
+            persist_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    wait_for_socket(&socket_path).await;
+
+    let req = build_valid_request(b"req-coi-valid-1", 1_000, 1_010);
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    let header = ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original na replicação independente.",
+        1_010,
+    )
+    .expect("assinar cabeçalho de terceiros válido");
+
+    let policy_version_digest = req.policy.policy_digest;
+    let resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req.clone()),
+            third_party_header: Some(header),
+            policy_version_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC no caminho válido com COI");
+
+    assert!(resp.ok, "erro inesperado: {:?}", resp.error);
+    assert!(resp.error.is_none());
+    assert!(resp.error_code.is_none());
+    let attestation = resp
+        .attestation
+        .expect("recibo assinado deve ser emitido quando COI é válido");
+    attestation
+        .verify(
+            &service.verifying_key(),
+            &req.intent,
+            &req.worker,
+            &req.policy,
+            1_015,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect("assinatura Ed25519 do recibo deve ser válida");
+    assert!(resp.persistence_proof.is_some());
+    assert_eq!(persistence.call_count(), 1);
+
+    let _ = shutdown_tx.send(());
+    server.await.expect("join server").expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn accepts_replication_attestation_with_distinct_keys_and_clean_coi_declaration() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let db_path = tmp.path().join("coi_valid.sqlite");
-    let socket_path = tmp.path().join("coi_valid.sock");
+    let db_path = tmp.path().join("coi_valid_verifier.sqlite");
+    let socket_path = tmp.path().join("coi_valid_verifier.sock");
     let service = build_service(&db_path);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -578,7 +1003,7 @@ async fn accepts_replication_attestation_with_distinct_keys_and_clean_coi_declar
     wait_for_socket(&socket_path).await;
 
     let req = build_request(
-        b"req-coi-valid-1",
+        b"req-coi-valid-2",
         AttestationIdentity::ThirdPartyReplication {
             author_key_hex: key_hex_from_seed(0x61),
             replicator_key_hex: key_hex_from_seed(0x62),
@@ -592,12 +1017,13 @@ async fn accepts_replication_attestation_with_distinct_keys_and_clean_coi_declar
         1_000,
         1_010,
     );
-
+    let header = build_valid_third_party_header(&req);
     let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
+            third_party_header: Some(header),
             policy_version_digest,
         },
     )

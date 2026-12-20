@@ -68,11 +68,13 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     sign_cognitive_prereg_contract,
 )
+from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
+    PretrainingArchContract,
     PretrainingArchContractError,
     PretrainingArchitectureOptimizerContract,
     ScaleTier,
@@ -981,6 +983,11 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     priv_hex, pub_hex = _make_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
 
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
     valid_contract = PretrainingArchitectureOptimizerContract(
         architecture=ArchitectureSpec(
             scale_tier=ScaleTier.LOCAL_FIRST,
@@ -992,15 +999,7 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
             qat_or_bitllm_compatible=True,
             mup_enabled=True,
         ),
-        mup_coordinate_check=MuPCoordinateCheckSpec(
-            mup_enabled=True,
-            coordinate_check_passed=True,
-            transfer_ladder_scales_m=(50, 200, 500),
-            transfer_ladder_widths=(512, 1024, 2048),
-            optimal_lr_drift=0.05,
-            max_optimal_lr_drift=0.15,
-            hyperparams_exported=True,
-        ),
+        mup_coordinate_check=measured_mup_spec,
         optimizer_partition=OptimizerPartitionSpec(
             lr_schedule="WSD",
             warmup_steps=1_000,
@@ -1034,11 +1033,14 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     # 2. Manifesto com contrato inválido (sem escada 50M->200M->500M ou Muon em embeddings) é rejeitado
     unvalidated_ladder_contract = replace(
         valid_contract,
-        mup_coordinate_check=replace(
-            valid_contract.mup_coordinate_check,
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
             coordinate_check_passed=False,
             transfer_ladder_scales_m=(50, 200),
             transfer_ladder_widths=(512, 1024),
+            optimal_lr_drift=0.05,
+            max_optimal_lr_drift=0.15,
+            hyperparams_exported=True,
         ),
     )
     bad_manifest = replace(
@@ -1132,3 +1134,295 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert decision.global_agi_validated is False
     assert decision.operational_authority_granted is False
+
+
+def test_pipeline_requires_measured_mup_coordinate_check_and_rejects_sp_drift() -> None:
+    """Pipeline exige evidence_digest de run_mup_coordinate_check(), rejeita SP (drift > 5%) e aceita μP (drift <= 5%)."""
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    base_manifest = _make_manifest()
+    base_manifest = replace(
+        base_manifest,
+        cognitive_prereg_contract=_make_prereg(base_manifest, priv_hex),
+    )
+
+    arch = ArchitectureSpec(
+        scale_tier=ScaleTier.LOCAL_FIRST,
+        architecture_family="dense_transformer",
+        total_params=3_000_000_000,
+        active_params=3_000_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        mup_enabled=True,
+    )
+    opt = OptimizerPartitionSpec(
+        lr_schedule="WSD",
+        warmup_steps=1_000,
+        stable_steps=20_000,
+        decay_steps=4_000,
+        muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+        adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d"),
+    )
+    prec = NumericPrecisionSpec(
+        compute_dtype="BF16",
+        master_accumulator_dtype="FP32",
+        z_loss_coeff=1e-4,
+    )
+
+    # 1. Evidência autodeclarada sem evidence_digest -> rejeitada fail-closed pelo pipeline
+    self_declared_contract = PretrainingArchContract(
+        architecture=arch,
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200, 500),
+            transfer_ladder_widths=(64, 128, 256),
+            optimal_lr_drift=0.0,
+            max_optimal_lr_drift=0.05,
+            hyperparams_exported=True,
+        ),
+        optimizer_partition=opt,
+        numeric_precision=prec,
+    )
+    self_declared_manifest = replace(
+        base_manifest, pretraining_arch_contract=self_declared_contract
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_self_decl:
+        CognitiveCandidatePipeline(
+            manifest=self_declared_manifest,
+            roster=roster,
+            baseline=_make_baseline(self_declared_manifest),
+            budget=CandidateCycleBudget(),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            require_pretraining_arch_contract=True,
+        )
+    assert exc_self_decl.value.reason == "missing_measured_mup_evidence_digest"
+
+    # 2. SP (Standard Parameterization) diverge com drift > 5% e é rejeitado fail-closed
+    sp_spec = run_mup_coordinate_check(
+        parameterization="sp",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=False,
+    )
+    assert sp_spec.evidence is not None
+    assert sp_spec.evidence_digest == sp_spec.evidence.canonical_digest()
+    assert sp_spec.optimal_lr_drift > 0.05
+    assert sp_spec.coordinate_check_passed is False
+
+    sp_contract = PretrainingArchContract(
+        architecture=arch,
+        mup_coordinate_check=sp_spec,
+        optimizer_partition=opt,
+        numeric_precision=prec,
+    )
+    with pytest.raises(PretrainingArchContractError):
+        sp_contract.validate(require_measured_mup_evidence=True)
+
+    sp_manifest = replace(base_manifest, pretraining_arch_contract=sp_contract)
+    with pytest.raises(PretrainingArchContractError):
+        CognitiveCandidatePipeline(
+            manifest=sp_manifest,
+            roster=roster,
+            baseline=_make_baseline(base_manifest),
+            budget=CandidateCycleBudget(),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            require_pretraining_arch_contract=True,
+        )
+
+    # 3. μP medido pelo harness determinístico passa com drift <= 5% e max_act_norm_ratio <= 1.25
+    mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    assert mup_spec.evidence is not None
+    assert mup_spec.evidence_digest == mup_spec.evidence.canonical_digest()
+    assert mup_spec.optimal_lr_drift <= 0.05
+    assert mup_spec.evidence.max_act_norm_ratio <= 1.25
+    assert mup_spec.coordinate_check_passed is True
+
+    # Adulterar evidence_digest falha fechado
+    tampered_spec = replace(mup_spec, evidence_digest="0" * 64)
+    tampered_contract = PretrainingArchContract(
+        architecture=arch,
+        mup_coordinate_check=tampered_spec,
+        optimizer_partition=opt,
+        numeric_precision=prec,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_tampered:
+        tampered_contract.validate(require_measured_mup_evidence=True)
+    assert exc_tampered.value.reason == "mup_evidence_digest_mismatch"
+
+    # Fluxo completo com μP medido passa validação e promoção técnica no pipeline
+    mup_contract = PretrainingArchContract(
+        architecture=arch,
+        mup_coordinate_check=mup_spec,
+        optimizer_partition=opt,
+        numeric_precision=prec,
+    )
+    mup_contract.validate(require_measured_mup_evidence=True)
+    mup_manifest = replace(base_manifest, pretraining_arch_contract=mup_contract)
+    mup_baseline = _make_baseline(mup_manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=mup_manifest,
+        roster=roster,
+        baseline=mup_baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    intake = pipeline.bind_candidate(_make_proposal(mup_baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    decision = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert decision.promoted is True
+    assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert decision.global_agi_validated is False
+    assert decision.operational_authority_granted is False
+
+
+def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -> None:
+    """Teste consumidor: runner PyTorch μP reduz loss, separa Muon/AdamW e emite MuPCoordinateCheckSpec aceito pelo pipeline."""
+    from arkhe_runtime.pretraining_mup_runner import (
+        PretrainingDependencyError,
+        WSDSchedule,
+        build_scale_config,
+        build_verified_pretraining_contract,
+        run_pretraining_steps,
+    )
+    from arkhe_runtime.pretraining_mup_runner import (
+        run_mup_coordinate_check as run_pytorch_mup_coordinate_check,
+    )
+
+    # Verifica presets e schedule WSD puros mesmo antes do guard de PyTorch (isolamento de [pretrain])
+    cpu_cfg = build_scale_config("cpu_1m")
+    assert cpu_cfg.qk_norm is True
+    assert cpu_cfg.mup_enabled is True
+    assert cpu_cfg.n_heads % cpu_cfg.n_kv_heads == 0
+
+    schedule = WSDSchedule(peak_lr=3e-3, warmup_steps=2, stable_steps=4, decay_steps=2)
+    assert schedule.lr_at(0) < schedule.lr_at(1) == schedule.lr_at(2)
+    assert schedule.lr_at(schedule.total_steps - 1) < schedule.peak_lr
+
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        with pytest.raises(PretrainingDependencyError):
+            run_pretraining_steps(cpu_cfg, schedule, device="cpu")
+        pytest.skip("Extra opcional [pretrain] (PyTorch) não instalado neste ambiente.")
+
+    # 1. Smoke test real em CPU (mini-modelo ~1M): queda de loss + partição disjunta Muon/AdamW + QAT/BitLLM
+    smoke = run_pretraining_steps(
+        cpu_cfg,
+        schedule,
+        device="cpu",
+        batch_size=4,
+        seq_len=16,
+        seed=17,
+    )
+    assert smoke.final_loss < smoke.initial_loss
+    assert smoke.muon_param_count > 0
+    assert smoke.adamw_param_count > 0
+    assert smoke.total_params == smoke.muon_param_count + smoke.adamw_param_count
+    assert set(smoke.optimizer_partition.muon_param_groups).isdisjoint(
+        set(smoke.optimizer_partition.adamw_param_groups)
+    )
+    assert smoke.qat_export.quantized_layer_count > 0
+    assert len(smoke.qat_export.export_digest) == 64
+
+    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com evidence_digest real
+    coord = run_pytorch_mup_coordinate_check(
+        cpu_cfg,
+        measured_widths=(64, 128, 256),
+        lr_grid=(2e-3, 5e-3),
+        warmup_steps=2,
+        stable_steps=4,
+        decay_steps=2,
+        batch_size=4,
+        seq_len=16,
+        device="cpu",
+        seed=17,
+    )
+    assert coord.spec.coordinate_check_passed is True
+    assert coord.spec.hyperparams_exported is True
+    assert coord.spec.measured_widths == (64, 128, 256)
+    assert coord.spec.evidence_digest is not None
+    assert len(coord.spec.evidence_digest) == 64
+
+    contract = build_verified_pretraining_contract(coord)
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    base_manifest = _make_manifest()
+    manifest = replace(
+        base_manifest,
+        pretraining_arch_contract=contract,
+        cognitive_prereg_contract=_make_prereg(base_manifest, priv_hex),
+    )
+    baseline = _make_baseline(manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    intake = pipeline.bind_candidate(_make_proposal(baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    decision = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert decision.promoted is True
+    assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+
+    # 3. Adulteração de evidence_digest ou measured_widths é rejeitada fail-closed pelo consumidor
+    tampered_manifest = replace(
+        manifest,
+        pretraining_arch_contract=replace(
+            contract,
+            mup_coordinate_check=replace(
+                coord.spec,
+                evidence_digest="not-a-sha256",
+            ),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_tampered:
+        pipeline.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            current_manifest=tampered_manifest,
+        )
+    assert exc_tampered.value.reason == "invalid_evidence_digest"

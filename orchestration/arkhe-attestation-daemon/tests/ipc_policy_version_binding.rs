@@ -8,8 +8,9 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_policy_and_shutdown, ActivePolicyVersionProvider,
     AttestationIdentity, AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse,
-    AttestationLedger, AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope,
-    OcspRevocationStatus, PersistedFormalState, RealtimePolicyVersionProvider, DEFAULT_WINDOW_SECS,
+    AttestationLedger, AttestationRequest, AuthorIdentity, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    RealtimePolicyVersionProvider, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -129,6 +130,21 @@ fn build_request(
     }
 }
 
+fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttestationHeader {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_010),
+    )
+    .expect("assinar declaração de COI válida")
+}
+
 async fn wait_for_socket(socket_path: &Path) {
     for _ in 0..80 {
         if socket_path.exists() {
@@ -201,10 +217,12 @@ async fn receipt_binds_exact_realtime_rule_version_hash() {
 
     // 1. Requisição com o digest exato da regra vigente (v1) emite recibo vinculado a v1.
     let req_v1 = build_request(b"req-rule-v1", rule_v1_digest, 1, 1_000, 1_010);
+    let header_v1 = build_valid_third_party_header(&req_v1);
     let resp_v1 = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_v1.clone()),
+            third_party_header: Some(header_v1),
             policy_version_digest: rule_v1_digest,
         },
     )
@@ -249,10 +267,12 @@ async fn receipt_binds_exact_realtime_rule_version_hash() {
         .expect("rotacionar política ativa para v2");
 
     let req_stale_v1 = build_request(b"req-stale-v1", rule_v1_digest, 1, 1_015, 1_020);
+    let header_stale_v1 = build_valid_third_party_header(&req_stale_v1);
     let resp_stale = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_stale_v1),
+            third_party_header: Some(header_stale_v1),
             policy_version_digest: rule_v1_digest,
         },
     )
@@ -278,10 +298,12 @@ async fn receipt_binds_exact_realtime_rule_version_hash() {
 
     // 3. Requisição com o digest exato da regra v2 vigente é aceita e vinculada a v2 no recibo.
     let req_v2 = build_request(b"req-rule-v2", rule_v2_digest, 2, 1_020, 1_025);
+    let header_v2 = build_valid_third_party_header(&req_v2);
     let resp_v2 = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_v2.clone()),
+            third_party_header: Some(header_v2),
             policy_version_digest: rule_v2_digest,
         },
     )
@@ -449,10 +471,12 @@ async fn ipc_rejects_zero_or_divergent_digest_without_mutating_replay_journal() 
 
     // 1. Digest nulo (Digest32::ZERO) deve ser rejeitado fail-closed.
     let req_zero = build_request(req_id, active_digest, 1, 1_000, 1_010);
+    let header_zero = build_valid_third_party_header(&req_zero);
     let resp_zero = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_zero),
+            third_party_header: Some(header_zero),
             policy_version_digest: Digest32::ZERO,
         },
     )
@@ -468,10 +492,12 @@ async fn ipc_rejects_zero_or_divergent_digest_without_mutating_replay_journal() 
 
     // 2. Envelope com digest ativo, mas request.policy.policy_digest divergente deve falhar fechado.
     let req_mismatched_inner = build_request(req_id, forged_digest, 1, 1_000, 1_010);
+    let header_mismatched = build_valid_third_party_header(&req_mismatched_inner);
     let resp_inner = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_mismatched_inner),
+            third_party_header: Some(header_mismatched),
             policy_version_digest: active_digest,
         },
     )
@@ -488,10 +514,12 @@ async fn ipc_rejects_zero_or_divergent_digest_without_mutating_replay_journal() 
     // 3. Reenviar o mesmo req_id com digest consistente deve ser aceito (prova que rejeições
     //    anteriores abortaram antes de mutar o diário de replay ou o estado formal).
     let req_valid = build_request(req_id, active_digest, 1, 1_000, 1_010);
+    let header_valid = build_valid_third_party_header(&req_valid);
     let resp_valid = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_valid),
+            third_party_header: Some(header_valid),
             policy_version_digest: active_digest,
         },
     )
