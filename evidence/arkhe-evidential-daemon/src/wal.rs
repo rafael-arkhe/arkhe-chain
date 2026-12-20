@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use tokio::sync::oneshot;
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const WAL_ACTOR_QUEUE_CAPACITY: usize = 64;
@@ -355,6 +356,10 @@ enum WalActorRequest {
         entry: Box<WalEntry>,
         reply: mpsc::SyncSender<Result<(), EvidentialError>>,
     },
+    AppendAtomicAsync {
+        entry: Box<WalEntry>,
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
+    },
     WalTip(mpsc::SyncSender<Result<WalTip, EvidentialError>>),
 }
 
@@ -409,6 +414,9 @@ impl SqliteEvidentialWal {
                         WalActorRequest::AppendAtomic { entry, reply } => {
                             let _ = reply.send(conn.append_atomic(&entry));
                         }
+                        WalActorRequest::AppendAtomicAsync { entry, reply } => {
+                            let _ = reply.send(conn.append_atomic(&entry));
+                        }
                         WalActorRequest::WalTip(reply) => {
                             let _ = reply.send(conn.wal_tip());
                         }
@@ -445,6 +453,28 @@ impl SqliteEvidentialWal {
     /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
     pub fn full_scan_count(&self) -> u64 {
         self.full_scan_count.load(Ordering::Acquire)
+    }
+
+    /// Persiste atomicamente uma entrada no WAL sem bloquear worker threads do Tokio,
+    /// despachando a transação SQLite para a thread dedicada do WAL via fila limitada (fail-closed).
+    pub async fn append_atomic_async(&self, entry: WalEntry) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(WalActorRequest::AppendAtomicAsync {
+                entry: Box::new(entry),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: WAL_ACTOR_QUEUE_CAPACITY,
+                },
+                mpsc::TrySendError::Disconnected(_) => {
+                    EvidentialError::Wal("actor dedicado do WAL encerrado".into())
+                }
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::Wal("actor dedicado do WAL encerrou antes de responder".into())
+        })?
     }
 }
 

@@ -14,6 +14,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
+/// Limite padrão de escritas bloqueantes pendentes no ledger de ancoragem.
+pub const DEFAULT_MAX_PENDING_ANCHOR_WRITES: usize = 16;
 const DEFAULT_ANCHOR_QUEUE_CAPACITY: usize = 64;
 
 /// Verifica fail-closed uma `AnchorProof` contra `AnchorCommitment` e a chave pública `ML-DSA-65`
