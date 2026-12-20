@@ -1,6 +1,6 @@
 {
   "$schema": "https://design-tokens.github.io/community-group/format/",
-  "$description": "Contrato canônico anti-AI-slop para dashboards técnicos e data-viz no ecossistema Arkhe (kobra.systems, affectui.com, evilcharts.com, libraries.dev, bencho.dev, boardui.com, beui.dev, transitions.dev, uiarc.dev).",
+  "$description": "Contrato canônico anti-AI-slop (SLOP-I1..I28, SLOP-G0..G6 e slop_audit_report.yaml) para dashboards técnicos e data-viz no ecossistema Arkhe.",
   "motion": {
     "duration": {
       "instant": {
@@ -44,13 +44,39 @@
     "reducedMotion": {
       "duration": {
         "$type": "duration",
-        "$value": "0.01ms"
+        "$value": "0ms"
       },
       "policy": {
         "$type": "string",
-        "$value": "disable-animations-and-transitions"
+        "$value": "collapse-to-0ms-disable-animations-and-transitions"
       }
     }
+  },
+  "typography": {
+    "minBodySize": {
+      "$type": "dimension",
+      "$value": "13px",
+      "$description": "Piso mínimo de legibilidade para texto de corpo (SLOP-I4)."
+    },
+    "modularScalePx": [13, 14, 16, 20, 24],
+    "forbiddenDimClasses": ["text-zinc-500", "opacity-40"],
+    "forbidGradientHeading": true
+  },
+  "layout": {
+    "spacingUnit": {
+      "$type": "dimension",
+      "$value": "8px",
+      "$description": "Unidade base da grade espacial 8-pt (SLOP-I13)."
+    },
+    "allowedSpacingScalePx": [0, 4, 8, 16, 24, 32, 40, 48],
+    "maxRadiusScalesPerSurface": 3,
+    "radius": {
+      "none": { "$type": "dimension", "$value": "0px" },
+      "control": { "$type": "dimension", "$value": "6px" },
+      "panel": { "$type": "dimension", "$value": "8px" }
+    },
+    "forbidNestedCards": true,
+    "forbidBoilerplateSkeleton": true
   },
   "chart": {
     "dark": {
@@ -105,5 +131,382 @@
   },
   "budget": {
     "melodicLabMaxInitialKb": 500
+  },
+  "slopSpec": {
+    "version": "1.0.0",
+    "tellScoreMaxAllowed": 25,
+    "dimensions": [
+      "tokens",
+      "typography",
+      "color",
+      "layout",
+      "motion",
+      "a11y",
+      "ownership",
+      "fragmentation"
+    ],
+    "verdicts": ["PASS", "FAIL_SLOP", "FAIL_A11Y", "FAIL_STRUCTURE"],
+    "policy": {
+      "forbiddenDefaultBrandPalette": ["slate-900", "indigo-600"],
+      "aiDefaultColorsRequiringDesignMd": ["cream", "beige", "purple", "violet"],
+      "designSpecDocs": ["design.md", "arkhe-enterprise/DESIGN.md"],
+      "wcagAaTextMin": 4.5,
+      "wcagAaNonTextMin": 3.0,
+      "allowedAnimatedProperties": ["transform", "opacity"],
+      "forbiddenMotionTokens": ["transition: all", "transition:all", "animate-bounce", "cubic-bezier(0.34, 1.56", "elastic"],
+      "ownershipRegistry": {
+        "packages/tokens": "arkhe-design-systems",
+        "apps/chladni-dashboard": "arkhe-observability-ui",
+        "apps/preflight": "arkhe-preflight-ui",
+        "apps/arkhe-intra": "arkhe-intra-ui"
+      },
+      "allowedCraftAttributes": [
+        "data-loading-state",
+        "data-theme",
+        "data-surface",
+        "aria-busy",
+        "aria-live",
+        "aria-expanded",
+        "aria-selected",
+        "aria-pressed",
+        "aria-describedby"
+      ],
+      "doNotCreate": [
+        "CustomGlowCard",
+        "AmbientGridBackdrop",
+        "PulseSkeletonPlaceholder",
+        "ClickableDivButton",
+        "InlineColorTokenDuplicate"
+      ],
+      "competingUiLibraries": [
+        "@mui/material",
+        "antd",
+        "@chakra-ui/react",
+        "bootstrap",
+        "semantic-ui-react"
+      ]
+    },
+    "invariants": [
+      {
+        "id": "SLOP-I1",
+        "dimension": "tokens",
+        "gate": "SLOP-G1",
+        "rejectionCode": "REJECTED_HARDCODED_TOKEN",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Zero valores hardcoded fora do contrato de tokens (cor, espaçamento, raio, tipografia)."
+      },
+      {
+        "id": "SLOP-I2",
+        "dimension": "tokens",
+        "gate": "SLOP-G1",
+        "rejectionCode": "REJECTED_TOKEN_DRIFT",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Contrato de tokens autoritativo em @arkhe/tokens sincronizado com dist/tokens.css."
+      },
+      {
+        "id": "SLOP-I3",
+        "dimension": "tokens",
+        "gate": "SLOP-G1",
+        "rejectionCode": "REJECTED_TOKEN_BREAKING",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Diff contra baseline sem remoção breaking de tokens canônicos --craft-*."
+      },
+      {
+        "id": "SLOP-I4",
+        "dimension": "typography",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_MICRO_TEXT",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Piso mínimo tipográfico de 13px em texto de corpo."
+      },
+      {
+        "id": "SLOP-I5",
+        "dimension": "typography",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_DIM_TEXT",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Anti-dimming: proibição de text-zinc-500 e opacity-40 em texto de corpo."
+      },
+      {
+        "id": "SLOP-I6",
+        "dimension": "typography",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_TYPE_SCALE",
+        "severity": "P1",
+        "weight": 5,
+        "description": "Escala tipográfica modular disciplinada entre 4 e 6 degraus."
+      },
+      {
+        "id": "SLOP-I7",
+        "dimension": "typography",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_GRADIENT_TEXT",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Proibição de gradiente decorativo em headings por default (bg-clip-text / -webkit-background-clip: text)."
+      },
+      {
+        "id": "SLOP-I8",
+        "dimension": "color",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_DEFAULT_PALETTE",
+        "severity": "P1",
+        "weight": 6,
+        "description": "Proibição de paleta Tailwind default (slate-900, indigo-600) como cor de marca."
+      },
+      {
+        "id": "SLOP-I9",
+        "dimension": "color",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_AI_DEFAULT_COLOR",
+        "severity": "P1",
+        "weight": 6,
+        "description": "Proibição de creme/bege ou roxo/violeta como cor primária sem justificativa em DESIGN.md."
+      },
+      {
+        "id": "SLOP-I10",
+        "dimension": "color",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_CONTRAST",
+        "severity": "P0",
+        "weight": 12,
+        "description": "Contraste WCAG 2.2 AA (>= 4.5:1 texto, >= 3:1 componentes/gráficos) em runtime."
+      },
+      {
+        "id": "SLOP-I11",
+        "dimension": "color",
+        "gate": "SLOP-G2",
+        "rejectionCode": "REJECTED_DARK_MODE_SLOP",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Dark mode sem preto puro (#000) com glow neon, com alternância de tema e contraste equivalente."
+      },
+      {
+        "id": "SLOP-I12",
+        "dimension": "layout",
+        "gate": "SLOP-G3",
+        "rejectionCode": "REJECTED_SHAPE_FRAGMENTATION",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Shape Lock: máximo de 3 escalas de border-radius por superfície."
+      },
+      {
+        "id": "SLOP-I13",
+        "dimension": "layout",
+        "gate": "SLOP-G3",
+        "rejectionCode": "REJECTED_OFF_SCALE_SPACING",
+        "severity": "P1",
+        "weight": 6,
+        "description": "Disciplina de espaçamento alinhada à grade 8-pt."
+      },
+      {
+        "id": "SLOP-I14",
+        "dimension": "layout",
+        "gate": "SLOP-G3",
+        "rejectionCode": "REJECTED_NESTED_CARDS",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Proibição de nested cards por default."
+      },
+      {
+        "id": "SLOP-I15",
+        "dimension": "layout",
+        "gate": "SLOP-G3",
+        "rejectionCode": "REJECTED_BOILERPLATE_SKELETON",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Anti-skeleton boilerplate: carregamento estruturado com data-loading-state e aria-busy sem animate-pulse."
+      },
+      {
+        "id": "SLOP-I16",
+        "dimension": "motion",
+        "gate": "SLOP-G4",
+        "rejectionCode": "REJECTED_UNJUSTIFIED_MOTION",
+        "severity": "P1",
+        "weight": 6,
+        "description": "Todo movimento deve ter propósito funcional declarado nos tokens --craft-duration-*."
+      },
+      {
+        "id": "SLOP-I17",
+        "dimension": "motion",
+        "gate": "SLOP-G4",
+        "rejectionCode": "REJECTED_MOTION_INCONSISTENT",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Proibição de curvas bounce/elastic e de transition: all."
+      },
+      {
+        "id": "SLOP-I18",
+        "dimension": "motion",
+        "gate": "SLOP-G4",
+        "rejectionCode": "REJECTED_MOTION_NO_REDUCE",
+        "severity": "P0",
+        "weight": 10,
+        "description": "prefers-reduced-motion: reduce deve colapsar durações para 0ms."
+      },
+      {
+        "id": "SLOP-I19",
+        "dimension": "motion",
+        "gate": "SLOP-G4",
+        "rejectionCode": "REJECTED_LAYOUT_ANIMATION",
+        "severity": "P0",
+        "weight": 8,
+        "description": "Animações restritas exclusivamente às propriedades compostas transform e opacity."
+      },
+      {
+        "id": "SLOP-I20",
+        "dimension": "a11y",
+        "gate": "SLOP-G5",
+        "rejectionCode": "REJECTED_INTERACTIVE_DIV",
+        "severity": "P0",
+        "weight": 15,
+        "description": "P0: controles interativos devem usar <button> ou <a href>, nunca <div onClick>."
+      },
+      {
+        "id": "SLOP-I21",
+        "dimension": "a11y",
+        "gate": "SLOP-G5",
+        "rejectionCode": "REJECTED_HEADING_SKIP",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Hierarquia de headings (h1..h6) contínua sem pulos de nível."
+      },
+      {
+        "id": "SLOP-I22",
+        "dimension": "a11y",
+        "gate": "SLOP-G5",
+        "rejectionCode": "REJECTED_UNLABELED_INPUT",
+        "severity": "P0",
+        "weight": 12,
+        "description": "Inputs rotulados via <label> ou aria-label com descrição auxiliar via aria-describedby."
+      },
+      {
+        "id": "SLOP-I23",
+        "dimension": "a11y",
+        "gate": "SLOP-G5",
+        "rejectionCode": "REJECTED_ARIA_STATE",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Estado ARIA dinâmico explícito (aria-busy, aria-live, aria-expanded, aria-selected)."
+      },
+      {
+        "id": "SLOP-I24",
+        "dimension": "ownership",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_UNOWNED_COMPONENT",
+        "severity": "P1",
+        "weight": 5,
+        "description": "Registro de proprietário legível por máquina para cada superfície/componente."
+      },
+      {
+        "id": "SLOP-I25",
+        "dimension": "ownership",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_INVENTED_PROP",
+        "severity": "P1",
+        "weight": 5,
+        "description": "Proibição de props ou componentes ad-hoc inventados fora do contrato."
+      },
+      {
+        "id": "SLOP-I26",
+        "dimension": "ownership",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_PATTERN_DUPLICATION",
+        "severity": "P1",
+        "weight": 6,
+        "description": "Respeito à lista explícita de padrões proibidos de criar (doNotCreate)."
+      },
+      {
+        "id": "SLOP-I27",
+        "dimension": "fragmentation",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_PATTERN_FRAGMENTATION",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Proibição de bibliotecas UI concorrentes na mesma superfície."
+      },
+      {
+        "id": "SLOP-I28",
+        "dimension": "fragmentation",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_SLOP_SCORE",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Tell Score (0–100) estritamente dentro do limiar de CI."
+      }
+    ],
+    "gates": [
+      {
+        "id": "SLOP-G0",
+        "name": "Build & tokens",
+        "rejectionCode": "REJECTED_BUILD",
+        "invariants": [],
+        "verdictOnFail": "FAIL_SLOP"
+      },
+      {
+        "id": "SLOP-G1",
+        "name": "Hardcoded / drift de tokens",
+        "rejectionCode": "REJECTED_TOKEN_VIOLATION",
+        "invariants": ["SLOP-I1", "SLOP-I2", "SLOP-I3"],
+        "verdictOnFail": "FAIL_SLOP"
+      },
+      {
+        "id": "SLOP-G2",
+        "name": "Piso tipográfico & contraste WCAG",
+        "rejectionCode": "REJECTED_READABILITY",
+        "invariants": ["SLOP-I4", "SLOP-I5", "SLOP-I6", "SLOP-I7", "SLOP-I8", "SLOP-I9", "SLOP-I10", "SLOP-I11"],
+        "verdictOnFail": "FAIL_SLOP"
+      },
+      {
+        "id": "SLOP-G3",
+        "name": "Estrutura: Shape Lock, escala 8-pt, sem nested cards",
+        "rejectionCode": "REJECTED_STRUCTURE_SLOP",
+        "invariants": ["SLOP-I12", "SLOP-I13", "SLOP-I14", "SLOP-I15"],
+        "verdictOnFail": "FAIL_STRUCTURE"
+      },
+      {
+        "id": "SLOP-G4",
+        "name": "Movimento justificado & reduced-motion",
+        "rejectionCode": "REJECTED_MOTION_VIOLATION",
+        "invariants": ["SLOP-I16", "SLOP-I17", "SLOP-I18", "SLOP-I19"],
+        "verdictOnFail": "FAIL_SLOP"
+      },
+      {
+        "id": "SLOP-G5",
+        "name": "Acessibilidade semântica P0",
+        "rejectionCode": "REJECTED_A11Y_BLOCKER",
+        "invariants": ["SLOP-I20", "SLOP-I21", "SLOP-I22", "SLOP-I23"],
+        "verdictOnFail": "FAIL_A11Y"
+      },
+      {
+        "id": "SLOP-G6",
+        "name": "Tell Score abaixo do limiar & sem fragmentação",
+        "rejectionCode": "REJECTED_SLOP_THRESHOLD",
+        "invariants": ["SLOP-I24", "SLOP-I25", "SLOP-I26", "SLOP-I27", "SLOP-I28"],
+        "verdictOnFail": "FAIL_SLOP"
+      }
+    ],
+    "auditReportSchema": {
+      "format": "yaml",
+      "filename": "slop_audit_report.yaml",
+      "requiredFields": ["commit", "design_spec_hash", "tell_score", "dimensions", "verdict"],
+      "dimensionKeys": [
+        "tokens",
+        "typography",
+        "color",
+        "layout",
+        "motion",
+        "a11y",
+        "ownership",
+        "fragmentation"
+      ],
+      "verdicts": ["PASS", "FAIL_SLOP", "FAIL_A11Y", "FAIL_STRUCTURE"],
+      "tellScoreRange": [0, 100]
+    }
   }
 }

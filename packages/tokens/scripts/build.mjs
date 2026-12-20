@@ -122,6 +122,11 @@ function buildTokensCss() {
     `  --craft-ease-tactile: ${dashboardCraft.motion.easing.tactile.$value};`,
     `  --craft-numeric-variant: ${dashboardCraft.numeric.fontVariantNumeric.$value};`,
     `  --craft-skeleton-duration: ${dashboardCraft.loading.duration.$value};`,
+    `  --craft-font-size-min: ${dashboardCraft.typography.minBodySize.$value};`,
+    `  --craft-space-unit: ${dashboardCraft.layout.spacingUnit.$value};`,
+    `  --craft-radius-none: ${dashboardCraft.layout.radius.none.$value};`,
+    `  --craft-radius-control: ${dashboardCraft.layout.radius.control.$value};`,
+    `  --craft-radius-panel: ${dashboardCraft.layout.radius.panel.$value};`,
   ];
 
   const buildCraftThemeLines = (mode) => [
@@ -507,6 +512,25 @@ export const DASHBOARD_CRAFT_TOKENS = Object.freeze(${JSON.stringify(
     2,
   )});
 
+export const SLOP_SPEC_CONTRACT = Object.freeze(${JSON.stringify(dashboardCraft.slopSpec, null, 2)});
+
+export const SLOP_DIMENSIONS = Object.freeze(SLOP_SPEC_CONTRACT.dimensions);
+
+export const SLOP_INVARIANTS = Object.freeze(SLOP_SPEC_CONTRACT.invariants);
+
+export const SLOP_GATES = Object.freeze(SLOP_SPEC_CONTRACT.gates);
+
+export const SLOP_AUDIT_REPORT_SCHEMA = Object.freeze(SLOP_SPEC_CONTRACT.auditReportSchema);
+
+export const SLOP_REJECTION_CODES = Object.freeze({
+  invariants: Object.freeze(
+    Object.fromEntries(SLOP_SPEC_CONTRACT.invariants.map((inv) => [inv.id, inv.rejectionCode])),
+  ),
+  gates: Object.freeze(
+    Object.fromEntries(SLOP_SPEC_CONTRACT.gates.map((gate) => [gate.id, gate.rejectionCode])),
+  ),
+});
+
 /**
  * Resolve o identificador da superfície ativa a partir do caminho da rota.
  * @param {string} pathname
@@ -582,6 +606,87 @@ export declare const DASHBOARD_CRAFT_TOKENS: Readonly<{
     duration: string;
   }>;
   budget: Readonly<{ melodicLabMaxInitialKb: number }>;
+}>;
+
+export type SlopDimension =
+  | 'tokens'
+  | 'typography'
+  | 'color'
+  | 'layout'
+  | 'motion'
+  | 'a11y'
+  | 'ownership'
+  | 'fragmentation';
+
+export type SlopVerdict = 'PASS' | 'FAIL_SLOP' | 'FAIL_A11Y' | 'FAIL_STRUCTURE';
+
+export type SlopGateId =
+  | 'SLOP-G0'
+  | 'SLOP-G1'
+  | 'SLOP-G2'
+  | 'SLOP-G3'
+  | 'SLOP-G4'
+  | 'SLOP-G5'
+  | 'SLOP-G6';
+
+export type SlopInvariantId =
+  | 'SLOP-I1' | 'SLOP-I2' | 'SLOP-I3' | 'SLOP-I4' | 'SLOP-I5' | 'SLOP-I6' | 'SLOP-I7'
+  | 'SLOP-I8' | 'SLOP-I9' | 'SLOP-I10' | 'SLOP-I11' | 'SLOP-I12' | 'SLOP-I13' | 'SLOP-I14'
+  | 'SLOP-I15' | 'SLOP-I16' | 'SLOP-I17' | 'SLOP-I18' | 'SLOP-I19' | 'SLOP-I20' | 'SLOP-I21'
+  | 'SLOP-I22' | 'SLOP-I23' | 'SLOP-I24' | 'SLOP-I25' | 'SLOP-I26' | 'SLOP-I27' | 'SLOP-I28';
+
+export interface SlopInvariantSpec {
+  readonly id: SlopInvariantId;
+  readonly dimension: SlopDimension;
+  readonly gate: SlopGateId;
+  readonly rejectionCode: string;
+  readonly severity: 'P0' | 'P1';
+  readonly weight: number;
+  readonly description: string;
+}
+
+export interface SlopGateSpec {
+  readonly id: SlopGateId;
+  readonly name: string;
+  readonly rejectionCode: string;
+  readonly invariants: readonly SlopInvariantId[];
+  readonly verdictOnFail: Exclude<SlopVerdict, 'PASS'>;
+}
+
+export type SlopAuditReportDimensions = Readonly<Record<SlopDimension, number>>;
+
+export interface SlopAuditReport {
+  readonly commit: string;
+  readonly design_spec_hash: string;
+  readonly tell_score: number;
+  readonly dimensions: SlopAuditReportDimensions;
+  readonly verdict: SlopVerdict;
+}
+
+export declare const SLOP_SPEC_CONTRACT: Readonly<{
+  version: string;
+  tellScoreMaxAllowed: number;
+  dimensions: readonly SlopDimension[];
+  verdicts: readonly SlopVerdict[];
+  invariants: readonly SlopInvariantSpec[];
+  gates: readonly SlopGateSpec[];
+  auditReportSchema: Readonly<{
+    format: 'yaml';
+    filename: 'slop_audit_report.yaml';
+    requiredFields: readonly string[];
+    dimensionKeys: readonly SlopDimension[];
+    verdicts: readonly SlopVerdict[];
+    tellScoreRange: readonly [number, number];
+  }>;
+}>;
+
+export declare const SLOP_DIMENSIONS: readonly SlopDimension[];
+export declare const SLOP_INVARIANTS: readonly SlopInvariantSpec[];
+export declare const SLOP_GATES: readonly SlopGateSpec[];
+export declare const SLOP_AUDIT_REPORT_SCHEMA: typeof SLOP_SPEC_CONTRACT.auditReportSchema;
+export declare const SLOP_REJECTION_CODES: Readonly<{
+  invariants: Readonly<Record<SlopInvariantId, string>>;
+  gates: Readonly<Record<SlopGateId, string>>;
 }>;
 
 export declare function resolveSurfaceFromPathname(pathname: string): SurfaceId;
