@@ -1,0 +1,330 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.local/schemas/sadi-abin-afir-v5.schema.json",
+  "title": "SADI-ABIN v5 Auditable Finding Record (AFiR)",
+  "description": "Contrato fail-closed do AFiR v5 alinhado a I-ABIN-01..33, NIST FIPS 204 (ML-DSA-65), RFC 9942/9943 e RFC 9381. Status: DRAFT / NOT_HOMOLOGATED.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "tipo",
+    "timestamp",
+    "input_commitment",
+    "output_commitment",
+    "nullifier",
+    "finalidade",
+    "legal_basis_ref",
+    "pii_redaction_policy",
+    "retention_max_afir",
+    "dek_ref",
+    "agent_trust_level",
+    "data_provenance",
+    "privacy_budget_trace",
+    "autonomy_signals",
+    "autonomy_state",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "sadi-abin.afir/5.0.0-draft"
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "tipo": {
+      "type": "string",
+      "enum": ["COLETA", "INFERENCIA"]
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "model_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$",
+      "description": "Digest SHA-256 homologado pela Governança (I-ABIN-10)."
+    },
+    "build_provenance_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Referência ao link in-toto / SLSA Provenance do build do modelo ou runtime (I-ABIN-31)."
+    },
+    "runtime_attestation_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$",
+      "description": "Atestação remota TEE vinculada à proveniência SLSA/in-toto (I-ABIN-31)."
+    },
+    "input_commitment": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "output_commitment": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "nullifier": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "finalidade": {
+      "type": "string",
+      "enum": [
+        "DEFESA_EXTERNA",
+        "SEGURANCA_INTERNA",
+        "RELACOES_EXTERIORES",
+        "CIBERDEFESA",
+        "CONTRATERRORISMO",
+        "INTELIGENCIA_ECONOMICA",
+        "DESASTRES"
+      ]
+    },
+    "legal_basis_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id", "norm_ref", "evidence_sha256"],
+      "properties": {
+        "operation_id": { "type": "string", "minLength": 1 },
+        "scope_type": {
+          "type": "string",
+          "enum": ["INTERNAL_LGPD_STF", "INTERNATIONAL_TRANSFER_EXCLUDED"]
+        },
+        "norm_ref": { "type": "string", "minLength": 1 },
+        "evidence_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "judicial_grant_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["grant_id", "grant_sha256", "valid_from", "valid_until"],
+          "properties": {
+            "grant_id": { "type": "string", "minLength": 1 },
+            "grant_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+            "valid_from": { "type": "string", "format": "date-time" },
+            "valid_until": { "type": "string", "format": "date-time" }
+          }
+        }
+      }
+    },
+    "intrusive_technique": {
+      "type": "boolean",
+      "default": false
+    },
+    "source_authority_level": {
+      "type": "string",
+      "enum": ["CENTRAL", "PERMANENTE", "DEDICADO", "ASSOCIADO", "FEDERADO"],
+      "description": "Categoria SISBIN conforme Decreto nº 11.693/2023 (I-ABIN-20)."
+    },
+    "funding_authority_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fonte orçamentária que sustenta a coleta (I-ABIN-20, I-ABIN-25)."
+    },
+    "pii_redaction_policy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "retention_max_afir": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Prazo máximo de retenção próprio do AFiR (I-ABIN-23)."
+    },
+    "dek_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Referência à DEK/salt no HSM (nunca a chave em si) sujeita a crypto-shredding (I-ABIN-32)."
+    },
+    "crypto_shred_timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Momento auditável da destruição da DEK no HSM (I-ABIN-32)."
+    },
+    "agent_trust_level": {
+      "type": "string",
+      "enum": ["quarantined", "privileged"],
+      "description": "Nível de confiança CaMeL do agente produtor (I-ABIN-30)."
+    },
+    "data_provenance": {
+      "type": "string",
+      "enum": ["external", "internal"],
+      "description": "Origem dos dados processados para política de capabilities CaMeL (I-ABIN-30)."
+    },
+    "vrf_output": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64,}$",
+      "description": "Saída beta do ECVRF (RFC 9381) usada na seleção pública de spot checks (I-ABIN-33)."
+    },
+    "vrf_proof": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64,}$",
+      "description": "Prova pi verificável do ECVRF (RFC 9381) (I-ABIN-33)."
+    },
+    "privacy_budget_trace": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Contabilidade em nível de rastro (I-ABIN-27, R01).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage",
+          "epsilon_consumed",
+          "delta_consumed",
+          "coupling_factor",
+          "cumulative_epsilon",
+          "cumulative_delta",
+          "composition_method",
+          "reset_policy"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": ["L1_COLETA", "L4_DADOS", "L6_INFERENCIA", "L7_ORQUESTRACAO", "HITL_RELEASE"]
+          },
+          "epsilon_consumed": { "type": "number", "minimum": 0 },
+          "delta_consumed": { "type": "number", "minimum": 0, "maximum": 1 },
+          "coupling_factor": { "type": "number", "minimum": 0 },
+          "cumulative_epsilon": { "type": "number", "minimum": 0 },
+          "cumulative_delta": { "type": "number", "minimum": 0, "maximum": 1 },
+          "composition_method": {
+            "type": "string",
+            "enum": ["BASIC", "ADVANCED", "RDP", "ZCDP"]
+          },
+          "reset_policy": {
+            "type": "string",
+            "enum": ["NONE", "ANNUAL", "PER_MANDATE", "PER_CASE"]
+          }
+        }
+      }
+    },
+    "autonomy_signals": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Quatro sinais normalizados em [0, 1] para derivação determinística (B02, I-ABIN-22).",
+      "required": ["uncertainty", "impact", "irreversibility", "contestation"],
+      "properties": {
+        "uncertainty": { "type": "number", "minimum": 0, "maximum": 1 },
+        "impact": { "type": "number", "minimum": 0, "maximum": 1 },
+        "irreversibility": { "type": "number", "minimum": 0, "maximum": 1 },
+        "contestation": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "autonomy_state": {
+      "type": "string",
+      "enum": ["NORMAL", "REDUCED", "HUMAN_OVERSIGHT_REQUIRED", "SAFE_HALT"]
+    },
+    "hitl_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["analyst_id", "approved", "rationale", "timestamp"],
+      "properties": {
+        "analyst_id": { "type": "string", "minLength": 1 },
+        "approved": { "type": "boolean" },
+        "rationale": { "type": "string", "minLength": 20 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "second_analyst": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["analyst_id", "approved", "rationale", "timestamp"],
+          "properties": {
+            "analyst_id": { "type": "string", "minLength": 1 },
+            "approved": { "type": "boolean" },
+            "rationale": { "type": "string", "minLength": 20 },
+            "timestamp": { "type": "string", "format": "date-time" }
+          }
+        }
+      }
+    },
+    "red_team_dissent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Objeto separado de dissenso preservado (I-ABIN-12, R05).",
+      "required": ["red_team_id", "dissent_type", "summary", "confidence", "timestamp"],
+      "properties": {
+        "red_team_id": { "type": "string", "minLength": 1 },
+        "dissent_type": {
+          "type": "string",
+          "enum": [
+            "ALTERNATIVE_INTERPRETATION",
+            "SOURCE_CONFLICT",
+            "LEGAL_RISK",
+            "PROMPT_INJECTION_SUSPECTED",
+            "OUT_OF_SCOPE"
+          ]
+        },
+        "summary": { "type": "string", "minLength": 10 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+        },
+        "timestamp": { "type": "string", "format": "date-time" }
+      }
+    },
+    "reanalysis_log": {
+      "type": "array",
+      "description": "Histórico de reanálises independentes (I-ABIN-17, R04).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["request_id", "trigger", "reviewer_id", "outcome", "timestamp"],
+        "properties": {
+          "request_id": { "type": "string", "minLength": 1 },
+          "trigger": {
+            "type": "string",
+            "enum": ["CONTESTATION", "NEW_EVIDENCE", "ERROR_DETECTED", "CONINT_ORDER"]
+          },
+          "reviewer_id": { "type": "string", "minLength": 1 },
+          "outcome": { "type": "string", "enum": ["UPHELD", "REVISED", "ESCALATED", "REVOKED"] },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Assinatura pós-quântica NIST FIPS 204 ML-DSA-65 (sig = 3.309 B / 6.618 hex chars; pubkey = 1.952 B / 3.904 hex chars).",
+      "required": ["algorithm", "signer_role", "public_key_hex", "signature_hex"],
+      "properties": {
+        "algorithm": { "const": "ML-DSA-65" },
+        "signer_role": {
+          "type": "string",
+          "enum": ["EVIDENCE_PRODUCER", "SAFETY_LAYER", "HITL_GATE"]
+        },
+        "public_key_hex": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{3904}$"
+        },
+        "signature_hex": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{6618}$"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "tipo": { "const": "COLETA" } } },
+      "then": { "required": ["source_authority_level", "funding_authority_ref"] }
+    },
+    {
+      "if": { "properties": { "tipo": { "const": "INFERENCIA" } } },
+      "then": { "required": ["model_digest", "build_provenance_ref", "runtime_attestation_digest"] }
+    },
+    {
+      "if": { "properties": { "intrusive_technique": { "const": true } } },
+      "then": {
+        "properties": {
+          "legal_basis_ref": { "required": ["judicial_grant_ref"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "autonomy_state": { "const": "HUMAN_OVERSIGHT_REQUIRED" }
+        }
+      },
+      "then": { "required": ["hitl_decision"] }
+    }
+  ]
+}
