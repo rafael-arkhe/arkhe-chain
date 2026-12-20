@@ -117,6 +117,11 @@ groups:
           /
           clamp_min(sum by (service_name) (rate(rpc_server_duration_seconds_count[1h])), 1e-9)
 
+      # Runtime SLO envelope breaches by kind and action (5m window)
+      - record: arkhe:runtime_slo_envelope_breach:increase5m
+        expr: |
+          sum by (kind, action) (increase(arkhe_slo_envelope_breach_total[5m]))
+
   - name: arkhe_slo_burn_rate_alerts
     interval: 30s
     rules:
@@ -222,6 +227,19 @@ groups:
           description: "RPC service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows."
           runbook_url: "ops/runbooks/slo-alerts.md#arkhetcprpcavailabilityfastburn"
 
+      # Runtime operational envelope SLO breach (latency or error-rate budget exceeded)
+      - alert: ArkheRuntimeSloEnvelopeBreach
+        expr: sum by (kind, action) (increase(arkhe_slo_envelope_breach_total[5m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+          slo: runtime-slo-envelope
+          pager: oncall-sre
+        annotations:
+          summary: "Runtime SLO envelope breach ({{ $labels.kind }} / {{ $labels.action }})"
+          description: "Runtime emitted >=1 slo_envelope_breach event in the last 5m for kind={{ $labels.kind }} with action={{ $labels.action }}. Inspect arkhe_slo_envelope_breach_total and structured slo_envelope_breach logs."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheruntimesloenvelopebreach"
+
   - name: arkhe_acal_slo_rules
     interval: 30s
     rules:
@@ -233,6 +251,14 @@ groups:
       - record: arkhe:acal_calibration_error:max5m
         expr: |
           max by (service) (max_over_time(arkhe_acal_calibration_error[5m]))
+
+      - record: arkhe:acal_ood_hold:increase5m
+        expr: |
+          sum by (service) (increase(arkhe_acal_ood_hold_total[5m]))
+
+      - record: arkhe:acal_ood_distance:max5m
+        expr: |
+          max by (service) (max_over_time(arkhe_acal_ood_distance[5m]))
 
       # Production alert: any ACAL ablation module disabled/lesioned
       - alert: ArkheAcalAblationModuleInactive
@@ -285,4 +311,17 @@ groups:
           summary: "Elevated ACAL metacognitive noise on {{ $labels.service }}"
           description: "Service {{ $labels.service }} sustained arkhe_acal_metacognitive_noise > 0.70 for >5m."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheacalmetacognitivenoisehigh"
+
+      # Production alert: fail-closed ACAL OOD regime shift downgraded service to HOLD
+      - alert: ArkheAcalOodHoldTriggered
+        expr: increase(arkhe_acal_ood_hold_total[5m]) >= 1
+        for: 1m
+        labels:
+          severity: critical
+          slo: acal-ood-regime
+          pager: oncall-sre
+        annotations:
+          summary: "ACAL OOD regime shift triggered HOLD on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} recorded >=1 fail-closed OOD HOLD transition in the last 5m (arkhe_acal_ood_hold_total). Inspect GET /v1/acal/snapshot and arkhe_acal_ood_distance."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheacaloodholdtriggered"
 

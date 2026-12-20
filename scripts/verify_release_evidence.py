@@ -30,6 +30,37 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from release_governance_contract import (  # noqa: E402
+    ALLOWED_TCB_GATE_IDS,
+    EVIDENCE_TCB_FIELD_INVALID,
+    EVIDENCE_TCB_GATE_ID_MISMATCH,
+    EVIDENCE_TCB_MANIFEST_MISSING,
+    EVIDENCE_TCB_SCHEMA_INVALID,
+    EVIDENCE_TCB_SIGNER_KEY_UNTRUSTED,
+    EVIDENCE_TCB_TAU_BLOCKED,
+    EVIDENCE_TCB_TAU_INVALID,
+    EVIDENCE_TCB_TAU_MISMATCH,
+    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+    EVIDENCE_TCB_ZERO_HASH_FORBIDDEN,
+    GATE_ID_M1,
+    GATE_ID_M4,
+    RELEASE_GATE_ID_BY_CODE,
+    TAU_CLASSIFICATIONS,
+    TAU_RELEASE_BLOCKED,
+    TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
+    TRUSTED_BASE_MANIFEST_KEY,
+    TRUSTED_BASE_MANIFEST_SCHEMA,
+    TRUSTED_KEY_ALLOWED_ALGORITHMS,
+    TRUSTED_KEY_REQUIRED_FIELDS,
+    ReleaseGateBundleContract,
+    TrustedBaseManifest,
+    TrustedKeyRef,
+)
+
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
 
@@ -475,6 +506,7 @@ def evaluate_human_parity_floor(
     summary["errors"] = errors
     return summary
 
+
 PREREG_MANIFEST_REF_KEY = "prereg_manifest_ref"
 PREREG_MANIFEST_REF_REQUIRED_KEYS: tuple[str, ...] = (
     "manifest_path",
@@ -540,6 +572,7 @@ class PreregManifestRef(NamedTuple):
             if val is not None:
                 payload[optional_field] = val
         return payload
+
 
 TARGET_SANDBOX_OOD_EVIDENCE_KEY = "target_sandbox_ood_evidence"
 OOD_SANDBOX_ALLOWED_BACKENDS: tuple[str, ...] = (
@@ -1420,6 +1453,291 @@ def validate_prereg_manifest_ref(
     )
 
 
+def validate_trusted_base_manifest(
+    bundle: dict[str, Any],
+    *,
+    expected_gate_id: str,
+    errors: list[dict[str, Any]],
+) -> TrustedBaseManifest | None:
+    """Valida em modo fail-closed o manifesto TCB (`trusted_base_manifest`) em bundles M1/M4."""
+    before_count = len(errors)
+    raw = bundle.get(TRUSTED_BASE_MANIFEST_KEY)
+    if not isinstance(raw, dict) or not raw:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_MANIFEST_MISSING,
+            TRUSTED_BASE_MANIFEST_KEY,
+            "Bundles M1/Gate 0 e M4/Gate 1 exigem objeto `trusted_base_manifest` completo",
+        )
+        return None
+
+    _validate_not_observational_telemetry(raw, errors)
+
+    extra_keys = sorted(set(raw.keys()) - TRUSTED_BASE_MANIFEST_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_FIELD_INVALID,
+            TRUSTED_BASE_MANIFEST_KEY,
+            f"Propriedades inesperadas em trusted_base_manifest: {extra_keys!r}",
+        )
+
+    schema = raw.get("schema")
+    if schema != TRUSTED_BASE_MANIFEST_SCHEMA:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_SCHEMA_INVALID,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.schema",
+            f"Schema TCB inválido: esperado {TRUSTED_BASE_MANIFEST_SCHEMA!r}, obtido {schema!r}",
+        )
+
+    gate_id = raw.get("gate_id")
+    if (
+        not isinstance(gate_id, str)
+        or gate_id not in ALLOWED_TCB_GATE_IDS
+        or gate_id != expected_gate_id
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_TCB_GATE_ID_MISMATCH,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.gate_id",
+            f"gate_id do manifesto TCB deve ser {expected_gate_id!r}, obtido {gate_id!r}",
+        )
+
+    for hash_field in ("source_hash", "binary_hash", "proof_hash"):
+        val = raw.get(hash_field)
+        if val == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_TCB_ZERO_HASH_FORBIDDEN,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.{hash_field}",
+                f"{hash_field} não pode ser SHA-256 zerado",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_TCB_FIELD_INVALID,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.{hash_field}",
+                f"{hash_field} deve ser SHA-256 hexadecimal minúsculo não zerado",
+            )
+        elif not isinstance(val, str) or not HEX64_RE.match(val):
+            _add_error(
+                errors,
+                EVIDENCE_TCB_FIELD_INVALID,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.{hash_field}",
+                f"{hash_field} deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+
+    axioms_hash = raw.get("axioms_manifest_hash")
+    if axioms_hash is not None:
+        if axioms_hash == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_TCB_ZERO_HASH_FORBIDDEN,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.axioms_manifest_hash",
+                "axioms_manifest_hash não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(axioms_hash, str) or not HEX64_RE.match(axioms_hash):
+            _add_error(
+                errors,
+                EVIDENCE_TCB_FIELD_INVALID,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.axioms_manifest_hash",
+                "axioms_manifest_hash deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+
+    compiler_version = raw.get("compiler_version")
+    if not isinstance(compiler_version, str) or len(compiler_version.strip()) < 3:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_FIELD_INVALID,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.compiler_version",
+            "compiler_version é obrigatório (mínimo 3 caracteres)",
+        )
+    else:
+        tok = _contains_forbidden_token(compiler_version)
+        if tok is not None:
+            _add_error(
+                errors,
+                EVIDENCE_TCB_FIELD_INVALID,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.compiler_version",
+                f"Token proibido {tok!r} em compiler_version",
+            )
+
+    raw_keys = raw.get("trusted_keys")
+    parsed_keys: list[TrustedKeyRef] = []
+    seen_key_ids: set[str] = set()
+    if not isinstance(raw_keys, list) or len(raw_keys) == 0:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.trusted_keys",
+            "trusted_keys deve ser lista não vazia de chaves públicas confiadas",
+        )
+    else:
+        allowed_key_fields = set(TRUSTED_KEY_REQUIRED_FIELDS)
+        for idx, item in enumerate(raw_keys):
+            item_prefix = f"{TRUSTED_BASE_MANIFEST_KEY}.trusted_keys[{idx}]"
+            if not isinstance(item, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    item_prefix,
+                    "Cada entrada de trusted_keys deve ser um objeto JSON",
+                )
+                continue
+            extra_item_keys = sorted(set(item.keys()) - allowed_key_fields)
+            if extra_item_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    item_prefix,
+                    f"Propriedades inesperadas em trusted_keys[{idx}]: {extra_item_keys!r}",
+                )
+            key_id = item.get("key_id")
+            if not isinstance(key_id, str) or len(key_id.strip()) < 3:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.key_id",
+                    "key_id deve ser string não vazia (mínimo 3 caracteres)",
+                )
+            elif _contains_forbidden_token(key_id) is not None:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.key_id",
+                    f"Token proibido em trusted_keys[{idx}].key_id",
+                )
+            elif key_id in seen_key_ids:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.key_id",
+                    f"key_id duplicado em trusted_keys: {key_id!r}",
+                )
+            else:
+                seen_key_ids.add(key_id)
+
+            alg = item.get("algorithm")
+            if not isinstance(alg, str) or alg not in TRUSTED_KEY_ALLOWED_ALGORITHMS:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.algorithm",
+                    f"algorithm inválido em trusted_keys[{idx}]: esperado um de {TRUSTED_KEY_ALLOWED_ALGORITHMS!r}",
+                )
+
+            pub_sha = item.get("public_key_sha256")
+            if pub_sha == ZERO_SHA256:
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_ZERO_HASH_FORBIDDEN,
+                    f"{item_prefix}.public_key_sha256",
+                    "public_key_sha256 não pode ser SHA-256 zerado",
+                )
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.public_key_sha256",
+                    "public_key_sha256 deve ser SHA-256 não zerado",
+                )
+            elif not isinstance(pub_sha, str) or not HEX64_RE.match(pub_sha):
+                _add_error(
+                    errors,
+                    EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
+                    f"{item_prefix}.public_key_sha256",
+                    "public_key_sha256 deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres",
+                )
+
+            if (
+                isinstance(key_id, str)
+                and len(key_id.strip()) >= 3
+                and isinstance(alg, str)
+                and alg in TRUSTED_KEY_ALLOWED_ALGORITHMS
+                and isinstance(pub_sha, str)
+                and HEX64_RE.match(pub_sha)
+                and pub_sha != ZERO_SHA256
+            ):
+                parsed_keys.append(
+                    TrustedKeyRef(
+                        key_id=key_id,
+                        algorithm=alg,
+                        public_key_sha256=pub_sha,
+                    )
+                )
+
+        sig = bundle.get("signature")
+        if (
+            isinstance(sig, dict)
+            and sig.get("signature_scheme") == "ed25519-detached-v1"
+            and isinstance(sig.get("public_key_id"), str)
+            and sig["public_key_id"] not in seen_key_ids
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_TCB_SIGNER_KEY_UNTRUSTED,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.trusted_keys",
+                (
+                    f"Chave assinante Ed25519 {sig['public_key_id']!r} não está declarada "
+                    "em trusted_base_manifest.trusted_keys"
+                ),
+            )
+
+    tau_cls = raw.get("tau_classification")
+    if not isinstance(tau_cls, str) or tau_cls not in TAU_CLASSIFICATIONS:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_TAU_INVALID,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.tau_classification",
+            f"tau_classification deve ser um de {TAU_CLASSIFICATIONS!r}",
+        )
+    elif tau_cls in TAU_RELEASE_BLOCKED:
+        _add_error(
+            errors,
+            EVIDENCE_TCB_TAU_BLOCKED,
+            f"{TRUSTED_BASE_MANIFEST_KEY}.tau_classification",
+            f"tau_classification={tau_cls!r} bloqueia fechamento de portão de release (fail-closed)",
+        )
+    else:
+        top_label = bundle.get("epistemic_label")
+        if isinstance(top_label, str) and top_label in TAU_CLASSIFICATIONS and top_label != tau_cls:
+            _add_error(
+                errors,
+                EVIDENCE_TCB_TAU_MISMATCH,
+                f"{TRUSTED_BASE_MANIFEST_KEY}.tau_classification",
+                f"tau_classification ({tau_cls!r}) diverge de epistemic_label ({top_label!r})",
+            )
+        if tau_cls == "CONFIRMADO":
+            att = bundle.get("acal_epistemic_attestation")
+            att_digest = att.get("attestation_digest") if isinstance(att, dict) else None
+            has_valid_att = (
+                isinstance(att_digest, str)
+                and bool(HEX64_RE.match(att_digest))
+                and att_digest != ZERO_SHA256
+            )
+            if not has_valid_att:
+                _add_error(
+                    errors,
+                    "EVIDENCE_ACAL_CONFIRMADO_UNATTESTED",
+                    f"{TRUSTED_BASE_MANIFEST_KEY}.tau_classification",
+                    "tau_classification='CONFIRMADO' exige acal_epistemic_attestation com attestation_digest não zerado",
+                )
+
+    if len(errors) != before_count:
+        return None
+
+    return TrustedBaseManifest(
+        schema=schema,
+        gate_id=gate_id,
+        source_hash=raw["source_hash"],
+        binary_hash=raw["binary_hash"],
+        proof_hash=raw["proof_hash"],
+        compiler_version=compiler_version,
+        trusted_keys=tuple(parsed_keys),
+        tau_classification=tau_cls,
+        axioms_manifest_hash=axioms_hash,
+    )
+
+
 def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
@@ -1499,6 +1817,7 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
 
     _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
     validate_prereg_manifest_ref(bundle, execution_timestamp_field="executed_at_utc", errors=errors)
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M1, errors=errors)
 
 
 def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -1559,6 +1878,7 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
     _validate_acal_epistemic_attestation(bundle, errors)
     m4_exec_field = "executed_at_utc" if "executed_at_utc" in bundle else "settled_at_utc"
     validate_prereg_manifest_ref(bundle, execution_timestamp_field=m4_exec_field, errors=errors)
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M4, errors=errors)
 
 
 def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -2487,10 +2807,56 @@ def verify_evidence_bundle(
         )
 
     error_codes = list(dict.fromkeys(err["code"] for err in errors))
+    tcb_raw = bundle.get(TRUSTED_BASE_MANIFEST_KEY)
+    tcb_tau = (
+        tcb_raw.get("tau_classification")
+        if isinstance(tcb_raw, dict) and isinstance(tcb_raw.get("tau_classification"), str)
+        else bundle.get("epistemic_label")
+    )
+    gate_id = RELEASE_GATE_ID_BY_CODE.get(gate)
+    tcb_verified = (
+        len(errors) == 0
+        and gate in RELEASE_GATE_ID_BY_CODE
+        and isinstance(tcb_raw, dict)
+        and tcb_raw.get("gate_id") == gate_id
+    )
+    contract_summary: dict[str, Any] | None = None
+    if tcb_verified and isinstance(tcb_raw, dict) and isinstance(tcb_tau, str) and gate_id:
+        tcb_keys = tuple(
+            TrustedKeyRef(
+                key_id=k["key_id"],
+                algorithm=k["algorithm"],
+                public_key_sha256=k["public_key_sha256"],
+            )
+            for k in tcb_raw["trusted_keys"]
+        )
+        tcb_obj = TrustedBaseManifest(
+            schema=tcb_raw["schema"],
+            gate_id=tcb_raw["gate_id"],
+            source_hash=tcb_raw["source_hash"],
+            binary_hash=tcb_raw["binary_hash"],
+            proof_hash=tcb_raw["proof_hash"],
+            compiler_version=tcb_raw["compiler_version"],
+            trusted_keys=tcb_keys,
+            tau_classification=tcb_tau,
+            axioms_manifest_hash=tcb_raw.get("axioms_manifest_hash"),
+        )
+        contract_summary = ReleaseGateBundleContract(
+            gate=gate,
+            gate_id=gate_id,
+            schema=str(schema),
+            tau_classification=tcb_tau,
+            trusted_base_manifest=tcb_obj,
+        ).to_dict()
+
     return {
         "ok": len(errors) == 0,
         "schema": schema,
         "gate": gate,
+        "gate_id": gate_id,
+        "tau_classification": tcb_tau,
+        "trusted_base_manifest_verified": tcb_verified,
+        "bundle_contract": contract_summary,
         "environment_tier": bundle.get("environment_tier") if schema == SCHEMA_ONPREM else None,
         "payload_sha256": compute_canonical_payload_sha256(bundle),
         "error_codes": error_codes,
