@@ -13,7 +13,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use arkhe_cognition_sdk::{
-    GenomicEvalBridgeErrorCode, GenomicEvalBridgeResponse, GenomicEvalReason, GenomicEvalVerdict,
+    evaluate_genomic_bridge_json_with_policy, Digest32, GenomicEvalBridgeErrorCode,
+    GenomicEvalBridgeResponse, GenomicEvalPolicy, GenomicEvalReason, GenomicEvalVerdict,
     GENOMIC_EVAL_BENCHMARK_STATUS, GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE,
     GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT, GENOMIC_EVAL_BRIDGE_EXIT_OK,
     GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES, GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION,
@@ -97,7 +98,6 @@ fn assert_no_raw_floats(value: &serde_json::Value) {
 
 #[test]
 fn bridge_cli_happy_path_approves_with_screen_judge_and_guards4_without_raw_floats() {
-    let policy_hex = "11".repeat(32);
     let payload = serde_json::json!({
         "schema_version": GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION,
         "candidate_id": "cand-bridge-valid-001",
@@ -105,17 +105,6 @@ fn bridge_cli_happy_path_approves_with_screen_judge_and_guards4_without_raw_floa
         "reference_sequence": "ACCGGTTACCGGTA",
         "kmer_size": 4,
         "tandem_unit_k": 3,
-        "policy": {
-            "review_policy_digest_hex": policy_hex,
-            "automation_approved": true,
-            "min_sequence_len": 8,
-            "max_tandem_repeats": 1,
-            "min_kmer_overlap_bps": 7500,
-            "min_cpg_oe_bps": 5000,
-            "max_cpg_oe_bps": 20000,
-            "min_confidence_bps": 8000,
-            "min_distinct_adjudicators": 2
-        },
         "screen_judge": {
             "approves": true,
             "confidence_bps": 9200
@@ -127,30 +116,68 @@ fn bridge_cli_happy_path_approves_with_screen_judge_and_guards4_without_raw_floa
     });
 
     let bytes = serde_json::to_vec(&payload).expect("serializar payload válido");
+
+    // 1. Bridge CLI padrão permanece fail-closed (`automation_approved = false`)
+    //    e deriva o digest canônico de `GenomicEvalPolicy::default()`.
     let (exit_code, _raw, resp) = run_bridge(&bytes, &[]);
 
     assert_eq!(exit_code, GENOMIC_EVAL_BRIDGE_EXIT_OK as i32);
     assert!(resp.ok);
     assert!(resp.error.is_none());
 
+    let default_digest = GenomicEvalPolicy::default().digest();
     let report = resp.report.expect("relatório deve estar presente");
     assert_eq!(report.receipt_schema_version, "0.3.3");
     assert_eq!(report.spec_status, GENOMIC_EVAL_SPEC_STATUS);
     assert_eq!(report.benchmark_status, GENOMIC_EVAL_BENCHMARK_STATUS);
-    assert_eq!(report.verdict, GenomicEvalVerdict::Approve);
-    assert!(report.reasons.is_empty());
+    assert_eq!(report.verdict, GenomicEvalVerdict::RequireThirdAdjudicator);
+    assert_eq!(
+        report.reasons,
+        vec![GenomicEvalReason::AutomationNotApproved]
+    );
     assert_eq!(
         report.metrics.kmer_overlap_decimal.as_deref(),
         Some("1.0000")
     );
     assert_eq!(report.metrics.cpg_oe_decimal.as_deref(), Some("1.7500"));
+    assert_eq!(report.review_policy_digest, default_digest);
 
     let decision = resp
         .review_decision
         .expect("ReviewDecision deve estar presente");
-    assert_eq!(decision.verdict, ReviewVerdict::AutoAccept);
-    assert!(decision.reasons.is_empty());
-    assert_eq!(decision.review_policy_digest.to_hex(), "11".repeat(32));
+    assert_eq!(decision.verdict, ReviewVerdict::ReviewRequired);
+    assert_eq!(decision.reasons, vec![ReviewReason::UncalibratedPolicy]);
+    assert_eq!(decision.review_policy_digest, default_digest);
+
+    // 2. Quando o host confiável fornece uma política com `automation_approved = true`
+    //    fora do `stdin`, o mesmo payload é aprovado com digest canônico vinculado à política.
+    let host_policy = GenomicEvalPolicy {
+        automation_approved: true,
+        min_sequence_len: 8,
+        max_tandem_repeats: 1,
+        min_kmer_overlap_bps: 7_500,
+        min_cpg_oe_bps: 5_000,
+        max_cpg_oe_bps: 20_000,
+        min_confidence_bps: 8_000,
+        min_distinct_adjudicators: 2,
+        ..GenomicEvalPolicy::default()
+    };
+    let host_resp = evaluate_genomic_bridge_json_with_policy(&bytes, &host_policy);
+    assert!(host_resp.ok);
+    assert_eq!(host_resp.exit_code, GENOMIC_EVAL_BRIDGE_EXIT_OK);
+    let host_report = host_resp
+        .report
+        .expect("relatório do host deve estar presente");
+    assert_eq!(host_report.verdict, GenomicEvalVerdict::Approve);
+    assert!(host_report.reasons.is_empty());
+    assert_eq!(host_report.review_policy_digest, host_policy.digest());
+    let host_decision = host_resp
+        .review_decision
+        .expect("ReviewDecision do host deve estar presente");
+    assert_eq!(host_decision.verdict, ReviewVerdict::AutoAccept);
+    assert!(host_decision.reasons.is_empty());
+    assert_eq!(host_decision.review_policy_digest, host_policy.digest());
+    assert_ne!(host_policy.digest(), default_digest);
 }
 
 #[test]
@@ -163,9 +190,6 @@ fn bridge_cli_gen_i2_tie_divergence_and_unavailable_metrics_require_third_adjudi
         "reference_sequence": "ACCGGTTACCGGTA",
         "kmer_size": 4,
         "tandem_unit_k": 3,
-        "policy": {
-            "automation_approved": true
-        },
         "screen_judge": {
             "approves": true,
             "confidence_bps": 9500
@@ -196,10 +220,6 @@ fn bridge_cli_gen_i2_tie_divergence_and_unavailable_metrics_require_third_adjudi
         "reference_sequence": "ATATATATAT",
         "kmer_size": 4,
         "tandem_unit_k": 3,
-        "policy": {
-            "automation_approved": true,
-            "max_tandem_repeats": 100
-        },
         "screen_judge": {
             "approves": true,
             "confidence_bps": 9500
@@ -232,9 +252,6 @@ fn bridge_cli_gen_i2_tie_divergence_and_unavailable_metrics_require_third_adjudi
         "reference_sequence": "ACCGGTTACCGGTA",
         "kmer_size": 0,
         "tandem_unit_k": 3,
-        "policy": {
-            "automation_approved": true
-        },
         "screen_judge": {
             "approves": true,
             "confidence_bps": 9500
@@ -269,10 +286,6 @@ fn bridge_cli_tandem_repeats_exceeded_hard_rejects() {
         "reference_sequence": "CGATATATATCG",
         "kmer_size": 3,
         "tandem_unit_k": 2,
-        "policy": {
-            "automation_approved": true,
-            "max_tandem_repeats": 1
-        },
         "screen_judge": {
             "approves": true,
             "confidence_bps": 9900
@@ -446,7 +459,7 @@ def call_bridge(payload):
     assert data["exit_code"] == proc.returncode
     return proc.returncode, data
 
-# Simula screen_judge.py + guards4.py aprovando em unanimidade.
+# Simula screen_judge.py + guards4.py aprovando em unanimidade sob política padrão fail-closed.
 screen_judge_out = {"approves": True, "confidence_bps": 9300}
 guards4_out = {"approves": True, "confidence_bps": 9100}
 
@@ -457,14 +470,14 @@ code, data = call_bridge({
     "reference_sequence": "ACCGGTTACCGGTA",
     "kmer_size": 4,
     "tandem_unit_k": 3,
-    "policy": {"automation_approved": True},
     "screen_judge": screen_judge_out,
     "guards4": guards4_out,
 })
 assert code == 0, f"esperado exit 0, obteve {code}"
 assert data["ok"] is True
-assert data["report"]["verdict"] == "Approve"
-assert data["review_decision"]["verdict"] == "AutoAccept"
+assert data["report"]["verdict"] == "RequireThirdAdjudicator"
+assert "AutomationNotApproved" in data["report"]["reasons"]
+assert data["review_decision"]["verdict"] == "ReviewRequired"
 assert data["report"]["metrics"]["kmer_overlap_decimal"] == "1.0000"
 assert data["report"]["metrics"]["cpg_oe_decimal"] == "1.7500"
 
@@ -476,7 +489,6 @@ code2, data2 = call_bridge({
     "reference_sequence": "ACCGGTTACCGGTA",
     "kmer_size": 4,
     "tandem_unit_k": 3,
-    "policy": {"automation_approved": True},
     "screen_judge": {"approves": True, "confidence_bps": 9300},
     "guards4": {"approves": False, "confidence_bps": 9100},
 })
@@ -484,6 +496,22 @@ assert code2 == 0
 assert data2["ok"] is True
 assert data2["report"]["verdict"] == "RequireThirdAdjudicator"
 assert data2["review_decision"]["verdict"] == "ReviewRequired"
+
+# Simula tentativa de override de política via stdin -> fail-closed exit 2.
+code_policy, data_policy = call_bridge({
+    "schema_version": "genomic-eval-bridge/v0.1.0",
+    "candidate_id": "py-roundtrip-spoof-policy",
+    "sequence": "ACCGGTTACCGGTA",
+    "reference_sequence": "ACCGGTTACCGGTA",
+    "kmer_size": 4,
+    "tandem_unit_k": 3,
+    "policy": {"automation_approved": True},
+    "screen_judge": screen_judge_out,
+    "guards4": guards4_out,
+})
+assert code_policy == 2
+assert data_policy["ok"] is False
+assert data_policy["error"]["code"] == "UntrustedPolicyOverride"
 
 # Simula payload com float bruto -> fail-closed exit 2.
 code3, data3 = call_bridge({
@@ -512,4 +540,140 @@ assert data3["error"]["code"] == "RawFloatRejected"
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn bridge_cli_rejects_spoofed_policy_digest_and_self_approved_automation() {
+    let forged_digest_hex = "11".repeat(32);
+
+    // 1. Payload stdin com `policy.automation_approved = true` e `review_policy_digest_hex` forjado
+    //    deve ser rejeitado fail-closed com exit code GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT.
+    let spoofed_payload = serde_json::json!({
+        "schema_version": GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION,
+        "candidate_id": "cand-spoof-policy",
+        "sequence": "ACCGGTTACCGGTA",
+        "reference_sequence": "ACCGGTTACCGGTA",
+        "kmer_size": 4,
+        "tandem_unit_k": 3,
+        "policy": {
+            "review_policy_digest_hex": forged_digest_hex,
+            "automation_approved": true,
+            "min_sequence_len": 1,
+            "max_tandem_repeats": 999
+        },
+        "screen_judge": {
+            "approves": true,
+            "confidence_bps": 9500
+        },
+        "guards4": {
+            "approves": true,
+            "confidence_bps": 9500
+        }
+    });
+
+    let (exit_code, _raw, resp) = run_bridge(&serde_json::to_vec(&spoofed_payload).unwrap(), &[]);
+    assert_eq!(exit_code, GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT as i32);
+    assert!(!resp.ok);
+    assert!(resp.report.is_none());
+    assert!(resp.review_decision.is_none());
+    let err = resp
+        .error
+        .expect("override de política não confiável deve retornar erro estruturado");
+    assert_eq!(
+        err.code,
+        GenomicEvalBridgeErrorCode::UntrustedPolicyOverride
+    );
+
+    // 2. Payload stdin tentando apenas relaxar limiares via `policy` também falha fechado.
+    let relaxed_thresholds_payload = serde_json::json!({
+        "schema_version": GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION,
+        "candidate_id": "cand-relax-thresholds",
+        "sequence": "ACCGGTTACCGGTA",
+        "reference_sequence": "ACCGGTTACCGGTA",
+        "kmer_size": 4,
+        "tandem_unit_k": 3,
+        "policy": {
+            "min_sequence_len": 1,
+            "max_tandem_repeats": 999
+        },
+        "screen_judge": {
+            "approves": true,
+            "confidence_bps": 9500
+        },
+        "guards4": {
+            "approves": true,
+            "confidence_bps": 9500
+        }
+    });
+    let (exit_code_relax, _raw, resp_relax) = run_bridge(
+        &serde_json::to_vec(&relaxed_thresholds_payload).unwrap(),
+        &[],
+    );
+    assert_eq!(
+        exit_code_relax,
+        GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT as i32
+    );
+    assert!(!resp_relax.ok);
+    assert_eq!(
+        resp_relax.error.expect("erro esperado").code,
+        GenomicEvalBridgeErrorCode::UntrustedPolicyOverride
+    );
+
+    // 3. Payload limpo sem `policy`: digest emitido nunca diverge de `GenomicEvalPolicy::digest()`
+    //    e `automation_approved` permanece `false` na bridge CLI.
+    let clean_payload = serde_json::json!({
+        "schema_version": GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION,
+        "candidate_id": "cand-clean-canonical-digest",
+        "sequence": "ACCGGTTACCGGTA",
+        "reference_sequence": "ACCGGTTACCGGTA",
+        "kmer_size": 4,
+        "tandem_unit_k": 3,
+        "screen_judge": {
+            "approves": true,
+            "confidence_bps": 9500
+        },
+        "guards4": {
+            "approves": true,
+            "confidence_bps": 9500
+        }
+    });
+    let clean_bytes = serde_json::to_vec(&clean_payload).unwrap();
+    let (clean_exit, _raw, clean_resp) = run_bridge(&clean_bytes, &[]);
+    assert_eq!(clean_exit, GENOMIC_EVAL_BRIDGE_EXIT_OK as i32);
+    assert!(clean_resp.ok);
+
+    let expected_default_digest = GenomicEvalPolicy::default().digest();
+    let clean_report = clean_resp.report.expect("relatório esperado");
+    let clean_decision = clean_resp.review_decision.expect("ReviewDecision esperado");
+    assert_eq!(clean_report.review_policy_digest, expected_default_digest);
+    assert_eq!(clean_decision.review_policy_digest, expected_default_digest);
+    assert_ne!(
+        clean_decision.review_policy_digest.to_hex(),
+        forged_digest_hex
+    );
+    assert_eq!(
+        clean_report.verdict,
+        GenomicEvalVerdict::RequireThirdAdjudicator
+    );
+    assert!(clean_report
+        .reasons
+        .contains(&GenomicEvalReason::AutomationNotApproved));
+
+    // 4. Mesmo quando uma política do host carrega `review_policy_digest` divergente,
+    //    `evaluate_genomic_bridge_json_with_policy` emite exclusivamente `host_policy.digest()`.
+    let forged_host_digest = Digest32::from_hex(&"22".repeat(32)).unwrap();
+    let host_policy_with_forged_field = GenomicEvalPolicy {
+        review_policy_digest: forged_host_digest,
+        automation_approved: true,
+        ..GenomicEvalPolicy::default()
+    };
+    let host_resp =
+        evaluate_genomic_bridge_json_with_policy(&clean_bytes, &host_policy_with_forged_field);
+    assert!(host_resp.ok);
+    let host_decision = host_resp.review_decision.expect("ReviewDecision esperado");
+    assert_eq!(
+        host_decision.review_policy_digest,
+        host_policy_with_forged_field.digest()
+    );
+    assert_ne!(host_decision.review_policy_digest, forged_host_digest);
 }

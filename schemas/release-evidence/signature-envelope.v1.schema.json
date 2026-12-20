@@ -9,7 +9,10 @@
     "signature_scheme",
     "payload_sha256",
     "signer_identity",
-    "signed_at_utc"
+    "signed_at_utc",
+    "git_commit",
+    "workload_id",
+    "trusted_base_manifest_sha256"
   ],
   "properties": {
     "schema": {
@@ -30,6 +33,18 @@
     "signed_at_utc": {
       "type": "string",
       "format": "date-time"
+    },
+    "git_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "workload_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "trusted_base_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "oidc_issuer": {
       "type": "string",

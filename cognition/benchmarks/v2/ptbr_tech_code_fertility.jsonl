@@ -1,0 +1,18 @@
+{"sample_id":"ptbr-01","domain":"pt-br","subdomain":"juridico","text":"A conformidade com a LGPD e o Decreto 13.135/2026 exige responsabilização auditável, consentimento explícito e revisão humana independente em decisões automatizadas de alto impacto."}
+{"sample_id":"ptbr-02","domain":"pt-br","subdomain":"engenharia","text":"A arquitetura fail-closed interrompe a execução quando a assinatura criptográfica diverge do manifesto canônico, preservando integridade determinística e rastreabilidade completa."}
+{"sample_id":"ptbr-03","domain":"pt-br","subdomain":"criptografia","text":"A verificação pós-quântica com ML-DSA-65 e encadeamento em árvore de Merkle garante proveniência imutável, rejeitando adulteração silenciosa ou reexecução não autorizada."}
+{"sample_id":"ptbr-04","domain":"pt-br","subdomain":"governanca","text":"Nenhuma validação técnica de escopo limitado promove declaração global de inteligência geral nem concede escalonamento automático de privilégios operacionais."}
+{"sample_id":"ptbr-05","domain":"pt-br","subdomain":"auditoria","text":"O avaliador isolado registra medições assinadas com expiração explícita e invalidação transitiva sempre que há alteração em código, modelo, configuração ou conjunto de dados."}
+{"sample_id":"ptbr-06","domain":"pt-br","subdomain":"runtime","text":"A latência de cauda no plano de segurança permanece abaixo do orçamento determinístico, acionando contenção imediata diante de deriva estatística ou violação epistêmica."}
+{"sample_id":"code-rust-01","domain":"code","subdomain":"rust","text":"pub fn verify_receipt(digest: &[u8; 32], expected: &[u8; 32]) -> Result<(), ContractError> { if digest != expected { return Err(ContractError::DigestMismatch); } Ok(()) }"}
+{"sample_id":"code-rust-02","domain":"code","subdomain":"rust","text":"#[derive(Debug, Clone, PartialEq, Eq)] pub struct ShardManifest { pub shard_id: String, pub sha256: [u8; 32], pub token_count: u64 }"}
+{"sample_id":"code-python-01","domain":"code","subdomain":"python","text":"def compute_sha256(payload: bytes) -> str:\n    if not payload:\n        raise ValueError(\"payload vazio\")\n    return hashlib.sha256(payload).hexdigest()"}
+{"sample_id":"code-python-02","domain":"code","subdomain":"python","text":"@dataclass(frozen=True)\nclass GateDecision:\n    approved: bool\n    reason: str\n    digest: str"}
+{"sample_id":"code-solidity-01","domain":"code","subdomain":"solidity","text":"contract ActionGate { event ReceiptAnchored(bytes32 indexed receiptHash, uint64 epoch); function anchor(bytes32 receiptHash, uint64 epoch) external { require(receiptHash != bytes32(0), \"ZERO_HASH\"); emit ReceiptAnchored(receiptHash, epoch); } }"}
+{"sample_id":"code-solidity-02","domain":"code","subdomain":"solidity","text":"error InvalidQuorum(uint256 observed, uint256 required); function assertQuorum(uint256 observed, uint256 required) internal pure { if (observed < required) revert InvalidQuorum(observed, required); }"}
+{"sample_id":"digits-01","domain":"digits","subdomain":"numerico","text":"0123456789 9876543210 20261219"}
+{"sample_id":"digits-02","domain":"digits","subdomain":"numerico","text":"32000 64000 128000 24576 49152"}
+{"sample_id":"digits-03","domain":"digits","subdomain":"numerico","text":"13135 2026 4096 8192 65535"}
+{"sample_id":"digits-04","domain":"digits","subdomain":"numerico","text":"3141592653 2718281828 1618033988"}
+{"sample_id":"digits-05","domain":"digits","subdomain":"numerico","text":"0001 0042 0999 7777 54321"}
+{"sample_id":"digits-06","domain":"digits","subdomain":"numerico","text":"1760000100 1760001000 99999999"}

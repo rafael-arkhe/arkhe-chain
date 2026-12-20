@@ -4054,14 +4054,27 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         fn observe_cognitive_route_step(
             &self,
             route: &str,
-            record_digest: Digest32,
+            record_digest: arkhe_core::Digest32,
             confidence_bps: Option<u16>,
         ) -> arkhe_runtime::acal_monitor::AcalRouteObservation {
-            AcalMonitorService::new().observe_cognitive_route_step(
-                route,
+            arkhe_runtime::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
                 record_digest,
-                confidence_bps,
-            )
+                effective_noise: 0.01,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 7_500,
+                reported_focus_share_bps: 7_500,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: "CONFIRMADO".into(),
+                monitoring_authority: "observational_only".into(),
+            }
         }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             AcalMonitorSnapshot {
@@ -4319,6 +4332,120 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         .contains("acal_cross_instance_calibration_divergence"));
     let _ = tx_d.send(true);
     let _ = h_d.await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runtime() {
+    use arkhe_federation_proto::{sign_correlated_audit_record, CorrelatedAuditRecord};
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, CorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-fed-audit-offload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("offloaded_audit.ndjson");
+
+    // Limite zero deve falhar fechado.
+    let zero_err =
+        NdjsonCorrelatedAuditSink::open_with_max_concurrent_flushes(audit_path.clone(), 0)
+            .err()
+            .expect("max_concurrent_flushes == 0 deve falhar fechado");
+    assert!(zero_err.contains("FAIL_CLOSED"));
+
+    let sink = Arc::new(
+        NdjsonCorrelatedAuditSink::open_with_max_concurrent_flushes(audit_path.clone(), 2).unwrap(),
+    );
+    assert_eq!(sink.max_concurrent_flushes(), 2);
+
+    let make_signed_record = |idx: u8, sk: &SigningKey| -> CorrelatedAuditRecord {
+        let mut rec = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: format!("runtime-offload-{idx}"),
+            region_id: "us-east-1".into(),
+            correlation_id: format!("corr-offload-{idx}"),
+            logical_clock: 1,
+            source_component: "federation-coordinator".into(),
+            stage: "POST_EXECUTION".into(),
+            intent_digest: vec![idx; 32],
+            error_code: String::new(),
+            payload_digest: vec![idx.wrapping_add(1); 32],
+            prev_hash: vec![0u8; 32],
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: None,
+        };
+        sign_correlated_audit_record(&mut rec, sk);
+        rec
+    };
+
+    let running = Arc::new(AtomicBool::new(true));
+    let heartbeat_ticks = Arc::new(AtomicUsize::new(0));
+    let hb_running = Arc::clone(&running);
+    let hb_ticks = Arc::clone(&heartbeat_ticks);
+    let heartbeat = tokio::spawn(async move {
+        while hb_running.load(Ordering::Acquire) {
+            hb_ticks.fetch_add(1, Ordering::AcqRel);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut trusted_keys = HashMap::new();
+    let mut handles = Vec::new();
+    for idx in 1u8..=16u8 {
+        let sk = SigningKey::from_bytes(&[idx.wrapping_add(40); 32]);
+        trusted_keys.insert(format!("runtime-offload-{idx}"), sk.verifying_key());
+        let record = make_signed_record(idx, &sk);
+        let sink_clone = Arc::clone(&sink);
+        handles.push(tokio::spawn(async move {
+            sink_clone.append_record(record).await
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .await
+            .expect("task de append_record não deve entrar em pânico")
+            .expect("append_record deve persistir com sucesso");
+    }
+
+    running.store(false, Ordering::Release);
+    heartbeat.await.unwrap();
+    assert!(
+        heartbeat_ticks.load(Ordering::Acquire) > 0,
+        "heartbeat assíncrono deve avançar enquanto append_record executa fsync fora das worker threads do Tokio"
+    );
+
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("log NDJSON persistido via spawn_blocking deve verificar integralmente");
+    assert_eq!(verified.len(), 16);
+
+    // Preservação fail-closed de set_unavailable().
+    sink.set_unavailable(true);
+    let sk_fail = SigningKey::from_bytes(&[99u8; 32]);
+    let blocked = make_signed_record(99, &sk_fail);
+    let err = sink
+        .append_record(blocked)
+        .await
+        .expect_err("sink indisponível deve falhar fechado");
+    assert!(err.contains("FAIL_CLOSED"));
+    assert_eq!(sink.read_all().unwrap().len(), 16);
+
+    // Recuperação após set_unavailable(false).
+    sink.set_unavailable(false);
+    let sk_ok = SigningKey::from_bytes(&[100u8; 32]);
+    trusted_keys.insert("runtime-offload-100".to_string(), sk_ok.verifying_key());
+    let recovered = make_signed_record(100, &sk_ok);
+    sink.append_record(recovered)
+        .await
+        .expect("sink deve voltar a persistir após set_unavailable(false)");
+    let verified_after = verify_correlated_audit_log(&audit_path, &trusted_keys).unwrap();
+    assert_eq!(verified_after.len(), 17);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]

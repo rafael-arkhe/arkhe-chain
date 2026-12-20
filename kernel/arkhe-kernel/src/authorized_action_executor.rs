@@ -92,10 +92,20 @@ const KS_DISENGAGED: u8 = 0;
 const KS_ENGAGED: u8 = 1;
 const KS_UNAVAILABLE: u8 = 2;
 
+/// Limite superior padrão do período/jitter do loop de controle a 1 kHz (`1_000_000` ns = 1 ms).
+pub const DEFAULT_MAX_CONTROL_LOOP_NS: u64 = 1_000_000;
+
+/// Borda inferior padrão da janela assíncrona de percepção (`14_000_000` ns = 14 ms).
+pub const DEFAULT_MIN_PERCEPTION_WINDOW_NS: u64 = 14_000_000;
+
+/// Limite superior padrão de frescor/idade da percepção assíncrona (`25_000_000` ns = 25 ms).
+pub const DEFAULT_MAX_PERCEPTION_AGE_NS: u64 = 25_000_000;
+
 /// Códigos normativos de bloqueio retornados pelo `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockedCode {
     BlockedSafetyViolation,
+    BlockedEnvelopeBreach,
     BlockedInvalidToken,
     BlockedStateMutated,
     BlockedReplayNonce,
@@ -108,6 +118,7 @@ impl BlockedCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BlockedSafetyViolation => "BLOCKED_SAFETY_VIOLATION",
+            Self::BlockedEnvelopeBreach => "BLOCKED_ENVELOPE_BREACH",
             Self::BlockedInvalidToken => "BLOCKED_INVALID_TOKEN",
             Self::BlockedStateMutated => "BLOCKED_STATE_MUTATED",
             Self::BlockedReplayNonce => "BLOCKED_REPLAY_NONCE",
@@ -115,6 +126,142 @@ impl BlockedCode {
             Self::BlockedDependencyUnavailable => "BLOCKED_DEPENDENCY_UNAVAILABLE",
             Self::BlockedDispatchFailed => "BLOCKED_DISPATCH_FAILED",
         }
+    }
+}
+
+/// Classificação canônica de violação do envelope operacional dual-latency (zero alocação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EnvelopeBreachKind {
+    /// Parâmetros do envelope inválidos ou inconsistentes (rejeição fail-closed).
+    InvalidEnvelopeConfig,
+    /// Regressão detectada no relógio monotônico de telemetria.
+    MonotonicClockRegression,
+    /// Período/jitter do loop de controle excedeu o teto de 1 kHz (`<= 1_000_000` ns).
+    ControlLoopJitterExceeded,
+    /// Idade do quadro de percepção assíncrona excedeu o teto de frescor (`<= 25_000_000` ns).
+    StalePerception,
+}
+
+impl EnvelopeBreachKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidEnvelopeConfig => "INVALID_ENVELOPE_CONFIG",
+            Self::MonotonicClockRegression => "MONOTONIC_CLOCK_REGRESSION",
+            Self::ControlLoopJitterExceeded => "CONTROL_LOOP_JITTER_EXCEEDED",
+            Self::StalePerception => "STALE_PERCEPTION",
+        }
+    }
+}
+
+/// Amostra de telemetria de latência estritamente derivada de relógio monotônico (em nanossegundos).
+///
+/// Rejeita uso de relógio de parede sujeito a NTP e não realiza alocações de heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyTelemetrySample {
+    /// Instante monotônico atual da avaliação na fronteira do executor (ns).
+    pub monotonic_now_ns: u64,
+    /// Instante monotônico do último ciclo válido do loop de controle de 1 kHz (ns).
+    pub last_control_tick_ns: u64,
+    /// Instante monotônico de captura do quadro mais recente de percepção assíncrona (ns).
+    pub last_perception_ns: u64,
+}
+
+impl LatencyTelemetrySample {
+    /// Constrói uma amostra a partir de carimbos diretos de relógio monotônico em nanossegundos.
+    #[inline]
+    pub const fn from_monotonic_timestamps(
+        monotonic_now_ns: u64,
+        last_control_tick_ns: u64,
+        last_perception_ns: u64,
+    ) -> Self {
+        Self {
+            monotonic_now_ns,
+            last_control_tick_ns,
+            last_perception_ns,
+        }
+    }
+
+    /// Constrói uma amostra monotônica sintética a partir dos intervalos decorridos em nanossegundos.
+    #[inline]
+    pub const fn from_elapsed_ns(control_loop_elapsed_ns: u64, perception_age_ns: u64) -> Self {
+        let monotonic_now_ns = if control_loop_elapsed_ns >= perception_age_ns {
+            control_loop_elapsed_ns
+        } else {
+            perception_age_ns
+        };
+        Self {
+            monotonic_now_ns,
+            last_control_tick_ns: monotonic_now_ns - control_loop_elapsed_ns,
+            last_perception_ns: monotonic_now_ns - perception_age_ns,
+        }
+    }
+}
+
+/// Envelope operacional dual-latency da arquitetura humanoide em tempo real.
+///
+/// Garante que a atuação só ocorra dentro do envelope qualificado:
+/// - loop de controle de 1 kHz com período/jitter `<= max_control_loop_ns` (`1_000_000` ns);
+/// - janela assíncrona de percepção `min_perception_window_ns..=max_perception_age_ns`
+///   (`14_000_000..=25_000_000` ns), bloqueando qualquer percepção com idade `> max_perception_age_ns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualLatencyEnvelope {
+    pub max_control_loop_ns: u64,
+    pub min_perception_window_ns: u64,
+    pub max_perception_age_ns: u64,
+}
+
+impl Default for DualLatencyEnvelope {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_control_loop_ns: DEFAULT_MAX_CONTROL_LOOP_NS,
+            min_perception_window_ns: DEFAULT_MIN_PERCEPTION_WINDOW_NS,
+            max_perception_age_ns: DEFAULT_MAX_PERCEPTION_AGE_NS,
+        }
+    }
+}
+
+impl DualLatencyEnvelope {
+    /// Cria um envelope dual-latency explícito em nanossegundos.
+    #[inline]
+    pub const fn new(
+        max_control_loop_ns: u64,
+        min_perception_window_ns: u64,
+        max_perception_age_ns: u64,
+    ) -> Self {
+        Self {
+            max_control_loop_ns,
+            min_perception_window_ns,
+            max_perception_age_ns,
+        }
+    }
+
+    /// Valida de forma canônica, O(1) e sem alocações se `sample` está contida no envelope.
+    #[inline]
+    pub const fn validate_sample(
+        &self,
+        sample: LatencyTelemetrySample,
+    ) -> Result<(), EnvelopeBreachKind> {
+        if self.max_control_loop_ns == 0
+            || self.max_perception_age_ns == 0
+            || self.min_perception_window_ns > self.max_perception_age_ns
+        {
+            return Err(EnvelopeBreachKind::InvalidEnvelopeConfig);
+        }
+        if sample.monotonic_now_ns < sample.last_control_tick_ns
+            || sample.monotonic_now_ns < sample.last_perception_ns
+        {
+            return Err(EnvelopeBreachKind::MonotonicClockRegression);
+        }
+        let control_elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+        if control_elapsed_ns > self.max_control_loop_ns {
+            return Err(EnvelopeBreachKind::ControlLoopJitterExceeded);
+        }
+        let perception_age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+        if perception_age_ns > self.max_perception_age_ns {
+            return Err(EnvelopeBreachKind::StalePerception);
+        }
+        Ok(())
     }
 }
 
@@ -3539,6 +3686,9 @@ pub struct AuthorizedActionExecutor<
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
     metacognitive_probe: Option<Arc<dyn RealtimeMetacognitiveProbe>>,
+    dual_latency_envelope: DualLatencyEnvelope,
+    envelope_hold_active: AtomicBool,
+    envelope_breach_count: AtomicU64,
 }
 
 impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
@@ -3660,6 +3810,9 @@ impl<
             nonce_db_path: config.nonce_db_path,
             journal_path,
             metacognitive_probe: None,
+            dual_latency_envelope: DualLatencyEnvelope::default(),
+            envelope_hold_active: AtomicBool::new(false),
+            envelope_breach_count: AtomicU64::new(0),
         })
     }
 
@@ -4067,6 +4220,86 @@ impl<
         if let Ok(mut guard) = self.sqlite_conn.lock() {
             let _ = guard.take();
         }
+    }
+
+    /// Configura um [`DualLatencyEnvelope`] explícito para validação na fronteira do executor.
+    pub fn with_dual_latency_envelope(mut self, envelope: DualLatencyEnvelope) -> Self {
+        self.dual_latency_envelope = envelope;
+        self
+    }
+
+    /// Retorna o [`DualLatencyEnvelope`] ativo no executor.
+    pub fn dual_latency_envelope(&self) -> DualLatencyEnvelope {
+        self.dual_latency_envelope
+    }
+
+    /// Indica se o executor sinalizou transição imediata para `HOLD`/parada segura por violação de envelope.
+    pub fn is_envelope_hold_active(&self) -> bool {
+        self.envelope_hold_active.load(Ordering::Acquire)
+    }
+
+    /// Retorna o total acumulado de violações de envelope bloqueadas fail-closed.
+    pub fn envelope_breach_count(&self) -> u64 {
+        self.envelope_breach_count.load(Ordering::Acquire)
+    }
+
+    /// Executa o pipeline normativo protegido pela guarda canônica [`DualLatencyEnvelope::validate_sample`].
+    ///
+    /// Qualquer violação de jitter do loop de controle (`> 1_000_000` ns), frescor de percepção
+    /// (`> 25_000_000` ns) ou regressão do relógio monotônico bloqueia a atuação em O(1)
+    /// **antes** da etapa de `SafetyPlane`, validação de token, consumo de nonce e despacho físico,
+    /// sinalizando transição imediata para `HOLD`/parada segura.
+    pub fn execute_within_envelope(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+        sample: LatencyTelemetrySample,
+    ) -> ExecutionDecision {
+        // Guarda canônica O(1) fail-closed sem alocações no caminho nominal:
+        // bloqueia atuação e sinaliza HOLD/parada segura ANTES de SafetyPlane, token, nonce e despacho.
+        if let Err(breach) = self.dual_latency_envelope.validate_sample(sample) {
+            self.envelope_hold_active.store(true, Ordering::Release);
+            self.envelope_breach_count.fetch_add(1, Ordering::AcqRel);
+            let reason = match breach {
+                EnvelopeBreachKind::InvalidEnvelopeConfig => {
+                    "HOLD: configuração inválida do envelope dual-latency (rejeição fail-closed)"
+                        .to_owned()
+                }
+                EnvelopeBreachKind::MonotonicClockRegression => format!(
+                    "HOLD: regressão de relógio monotônico na telemetria de latência \
+                     (now={}ns, control={}ns, perception={}ns)",
+                    sample.monotonic_now_ns, sample.last_control_tick_ns, sample.last_perception_ns
+                ),
+                EnvelopeBreachKind::ControlLoopJitterExceeded => {
+                    let elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+                    format!(
+                        "HOLD: jitter do loop de controle excedeu envelope de 1 kHz \
+                         (observado={}ns > limite={}ns)",
+                        elapsed_ns, self.dual_latency_envelope.max_control_loop_ns
+                    )
+                }
+                EnvelopeBreachKind::StalePerception => {
+                    let age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+                    format!(
+                        "HOLD: percepção assíncrona obsoleta fora do envelope \
+                         (idade={}ns > limite={}ns; janela_nominal={}..={}ns)",
+                        age_ns,
+                        self.dual_latency_envelope.max_perception_age_ns,
+                        self.dual_latency_envelope.min_perception_window_ns,
+                        self.dual_latency_envelope.max_perception_age_ns
+                    )
+                }
+            };
+            return ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedEnvelopeBreach,
+                reason,
+            };
+        }
+
+        self.envelope_hold_active.store(false, Ordering::Release);
+        self.execute(proposal, token, observed_state_hash, now_ns)
     }
 
     /// Executa o pipeline normativo `safety (MCU) -> token -> nonce (journal mmap) -> dispatch` com gate fail-closed.

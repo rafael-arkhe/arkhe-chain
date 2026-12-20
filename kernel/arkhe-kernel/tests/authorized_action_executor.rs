@@ -1200,9 +1200,11 @@ use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
-    Ed25519AuthorizationStore, ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode,
-    LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision,
-    SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    DualLatencyEnvelope, Ed25519AuthorizationStore, EnvelopeBreachKind, ExecutionDecision,
+    HybridNonceWalConfig, InitialKillSwitchMode, LatencyTelemetrySample, LoopbackMcuTransport,
+    McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    SafetyPlaneClient, SafetyRejection, WatchdogStage, DEFAULT_MAX_CONTROL_LOOP_NS,
+    DEFAULT_MAX_PERCEPTION_AGE_NS, DEFAULT_MIN_PERCEPTION_WINDOW_NS, REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -2099,6 +2101,159 @@ fn aae6_1khz_budget() {
         p99_us <= 1_000.0,
         "latência p99 ({p99_us:.2} us) violou o orçamento de 1 kHz (1000 us)"
     );
+
+    executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn aae_dual_latency_envelope_blocks_jitter_and_stale_perception_fail_closed() {
+    let db_path = temp_db_path("aae-dual-latency-envelope");
+    let key = signing_key(0x71);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
+    let state_hash = digest(91);
+    let nonce = digest(92);
+    let proposal = make_proposal(nonce, 22.5);
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        store,
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "habilitando teste dual-latency", 1_000)
+        .unwrap();
+
+    // Envelope padrão canônico: loop de controle <= 1 ms (1 kHz) e percepção 14..=25 ms.
+    let envelope = executor.dual_latency_envelope();
+    assert_eq!(envelope.max_control_loop_ns, DEFAULT_MAX_CONTROL_LOOP_NS);
+    assert_eq!(
+        envelope.min_perception_window_ns,
+        DEFAULT_MIN_PERCEPTION_WINDOW_NS
+    );
+    assert_eq!(
+        envelope.max_perception_age_ns,
+        DEFAULT_MAX_PERCEPTION_AGE_NS
+    );
+    assert!(!executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 0);
+
+    // 1. Jitter > 1 ms no loop de controle bloqueia fail-closed em O(1), sinaliza HOLD
+    //    e NÃO consome nonce nem despacha ao atuador.
+    let jitter_breach_sample =
+        LatencyTelemetrySample::from_elapsed_ns(DEFAULT_MAX_CONTROL_LOOP_NS + 1, 18_000_000);
+    let jitter_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_000,
+        jitter_breach_sample,
+    );
+    match &jitter_decision {
+        ExecutionDecision::Blocked { code, reason } => {
+            assert_eq!(*code, BlockedCode::BlockedEnvelopeBreach);
+            assert!(
+                reason.contains("HOLD"),
+                "motivo deve sinalizar transição para HOLD: {reason}"
+            );
+        }
+        other => panic!("esperado BlockedEnvelopeBreach para jitter > 1 ms, obtido {other:?}"),
+    }
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 1);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 2. Percepção obsoleta (> 25 ms) bloqueia fail-closed, mantém HOLD e NÃO consome nonce.
+    let stale_perception_sample =
+        LatencyTelemetrySample::from_elapsed_ns(900_000, DEFAULT_MAX_PERCEPTION_AGE_NS + 1);
+    let stale_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_100,
+        stale_perception_sample,
+    );
+    match &stale_decision {
+        ExecutionDecision::Blocked { code, reason } => {
+            assert_eq!(*code, BlockedCode::BlockedEnvelopeBreach);
+            assert!(
+                reason.contains("HOLD"),
+                "motivo deve sinalizar transição para HOLD: {reason}"
+            );
+        }
+        other => panic!("esperado BlockedEnvelopeBreach para percepção > 25 ms, obtido {other:?}"),
+    }
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 2);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 3. Regressão do relógio monotônico bloqueia fail-closed e NÃO consome nonce.
+    let regressed_clock_sample =
+        LatencyTelemetrySample::from_monotonic_timestamps(10_000_000, 10_000_001, 5_000_000);
+    let regression_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_200,
+        regressed_clock_sample,
+    );
+    assert_eq!(
+        regression_decision.blocked_code(),
+        Some(BlockedCode::BlockedEnvelopeBreach)
+    );
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 3);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 4. Configuração inconsistente do envelope sempre rejeita fail-closed.
+    let invalid_zero = DualLatencyEnvelope::new(0, 14_000_000, 25_000_000);
+    let invalid_band = DualLatencyEnvelope::new(1_000_000, 26_000_000, 25_000_000);
+    let nominal_sample = LatencyTelemetrySample::from_elapsed_ns(
+        DEFAULT_MAX_CONTROL_LOOP_NS,
+        DEFAULT_MAX_PERCEPTION_AGE_NS,
+    );
+    assert_eq!(
+        invalid_zero.validate_sample(nominal_sample),
+        Err(EnvelopeBreachKind::InvalidEnvelopeConfig)
+    );
+    assert_eq!(
+        invalid_band.validate_sample(nominal_sample),
+        Err(EnvelopeBreachKind::InvalidEnvelopeConfig)
+    );
+
+    // 5. Dentro do envelope nominal (limites inclusivos 1 ms e 25 ms), o MESMO nonce
+    //    é aprovado, comprovando que nenhuma rejeição anterior consumiu o nonce.
+    let approved_decision =
+        executor.execute_within_envelope(&proposal, &token, state_hash, 2_300, nominal_sample);
+    assert!(
+        approved_decision.is_approved(),
+        "amostra dentro do envelope nominal deveria aprovar com o mesmo nonce: {approved_decision:?}"
+    );
+    assert!(!executor.is_envelope_hold_active());
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    // 6. Replay subsequente com o mesmo nonce dentro do envelope nominal deve bloquear por replay.
+    let fresh_sample =
+        LatencyTelemetrySample::from_elapsed_ns(750_000, DEFAULT_MIN_PERCEPTION_WINDOW_NS);
+    let replay_decision =
+        executor.execute_within_envelope(&proposal, &token, state_hash, 2_400, fresh_sample);
+    assert_eq!(
+        replay_decision.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
+    );
+    assert_eq!(executor.dispatcher().count(), 1);
 
     executor.shutdown().unwrap();
     drop(executor);

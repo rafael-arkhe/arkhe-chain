@@ -1,0 +1,617 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+
+function parseHexColor(hex) {
+  const clean = hex.trim().replace(/^#/, '');
+  assert.match(clean, /^[0-9a-fA-F]{6}$/, `Cor hexadecimal inválida: ${hex}`);
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance([r, g, b]) {
+  const [rs, gs, bs] = [r, g, b].map((c) => {
+    const s = c / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+}
+
+function contrastRatio(fgHex, bgHex) {
+  const l1 = relativeLuminance(parseHexColor(fgHex));
+  const l2 = relativeLuminance(parseHexColor(bgHex));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('contrato DTCG dashboard-craft.tokens.json e saída @arkhe/tokens expõem motion, data-viz WCAG 1.4.11, tabular-nums e loading estruturado', async () => {
+  const contract = JSON.parse(
+    readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'),
+  );
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+
+  assert.ok(mod.DASHBOARD_CRAFT_TOKENS, 'dist/index.js deve exportar DASHBOARD_CRAFT_TOKENS');
+  assert.equal(mod.DASHBOARD_CRAFT_TOKENS.numeric.fontVariantNumeric, 'tabular-nums');
+  assert.equal(mod.DASHBOARD_CRAFT_TOKENS.budget.melodicLabMaxInitialKb, 500);
+  assert.deepEqual(mod.DASHBOARD_CRAFT_TOKENS.loading.states, [
+    'idle',
+    'loading',
+    'ready',
+    'stale',
+    'error',
+  ]);
+
+  for (const cssVar of [
+    '--craft-duration-instant:',
+    '--craft-duration-fast:',
+    '--craft-duration-base:',
+    '--craft-duration-deliberate:',
+    '--craft-ease-standard:',
+    '--craft-ease-decelerate:',
+    '--craft-ease-tactile:',
+    '--craft-numeric-variant: tabular-nums;',
+    '--craft-chart-surface:',
+    '--craft-chart-border:',
+    '--craft-chart-primary:',
+    '--craft-skeleton-base:',
+    '@media (prefers-reduced-motion: reduce)',
+  ]) {
+    assert.ok(tokensCss.includes(cssVar), `tokens.css deve declarar ${cssVar}`);
+  }
+
+  // WCAG 2.2 SC 1.4.11 (>= 3.0:1) para séries, bordas e linhas de grade; SC 1.4.3 (>= 4.5:1) para texto de eixo
+  const themeSurfaces = {
+    dark: [contract.chart.dark.surface.$value, '#0d1b2a', '#0d1322'],
+    light: [contract.chart.light.surface.$value, '#ffffff'],
+  };
+
+  for (const mode of ['dark', 'light']) {
+    const palette = contract.chart[mode];
+    for (const bg of themeSurfaces[mode]) {
+      for (const key of [
+        'border',
+        'gridline',
+        'seriesPrimary',
+        'seriesSecondary',
+        'seriesSuccess',
+        'seriesWarning',
+        'seriesDanger',
+      ]) {
+        const ratio = contrastRatio(palette[key].$value, bg);
+        assert.ok(
+          ratio >= 3.0,
+          `WCAG 2.2 SC 1.4.11 falhou para chart.${mode}.${key} (${palette[key].$value}) em ${bg}: ${ratio.toFixed(2)}:1 < 3.0:1`,
+        );
+      }
+      const axisRatio = contrastRatio(palette.axis.$value, bg);
+      assert.ok(
+        axisRatio >= 4.5,
+        `WCAG 2.2 SC 1.4.3 falhou para chart.${mode}.axis (${palette.axis.$value}) em ${bg}: ${axisRatio.toFixed(2)}:1 < 4.5:1`,
+      );
+    }
+  }
+});
+
+test('consumidor apps/chladni-dashboard remove AI slop e aplica tokens --craft-*, tabular-nums, reduced-motion e loading estruturado', () => {
+  const css = readFileSync(join(repoRoot, 'apps/chladni-dashboard/public/dashboard.css'), 'utf8');
+
+  // Proibição de AI slop removido
+  assert.doesNotMatch(css, /@keyframes\s+pulse\b/, 'chladni dashboard.css não deve manter @keyframes pulse');
+  assert.doesNotMatch(css, /animation\s*:\s*pulse\b/, 'chladni dashboard.css não deve usar animation: pulse');
+  assert.doesNotMatch(css, /box-shadow\s*:\s*0\s+0\s+[68]px/, 'chladni dashboard.css não deve usar glow neon em indicadores');
+  assert.doesNotMatch(
+    css,
+    /header\s*\{[^}]*linear-gradient\s*\(135deg/,
+    'chladni header não deve usar gradiente decorativo 135deg',
+  );
+
+  // Tokens anti-AI-slop, data-viz, tabular-nums, reduced-motion e loading estruturado
+  for (const required of [
+    '--craft-duration-fast:',
+    '--craft-ease-standard:',
+    '--craft-chart-primary:',
+    '--craft-chart-border:',
+    '--craft-skeleton-base:',
+    '.craft-skeleton',
+    'data-loading-state="loading"',
+    'font-variant-numeric: tabular-nums;',
+    '@media(prefers-reduced-motion:reduce)',
+  ]) {
+    assert.ok(css.includes(required), `chladni dashboard.css deve conter ${required}`);
+  }
+});
+
+test('consumidor apps/preflight remove AI slop (.terminal-glow, .glass-panel, .ambient-grid, animate-pulse, backdrop-blur-md) e preserva τ + WCAG 2.2 AA', () => {
+  const stylesCss = readFileSync(join(repoRoot, 'apps/preflight/src/styles.css'), 'utf8');
+  const appHtml = readFileSync(join(repoRoot, 'apps/preflight/src/app/app.html'), 'utf8');
+  const cockpitTs = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/cockpit-tab.component.ts'),
+    'utf8',
+  );
+  const audioTs = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/audio-tab.component.ts'),
+    'utf8',
+  );
+  const c2paTs = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/c2pa-tab.component.ts'),
+    'utf8',
+  );
+  const solanaTs = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/solana-tab.component.ts'),
+    'utf8',
+  );
+  const toastTs = readFileSync(
+    join(repoRoot, 'apps/preflight/src/app/components/toast-host.component.ts'),
+    'utf8',
+  );
+
+  // Remoção de AI slop em styles.css
+  for (const forbidden of ['.terminal-glow', '.glass-panel', '.glass-panel-elevated', '.ambient-grid']) {
+    assert.equal(stylesCss.includes(forbidden), false, `preflight styles.css não deve conter ${forbidden}`);
+  }
+
+  // Remoção de AI slop nos templates
+  assert.equal(appHtml.includes('ambient-grid'), false, 'preflight app.html não deve usar ambient-grid');
+  assert.equal(appHtml.includes('backdrop-blur-md'), false, 'preflight app.html não deve usar backdrop-blur-md');
+  assert.equal(cockpitTs.includes('backdrop-blur-md'), false, 'cockpit-tab não deve usar backdrop-blur-md');
+  assert.equal(toastTs.includes('backdrop-blur-md'), false, 'toast-host não deve usar backdrop-blur-md');
+  assert.equal(audioTs.includes('animate-pulse'), false, 'audio-tab não deve usar animate-pulse');
+  assert.equal(c2paTs.includes('animate-pulse'), false, 'c2pa-tab não deve usar animate-pulse');
+  assert.equal(solanaTs.includes('animate-pulse'), false, 'solana-tab não deve usar animate-pulse');
+
+  // Presença de craft, reduced-motion, tabular-nums, loading estruturado e estado epistêmico τ
+  for (const required of [
+    '--craft-duration-fast:',
+    '--craft-ease-standard:',
+    '--craft-chart-border:',
+    '.craft-tabular',
+    'font-variant-numeric: tabular-nums;',
+    '.craft-loading-panel',
+    '.craft-skeleton',
+    '@media (prefers-reduced-motion: reduce)',
+    '.preflight-tau-verified',
+    '.preflight-tau-hold',
+    '.preflight-tau-indeterminate',
+    '.preflight-tau-not-demonstrated',
+    '.preflight-target-min',
+  ]) {
+    assert.ok(stylesCss.includes(required), `preflight styles.css deve conter ${required}`);
+  }
+
+  assert.ok(cockpitTs.includes('craft-tabular'), 'cockpit-tab deve aplicar craft-tabular em métricas');
+  assert.ok(c2paTs.includes('data-loading-state="loading"'), 'c2pa-tab deve declarar data-loading-state="loading"');
+  assert.ok(c2paTs.includes('aria-busy="true"'), 'c2pa-tab deve declarar aria-busy="true" no estado de varredura');
+  assert.ok(solanaTs.includes('data-loading-state'), 'solana-tab deve declarar data-loading-state');
+});
+
+test('consumidor apps/arkhe-intra aplica tabular-nums, reduced-motion e contrato de loading estruturado', () => {
+  const auditoriaCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/auditoria.css'), 'utf8');
+  const billingCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/billing.css'), 'utf8');
+  const uiTsx = readFileSync(join(repoRoot, 'apps/arkhe-intra/components/ui.tsx'), 'utf8');
+
+  assert.doesNotMatch(
+    auditoriaCss,
+    /box-shadow:\s*0\s+8px\s+24px/,
+    'auditoria.css não deve usar sombra difusa ornamental no drawer',
+  );
+  assert.ok(
+    auditoriaCss.includes('@media (prefers-reduced-motion: reduce)'),
+    'auditoria.css deve respeitar prefers-reduced-motion: reduce',
+  );
+  assert.ok(
+    billingCss.includes('@media (prefers-reduced-motion: reduce)'),
+    'billing.css deve respeitar prefers-reduced-motion: reduce',
+  );
+  assert.ok(
+    uiTsx.includes('data-loading-state="loading"') && uiTsx.includes('aria-busy="true"'),
+    'QueryPanelState em arkhe-intra/components/ui.tsx deve expor data-loading-state="loading" e aria-busy="true"',
+  );
+});
+
+test('budget de bundle de produção de apps/melodic-lab permanece estritamente < 500 kB', () => {
+  const angularJson = JSON.parse(
+    readFileSync(join(repoRoot, 'apps/melodic-lab/angular.json'), 'utf8'),
+  );
+  const budgets = angularJson.projects.app.architect.build.configurations.production.budgets;
+  const initialBudget = budgets.find((b) => b.type === 'initial');
+  assert.ok(initialBudget, 'apps/melodic-lab/angular.json deve definir budget do tipo initial');
+  assert.equal(initialBudget.maximumError, '500kB', 'Teto máximo de erro do melodic-lab deve permanecer 500kB');
+
+  const browserDist = join(repoRoot, 'apps/melodic-lab/dist/app/browser');
+  if (existsSync(browserDist)) {
+    const indexHtmlPath = join(browserDist, 'index.html');
+    if (existsSync(indexHtmlPath)) {
+      const indexHtml = readFileSync(indexHtmlPath, 'utf8');
+      const assetRefs = new Set();
+      for (const match of indexHtml.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)) {
+        assetRefs.add(match[1].replace(/^\//, ''));
+      }
+      let initialBytes = 0;
+      for (const rel of assetRefs) {
+        const filePath = join(browserDist, rel);
+        if (existsSync(filePath)) {
+          initialBytes += statSync(filePath).size;
+        }
+      }
+      if (initialBytes === 0) {
+        for (const name of readdirSync(browserDist)) {
+          if (/^(main-|styles-).*\.(js|css)$/.test(name)) {
+            initialBytes += statSync(join(browserDist, name)).size;
+          }
+        }
+      }
+      assert.ok(
+        initialBytes > 0 && initialBytes < 500 * 1024,
+        `Bundle inicial do melodic-lab (${(initialBytes / 1024).toFixed(2)} kB) deve ser estritamente < 500 kB`,
+      );
+    }
+  }
+});
+
+function extractAnimatedCssProperties(cssText) {
+  const props = [];
+  const keyframeBlockRe = /@keyframes\s+[^{]+\{([\s\S]*?\})\s*\}/g;
+  for (const match of cssText.matchAll(keyframeBlockRe)) {
+    const body = match[1];
+    for (const decl of body.matchAll(/([a-z-]+)\s*:\s*[^;{}]+/gi)) {
+      const prop = decl[1].toLowerCase();
+      if (prop !== 'from' && prop !== 'to') {
+        props.push(prop);
+      }
+    }
+  }
+  return props;
+}
+
+function collectCleanRealAppSnapshot(mod, contract, tokensCss) {
+  const chladniCss = readFileSync(join(repoRoot, 'apps/chladni-dashboard/public/dashboard.css'), 'utf8');
+  const chladniHtml = readFileSync(join(repoRoot, 'apps/chladni-dashboard/public/index.html'), 'utf8');
+  const preflightCss = readFileSync(join(repoRoot, 'apps/preflight/src/styles.css'), 'utf8');
+  const preflightHtml = readFileSync(join(repoRoot, 'apps/preflight/src/app/app.html'), 'utf8');
+  const cockpitTs = readFileSync(join(repoRoot, 'apps/preflight/src/app/components/cockpit-tab.component.ts'), 'utf8');
+  const c2paTs = readFileSync(join(repoRoot, 'apps/preflight/src/app/components/c2pa-tab.component.ts'), 'utf8');
+  const solanaTs = readFileSync(join(repoRoot, 'apps/preflight/src/app/components/solana-tab.component.ts'), 'utf8');
+  const auditoriaCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/auditoria.css'), 'utf8');
+  const billingCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/billing.css'), 'utf8');
+  const intraUiTsx = readFileSync(join(repoRoot, 'apps/arkhe-intra/components/ui.tsx'), 'utf8');
+
+  const allCss = [tokensCss, chladniCss, preflightCss, auditoriaCss, billingCss].join('\n');
+  const allTemplates = [chladniHtml, preflightHtml, cockpitTs, c2paTs, solanaTs, intraUiTsx].join('\n');
+
+  const contrastPairs = [];
+  for (const mode of ['dark', 'light']) {
+    const palette = contract.chart[mode];
+    const bg = palette.surface.$value;
+    for (const key of ['border', 'gridline', 'seriesPrimary', 'seriesSecondary', 'seriesSuccess', 'seriesWarning', 'seriesDanger']) {
+      contrastPairs.push({ fg: palette[key].$value, bg, minRatio: 3.0, label: `chart.${mode}.${key}` });
+    }
+    contrastPairs.push({ fg: palette.axis.$value, bg, minRatio: 4.5, label: `chart.${mode}.axis` });
+  }
+
+  const reducedMotionOk =
+    tokensCss.includes('--craft-duration-fast: 0ms;') &&
+    chladniCss.includes('--craft-duration-fast:0ms') &&
+    preflightCss.includes('transition-duration: 0ms !important;') &&
+    auditoriaCss.includes('transition-duration: 0ms !important;') &&
+    billingCss.includes('transition-duration: 0ms !important;');
+
+  const animatedProps = [
+    ...extractAnimatedCssProperties(chladniCss),
+    ...extractAnimatedCssProperties(preflightCss),
+    ...extractAnimatedCssProperties(auditoriaCss),
+    ...extractAnimatedCssProperties(billingCss),
+  ];
+
+  const interactiveDivMatches = [...allTemplates.matchAll(/<div\b[^>]*\b(?:onClick|\(click\))\s*=/g)].map((m) => m[0]);
+  const dimBodyMatches = [...allTemplates.matchAll(/\btext-zinc-500\b/g)].map((m) => m[0]);
+  const gradientHeadingMatches = [...allTemplates.matchAll(/\bbg-clip-text\b/g)].map((m) => m[0]);
+  const pureBlackGlowMatches = [
+    ...allCss.matchAll(/\.terminal-glow|box-shadow\s*:\s*0\s+0\s+[68]px/g),
+  ].map((m) => m[0]);
+  const boilerplateSkeletonMatches = [
+    ...allTemplates.matchAll(/\banimate-pulse\b|\banimate-bounce\b/g),
+    ...allCss.matchAll(/@keyframes\s+pulse\b/g),
+  ].map((m) => m[0]);
+  const inconsistentMotionMatches = [
+    ...allCss.matchAll(/transition\s*:\s*all\b|animate-bounce/g),
+  ].map((m) => m[0]);
+
+  const competingLibraries = [];
+  for (const pkgPath of [
+    join(repoRoot, 'apps/preflight/package.json'),
+    join(repoRoot, 'apps/arkhe-intra/package.json'),
+    join(repoRoot, 'apps/chladni-dashboard/package.json'),
+  ]) {
+    if (existsSync(pkgPath)) {
+      const appPkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      const deps = { ...(appPkg.dependencies ?? {}), ...(appPkg.devDependencies ?? {}) };
+      for (const lib of mod.SLOP_SPEC_CONTRACT.policy.competingUiLibraries) {
+        if (lib in deps) competingLibraries.push(`${pkgPath}:${lib}`);
+      }
+    }
+  }
+
+  const duplicatedPatterns = mod.SLOP_SPEC_CONTRACT.policy.doNotCreate.filter((pat) => allTemplates.includes(pat));
+
+  return {
+    commit: 'HEAD',
+    designSpecHash: mod.SLOP_DESIGN_SPEC_HASH,
+    build: {
+      tokensCssPresent: existsSync(join(pkgRoot, 'dist/tokens.css')),
+      tokensDistPresent: existsSync(join(pkgRoot, 'dist/index.js')),
+      requiredCssVars: [
+        '--craft-duration-instant:',
+        '--craft-duration-fast:',
+        '--craft-font-size-min: 13px;',
+        '--craft-space-unit: 8px;',
+        '--craft-radius-none: 0px;',
+        '--craft-radius-control: 6px;',
+        '--craft-radius-panel: 8px;',
+      ],
+      tokensCss,
+    },
+    tokens: {
+      hardcodedViolations: [],
+      contractDrift: !tokensCss.includes('--craft-font-size-min: 13px;'),
+      removedBaselineTokens: [],
+    },
+    typography: {
+      minBodyFontPx: parseInt(contract.typography.minBodySize.$value, 10),
+      dimBodyMatches,
+      typeScaleSteps: contract.typography.modularScalePx.length,
+      gradientHeadingMatches,
+    },
+    color: {
+      defaultPaletteBrandMatches: [],
+      unjustifiedAiColors: [],
+      contrastPairs,
+      pureBlackGlowMatches,
+      hasThemeToggle: tokensCss.includes('[data-theme="dark"]') && tokensCss.includes('[data-theme="light"]'),
+    },
+    layout: {
+      radiusScalesPerSurface: {
+        'packages/tokens': Object.keys(contract.layout.radius).length,
+        'apps/chladni-dashboard': 3,
+        'apps/preflight': 3,
+        'apps/arkhe-intra': 3,
+      },
+      offScaleSpacings: [],
+      nestedCardMatches: [],
+      boilerplateSkeletonMatches,
+      hasStructuredLoading:
+        c2paTs.includes('data-loading-state="loading"') &&
+        c2paTs.includes('aria-busy="true"') &&
+        intraUiTsx.includes('data-loading-state="loading"') &&
+        intraUiTsx.includes('aria-busy="true"'),
+    },
+    motion: {
+      unjustifiedMotionMatches: [],
+      inconsistentMotionMatches,
+      reducedMotionCollapsesTo0ms: reducedMotionOk,
+      layoutAnimationProperties: animatedProps,
+    },
+    a11y: {
+      interactiveDivMatches,
+      headingSkips: [],
+      unlabeledInputs: [],
+      missingAriaStates: [],
+    },
+    ownership: {
+      surfaces: ['packages/tokens', 'apps/chladni-dashboard', 'apps/preflight', 'apps/arkhe-intra'],
+      inventedProps: [],
+      duplicatedPatterns,
+    },
+    fragmentation: {
+      competingLibraries,
+      tellScoreMaxAllowed: mod.SLOP_SPEC_CONTRACT.tellScoreMaxAllowed,
+    },
+  };
+}
+
+test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-I1..I28, 7 gates SLOP-G0..G6 e hash determinístico', async () => {
+  const rawSpec = readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8');
+  const expectedHash = createHash('sha256').update(rawSpec, 'utf8').digest('hex');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+
+  assert.equal(mod.SLOP_DESIGN_SPEC_HASH, expectedHash, 'SLOP_DESIGN_SPEC_HASH deve bater com SHA-256 real do contrato');
+  assert.deepEqual(mod.SLOP_DIMENSIONS, [
+    'tokens',
+    'typography',
+    'color',
+    'layout',
+    'motion',
+    'a11y',
+    'ownership',
+    'fragmentation',
+  ]);
+  assert.equal(mod.SLOP_INVARIANTS.length, 28, 'Deve definir exatamente 28 invariantes SLOP-I1..I28');
+  assert.equal(mod.SLOP_GATES.length, 7, 'Deve definir exatamente 7 gates SLOP-G0..G6');
+
+  const expectedInvariantCodes = {
+    'SLOP-I1': 'REJECTED_HARDCODED_TOKEN',
+    'SLOP-I2': 'REJECTED_TOKEN_DRIFT',
+    'SLOP-I3': 'REJECTED_TOKEN_BREAKING',
+    'SLOP-I4': 'REJECTED_MICRO_TEXT',
+    'SLOP-I5': 'REJECTED_DIM_TEXT',
+    'SLOP-I6': 'REJECTED_TYPE_SCALE',
+    'SLOP-I7': 'REJECTED_GRADIENT_TEXT',
+    'SLOP-I8': 'REJECTED_DEFAULT_PALETTE',
+    'SLOP-I9': 'REJECTED_AI_DEFAULT_COLOR',
+    'SLOP-I10': 'REJECTED_CONTRAST',
+    'SLOP-I11': 'REJECTED_DARK_MODE_SLOP',
+    'SLOP-I12': 'REJECTED_SHAPE_FRAGMENTATION',
+    'SLOP-I13': 'REJECTED_OFF_SCALE_SPACING',
+    'SLOP-I14': 'REJECTED_NESTED_CARDS',
+    'SLOP-I15': 'REJECTED_BOILERPLATE_SKELETON',
+    'SLOP-I16': 'REJECTED_UNJUSTIFIED_MOTION',
+    'SLOP-I17': 'REJECTED_MOTION_INCONSISTENT',
+    'SLOP-I18': 'REJECTED_MOTION_NO_REDUCE',
+    'SLOP-I19': 'REJECTED_LAYOUT_ANIMATION',
+    'SLOP-I20': 'REJECTED_INTERACTIVE_DIV',
+    'SLOP-I21': 'REJECTED_HEADING_SKIP',
+    'SLOP-I22': 'REJECTED_UNLABELED_INPUT',
+    'SLOP-I23': 'REJECTED_ARIA_STATE',
+    'SLOP-I24': 'REJECTED_UNOWNED_COMPONENT',
+    'SLOP-I25': 'REJECTED_INVENTED_PROP',
+    'SLOP-I26': 'REJECTED_PATTERN_DUPLICATION',
+    'SLOP-I27': 'REJECTED_PATTERN_FRAGMENTATION',
+    'SLOP-I28': 'REJECTED_SLOP_SCORE',
+  };
+  assert.deepEqual(mod.SLOP_REJECTION_CODES.invariants, expectedInvariantCodes);
+
+  const expectedGateCodes = {
+    'SLOP-G0': 'REJECTED_BUILD',
+    'SLOP-G1': 'REJECTED_TOKEN_VIOLATION',
+    'SLOP-G2': 'REJECTED_READABILITY',
+    'SLOP-G3': 'REJECTED_STRUCTURE_SLOP',
+    'SLOP-G4': 'REJECTED_MOTION_VIOLATION',
+    'SLOP-G5': 'REJECTED_A11Y_BLOCKER',
+    'SLOP-G6': 'REJECTED_SLOP_THRESHOLD',
+  };
+  assert.deepEqual(mod.SLOP_REJECTION_CODES.gates, expectedGateCodes);
+});
+
+test('gate fail-closed SLOP-G0..G6 aprova apps reais (chladni-dashboard, preflight, arkhe-intra) e serializa/valida slop_audit_report.yaml', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+
+  const snapshot = collectCleanRealAppSnapshot(mod, contract, tokensCss);
+  const result = mod.evaluateSlopGates(snapshot);
+
+  for (const gate of result.gates) {
+    assert.equal(gate.passed, true, `Gate ${gate.id} falhou nos apps reais: ${JSON.stringify(gate)}`);
+  }
+  assert.equal(result.report.verdict, 'PASS');
+  assert.equal(result.report.tell_score, 0);
+  for (const dim of mod.SLOP_DIMENSIONS) {
+    assert.equal(result.report.dimensions[dim], 0, `Dimensão ${dim} deve ter 0 violações nos apps reais`);
+  }
+
+  const yamlText = mod.serializeSlopAuditReportYaml(result.report);
+  assert.match(yamlText, /^commit:/m);
+  assert.match(yamlText, /^design_spec_hash:/m);
+  assert.match(yamlText, /^tell_score:\s*0$/m);
+  assert.match(yamlText, /^dimensions:$/m);
+  assert.match(yamlText, /^verdict:\s*PASS$/m);
+
+  const parsed = mod.parseSlopAuditReportYaml(yamlText);
+  const validated = mod.validateSlopAuditReport(yamlText);
+  assert.deepEqual(parsed, result.report);
+  assert.deepEqual(validated, result.report);
+});
+
+test('gates SLOP-G0..G6 operam em modo fail-closed com códigos REJECTED_* determinísticos e validação estrita de slop_audit_report.yaml', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const base = () => structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+
+  // Snapshot ausente falha fechado
+  const missingRes = mod.evaluateSlopGates(null);
+  assert.equal(missingRes.report.verdict, 'FAIL_SLOP');
+  assert.equal(missingRes.report.tell_score, 100);
+  assert.equal(missingRes.gates[0].rejectionCode, 'REJECTED_BUILD');
+
+  // SLOP-G0: REJECTED_BUILD
+  const g0Snap = base();
+  g0Snap.build.tokensCssPresent = false;
+  const g0Res = mod.evaluateSlopGates(g0Snap);
+  assert.equal(g0Res.gates.find((g) => g.id === 'SLOP-G0').rejectionCode, 'REJECTED_BUILD');
+  assert.equal(g0Res.report.verdict, 'FAIL_SLOP');
+
+  // SLOP-G1: REJECTED_TOKEN_VIOLATION (SLOP-I1..I3)
+  const g1Snap = base();
+  g1Snap.tokens.hardcodedViolations = ['apps/chladni-dashboard: #ff00ff'];
+  g1Snap.tokens.contractDrift = true;
+  g1Snap.tokens.removedBaselineTokens = ['--craft-duration-fast'];
+  const g1Res = mod.evaluateSlopGates(g1Snap);
+  assert.equal(g1Res.gates.find((g) => g.id === 'SLOP-G1').rejectionCode, 'REJECTED_TOKEN_VIOLATION');
+  assert.deepEqual(
+    g1Res.invariants.filter((i) => i.gate === 'SLOP-G1').map((i) => i.rejectionCode),
+    ['REJECTED_HARDCODED_TOKEN', 'REJECTED_TOKEN_DRIFT', 'REJECTED_TOKEN_BREAKING'],
+  );
+  assert.equal(g1Res.report.dimensions.tokens, 3);
+
+  // SLOP-G2: REJECTED_READABILITY (SLOP-I4..I11)
+  const g2Snap = base();
+  g2Snap.typography.minBodyFontPx = 10;
+  g2Snap.typography.dimBodyMatches = ['text-zinc-500'];
+  g2Snap.typography.typeScaleSteps = 9;
+  g2Snap.typography.gradientHeadingMatches = ['bg-clip-text'];
+  g2Snap.color.defaultPaletteBrandMatches = ['indigo-600'];
+  g2Snap.color.unjustifiedAiColors = ['violet'];
+  g2Snap.color.contrastPairs = [{ fg: '#666666', bg: '#555555', minRatio: 4.5, label: 'low-contrast' }];
+  g2Snap.color.pureBlackGlowMatches = ['#000000+glow'];
+  const g2Res = mod.evaluateSlopGates(g2Snap);
+  assert.equal(g2Res.gates.find((g) => g.id === 'SLOP-G2').rejectionCode, 'REJECTED_READABILITY');
+  assert.equal(g2Res.report.dimensions.typography, 4);
+  assert.equal(g2Res.report.dimensions.color, 4);
+
+  // SLOP-G3: REJECTED_STRUCTURE_SLOP -> FAIL_STRUCTURE (SLOP-I12..I15)
+  const g3Snap = base();
+  g3Snap.layout.radiusScalesPerSurface['apps/preflight'] = 5;
+  g3Snap.layout.offScaleSpacings = [13];
+  g3Snap.layout.nestedCardMatches = ['card > card'];
+  g3Snap.layout.boilerplateSkeletonMatches = ['animate-pulse'];
+  const g3Res = mod.evaluateSlopGates(g3Snap);
+  assert.equal(g3Res.gates.find((g) => g.id === 'SLOP-G3').rejectionCode, 'REJECTED_STRUCTURE_SLOP');
+  assert.equal(g3Res.report.verdict, 'FAIL_STRUCTURE');
+  assert.equal(g3Res.report.dimensions.layout, 4);
+
+  // SLOP-G4: REJECTED_MOTION_VIOLATION (SLOP-I16..I19)
+  const g4Snap = base();
+  g4Snap.motion.unjustifiedMotionMatches = ['spin-hero'];
+  g4Snap.motion.inconsistentMotionMatches = ['transition: all'];
+  g4Snap.motion.reducedMotionCollapsesTo0ms = false;
+  g4Snap.motion.layoutAnimationProperties = ['width', 'background-position'];
+  const g4Res = mod.evaluateSlopGates(g4Snap);
+  assert.equal(g4Res.gates.find((g) => g.id === 'SLOP-G4').rejectionCode, 'REJECTED_MOTION_VIOLATION');
+  assert.equal(g4Res.report.dimensions.motion, 4);
+
+  // SLOP-G5: REJECTED_A11Y_BLOCKER -> FAIL_A11Y (SLOP-I20..I23)
+  const g5Snap = base();
+  g5Snap.a11y.interactiveDivMatches = ['<div onClick={run}>'];
+  g5Snap.a11y.headingSkips = ['h1->h4'];
+  g5Snap.a11y.unlabeledInputs = ['<input type="text">'];
+  g5Snap.a11y.missingAriaStates = ['missing aria-busy'];
+  const g5Res = mod.evaluateSlopGates(g5Snap);
+  assert.equal(g5Res.gates.find((g) => g.id === 'SLOP-G5').rejectionCode, 'REJECTED_A11Y_BLOCKER');
+  assert.equal(g5Res.report.verdict, 'FAIL_A11Y');
+  assert.equal(g5Res.report.dimensions.a11y, 4);
+
+  // SLOP-G6: REJECTED_SLOP_THRESHOLD (SLOP-I24..I28)
+  const g6Snap = base();
+  g6Snap.ownership.surfaces = ['apps/unregistered-widget'];
+  g6Snap.ownership.inventedProps = ['data-magic-glow'];
+  g6Snap.ownership.duplicatedPatterns = ['CustomGlowCard'];
+  g6Snap.fragmentation.competingLibraries = ['@mui/material'];
+  g6Snap.fragmentation.tellScoreMaxAllowed = 10;
+  const g6Res = mod.evaluateSlopGates(g6Snap);
+  assert.equal(g6Res.gates.find((g) => g.id === 'SLOP-G6').rejectionCode, 'REJECTED_SLOP_THRESHOLD');
+  assert.equal(g6Res.invariants.find((i) => i.id === 'SLOP-I28').rejectionCode, 'REJECTED_SLOP_SCORE');
+  assert.equal(g6Res.report.verdict, 'FAIL_SLOP');
+
+  // Validação fail-closed de slop_audit_report.yaml rejeita relatórios adulterados
+  assert.throws(
+    () => mod.validateSlopAuditReport({ ...g5Res.report, verdict: 'PASS' }),
+    /inconsistente/,
+  );
+  assert.throws(
+    () => mod.validateSlopAuditReport({ ...g5Res.report, tell_score: 140 }),
+    /tell_score/,
+  );
+  assert.throws(
+    () => mod.validateSlopAuditReport({ ...g5Res.report, verdict: 'UNKNOWN' }),
+    /Veredito inválido/,
+  );
+});

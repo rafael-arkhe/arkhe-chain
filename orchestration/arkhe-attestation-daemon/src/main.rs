@@ -67,6 +67,9 @@ struct Args {
     /// PIDs OS autorizados via SO_PEERCRED no socket evidencial (repetível, opcional).
     #[arg(long = "evidential-allowed-pid")]
     evidential_allowed_pids: Vec<i32>,
+    /// Endereço loopback opcional para expor `/metrics` Prometheus (ex.: `127.0.0.1:9107`; env `ARKHE_ATTESTATION_METRICS_BIND`).
+    #[arg(long)]
+    metrics_bind: Option<String>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -102,9 +105,48 @@ fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
     let args = Args::parse();
+    let telemetry = arkhe_telemetry::init_daemon_runtime(
+        arkhe_telemetry::RuntimeBootstrapConfig::new(
+            "arkhe-attestation-daemon",
+            "info,arkhe_attestation_daemon=info",
+        ),
+    )
+    .await
+    .map_err(|err| format!("falha ao inicializar telemetria de arkhe-attestation-daemon: {err}"))?;
 
+    let metrics_bind = arkhe_observability::resolve_loopback_metrics_bind(
+        args.metrics_bind.as_deref(),
+        Some("ARKHE_ATTESTATION_METRICS_BIND"),
+        None,
+    );
+    let metrics_handle = arkhe_observability::bootstrap_daemon_metrics_sync(
+        "arkhe-attestation-daemon",
+        metrics_bind.as_deref(),
+    )?;
+    if let Some(ref handle) = metrics_handle {
+        tracing::info!(
+            metrics_addr = %handle.local_addr(),
+            "arkhe-attestation-daemon servidor /metrics loopback iniciado"
+        );
+    }
+
+    let result = run_daemon(&args).await;
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
+    }
+    if let Err(ref err) = result {
+        tracing::error!(
+            service = "arkhe-attestation-daemon",
+            error = %err,
+            "arkhe-attestation-daemon encerrado com erro"
+        );
+    }
+    telemetry.shutdown().await;
+    result
+}
+
+async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let signing_key = load_or_create_signing_key(&args.key_path)?;
     let ledger = AttestationLedger::open(&args.db_path)?;
     if let (Some(safety_e6), Some(utility_e6), Some(capability_e6)) = (
