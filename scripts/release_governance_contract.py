@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -157,8 +156,7 @@ FORBIDDEN_EXTERNAL_TOKENS = (
 )
 
 
-@dataclass(frozen=True)
-class TrustedKeyRef:
+class TrustedKeyRef(NamedTuple):
     """Referência imutável a uma chave pública confiada declarada no manifesto TCB."""
 
     key_id: str
@@ -173,8 +171,7 @@ class TrustedKeyRef:
         }
 
 
-@dataclass(frozen=True)
-class TrustedBaseManifest:
+class TrustedBaseManifest(NamedTuple):
     """Contrato imutável do manifesto de base confiável (TCB) para bundles M1/Gate 0 e M4/Gate 1."""
 
     schema: str
@@ -203,8 +200,7 @@ class TrustedBaseManifest:
         return payload
 
 
-@dataclass(frozen=True)
-class ReleaseGateBundleContract:
+class ReleaseGateBundleContract(NamedTuple):
     """Contrato puro de um bundle de evidência de portão de release (`evidence/release-ledger/`)."""
 
     gate: str
