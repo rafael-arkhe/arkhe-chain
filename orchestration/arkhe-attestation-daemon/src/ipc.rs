@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use arkhe_core::Digest32;
 use arkhe_health::ipc::HealthIpcResponse;
-use arkhe_health::{HealthRegistry, SyncHealthCheck};
+use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_mmr::Mmr;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -21,9 +21,11 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::Semaphore,
     task::JoinSet,
 };
 
+use crate::evidential::{EvidentialIoEnvelope, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS};
 use crate::ledger::LedgerError;
 use crate::verifier::{AttestationRequest, IsolatedAttestationService, VerifierError};
 
@@ -32,6 +34,9 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 
 /// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Timeout explícito padrão para a sonda assíncrona do razão SQLite em `spawn_blocking`.
+pub const DEFAULT_LEDGER_HEALTH_CHECK_TIMEOUT: Duration = arkhe_health::DEFAULT_CHECK_TIMEOUT;
 
 /// Domínio canônico de assinatura Ed25519 para declarações de ausência de conflito de interesse (COI).
 pub const COI_DECLARATION_DOMAIN: &[u8] = b"AKG:ATTESTATION:COI-DECLARATION:v1\0";
@@ -607,18 +612,72 @@ impl Drop for SocketCleanupGuard {
     }
 }
 
-/// Constrói o registro `arkhe-health` avaliando o razão SQLite e o estado de drenagem.
+/// Constrói o registro `arkhe-health` avaliando o razão SQLite via `AsyncHealthCheck`
+/// isolado em `spawn_blocking` com `Semaphore` e timeout explícito, além do estado de drenagem.
 pub fn build_health_registry(
     service: Arc<IsolatedAttestationService>,
     draining: Arc<AtomicBool>,
 ) -> Arc<HealthRegistry> {
+    build_health_registry_with_envelope(service, draining, EvidentialIoEnvelope::default())
+}
+
+/// Constrói o registro `arkhe-health` com timeout explícito configurável para a sonda assíncrona
+/// do razão SQLite executada via `spawn_blocking`.
+pub fn build_health_registry_with_timeout(
+    service: Arc<IsolatedAttestationService>,
+    draining: Arc<AtomicBool>,
+    ledger_check_timeout: Duration,
+) -> Arc<HealthRegistry> {
+    build_health_registry_with_envelope(
+        service,
+        draining,
+        EvidentialIoEnvelope {
+            max_blocking_ops: DEFAULT_MAX_BLOCKING_OPS,
+            health_timeout: ledger_check_timeout,
+        },
+    )
+}
+
+/// Constrói o registro `arkhe-health` aplicando o [`EvidentialIoEnvelope`] explícito
+/// (`max_blocking_ops` e `health_timeout`) à sonda assíncrona do razão SQLite.
+pub fn build_health_registry_with_envelope(
+    service: Arc<IsolatedAttestationService>,
+    draining: Arc<AtomicBool>,
+    io_envelope: EvidentialIoEnvelope,
+) -> Arc<HealthRegistry> {
+    let max_blocking_ops = io_envelope.max_blocking_ops.max(1);
+    let health_timeout = if io_envelope.health_timeout.is_zero() {
+        DEFAULT_HEALTH_TIMEOUT
+    } else {
+        io_envelope.health_timeout
+    };
+    let blocking_semaphore = Arc::new(Semaphore::new(max_blocking_ops));
+
     Arc::new(
         HealthRegistry::new("arkhe-attestation-daemon")
-            .with_check(SyncHealthCheck::new("ledger", move || {
-                service.ledger().health_check().is_ok()
+            .with_timeout(health_timeout)
+            .with_check(AsyncHealthCheck::new("ledger", move || {
+                let svc = Arc::clone(&service);
+                let sem = Arc::clone(&blocking_semaphore);
+                async move {
+                    let permit =
+                        match tokio::time::timeout(health_timeout, sem.acquire_owned()).await {
+                            Ok(Ok(permit)) => permit,
+                            _ => return ComponentStatus::Unavailable,
+                        };
+                    let check_task = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        svc.ledger().health_check().is_ok()
+                    });
+                    match tokio::time::timeout(health_timeout, check_task).await {
+                        Ok(Ok(true)) => ComponentStatus::Ready,
+                        _ => ComponentStatus::Unavailable,
+                    }
+                }
             }))
-            .with_check(SyncHealthCheck::new("draining", move || {
-                !draining.load(Ordering::SeqCst)
+            .with_check(AsyncHealthCheck::new("draining", move || {
+                let draining = Arc::clone(&draining);
+                async move { ComponentStatus::from_ready(!draining.load(Ordering::SeqCst)) }
             })),
     )
 }

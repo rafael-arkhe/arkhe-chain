@@ -122,7 +122,9 @@ contract SafetyPlaneDeployContractTest is Test {
     }
 
     function _signAction(ActionGate gate, bytes32 proposalHash, uint256 nonce) internal view returns (bytes memory) {
-        bytes32 digest = gate.computeMessageHash(proposalHash, MODEL_ID, nonce, PROMPT);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, MODEL_ID, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -326,7 +328,14 @@ contract SafetyPlaneDeployContractTest is Test {
         bytes memory invalidSig = _signVetoDigest(address(plane), PROPOSAL_GATE_APPROVED, bytes32(0));
         uint256 countBeforeInvalid = isStub ? 0 : SafetyPlane(address(plane)).windowActionCount(MODEL_ID, windowId);
         ActionGate.GateResult memory invalidSigRes = gate.executeAction(
-            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, invalidSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_APPROVED,
+            MODEL_ID,
+            1,
+            PROMPT,
+            invalidSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(invalidSigRes.approved, "ActionGate deve rejeitar assinatura invalida");
         assertEq(
@@ -347,7 +356,14 @@ contract SafetyPlaneDeployContractTest is Test {
         bytes memory okSig = _signAction(gate, PROPOSAL_GATE_APPROVED, 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         ActionGate.GateResult memory okRes = gate.executeAction(
-            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, okSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_APPROVED,
+            MODEL_ID,
+            1,
+            PROMPT,
+            okSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta liberada pelo ISafetyPlane");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
@@ -368,7 +384,14 @@ contract SafetyPlaneDeployContractTest is Test {
         bytes memory blockedSig = _signAction(gate, PROPOSAL_GATE_BLOCKED, 2);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory blockedRes = gate.executeAction(
-            PROPOSAL_GATE_BLOCKED, MODEL_ID, 2, PROMPT, blockedSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_BLOCKED,
+            MODEL_ID,
+            2,
+            PROMPT,
+            blockedSig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(blockedRes.approved, "ActionGate deve bloquear proposta com veto assinado");
         assertEq(blockedRes.reasonCode, ReasonCodes.SAFETY_VETO, "ActionGate deve propagar SAFETY_VETO");
@@ -402,7 +425,14 @@ contract SafetyPlaneDeployContractTest is Test {
         // Durante HOLD, chat() não é chamado (total acumulado no teste = 1 chamada apenas após liberação 2-de-3).
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory heldRes = gate.executeAction(
-            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_APPROVED,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig1,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(heldRes.approved, "ActionGate deve bloquear proposta em HOLD");
         assertEq(heldRes.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve retornar SAFETY_HOLD");
@@ -438,7 +468,14 @@ contract SafetyPlaneDeployContractTest is Test {
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         ActionGate.GateResult memory okRes = gate.executeAction(
-            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_GATE_APPROVED,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig1,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta apos liberacao de HOLD por quorum 2-de-3");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
