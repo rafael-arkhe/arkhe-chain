@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IProofSchemeVerifier} from "@agievm/IProofSchemeVerifier.sol";
+import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {IZkVerifier} from "./IZkVerifier.sol";
 
 /**
@@ -87,6 +88,7 @@ contract Governance {
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
     bytes32 public constant PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK =
         keccak256("ARKHE_PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK_V1");
+    bytes32 public constant PROOF_SCHEME_PQ_STARK_HASH = ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH;
 
     IZkVerifier public immutable verifier;
     bytes32 public bftProgramVKey;
@@ -219,6 +221,22 @@ contract Governance {
      */
     function minQuorumWeight(uint256 totalWeight) public pure returns (uint256) {
         return (totalWeight * QUORUM_NUMERATOR) / QUORUM_DENOMINATOR + 1;
+    }
+
+    /**
+     * @notice Deriva as 2 entradas públicas canônicas (`[contextDigest, envelopeHash]`) para verificação
+     *         PQ-STARK (`ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH`) da rotação emergencial SLH-DSA-SHA2-128s,
+     *         vinculando por domínio `PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK`, `programVKey` e `publicValuesHash`
+     *         no índice `0` e `envelopeHash` no índice `1`.
+     */
+    function computeSlhDsaEmergencyPublicInputs(bytes32 programVKey, bytes32 publicValuesHash, bytes32 envelopeHash)
+        public
+        pure
+        returns (bytes32[] memory publicInputs)
+    {
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = keccak256(abi.encode(PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK, programVKey, publicValuesHash));
+        publicInputs[1] = envelopeHash;
     }
 
     function createProposal(bytes32 proposalHash, string calldata description, uint256 votingPeriod)
