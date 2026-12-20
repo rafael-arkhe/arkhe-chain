@@ -981,12 +981,8 @@ impl ExternalProviderClient for HttpExternalProviderClient {
     }
 }
 
-/// Load external provider routing configuration from `ARKHE_EXEC_PROVIDERS_PATH`
-/// or `ARKHE_EXEC_PROVIDERS_JSON`.
-///
-/// When neither variable is set, returns [`UnconfiguredProviderClient`] so all
-/// execution attempts fail closed until a provider is explicitly configured.
-pub fn load_provider_client_from_env() -> Result<Arc<dyn ExternalProviderClient>, String> {
+fn load_provider_client_from_env_with_flag(
+) -> Result<(Arc<dyn ExternalProviderClient>, bool), String> {
     let raw =
         if let Ok(path) = env::var("ARKHE_EXEC_PROVIDERS_PATH") {
             if !path.trim().is_empty() {
@@ -1007,12 +1003,21 @@ pub fn load_provider_client_from_env() -> Result<Arc<dyn ExternalProviderClient>
         };
 
     let Some(raw) = raw else {
-        return Ok(Arc::new(UnconfiguredProviderClient));
+        return Ok((Arc::new(UnconfiguredProviderClient), false));
     };
     let config: HttpExternalProviderConfig = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid external provider configuration JSON: {e}"))?;
     let client = HttpExternalProviderClient::new(config)?;
-    Ok(Arc::new(client))
+    Ok((Arc::new(client), true))
+}
+
+/// Load external provider routing configuration from `ARKHE_EXEC_PROVIDERS_PATH`
+/// or `ARKHE_EXEC_PROVIDERS_JSON`.
+///
+/// When neither variable is set, returns [`UnconfiguredProviderClient`] so all
+/// execution attempts fail closed until a provider is explicitly configured.
+pub fn load_provider_client_from_env() -> Result<Arc<dyn ExternalProviderClient>, String> {
+    load_provider_client_from_env_with_flag().map(|(client, _)| client)
 }
 
 /// Host-owned executor that couples `LiveDispatchPipeline` to `arkhe-exec-adapter`,
@@ -1065,6 +1070,12 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
         &self.outbox
     }
 
+    /// Retorna uma fonte [`PostCrashReconciliationSource`] acoplada ao outbox durável
+    /// deste executor para integração direta à barreira `/readyz`.
+    pub fn reconciliation_source(&self) -> Arc<dyn PostCrashReconciliationSource> {
+        Arc::new(OutboxReconciliationSource::new(Arc::clone(&self.outbox)))
+    }
+
     /// Default host executor configured with `NoDirectIdentifier` deterministic invariant
     /// and a fail-closed [`UnconfiguredProviderClient`].
     pub fn default_with_store(store: Arc<C>) -> Self {
@@ -1082,18 +1093,30 @@ impl<C: EvidenceCommitter + Send + Sync + 'static> ExecAdapterCapabilityExecutor
         Self::default_with_store(store)
     }
 
-    /// Build the default host executor wired to external providers loaded from
-    /// `ARKHE_EXEC_PROVIDERS_PATH` or `ARKHE_EXEC_PROVIDERS_JSON` (failing closed
-    /// on dispatch if unconfigured), and optionally backed by `ARKHE_EXEC_OUTBOX_PATH`.
+    /// Constrói o executor padrão do host conectado aos provedores externos carregados de
+    /// `ARKHE_EXEC_PROVIDERS_PATH` ou `ARKHE_EXEC_PROVIDERS_JSON` (falhando fechado no despacho
+    /// se não configurado), exigindo `ARKHE_EXEC_OUTBOX_PATH` durável em modo fail-closed
+    /// sempre que houver provedor HTTP externo configurado.
     pub fn from_env_with_store(store: Arc<C>) -> Result<Self, String> {
-        let provider = load_provider_client_from_env()?;
+        let (provider, has_http_provider) = load_provider_client_from_env_with_flag()?;
         let mut executor = Self::default_with_store(store).with_provider(provider);
-        if let Ok(path) = env::var("ARKHE_EXEC_OUTBOX_PATH") {
-            if !path.trim().is_empty() {
-                let outbox = FileDurableDispatchOutbox::open(path.trim())
+        let outbox_path = env::var("ARKHE_EXEC_OUTBOX_PATH")
+            .ok()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        match outbox_path {
+            Some(path) => {
+                let outbox = FileDurableDispatchOutbox::open(&path)
                     .map_err(|e| format!("falha ao abrir ARKHE_EXEC_OUTBOX_PATH: {e}"))?;
                 executor = executor.with_outbox(Arc::new(outbox));
             }
+            None if has_http_provider => {
+                return Err(
+                    "FAIL_CLOSED: ARKHE_EXEC_OUTBOX_PATH é obrigatório quando provedores HTTP externos estão configurados"
+                        .into(),
+                );
+            }
+            None => {}
         }
         Ok(executor)
     }

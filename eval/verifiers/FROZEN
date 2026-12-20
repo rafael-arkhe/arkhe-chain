@@ -1,1 +1,3 @@
 The agent write set excludes this directory.
+tasks_manifest=eval/tasks/tasks_manifest.json
+tasks_manifest_sha256=5ef4229a795f989a57d4b85f73b8c338baae9f27a645af700c54e9d9e5d7e6a1

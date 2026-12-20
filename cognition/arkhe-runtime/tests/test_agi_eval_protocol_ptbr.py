@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import replace
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -90,6 +93,22 @@ FORBIDDEN_PT_PT_TERMS: tuple[str, ...] = (
     "controlo",
     "utilizador",
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+AGI_EVAL_PROTOCOL_PATH = (
+    REPO_ROOT / "cognition" / "arkhe-runtime" / "arkhe_runtime" / "agi_eval_protocol.py"
+)
+CHECK_PT_BR_LOCALE_PATH = REPO_ROOT / "scripts" / "check_pt_br_locale.py"
+
+
+def _load_check_pt_br_locale() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("check_pt_br_locale", CHECK_PT_BR_LOCALE_PATH)
+    assert spec is not None and spec.loader is not None, (
+        f"Não foi possível carregar o gate pt-BR em {CHECK_PT_BR_LOCALE_PATH}"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _make_manifest(*, eval_pub_hex: str, exec_pub_hex: str) -> ExperimentManifest:
@@ -232,6 +251,19 @@ def _assert_report_strictly_ptbr(report: str) -> None:
     lowered = report.lower()
     for pt_pt in FORBIDDEN_PT_PT_TERMS:
         assert pt_pt not in lowered, f"Termo pt-PT proibido encontrado no relatório: {pt_pt!r}"
+    locale_guard = _load_check_pt_br_locale()
+    for pattern, suggestion in locale_guard.COMPILED_RULES:
+        found = pattern.search(report)
+        assert found is None, (
+            f"Termo pt-PT proibido encontrado pelo gate pt-BR: {found.group(0)!r} "
+            f"(use {suggestion!r})"
+        )
+    for pattern, suggestion in locale_guard.COMPILED_EPISTEMIC_RULES:
+        found = pattern.search(report)
+        assert found is None, (
+            f"Termo antropomórfico proibido encontrado pelo gate pt-BR: {found.group(0)!r} "
+            f"(use {suggestion!r})"
+        )
 
 
 def test_human_parity_and_frontier_report_in_ptbr() -> None:
@@ -451,3 +483,25 @@ def test_human_parity_report_rejects_missing_or_invalid_inputs_fail_closed() -> 
             frontier_spread_threshold=0.0,
         )
     assert exc_bad_threshold.value.reason == "invalid_frontier_spread_threshold"
+
+
+def test_agi_eval_protocol_complies_with_check_pt_br_locale() -> None:
+    """Garante conformidade de agi_eval_protocol.py e do aviso epistêmico com check_pt_br_locale.py."""
+    locale_guard = _load_check_pt_br_locale()
+
+    violations = locale_guard.scan_file(AGI_EVAL_PROTOCOL_PATH)
+    assert violations == [], f"Violações pt-BR/epistêmicas em agi_eval_protocol.py: {violations}"
+    assert locale_guard.main([str(AGI_EVAL_PROTOCOL_PATH)]) == 0
+
+    disclaimer = PTBR_JAGGED_FRONTIER_ALERTS["epistemic_disclaimer"]
+    assert "indicadores funcionais auditáveis (GWT+HOT/AST/τ)" in disclaimer
+    assert "não demonstra AGI global" in disclaimer
+    for pattern, suggestion in (
+        *locale_guard.COMPILED_RULES,
+        *locale_guard.COMPILED_EPISTEMIC_RULES,
+    ):
+        found = pattern.search(disclaimer)
+        assert found is None, (
+            f"Aviso epistêmico disparou regra do gate pt-BR: {found.group(0)!r} "
+            f"(use {suggestion!r})"
+        )

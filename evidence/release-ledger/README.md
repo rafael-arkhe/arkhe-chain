@@ -19,4 +19,5 @@ Este diretório armazena exclusivamente pacotes de evidências criptograficament
 
 1. Utilize o workflow guiado [`.github/workflows/evidence-intake.yml`](../../.github/workflows/evidence-intake.yml) ou a CLI [`scripts/intake_release_evidence.py`](../../scripts/intake_release_evidence.py) para abrir um pull request verificado.
 2. Nunca envie evidências sintéticas, faturas `draft`, fixtures `gate0-lab` ou autoauditorias do autor (`rafael-arkhe`).
-3. Após ingestão, `config/release-gates.json` e `docs/STATUS.md` são sincronizados automaticamente por `python3 scripts/check_release_gates.py --write-manifest --sync-status`.
+3. Todo bundle `M1/Gate 0` (`m1/`) e `M4/Gate 1` (`m4/`) deve declarar o manifesto de base confiável (`trusted_base_manifest`, schema [`trusted-base-manifest.v1.schema.json`](../../schemas/release-evidence/trusted-base-manifest.v1.schema.json)) contendo `source_hash`, `binary_hash`, `proof_hash`, `compiler_version`, `trusted_keys`, `gate_id` e classificação epistêmica `tau_classification` (`CONFIRMADO` exige atestação; `HIPÓTESE` e `NÃO ENCONTRADO` são bloqueados para fechamento de portão).
+4. Após ingestão, `config/release-gates.json` e `docs/STATUS.md` são sincronizados automaticamente por `python3 scripts/check_release_gates.py --sync`.
