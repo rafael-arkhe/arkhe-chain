@@ -8,6 +8,7 @@ use crate::protocol::{
     EvidentialWalStore, WalEntry, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_ENVELOPE_REJECTED,
     CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE, CODE_SIGNING_FAILED,
     CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WAL_PERSIST_FAILED,
+    CODE_WRITE_BACKPRESSURE,
 };
 use crate::wal::SqliteEvidentialWal;
 use arkhe_core::{
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 
 /// Limite padrão de escritas concorrentes pendentes antes de rejeitar em modo fail-closed.
 pub const DEFAULT_MAX_PENDING_WRITES: usize = 16;
@@ -38,6 +39,7 @@ pub struct EvidentialDaemonEngine {
     receipts: Mutex<HashMap<Digest32, EvidentialReceipt>>,
     append_gate: Mutex<()>,
     max_pending_writes: usize,
+    write_semaphore: Arc<Semaphore>,
 }
 
 impl EvidentialDaemonEngine {
@@ -104,6 +106,7 @@ impl EvidentialDaemonEngine {
             receipts: Mutex::new(receipts),
             append_gate: Mutex::new(()),
             max_pending_writes,
+            write_semaphore: Arc::new(Semaphore::new(max_pending_writes)),
         })
     }
 
@@ -296,6 +299,23 @@ impl EvidentialDaemonEngine {
                 }
             }
             EvidentialIpcCommand::AppendEvidence { envelope } => {
+                let _write_permit = match self.write_semaphore.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                        return Self::error_response(
+                            CODE_WRITE_BACKPRESSURE,
+                            Some(creds),
+                            root,
+                            mmr_len,
+                            wal_len,
+                            format!(
+                                "limite de escritas pendentes ({}) excedido (fail-closed)",
+                                self.max_pending_writes
+                            ),
+                        );
+                    }
+                };
                 let _append_guard = self.append_gate.lock().await;
 
                 match self.validate_prospective_envelope(&envelope).await {
@@ -425,7 +445,7 @@ impl EvidentialDaemonEngine {
                     anchor_proof,
                     receipt: receipt.clone(),
                 };
-                if let Err(err) = self.wal.append_atomic(&wal_entry) {
+                if let Err(err) = self.wal.append_atomic_async(wal_entry).await {
                     let (root, mmr_len, wal_len) = self.snapshot_meta().await;
                     return Self::error_response(
                         CODE_WAL_PERSIST_FAILED,
