@@ -10,6 +10,7 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const primitives = JSON.parse(readFileSync(join(dtcgDir, 'primitives.tokens.json'), 'utf8'));
 const semantic = JSON.parse(readFileSync(join(dtcgDir, 'semantic.tokens.json'), 'utf8'));
 const surfacesConfig = JSON.parse(readFileSync(join(dtcgDir, 'surfaces.tokens.json'), 'utf8'));
+const dashboardCraft = JSON.parse(readFileSync(join(dtcgDir, 'dashboard-craft.tokens.json'), 'utf8'));
 
 const LITERAL_COLOR_RE = /#[0-9a-f]{3,8}\b|\brgba?\(/i;
 
@@ -111,6 +112,36 @@ function buildTokensCss() {
   const darkSemanticLines = buildSemanticDecls(semantic.themes.dark);
   const lightSemanticLines = buildSemanticDecls(semantic.themes.light);
 
+  const craftMotionLines = [
+    `  --craft-duration-instant: ${dashboardCraft.motion.duration.instant.$value};`,
+    `  --craft-duration-fast: ${dashboardCraft.motion.duration.fast.$value};`,
+    `  --craft-duration-base: ${dashboardCraft.motion.duration.base.$value};`,
+    `  --craft-duration-deliberate: ${dashboardCraft.motion.duration.deliberate.$value};`,
+    `  --craft-ease-standard: ${dashboardCraft.motion.easing.standard.$value};`,
+    `  --craft-ease-decelerate: ${dashboardCraft.motion.easing.decelerate.$value};`,
+    `  --craft-ease-tactile: ${dashboardCraft.motion.easing.tactile.$value};`,
+    `  --craft-numeric-variant: ${dashboardCraft.numeric.fontVariantNumeric.$value};`,
+    `  --craft-skeleton-duration: ${dashboardCraft.loading.duration.$value};`,
+  ];
+
+  const buildCraftThemeLines = (mode) => [
+    `  --craft-chart-surface: ${dashboardCraft.chart[mode].surface.$value};`,
+    `  --craft-chart-border: ${dashboardCraft.chart[mode].border.$value};`,
+    `  --craft-chart-gridline: ${dashboardCraft.chart[mode].gridline.$value};`,
+    `  --craft-chart-axis: ${dashboardCraft.chart[mode].axis.$value};`,
+    `  --craft-chart-primary: ${dashboardCraft.chart[mode].seriesPrimary.$value};`,
+    `  --craft-chart-secondary: ${dashboardCraft.chart[mode].seriesSecondary.$value};`,
+    `  --craft-chart-success: ${dashboardCraft.chart[mode].seriesSuccess.$value};`,
+    `  --craft-chart-warning: ${dashboardCraft.chart[mode].seriesWarning.$value};`,
+    `  --craft-chart-danger: ${dashboardCraft.chart[mode].seriesDanger.$value};`,
+    `  --craft-skeleton-base: ${dashboardCraft.loading[mode].skeletonBase.$value};`,
+    `  --craft-skeleton-highlight: ${dashboardCraft.loading[mode].skeletonHighlight.$value};`,
+    `  --craft-skeleton-border: ${dashboardCraft.loading[mode].skeletonBorder.$value};`,
+  ];
+
+  const darkCraftLines = buildCraftThemeLines('dark');
+  const lightCraftLines = buildCraftThemeLines('light');
+
   const arkheAliasLines = Object.entries(semantic.arkheAliases).map(
     ([name, value]) => `  --${name}: ${value};`,
   );
@@ -167,21 +198,36 @@ function buildTokensCss() {
     '',
     ...scaleLines,
     '',
+    ...craftMotionLines,
+    ...darkCraftLines,
+    '',
     ...defaultSurfaceLines,
     '}',
     '',
     '[data-theme="dark"] {',
     ...darkSemanticLines,
+    ...darkCraftLines,
     '}',
     '',
     '/* CAMADA 2 — SEMÂNTICOS (tema claro: reatribui somente camada semântica) */',
     '[data-theme="light"] {',
     ...lightSemanticLines,
+    ...lightCraftLines,
     '}',
     '',
     '@media (prefers-color-scheme: light) {',
     '  :root:not([data-theme]) {',
     ...lightSemanticLines.map((line) => `  ${line}`),
+    ...lightCraftLines.map((line) => `  ${line}`),
+    '  }',
+    '}',
+    '',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  :root {',
+    `    --craft-duration-fast: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-duration-base: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-duration-deliberate: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
+    `    --craft-skeleton-duration: ${dashboardCraft.motion.reducedMotion.duration.$value};`,
     '  }',
     '}',
     '',
@@ -422,6 +468,45 @@ export const TYPOGRAPHY_STACKS = Object.freeze({
   mono: ${JSON.stringify(primitives.typography['font-mono'].$value)},
 });
 
+export const DASHBOARD_CRAFT_TOKENS = Object.freeze(${JSON.stringify(
+    {
+      motion: {
+        duration: {
+          instant: dashboardCraft.motion.duration.instant.$value,
+          fast: dashboardCraft.motion.duration.fast.$value,
+          base: dashboardCraft.motion.duration.base.$value,
+          deliberate: dashboardCraft.motion.duration.deliberate.$value,
+        },
+        easing: {
+          standard: dashboardCraft.motion.easing.standard.$value,
+          decelerate: dashboardCraft.motion.easing.decelerate.$value,
+          tactile: dashboardCraft.motion.easing.tactile.$value,
+        },
+        reducedMotionDuration: dashboardCraft.motion.reducedMotion.duration.$value,
+      },
+      chart: {
+        dark: Object.fromEntries(
+          Object.entries(dashboardCraft.chart.dark).map(([k, v]) => [k, v.$value]),
+        ),
+        light: Object.fromEntries(
+          Object.entries(dashboardCraft.chart.light).map(([k, v]) => [k, v.$value]),
+        ),
+      },
+      numeric: {
+        fontVariantNumeric: dashboardCraft.numeric.fontVariantNumeric.$value,
+      },
+      loading: {
+        states: dashboardCraft.loading.states,
+        dataAttribute: dashboardCraft.loading.dataAttribute,
+        ariaBusyAttribute: dashboardCraft.loading.ariaBusyAttribute,
+        duration: dashboardCraft.loading.duration.$value,
+      },
+      budget: dashboardCraft.budget,
+    },
+    null,
+    2,
+  )});
+
 /**
  * Resolve o identificador da superfície ativa a partir do caminho da rota.
  * @param {string} pathname
@@ -480,6 +565,23 @@ export declare const TYPOGRAPHY_STACKS: Readonly<{
   sans: string;
   display: string;
   mono: string;
+}>;
+
+export declare const DASHBOARD_CRAFT_TOKENS: Readonly<{
+  motion: Readonly<{
+    duration: Readonly<Record<'instant' | 'fast' | 'base' | 'deliberate', string>>;
+    easing: Readonly<Record<'standard' | 'decelerate' | 'tactile', string>>;
+    reducedMotionDuration: string;
+  }>;
+  chart: Readonly<Record<ThemeMode, Readonly<Record<string, string>>>>;
+  numeric: Readonly<{ fontVariantNumeric: string }>;
+  loading: Readonly<{
+    states: readonly string[];
+    dataAttribute: string;
+    ariaBusyAttribute: string;
+    duration: string;
+  }>;
+  budget: Readonly<{ melodicLabMaxInitialKb: number }>;
 }>;
 
 export declare function resolveSurfaceFromPathname(pathname: string): SurfaceId;

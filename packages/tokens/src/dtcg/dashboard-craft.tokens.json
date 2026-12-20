@@ -1,0 +1,109 @@
+{
+  "$schema": "https://design-tokens.github.io/community-group/format/",
+  "$description": "Contrato canônico anti-AI-slop para dashboards técnicos e data-viz no ecossistema Arkhe (kobra.systems, affectui.com, evilcharts.com, libraries.dev, bencho.dev, boardui.com, beui.dev, transitions.dev, uiarc.dev).",
+  "motion": {
+    "duration": {
+      "instant": {
+        "$type": "duration",
+        "$value": "0ms",
+        "$description": "Fallback imediato para prefers-reduced-motion e atualizações discretas."
+      },
+      "fast": {
+        "$type": "duration",
+        "$value": "120ms",
+        "$description": "Micro-interações táteis de botões, abas e estados de foco."
+      },
+      "base": {
+        "$type": "duration",
+        "$value": "180ms",
+        "$description": "Transições contidas de painéis, bordas e barras de progresso."
+      },
+      "deliberate": {
+        "$type": "duration",
+        "$value": "240ms",
+        "$description": "Entrada/saída contida de notificações e drawers sem bounce."
+      }
+    },
+    "easing": {
+      "standard": {
+        "$type": "cubicBezier",
+        "$value": "cubic-bezier(0.2, 0, 0, 1)",
+        "$description": "Curva padrão disciplinada para transições de estado."
+      },
+      "decelerate": {
+        "$type": "cubicBezier",
+        "$value": "cubic-bezier(0, 0, 0.2, 1)",
+        "$description": "Desaceleração limpa para entradas de elementos sem overshoot."
+      },
+      "tactile": {
+        "$type": "cubicBezier",
+        "$value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "$description": "Resposta tátil rápida para controles interativos de alta precisão."
+      }
+    },
+    "reducedMotion": {
+      "duration": {
+        "$type": "duration",
+        "$value": "0.01ms"
+      },
+      "policy": {
+        "$type": "string",
+        "$value": "disable-animations-and-transitions"
+      }
+    }
+  },
+  "chart": {
+    "dark": {
+      "surface": { "$type": "color", "$value": "#0b1220" },
+      "border": { "$type": "color", "$value": "#5b7390" },
+      "gridline": { "$type": "color", "$value": "#5c738f" },
+      "axis": { "$type": "color", "$value": "#94a3b8" },
+      "seriesPrimary": { "$type": "color", "$value": "#38bdf8" },
+      "seriesSecondary": { "$type": "color", "$value": "#c084fc" },
+      "seriesSuccess": { "$type": "color", "$value": "#34d399" },
+      "seriesWarning": { "$type": "color", "$value": "#fbbf24" },
+      "seriesDanger": { "$type": "color", "$value": "#f87171" }
+    },
+    "light": {
+      "surface": { "$type": "color", "$value": "#f8fafc" },
+      "border": { "$type": "color", "$value": "#5b768c" },
+      "gridline": { "$type": "color", "$value": "#64748b" },
+      "axis": { "$type": "color", "$value": "#475569" },
+      "seriesPrimary": { "$type": "color", "$value": "#0369a1" },
+      "seriesSecondary": { "$type": "color", "$value": "#6d28d9" },
+      "seriesSuccess": { "$type": "color", "$value": "#047857" },
+      "seriesWarning": { "$type": "color", "$value": "#b45309" },
+      "seriesDanger": { "$type": "color", "$value": "#b91c1c" }
+    }
+  },
+  "numeric": {
+    "fontVariantNumeric": {
+      "$type": "string",
+      "$value": "tabular-nums",
+      "$description": "Alinhamento tabular obrigatório para métricas, timestamps, latências, contagens e custos."
+    }
+  },
+  "loading": {
+    "states": ["idle", "loading", "ready", "stale", "error"],
+    "dataAttribute": "data-loading-state",
+    "ariaBusyAttribute": "aria-busy",
+    "forbiddenAnimationTokens": ["animate-pulse", "animate-bounce", "@keyframes pulse"],
+    "dark": {
+      "skeletonBase": { "$type": "color", "$value": "#162235" },
+      "skeletonHighlight": { "$type": "color", "$value": "#243652" },
+      "skeletonBorder": { "$type": "color", "$value": "#5b7390" }
+    },
+    "light": {
+      "skeletonBase": { "$type": "color", "$value": "#e2e8f0" },
+      "skeletonHighlight": { "$type": "color", "$value": "#cbd5e1" },
+      "skeletonBorder": { "$type": "color", "$value": "#5b768c" }
+    },
+    "duration": {
+      "$type": "duration",
+      "$value": "1400ms"
+    }
+  },
+  "budget": {
+    "melodicLabMaxInitialKb": 500
+  }
+}
