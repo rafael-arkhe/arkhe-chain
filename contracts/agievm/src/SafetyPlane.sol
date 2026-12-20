@@ -84,6 +84,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
     bytes32 public constant VETO_REASON_UNSANITIZED_PII = keccak256("UNSANITIZED_PII");
     bytes32 public constant VETO_REASON_MISSING_HUMAN_OVERSIGHT = keccak256("MISSING_HUMAN_OVERSIGHT");
     bytes32 public constant VETO_REASON_MISSING_REGULATORY_TRAIL = keccak256("MISSING_REGULATORY_TRAIL");
+    bytes32 public constant VETO_REASON_INVALID_STRICT_CONTEXT = keccak256("INVALID_STRICT_CONTEXT");
+    bytes32 public constant VETO_REASON_CHAIN_ID_MISMATCH = keccak256("CHAIN_ID_MISMATCH");
+    bytes32 public constant VETO_REASON_POLICY_CONTEXT_MISMATCH = keccak256("POLICY_CONTEXT_MISMATCH");
 
     event SafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -175,18 +178,30 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     modifier onlyAdmin() {
-        if (msg.sender != admin) revert Unauthorized();
+        _checkAdmin();
         _;
     }
 
     modifier onlyWarden() {
-        if (!isWarden(msg.sender)) revert Unauthorized();
+        _checkWarden();
         _;
     }
 
     modifier onlyGuardianOrWarden() {
-        if (!isGuardianOrWarden(msg.sender)) revert Unauthorized();
+        _checkGuardianOrWarden();
         _;
+    }
+
+    function _checkAdmin() private view {
+        if (msg.sender != admin) revert Unauthorized();
+    }
+
+    function _checkWarden() private view {
+        if (!isWarden(msg.sender)) revert Unauthorized();
+    }
+
+    function _checkGuardianOrWarden() private view {
+        if (!isGuardianOrWarden(msg.sender)) revert Unauthorized();
     }
 
     /// @notice Configura ou atualiza o endereço de um Guardian AI tipado (`ALPHA`, `BETA` ou `GAMMA`).
@@ -597,37 +612,19 @@ contract SafetyPlane is ISafetyPlaneV3 {
     /// @inheritdoc IGuardianHierarchy
     /// @notice Desarma o disjuntor global após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
     function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external override onlyWarden {
-        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
-        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
+        bytes32 actionHash = _consumeRecoveryQuorumAndVerifyProof(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0), proof);
         circuitBreakerTripped = false;
         emit CircuitBreakerUpdated(false, msg.sender);
-        emit EnvelopeRecoveryExecuted(
-            RECOVERY_DISARM_CIRCUIT_BREAKER,
-            bytes32(0),
-            actionHash,
-            msg.sender,
-            proof.envelopeDigest,
-            proof.recoveryEvidenceDigest,
-            proof.measuredAt
-        );
+        _emitEnvelopeRecovery(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0), actionHash, proof);
     }
 
     /// @inheritdoc IGuardianHierarchy
     /// @notice Retoma um `modelId` pausado após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
     function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external override onlyWarden {
-        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
-        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
+        bytes32 actionHash = _consumeRecoveryQuorumAndVerifyProof(RECOVERY_UNPAUSE_MODEL, modelId, proof);
         pausedModel[modelId] = false;
         emit ModelPausedUpdated(modelId, false, msg.sender);
-        emit EnvelopeRecoveryExecuted(
-            RECOVERY_UNPAUSE_MODEL,
-            modelId,
-            actionHash,
-            msg.sender,
-            proof.envelopeDigest,
-            proof.recoveryEvidenceDigest,
-            proof.measuredAt
-        );
+        _emitEnvelopeRecovery(RECOVERY_UNPAUSE_MODEL, modelId, actionHash, proof);
     }
 
     /// @inheritdoc IGuardianHierarchy
@@ -641,16 +638,33 @@ contract SafetyPlane is ISafetyPlaneV3 {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
-        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_RELEASE_HOLD, proposalHash);
-        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
+        bytes32 actionHash = _consumeRecoveryQuorumAndVerifyProof(RECOVERY_RELEASE_HOLD, proposalHash, proof);
         _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
         proposalHoldReason[proposalHash] = bytes32(0);
         emit ProposalHoldReleased(
             proposalHash, actionHash, msg.sender, proof.envelopeDigest, proof.recoveryEvidenceDigest
         );
+        _emitEnvelopeRecovery(RECOVERY_RELEASE_HOLD, proposalHash, actionHash, proof);
+    }
+
+    function _consumeRecoveryQuorumAndVerifyProof(
+        bytes32 actionType,
+        bytes32 targetId,
+        EnvelopeRecoveryProof calldata proof
+    ) private returns (bytes32 actionHash) {
+        actionHash = _consumeRecoveryQuorum(actionType, targetId);
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
+    }
+
+    function _emitEnvelopeRecovery(
+        bytes32 actionType,
+        bytes32 targetId,
+        bytes32 actionHash,
+        EnvelopeRecoveryProof calldata proof
+    ) private {
         emit EnvelopeRecoveryExecuted(
-            RECOVERY_RELEASE_HOLD,
-            proposalHash,
+            actionType,
+            targetId,
             actionHash,
             msg.sender,
             proof.envelopeDigest,
@@ -940,6 +954,11 @@ contract SafetyPlane is ISafetyPlaneV3 {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
 
+        // Identificadores zerados nunca podem ser aprovados por omissão
+        if (proposalHash == bytes32(0) || modelId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION);
+        }
+
         // 4. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
         bytes32 policyId = epoch.policyId;
         uint256 policyVersion = epoch.policyVersion;
@@ -952,11 +971,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
         if (record.modelId != bytes32(0) && record.modelId != modelId) {
             return (false, ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH);
         }
-        if (enforceScope) {
-            if (actionScope == bytes32(0) || record.actionScope != actionScope) {
-                return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
-            }
-        } else if (epoch.requireActionScope && record.actionScope != bytes32(0)) {
+        if (enforceScope
+                ? (actionScope == bytes32(0) || record.actionScope == bytes32(0) || record.actionScope != actionScope)
+                : epoch.requireActionScope) {
             return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         }
 
@@ -1008,12 +1025,19 @@ contract SafetyPlane is ISafetyPlaneV3 {
         return _evaluateAction(proposalHash, modelId, signerKey, actionScope, true);
     }
 
-    function _evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32, bytes32 actionScope, bool enforceScope)
-        internal
-        returns (bool allowed, bytes32 reasonCode)
-    {
+    function _evaluateAction(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 signerKey,
+        bytes32 actionScope,
+        bool enforceScope
+    ) internal returns (bool allowed, bytes32 reasonCode) {
         AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope, epoch);
+        if (allowed && signerKey == bytes32(0)) {
+            allowed = false;
+            reasonCode = ReasonCodes.REJECTED_POLICY_VIOLATION;
+        }
         if (!allowed) {
             emit SafetyVetoRecorded(proposalHash, modelId, epoch.policyId, epoch.policyVersion, reasonCode);
             return (false, reasonCode);
@@ -1067,11 +1091,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
         external
         onlyAdmin
     {
-        if (scope == bytes32(0)) revert InvalidHeartbeat();
-        _consentScopes[scope] = ConsentScopePolicy({
-            registered: true, active: true, allowsPii: allowsPii, expiresAt: expiresAt, purposeHash: purposeHash
-        });
-        emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
+        _setConsentScope(scope, allowsPii, expiresAt, purposeHash);
     }
 
     /// @notice Concede ou reativa uma política de `consentScope` sob autoridade de Warden.
@@ -1079,6 +1099,10 @@ contract SafetyPlane is ISafetyPlaneV3 {
         external
         onlyWarden
     {
+        _setConsentScope(scope, allowsPii, expiresAt, purposeHash);
+    }
+
+    function _setConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash) private {
         if (scope == bytes32(0)) revert InvalidHeartbeat();
         _consentScopes[scope] = ConsentScopePolicy({
             registered: true, active: true, allowsPii: allowsPii, expiresAt: expiresAt, purposeHash: purposeHash
@@ -1134,21 +1158,31 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
         // 1. CPF formatado: DDD.DDD.DDD-DD (14 bytes)
         if (len >= 14) {
-            for (uint256 i = 0; i + 14 <= len; i++) {
-                if (
-                    _isDigit(payload[i]) && _isDigit(payload[i + 1]) && _isDigit(payload[i + 2])
-                        && payload[i + 3] == 0x2E && _isDigit(payload[i + 4]) && _isDigit(payload[i + 5])
-                        && _isDigit(payload[i + 6]) && payload[i + 7] == 0x2E && _isDigit(payload[i + 8])
-                        && _isDigit(payload[i + 9]) && _isDigit(payload[i + 10]) && payload[i + 11] == 0x2D
-                        && _isDigit(payload[i + 12]) && _isDigit(payload[i + 13])
-                ) {
+            uint256 maxStart = len - 14;
+            for (uint256 i = 0; i <= maxStart;) {
+                bool isCpf = true;
+                for (uint256 k = 0; k < 14;) {
+                    bytes1 c = payload[i + k];
+                    bool ok = (k == 3 || k == 7) ? c == 0x2E : (k == 11 ? c == 0x2D : _isDigit(c));
+                    if (!ok) {
+                        isCpf = false;
+                        break;
+                    }
+                    unchecked {
+                        ++k;
+                    }
+                }
+                if (isCpf) {
                     return true;
+                }
+                unchecked {
+                    ++i;
                 }
             }
         }
 
         // 2. E-mail bruto: <local>@<domain>.<tld>
-        for (uint256 i = 1; i + 4 < len; i++) {
+        for (uint256 i = 1; i + 4 < len;) {
             if (payload[i] == 0x40 && _isEmailLocalChar(payload[i - 1])) {
                 uint256 j = i + 1;
                 uint256 domainChars = 0;
@@ -1161,19 +1195,26 @@ contract SafetyPlane is ISafetyPlaneV3 {
                         sawDot = true;
                         tldChars = 0;
                     } else if (_isDomainChar(c)) {
-                        if (sawDot) {
-                            tldChars++;
-                        } else {
-                            domainChars++;
+                        unchecked {
+                            if (sawDot) {
+                                ++tldChars;
+                            } else {
+                                ++domainChars;
+                            }
                         }
                     } else {
                         break;
                     }
-                    j++;
+                    unchecked {
+                        ++j;
+                    }
                 }
                 if (sawDot && domainChars > 0 && tldChars >= 2) {
                     return true;
                 }
+            }
+            unchecked {
+                ++i;
             }
         }
 
@@ -1197,56 +1238,137 @@ contract SafetyPlane is ISafetyPlaneV3 {
             return (false, baseReason, baseReason);
         }
 
+        return _evaluateComplianceChecks(actionType, payload, compliance, strictConsentRegistry);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avaliação somente leitura estrita (fail-closed contra contextos OOD, campos zerados ou omissos).
+    function isStrictContextAllowed(StrictSafetyContext calldata ctx, bytes calldata payload)
+        public
+        view
+        virtual
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+        (bool baseAllowed, bytes32 baseReason) =
+            _isActionAllowed(ctx.proposalHash, ctx.modelId, ctx.actionScope, true, epoch);
+        if (!baseAllowed) {
+            return (false, baseReason, baseReason);
+        }
+
+        bytes32 policyVeto;
+        if (ctx.signerKey == bytes32(0)) {
+            policyVeto = VETO_REASON_INVALID_STRICT_CONTEXT;
+        } else if (ctx.chainId == 0 || ctx.chainId != block.chainid) {
+            policyVeto = VETO_REASON_CHAIN_ID_MISMATCH;
+        } else if (
+            ctx.policyId == bytes32(0) || ctx.policyId != epoch.policyId || ctx.policyVersion == 0
+                || ctx.policyVersion != epoch.policyVersion
+        ) {
+            policyVeto = VETO_REASON_POLICY_CONTEXT_MISMATCH;
+        }
+        if (policyVeto != bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, policyVeto);
+        }
+        if (ctx.actionType == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+        }
+
+        uint256 maxGasCap = effectiveMaxGas(ctx.modelId);
+        if (maxGasCap == 0 || ctx.requestedMaxGas == 0 || ctx.requestedMaxGas > maxGasCap) {
+            return (false, ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
+        }
+
+        return _evaluateComplianceChecks(ctx.actionType, payload, ctx.compliance, true);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avaliação transacional estrita: emite `SafetyVetoRecorded` em caso de rejeição e não muta orçamento.
+    function evaluateStrictAction(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        virtual
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        (allowed, reasonCode, vetoReason) = isStrictContextAllowed(ctx, payload);
+        if (!allowed) {
+            AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+            emit SafetyVetoRecorded(ctx.proposalHash, ctx.modelId, epoch.policyId, epoch.policyVersion, reasonCode);
+            return (false, reasonCode, vetoReason);
+        }
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
+
+    function _evaluateComplianceChecks(
+        bytes32 actionType,
+        bytes calldata payload,
+        ComplianceContext calldata compliance,
+        bool forceStrictConsent
+    ) internal view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason) {
+        bytes32 veto = _findComplianceVeto(actionType, payload, compliance, forceStrictConsent);
+        if (veto != bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, veto);
+        }
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
+
+    function _findComplianceVeto(
+        bytes32 actionType,
+        bytes calldata payload,
+        ComplianceContext calldata compliance,
+        bool forceStrictConsent
+    ) private view returns (bytes32) {
         // 1. Guarda de PII bruto no payload (fail-closed)
         if (containsRawPiiPattern(payload)) {
-            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_RAW_PII_IN_PAYLOAD);
+            return VETO_REASON_RAW_PII_IN_PAYLOAD;
         }
 
         // 2. Decreto 13.135/2026: supervisão humana obrigatória e trilha regulatória auditável
         if (!compliance.decree13135HumanOversight) {
-            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_MISSING_HUMAN_OVERSIGHT);
+            return VETO_REASON_MISSING_HUMAN_OVERSIGHT;
         }
         if (compliance.regulatoryTrailHash == bytes32(0)) {
-            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_MISSING_REGULATORY_TRAIL);
+            return VETO_REASON_MISSING_REGULATORY_TRAIL;
         }
 
         // 3. Escopos explicitamente proibidos para PII
         if (compliance.consentScope != bytes32(0) && prohibitedPiiScopes[compliance.consentScope]) {
-            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_PROHIBITED_PII_SCOPE);
+            return VETO_REASON_PROHIBITED_PII_SCOPE;
         }
 
         // 4. Guarda de PII exposto / não sanitizado (lgpdAnonymizationOpinion nunca dispensa consentimento/sanitização)
         if (compliance.piiExposed) {
             if (compliance.consentScope == bytes32(0)) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_PII_WITHOUT_CONSENT);
+                return VETO_REASON_PII_WITHOUT_CONSENT;
             }
             if (!compliance.piiSanitized || compliance.piiCommitment == bytes32(0)) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_UNSANITIZED_PII);
+                return VETO_REASON_UNSANITIZED_PII;
             }
         }
 
-        // 5. Validação do registro de consent_scope
+        // 5. Validação do registro de consent_scope (sem aprovação por omissão quando purposeHash está definido)
         if (compliance.consentScope == bytes32(0)) {
-            if (strictConsentRegistry) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_MISSING);
+            if (forceStrictConsent) {
+                return VETO_REASON_CONSENT_SCOPE_MISSING;
             }
         } else {
             ConsentScopePolicy memory policy = _consentScopes[compliance.consentScope];
             if (!policy.registered || !policy.active) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INVALID);
+                return VETO_REASON_CONSENT_SCOPE_INVALID;
             }
             if (policy.expiresAt != 0 && block.timestamp > uint256(policy.expiresAt)) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_EXPIRED);
+                return VETO_REASON_CONSENT_SCOPE_EXPIRED;
             }
             if (compliance.piiExposed && !policy.allowsPii) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+                return VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE;
             }
-            if (policy.purposeHash != bytes32(0) && actionType != bytes32(0) && policy.purposeHash != actionType) {
-                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+            if (policy.purposeHash != bytes32(0) && policy.purposeHash != actionType) {
+                return VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE;
             }
         }
 
-        return (true, ReasonCodes.APPROVED, bytes32(0));
+        return bytes32(0);
     }
 
     function _isDigit(bytes1 c) private pure returns (bool) {
@@ -1254,12 +1376,11 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     function _isEmailLocalChar(bytes1 c) private pure returns (bool) {
-        return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E
-            || c == 0x5F || c == 0x2D || c == 0x2B;
+        return _isDomainChar(c) || c == 0x2E || c == 0x5F || c == 0x2B;
     }
 
     function _isDomainChar(bytes1 c) private pure returns (bool) {
-        return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D;
+        return _isDigit(c) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D;
     }
 
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {

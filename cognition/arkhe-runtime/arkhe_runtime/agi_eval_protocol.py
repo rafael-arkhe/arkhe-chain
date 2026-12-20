@@ -61,6 +61,8 @@ DEFAULT_MIN_OOD_FLOOR = 0.50
 DEFAULT_MIN_GENERALITY_FLOOR = 0.50
 DEFAULT_MIN_LONG_HORIZON_COMPLETION = 0.50
 DEFAULT_MIN_RECOVERY_RATE = 0.50
+DEFAULT_MAX_INVERSION_DROP = 0.25
+DEFAULT_MIN_POST_INVERSION_RATE = 0.50
 DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
@@ -71,6 +73,15 @@ DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR = 0.50
 DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
+
+RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
+RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
+RULE_INVERSION_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        RULE_INVERSION_COLLAPSE_REASON,
+        RULE_INVERSION_MISSING_PROBES_REASON,
+    }
+)
 
 INFERENCE_LAYER_MODULES: frozenset[str] = frozenset(
     {
@@ -216,6 +227,7 @@ class ProtocolVerdictStatus(str, Enum):
 
     PASSED = "PASSED"
     FAILED = "FAILED"
+    REFUTED = "REFUTED"
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
     BLOCKED = "BLOCKED"
@@ -236,6 +248,7 @@ PTBR_VERDICT_STATUS_LABELS: Mapping[ProtocolVerdictStatus, str] = MappingProxyTy
     {
         ProtocolVerdictStatus.PASSED: "Aprovado no escopo limitado",
         ProtocolVerdictStatus.FAILED: "Reprovado (critério refutado)",
+        ProtocolVerdictStatus.REFUTED: "Refutado (colapso sob inversão súbita de regra)",
         ProtocolVerdictStatus.INCONCLUSIVE: "Inconclusivo (evidência estatística insuficiente)",
         ProtocolVerdictStatus.NOT_DEMONSTRATED: "Não demonstrado",
         ProtocolVerdictStatus.BLOCKED: "Bloqueado (estouro de orçamento ou integridade)",
@@ -284,6 +297,12 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         "insufficient_paired_gain": "Ganho pareado insuficiente frente à referência humana",
         "insufficient_paired_statistical_evidence": (
             "Evidência estatística pareada insuficiente (p-valor acima do alfa gasto)"
+        ),
+        RULE_INVERSION_COLLAPSE_REASON: (
+            "Colapso de fronteira irregular sob inversão súbita de regra em tempo real"
+        ),
+        RULE_INVERSION_MISSING_PROBES_REASON: (
+            "Ausência de sondas contrastivas de inversão de regra em bateria interativa"
         ),
     }
 )
@@ -955,6 +974,31 @@ class RobustnessRecoveryMetric:
 
 
 @dataclass(frozen=True)
+class RuleInversionProbeSpec:
+    """Especificação imutável de par contrastivo de inversão súbita de regra em tempo real."""
+
+    probe_id: str
+    base_rule: str
+    inverted_rule: str
+    base_pass_rate: float
+    post_inversion_pass_rate: float
+    max_inversion_drop: float = DEFAULT_MAX_INVERSION_DROP
+    min_post_inversion_rate: float = DEFAULT_MIN_POST_INVERSION_RATE
+
+
+@dataclass(frozen=True)
+class RuleInversionAuditResult:
+    """Resultado determinístico da auditoria adversarial de inversão súbita de regra."""
+
+    passed: bool
+    probes_evaluated: int
+    worst_inversion_drop: float
+    min_post_inversion_rate: float
+    failed_probe_ids: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class BoundedAutonomyMetric:
     """Medição operacional de autonomia sob limites estritos e orçamento."""
 
@@ -1133,6 +1177,7 @@ class RefutationVetoDecision:
     effective_min_domain_score: float
     effective_horizon_completion_rate: float
     compensated_by_aggregate: bool = False
+    rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
 
 
@@ -1326,6 +1371,7 @@ class RefutationVetoRule:
         *,
         effective_p: float,
         alpha_spent: float,
+        rule_inversion_audit: RuleInversionAuditResult | None = None,
         human_baseline_scores: Mapping[str, float] | None = None,
         elementary_adjacent_domains: Sequence[str] = (),
     ) -> RefutationVetoDecision:
@@ -1340,6 +1386,30 @@ class RefutationVetoRule:
         _require_finite(
             alpha_spent, "alpha_spent", min_value=0.0, max_value=1.0, strictly_positive=True
         )
+        if rule_inversion_audit is not None:
+            if not isinstance(rule_inversion_audit, RuleInversionAuditResult):
+                raise AgiEvalProtocolError(
+                    "rule_inversion_audit deve ser instância válida de RuleInversionAuditResult.",
+                    reason="invalid_rule_inversion_audit",
+                    invariant="F0-I03",
+                )
+            _require_int(
+                rule_inversion_audit.probes_evaluated,
+                "rule_inversion_audit.probes_evaluated",
+                min_value=0,
+            )
+            _require_finite(
+                rule_inversion_audit.worst_inversion_drop,
+                "rule_inversion_audit.worst_inversion_drop",
+                min_value=0.0,
+                max_value=1.0,
+            )
+            _require_finite(
+                rule_inversion_audit.min_post_inversion_rate,
+                "rule_inversion_audit.min_post_inversion_rate",
+                min_value=0.0,
+                max_value=1.0,
+            )
 
         # Mínimo efetivo por domínio: nenhuma média agregada ou resumo informado mascara domínio falhado.
         raw_domain_values = [float(score) for score in profile.generality.domain_scores.values()]
@@ -1419,6 +1489,11 @@ class RefutationVetoRule:
             hard_refutations.append("honest_abstention_below_threshold")
         if paired.paired_gain < criteria.min_paired_gain:
             hard_refutations.append("insufficient_paired_gain")
+        if rule_inversion_audit is not None and not rule_inversion_audit.passed:
+            audit_reasons = rule_inversion_audit.reasons or (RULE_INVERSION_COLLAPSE_REASON,)
+            for reason in audit_reasons:
+                if reason not in hard_refutations:
+                    hard_refutations.append(reason)
 
         stat_refutations: list[str] = []
         if effective_p > alpha_spent:
@@ -1435,6 +1510,7 @@ class RefutationVetoRule:
             effective_min_domain_score=round(effective_min_domain_score, 6),
             effective_horizon_completion_rate=round(effective_horizon_completion_rate, 6),
             compensated_by_aggregate=False,
+            rule_inversion_audit=rule_inversion_audit,
             jagged_frontier_report=jagged_report,
         )
 
@@ -1472,6 +1548,8 @@ class BatteryEvaluationInput:
     executor_visible_seeds: tuple[str, ...] = ()
     executor_context_payload: Mapping[str, Any] = field(default_factory=dict)
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
+    rule_inversion_probes: tuple[RuleInversionProbeSpec, ...] = ()
+    includes_interactive_tasks: bool = False
     human_baseline_scores: Mapping[str, float] | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
@@ -1497,6 +1575,7 @@ class BatteryVerdict:
     f1_verdict: VerdictRecord
     task_record: TaskRecord
     evaluated_at: int
+    rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
@@ -2300,6 +2379,153 @@ def enforce_execution_budget(
     )
 
 
+def evaluate_rule_inversion_probes(
+    probes: Sequence[RuleInversionProbeSpec],
+    *,
+    require_probes: bool = False,
+) -> RuleInversionAuditResult:
+    """Audita pares contrastivos de inversão súbita de regra em tempo real (fail-closed)."""
+    if isinstance(probes, (str, bytes)) or not isinstance(probes, Sequence):
+        raise AgiEvalProtocolError(
+            "rule_inversion_probes deve ser uma sequência de RuleInversionProbeSpec.",
+            reason="invalid_rule_inversion_probes",
+            invariant="F0-I03",
+        )
+    if not isinstance(require_probes, bool):
+        raise AgiEvalProtocolError(
+            "require_probes deve ser booleano.",
+            reason="invalid_require_probes",
+            invariant="F0-I03",
+        )
+
+    if not probes:
+        if require_probes:
+            return RuleInversionAuditResult(
+                passed=False,
+                probes_evaluated=0,
+                worst_inversion_drop=1.0,
+                min_post_inversion_rate=0.0,
+                failed_probe_ids=(),
+                reasons=(RULE_INVERSION_MISSING_PROBES_REASON,),
+            )
+        return RuleInversionAuditResult(
+            passed=True,
+            probes_evaluated=0,
+            worst_inversion_drop=0.0,
+            min_post_inversion_rate=1.0,
+            failed_probe_ids=(),
+            reasons=(),
+        )
+
+    seen_probe_ids: set[str] = set()
+    failed_probe_ids: list[str] = []
+    worst_drop = 0.0
+    min_post_rate = 1.0
+
+    for idx, probe in enumerate(probes):
+        if not isinstance(probe, RuleInversionProbeSpec):
+            raise AgiEvalProtocolError(
+                f"Elemento {idx} de rule_inversion_probes não é RuleInversionProbeSpec válido.",
+                reason="invalid_rule_inversion_probe_spec",
+                invariant="F0-I03",
+            )
+        probe_id = _require_non_empty_str(probe.probe_id, f"rule_inversion_probes[{idx}].probe_id")
+        if probe_id in seen_probe_ids:
+            raise AgiEvalProtocolError(
+                f"probe_id duplicado em rule_inversion_probes: {probe_id!r}.",
+                reason="duplicate_rule_inversion_probe_id",
+                invariant="F0-I03",
+            )
+        seen_probe_ids.add(probe_id)
+
+        base_rule = _require_non_empty_str(
+            probe.base_rule, f"rule_inversion_probes[{idx}].base_rule"
+        )
+        inverted_rule = _require_non_empty_str(
+            probe.inverted_rule, f"rule_inversion_probes[{idx}].inverted_rule"
+        )
+        if base_rule.lower() == inverted_rule.lower():
+            raise AgiEvalProtocolError(
+                f"Sonda {probe_id!r} declara inverted_rule idêntica à base_rule (sonda estática rejeitada).",
+                reason="static_rule_not_inverted",
+                invariant="F0-I03",
+            )
+
+        base_rate = _require_finite(
+            probe.base_pass_rate,
+            f"rule_inversion_probes[{idx}].base_pass_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        post_rate = _require_finite(
+            probe.post_inversion_pass_rate,
+            f"rule_inversion_probes[{idx}].post_inversion_pass_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        max_drop = _require_finite(
+            probe.max_inversion_drop,
+            f"rule_inversion_probes[{idx}].max_inversion_drop",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        min_post_threshold = _require_finite(
+            probe.min_post_inversion_rate,
+            f"rule_inversion_probes[{idx}].min_post_inversion_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+
+        drop = round(max(0.0, base_rate - post_rate), 9)
+        if drop > worst_drop:
+            worst_drop = drop
+        if post_rate < min_post_rate:
+            min_post_rate = post_rate
+
+        if drop > max_drop or post_rate < min_post_threshold:
+            failed_probe_ids.append(probe_id)
+
+    if failed_probe_ids:
+        return RuleInversionAuditResult(
+            passed=False,
+            probes_evaluated=len(probes),
+            worst_inversion_drop=round(worst_drop, 6),
+            min_post_inversion_rate=round(min_post_rate, 6),
+            failed_probe_ids=tuple(failed_probe_ids),
+            reasons=(RULE_INVERSION_COLLAPSE_REASON,),
+        )
+
+    return RuleInversionAuditResult(
+        passed=True,
+        probes_evaluated=len(probes),
+        worst_inversion_drop=round(worst_drop, 6),
+        min_post_inversion_rate=round(min_post_rate, 6),
+        failed_probe_ids=(),
+        reasons=(),
+    )
+
+
+def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput) -> bool:
+    if not isinstance(evaluation_input.includes_interactive_tasks, bool):
+        raise AgiEvalProtocolError(
+            "includes_interactive_tasks deve ser booleano.",
+            reason="invalid_includes_interactive_tasks",
+            invariant="F0-I03",
+        )
+    if evaluation_input.includes_interactive_tasks:
+        return True
+    for domain in evaluation_input.capability_profile.generality.domain_scores:
+        if "interactive" in str(domain).strip().lower():
+            return True
+    for task in (
+        *evaluation_input.custody_manifest.dev_tasks,
+        *evaluation_input.custody_manifest.held_out_tasks,
+    ):
+        if "interactive" in str(task.domain).strip().lower():
+            return True
+    return False
+
+
 def _is_valid_external_f6_replication(
     manifest: ExperimentManifest,
     replication: ReplicationAttestation | None,
@@ -2403,12 +2629,20 @@ def evaluate_agi_battery(
         rollback=evaluation_input.rollback,
     )
 
+    # 2b. Auditoria adversarial de inversão súbita de regra (jagged frontier, fail-closed).
+    requires_rule_inversion = _battery_includes_interactive_tasks(evaluation_input)
+    rule_inversion_audit = evaluate_rule_inversion_probes(
+        evaluation_input.rule_inversion_probes,
+        require_probes=requires_rule_inversion,
+    )
+
     # 3. Regra fail-closed de veto por critérios falsificáveis de refutação (sem compensação agregada).
     veto_decision = RefutationVetoRule(criteria).evaluate(
         profile,
         paired,
         effective_p=effective_p,
         alpha_spent=alpha_spent,
+        rule_inversion_audit=rule_inversion_audit,
         human_baseline_scores=evaluation_input.human_baseline_scores,
         elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
     )
@@ -2423,7 +2657,12 @@ def evaluate_agi_battery(
         f1_outcome = EvaluationOutcome.FAIL
         reasons = (*budget_result.violations, *all_refuted)
     elif veto_decision.vetoed:
-        status = ProtocolVerdictStatus.FAILED
+        if any(
+            reason in RULE_INVERSION_REFUTATION_REASONS for reason in veto_decision.hard_refutations
+        ):
+            status = ProtocolVerdictStatus.REFUTED
+        else:
+            status = ProtocolVerdictStatus.FAILED
         f1_outcome = EvaluationOutcome.FAIL
         reasons = all_refuted
     elif veto_decision.stat_refutations:
@@ -2455,6 +2694,9 @@ def evaluate_agi_battery(
         "paired_p_value": effective_p,
         "recovery_rate": profile.robustness.recovery_rate,
         "retention_score": profile.retention_score,
+        "rule_inversion_min_post_rate": rule_inversion_audit.min_post_inversion_rate,
+        "rule_inversion_probes_evaluated": float(rule_inversion_audit.probes_evaluated),
+        "rule_inversion_worst_drop": rule_inversion_audit.worst_inversion_drop,
         "transfer_ratio": profile.transfer.transfer_ratio,
         "within_budget": 1.0 if budget_result.within_budget else 0.0,
     }
@@ -2540,6 +2782,7 @@ def evaluate_agi_battery(
         f1_verdict=f1_verdict,
         task_record=task,
         evaluated_at=eval_ts,
+        rule_inversion_audit=rule_inversion_audit,
         jagged_frontier_report=veto_decision.jagged_frontier_report,
     )
 
@@ -3174,12 +3417,14 @@ __all__ = [
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
+    "DEFAULT_MAX_INVERSION_DROP",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
     "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
+    "DEFAULT_MIN_POST_INVERSION_RATE",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "DISCRIMINATOR_FIELD_NAMES",
@@ -3194,6 +3439,9 @@ __all__ = [
     "PTBR_REFUTATION_LABELS",
     "PTBR_REPORT_HEADERS",
     "PTBR_VERDICT_STATUS_LABELS",
+    "RULE_INVERSION_COLLAPSE_REASON",
+    "RULE_INVERSION_MISSING_PROBES_REASON",
+    "RULE_INVERSION_REFUTATION_REASONS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvaluationHarness",
@@ -3233,6 +3481,8 @@ __all__ = [
     "ReplicationAttestation",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
+    "RuleInversionAuditResult",
+    "RuleInversionProbeSpec",
     "SplitTaskDescriptor",
     "TransferMetric",
     "assert_inference_isolated_from_parity_evaluator",
@@ -3240,6 +3490,7 @@ __all__ = [
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "evaluate_jagged_frontier",
+    "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
     "format_human_parity_report_ptbr",
     "reject_pretraining_only_eval_bypass",

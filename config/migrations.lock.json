@@ -61,7 +61,8 @@
       "append_only_roles": [],
       "migrations": {
         "20261201000001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
-        "20261201000002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a"
+        "20261201000002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a",
+        "20261219000003_tenant_mmr_state.sql": "09e8a8609e117fbba705b34e47ea0235406617ccd3a208ecf80c005eb37820f1"
       }
     },
     "cloud-billing": {

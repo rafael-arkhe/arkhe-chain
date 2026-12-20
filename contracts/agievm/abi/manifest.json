@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "74667498883f7704e88fddba5256d487a102069d4739b892e3ab246d44e68b5e",
+      "abi_sha256": "2146aa33fe56fbe1f83e8816c06e507bbf729e9e4dba78f59baa205d6c8b6f0d",
       "file": "ActionGate.json",
-      "file_sha256": "6981c48fbf69fdb6b10753a2adfa62b82f41c42cb55a093bdeb7d5f2d2c733a2"
+      "file_sha256": "17adc3174839b880532651608abbcab34ac0164c8227ebb7cb1d8768331f8d7f"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "d0f9348a32742286c0a3c4db7078ec6049a3f39e2ba30781cc6f7f66e6589d21",
+      "abi_sha256": "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
       "file": "SafetyPlane.json",
-      "file_sha256": "bdf245588c0d8de8686e1b123353b877f9daa7e884c7caa3cb11617b14a47c2b"
+      "file_sha256": "f5cbb507966cd10e3ebef85acb415e2b44e66839d9328b56fddc53438310b2f4"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -96,9 +96,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
+      "abi_sha256": "63d48cbaf6ac63efc71627961a69a140f93fe1f58444a3a56aa81d2afeda4bd4",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751"
+      "file_sha256": "7c5443223a7d448358c397f9a08823b637f1b92416bf34279aa72a8e12e8bfa5"
     }
   },
   "evm_version": "cancun",
@@ -140,6 +140,7 @@
       "REJECTED_POLICY_REVOKED",
       "REJECTED_POLICY_MODEL_MISMATCH",
       "REJECTED_POLICY_SCOPE_MISMATCH",
+      "REJECTED_STALE_POLICY_EPOCH",
       "REJECTED_GAS_LIMIT_EXCEEDED",
       "REJECTED_HTN_STEP_OUT_OF_ORDER",
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
@@ -185,6 +186,7 @@
       "REJECTED_INVALID_TEE_ATTESTATION",
       "REJECTED_INVALID_ZK_PROOF",
       "REJECTED_INVALID_PROOF",
+      "REJECTED_WORKLOAD_ID_MISMATCH",
       "REJECTED_MISSING_IDENTITY_PROOF",
       "REJECTED_INVALID_IDENTITY_PROOF",
       "REJECTED_IDENTITY_NULLIFIER_REPLAY",
@@ -216,11 +218,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "219563022d41491c85fb269241b248767c6e8d4424c58ccf8cf0a572e89f78f2",
+    "seams_sha256": "f2d3686de9ef04950627cb79d64e506fe6ad2d003b180d10cd3c7921c0595c9b",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "a6a2e39c7803499857c80c8f6483dbd1033e87f7d88785fb69ac9941bf96c33e"
+        "sha256": "02ce9c2a8545c7290f911e9173e789a35c0c0bc3d3d8ad89a053adafbfab6fc0"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -228,11 +230,11 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "a870afa66c7c122959497c88ec707af7b7952dbd73120199e569d7a032553415"
+        "sha256": "59d8aefe0be1226fb8cf978149b788d173415e71c1452feda288242fba890f77"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "905fb0f01653ca40239b63a02a9dc71d66eeae76580492cf646a86d0bcedf4ef"
+        "sha256": "daa0f3cc2d121c01bc41662cd6cc80ac27ddb57902bdebdb4e84000a91e94a2a"
       }
     }
   },

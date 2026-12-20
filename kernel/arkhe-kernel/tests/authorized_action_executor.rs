@@ -989,11 +989,12 @@ use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
-    DualLatencyEnvelope, Ed25519AuthorizationStore, EnvelopeBreachKind, ExecutionDecision,
-    HybridNonceWalConfig, InitialKillSwitchMode, LatencyTelemetrySample, LoopbackMcuTransport,
-    McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
-    SafetyPlaneClient, SafetyRejection, WatchdogStage, DEFAULT_MAX_CONTROL_LOOP_NS,
-    DEFAULT_MAX_PERCEPTION_AGE_NS, DEFAULT_MIN_PERCEPTION_WINDOW_NS, REJECTED_AUTHORITY_VIOLATION,
+    DualLatencyEnvelope, Ed25519AuthorizationStore, EffectReversibility, EnvelopeBreachKind,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, IrreversibleRecoveryOutcome,
+    LatencyTelemetrySample, LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand,
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
+    DEFAULT_MAX_CONTROL_LOOP_NS, DEFAULT_MAX_PERCEPTION_AGE_NS, DEFAULT_MIN_PERCEPTION_WINDOW_NS,
+    REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -1423,6 +1424,174 @@ fn aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure() {
 
 #[cfg(feature = "test-utils")]
 #[test]
+fn irreversible_actuator_command_rejects_memory_rollback_and_routes_safe_stop() {
+    let db_path = temp_db_path("aae3-irreversible-safe-stop");
+    let key = signing_key(0x79);
+    let state_hash = digest(34);
+    let nonce = digest(35);
+    let proposal = make_proposal(nonce, 25.0);
+    assert_eq!(
+        proposal.effect_reversibility(),
+        EffectReversibility::Irreversible,
+        "todo comando físico de atuador deve ser classificado como EffectReversibility::Irreversible"
+    );
+
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    {
+        let executor = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            default_mcu_client(),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            FailingDispatcher::new(),
+        )
+        .unwrap();
+        executor
+            .disengage_kill_switch(
+                &operator(),
+                "habilitando teste de reversibilidade irreversível",
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Execução grava barreira pré-execução (Prepare/Uncertain) com EffectReversibility::Irreversible
+        //    e falha no despacho físico, preservando UNCERTAIN.
+        let failed = executor.execute(&proposal, &token, state_hash, 2_000);
+        assert_eq!(
+            failed.blocked_code(),
+            Some(BlockedCode::BlockedDispatchFailed)
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+
+        let uncertain = executor.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, nonce);
+        assert_eq!(
+            uncertain[0].reversibility,
+            EffectReversibility::Irreversible,
+            "registro UNCERTAIN de atuador deve persistir EffectReversibility::Irreversible"
+        );
+
+        // 2. Tentativa de rollback em memória após Prepare/Uncertain deve ser rejeitada fail-closed
+        //    e roteada obrigatoriamente para IrreversibleRecoveryOutcome::SafeStopRequired.
+        let rollback_outcome = executor
+            .attempt_in_memory_rollback(nonce, "tentativa indevida de rollback em memória")
+            .expect("tentativa de rollback deve retornar rota explícita SafeStopRequired");
+        match rollback_outcome {
+            IrreversibleRecoveryOutcome::SafeStopRequired {
+                nonce: out_nonce,
+                proposal_hash,
+                reversibility,
+                reason,
+            } => {
+                assert_eq!(out_nonce, nonce);
+                assert_eq!(proposal_hash, proposal.proposal_hash);
+                assert_eq!(reversibility, EffectReversibility::Irreversible);
+                assert!(
+                    reason.contains("parada segura física obrigatória"),
+                    "motivo inesperado: {reason}"
+                );
+            }
+            other => panic!("esperado SafeStopRequired, obtido: {other:?}"),
+        }
+
+        // 3. O registro UNCERTAIN e o bloqueio de replay permanecem intactos após a rejeição do rollback.
+        let still_uncertain = executor.list_uncertain().unwrap();
+        assert_eq!(still_uncertain.len(), 1);
+        assert_eq!(still_uncertain[0].nonce, nonce);
+
+        let replay_after_rollback_attempt = executor.execute(&proposal, &token, state_hash, 2_100);
+        assert_eq!(
+            replay_after_rollback_attempt.blocked_code(),
+            Some(BlockedCode::BlockedReplayNonce),
+            "rollback rejeitado nunca pode liberar o nonce para replay"
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+
+        // 4. Reconciliação explícita de parada segura física engaja kill switch e persiste ReconciledSafeStop.
+        let reconciled = executor
+            .reconcile_physical_safe_stop(
+                nonce,
+                &operator(),
+                "parada segura física confirmada após falha de despacho",
+                2_500,
+            )
+            .expect("reconciliação explícita de parada segura deve ter sucesso");
+        assert_eq!(
+            reconciled,
+            IrreversibleRecoveryOutcome::ReconciledPhysicalStop {
+                nonce,
+                proposal_hash: proposal.proposal_hash,
+                reversibility: EffectReversibility::Irreversible,
+                reconciled_by: operator().as_str().to_owned(),
+                reconciled_at_ns: 2_500,
+                reason: "parada segura física confirmada após falha de despacho".to_owned(),
+            }
+        );
+
+        let ks = executor.global_kill_switch_state().unwrap();
+        assert!(
+            ks.engaged,
+            "reconciliação de parada segura deve engajar o kill switch global"
+        );
+        assert!(
+            executor.list_uncertain().unwrap().is_empty(),
+            "ação reconciliada em parada segura não deve permanecer pendente em list_uncertain"
+        );
+
+        // Nova proposta com outro nonce é bloqueada no Gate 0 pelo kill switch engajado.
+        let next_proposal = make_proposal(digest(36), 10.0);
+        let next_token = sign_authorization_token(
+            &key,
+            next_proposal.proposal_hash,
+            state_hash,
+            next_proposal.nonce,
+            next_proposal.context_id,
+            100_000,
+        );
+        let blocked_by_ks = executor.execute(&next_proposal, &next_token, state_hash, 2_600);
+        assert_eq!(
+            blocked_by_ks.blocked_code(),
+            Some(BlockedCode::BlockedKillSwitch)
+        );
+        executor.shutdown().unwrap();
+    }
+
+    // 5. Após reinício e reabertura explícita do kill switch, o nonce reconciliado continua
+    //    permanentemente bloqueado contra replay e não reaparece como UNCERTAIN.
+    let restarted = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    assert!(restarted.list_uncertain().unwrap().is_empty());
+    restarted
+        .disengage_kill_switch(&operator(), "retomada pós-parada segura auditada", 3_000)
+        .unwrap();
+
+    let replay_after_reconcile = restarted.execute(&proposal, &token, state_hash, 3_100);
+    assert_eq!(
+        replay_after_reconcile.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce),
+        "nonce reconciliado em parada segura deve permanecer bloqueado contra replay após reinício"
+    );
+    assert_eq!(restarted.dispatcher().count(), 0);
+
+    drop(restarted);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
 fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3() {
     let db_path = temp_db_path("aae4");
     let key = signing_key(0x88);
@@ -1813,6 +1982,156 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
 
     executor.shutdown().unwrap();
     drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn gate0_rejects_action_after_rollback_manager_engages_kill_switch() {
+    use arkhe_kernel::authorized_action_executor::crc32c;
+    use arkhe_kernel::kill_switch_shm::{
+        KillSwitchShm, KS_SHM_DISENGAGED as KS_DISENGAGED, KS_SHM_ENGAGED as KS_ENGAGED,
+        KS_SHM_PAGE_BYTES,
+    };
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::process::Command;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "arkhe-aae-rollback-shm-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let shm_path = kill_switch_shm_path_for_db(&db_path);
+    let key = SigningKey::from_bytes(&[0x55; 32]);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
+    let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+    let executor =
+        AuthorizedActionExecutor::open_halted(&db_path, mcu, store, RecordingDispatcher::new())
+            .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
+
+    let op = AuthenticatedOperator::from_verified_boundary("operator:gate0-test").unwrap();
+    executor
+        .disengage_kill_switch(&op, "liberando gate0 para teste cross-process", 1_000)
+        .expect("disengage inicial deve ter sucesso");
+
+    // Invoca RollbackManager real em Python provocando split-brain (HALTED_SPLIT_BRAIN)
+    // sobre o mesmo banco SQLite + página SHM de 64 bytes.
+    let runtime_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../cognition/arkhe-runtime")
+        .canonicalize()
+        .expect("diretório cognition/arkhe-runtime deve existir");
+    let py_script = r#"
+import sys
+from pathlib import Path
+from arkhe_runtime.metacognition.rollback import KillSwitchEngagedError, RollbackManager
+
+db_path = Path(sys.argv[1])
+live = {"layer1": {"x": 1.0}}
+fail_restore = False
+
+def restore_l1(state):
+    if fail_restore:
+        raise RuntimeError("split-brain simulado")
+    live["layer1"] = dict(state)
+
+manager = RollbackManager(
+    db_path=db_path,
+    restore_hooks={"layer1": restore_l1},
+    capture_hooks={"layer1": lambda: dict(live["layer1"])},
+)
+manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+live["layer1"]["x"] = float("nan")
+fail_restore = True
+try:
+    manager.rollback("cp_clean")
+    raise SystemExit("esperava KillSwitchEngagedError")
+except KillSwitchEngagedError:
+    pass
+"#;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .arg(&db_path)
+        .env("PYTHONPATH", &runtime_dir)
+        .env("ARKHE_KILL_SWITCH_SHM_PATH", &shm_path)
+        .output()
+        .expect("execução de python3 com RollbackManager deve iniciar");
+    assert!(
+        output.status.success(),
+        "script Python RollbackManager falhou: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Gate 0 deve bloquear imediatamente com BlockedKillSwitch sem consultar SQLite.
+    let state_hash = Digest32::blake3(b"GATE0-STATE\0", &[1]);
+    let nonce = Digest32::blake3(b"GATE0-NONCE\0", &[1]);
+    let proposal = ActionProposal {
+        actuator_id: "left_hip_pitch".into(),
+        joint_index: 23,
+        proposal_hash: Digest32::blake3(b"GATE0-PROP\0", &[1]),
+        nonce,
+        context_id: Digest32::blake3(b"GATE0-CTX\0", &[1]),
+        requested_torque_nm: 10.0,
+        requested_velocity_radps: 1.0,
+        requested_position_rad: 0.2,
+        payload: vec![1, 2, 3],
+    };
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        10_000,
+    );
+    let decision = executor.execute(&proposal, &token, state_hash, 2_000);
+    assert_eq!(
+        decision.blocked_code(),
+        Some(BlockedCode::BlockedKillSwitch),
+        "Gate 0 deve rejeitar ação após RollbackManager acionar kill switch no SHM: {decision:?}"
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // Leitura via global_kill_switch_state() não pode sobrescrever SHM quando sqlite_epoch < shm_epoch.
+    let shm_handle = KillSwitchShm::open_existing(&shm_path).unwrap();
+    shm_handle
+        .write_state_monotonic(KS_ENGAGED, 50, 2_200)
+        .expect("avanço monotônico do SHM para epoch 50 deve ter sucesso");
+    let _ = executor.global_kill_switch_state().unwrap();
+    assert_eq!(
+        shm_handle.read_state().unwrap(),
+        (KS_ENGAGED, 50),
+        "global_kill_switch_state() não deve sobrescrever epoch mais novo no SHM"
+    );
+
+    // Defesa em profundidade: se o arquivo SHM regredir para um epoch antigo (ex. epoch 1 DISENGAGED),
+    // o Gate 0 deve falhar fechado ao comparar com o maior epoch observado em memória.
+    {
+        let mut regressed_page = [0u8; KS_SHM_PAGE_BYTES];
+        regressed_page[0..8].copy_from_slice(b"ARKHKS01");
+        regressed_page[8..12].copy_from_slice(&1u32.to_le_bytes());
+        regressed_page[12] = KS_DISENGAGED;
+        regressed_page[16..24].copy_from_slice(&1u64.to_le_bytes());
+        regressed_page[24..32].copy_from_slice(&2_500i64.to_le_bytes());
+        let checksum = crc32c(&regressed_page[0..60]);
+        regressed_page[60..64].copy_from_slice(&checksum.to_le_bytes());
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&shm_path)
+            .unwrap();
+        file.write_all(&regressed_page).unwrap();
+        file.sync_data().unwrap();
+    }
+    let regressed_decision = executor.execute(&proposal, &token, state_hash, 3_000);
+    assert_eq!(
+        regressed_decision.blocked_code(),
+        Some(BlockedCode::BlockedDependencyUnavailable),
+        "Gate 0 deve falhar fechado quando o epoch do SHM regredir abaixo do máximo observado: {regressed_decision:?}"
+    );
+    assert_eq!(executor.dispatcher().count(), 0);
+
     cleanup_db(&db_path);
 }
 

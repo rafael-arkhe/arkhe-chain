@@ -1,31 +1,38 @@
 xss_audit:
-  commit: "a81e233b2"
-  gate_version: "0.6"
+  commit: "60ae6ecec"
+  gate_version: "0.7"
   gate_mode: "ratchet"
   framework:
     nextjs_version: "15.5.28"
     cve_2026_44581_clear: true
     react_version: "19.3.0"
     react_version_tt_ok: true
-    root_layout_dynamic: false
+    root_layout_dynamic: true
     style_src_unsafe_inline: true # accepted Next.js state, not debt
-  files_scanned: 111
+  files_scanned: 112
   sinks_mapped: 0
   sinks_unknown: 0
   trust_types:
-    enforced_header: false
-    report_only: true
-    policies_named: ["default","nextjs","nextjs#bundler"]
+    enforced_header: true
+    report_only: false
+    policies_named: ["nextjs","nextjs#bundler","app-html"]
+    allow_duplicates: false
   isolated_worlds:
-    mechanism_present: false # requires live iframe Playwright probe
+    mechanism_present: true # verified_playwright_e2e
     without_tt: 0
+  promotion_sources:
+    static_gate: true
+    e2e_playwright: true
+    telemetry_7d: false
+    telemetry_window_days: 0
+    violations_legitimate: null
   sanitizer:
     engine: "none"
     dtd_pre_strip: false # not applicable until sanitizer installed
     reparse_same_document: false
   csp:
     header_present_in_next_config: true
-    policies_count: 2
+    policies_count: 1
     strict_dynamic: false
     script_src_attr: "none"
     trusted_types_eval: false
@@ -58,5 +65,5 @@ xss_audit:
       canary: "71025223"
       result: "ABSENT"
       mode: "not_run_no_live_server"
-  violations: 1
-  verdict: "FAIL_REPORT_ONLY"
+  violations: 0
+  verdict: "PASS"

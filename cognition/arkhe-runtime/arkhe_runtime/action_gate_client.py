@@ -69,9 +69,9 @@ TERMINAL_STATE_G_FAIL = "G_FAIL"
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
-    "string,bytes32,bytes,bytes32[],bytes,"
-    "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes),"
-    "bytes32,bytes32,uint256,bytes32)"
+    "string,bytes32,bytes32,bytes,bytes32[],bytes,"
+    "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes32,bytes),"
+    "bytes32,bytes32,uint256,bytes32,uint64)"
 )
 _BITLLM_INFERENCE_RECEIPT_TYPE = (
     "(bytes32,bytes,bytes32,uint64,uint64,uint64,address,address,bytes,bytes)"
@@ -83,17 +83,19 @@ _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR = keccak256(
     f"computeRequestV2MessageHash({_ACTION_REQUEST_V2_TYPE})".encode("ascii")
 )[:4]
 _EXECUTE_ACTION_SELECTOR = keccak256(
-    b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
+    b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64)"
 )[:4]
 _EXECUTE_ACTION_WITH_BITLLM_RECEIPT_SELECTOR = keccak256(
-    f"executeActionWithBitLlmReceipt(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,{_BITLLM_INFERENCE_RECEIPT_TYPE})".encode(
+    f"executeActionWithBitLlmReceipt(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint64,{_BITLLM_INFERENCE_RECEIPT_TYPE})".encode(
         "ascii"
     )
 )[:4]
 BITLLM_RECEIPT_ANCHORED_TOPIC0 = keccak256_hex(
     b"BitLlmReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)"
 )
-_COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(b"computeMessageHash(bytes32,bytes32,uint256,bytes)")[:4]
+_COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(
+    b"computeMessageHash(bytes32,bytes32,uint256,bytes,uint64)"
+)[:4]
 _RECEIPT_ANCHOR_SELECTOR = keccak256(b"receiptAnchor()")[:4]
 _ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
 
@@ -311,9 +313,9 @@ def _resolve_parent_receipt_hash(
 
 
 def _encode_empty_dual_factor_proof() -> bytes:
-    # DualFactorProof: uint256[2] a, uint256[2][2] b, uint256[2] c, uint256[2] publicInputs, bytes teeAttestation
-    # Cabeçalho de 11 palavras (352 bytes): 10 palavras zeradas + offset 352 + bytes vazios (32 bytes).
-    return (b"\x00" * (32 * 10)) + _encode_uint256(32 * 11) + _encode_dynamic_bytes(b"")
+    # DualFactorProof: uint256[2] a, uint256[2][2] b, uint256[2] c, uint256[2] publicInputs, bytes32 workloadId, bytes teeAttestation
+    # Cabeçalho de 12 palavras (384 bytes): 11 palavras zeradas + offset 384 + bytes vazios (32 bytes).
+    return (b"\x00" * (32 * 11)) + _encode_uint256(32 * 12) + _encode_dynamic_bytes(b"")
 
 
 def _encode_action_request_v2_struct(
@@ -331,6 +333,7 @@ def _encode_action_request_v2_struct(
     action_type: int = 0,
     dapp_name: str = "",
     proof_scheme_id: str = ZERO_BYTES32_HEX,
+    workload_id: str = ZERO_BYTES32_HEX,
     proof_envelope: bytes = b"",
     proof_public_inputs: tuple[str, ...] = (),
     tee_attestation: bytes = b"",
@@ -338,8 +341,9 @@ def _encode_action_request_v2_struct(
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
+    policy_epoch: int = 0,
 ) -> bytes:
-    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 21 campos)."""
+    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 23 campos)."""
     prompt_enc = _encode_dynamic_bytes(prompt)
     sig_enc = _encode_dynamic_bytes(signature)
     pubkey_enc = _encode_dynamic_bytes(pubkey)
@@ -351,7 +355,7 @@ def _encode_action_request_v2_struct(
     tee_enc = _encode_dynamic_bytes(tee_attestation)
     dual_factor_enc = _encode_empty_dual_factor_proof()
 
-    head_size = 32 * 21
+    head_size = 32 * 23
     prompt_offset = head_size
     sig_offset = prompt_offset + len(prompt_enc)
     pubkey_offset = sig_offset + len(sig_enc)
@@ -375,6 +379,7 @@ def _encode_action_request_v2_struct(
         + _encode_uint256(action_type)
         + _encode_uint256(dapp_offset)
         + _encode_bytes32(proof_scheme_id)
+        + _encode_bytes32(workload_id)
         + _encode_uint256(proof_env_offset)
         + _encode_uint256(proof_inputs_offset)
         + _encode_uint256(tee_offset)
@@ -383,6 +388,7 @@ def _encode_action_request_v2_struct(
         + _encode_bytes32(plan_id)
         + _encode_uint256(step_index)
         + _encode_bytes32(parent_receipt_hash)
+        + _encode_uint256(policy_epoch)
     )
     tail = (
         prompt_enc
@@ -410,6 +416,7 @@ def encode_compute_request_v2_message_hash_calldata(
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
+    policy_epoch: int = 0,
 ) -> str:
     """Codifica calldata para `ActionGate.computeRequestV2MessageHash(ActionRequestV2)`."""
     encoded = _encode_action_request_v2_struct(
@@ -425,6 +432,7 @@ def encode_compute_request_v2_message_hash_calldata(
         plan_id=plan_id,
         step_index=step_index,
         parent_receipt_hash=parent_receipt_hash,
+        policy_epoch=policy_epoch,
     )
     return "0x" + (_COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR + encoded).hex()
 
@@ -443,6 +451,7 @@ def encode_execute_request_v2_calldata(
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
+    policy_epoch: int = 0,
 ) -> str:
     """Codifica calldata para `ActionGate.executeRequestV2(ActionRequestV2)`."""
     encoded = _encode_action_request_v2_struct(
@@ -458,6 +467,7 @@ def encode_execute_request_v2_calldata(
         plan_id=plan_id,
         step_index=step_index,
         parent_receipt_hash=parent_receipt_hash,
+        policy_epoch=policy_epoch,
     )
     return "0x" + (_EXECUTE_REQUEST_V2_SELECTOR + encoded).hex()
 
@@ -467,12 +477,14 @@ def encode_compute_message_hash_calldata(
     model_id: str,
     nonce: int,
     prompt: bytes,
+    policy_epoch: int = 0,
 ) -> str:
     head = (
         _encode_bytes32(proposal_hash)
         + _encode_bytes32(model_id)
         + _encode_uint256(nonce)
-        + _encode_uint256(32 * 4)
+        + _encode_uint256(32 * 5)
+        + _encode_uint256(policy_epoch)
     )
     tail = _encode_dynamic_bytes(prompt)
     return "0x" + (_COMPUTE_MESSAGE_HASH_SELECTOR + head + tail).hex()
@@ -486,12 +498,13 @@ def encode_execute_action_calldata(
     signature: bytes,
     pubkey: bytes,
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
+    policy_epoch: int = 0,
 ) -> str:
     prompt_enc = _encode_dynamic_bytes(prompt)
     sig_enc = _encode_dynamic_bytes(signature)
     pubkey_enc = _encode_dynamic_bytes(pubkey)
 
-    head_size = 32 * 7
+    head_size = 32 * 8
     prompt_offset = head_size
     sig_offset = prompt_offset + len(prompt_enc)
     pubkey_offset = sig_offset + len(sig_enc)
@@ -504,6 +517,7 @@ def encode_execute_action_calldata(
         + _encode_uint256(sig_offset)
         + _encode_uint256(pubkey_offset)
         + _encode_bytes32(signature_scheme)
+        + _encode_uint256(policy_epoch)
     )
     return "0x" + (_EXECUTE_ACTION_SELECTOR + head + prompt_enc + sig_enc + pubkey_enc).hex()
 
@@ -552,6 +566,7 @@ def encode_execute_action_with_bitllm_receipt_calldata(
     pubkey: bytes,
     bitllm_receipt: BitLlmInferenceReceiptPayload,
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
+    policy_epoch: int = 0,
 ) -> str:
     """Codifica calldata ABI para `ActionGate.executeActionWithBitLlmReceipt(...)` (camada G4)."""
     prompt_enc = _encode_dynamic_bytes(prompt)
@@ -559,7 +574,7 @@ def encode_execute_action_with_bitllm_receipt_calldata(
     pubkey_enc = _encode_dynamic_bytes(pubkey)
     receipt_enc = _encode_bitllm_inference_receipt_struct(bitllm_receipt)
 
-    head_size = 32 * 8
+    head_size = 32 * 9
     prompt_offset = head_size
     sig_offset = prompt_offset + len(prompt_enc)
     pubkey_offset = sig_offset + len(sig_enc)
@@ -573,6 +588,7 @@ def encode_execute_action_with_bitllm_receipt_calldata(
         + _encode_uint256(sig_offset)
         + _encode_uint256(pubkey_offset)
         + _encode_bytes32(signature_scheme)
+        + _encode_uint256(policy_epoch)
         + _encode_uint256(receipt_offset)
     )
     tail = prompt_enc + sig_enc + pubkey_enc + receipt_enc
