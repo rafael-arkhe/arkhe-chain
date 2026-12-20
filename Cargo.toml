@@ -196,7 +196,7 @@ arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
 arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "87a797ab8e59ee154ad3166c1c81bb6ead721e76", features = ["serde"] }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "bf934663c24a79a98a0cbae56f98b40165807dde", features = ["slh-dsa", "sign"] }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["slh-dsa", "sign"] }
 arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "949bb637baf63a2fc12280e78b7ef317a9c591e9" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
