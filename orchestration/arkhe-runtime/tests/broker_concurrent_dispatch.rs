@@ -314,6 +314,7 @@ async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::
         allow_static_dev_token: false,
         delegation_key: Some(TEST_AP2_DELEGATION_KEY.to_vec()),
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     });
     let app = ap2_role_service_router(verifier, auth_config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

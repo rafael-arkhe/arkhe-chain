@@ -920,6 +920,90 @@ test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async
   }
 });
 
+test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
+  evaluationTables();
+  const {
+    REGIME_STATUS,
+    FORECAST_ADMISSIBILITY,
+    AUTHORITY_STATES,
+    REGIME_STATUS_LABELS_PTBR,
+    EVALUATION_FAILURE_LABELS_PTBR,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+
+  const englishLeakRe=/\b(HOLD|BLOCKED_REGIME_SHIFT|BLOCKED_INSUFFICIENT_DATA|REGIME_SHIFT_DETECTED|RECALIBRATION_REQUIRED|INSUFFICIENT_DATA|baseline-evaluation-failed|independent-evaluation-failed|replay-failed|failed|blocked|shift|insufficient|incumbent|candidate)\b/i;
+
+  // Inserir registros simulando falhas e progresso legados em inglês para validar tradução na borda da UI
+  const failedStudyId=randomUUID();
+  const replayFailedStudyId=randomUUID();
+  const failedCycleId=randomUUID();
+  db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(
+    failedStudyId,
+    JSON.stringify({id:failedStudyId,name:'Estudo falha baseline',state:'failed',failure:'baseline-evaluation-failed',progress:'',revision:0,evaluator:'legacy'}),
+  );
+  db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(
+    replayFailedStudyId,
+    JSON.stringify({id:replayFailedStudyId,name:'Estudo falha replay',state:'replay-failed',progress:'',revision:0,evaluator:'legacy'}),
+  );
+  db().prepare('INSERT INTO evaluation_cycles(id,study_id,value) VALUES(?,?,?)').run(
+    failedCycleId,
+    failedStudyId,
+    JSON.stringify({id:failedCycleId,studyId:failedStudyId,state:'failed',failure:'independent-evaluation-failed',progress:'incumbent 1/2'}),
+  );
+
+  const overview=evaluationOverview({role:'owner'});
+  assert.deepEqual(overview.regimeStatusLabels,REGIME_STATUS_LABELS_PTBR);
+  assert.deepEqual(overview.evaluationFailureLabels,EVALUATION_FAILURE_LABELS_PTBR);
+
+  // Estados OOD obrigatórios (HOLD, BLOCKED_REGIME_SHIFT, BLOCKED_INSUFFICIENT_DATA) e demais códigos devem estar em pt-BR
+  const requiredOodKeys=[
+    AUTHORITY_STATES.HOLD,
+    FORECAST_ADMISSIBILITY.BLOCKED_REGIME_SHIFT,
+    FORECAST_ADMISSIBILITY.BLOCKED_INSUFFICIENT_DATA,
+    ...Object.values(REGIME_STATUS),
+    ...Object.values(FORECAST_ADMISSIBILITY),
+    ...Object.values(AUTHORITY_STATES),
+  ];
+  for(const key of requiredOodKeys) {
+    const label=overview.regimeStatusLabels[key];
+    assert.equal(typeof label,'string',`Rótulo pt-BR ausente para estado OOD ${key}`);
+    assert.ok(label.trim().length>0,`Rótulo pt-BR vazio para estado OOD ${key}`);
+    assert.doesNotMatch(label,englishLeakRe,`Rótulo de estado OOD em inglês para ${key}: ${label}`);
+  }
+
+  // Falhas de ciclo e motivos de bloqueio OOD devem estar em pt-BR
+  const requiredFailureKeys=[
+    'baseline-evaluation-failed',
+    'independent-evaluation-failed',
+    'replay-failed',
+    'insufficient_eligible_observations',
+    'recalibration_required',
+    'regime_shift_detected',
+    'silent_extrapolation_blocked',
+  ];
+  for(const key of requiredFailureKeys) {
+    const label=overview.evaluationFailureLabels[key];
+    assert.equal(typeof label,'string',`Rótulo pt-BR ausente para falha/motivo ${key}`);
+    assert.ok(label.trim().length>0,`Rótulo pt-BR vazio para falha/motivo ${key}`);
+    assert.doesNotMatch(label,englishLeakRe,`Motivo/falha em inglês para ${key}: ${label}`);
+  }
+
+  // Estudos e ciclos retornados por evaluationOverview não devem vazar strings de falha ou progresso em inglês
+  const failedStudy=overview.studies.find(s=>s.id===failedStudyId);
+  assert.equal(failedStudy.failure,EVALUATION_FAILURE_LABELS_PTBR['baseline-evaluation-failed']);
+  assert.doesNotMatch(failedStudy.failure,englishLeakRe);
+
+  const replayFailedStudy=overview.studies.find(s=>s.id===replayFailedStudyId);
+  assert.equal(replayFailedStudy.failure,EVALUATION_FAILURE_LABELS_PTBR['replay-failed']);
+  assert.doesNotMatch(replayFailedStudy.failure,englishLeakRe);
+
+  const failedCycle=overview.cycles.find(c=>c.id===failedCycleId);
+  assert.equal(failedCycle.failure,EVALUATION_FAILURE_LABELS_PTBR['independent-evaluation-failed']);
+  assert.doesNotMatch(failedCycle.failure,englishLeakRe);
+  assert.equal(failedCycle.progress,'versão ativa 1/2');
+  assert.doesNotMatch(failedCycle.progress,englishLeakRe);
+});
+
 test('test_worker_enforces_deterministic_episode_budget',async()=>{
   const {spawn}=await import('node:child_process');
   const {EpisodeResourceBudget,normalizeEpisodeBudget}=await import('../lib/evaluation-core.mjs');

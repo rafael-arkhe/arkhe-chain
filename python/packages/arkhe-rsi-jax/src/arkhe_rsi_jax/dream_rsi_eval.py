@@ -40,7 +40,13 @@ import jax.numpy as jnp
 import numpy as np
 from jax import jit, random, value_and_grad, vmap
 
-from arkhe_rsi_jax import agi_params, arkhe_chain_handoff, rsi_evidence, rsi_numeric_guards
+from arkhe_rsi_jax import (
+    agi_params,
+    arkhe_chain_handoff,
+    rsi_core,
+    rsi_evidence,
+    rsi_numeric_guards,
+)
 
 SCRIPT_VERSION = "Dream-RSI-v1.0"
 DEFAULT_DIM = 16
@@ -855,6 +861,8 @@ def run_dream_rsi_evaluation(
     seed_count: int = 1,
     acal_provenance: str = DEFAULT_ACAL_PROVENANCE,
     acal_tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+    prereg_protocol: rsi_core.RsiPreregProtocol | None = None,
+    protocol_now_unix: int | None = None,
     calibration_evaluator: (
         Callable[
             [
@@ -886,8 +894,30 @@ def run_dream_rsi_evaluation(
     if not math.isfinite(dream_lr) or dream_lr <= 0.0:
         raise ValueError(f"dream_lr deve ser finito e positivo, recebido: {dream_lr!r}")
 
+    locked_protocol = (
+        rsi_core.validate_prereg_protocol(prereg_protocol, now_unix=protocol_now_unix)
+        if prereg_protocol is not None
+        else rsi_core.RsiPreregProtocol.create(
+            steps=int(dream_steps),
+            lr=float(dream_lr),
+            max_weight_norm=float(DEFAULT_MAX_WEIGHT_NORM),
+            max_spectral_norm=float(DEFAULT_MAX_SPECTRAL_NORM),
+            max_ece_regression_bps=int(max_ece_regression_bps),
+            protocol_id="arkhe.dream_rsi.prereg.v1",
+            now_unix=protocol_now_unix,
+        )
+    )
+    dream_steps = locked_protocol.steps
+    dream_lr = locked_protocol.lr
+    if locked_protocol.max_ece_regression_bps is not None:
+        max_ece_regression_bps = locked_protocol.max_ece_regression_bps
+
     explicit_aux_rand = _validate_aux_rand(aux_rand)
-    guard_cfg = rsi_numeric_guards.NumericGuardConfig()
+    guard_cfg = rsi_numeric_guards.NumericGuardConfig(
+        max_weight_norm=locked_protocol.max_weight_norm,
+        max_spectral_norm=locked_protocol.max_spectral_norm,
+        max_1d_rms=locked_protocol.max_1d_rms,
+    )
 
     root_key = random.PRNGKey(int(seed))
     k_init, k_data, k_diag, k_nostr = random.split(root_key, 4)
@@ -1207,6 +1237,7 @@ def run_dream_rsi_evaluation(
     acal_calibration_dict = consolidated_acal.to_dict()
     report = {
         "script_version": SCRIPT_VERSION,
+        "prereg_protocol_digest": locked_protocol.protocol_digest,
         "seed": int(seed),
         "dim": int(dim),
         "out_dim": int(out_dim),

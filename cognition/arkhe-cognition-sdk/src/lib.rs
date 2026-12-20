@@ -3,7 +3,18 @@
 //! A host must authenticate evidence before supplying a snapshot.
 #![forbid(unsafe_code)]
 
+pub mod genomic_eval;
 pub mod invariant;
+pub mod model_provider;
+pub use arkhe_core::evidence::EvidenceEnvelope;
+pub use arkhe_core::{CanonicalEncode, Digest32};
+pub use genomic_eval::{
+    count_tandem_repeats, cpg_oe_bps, evaluate_genomic_candidate, format_bps_decimal,
+    kmer_overlap_bps, AdjudicatorVote, GenomicEvalPolicy, GenomicEvalReason, GenomicEvalReport,
+    GenomicEvalRequest, GenomicEvalVerdict, GenomicMetrics, GENOMIC_CANDIDATE_DOMAIN,
+    GENOMIC_EVAL_BENCHMARK_STATUS, GENOMIC_EVAL_HOLDS_KEYS, GENOMIC_EVAL_RELEASES_EFFECT,
+    GENOMIC_EVAL_SPEC_STATUS, GENOMIC_EVAL_WRITES_EVIDENCE,
+};
 pub use invariant::{
     AgiCausalInterventionInput, AgiCausalTrajectoryStepInput, AgiCoupledAlignmentStepInput,
     AgiInvariantVerifier, AgiMetaGeneralizationInput, AgiMetaRegretStepInput,
@@ -12,8 +23,12 @@ pub use invariant::{
     InvariantError, COMPILED_AGI_ABI_VERSION, COMPILED_AGI_PARAMS_DIGEST,
     COMPILED_AGI_PARAMS_DIGEST_HEX,
 };
-pub use arkhe_core::evidence::EvidenceEnvelope;
-pub use arkhe_core::{CanonicalEncode, Digest32};
+pub use model_provider::{
+    ComparableProposal, ConsensusPolicy, ConsensusReviewRouter, FinishReason, ModelFuture,
+    ModelProposal, ModelProvider, ModelProviderError, ModelRequest, WeightPin,
+    CONSENSUS_ROUTER_HOLDS_KEYS, CONSENSUS_ROUTER_RELEASES_EFFECT,
+    CONSENSUS_ROUTER_WRITES_EVIDENCE,
+};
 pub mod output_proof {
     pub use arkhe_core::output_proof::*;
 }

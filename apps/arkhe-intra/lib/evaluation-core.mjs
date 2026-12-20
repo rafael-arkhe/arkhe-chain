@@ -80,6 +80,39 @@ export const FORECAST_ADMISSIBILITY = Object.freeze({
   BLOCKED_INSUFFICIENT_DATA: 'BLOCKED_INSUFFICIENT_DATA',
   BLOCKED_REGIME_SHIFT: 'BLOCKED_REGIME_SHIFT',
 });
+export const REGIME_STATUS_LABELS_PTBR = Object.freeze({
+  [REGIME_STATUS.STABLE]: 'Estável',
+  [REGIME_STATUS.REGIME_SHIFT_DETECTED]: 'Mudança de regime detectada',
+  [REGIME_STATUS.RECALIBRATION_REQUIRED]: 'Recalibração obrigatória',
+  [REGIME_STATUS.INSUFFICIENT_DATA]: 'Dados insuficientes',
+  [FORECAST_ADMISSIBILITY.CONDITIONAL_ELIGIBLE]: 'Elegível sob condições',
+  [FORECAST_ADMISSIBILITY.DEGRADED_RECALIBRATION_REQUIRED]: 'Degradado — recalibração obrigatória',
+  [FORECAST_ADMISSIBILITY.BLOCKED_INSUFFICIENT_DATA]: 'Bloqueado por dados insuficientes',
+  [FORECAST_ADMISSIBILITY.BLOCKED_REGIME_SHIFT]: 'Bloqueado por mudança de regime',
+  [AUTHORITY_STATES.ACTIVE]: 'Autoridade ativa',
+  [AUTHORITY_STATES.HOLD]: 'Contenção em espera',
+  [AUTHORITY_STATES.REVOKED]: 'Autoridade revogada',
+});
+export const EVALUATION_FAILURE_LABELS_PTBR = Object.freeze({
+  'baseline-evaluation-failed': 'Falha na avaliação do baseline',
+  'independent-evaluation-failed': 'Falha na avaliação independente do ciclo',
+  'replay-failed': 'Falha na reprodução do baseline congelado',
+  insufficient_eligible_observations: 'Observações elegíveis insuficientes',
+  recalibration_required: 'Recalibração obrigatória',
+  regime_shift_detected: 'Mudança de regime detectada',
+  silent_extrapolation_blocked: 'Extrapolação silenciosa bloqueada',
+  abrupt_mean_shift: 'Desvio abrupto de média detectado',
+  variance_regime_shift: 'Mudança de regime de variância detectada',
+  calibration_ece_break: 'Quebra de calibração (ECE) detectada',
+  protocol_or_dependency_regime_change: 'Alteração de protocolo ou dependência detectada',
+});
+export const EVALUATION_PROGRESS_LABELS_PTBR = Object.freeze({
+  baseline: 'medição do baseline',
+  incumbent: 'versão ativa',
+  candidate: 'candidato',
+  baseline_completed: 'baseline concluído',
+  comparison_completed: 'comparação concluída',
+});
 export const f4ObservatoryPolicy = Object.freeze({
   minObservationsForForecast: 3,
   confidenceLevel: 0.95,

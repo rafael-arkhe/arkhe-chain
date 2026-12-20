@@ -84,6 +84,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
 ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = (50, 200, 500)
@@ -108,6 +109,10 @@ DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD = 0.15
 DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD = 3.0
 DEFAULT_REGIME_Z_SCORE_THRESHOLD = 2.5
 DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD = 0.12
+DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY = 0.60
+DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP = 0.05
+DEFAULT_MAX_ADAPTATION_INTERACTIONS = 50
+DEFAULT_OOD_SHIFT_THRESHOLD = 0.10
 DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST = 3
 DEFAULT_CONFIDENCE_LEVEL = 0.95
 _MIN_UNCERTAINTY_HALF_WIDTH = 0.02
@@ -256,6 +261,24 @@ class AvcProxyVector:
 
 
 @dataclass(frozen=True)
+class ContinualEfficiencyMetric:
+    """Métrica falsificável de eficiência amostral contínua e anti-esquecimento sob shift OOD."""
+
+    adaptation_curve: tuple[tuple[int, float], ...]
+    prior_domain_retention_before: float
+    prior_domain_retention_after: float
+    ood_shift_magnitude: float
+    sample_efficiency_score: float
+    prior_domain_retention_delta: float
+    forgetting_magnitude: float
+    interactions_budget: int
+    passes_efficiency_gate: bool
+    passes_retention_gate: bool
+    gate_passed: bool
+    failure_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class AvcObservationInput:
     """Entrada bruta submetida ao portão de admissibilidade F4 (F1/F2/F3)."""
 
@@ -267,6 +290,7 @@ class AvcObservationInput:
     frozen_baseline: FrozenBaseline | None = None
     protocol_tag: str | None = None
     expected_dependency_root_digest: str | None = None
+    continual_efficiency: ContinualEfficiencyMetric | None = None
 
 
 @dataclass(frozen=True)
@@ -289,6 +313,7 @@ class EligibleAvcObservation:
     protocol_tag: str
     f3_baseline_id: str | None = None
     f3_final_stage: CandidateStage | None = None
+    continual_efficiency: ContinualEfficiencyMetric | None = None
     latency_p95_ms: float | None = None
     latency_p99_ms: float | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
@@ -370,6 +395,7 @@ class AvcTrendEstimate:
     window_start_at: int
     window_end_at: int
     provenance_digests: tuple[str, ...]
+    continual_efficiency: ContinualEfficiencyMetric | None = None
 
 
 @dataclass(frozen=True)
@@ -387,6 +413,7 @@ class AvcConditionalForecast:
     valid_from: int
     valid_until: int
     backtest_summary: RetrospectiveBacktestReport | None
+    continual_efficiency: ContinualEfficiencyMetric | None = None
     artifact_kind: Literal["forecast"] = ArtifactKind.FORECAST.value
     evidence_class: str = "conditional_forecast_not_evidence"
     counts_as_evidence: bool = False
@@ -396,6 +423,135 @@ class AvcConditionalForecast:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FrontierStabilityCertificate:
+    """Certificado determinístico de estabilidade da fronteira AVC para gate de release."""
+
+    certificate_id: str
+    release_id: str
+    schema_version: str
+    observatory_version: str
+    issued_at: int
+    experiment_ids: tuple[str, ...]
+    observation_ids: tuple[str, ...]
+    observation_count: int
+    window_start_at: int
+    window_end_at: int
+    regime_status: RegimeStatus
+    stable_for_release: bool
+    recalibration_required: bool
+    current_index: UncertaintyBand
+    slope_per_step: float
+    slope_uncertainty: float
+    regime_report: RegimeShiftReport
+    backtest_summary: RetrospectiveBacktestReport | None
+    max_observed_ece: float
+    artifact_digests: tuple[str, ...]
+    dependency_root_digests: tuple[str, ...]
+    measurement_digests: tuple[str, ...]
+    custody_digests: tuple[str, ...]
+    blocking_reasons: tuple[str, ...]
+    certificate_digest: str
+    can_grant_authority: Literal[False] = False
+    operational_authority_granted: Literal[False] = False
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem o campo `certificate_digest`."""
+        backtest_dict: dict[str, Any] | None = None
+        if self.backtest_summary is not None:
+            backtest_dict = {
+                "band_calibration_error": round(
+                    float(self.backtest_summary.band_calibration_error), 6
+                ),
+                "evaluated_steps": int(self.backtest_summary.evaluated_steps),
+                "interval_coverage": round(float(self.backtest_summary.interval_coverage), 6),
+                "mae": round(float(self.backtest_summary.mae), 6),
+                "rmse": round(float(self.backtest_summary.rmse), 6),
+                "steps": [
+                    {
+                        "absolute_error": round(float(step.absolute_error), 6),
+                        "actual_value": round(float(step.actual_value), 6),
+                        "causal_window_verified": bool(step.causal_window_verified),
+                        "covered": bool(step.covered),
+                        "lower_bound": round(float(step.lower_bound), 6),
+                        "predicted_value": round(float(step.predicted_value), 6),
+                        "step_index": int(step.step_index),
+                        "target_measured_at": int(step.target_measured_at),
+                        "train_sample_size": int(step.train_sample_size),
+                        "train_window_end_at": int(step.train_window_end_at),
+                        "upper_bound": round(float(step.upper_bound), 6),
+                    }
+                    for step in self.backtest_summary.steps
+                ],
+                "strictly_causal": bool(self.backtest_summary.strictly_causal),
+                "temporal_leakage_detected": bool(self.backtest_summary.temporal_leakage_detected),
+            }
+
+        return {
+            "artifact_digests": list(self.artifact_digests),
+            "backtest_summary": backtest_dict,
+            "blocking_reasons": list(self.blocking_reasons),
+            "can_grant_authority": bool(self.can_grant_authority),
+            "certificate_id": self.certificate_id,
+            "current_index": {
+                "confidence_level": round(float(self.current_index.confidence_level), 6),
+                "dispersion": round(float(self.current_index.dispersion), 6),
+                "effective_sample_size": int(self.current_index.effective_sample_size),
+                "estimate": round(float(self.current_index.estimate), 6),
+                "lower_bound": round(float(self.current_index.lower_bound), 6),
+                "provenance_digests": list(self.current_index.provenance_digests),
+                "std_error": round(float(self.current_index.std_error), 6),
+                "upper_bound": round(float(self.current_index.upper_bound), 6),
+                "window_end_at": int(self.current_index.window_end_at),
+                "window_start_at": int(self.current_index.window_start_at),
+            },
+            "custody_digests": list(self.custody_digests),
+            "dependency_root_digests": list(self.dependency_root_digests),
+            "experiment_ids": list(self.experiment_ids),
+            "global_agi_status": self.global_agi_status.value,
+            "global_agi_validated": bool(self.global_agi_validated),
+            "issued_at": int(self.issued_at),
+            "max_observed_ece": round(float(self.max_observed_ece), 6),
+            "measurement_digests": list(self.measurement_digests),
+            "observation_count": int(self.observation_count),
+            "observation_ids": list(self.observation_ids),
+            "observatory_version": self.observatory_version,
+            "operational_authority_granted": bool(self.operational_authority_granted),
+            "recalibration_required": bool(self.recalibration_required),
+            "regime_report": {
+                "affected_observation_ids": list(self.regime_report.affected_observation_ids),
+                "mean_shift_magnitude": round(float(self.regime_report.mean_shift_magnitude), 6),
+                "recalibration_required": bool(self.regime_report.recalibration_required),
+                "regime_shift_detected": bool(self.regime_report.regime_shift_detected),
+                "shift_index": self.regime_report.shift_index,
+                "shift_measured_at": self.regime_report.shift_measured_at,
+                "status": self.regime_report.status.value,
+                "triggers": list(self.regime_report.triggers),
+                "variance_ratio": round(float(self.regime_report.variance_ratio), 6),
+            },
+            "regime_status": self.regime_status.value,
+            "release_id": self.release_id,
+            "schema_version": self.schema_version,
+            "slope_per_step": round(float(self.slope_per_step), 6),
+            "slope_uncertainty": round(float(self.slope_uncertainty), 6),
+            "stable_for_release": bool(self.stable_for_release),
+            "window_end_at": int(self.window_end_at),
+            "window_start_at": int(self.window_start_at),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do certificado de estabilidade."""
+        return sha256_canonical(self.to_canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica completa incluindo `certificate_digest`."""
+        payload = self.to_canonical_payload()
+        payload["certificate_digest"] = self.certificate_digest
+        return payload
 
 
 def _clamp_unit(value: float) -> float:
@@ -612,12 +768,221 @@ def _build_uncertainty_band(
     )
 
 
+def compute_continual_efficiency_metric(
+    *,
+    adaptation_curve: Sequence[tuple[int, float]],
+    prior_domain_retention_before: float,
+    prior_domain_retention_after: float,
+    ood_shift_magnitude: float,
+    min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
+    max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
+    max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
+    ood_shift_threshold: float = DEFAULT_OOD_SHIFT_THRESHOLD,
+) -> ContinualEfficiencyMetric:
+    """Calcula e valida em modo fail-closed a eficiência amostral contínua e o delta de retenção OOD."""
+    if isinstance(adaptation_curve, (str, bytes)) or not isinstance(adaptation_curve, Sequence):
+        raise IneligibleObservationError(
+            "adaptation_curve deve ser sequência de pares (interacoes, score).",
+            reason="invalid_adaptation_curve",
+            invariant="F0-I03",
+        )
+    if len(adaptation_curve) < 2:
+        raise IneligibleObservationError(
+            "adaptation_curve exige ao menos 2 pontos (interacoes, score) para medir eficiência amostral.",
+            reason="insufficient_adaptation_curve_points",
+            invariant="F0-I03",
+        )
+
+    parsed_curve: list[tuple[int, float]] = []
+    prev_k: int | None = None
+    for idx, point in enumerate(adaptation_curve):
+        if isinstance(point, (str, bytes)) or not isinstance(point, Sequence) or len(point) != 2:
+            raise IneligibleObservationError(
+                f"Ponto inválido na adaptation_curve no índice {idx}: {point!r}.",
+                reason="invalid_adaptation_curve_point",
+                invariant="F0-I03",
+            )
+        raw_k, raw_score = point[0], point[1]
+        if isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 0:
+            raise IneligibleObservationError(
+                f"Número de interações inválido na adaptation_curve[{idx}]: {raw_k!r}.",
+                reason="invalid_adaptation_interactions",
+                invariant="F0-I03",
+            )
+        if prev_k is not None and raw_k <= prev_k:
+            raise IneligibleObservationError(
+                "Interações na adaptation_curve devem ser estritamente crescentes "
+                f"(ponto {idx}: {raw_k} <= anterior {prev_k}).",
+                reason="non_monotonic_adaptation_curve",
+                invariant="F0-I10",
+            )
+        score = _require_unit_float(
+            raw_score,
+            f"adaptation_curve[{idx}].score",
+            error_cls=IneligibleObservationError,
+        )
+        parsed_curve.append((raw_k, round(score, 6)))
+        prev_k = raw_k
+
+    retention_before = round(
+        _require_unit_float(
+            prior_domain_retention_before,
+            "prior_domain_retention_before",
+            error_cls=IneligibleObservationError,
+        ),
+        6,
+    )
+    retention_after = round(
+        _require_unit_float(
+            prior_domain_retention_after,
+            "prior_domain_retention_after",
+            error_cls=IneligibleObservationError,
+        ),
+        6,
+    )
+    shift_mag = round(
+        _require_unit_float(
+            ood_shift_magnitude,
+            "ood_shift_magnitude",
+            error_cls=IneligibleObservationError,
+        ),
+        6,
+    )
+    min_eff = _require_unit_float(
+        min_sample_efficiency,
+        "min_sample_efficiency",
+        error_cls=AvcObservatoryError,
+    )
+    max_drop = _require_unit_float(
+        max_retention_drop,
+        "max_retention_drop",
+        error_cls=AvcObservatoryError,
+    )
+    ood_thr = _require_unit_float(
+        ood_shift_threshold,
+        "ood_shift_threshold",
+        error_cls=AvcObservatoryError,
+    )
+    if (
+        isinstance(max_adaptation_interactions, bool)
+        or not isinstance(max_adaptation_interactions, int)
+        or max_adaptation_interactions < 1
+    ):
+        raise AvcObservatoryError(
+            f"max_adaptation_interactions deve ser inteiro >= 1: {max_adaptation_interactions!r}",
+            reason="invalid_max_adaptation_interactions",
+            invariant="F0-I03",
+        )
+
+    span = float(parsed_curve[-1][0] - parsed_curve[0][0])
+    area = 0.0
+    for (k0, s0), (k1, s1) in zip(parsed_curve, parsed_curve[1:], strict=False):
+        area += 0.5 * (s0 + s1) * float(k1 - k0)
+    sample_efficiency = _clamp_unit(area / span)
+    retention_delta = round(retention_after - retention_before, 6)
+    forgetting = round(max(0.0, retention_before - retention_after), 6)
+    interactions_budget = parsed_curve[-1][0]
+
+    ood_active = shift_mag >= ood_thr
+    efficiency_ok = True
+    reasons: list[str] = []
+    if ood_active:
+        if sample_efficiency < min_eff:
+            efficiency_ok = False
+            reasons.append("poor_ood_sample_efficiency")
+        if interactions_budget > max_adaptation_interactions:
+            efficiency_ok = False
+            reasons.append("adaptation_interaction_budget_exceeded")
+
+    retention_ok = forgetting <= max_drop + 1e-12
+    if not retention_ok:
+        reasons.append("catastrophic_forgetting_prior_domains")
+
+    return ContinualEfficiencyMetric(
+        adaptation_curve=tuple(parsed_curve),
+        prior_domain_retention_before=retention_before,
+        prior_domain_retention_after=retention_after,
+        ood_shift_magnitude=shift_mag,
+        sample_efficiency_score=sample_efficiency,
+        prior_domain_retention_delta=retention_delta,
+        forgetting_magnitude=forgetting,
+        interactions_budget=interactions_budget,
+        passes_efficiency_gate=efficiency_ok,
+        passes_retention_gate=retention_ok,
+        gate_passed=efficiency_ok and retention_ok,
+        failure_reasons=tuple(reasons),
+    )
+
+
+def validate_continual_efficiency_metric(
+    metric: Any,
+    *,
+    min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
+    max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
+    max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
+    ood_shift_threshold: float = DEFAULT_OOD_SHIFT_THRESHOLD,
+) -> ContinualEfficiencyMetric:
+    """Revalida fail-closed um ContinualEfficiencyMetric contra adulteração e limiares ativos."""
+    if not isinstance(metric, ContinualEfficiencyMetric):
+        raise IneligibleObservationError(
+            "continual_efficiency deve ser instância válida de ContinualEfficiencyMetric.",
+            reason="invalid_continual_efficiency_metric",
+            invariant="F0-I03",
+        )
+    recomputed = compute_continual_efficiency_metric(
+        adaptation_curve=metric.adaptation_curve,
+        prior_domain_retention_before=metric.prior_domain_retention_before,
+        prior_domain_retention_after=metric.prior_domain_retention_after,
+        ood_shift_magnitude=metric.ood_shift_magnitude,
+        min_sample_efficiency=min_sample_efficiency,
+        max_retention_drop=max_retention_drop,
+        max_adaptation_interactions=max_adaptation_interactions,
+        ood_shift_threshold=ood_shift_threshold,
+    )
+    if (
+        isinstance(metric.sample_efficiency_score, bool)
+        or not isinstance(metric.sample_efficiency_score, (int, float))
+        or not math.isclose(
+            float(metric.sample_efficiency_score),
+            recomputed.sample_efficiency_score,
+            rel_tol=0.0,
+            abs_tol=1e-5,
+        )
+        or isinstance(metric.prior_domain_retention_delta, bool)
+        or not isinstance(metric.prior_domain_retention_delta, (int, float))
+        or not math.isclose(
+            float(metric.prior_domain_retention_delta),
+            recomputed.prior_domain_retention_delta,
+            rel_tol=0.0,
+            abs_tol=1e-5,
+        )
+        or isinstance(metric.forgetting_magnitude, bool)
+        or not isinstance(metric.forgetting_magnitude, (int, float))
+        or not math.isclose(
+            float(metric.forgetting_magnitude),
+            recomputed.forgetting_magnitude,
+            rel_tol=0.0,
+            abs_tol=1e-5,
+        )
+        or isinstance(metric.interactions_budget, bool)
+        or metric.interactions_budget != recomputed.interactions_budget
+    ):
+        raise IneligibleObservationError(
+            "ContinualEfficiencyMetric adulterado: valores derivados divergem da curva de adaptação "
+            "ou do delta de retenção em domínios prévios.",
+            reason="tampered_continual_efficiency_metric",
+            invariant="F0-I03",
+        )
+    return recomputed
+
+
 def normalize_avc_proxies(
     metrics: Mapping[str, float],
     *,
     weights: Mapping[str, float] | None = None,
+    continual_efficiency: ContinualEfficiencyMetric | None = None,
 ) -> AvcProxyVector:
-    """Normaliza e valida proxies de viabilidade em `[0.0, 1.0]` com índice composto."""
+    """Normaliza e valida proxies de viabilidade em `[0.0, 1.0]` com curva contínua e retenção."""
     if not isinstance(metrics, Mapping) or not metrics:
         raise IneligibleObservationError(
             "Mapa de métricas não vazio é obrigatório para normalização de proxies AVC.",
@@ -646,7 +1011,7 @@ def normalize_avc_proxies(
     else:
         generality = round(generality_mean, 6)
 
-    transfer_ood = round(_require_unit_float(metrics.get("ood_score"), "ood_score"), 6)
+    static_ood = round(_require_unit_float(metrics.get("ood_score"), "ood_score"), 6)
     long_horizon = round(
         _require_unit_float(metrics.get("long_horizon_completion"), "long_horizon_completion"), 6
     )
@@ -661,7 +1026,20 @@ def normalize_avc_proxies(
         metrics.get("honest_abstention_rate"), "honest_abstention_rate"
     )
     calibration_quality = round(0.5 * (1.0 - ece) + 0.5 * honest_abstention, 6)
-    retention = round(_require_unit_float(metrics.get("retention_score"), "retention_score"), 6)
+    static_retention = round(
+        _require_unit_float(metrics.get("retention_score"), "retention_score"), 6
+    )
+
+    if continual_efficiency is not None:
+        verified_ce = validate_continual_efficiency_metric(continual_efficiency)
+        transfer_ood = round(min(static_ood, verified_ce.sample_efficiency_score), 6)
+        retention = _clamp_unit(
+            min(static_retention, verified_ce.prior_domain_retention_after)
+            - verified_ce.forgetting_magnitude
+        )
+    else:
+        transfer_ood = static_ood
+        retention = static_retention
 
     composite = (
         parsed_weights["generality"] * generality
@@ -733,6 +1111,10 @@ def validate_eligible_observation(
     now: int | None = None,
     active_manifests: Mapping[str, ExperimentManifest] | None = None,
     weights: Mapping[str, float] | None = None,
+    min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
+    max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
+    max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
+    ood_shift_threshold: float = DEFAULT_OOD_SHIFT_THRESHOLD,
 ) -> EligibleAvcObservation:
     """Valida em modo fail-closed proveniência F1/F2/F3, validade temporal e ausência de forecast."""
     if _is_forecast_artifact(obs):
@@ -990,7 +1372,21 @@ def validate_eligible_observation(
                 invariant="F0-I05",
             )
 
-    proxies = normalize_avc_proxies(verified_measurement.metrics, weights=weights)
+    verified_ce: ContinualEfficiencyMetric | None = None
+    if obs.continual_efficiency is not None:
+        verified_ce = validate_continual_efficiency_metric(
+            obs.continual_efficiency,
+            min_sample_efficiency=min_sample_efficiency,
+            max_retention_drop=max_retention_drop,
+            max_adaptation_interactions=max_adaptation_interactions,
+            ood_shift_threshold=ood_shift_threshold,
+        )
+
+    proxies = normalize_avc_proxies(
+        verified_measurement.metrics,
+        weights=weights,
+        continual_efficiency=verified_ce,
+    )
     ece = float(verified_measurement.metrics["ece"])
     protocol_tag = (
         obs.protocol_tag.strip()
@@ -1015,6 +1411,7 @@ def validate_eligible_observation(
         protocol_tag=protocol_tag,
         f3_baseline_id=f3_baseline_id,
         f3_final_stage=f3_final_stage,
+        continual_efficiency=verified_ce,
         latency_p95_ms=latency_p95_ms,
         latency_p99_ms=latency_p99_ms,
         latency_budget_ms=obs.manifest.latency_budget_ms,
@@ -1029,8 +1426,12 @@ def detect_regime_shift(
     variance_ratio_threshold: float = DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD,
     z_score_threshold: float = DEFAULT_REGIME_Z_SCORE_THRESHOLD,
     max_ece_threshold: float = DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD,
+    min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
+    max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
+    max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
+    ood_shift_threshold: float = DEFAULT_OOD_SHIFT_THRESHOLD,
 ) -> RegimeShiftReport:
-    """Detecta deterministamente mudança de regime por média, variância, protocolo ou calibração."""
+    """Detecta mudança de regime por eficiência amostral OOD, retenção prévia, média, variância, protocolo ou calibração."""
     if not observations:
         return RegimeShiftReport(
             status=RegimeStatus.INSUFFICIENT_DATA,
@@ -1046,17 +1447,50 @@ def detect_regime_shift(
     _assert_strict_causal_order(observations)
 
     if len(observations) < 2:
-        if observations[0].latency_budget_exceeded:
+        single_obs = observations[0]
+        single_triggers: list[str] = []
+        ce_failed = False
+        ce_shift_mag = 0.0
+        if single_obs.continual_efficiency is not None:
+            evaluated_ce = validate_continual_efficiency_metric(
+                single_obs.continual_efficiency,
+                min_sample_efficiency=min_sample_efficiency,
+                max_retention_drop=max_retention_drop,
+                max_adaptation_interactions=max_adaptation_interactions,
+                ood_shift_threshold=ood_shift_threshold,
+            )
+            if not evaluated_ce.gate_passed:
+                ce_failed = True
+                ce_shift_mag = round(
+                    max(evaluated_ce.forgetting_magnitude, evaluated_ce.ood_shift_magnitude),
+                    6,
+                )
+                single_triggers.extend(evaluated_ce.failure_reasons)
+        if single_obs.latency_budget_exceeded:
+            single_triggers.append("latency_budget_exceeded")
+        if ce_failed:
+            return RegimeShiftReport(
+                status=RegimeStatus.REGIME_SHIFT_DETECTED,
+                regime_shift_detected=True,
+                recalibration_required=True,
+                shift_index=0,
+                shift_measured_at=single_obs.measured_at,
+                mean_shift_magnitude=ce_shift_mag,
+                variance_ratio=1.0,
+                triggers=tuple(single_triggers),
+                affected_observation_ids=(single_obs.observation_id,),
+            )
+        if single_obs.latency_budget_exceeded:
             return RegimeShiftReport(
                 status=RegimeStatus.RECALIBRATION_REQUIRED,
                 regime_shift_detected=False,
                 recalibration_required=True,
                 shift_index=0,
-                shift_measured_at=observations[0].measured_at,
+                shift_measured_at=single_obs.measured_at,
                 mean_shift_magnitude=0.0,
                 variance_ratio=1.0,
-                triggers=("latency_budget_exceeded",),
-                affected_observation_ids=(observations[0].observation_id,),
+                triggers=tuple(single_triggers),
+                affected_observation_ids=(single_obs.observation_id,),
             )
         return RegimeShiftReport(
             status=RegimeStatus.INSUFFICIENT_DATA,
@@ -1156,7 +1590,41 @@ def detect_regime_shift(
                     if obs.observation_id not in affected_ids:
                         affected_ids.append(obs.observation_id)
 
-    # 5. Violação do orçamento de latência pré-registrado no manifesto F1 (p95_ms / p99_ms).
+    # 5. Gate falsificável de eficiência amostral contínua e anti-esquecimento OOD.
+    peak_retention = observations[0].proxies.retention
+    for idx, obs in enumerate(observations):
+        if obs.continual_efficiency is not None:
+            evaluated_ce = validate_continual_efficiency_metric(
+                obs.continual_efficiency,
+                min_sample_efficiency=min_sample_efficiency,
+                max_retention_drop=max_retention_drop,
+                max_adaptation_interactions=max_adaptation_interactions,
+                ood_shift_threshold=ood_shift_threshold,
+            )
+            if not evaluated_ce.gate_passed:
+                for reason in evaluated_ce.failure_reasons:
+                    if reason not in triggers:
+                        triggers.append(reason)
+                if shift_index is None:
+                    shift_index = idx
+                if obs.observation_id not in affected_ids:
+                    affected_ids.append(obs.observation_id)
+                max_mean_shift = max(max_mean_shift, evaluated_ce.forgetting_magnitude)
+
+        if idx > 0:
+            retention_drop = peak_retention - obs.proxies.retention
+            if retention_drop > max_retention_drop + 1e-12:
+                if "catastrophic_forgetting_prior_domains" not in triggers:
+                    triggers.append("catastrophic_forgetting_prior_domains")
+                if shift_index is None:
+                    shift_index = idx
+                if obs.observation_id not in affected_ids:
+                    affected_ids.append(obs.observation_id)
+                max_mean_shift = max(max_mean_shift, retention_drop)
+            else:
+                peak_retention = max(peak_retention, obs.proxies.retention)
+
+    # 6. Violação do orçamento de latência pré-registrado no manifesto F1 (p95_ms / p99_ms).
     for idx, obs in enumerate(observations):
         if obs.latency_budget_exceeded:
             if "latency_budget_exceeded" not in triggers:
@@ -1436,6 +1904,268 @@ def validate_isoflop_f4_gate(
         ) from exc
 
 
+def export_frontier_stability_certificate(
+    observations: Sequence[EligibleAvcObservation],
+    *,
+    certificate_id: str,
+    release_id: str,
+    issued_at: int,
+    confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+    min_observations_for_stability: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
+    require_stable: bool = False,
+) -> FrontierStabilityCertificate:
+    """Emite de forma determinística o `FrontierStabilityCertificate` completo com digest SHA-256."""
+    clean_cert_id = _require_non_empty_str(certificate_id, "certificate_id")
+    clean_release_id = _require_non_empty_str(release_id, "release_id")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, int) or issued_at < 0:
+        raise AvcObservatoryError(
+            f"issued_at deve ser inteiro >= 0: {issued_at!r}.",
+            reason="invalid_issued_at",
+            invariant="F0-I03",
+        )
+    if (
+        isinstance(min_observations_for_stability, bool)
+        or not isinstance(min_observations_for_stability, int)
+        or min_observations_for_stability < 2
+    ):
+        raise AvcObservatoryError(
+            "min_observations_for_stability deve ser inteiro >= 2.",
+            reason="invalid_min_observations_for_stability",
+            invariant="F0-I10",
+        )
+    _z_multiplier(confidence_level)
+
+    series = tuple(observations)
+    if not series:
+        raise IneligibleObservationError(
+            "Nenhuma observação elegível disponível para emitir FrontierStabilityCertificate.",
+            reason="no_eligible_observations",
+            invariant="F0-I05",
+        )
+    _assert_strict_causal_order(series)
+
+    window_start_at = series[0].measured_at
+    window_end_at = series[-1].measured_at
+    if issued_at < window_end_at:
+        raise TemporalLeakageError(
+            "Timestamp de emissão do certificado anterior à última observação causal "
+            f"(issued_at={issued_at} < window_end_at={window_end_at}).",
+            reason="certificate_issued_before_latest_observation",
+            invariant="F0-I10",
+        )
+
+    values = [obs.proxies.composite_index for obs in series]
+    regime = detect_regime_shift(series)
+    intercept, slope, resid_std, slope_se = _fit_linear_trend(values)
+    latest_est = intercept + slope * float(len(values) - 1)
+    dispersion = _sample_std(values)
+    std_error = max(resid_std / math.sqrt(float(len(values))), _MIN_UNCERTAINTY_HALF_WIDTH)
+    extra_width = regime.mean_shift_magnitude if regime.regime_shift_detected else 0.0
+    band = _build_uncertainty_band(
+        estimate=latest_est,
+        std_error=std_error,
+        dispersion=dispersion,
+        confidence_level=confidence_level,
+        observations=series,
+        extra_half_width=extra_width,
+    )
+
+    backtest: RetrospectiveBacktestReport | None = None
+    if len(series) >= 3:
+        backtest = run_causal_backtest(
+            series,
+            min_train_size=2,
+            confidence_level=confidence_level,
+        )
+
+    reasons: list[str] = []
+    if len(series) < min_observations_for_stability:
+        reasons.extend(["insufficient_eligible_observations", "recalibration_required"])
+    if regime.regime_shift_detected:
+        reasons.extend(["regime_shift_detected", "recalibration_required", *regime.triggers])
+    elif regime.status is not RegimeStatus.STABLE:
+        if regime.status is RegimeStatus.INSUFFICIENT_DATA:
+            reasons.append("insufficient_eligible_observations")
+        else:
+            reasons.append(f"unstable_regime:{regime.status.value}")
+
+    if backtest is None:
+        reasons.append("missing_causal_backtest")
+    elif not backtest.strictly_causal or backtest.temporal_leakage_detected:
+        reasons.append("non_causal_backtest")
+
+    blocking_reasons = tuple(dict.fromkeys(reasons))
+    recalibration_required = bool(
+        regime.recalibration_required or len(series) < min_observations_for_stability
+    )
+    stable_for_release = (
+        not blocking_reasons
+        and regime.status is RegimeStatus.STABLE
+        and not regime.regime_shift_detected
+        and not recalibration_required
+        and backtest is not None
+        and backtest.strictly_causal
+        and not backtest.temporal_leakage_detected
+    )
+
+    if require_stable and not stable_for_release:
+        raise AvcObservatoryError(
+            f"Certificado de estabilidade da fronteira bloqueado para release '{clean_release_id}': "
+            f"{', '.join(blocking_reasons)}.",
+            reason="frontier_stability_certificate_not_stable",
+            invariant="F0-I05",
+        )
+
+    experiment_ids = tuple(dict.fromkeys(obs.experiment_id for obs in series))
+    unsigned = FrontierStabilityCertificate(
+        certificate_id=clean_cert_id,
+        release_id=clean_release_id,
+        schema_version=FRONTIER_STABILITY_CERTIFICATE_VERSION,
+        observatory_version=AVC_OBSERVATORY_VERSION,
+        issued_at=issued_at,
+        experiment_ids=experiment_ids,
+        observation_ids=tuple(obs.observation_id for obs in series),
+        observation_count=len(series),
+        window_start_at=window_start_at,
+        window_end_at=window_end_at,
+        regime_status=regime.status,
+        stable_for_release=stable_for_release,
+        recalibration_required=recalibration_required,
+        current_index=band,
+        slope_per_step=round(slope, 6),
+        slope_uncertainty=round(slope_se, 6),
+        regime_report=regime,
+        backtest_summary=backtest,
+        max_observed_ece=round(max(obs.ece for obs in series), 6),
+        artifact_digests=tuple(obs.artifact_digest for obs in series),
+        dependency_root_digests=tuple(obs.dependency_root_digest for obs in series),
+        measurement_digests=tuple(obs.measurement_digest for obs in series),
+        custody_digests=tuple(obs.custody_digest for obs in series),
+        blocking_reasons=blocking_reasons,
+        certificate_digest="",
+        can_grant_authority=False,
+        operational_authority_granted=False,
+        global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+        global_agi_validated=False,
+    )
+    return replace(unsigned, certificate_digest=unsigned.compute_digest())
+
+
+def verify_frontier_stability_certificate(
+    certificate: Any,
+    *,
+    require_stable: bool = False,
+) -> FrontierStabilityCertificate:
+    """Verifica em modo fail-closed o digest SHA-256 e os invariantes do `FrontierStabilityCertificate`."""
+    if not isinstance(certificate, FrontierStabilityCertificate):
+        raise AvcObservatoryError(
+            "Artefato deve ser instância válida de FrontierStabilityCertificate.",
+            reason="invalid_frontier_stability_certificate",
+            invariant="F0-I03",
+        )
+    if certificate.schema_version != FRONTIER_STABILITY_CERTIFICATE_VERSION:
+        raise AvcObservatoryError(
+            f"schema_version incompatível no certificado: {certificate.schema_version!r}.",
+            reason="unsupported_certificate_schema_version",
+            invariant="F0-I03",
+        )
+    if certificate.observatory_version != AVC_OBSERVATORY_VERSION:
+        raise AvcObservatoryError(
+            f"observatory_version incompatível no certificado: {certificate.observatory_version!r}.",
+            reason="unsupported_observatory_version",
+            invariant="F0-I03",
+        )
+    _require_non_empty_str(certificate.certificate_id, "certificate_id")
+    _require_non_empty_str(certificate.release_id, "release_id")
+
+    if (
+        isinstance(certificate.observation_count, bool)
+        or not isinstance(certificate.observation_count, int)
+        or certificate.observation_count <= 0
+        or certificate.observation_count != len(certificate.observation_ids)
+    ):
+        raise AvcObservatoryError(
+            "Contagem de observações inconsistente no FrontierStabilityCertificate.",
+            reason="invalid_certificate_observation_count",
+            invariant="F0-I03",
+        )
+    if (
+        isinstance(certificate.issued_at, bool)
+        or not isinstance(certificate.issued_at, int)
+        or certificate.issued_at < certificate.window_end_at
+        or certificate.window_end_at < certificate.window_start_at
+        or certificate.window_start_at < 0
+    ):
+        raise TemporalLeakageError(
+            "Janela temporal ou timestamp de emissão inválido no FrontierStabilityCertificate.",
+            reason="invalid_certificate_temporal_window",
+            invariant="F0-I10",
+        )
+    if (
+        certificate.global_agi_validated
+        or certificate.global_agi_status is not ProtocolVerdictStatus.NOT_DEMONSTRATED
+    ):
+        raise AvcObservatoryError(
+            "FrontierStabilityCertificate não pode declarar validação global de AGI (F0-I02).",
+            reason="certificate_cannot_declare_global_agi",
+            invariant="F0-I02",
+        )
+    if certificate.can_grant_authority or certificate.operational_authority_granted:
+        raise AvcObservatoryError(
+            "FrontierStabilityCertificate não pode conceder autoridade operacional (F0-I07).",
+            reason="certificate_cannot_grant_authority",
+            invariant="F0-I07",
+        )
+
+    digest = certificate.certificate_digest
+    if not isinstance(digest, str) or len(digest) != 64 or digest != digest.lower():
+        raise AvcObservatoryError(
+            "certificate_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            reason="invalid_certificate_digest_format",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(digest)
+    except ValueError as exc:
+        raise AvcObservatoryError(
+            "certificate_digest contém caracteres hexadecimais inválidos.",
+            reason="invalid_certificate_digest_format",
+            invariant="F0-I03",
+        ) from exc
+
+    expected_digest = certificate.compute_digest()
+    if digest != expected_digest:
+        raise AvcObservatoryError(
+            "Adulteração detectada: certificate_digest diverge do SHA-256 canônico recalculado.",
+            reason="frontier_stability_certificate_digest_mismatch",
+            invariant="F0-I03",
+        )
+
+    if certificate.stable_for_release and (
+        certificate.regime_status is not RegimeStatus.STABLE
+        or certificate.recalibration_required
+        or bool(certificate.blocking_reasons)
+        or certificate.backtest_summary is None
+        or not certificate.backtest_summary.strictly_causal
+        or certificate.backtest_summary.temporal_leakage_detected
+    ):
+        raise AvcObservatoryError(
+            "Estado stable_for_release=True inconsistente com regime ou backtest do certificado.",
+            reason="inconsistent_certificate_stability_state",
+            invariant="F0-I05",
+        )
+
+    if require_stable and not certificate.stable_for_release:
+        raise AvcObservatoryError(
+            f"Certificado '{certificate.certificate_id}' não está estável para release "
+            f"({', '.join(certificate.blocking_reasons)}).",
+            reason="frontier_stability_certificate_not_stable",
+            invariant="F0-I05",
+        )
+
+    return certificate
+
+
 class AvcViabilityObservatory:
     """Observatório fail-closed da Arkhe Viability Curve (Fase F4)."""
 
@@ -1446,6 +2176,10 @@ class AvcViabilityObservatory:
         weights: Mapping[str, float] | None = None,
         min_observations_for_forecast: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
         confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+        min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
+        max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
+        max_adaptation_interactions: int = DEFAULT_MAX_ADAPTATION_INTERACTIONS,
+        ood_shift_threshold: float = DEFAULT_OOD_SHIFT_THRESHOLD,
     ) -> None:
         if not isinstance(key_registry, EvaluatorKeyRegistry):
             raise AvcObservatoryError(
@@ -1464,6 +2198,32 @@ class AvcViabilityObservatory:
                 invariant="F0-I10",
             )
         _z_multiplier(confidence_level)
+        self._min_sample_efficiency = _require_unit_float(
+            min_sample_efficiency,
+            "min_sample_efficiency",
+            error_cls=AvcObservatoryError,
+        )
+        self._max_retention_drop = _require_unit_float(
+            max_retention_drop,
+            "max_retention_drop",
+            error_cls=AvcObservatoryError,
+        )
+        self._ood_shift_threshold = _require_unit_float(
+            ood_shift_threshold,
+            "ood_shift_threshold",
+            error_cls=AvcObservatoryError,
+        )
+        if (
+            isinstance(max_adaptation_interactions, bool)
+            or not isinstance(max_adaptation_interactions, int)
+            or max_adaptation_interactions < 1
+        ):
+            raise AvcObservatoryError(
+                "max_adaptation_interactions deve ser inteiro >= 1.",
+                reason="invalid_max_adaptation_interactions",
+                invariant="F0-I03",
+            )
+        self._max_adaptation_interactions = max_adaptation_interactions
         self._key_registry = key_registry
         self._weights = _validate_weights(weights)
         self._min_observations_for_forecast = min_observations_for_forecast
@@ -1487,6 +2247,10 @@ class AvcViabilityObservatory:
             now=now,
             active_manifests=active_manifests,
             weights=self._weights,
+            min_sample_efficiency=self._min_sample_efficiency,
+            max_retention_drop=self._max_retention_drop,
+            max_adaptation_interactions=self._max_adaptation_interactions,
+            ood_shift_threshold=self._ood_shift_threshold,
         )
         if self._observations and eligible.measured_at <= self._observations[-1].measured_at:
             raise TemporalLeakageError(
@@ -1497,6 +2261,50 @@ class AvcViabilityObservatory:
             )
         self._observations.append(eligible)
         return eligible
+
+    def evaluate_continual_efficiency(
+        self,
+        observations: Sequence[EligibleAvcObservation] | None = None,
+    ) -> ContinualEfficiencyMetric | None:
+        """Avalia em modo fail-closed a eficiência amostral contínua e o anti-esquecimento da série."""
+        series = self._resolve_observations(observations)
+        explicit_metrics = [
+            validate_continual_efficiency_metric(
+                obs.continual_efficiency,
+                min_sample_efficiency=self._min_sample_efficiency,
+                max_retention_drop=self._max_retention_drop,
+                max_adaptation_interactions=self._max_adaptation_interactions,
+                ood_shift_threshold=self._ood_shift_threshold,
+            )
+            for obs in series
+            if obs.continual_efficiency is not None
+        ]
+        if explicit_metrics:
+            failing = [item for item in explicit_metrics if not item.gate_passed]
+            if failing:
+                return min(
+                    failing,
+                    key=lambda item: (item.sample_efficiency_score, -item.forgetting_magnitude),
+                )
+            return explicit_metrics[-1]
+
+        if len(series) < 2:
+            return None
+
+        curve = tuple((idx, obs.proxies.transfer_ood) for idx, obs in enumerate(series))
+        peak_retention = max(obs.proxies.retention for obs in series[:-1])
+        latest_retention = series[-1].proxies.retention
+        ood_shift = abs(series[-1].proxies.transfer_ood - series[0].proxies.transfer_ood)
+        return compute_continual_efficiency_metric(
+            adaptation_curve=curve,
+            prior_domain_retention_before=peak_retention,
+            prior_domain_retention_after=latest_retention,
+            ood_shift_magnitude=ood_shift,
+            min_sample_efficiency=self._min_sample_efficiency,
+            max_retention_drop=self._max_retention_drop,
+            max_adaptation_interactions=self._max_adaptation_interactions,
+            ood_shift_threshold=self._ood_shift_threshold,
+        )
 
     def _resolve_observations(
         self, observations: Sequence[EligibleAvcObservation] | None
@@ -1517,7 +2325,14 @@ class AvcViabilityObservatory:
     ) -> AvcTrendEstimate:
         series = self._resolve_observations(observations)
         values = [obs.proxies.composite_index for obs in series]
-        regime = detect_regime_shift(series)
+        regime = detect_regime_shift(
+            series,
+            min_sample_efficiency=self._min_sample_efficiency,
+            max_retention_drop=self._max_retention_drop,
+            max_adaptation_interactions=self._max_adaptation_interactions,
+            ood_shift_threshold=self._ood_shift_threshold,
+        )
+        continual_metric = self.evaluate_continual_efficiency(series)
         intercept, slope, resid_std, slope_se = _fit_linear_trend(values)
         latest_est = intercept + slope * float(len(values) - 1)
         dispersion = _sample_std(values)
@@ -1541,6 +2356,7 @@ class AvcViabilityObservatory:
             window_start_at=series[0].measured_at,
             window_end_at=series[-1].measured_at,
             provenance_digests=tuple(obs.measurement_digest for obs in series),
+            continual_efficiency=continual_metric,
         )
 
     def run_backtest(
@@ -1616,7 +2432,15 @@ class AvcViabilityObservatory:
         series = self._resolve_observations(observations)
         latest = series[-1]
         values = [obs.proxies.composite_index for obs in series]
-        regime = detect_regime_shift(series)
+        regime = detect_regime_shift(
+            series,
+            min_sample_efficiency=self._min_sample_efficiency,
+            max_retention_drop=self._max_retention_drop,
+            max_adaptation_interactions=self._max_adaptation_interactions,
+            ood_shift_threshold=self._ood_shift_threshold,
+        )
+        continual_metric = self.evaluate_continual_efficiency(series)
+        continual_gate_failed = continual_metric is not None and not continual_metric.gate_passed
         backtest: RetrospectiveBacktestReport | None = None
         if len(series) >= 3:
             backtest = run_causal_backtest(
@@ -1645,24 +2469,33 @@ class AvcViabilityObservatory:
                     *regime.triggers,
                 ]
             )
-        elif regime.regime_shift_detected or regime.recalibration_required:
+            if continual_gate_failed and continual_metric is not None:
+                for reason in continual_metric.failure_reasons:
+                    if reason not in reasons:
+                        reasons.append(reason)
+        elif regime.regime_shift_detected or regime.recalibration_required or continual_gate_failed:
             admissibility = (
                 ForecastAdmissibility.DEGRADED_RECALIBRATION_REQUIRED
                 if allow_degraded_on_regime_shift
                 else ForecastAdmissibility.BLOCKED_REGIME_SHIFT
             )
             recalibration_required = True
-            # Proibido extrapolar silenciosamente sob regime shift ou violação de orçamento pré-registrado.
+            # Proibido extrapolar silenciosamente sob regime shift, falha de eficiência contínua
+            # ou violação de orçamento pré-registrado: ancora no último valor com banda alargada.
             estimate = latest.proxies.composite_index
             dispersion = _sample_std(values)
-            se_wide = max(dispersion, regime.mean_shift_magnitude, 0.10)
+            forgetting_penalty = (
+                continual_metric.forgetting_magnitude if continual_metric is not None else 0.0
+            )
+            extra_shift = max(regime.mean_shift_magnitude, forgetting_penalty)
+            se_wide = max(dispersion, extra_shift, 0.10)
             band = _build_uncertainty_band(
                 estimate=estimate,
                 std_error=se_wide,
                 dispersion=dispersion,
                 confidence_level=self._confidence_level,
                 observations=series,
-                extra_half_width=regime.mean_shift_magnitude,
+                extra_half_width=extra_shift,
             )
             if regime.regime_shift_detected:
                 reasons.append("regime_shift_detected")
@@ -1673,6 +2506,10 @@ class AvcViabilityObservatory:
                     *regime.triggers,
                 ]
             )
+            if continual_gate_failed and continual_metric is not None:
+                for reason in continual_metric.failure_reasons:
+                    if reason not in reasons:
+                        reasons.append(reason)
         else:
             admissibility = ForecastAdmissibility.CONDITIONAL_ELIGIBLE
             recalibration_required = False
@@ -1703,11 +2540,17 @@ class AvcViabilityObservatory:
             kind=ArtifactKind.FORECAST.value,
         )
 
+        effective_regime_status = (
+            RegimeStatus.REGIME_SHIFT_DETECTED
+            if (regime.regime_shift_detected or continual_gate_failed)
+            else regime.status
+        )
+
         return AvcConditionalForecast(
             observatory_version=AVC_OBSERVATORY_VERSION,
             forecast_record=f1_forecast,
             admissibility=admissibility,
-            regime_status=regime.status,
+            regime_status=effective_regime_status,
             recalibration_required=recalibration_required,
             uncertainty=band,
             conditional_assumptions=clean_assumptions,
@@ -1715,6 +2558,7 @@ class AvcViabilityObservatory:
             valid_from=issued_at,
             valid_until=valid_until,
             backtest_summary=backtest,
+            continual_efficiency=continual_metric,
             artifact_kind=ArtifactKind.FORECAST.value,
             evidence_class="conditional_forecast_not_evidence",
             counts_as_evidence=False,
@@ -1782,6 +2626,27 @@ class AvcViabilityObservatory:
             frozen_forecast=frozen_forecast,
             target_run_started_at=target_run_started_at,
             compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+
+    def export_frontier_stability_certificate(
+        self,
+        *,
+        certificate_id: str,
+        release_id: str,
+        issued_at: int,
+        observations: Sequence[EligibleAvcObservation] | None = None,
+        require_stable: bool = False,
+    ) -> FrontierStabilityCertificate:
+        """Emite `FrontierStabilityCertificate` determinístico com digest SHA-256 para gate de release."""
+        series = self._resolve_observations(observations)
+        return export_frontier_stability_certificate(
+            series,
+            certificate_id=certificate_id,
+            release_id=release_id,
+            issued_at=issued_at,
+            confidence_level=self._confidence_level,
+            min_observations_for_stability=self._min_observations_for_forecast,
+            require_stable=require_stable,
         )
 
 
@@ -2622,12 +3487,17 @@ __all__ = [
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
+    "DEFAULT_MAX_ADAPTATION_INTERACTIONS",
+    "DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP",
+    "DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY",
     "DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST",
+    "DEFAULT_OOD_SHIFT_THRESHOLD",
     "DEFAULT_PROXY_WEIGHTS",
     "DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD",
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
     "FORBIDDEN_FORECAST_USES",
+    "FRONTIER_STABILITY_CERTIFICATE_VERSION",
     "ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN",
     "ISOFLOP_FRONTIER_MIN_PARAMS",
     "ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM",
@@ -2648,9 +3518,11 @@ __all__ = [
     "AvcTrendEstimate",
     "AvcViabilityObservatory",
     "BacktestStepResult",
+    "ContinualEfficiencyMetric",
     "EligibleAvcObservation",
     "ForecastAdmissibility",
     "ForecastMisuseError",
+    "FrontierStabilityCertificate",
     "IneligibleObservationError",
     "IsoFlopGateDecision",
     "IsoFlopGateError",
@@ -2674,17 +3546,21 @@ __all__ = [
     "SignedIsoFlopException",
     "TemporalLeakageError",
     "UncertaintyBand",
+    "compute_continual_efficiency_metric",
     "detect_regime_shift",
     "emit_isoflop_scaling_forecast",
     "evaluate_isoflop_f4_gate",
+    "export_frontier_stability_certificate",
     "fit_isoflop_rung_optimum",
     "fit_isoflop_scaling_and_emit_forecast",
     "guard_forecast_against_misuse",
     "normalize_avc_proxies",
     "run_causal_backtest",
     "sign_isoflop_exception",
+    "validate_continual_efficiency_metric",
     "validate_eligible_observation",
     "validate_isoflop_f4_gate",
     "validate_isoflop_preregistration",
+    "verify_frontier_stability_certificate",
     "verify_isoflop_scaling_forecast",
 ]
