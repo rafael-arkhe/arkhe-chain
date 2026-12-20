@@ -206,6 +206,99 @@ impl Default for SloEnvelopeConfig {
     }
 }
 
+/// Nome canônico do componente de envelope de SLO registrado no `HealthRegistry` de `/readyz`.
+pub const SLO_ENVELOPE_HEALTH_COMPONENT: &str = "slo_envelope";
+
+impl SloEnvelopeConfig {
+    /// Carrega a configuração do envelope de SLO a partir de variáveis de ambiente
+    /// opcionais (`ARKHE_SLO_*`), mantendo fallback determinístico para [`Self::default`]
+    /// quando ausentes ou inválidas.
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    fn from_env_with<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+
+        let parse_positive_usize = |key: &str, fallback: usize| -> usize {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(fallback)
+        };
+
+        let parse_non_negative_f64 = |key: &str, fallback: f64| -> f64 {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(fallback)
+        };
+
+        let parse_unit_rate = |key: &str, fallback: f64| -> f64 {
+            get(key)
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                .unwrap_or(fallback)
+        };
+
+        let parse_bool = |key: &str, fallback: bool| -> bool {
+            get(key)
+                .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Some(true),
+                    "false" | "0" | "no" | "off" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(fallback)
+        };
+
+        let window_size = parse_positive_usize("ARKHE_SLO_WINDOW_SIZE", defaults.window_size);
+        let min_samples =
+            parse_positive_usize("ARKHE_SLO_MIN_SAMPLES", defaults.min_samples).min(window_size);
+        let latency_p99_budget_ms = parse_non_negative_f64(
+            "ARKHE_SLO_LATENCY_P99_BUDGET_MS",
+            defaults.latency_p99_budget_ms,
+        );
+        let latency_p99_hold_ms = parse_non_negative_f64(
+            "ARKHE_SLO_LATENCY_P99_HOLD_MS",
+            defaults.latency_p99_hold_ms,
+        )
+        .max(latency_p99_budget_ms);
+        let error_rate_budget =
+            parse_unit_rate("ARKHE_SLO_ERROR_RATE_BUDGET", defaults.error_rate_budget);
+        let error_rate_hold =
+            parse_unit_rate("ARKHE_SLO_ERROR_RATE_HOLD", defaults.error_rate_hold)
+                .max(error_rate_budget);
+        let enforce_hold_fail_closed = parse_bool(
+            "ARKHE_SLO_ENFORCE_HOLD_FAIL_CLOSED",
+            defaults.enforce_hold_fail_closed,
+        );
+
+        Self {
+            window_size,
+            min_samples,
+            latency_p99_budget_ms,
+            latency_p99_hold_ms,
+            error_rate_budget,
+            error_rate_hold,
+            enforce_hold_fail_closed,
+        }
+    }
+}
+
+/// Constrói uma sonda síncrona para o `HealthRegistry` de `/readyz` que marca o
+/// componente `slo_envelope` como indisponível (`false`) quando o guard entra em
+/// [`SloEnvelopeState::Hold`].
+pub fn slo_envelope_health_check(
+    guard: Arc<SloEnvelopeGuard>,
+) -> arkhe_health::SyncHealthCheck<impl Fn() -> bool + Send + Sync + 'static> {
+    arkhe_health::SyncHealthCheck::new(SLO_ENVELOPE_HEALTH_COMPONENT, move || {
+        guard.state() != SloEnvelopeState::Hold
+    })
+}
+
 const MAX_RETAINED_SLO_BREACH_EVENTS: usize = 256;
 
 struct SloWindowState {
@@ -2876,17 +2969,20 @@ impl PostCrashReconciliationSource for CompositePostCrashReconciliationSource {
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let health_store = state.store.clone();
-    let health_registry =
-        Arc::new(
-            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+    let slo_guard = Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env()));
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-runtime")
+            .with_check(arkhe_health::AsyncHealthCheck::new(
+                "evidence_store",
+                move || {
                     let store = Arc::clone(&health_store);
                     async move {
                         arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
                     }
-                }),
-            ),
-        );
+                },
+            ))
+            .with_check(slo_envelope_health_check(Arc::clone(&slo_guard))),
+    );
     let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
     if let Some(pipeline) = state.dispatch.as_ref() {
         reconciliation_sources
@@ -2909,7 +3005,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         health_registry,
         reconciliation_barrier,
     ));
-    build_router_with_readiness(state, readiness_gate)
+    build_router_with_readiness_and_slo_guard(state, readiness_gate, slo_guard)
 }
 
 /// Constrói o router completo do `arkhe-runtime` com um [`RuntimeReadinessGate`]
@@ -2921,7 +3017,7 @@ pub fn build_router_with_readiness(
     build_router_with_readiness_and_slo_guard(
         state,
         readiness_gate,
-        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::default())),
+        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env())),
     )
 }
 
