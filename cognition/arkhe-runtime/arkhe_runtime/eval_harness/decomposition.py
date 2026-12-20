@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import (
     EvaluationOutcome,
     ExperimentManifest,
@@ -39,15 +38,13 @@ class TaskResult:
             "scaffold_contribution": float(scaffold_contribution),
             "scaffolded_model_score": float(self.scaffolded_model_score),
         }
-        receipt_hash = hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "artifact_digest": manifest.artifact_digest(),
-                    "metrics": metrics,
-                    "task_name": self.task_name,
-                }
-            )
-        ).hexdigest()
+        receipt_hash = sha256_canonical(
+            {
+                "artifact_digest": manifest.artifact_digest(),
+                "metrics": metrics,
+                "task_name": self.task_name,
+            }
+        )
         outcome = (
             EvaluationOutcome.PASS
             if self.scaffolded_model_score >= min_scaffolded_score
