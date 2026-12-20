@@ -82,6 +82,9 @@ contract SafetyPlane is ISafetyPlaneV2 {
     bytes32 public constant VETO_REASON_UNSANITIZED_PII = keccak256("UNSANITIZED_PII");
     bytes32 public constant VETO_REASON_MISSING_HUMAN_OVERSIGHT = keccak256("MISSING_HUMAN_OVERSIGHT");
     bytes32 public constant VETO_REASON_MISSING_REGULATORY_TRAIL = keccak256("MISSING_REGULATORY_TRAIL");
+    bytes32 public constant VETO_REASON_INVALID_STRICT_CONTEXT = keccak256("INVALID_STRICT_CONTEXT");
+    bytes32 public constant VETO_REASON_CHAIN_ID_MISMATCH = keccak256("CHAIN_ID_MISMATCH");
+    bytes32 public constant VETO_REASON_POLICY_CONTEXT_MISMATCH = keccak256("POLICY_CONTEXT_MISMATCH");
 
     event SafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -687,6 +690,11 @@ contract SafetyPlane is ISafetyPlaneV2 {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
 
+        // Identificadores zerados nunca podem ser aprovados por omissão
+        if (proposalHash == bytes32(0) || modelId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION);
+        }
+
         // 4. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
         bytes32 policyId = activePolicyId;
         uint256 policyVersion = activePolicyVersion;
@@ -700,10 +708,10 @@ contract SafetyPlane is ISafetyPlaneV2 {
             return (false, ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH);
         }
         if (enforceScope) {
-            if (actionScope == bytes32(0) || record.actionScope != actionScope) {
+            if (actionScope == bytes32(0) || record.actionScope == bytes32(0) || record.actionScope != actionScope) {
                 return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
             }
-        } else if (requireActionScope && record.actionScope != bytes32(0)) {
+        } else if (requireActionScope) {
             return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         }
 
@@ -755,14 +763,23 @@ contract SafetyPlane is ISafetyPlaneV2 {
         return _evaluateAction(proposalHash, modelId, signerKey, actionScope, true);
     }
 
-    function _evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32, bytes32 actionScope, bool enforceScope)
-        internal
-        returns (bool allowed, bytes32 reasonCode)
-    {
+    function _evaluateAction(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 signerKey,
+        bytes32 actionScope,
+        bool enforceScope
+    ) internal returns (bool allowed, bytes32 reasonCode) {
         (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope);
         if (!allowed) {
             emit SafetyVetoRecorded(proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode);
             return (false, reasonCode);
+        }
+        if (signerKey == bytes32(0)) {
+            emit SafetyVetoRecorded(
+                proposalHash, modelId, activePolicyId, activePolicyVersion, ReasonCodes.REJECTED_POLICY_VIOLATION
+            );
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION);
         }
 
         return (true, ReasonCodes.APPROVED);
@@ -942,6 +959,69 @@ contract SafetyPlane is ISafetyPlaneV2 {
             return (false, baseReason, baseReason);
         }
 
+        return _evaluateComplianceChecks(actionType, payload, compliance, strictConsentRegistry);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avaliação somente leitura estrita (fail-closed contra contextos OOD, campos zerados ou omissos).
+    function isStrictContextAllowed(StrictSafetyContext calldata ctx, bytes calldata payload)
+        public
+        view
+        virtual
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        (bool baseAllowed, bytes32 baseReason) = _isActionAllowed(ctx.proposalHash, ctx.modelId, ctx.actionScope, true);
+        if (!baseAllowed) {
+            return (false, baseReason, baseReason);
+        }
+
+        if (ctx.signerKey == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, VETO_REASON_INVALID_STRICT_CONTEXT);
+        }
+        if (ctx.chainId == 0 || ctx.chainId != block.chainid) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, VETO_REASON_CHAIN_ID_MISMATCH);
+        }
+        if (
+            ctx.policyId == bytes32(0) || ctx.policyId != activePolicyId || ctx.policyVersion == 0
+                || ctx.policyVersion != activePolicyVersion
+        ) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, VETO_REASON_POLICY_CONTEXT_MISMATCH);
+        }
+        if (ctx.actionType == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+        }
+
+        uint256 maxGasCap = effectiveMaxGas(ctx.modelId);
+        if (maxGasCap == 0 || ctx.requestedMaxGas == 0 || ctx.requestedMaxGas > maxGasCap) {
+            return (false, ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
+        }
+
+        return _evaluateComplianceChecks(ctx.actionType, payload, ctx.compliance, true);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avaliação transacional estrita: emite `SafetyVetoRecorded` em caso de rejeição e não muta orçamento.
+    function evaluateStrictAction(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        virtual
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        (allowed, reasonCode, vetoReason) = isStrictContextAllowed(ctx, payload);
+        if (!allowed) {
+            emit SafetyVetoRecorded(ctx.proposalHash, ctx.modelId, activePolicyId, activePolicyVersion, reasonCode);
+            return (false, reasonCode, vetoReason);
+        }
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
+
+    function _evaluateComplianceChecks(
+        bytes32 actionType,
+        bytes calldata payload,
+        ComplianceContext calldata compliance,
+        bool forceStrictConsent
+    ) internal view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason) {
         // 1. Guarda de PII bruto no payload (fail-closed)
         if (containsRawPiiPattern(payload)) {
             return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_RAW_PII_IN_PAYLOAD);
@@ -970,9 +1050,9 @@ contract SafetyPlane is ISafetyPlaneV2 {
             }
         }
 
-        // 5. Validação do registro de consent_scope
+        // 5. Validação do registro de consent_scope (sem aprovação por omissão quando purposeHash está definido)
         if (compliance.consentScope == bytes32(0)) {
-            if (strictConsentRegistry) {
+            if (forceStrictConsent) {
                 return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_MISSING);
             }
         } else {
@@ -986,7 +1066,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
             if (compliance.piiExposed && !policy.allowsPii) {
                 return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
             }
-            if (policy.purposeHash != bytes32(0) && actionType != bytes32(0) && policy.purposeHash != actionType) {
+            if (policy.purposeHash != bytes32(0) && policy.purposeHash != actionType) {
                 return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
             }
         }

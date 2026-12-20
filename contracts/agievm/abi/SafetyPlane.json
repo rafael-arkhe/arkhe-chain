@@ -104,6 +104,19 @@
     },
     {
       "inputs": [],
+      "name": "VETO_REASON_CHAIN_ID_MISMATCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "VETO_REASON_CONSENT_SCOPE_EXPIRED",
       "outputs": [
         {
@@ -156,6 +169,19 @@
     },
     {
       "inputs": [],
+      "name": "VETO_REASON_INVALID_STRICT_CONTEXT",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "VETO_REASON_MISSING_HUMAN_OVERSIGHT",
       "outputs": [
         {
@@ -183,6 +209,19 @@
     {
       "inputs": [],
       "name": "VETO_REASON_PII_WITHOUT_CONSENT",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "VETO_REASON_POLICY_CONTEXT_MISMATCH",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -733,6 +772,129 @@
     {
       "inputs": [
         {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "requestedMaxGas",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionType",
+              "type": "bytes32"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "bytes32",
+                  "name": "consentScope",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "piiCommitment",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "regulatoryTrailHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "piiExposed",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "piiSanitized",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "decree13135HumanOversight",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "lgpdAnonymizationOpinion",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct ISafetyPlane.ComplianceContext",
+              "name": "compliance",
+              "type": "tuple"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.StrictSafetyContext",
+          "name": "ctx",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "payload",
+          "type": "bytes"
+        }
+      ],
+      "name": "evaluateStrictAction",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "vetoReason",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -1174,6 +1336,129 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "signerKey",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint256",
+              "name": "requestedMaxGas",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionType",
+              "type": "bytes32"
+            },
+            {
+              "components": [
+                {
+                  "internalType": "bytes32",
+                  "name": "consentScope",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "piiCommitment",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bytes32",
+                  "name": "regulatoryTrailHash",
+                  "type": "bytes32"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "piiExposed",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "piiSanitized",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "decree13135HumanOversight",
+                  "type": "bool"
+                },
+                {
+                  "internalType": "bool",
+                  "name": "lgpdAnonymizationOpinion",
+                  "type": "bool"
+                }
+              ],
+              "internalType": "struct ISafetyPlane.ComplianceContext",
+              "name": "compliance",
+              "type": "tuple"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.StrictSafetyContext",
+          "name": "ctx",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes",
+          "name": "payload",
+          "type": "bytes"
+        }
+      ],
+      "name": "isStrictContextAllowed",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "vetoReason",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -2815,7 +3100,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
+  "abi_sha256": "b9c1c4052213c43f9e7af3410adc174b99eef70ce75b3cdd39f32a67c7d12b9a",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
