@@ -16,8 +16,8 @@ pub use evidential::{
 };
 
 pub use ipc::{
-    build_health_registry, send_ipc_command, serve_unix_socket,
-    serve_unix_socket_with_persistence_and_shutdown,
+    build_health_registry, build_health_registry_with_envelope, send_ipc_command,
+    serve_unix_socket, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_persistence_policy_and_shutdown,
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
     ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
