@@ -6,12 +6,12 @@ import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 const require=createRequire(import.meta.url);
-const {createDashboardServer,integrationHealth}=require('../dashboard-http.cjs');
+const {createDashboardServer,integrationHealth,CSP}=require('../dashboard-http.cjs');
 test('HTTP serves v27 with CSP, no inline handlers, no arbitrary paths or mutation routes',async(t)=>{
  const server=createDashboardServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
  const url=`http://127.0.0.1:${server.address().port}`;
  const response=await fetch(url);const html=await response.text();assert.equal(response.status,200);assert.ok(html.includes('v27.0'));assert.ok(!html.includes('onclick='));
- const csp=response.headers.get('content-security-policy');assert.ok(csp.includes("script-src 'self'"));assert.ok(!csp.includes('unsafe-eval'));assert.ok(csp.includes("frame-ancestors 'none'"));
+ const csp=response.headers.get('content-security-policy');assert.ok(CSP.includes("script-src-attr 'none'"));assert.ok(csp.includes("script-src 'self'"));assert.ok(csp.includes("script-src-attr 'none'"));assert.ok(!csp.includes('unsafe-eval'));assert.ok(csp.includes("frame-ancestors 'none'"));
  for(const asset of ['/dashboard.js','/protocol.js','/dashboard.css','/three.min.js'])assert.equal((await fetch(url+asset)).status,200);
  assert.equal((await fetch(url+'/api/work',{method:'POST'})).status,405);
  assert.equal((await fetch(url+'/../package.json')).status,404);
@@ -30,7 +30,7 @@ test('read-only integration health keeps kernel credentials server-side',async()
  }finally{rmSync(directory,{recursive:true,force:true});}
 });
 test('dashboard source has no fake MMR peaks, eval, or inline event injection',()=>{
- const source=readFileSync(new URL('../public/dashboard.js',import.meta.url),'utf8');assert.ok(!source.includes('onclick='));assert.ok(!source.includes('mmrLeaves || 4'));assert.ok(!source.includes('eval('));assert.ok(source.includes('mmrLeaves ?? 0'));assert.ok(source.includes('parseFrame(evt.data)'));
+ const source=readFileSync(new URL('../public/dashboard.js',import.meta.url),'utf8');assert.ok(!source.includes('onclick='));assert.ok(!source.includes('.innerHTML'));assert.ok(!source.includes('mmrLeaves || 4'));assert.ok(!source.includes('eval('));assert.ok(source.includes('mmrLeaves ?? 0'));assert.ok(source.includes('parseFrame(evt.data)'));
 });
 test('installed service reads only aggregate kernel health through the user observer, without shared credentials',async()=>{
  const calls=[];const health=await integrationHealth({legacyHealth:()=>true,fetchImpl:async(url,options)=>{calls.push({url,options});return {ok:true,json:async()=>({status:'healthy'})}}});

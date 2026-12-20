@@ -37,6 +37,13 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.ok(existsSync(resolve(root, 'public/govtech/offline.html')), 'offline verifier HTML must exist');
   assert.ok(existsSync(resolve(root, 'public/govtech/verify.mjs')), 'offline verifier script must exist');
   assert.match(nextConfig, /connect-src 'none'/);
+  assert.match(nextConfig, /script-src-attr 'none'/);
+  assert.match(nextConfig, /object-src 'none'/);
+  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.match(
+    nextConfig,
+    /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler/,
+  );
 });
 
 test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/ui', () => {

@@ -63,10 +63,13 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+    DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+    ISOFLOP_EMPIRICAL_REPORT_VERSION,
     ISOFLOP_SCALING_FITTER_VERSION,
     REQUIRED_ISOFLOP_LADDER_SCALES_M,
     TARGET_RUN_LADDER_GATE_MIN_PARAMS,
     AllocationRegime,
+    IsoFlopEmpiricalRunReport,
     IsoFlopGateDecision,
     IsoFlopGateStatus,
     IsoFlopPoint,
@@ -77,9 +80,13 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     IsoFlopScalingForecast,
     IsoFlopTargetAllocation,
     IsoFlopTargetSpec,
+    compute_isoflop_prediction_error_pct,
     evaluate_isoflop_f4_gate,
     fit_isoflop_rung_optimum,
     fit_isoflop_scaling_and_emit_forecast,
+    fit_log_log_loss_curve,
+    validate_required_ladder_scales_m,
+    verify_isoflop_empirical_report,
     verify_isoflop_scaling_forecast,
 )
 
@@ -88,8 +95,10 @@ LATENCY_BUDGET_POLICY_VERSION = "arkhe.f4.latency-budget-policy.v1"
 FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
-ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = (50, 200, 500)
-ISOFLOP_REQUIRED_RUNG_PARAMS: tuple[int, ...] = (50_000_000, 200_000_000, 500_000_000)
+ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = REQUIRED_ISOFLOP_LADDER_SCALES_M
+ISOFLOP_REQUIRED_RUNG_PARAMS: tuple[int, ...] = tuple(
+    scale_m * 1_000_000 for scale_m in REQUIRED_ISOFLOP_LADDER_SCALES_M
+)
 ISOFLOP_LOCAL_FIRST_MIN_PARAMS = 1_000_000_000
 ISOFLOP_LOCAL_FIRST_MAX_PARAMS = 8_000_000_000
 ISOFLOP_FRONTIER_MIN_PARAMS = 30_000_000_000
@@ -3239,47 +3248,25 @@ def _fit_isoflop_log_log_curve(
     *,
     target_flop_budget: float,
 ) -> tuple[float, float, float, float]:
-    """Ajusta curva IsoFLOP log-log `log(loss) = a + b * log(flop_budget)` e extrapola para o alvo."""
+    """Delega ajuste da curva IsoFLOP log-log ao ajustador canônico `isoflop_scaling_fitter`."""
     ordered = sorted(points, key=lambda pt: (pt.param_count, pt.flop_budget))
-    xs = [math.log(float(pt.flop_budget)) for pt in ordered]
-    ys = [math.log(float(pt.validation_loss)) for pt in ordered]
-    x_bar = _mean(xs)
-    y_bar = _mean(ys)
-    sxx = sum((x - x_bar) ** 2 for x in xs)
-    if sxx <= 0.0:
-        raise IsoFlopPreregistrationError(
-            "Curva IsoFLOP degenerada: pontos devem cobrir orçamentos FLOP distintos.",
-            reason="degenerate_isoflop_curve",
-            invariant="F0-I08",
+    try:
+        return fit_log_log_loss_curve(
+            [float(pt.flop_budget) for pt in ordered],
+            [float(pt.validation_loss) for pt in ordered],
+            target_flop_budget=target_flop_budget,
         )
-    sxy = sum((x - x_bar) * (y - y_bar) for x, y in zip(xs, ys, strict=True))
-    slope = sxy / sxx
-    intercept = y_bar - slope * x_bar
-    sst = sum((y - y_bar) ** 2 for y in ys)
-    sse = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys, strict=True))
-    r_squared = 1.0 - (sse / sst) if sst > 0.0 else 1.0
-    r_squared = min(1.0, max(0.0, r_squared))
-
-    extrapolated_log_loss = intercept + slope * math.log(float(target_flop_budget))
-    if not math.isfinite(extrapolated_log_loss) or extrapolated_log_loss > 700.0:
-        raise IsoFlopPreregistrationError(
-            "Extrapolação IsoFLOP produziu perda não finita ou instável.",
-            reason="non_finite_isoflop_extrapolation",
-            invariant="F0-I08",
+    except IsoFlopScalingError as exc:
+        mapped_reason = (
+            "degenerate_isoflop_curve"
+            if exc.reason in {"degenerate_compute_grid", "insufficient_isoflop_rungs"}
+            else exc.reason
         )
-    extrapolated_loss = math.exp(extrapolated_log_loss)
-    if not math.isfinite(extrapolated_loss) or extrapolated_loss <= 0.0:
         raise IsoFlopPreregistrationError(
-            "Extrapolação IsoFLOP produziu perda inválida.",
-            reason="invalid_isoflop_extrapolation",
-            invariant="F0-I08",
-        )
-    return (
-        round(intercept, 6),
-        round(slope, 6),
-        round(r_squared, 6),
-        round(extrapolated_loss, 6),
-    )
+            str(exc),
+            reason=mapped_reason,
+            invariant=exc.invariant or "F0-I08",
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -3615,18 +3602,22 @@ def validate_isoflop_preregistration(
                 invariant="F0-I10",
             )
 
-    present_rung_params = {pt.param_count for pt in spec.points}
-    missing_rungs = [
-        rung for rung in ISOFLOP_REQUIRED_RUNG_PARAMS if rung not in present_rung_params
-    ]
-    if missing_rungs:
-        missing_labels = ", ".join(f"{rung // 1_000_000}M" for rung in missing_rungs)
+    present_rung_scales_m = {
+        pt.param_count // 1_000_000
+        for pt in spec.points
+        if pt.param_count % 1_000_000 == 0 and pt.param_count >= 1_000_000
+    }
+    try:
+        validate_required_ladder_scales_m(
+            present_rung_scales_m,
+            required_scales_m=REQUIRED_ISOFLOP_LADDER_SCALES_M,
+        )
+    except IsoFlopScalingError as exc:
         raise IsoFlopPreregistrationError(
-            f"Escada IsoFLOP incompleta: faltam degraus de referência obrigatórios ({missing_labels}) "
-            "para progressão 50M -> 200M -> 500M antes do treino alvo.",
+            str(exc),
             reason="missing_isoflop_reference_rungs",
             invariant="F0-I08",
-        )
+        ) from exc
 
     target_total_params = canonical_spec["target_total_params"]
     target_tokens = canonical_spec["target_tokens"]
@@ -3905,6 +3896,7 @@ __all__ = [
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
+    "DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT",
     "DEFAULT_MAX_ADAPTATION_INTERACTIONS",
     "DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP",
     "DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY",
@@ -3916,6 +3908,7 @@ __all__ = [
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
     "FORBIDDEN_FORECAST_USES",
     "FRONTIER_STABILITY_CERTIFICATE_VERSION",
+    "ISOFLOP_EMPIRICAL_REPORT_VERSION",
     "ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN",
     "ISOFLOP_FRONTIER_MIN_PARAMS",
     "ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM",
@@ -3943,6 +3936,7 @@ __all__ = [
     "ForecastMisuseError",
     "FrontierStabilityCertificate",
     "IneligibleObservationError",
+    "IsoFlopEmpiricalRunReport",
     "IsoFlopGateDecision",
     "IsoFlopGateError",
     "IsoFlopGateStatus",
@@ -3971,6 +3965,7 @@ __all__ = [
     "compute_continual_efficiency_metric",
     "detect_regime_shift",
     "emit_isoflop_scaling_forecast",
+    "compute_isoflop_prediction_error_pct",
     "evaluate_isoflop_f4_gate",
     "export_frontier_stability_certificate",
     "fit_isoflop_rung_optimum",
@@ -3986,5 +3981,6 @@ __all__ = [
     "validate_observation_latency",
     "validate_series_latency_budget",
     "verify_frontier_stability_certificate",
+    "verify_isoflop_empirical_report",
     "verify_isoflop_scaling_forecast",
 ]

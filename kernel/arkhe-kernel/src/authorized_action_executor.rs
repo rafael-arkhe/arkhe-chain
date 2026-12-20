@@ -271,6 +271,90 @@ impl fmt::Display for BlockedCode {
     }
 }
 
+/// Classificação explícita de reversibilidade de efeitos colaterais de uma ação (`AAE-3`).
+///
+/// Alinhada ao contrato consolidado de reversibilidade: todo comando físico de atuador
+/// é classificado de forma fail-closed como [`Self::Irreversible`], exigindo registro
+/// pré-execução (`Prepare`/`Uncertain`) e bloqueio de rollback em memória.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum EffectReversibility {
+    /// Efeito estritamente local e reversível em memória antes de qualquer despacho físico.
+    ReversibleInMemory = 1,
+    /// Efeito compensável por ação explícita de compensação (bloqueia rollback silencioso em memória).
+    Compensatable = 2,
+    /// Efeito físico irreversível (padrão conservador fail-closed para todo comando de atuador).
+    #[default]
+    Irreversible = 3,
+}
+
+impl EffectReversibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReversibleInMemory => "ReversibleInMemory",
+            Self::Compensatable => "Compensatable",
+            Self::Irreversible => "Irreversible",
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ReversibleInMemory),
+            2 => Some(Self::Compensatable),
+            3 => Some(Self::Irreversible),
+            _ => None,
+        }
+    }
+
+    pub fn from_persisted(raw: &str) -> Result<Self, String> {
+        match raw {
+            "ReversibleInMemory" => Ok(Self::ReversibleInMemory),
+            "Compensatable" => Ok(Self::Compensatable),
+            "Irreversible" => Ok(Self::Irreversible),
+            other => Err(format!(
+                "classificação EffectReversibility inválida no armazenamento: '{other}'"
+            )),
+        }
+    }
+
+    /// Indica se o efeito admite rollback em memória após reserva pré-execução.
+    pub const fn allows_in_memory_rollback(self) -> bool {
+        matches!(self, Self::ReversibleInMemory)
+    }
+
+    /// Indica se tentativas de rollback exigem rota explícita de parada segura física.
+    pub const fn requires_safe_stop_on_rollback(self) -> bool {
+        !self.allows_in_memory_rollback()
+    }
+}
+
+impl fmt::Display for EffectReversibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resultado normativo de recuperação/reconciliação de efeitos irreversíveis após `Prepare`/`Uncertain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrreversibleRecoveryOutcome {
+    /// Rollback em memória bloqueado fail-closed; exige parada segura física e reconciliação explícita.
+    SafeStopRequired {
+        nonce: Digest32,
+        proposal_hash: Digest32,
+        reversibility: EffectReversibility,
+        reason: String,
+    },
+    /// Parada segura física confirmada e reconciliada de forma durável, preservando o bloqueio de replay.
+    ReconciledPhysicalStop {
+        nonce: Digest32,
+        proposal_hash: Digest32,
+        reversibility: EffectReversibility,
+        reconciled_by: String,
+        reconciled_at_ns: i64,
+        reason: String,
+    },
+}
+
 /// Proposta de comando de atuador enviada pelo controlador.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionProposal {
@@ -287,6 +371,16 @@ pub struct ActionProposal {
     /// Posição articular solicitada em rad.
     pub requested_position_rad: f64,
     pub payload: Vec<u8>,
+}
+
+impl ActionProposal {
+    /// Classificação normativa de reversibilidade de todo comando físico de atuador.
+    ///
+    /// Comandos físicos de atuadores são invariavelmente [`EffectReversibility::Irreversible`]
+    /// e nunca podem ser rebaixados para rollback em memória após a fase `Prepare`/`Uncertain`.
+    pub const fn effect_reversibility(&self) -> EffectReversibility {
+        EffectReversibility::Irreversible
+    }
 }
 
 /// Comando validado e limitado pela `SafetyPlane` pré-token.
@@ -308,6 +402,13 @@ pub struct SafeActuatorCommand {
     /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
     pub dual_channel_receipt_hash: Option<[u8; 32]>,
     pub payload: Vec<u8>,
+}
+
+impl SafeActuatorCommand {
+    /// Classificação normativa de reversibilidade do comando físico já validado pela `SafetyPlane`.
+    pub const fn effect_reversibility(&self) -> EffectReversibility {
+        EffectReversibility::Irreversible
+    }
 }
 
 /// Contrato síncrono da `SafetyPlane` consultada pelo `AuthorizedActionExecutor`
@@ -361,10 +462,13 @@ pub trait SafetyPlaneClient: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum NonceRecordState {
-    /// Nonce reservado e sincronizado antes do despacho físico; resultado externo ainda incerto.
+    /// Nonce reservado e sincronizado na barreira pré-execução (`Prepare`) antes do despacho físico;
+    /// resultado externo ainda incerto.
     Uncertain = 1,
     /// Despacho confirmado com sucesso pelo atuador/barramento.
     Completed = 2,
+    /// Parada segura física reconciliada explicitamente após estado `Uncertain`, mantendo bloqueio de replay.
+    ReconciledSafeStop = 3,
 }
 
 impl NonceRecordState {
@@ -372,6 +476,7 @@ impl NonceRecordState {
         match self {
             Self::Uncertain => "UNCERTAIN",
             Self::Completed => "COMPLETED",
+            Self::ReconciledSafeStop => "RECONCILED_SAFE_STOP",
         }
     }
 
@@ -379,6 +484,7 @@ impl NonceRecordState {
         match raw {
             1 => Some(Self::Uncertain),
             2 => Some(Self::Completed),
+            3 => Some(Self::ReconciledSafeStop),
             _ => None,
         }
     }
@@ -393,6 +499,7 @@ pub struct DurableNonceEntry {
     pub context_id: Digest32,
     pub consumed_at_ns: i64,
     pub state: NonceRecordState,
+    pub reversibility: EffectReversibility,
 }
 
 /// Registro de ação em estado `UNCERTAIN` exposto para reconciliação segura (`AAE-3`).
@@ -403,19 +510,25 @@ pub struct UncertainActionRecord {
     pub state_hash: Digest32,
     pub context_id: Digest32,
     pub consumed_at_ns: i64,
+    pub reversibility: EffectReversibility,
 }
 
-/// Contrato síncrono de persistência durável de nonces com semântica `UNCERTAIN -> COMPLETED` (`AAE-2`, `AAE-3`).
+/// Contrato síncrono de persistência durável de nonces com semântica
+/// `Prepare/UNCERTAIN -> COMPLETED | RECONCILED_SAFE_STOP` (`AAE-2`, `AAE-3`).
 pub trait DurableNonceJournal: Send + Sync {
     /// Verifica saúde do journal (fail-closed em caso de corrupção ou handle encerrado).
     fn health_check(&self) -> Result<(), (BlockedCode, String)>;
 
     /// Reserva e sincroniza de forma durável (`fdatasync`) o nonce em estado `UNCERTAIN`
-    /// obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
+    /// (`Prepare`) obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String>;
 
     /// Registra de forma durável a transição `UNCERTAIN -> COMPLETED` após sucesso no despacho.
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String>;
+
+    /// Registra de forma durável e sincronizada (`fdatasync`) a transição
+    /// `UNCERTAIN -> RECONCILED_SAFE_STOP` após confirmação de parada segura física.
+    fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String>;
 
     /// Reproduz todas as entradas válidas do journal (verificando integridade fail-closed).
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String>;
@@ -1751,6 +1864,7 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
 fn pack_rt_nonce_entry(entry: &DurableNonceEntry) -> [u8; RT_FRAME_PAYLOAD_BYTES] {
     let mut buf = [0u8; RT_FRAME_PAYLOAD_BYTES];
     buf[0] = entry.state as u8;
+    buf[1] = entry.reversibility as u8;
     buf[8..40].copy_from_slice(&entry.nonce.0);
     buf[40..72].copy_from_slice(&entry.proposal_hash.0);
     buf[72..104].copy_from_slice(&entry.state_hash.0);
@@ -1763,6 +1877,8 @@ fn pack_rt_nonce_entry(entry: &DurableNonceEntry) -> [u8; RT_FRAME_PAYLOAD_BYTES
 fn unpack_rt_nonce_entry(buf: &[u8; RT_FRAME_PAYLOAD_BYTES]) -> Result<DurableNonceEntry, String> {
     let state = NonceRecordState::from_u8(buf[0])
         .ok_or_else(|| format!("estado inválido ({}) em quadro RtFrameShm", buf[0]))?;
+    let reversibility = EffectReversibility::from_u8(buf[1])
+        .ok_or_else(|| format!("reversibilidade inválida ({}) em quadro RtFrameShm", buf[1]))?;
     let mut nonce = [0u8; 32];
     let mut proposal_hash = [0u8; 32];
     let mut state_hash = [0u8; 32];
@@ -1779,6 +1895,7 @@ fn unpack_rt_nonce_entry(buf: &[u8; RT_FRAME_PAYLOAD_BYTES]) -> Result<DurableNo
         context_id: Digest32(context_id),
         consumed_at_ns,
         state,
+        reversibility,
     })
 }
 
@@ -1787,7 +1904,7 @@ fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNA
     buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
     buf[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
     buf[6] = entry.state as u8;
-    buf[7] = 0;
+    buf[7] = entry.reversibility as u8;
     buf[8..16].copy_from_slice(&sequence.to_le_bytes());
     buf[16..48].copy_from_slice(&entry.nonce.0);
     buf[48..80].copy_from_slice(&entry.proposal_hash.0);
@@ -1820,6 +1937,15 @@ fn decode_journal_entry(
             buf[6]
         )
     })?;
+    let reversibility = match buf[7] {
+        // Entradas legadas v1 gravadas com byte reservado 0 assumem padrão conservador fail-closed.
+        0 => EffectReversibility::Irreversible,
+        raw => EffectReversibility::from_u8(raw).ok_or_else(|| {
+            format!(
+                "reversibilidade inválida ({raw}) na entrada {expected_sequence} do journal mmap"
+            )
+        })?,
+    };
     let seq = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     if seq != expected_sequence {
         return Err(format!(
@@ -1849,6 +1975,7 @@ fn decode_journal_entry(
         context_id: Digest32(context_id),
         consumed_at_ns,
         state,
+        reversibility,
     })
 }
 
@@ -2369,6 +2496,12 @@ impl DurableNonceJournal for MmapNonceJournal {
         self.append_entry(&completed, false)
     }
 
+    fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        let mut reconciled = *entry;
+        reconciled.state = NonceRecordState::ReconciledSafeStop;
+        self.append_entry(&reconciled, true)
+    }
+
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
         self.drain_pending(false)?;
         let guard = self
@@ -2394,6 +2527,7 @@ impl DurableNonceJournal for MmapNonceJournal {
                 state_hash: e.state_hash,
                 context_id: e.context_id,
                 consumed_at_ns: e.consumed_at_ns,
+                reversibility: e.reversibility,
             })
             .collect())
     }
@@ -3111,6 +3245,7 @@ pub struct ExecutionReceipt {
     pub safety_evaluated_before_token: bool,
     /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
     pub dual_channel_receipt_hash: Option<[u8; 32]>,
+    pub effect_reversibility: EffectReversibility,
     pub actuator_response: Vec<u8>,
 }
 
@@ -3182,7 +3317,8 @@ fn open_and_initialize_sqlite(
              state_hash BLOB NOT NULL,
              context_id BLOB NOT NULL,
              consumed_at_ns INTEGER NOT NULL,
-             status TEXT NOT NULL DEFAULT 'UNCERTAIN'
+             status TEXT NOT NULL DEFAULT 'UNCERTAIN',
+             effect_reversibility TEXT NOT NULL DEFAULT 'Irreversible'
          );
          CREATE TABLE IF NOT EXISTS broker_kill_switch_audit(
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3195,22 +3331,24 @@ fn open_and_initialize_sqlite(
     )
     .map_err(|e| format!("falha ao inicializar schema de auditoria SQLite: {e}"))?;
 
-    // Migração idempotente caso um banco antigo não possua a coluna `status`.
-    let has_status_col: bool = {
+    // Migração idempotente caso um banco antigo não possua `status` ou `effect_reversibility`.
+    let (has_status_col, has_reversibility_col): (bool, bool) = {
         let mut stmt = conn
             .prepare("PRAGMA table_info(aae_consumed_nonces)")
             .map_err(|e| format!("falha ao inspecionar colunas de aae_consumed_nonces: {e}"))?;
         let cols = stmt
             .query_map([], |r| r.get::<_, String>(1))
             .map_err(|e| format!("falha ao ler colunas de aae_consumed_nonces: {e}"))?;
-        let mut found = false;
+        let mut found_status = false;
+        let mut found_reversibility = false;
         for col in cols {
-            if col.map_err(|e| e.to_string())? == "status" {
-                found = true;
-                break;
+            match col.map_err(|e| e.to_string())?.as_str() {
+                "status" => found_status = true,
+                "effect_reversibility" => found_reversibility = true,
+                _ => {}
             }
         }
-        found
+        (found_status, found_reversibility)
     };
     if !has_status_col {
         conn.execute(
@@ -3218,6 +3356,17 @@ fn open_and_initialize_sqlite(
             [],
         )
         .map_err(|e| format!("falha ao migrar coluna status em aae_consumed_nonces: {e}"))?;
+    }
+    if !has_reversibility_col {
+        conn.execute(
+            "ALTER TABLE aae_consumed_nonces ADD COLUMN effect_reversibility TEXT NOT NULL DEFAULT 'Irreversible'",
+            [],
+        )
+        .map_err(|e| {
+            format!(
+                "falha ao migrar coluna effect_reversibility em aae_consumed_nonces: {e}"
+            )
+        })?;
     }
 
     // Inicializa broker_global_kill_switch somente se a tabela ainda não existir.
@@ -3403,9 +3552,9 @@ fn project_entries_into_sqlite(
     {
         let mut stmt = tx
             .prepare_cached(
-                "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(nonce) DO UPDATE SET status = excluded.status",
+                "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status, effect_reversibility)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(nonce) DO UPDATE SET status = excluded.status, effect_reversibility = excluded.effect_reversibility",
             )
             .map_err(|e| format!("falha ao preparar projeção SQLite: {e}"))?;
         for rec in entries {
@@ -3416,6 +3565,7 @@ fn project_entries_into_sqlite(
                 &rec.context_id.0[..],
                 rec.consumed_at_ns,
                 rec.state.as_str(),
+                rec.reversibility.as_str(),
             ])
             .map_err(|e| format!("falha ao projetar nonce no SQLite de auditoria: {e}"))?;
         }
@@ -3428,7 +3578,7 @@ fn project_entries_into_sqlite(
 fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns
+            "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns, effect_reversibility
              FROM aae_consumed_nonces
              WHERE status = 'UNCERTAIN'
              ORDER BY consumed_at_ns ASC",
@@ -3442,12 +3592,13 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
                 r.get::<_, Vec<u8>>(2)?,
                 r.get::<_, Vec<u8>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })
         .map_err(|e| format!("falha ao ler ações UNCERTAIN no SQLite: {e}"))?;
     let mut out = Vec::new();
     for row in rows {
-        let (n, p, s, c, ts) = row.map_err(|e| e.to_string())?;
+        let (n, p, s, c, ts, rev_raw) = row.map_err(|e| e.to_string())?;
         let nonce: [u8; 32] = n
             .try_into()
             .map_err(|_| "nonce corrompido em aae_consumed_nonces".to_owned())?;
@@ -3460,12 +3611,14 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
         let context_id: [u8; 32] = c
             .try_into()
             .map_err(|_| "context_id corrompido em aae_consumed_nonces".to_owned())?;
+        let reversibility = EffectReversibility::from_persisted(&rev_raw)?;
         out.push(UncertainActionRecord {
             nonce: Digest32(nonce),
             proposal_hash: Digest32(proposal_hash),
             state_hash: Digest32(state_hash),
             context_id: Digest32(context_id),
             consumed_at_ns: ts,
+            reversibility,
         });
     }
     Ok(out)
@@ -4122,6 +4275,124 @@ impl<
         query_uncertain_from_sqlite(conn)
     }
 
+    /// Bloqueia de forma fail-closed qualquer tentativa de rollback em memória após a barreira
+    /// pré-execução (`Prepare`/`Uncertain`) para comandos físicos de atuadores (`AAE-3`).
+    ///
+    /// Nunca remove `nonce` da tabela concorrente de nonces (`nonce_shards`) nem apaga o registro
+    /// `Uncertain` do journal durável/SQLite, roteando obrigatoriamente para
+    /// [`IrreversibleRecoveryOutcome::SafeStopRequired`].
+    pub fn attempt_in_memory_rollback(
+        &self,
+        nonce: Digest32,
+        reason: &str,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para rollback".into());
+        };
+        if entry.state == NonceRecordState::ReconciledSafeStop {
+            return Err(
+                "ação irreversível já reconciliada em parada segura física; rollback em memória proibido"
+                    .into(),
+            );
+        }
+        if entry.reversibility.requires_safe_stop_on_rollback() {
+            let trimmed = reason.trim();
+            let detail = if trimmed.is_empty() {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {}: parada segura física obrigatória",
+                    entry.reversibility
+                )
+            } else {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {} ({trimmed}): parada segura física obrigatória",
+                    entry.reversibility
+                )
+            };
+            return Ok(IrreversibleRecoveryOutcome::SafeStopRequired {
+                nonce: entry.nonce,
+                proposal_hash: entry.proposal_hash,
+                reversibility: entry.reversibility,
+                reason: detail,
+            });
+        }
+        Err(format!(
+            "rollback em memória bloqueado fail-closed no executor físico para efeito {}",
+            entry.reversibility
+        ))
+    }
+
+    /// Reconcilia explicitamente uma ação física em estado `Uncertain` por meio da rota de
+    /// parada segura física (`AAE-3`).
+    ///
+    /// Ordem fail-closed:
+    /// 1. Valida que o nonce está em estado `Uncertain` com efeito que exige parada segura;
+    /// 2. Engaja o kill switch global de forma persistente e monotônica via `AuthenticatedOperator`;
+    /// 3. Persiste `NonceRecordState::ReconciledSafeStop` com `fdatasync` no journal durável e
+    ///    projeta no SQLite, preservando permanentemente o bloqueio contra replay do `nonce`.
+    pub fn reconcile_physical_safe_stop(
+        &self,
+        nonce: Digest32,
+        operator: &AuthenticatedOperator,
+        reason: &str,
+        now_ns: i64,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err("motivo é obrigatório para reconciliar parada segura física".into());
+        }
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para reconciliação".into());
+        };
+        if entry.state != NonceRecordState::Uncertain {
+            return Err(format!(
+                "reconciliação de parada segura exige estado UNCERTAIN; estado atual: {}",
+                entry.state.as_str()
+            ));
+        }
+        if !entry.reversibility.requires_safe_stop_on_rollback() {
+            return Err(format!(
+                "reconciliação de parada segura física não aplicável a efeito {}",
+                entry.reversibility
+            ));
+        }
+
+        // Engaja o kill switch global ANTES de encerrar o estado Uncertain no journal.
+        self.engage_kill_switch(operator, trimmed, now_ns)?;
+
+        self.journal.mark_reconciled_safe_stop(&entry)?;
+        let mut reconciled_entry = entry;
+        reconciled_entry.state = NonceRecordState::ReconciledSafeStop;
+
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            "lock de SQLite envenenado ao projetar reconciliação de parada segura".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err(
+                "handle SQLite desconectado ao projetar reconciliação de parada segura".to_owned(),
+            );
+        };
+        project_entries_into_sqlite(conn, &[reconciled_entry])?;
+
+        Ok(IrreversibleRecoveryOutcome::ReconciledPhysicalStop {
+            nonce: entry.nonce,
+            proposal_hash: entry.proposal_hash,
+            reversibility: entry.reversibility,
+            reconciled_by: operator.as_str().to_owned(),
+            reconciled_at_ns: now_ns,
+            reason: trimmed.to_owned(),
+        })
+    }
+
     /// Executa verificação ativa do watchdog sobre `journal`, `nonce_db`, kill switch,
     /// `safety_plane` e `authorization_store`.
     pub fn verify_health(&self) -> Result<(), (BlockedCode, String)> {
@@ -4456,6 +4727,7 @@ impl<
             };
         }
 
+        let reversibility = proposal.effect_reversibility();
         let journal_entry = DurableNonceEntry {
             nonce: proposal.nonce,
             proposal_hash: proposal.proposal_hash,
@@ -4463,6 +4735,7 @@ impl<
             context_id: proposal.context_id,
             consumed_at_ns: now_ns,
             state: NonceRecordState::Uncertain,
+            reversibility,
         };
         if let Err(err) = self.journal.reserve_uncertain(&journal_entry) {
             self.nonce_db_healthy.store(false, Ordering::Release);
@@ -4494,6 +4767,7 @@ impl<
                     watchdog_stage: safe_command.watchdog_stage,
                     safety_evaluated_before_token: true,
                     dual_channel_receipt_hash: safe_command.dual_channel_receipt_hash,
+                    effect_reversibility: reversibility,
                     actuator_response,
                 })
             }
@@ -4629,6 +4903,18 @@ mod contract_tests {
             Ok(())
         }
 
+        fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
+            let slot = guard
+                .get_mut(&entry.nonce.0)
+                .ok_or_else(|| "nonce não reservado".to_owned())?;
+            slot.state = NonceRecordState::ReconciledSafeStop;
+            Ok(())
+        }
+
         fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
             let guard = self
                 .entries
@@ -4651,6 +4937,7 @@ mod contract_tests {
                     state_hash: e.state_hash,
                     context_id: e.context_id,
                     consumed_at_ns: e.consumed_at_ns,
+                    reversibility: e.reversibility,
                 })
                 .collect())
         }
@@ -4695,6 +4982,7 @@ mod contract_tests {
             context_id: Digest32([0xD1; 32]),
             consumed_at_ns: 1_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
         let completed_entry = DurableNonceEntry {
             nonce: Digest32([0xA2; 32]),
@@ -4703,6 +4991,7 @@ mod contract_tests {
             context_id: Digest32([0xD2; 32]),
             consumed_at_ns: 2_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         journal.reserve_uncertain(&uncertain_entry).unwrap();
@@ -4818,6 +5107,7 @@ mod contract_tests {
             context_id: Digest32([0xE4; 32]),
             consumed_at_ns: 10_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
         let entry_completed = DurableNonceEntry {
             nonce: Digest32([0xF1; 32]),
@@ -4826,6 +5116,7 @@ mod contract_tests {
             context_id: Digest32([0xF4; 32]),
             consumed_at_ns: 20_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         {
@@ -4932,6 +5223,7 @@ mod contract_tests {
                     context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
                     consumed_at_ns: (i as i64) + 1,
                     state: NonceRecordState::Uncertain,
+                    reversibility: EffectReversibility::Irreversible,
                 };
                 journal.reserve_uncertain(&entry).unwrap();
             }
@@ -4959,6 +5251,7 @@ mod contract_tests {
                     context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
                     consumed_at_ns: (i as i64) + 1,
                     state: NonceRecordState::Uncertain,
+                    reversibility: EffectReversibility::Irreversible,
                 };
                 journal.reserve_uncertain(&entry).unwrap();
             }
@@ -5030,6 +5323,7 @@ mod contract_tests {
             context_id: Digest32([0xD8; 32]),
             consumed_at_ns: 42_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         let telemetry;
@@ -5060,9 +5354,45 @@ mod contract_tests {
         let replayed = reopened.replay_entries().unwrap();
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].state, NonceRecordState::Completed);
+        assert_eq!(replayed[0].reversibility, EffectReversibility::Irreversible);
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_journal_entry_decodes_legacy_zero_reversibility_as_irreversible_and_rejects_invalid() {
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x11; 32]),
+            proposal_hash: Digest32([0x22; 32]),
+            state_hash: Digest32([0x33; 32]),
+            context_id: Digest32([0x44; 32]),
+            consumed_at_ns: 99_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+        let mut legacy_buf = encode_journal_entry(0, &entry);
+        legacy_buf[7] = 0;
+        let legacy_crc = crc32c(&legacy_buf[0..156]);
+        legacy_buf[156..160].copy_from_slice(&legacy_crc.to_le_bytes());
+        let decoded_legacy = decode_journal_entry(0, &legacy_buf).expect(
+            "entrada legada v1 com byte[7]=0 deve decodificar fail-closed como Irreversible",
+        );
+        assert_eq!(
+            decoded_legacy.reversibility,
+            EffectReversibility::Irreversible
+        );
+
+        let mut invalid_buf = encode_journal_entry(0, &entry);
+        invalid_buf[7] = 0xFE;
+        let invalid_crc = crc32c(&invalid_buf[0..156]);
+        invalid_buf[156..160].copy_from_slice(&invalid_crc.to_le_bytes());
+        let err = decode_journal_entry(0, &invalid_buf)
+            .expect_err("byte[7] fora do domínio conhecido deve falhar fechado");
+        assert!(
+            err.contains("reversibilidade inválida"),
+            "mensagem de erro inesperada: {err}"
+        );
     }
 }
 

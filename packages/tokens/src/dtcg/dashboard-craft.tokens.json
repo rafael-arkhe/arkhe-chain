@@ -71,9 +71,9 @@
     "allowedSpacingScalePx": [0, 4, 8, 16, 24, 32, 40, 48],
     "maxRadiusScalesPerSurface": 3,
     "radius": {
-      "none": { "$type": "dimension", "$value": "0px" },
-      "control": { "$type": "dimension", "$value": "6px" },
-      "panel": { "$type": "dimension", "$value": "8px" }
+      "sm": { "$type": "dimension", "$value": "4px" },
+      "md": { "$type": "dimension", "$value": "6px" },
+      "lg": { "$type": "dimension", "$value": "8px" }
     },
     "forbidNestedCards": true,
     "forbidBoilerplateSkeleton": true
@@ -494,7 +494,15 @@
     "auditReportSchema": {
       "format": "yaml",
       "filename": "slop_audit_report.yaml",
-      "requiredFields": ["commit", "design_spec_hash", "tell_score", "dimensions", "verdict"],
+      "requiredFields": [
+        "commit",
+        "design_spec_hash",
+        "tell_score",
+        "type_scale_ok",
+        "tell_score_formula",
+        "dimensions",
+        "verdict"
+      ],
       "dimensionKeys": [
         "tokens",
         "typography",
@@ -506,7 +514,21 @@
         "fragmentation"
       ],
       "verdicts": ["PASS", "FAIL_SLOP", "FAIL_A11Y", "FAIL_STRUCTURE"],
-      "tellScoreRange": [0, 100]
+      "tellScoreRange": [0, 100],
+      "tellScoreFormulaFields": ["weights", "computation", "total", "tell_score", "note"]
+    },
+    "slopBaseline": {
+      "commit": "be763a629",
+      "timestamp": "2026-12-20T22:33:00Z",
+      "counters": {
+        "hardcoded": 552,
+        "distinct_uncontracted_hex": 165,
+        "micro_text": 45,
+        "off_scale_spacing": 176,
+        "radius_scales_max": 3
+      },
+      "hard_gates_failed": [],
+      "score_gates_failed": []
     }
   }
 }
