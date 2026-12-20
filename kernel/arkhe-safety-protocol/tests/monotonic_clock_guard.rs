@@ -130,6 +130,7 @@ fn watchdog_window_rejects_non_monotonic_delta_and_forbids_wall_clock() {
         command_evaluation: None,
         capability_decision: None,
         receipt: None,
+        ethercat_ring: None,
         error: None,
     };
     assert!(

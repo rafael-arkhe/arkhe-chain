@@ -1,5 +1,5 @@
 xss_audit:
-  commit: "60fbe454a"
+  commit: "b7aadf54d"
   gate_version: "1.0"
   gate_mode: "ratchet"
   framework:
@@ -13,20 +13,26 @@ xss_audit:
   sinks_mapped: 0
   sinks_unknown: 0
   trust_types:
-    enforced_header: false
-    report_only: true
+    enforced_header: true
+    report_only: false
+    policies_named: ["nextjs","nextjs#bundler","app-html"]
     allow_duplicates: false
-    policies_named: ["default","nextjs","nextjs#bundler"]
   isolated_worlds:
-    mechanism_present: false # requires live iframe Playwright probe
+    mechanism_present: false # no_playwright_artifact
     without_tt: 0
+  promotion_sources:
+    static_gate: true
+    e2e_playwright: false
+    telemetry_7d: false
+    telemetry_window_days: 0
+    violations_legitimate: null
   sanitizer:
     engine: "none"
     dtd_pre_strip: false # not applicable until sanitizer installed
     reparse_same_document: false
   csp:
     header_present_in_next_config: true
-    policies_count: 2
+    policies_count: 1
     strict_dynamic: false
     script_src_attr: "none"
     trusted_types_eval: false
@@ -63,5 +69,5 @@ xss_audit:
       canary: "71025223"
       result: "ABSENT"
       mode: "not_run_no_live_server"
-  violations: 1
-  verdict: "FAIL_REPORT_ONLY"
+  violations: 0
+  verdict: "PASS_STATIC_ONLY"

@@ -1307,6 +1307,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-observability",
  "arkhe-pqc-core 0.2.0",
+ "arkhe-safety-daemon",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-wormgraph",
