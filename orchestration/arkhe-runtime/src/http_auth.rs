@@ -10,7 +10,7 @@ use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_l10n::Locale;
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -23,13 +23,16 @@ use subtle::ConstantTimeEq;
 ///
 /// Exige token HMAC delegado `v1.*` verificado com `delegation_key`,
 /// aceitando token `Bearer` estático apenas quando `allow_static_dev_token`
-/// está explicitamente habilitado.
+/// está explicitamente habilitado, sempre com `JtiReplayCache` e
+/// `FencingEpochGuard` compartilhados.
 #[derive(Debug, Clone)]
 pub struct HttpAuthPolicy {
     pub delegation_key: Option<Vec<u8>>,
     pub static_dev_token: String,
     pub static_dev_actor: String,
     pub allow_static_dev_token: bool,
+    pub jti_replay_cache: Arc<JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<FencingEpochGuard>,
 }
 
 impl HttpAuthPolicy {
@@ -48,6 +51,10 @@ impl HttpAuthPolicy {
 
 /// Capacidade padrão máxima de entradas ativas no cache em memória de `jti`.
 pub const DEFAULT_JTI_REPLAY_CACHE_CAPACITY: usize = 16_384;
+/// Capacidade padrão máxima de atores rastreados na guarda monotônica de `fencing_epoch`.
+pub const DEFAULT_FENCING_EPOCH_CAPACITY: usize = 16_384;
+/// Cabeçalho HTTP que transporta o `fencing_epoch` monotônico (`u64 >= 1`) nas rotas mutáveis.
+pub const HEADER_FENCING_EPOCH: &str = "x-arkhe-fencing-epoch";
 
 /// Escopo HTTP exigido para mutações de calibração (`/v1/calibration/predictions`, `/outcomes`, `/pairs`).
 pub const SCOPE_CALIBRATION_WRITE: &str = "calibration:write";
@@ -57,6 +64,41 @@ pub const SCOPE_CALIBRATION_READ: &str = "calibration:read";
 pub const SCOPE_COGNITION_EXECUTE: &str = "cognition:execute";
 /// Escopo HTTP exigido para leitura de snapshots observacionais ACAL (`/v1/acal/snapshot`).
 pub const SCOPE_ACAL_READ: &str = "acal:read";
+/// Escopo HTTP estritamente observacional para ingestão de telemetria sem autoridade de prova.
+pub const SCOPE_TELEMETRY_INGEST: &str = "telemetry:ingest";
+/// Escopo HTTP explícito para escrita e promoção de evidência/prova epistêmica assinada.
+pub const SCOPE_EVIDENCE_WRITE: &str = "evidence:write";
+/// Escopos estritamente observacionais que jamais podem gravar nem promover recibos epistêmicos `tau`.
+pub const OBSERVATIONAL_ONLY_SCOPES: &[&str] = &[SCOPE_ACAL_READ, SCOPE_TELEMETRY_INGEST];
+
+/// Contrato de fronteira de escopo que segrega telemetria observacional (`acal:read` /
+/// `telemetry:ingest`) da escrita e promoção de recibos epistêmicos assinados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceWriteScope {
+    /// Submissão de trabalho governado (`work:submit`), também satisfeita por `evidence:write`.
+    WorkSubmit,
+    /// Escrita e promoção de evidência epistêmica assinada (`evidence:write`), exigida ao
+    /// persistir recibos originados de telemetria com `SignedHostTelemetryBundle` verificado.
+    SignedEvidenceWrite,
+}
+
+impl EvidenceWriteScope {
+    /// Retorna o identificador textual canônico do escopo exigido.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkSubmit => arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+            Self::SignedEvidenceWrite => SCOPE_EVIDENCE_WRITE,
+        }
+    }
+
+    /// Indica se o escopo textual pertence à classe estritamente observacional
+    /// (`acal:read` ou `telemetry:ingest`), que jamais concede autoridade de prova.
+    #[must_use]
+    pub fn is_observational_only(scope: &str) -> bool {
+        OBSERVATIONAL_ONLY_SCOPES.contains(&scope)
+    }
+}
 
 /// Cache limitado em memória de identificadores `jti` com expiração por TTL para
 /// mitigar ataques de replay de tokens delegados dentro da janela de validade.
@@ -130,6 +172,157 @@ impl JtiReplayCache {
     }
 }
 
+/// Erro emitido na validação monotônica da guarda de `fencing_epoch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencingEpochError {
+    /// Cabeçalho `X-Arkhe-Fencing-Epoch` ausente em rota mutável.
+    MissingHeader,
+    /// Cabeçalho `X-Arkhe-Fencing-Epoch` duplicado, vazio, não numérico ou zero.
+    InvalidHeader(&'static str),
+    /// Época apresentada é menor que a última época aceita para o ator.
+    StaleEpoch {
+        actor: String,
+        presented: u64,
+        last_accepted: u64,
+    },
+    /// Estado interno da guarda indisponível ou com capacidade esgotada (fail-closed).
+    Unavailable(&'static str),
+}
+
+/// Guarda monotônica em memória para validação de `fencing_epoch` por ator/tenant.
+///
+/// Opera em modo fail-closed: nunca remove entradas existentes ao atingir o teto
+/// de capacidade (rejeita novos atores em vez de permitir rollback de época) e
+/// rejeita qualquer `fencing_epoch == 0` ou menor que a última época aceita.
+#[derive(Debug)]
+pub struct FencingEpochGuard {
+    inner: Mutex<HashMap<String, u64>>,
+    max_entries: usize,
+}
+
+impl Default for FencingEpochGuard {
+    fn default() -> Self {
+        Self::new(DEFAULT_FENCING_EPOCH_CAPACITY)
+    }
+}
+
+impl FencingEpochGuard {
+    /// Cria uma nova guarda monotônica com teto explícito de atores rastreados.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Valida e avança monotonicamente o `fencing_epoch` aceito para `actor`.
+    ///
+    /// Rejeita `fencing_epoch == 0`, `actor` vazio e qualquer época estritamente
+    /// inferior à última aceita para o mesmo ator.
+    pub fn check_and_advance(
+        &self,
+        actor: &str,
+        fencing_epoch: u64,
+    ) -> Result<(), FencingEpochError> {
+        let normalized = actor.trim();
+        if normalized.is_empty() {
+            return Err(FencingEpochError::InvalidHeader(
+                "ator vazio para validação de fencing_epoch",
+            ));
+        }
+        if fencing_epoch == 0 {
+            return Err(FencingEpochError::InvalidHeader(
+                "fencing_epoch deve ser maior ou igual a 1",
+            ));
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| FencingEpochError::Unavailable("guarda de fencing_epoch indisponível"))?;
+        if let Some(&last_accepted) = guard.get(normalized) {
+            if fencing_epoch < last_accepted {
+                return Err(FencingEpochError::StaleEpoch {
+                    actor: normalized.to_owned(),
+                    presented: fencing_epoch,
+                    last_accepted,
+                });
+            }
+            if fencing_epoch > last_accepted {
+                guard.insert(normalized.to_owned(), fencing_epoch);
+            }
+            return Ok(());
+        }
+        if guard.len() >= self.max_entries {
+            return Err(FencingEpochError::Unavailable(
+                "capacidade da guarda de fencing_epoch esgotada",
+            ));
+        }
+        guard.insert(normalized.to_owned(), fencing_epoch);
+        Ok(())
+    }
+
+    /// Retorna a última época aceita para `actor`, se houver.
+    #[must_use]
+    pub fn last_epoch(&self, actor: &str) -> Option<u64> {
+        let normalized = actor.trim();
+        self.inner.lock().ok()?.get(normalized).copied()
+    }
+
+    /// Retorna a quantidade de atores rastreados na guarda.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Indica se a guarda não possui atores registrados.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Retorna `true` para qualquer método HTTP potencialmente mutável (fail-closed
+/// para tudo que não seja `GET`, `HEAD` ou `OPTIONS`).
+#[must_use]
+pub fn is_mutating_http_method(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Extrai e valida o cabeçalho `X-Arkhe-Fencing-Epoch` (`u64 >= 1`).
+///
+/// Rejeita cabeçalhos duplicados (mitigando header smuggling), não UTF-8,
+/// vazios, não numéricos ou iguais a zero.
+pub fn parse_fencing_epoch_header(headers: &HeaderMap) -> Result<Option<u64>, FencingEpochError> {
+    let mut values = headers.get_all(HEADER_FENCING_EPOCH).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(FencingEpochError::InvalidHeader(
+            "cabeçalho X-Arkhe-Fencing-Epoch duplicado",
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| FencingEpochError::InvalidHeader("X-Arkhe-Fencing-Epoch não UTF-8"))?
+        .trim();
+    if raw.is_empty() {
+        return Err(FencingEpochError::InvalidHeader(
+            "X-Arkhe-Fencing-Epoch vazio",
+        ));
+    }
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| FencingEpochError::InvalidHeader("X-Arkhe-Fencing-Epoch inválido"))?;
+    if parsed == 0 {
+        return Err(FencingEpochError::InvalidHeader(
+            "fencing_epoch deve ser maior ou igual a 1",
+        ));
+    }
+    Ok(Some(parsed))
+}
+
 /// Ator autenticado após validação HMAC delegada (`v1.*`) ou fallback estático de desenvolvimento,
 /// injetado como `Extension<AuthenticatedActor>` pelo middleware Axum.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,12 +331,37 @@ pub struct AuthenticatedActor {
     pub scopes: Vec<String>,
     pub issuer: String,
     pub jti: String,
+    pub fencing_epoch: Option<u64>,
 }
 
 impl AuthenticatedActor {
     pub fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
+
+    /// Indica se o ator possui apenas escopos estritamente observacionais
+    /// (`acal:read` / `telemetry:ingest`), sem qualquer autoridade de escrita de prova.
+    #[must_use]
+    pub fn is_observational_only(&self) -> bool {
+        !self.scopes.is_empty()
+            && self
+                .scopes
+                .iter()
+                .all(|scope| EvidenceWriteScope::is_observational_only(scope))
+    }
+
+    /// Verifica se o ator detém o contrato de escrita de evidência exigido por `required`.
+    #[must_use]
+    pub fn has_evidence_write_scope(&self, required: EvidenceWriteScope) -> bool {
+        match required {
+            EvidenceWriteScope::WorkSubmit => {
+                self.has_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT)
+                    || self.has_scope(SCOPE_EVIDENCE_WRITE)
+            }
+            EvidenceWriteScope::SignedEvidenceWrite => self.has_scope(SCOPE_EVIDENCE_WRITE),
+        }
+    }
+
     pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
         if !self.has_scope(required_scope) {
             return Err(HttpApiError::new(
@@ -159,20 +377,52 @@ impl AuthenticatedActor {
         }
         Ok(())
     }
+
+    /// Impõe a fronteira entre escopos observacionais (`acal:read` / `telemetry:ingest`)
+    /// e escopos de escrita de evidência/prova (`work:submit` / `evidence:write`) em modo fail-closed.
+    pub fn require_evidence_write_scope(
+        &self,
+        required: EvidenceWriteScope,
+        locale: Locale,
+    ) -> Result<(), HttpApiError> {
+        if self.has_evidence_write_scope(required) {
+            return Ok(());
+        }
+        let mut err = HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+        .with_field(
+            "required_scope",
+            serde_json::Value::String(required.as_str().to_string()),
+        );
+        if self.is_observational_only() {
+            err = err.with_field(
+                "scope_boundary",
+                serde_json::Value::String("observational_only".to_string()),
+            );
+        }
+        Err(err)
+    }
 }
 
 /// Política compartilhada de autenticação HTTP do `arkhe-runtime`.
 ///
 /// Opera em modo fail-closed: tokens estáticos são rejeitados quando
-/// `allow_static_dev_token` é `false` e tokens delegados `v1.*` são rejeitados
-/// quando `delegation_key` está ausente ou vazia.
+/// `allow_static_dev_token` é `false`, tokens delegados `v1.*` são rejeitados
+/// quando `delegation_key` está ausente ou vazia, e tanto `jti_replay_cache`
+/// quanto `fencing_epoch_guard` são obrigatórios (sem caminho de bypass `None`).
 #[derive(Debug, Clone, Copy)]
 pub struct DelegatedAuthPolicy<'a> {
     pub delegation_key: Option<&'a [u8]>,
     pub allow_static_dev_token: bool,
     pub static_token: &'a str,
     pub static_actor: &'a str,
-    pub jti_replay_cache: Option<&'a JtiReplayCache>,
+    pub jti_replay_cache: &'a JtiReplayCache,
+    pub fencing_epoch_guard: &'a FencingEpochGuard,
+    pub require_fencing_epoch: bool,
 }
 
 /// Política de autenticação HTTP aplicada pelo middleware Axum.
@@ -186,6 +436,7 @@ pub struct HttpAuthConfig {
     pub allow_static_dev_token: bool,
     pub delegation_key: Option<Vec<u8>>,
     pub jti_replay_cache: Arc<JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<FencingEpochGuard>,
 }
 
 impl HttpAuthConfig {
@@ -197,6 +448,7 @@ impl HttpAuthConfig {
             allow_static_dev_token: true,
             delegation_key: None,
             jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         }
     }
 }
@@ -244,6 +496,58 @@ fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
     })
 }
 
+fn map_fencing_epoch_error(err: FencingEpochError, locale: Locale) -> HttpApiError {
+    match err {
+        FencingEpochError::MissingHeader => HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "FENCING_EPOCH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field(
+            "header",
+            serde_json::Value::String(HEADER_FENCING_EPOCH.into()),
+        ),
+        FencingEpochError::InvalidHeader(detail) => HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "FENCING_EPOCH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field(
+            "header",
+            serde_json::Value::String(HEADER_FENCING_EPOCH.into()),
+        )
+        .with_field("detail", serde_json::Value::String(detail.into())),
+        FencingEpochError::StaleEpoch {
+            actor,
+            presented,
+            last_accepted,
+        } => HttpApiError::new(
+            StatusCode::CONFLICT,
+            locale,
+            "STALE_FENCING_EPOCH",
+            "http.error.CONFLICTING_AUTHORITY",
+        )
+        .with_field("actor", serde_json::Value::String(actor))
+        .with_field(
+            "presented_fencing_epoch",
+            serde_json::Value::Number(presented.into()),
+        )
+        .with_field(
+            "last_accepted_fencing_epoch",
+            serde_json::Value::Number(last_accepted.into()),
+        ),
+        FencingEpochError::Unavailable(detail) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FENCING_GUARD_UNAVAILABLE",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field("detail", serde_json::Value::String(detail.into())),
+    }
+}
+
 /// Verifica o cabeçalho `Authorization: Bearer <token>` usando autenticação HMAC delegada (`v1.*`)
 /// com fallback opcional controlado por `allow_static_dev_token`.
 pub fn authenticate_delegated_bearer(
@@ -279,10 +583,25 @@ pub fn authenticate_delegated_bearer(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
-        if let Some(cache) = policy.jti_replay_cache {
-            cache
-                .check_and_insert(&claims.jti, claims.exp, now)
-                .map_err(|_| unauthorized())?;
+        let parsed_epoch =
+            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if policy.require_fencing_epoch && parsed_epoch.is_none() {
+            return Err(map_fencing_epoch_error(
+                FencingEpochError::MissingHeader,
+                locale,
+            ));
+        }
+        // Verifica replay de jti ANTES de avançar a guarda de fencing_epoch para
+        // garantir que um token retransmitido nunca consiga envenenar a época.
+        policy
+            .jti_replay_cache
+            .check_and_insert(&claims.jti, claims.exp, now)
+            .map_err(|_| unauthorized())?;
+        if let Some(epoch) = parsed_epoch {
+            policy
+                .fencing_epoch_guard
+                .check_and_advance(&claims.tenant_id, epoch)
+                .map_err(|e| map_fencing_epoch_error(e, locale))?;
         }
         let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
@@ -290,15 +609,25 @@ pub fn authenticate_delegated_bearer(
             scopes,
             issuer: claims.iss,
             jti: claims.jti,
+            fencing_epoch: parsed_epoch,
         });
     }
 
     if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
+        let parsed_epoch =
+            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if let Some(epoch) = parsed_epoch {
+            policy
+                .fencing_epoch_guard
+                .check_and_advance(policy.static_actor, epoch)
+                .map_err(|e| map_fencing_epoch_error(e, locale))?;
+        }
         return Ok(AuthenticatedActor {
             actor: policy.static_actor.to_string(),
             scopes: vec![
                 arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
                 arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+                SCOPE_EVIDENCE_WRITE.into(),
                 SCOPE_CALIBRATION_WRITE.into(),
                 SCOPE_CALIBRATION_READ.into(),
                 SCOPE_COGNITION_EXECUTE.into(),
@@ -306,38 +635,20 @@ pub fn authenticate_delegated_bearer(
             ],
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),
+            fencing_epoch: parsed_epoch,
         });
     }
 
     Err(unauthorized())
 }
 
-/// Verifica token `Bearer` HMAC delegado (`v1.*`) ou, quando `allow_static_dev_token`
-/// está habilitado, token `Bearer` estático em tempo constante.
-pub fn verify_delegated_or_dev_token(
+/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e o método HTTP da requisição.
+///
+/// Para qualquer método HTTP mutável (`!GET/HEAD/OPTIONS`), exige `X-Arkhe-Fencing-Epoch`
+/// monotônico em modo fail-closed além do cache anti-replay `JtiReplayCache`.
+pub fn authenticate_headers_for_method(
     headers: &HeaderMap,
-    delegation_key: Option<&[u8]>,
-    static_dev_token: &str,
-    static_dev_actor: &str,
-    allow_static_dev_token: bool,
-    locale: Locale,
-) -> Result<AuthenticatedActor, HttpApiError> {
-    authenticate_delegated_bearer(
-        headers,
-        DelegatedAuthPolicy {
-            delegation_key,
-            allow_static_dev_token,
-            static_token: static_dev_token,
-            static_actor: static_dev_actor,
-            jti_replay_cache: None,
-        },
-        locale,
-    )
-}
-
-/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e retorna o [`AuthenticatedActor`].
-pub fn authenticate_headers(
-    headers: &HeaderMap,
+    method: &Method,
     config: &HttpAuthConfig,
     locale: Locale,
 ) -> Result<AuthenticatedActor, HttpApiError> {
@@ -348,10 +659,22 @@ pub fn authenticate_headers(
             allow_static_dev_token: config.allow_static_dev_token,
             static_token: &config.static_token,
             static_actor: &config.static_actor,
-            jti_replay_cache: Some(&config.jti_replay_cache),
+            jti_replay_cache: &config.jti_replay_cache,
+            fencing_epoch_guard: &config.fencing_epoch_guard,
+            require_fencing_epoch: is_mutating_http_method(method),
         },
         locale,
     )
+}
+
+/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` (sem exigência de método mutável)
+/// e retorna o [`AuthenticatedActor`].
+pub fn authenticate_headers(
+    headers: &HeaderMap,
+    config: &HttpAuthConfig,
+    locale: Locale,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    authenticate_headers_for_method(headers, &Method::GET, config, locale)
 }
 
 /// Middleware Axum que aplica `HttpAuthConfig`, rejeita credenciais inválidas em modo
@@ -362,7 +685,7 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     let locale = resolve_locale(request.headers());
-    match authenticate_headers(request.headers(), &config, locale) {
+    match authenticate_headers_for_method(request.headers(), request.method(), &config, locale) {
         Ok(actor) => {
             request.extensions_mut().insert(actor);
             next.run(request).await
@@ -374,8 +697,9 @@ pub async fn auth_middleware(
 #[cfg(test)]
 mod tests {
     use super::{
-        auth_middleware, authenticate_headers, verify_bearer_token, AuthenticatedActor,
-        HttpAuthConfig, JtiReplayCache,
+        auth_middleware, authenticate_headers, is_mutating_http_method, parse_fencing_epoch_header,
+        verify_bearer_token, AuthenticatedActor, FencingEpochError, FencingEpochGuard,
+        HttpAuthConfig, JtiReplayCache, HEADER_FENCING_EPOCH,
     };
     use arkhe_l10n::Locale;
     use axum::{
@@ -471,8 +795,76 @@ mod tests {
     }
 
     #[test]
+    fn fencing_epoch_guard_enforces_monotonicity_and_fail_closed_capacity() {
+        let guard = FencingEpochGuard::new(1);
+        assert!(guard.is_empty());
+
+        assert!(matches!(
+            guard.check_and_advance("tenant-a", 0),
+            Err(FencingEpochError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            guard.check_and_advance("   ", 1),
+            Err(FencingEpochError::InvalidHeader(_))
+        ));
+
+        assert!(guard.check_and_advance("tenant-a", 5).is_ok());
+        assert_eq!(guard.last_epoch("tenant-a"), Some(5));
+        assert!(guard.check_and_advance("tenant-a", 5).is_ok());
+        assert!(guard.check_and_advance("tenant-a", 6).is_ok());
+        assert_eq!(guard.last_epoch("tenant-a"), Some(6));
+        assert!(matches!(
+            guard.check_and_advance("tenant-a", 5),
+            Err(FencingEpochError::StaleEpoch {
+                presented: 5,
+                last_accepted: 6,
+                ..
+            })
+        ));
+        // Capacidade esgotada falha fechado sem remover tenant-a.
+        assert!(matches!(
+            guard.check_and_advance("tenant-b", 1),
+            Err(FencingEpochError::Unavailable(_))
+        ));
+        assert_eq!(guard.last_epoch("tenant-a"), Some(6));
+        assert_eq!(guard.len(), 1);
+    }
+
+    #[test]
+    fn parse_fencing_epoch_header_rejects_duplicate_zero_and_malformed() {
+        assert_eq!(parse_fencing_epoch_header(&HeaderMap::new()), Ok(None));
+
+        let mut valid = HeaderMap::new();
+        valid.insert(HEADER_FENCING_EPOCH, HeaderValue::from_static("42"));
+        assert_eq!(parse_fencing_epoch_header(&valid), Ok(Some(42)));
+
+        let mut zero = HeaderMap::new();
+        zero.insert(HEADER_FENCING_EPOCH, HeaderValue::from_static("0"));
+        assert!(matches!(
+            parse_fencing_epoch_header(&zero),
+            Err(FencingEpochError::InvalidHeader(_))
+        ));
+
+        let mut dup = HeaderMap::new();
+        dup.append(HEADER_FENCING_EPOCH, HeaderValue::from_static("1"));
+        dup.append(HEADER_FENCING_EPOCH, HeaderValue::from_static("2"));
+        assert!(matches!(
+            parse_fencing_epoch_header(&dup),
+            Err(FencingEpochError::InvalidHeader(_))
+        ));
+
+        assert!(!is_mutating_http_method(&axum::http::Method::GET));
+        assert!(!is_mutating_http_method(&axum::http::Method::HEAD));
+        assert!(!is_mutating_http_method(&axum::http::Method::OPTIONS));
+        assert!(is_mutating_http_method(&axum::http::Method::POST));
+        assert!(is_mutating_http_method(&axum::http::Method::PUT));
+        assert!(is_mutating_http_method(&axum::http::Method::PATCH));
+        assert!(is_mutating_http_method(&axum::http::Method::DELETE));
+    }
+
+    #[test]
     fn delegated_auth_accepts_valid_hmac_and_rejects_static_when_disabled() {
-        use super::{authenticate_delegated_bearer, DelegatedAuthPolicy};
+        use super::{authenticate_delegated_bearer, DelegatedAuthPolicy, HttpAuthPolicy};
         use arkhe_l10n::Locale;
         use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -492,13 +884,17 @@ mod tests {
             jti: "jti-unit-1".into(),
         };
         let token = sign_delegated_runtime_token(&claims, key).unwrap();
+        let replay_cache = JtiReplayCache::default();
+        let fencing_guard = FencingEpochGuard::default();
 
         let policy_strict = DelegatedAuthPolicy {
             delegation_key: Some(key),
             allow_static_dev_token: false,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
-            jti_replay_cache: None,
+            jti_replay_cache: &replay_cache,
+            fencing_epoch_guard: &fencing_guard,
+            require_fencing_epoch: false,
         };
         let actor = authenticate_delegated_bearer(
             &headers_with_auth(&format!("Bearer {token}")),
@@ -510,6 +906,14 @@ mod tests {
         assert!(actor.has_scope("cognition"));
         assert_eq!(actor.issuer, "arkhe-control-plane");
         assert_eq!(actor.jti, "jti-unit-1");
+
+        // Replay do mesmo jti deve ser rejeitado pelo cache obrigatório.
+        assert!(authenticate_delegated_bearer(
+            &headers_with_auth(&format!("Bearer {token}")),
+            policy_strict,
+            Locale::PtBr,
+        )
+        .is_err());
 
         // Token estático deve ser rejeitado quando allow_static_dev_token=false.
         assert!(authenticate_delegated_bearer(
@@ -525,7 +929,9 @@ mod tests {
             allow_static_dev_token: false,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
-            jti_replay_cache: None,
+            jti_replay_cache: &replay_cache,
+            fencing_epoch_guard: &fencing_guard,
+            require_fencing_epoch: false,
         };
         assert!(authenticate_delegated_bearer(
             &headers_with_auth(&format!("Bearer {token}")),
@@ -540,7 +946,9 @@ mod tests {
             allow_static_dev_token: true,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
-            jti_replay_cache: None,
+            jti_replay_cache: &replay_cache,
+            fencing_epoch_guard: &fencing_guard,
+            require_fencing_epoch: false,
         };
         let dev_actor = authenticate_delegated_bearer(
             &headers_with_auth("Bearer static-dev-token"),
@@ -549,76 +957,15 @@ mod tests {
         )
         .expect("token estático deve ser aceito quando allow_static_dev_token=true");
         assert_eq!(dev_actor.actor, "dev-actor");
-    }
 
-    #[test]
-    fn delegated_hmac_token_accepted_and_static_dev_token_gated() {
-        use super::{verify_delegated_or_dev_token, HttpAuthPolicy};
-        use arkhe_l10n::Locale;
-        use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let key = b"unit-test-delegated-hmac-key-32bytes";
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let delegated = sign_delegated_runtime_token(
-            &DelegatedRuntimeTokenClaims {
-                tenant_id: "tenant-unit".into(),
-                iss: "arkhe-mcp".into(),
-                aud: "arkhe-runtime".into(),
-                scope: "cognition:write".into(),
-                iat: now - 5,
-                exp: now + 60,
-                jti: "jti-unit-1".into(),
-            },
-            key,
-        )
-        .unwrap();
-
-        let headers = headers_with_auth(&format!("Bearer {delegated}"));
-        let actor = verify_delegated_or_dev_token(
-            &headers,
-            Some(key),
-            "static-dev",
-            "dev-actor",
-            false,
-            Locale::PtBr,
-        )
-        .expect("valid v1.* delegated HMAC token must succeed");
-        assert_eq!(actor.actor, "tenant-unit");
-
-        // Static dev token must be rejected when allow_static_dev_token=false.
-        let static_headers = headers_with_auth("Bearer static-dev");
-        assert!(verify_delegated_or_dev_token(
-            &static_headers,
-            Some(key),
-            "static-dev",
-            "dev-actor",
-            false,
-            Locale::PtBr,
-        )
-        .is_err());
-
-        // Static dev token must be accepted when allow_static_dev_token=true.
-        let dev_actor = verify_delegated_or_dev_token(
-            &static_headers,
-            None,
-            "static-dev",
-            "dev-actor",
-            true,
-            Locale::PtBr,
-        )
-        .expect("static dev token must succeed when allow_static_dev_token=true");
-        assert_eq!(dev_actor.actor, "dev-actor");
-
-        // Policy fail-closed check.
+        // Verificação fail-closed de HttpAuthPolicy.
         assert!(!HttpAuthPolicy {
             delegation_key: None,
             static_dev_token: "static-dev".into(),
             static_dev_actor: "dev-actor".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         }
         .has_valid_credential());
         assert!(HttpAuthPolicy {
@@ -626,6 +973,8 @@ mod tests {
             static_dev_token: String::new(),
             static_dev_actor: "dev-actor".into(),
             allow_static_dev_token: false,
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         }
         .has_valid_credential());
     }
@@ -639,6 +988,7 @@ mod tests {
             allow_static_dev_token: false,
             delegation_key: Some(delegation_key.clone()),
             jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         });
 
         let app = Router::new()
@@ -732,5 +1082,82 @@ mod tests {
             .expect_err("work:submit token must be rejected for evidence:read");
         assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
         assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
+    }
+
+    #[test]
+    fn evidence_write_scope_segregates_observational_telemetry_from_signed_proof_writes() {
+        use super::{
+            EvidenceWriteScope, SCOPE_ACAL_READ, SCOPE_EVIDENCE_WRITE, SCOPE_TELEMETRY_INGEST,
+        };
+
+        assert!(EvidenceWriteScope::is_observational_only(SCOPE_ACAL_READ));
+        assert!(EvidenceWriteScope::is_observational_only(
+            SCOPE_TELEMETRY_INGEST
+        ));
+        assert!(!EvidenceWriteScope::is_observational_only(
+            SCOPE_EVIDENCE_WRITE
+        ));
+        assert!(!EvidenceWriteScope::is_observational_only(
+            arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT
+        ));
+
+        for scopes in [
+            vec![SCOPE_ACAL_READ.to_string()],
+            vec![SCOPE_TELEMETRY_INGEST.to_string()],
+            vec![
+                SCOPE_ACAL_READ.to_string(),
+                SCOPE_TELEMETRY_INGEST.to_string(),
+            ],
+        ] {
+            let actor = AuthenticatedActor {
+                actor: "obs-collector".into(),
+                scopes,
+                issuer: "arkhe-control-plane".into(),
+                jti: "jti-obs-1".into(),
+            };
+            assert!(actor.is_observational_only());
+            assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::WorkSubmit));
+            assert!(!actor.has_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite));
+
+            let err_work = actor
+                .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+                .expect_err("escopo observacional não pode submeter trabalho");
+            assert_eq!(err_work.status, StatusCode::FORBIDDEN);
+            assert_eq!(err_work.code, "INSUFFICIENT_SCOPE");
+
+            let err_signed = actor
+                .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+                .expect_err("escopo observacional não pode gravar evidência assinada");
+            assert_eq!(err_signed.status, StatusCode::FORBIDDEN);
+            assert_eq!(err_signed.code, "INSUFFICIENT_SCOPE");
+        }
+
+        let work_only = AuthenticatedActor {
+            actor: "worker-submit".into(),
+            scopes: vec![arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.to_string()],
+            issuer: "arkhe-control-plane".into(),
+            jti: "jti-work-1".into(),
+        };
+        assert!(!work_only.is_observational_only());
+        assert!(work_only
+            .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+            .is_ok());
+        assert!(work_only
+            .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+            .is_err());
+
+        let proof_writer = AuthenticatedActor {
+            actor: "proof-writer".into(),
+            scopes: vec![SCOPE_EVIDENCE_WRITE.to_string()],
+            issuer: "arkhe-control-plane".into(),
+            jti: "jti-proof-1".into(),
+        };
+        assert!(!proof_writer.is_observational_only());
+        assert!(proof_writer
+            .require_evidence_write_scope(EvidenceWriteScope::WorkSubmit, Locale::PtBr)
+            .is_ok());
+        assert!(proof_writer
+            .require_evidence_write_scope(EvidenceWriteScope::SignedEvidenceWrite, Locale::PtBr)
+            .is_ok());
     }
 }
