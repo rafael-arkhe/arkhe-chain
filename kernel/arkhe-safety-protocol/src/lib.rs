@@ -129,6 +129,28 @@ impl MonotonicTimestampNs {
 /// Calcula o delta monotônico em nanossegundos entre `previous` e `current`.
 ///
 /// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+///
+/// # Exemplos (`compile_fail`)
+///
+/// Passar `std::time::SystemTime` (sujeito a saltos NTP) falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+/// use std::time::SystemTime;
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let wall_clock = SystemTime::now();
+/// let _ = checked_elapsed_ns(previous, wall_clock);
+/// ```
+///
+/// Passar um `u64` bruto sem o newtype [`MonotonicTimestampNs`] falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let _ = checked_elapsed_ns(previous, 2_000_000u64);
+/// ```
 #[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
 pub fn checked_elapsed_ns(
     previous: MonotonicTimestampNs,
@@ -171,6 +193,15 @@ impl SafetyEStopState {
     }
 }
 
+/// Limiar de supervisão de tick do watchdog monotônico (`10 ms`, `CG-4`).
+pub const WATCHDOG_TICK_WARNING_NS: u64 = 10_000_000;
+
+/// Limiar de escalonamento para parada ativa do watchdog monotônico (`500 ms`, `CG-4`).
+pub const WATCHDOG_ACTIVE_STOP_NS: u64 = 500_000_000;
+
+/// Limiar de desenergização certificada do watchdog monotônico (`2 s`, `CG-4`).
+pub const WATCHDOG_DE_ENERGIZED_NS: u64 = 2_000_000_000;
+
 /// Nível do watchdog hierárquico monotônico (`CG-4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -180,6 +211,29 @@ pub enum SafetyWatchdogLevel {
     ActiveStopEscalated,
     CertifiedDeEnergized,
     ClockFault,
+}
+
+impl SafetyWatchdogLevel {
+    /// Avalia uma janela temporal monotônica entre `previous` e `current`.
+    ///
+    /// Falha fechado com [`SafetyWatchdogLevel::ClockFault`] em qualquer regressão
+    /// temporal (`current < previous`), impedindo que saltos negativos mascarem timeouts.
+    #[must_use = "avaliação de janela do watchdog não deve ser descartada silenciosamente"]
+    pub fn evaluate_window(previous: MonotonicTimestampNs, current: MonotonicTimestampNs) -> Self {
+        match checked_elapsed_ns(previous, current) {
+            Err(_) => Self::ClockFault,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_DE_ENERGIZED_NS => Self::CertifiedDeEnergized,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_ACTIVE_STOP_NS => Self::ActiveStopEscalated,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_TICK_WARNING_NS => Self::TickWarning,
+            Ok(_) => Self::Healthy,
+        }
+    }
+
+    /// Retorna `true` quando o nível indica falha de monotonicidade do relógio.
+    #[must_use]
+    pub const fn is_clock_fault(self) -> bool {
+        matches!(self, Self::ClockFault)
+    }
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).

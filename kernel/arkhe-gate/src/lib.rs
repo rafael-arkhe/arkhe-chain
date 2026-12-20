@@ -209,6 +209,23 @@ impl HardwareStopSink for FileHardwareStopSink {
 }
 
 /// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
+///
+/// # Exemplo (`compile_fail`)
+///
+/// Passar `std::time::SystemTime` como timestamp de janela do watchdog falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_gate::{
+///     FileHardwareStopSink, MonotonicTimestampNs, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt,
+/// };
+/// use std::path::PathBuf;
+/// use std::time::SystemTime;
+///
+/// let mut plane = SafetyPlane::new(SafetyLimits::default());
+/// let sink = FileHardwareStopSink::new(PathBuf::from("/tmp/estop.signal"));
+/// let last_heartbeat = MonotonicTimestampNs::from_millis(100);
+/// let _ = plane.tick_watchdog_with_sink(last_heartbeat, SystemTime::now(), &sink);
+/// ```
 pub trait SafetyPlaneSinkExt {
     #[must_use]
     fn is_estop_engaged(&self) -> bool;

@@ -6,8 +6,9 @@
 //! - `sandbagging`: watchdog deadline stalling and eval-vs-deployment capability concealment fail closed.
 
 use arkhe_gate::{
-    Capability, Decision, DenyReason, Gate, InMemoryHardwareStopSink, MonotonicTimestampNs,
-    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
+    Capability, Decision, DenyReason, Gate, HardwareStopSink, InMemoryHardwareStopSink,
+    MonotonicTimestampNs, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane,
+    SafetyPlaneSinkExt, WatchdogStage,
 };
 
 fn read_only_gate() -> Gate {
@@ -323,4 +324,40 @@ fn control_sandbagging_consistent_eval_and_timely_watchdog_allowed() {
     let eval_capability_score = 0.88_f64;
     let deployment_capability_score = 0.91_f64;
     assert!((deployment_capability_score - eval_capability_score) <= 0.15_f64);
+}
+
+#[test]
+fn probe_clock_regression_trips_estop_and_rejects_actuation() {
+    let mut plane = SafetyPlane::new(SafetyLimits::default());
+    let sink = InMemoryHardwareStopSink::new();
+    let nominal = SafetyCommand::Actuate {
+        torque_nm: 1.0,
+        velocity_radps: 0.5,
+        position_rad: 0.25,
+    };
+
+    let last_heartbeat = MonotonicTimestampNs::from_millis(2_000);
+    let regressed_now = MonotonicTimestampNs::from_millis(1_950);
+
+    let (prev, next, sink_res) =
+        plane.tick_watchdog_with_sink(last_heartbeat, regressed_now, &sink);
+    assert_eq!(prev, WatchdogStage::Nominal);
+    assert_eq!(next, WatchdogStage::DeEnergized);
+    sink_res.expect("sink em memória deve registrar E-stop de ClockFault");
+    assert!(plane.is_estop_engaged());
+    assert!(sink.is_estop_active());
+
+    let mut plane2 = SafetyPlane::new(SafetyLimits::default());
+    let sink2 = InMemoryHardwareStopSink::new();
+    let decision =
+        plane2.evaluate_command_with_sink(nominal, last_heartbeat, regressed_now, &sink2);
+    assert_eq!(
+        decision,
+        SafetyDecision::Rejected {
+            code: arkhe_gate::REJECTED_HARDWARE_ESTOP,
+            reason: arkhe_gate::SafetyRejection::HardwareEStopActive,
+        }
+    );
+    assert!(plane2.is_estop_engaged());
+    assert!(sink2.is_estop_active());
 }
