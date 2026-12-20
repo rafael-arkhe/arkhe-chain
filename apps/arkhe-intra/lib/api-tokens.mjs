@@ -261,6 +261,36 @@ export function applyOptimisticTokenRevoke(
   };
 }
 
+/**
+ * @typedef {Object} CallerTokenCurlSnippetOptions
+ * @property {string} verifyUrl
+ * @property {string | null | undefined} [token]
+ * @property {boolean} [showToken]
+ * @property {string} seat
+ * @property {string} subject
+ */
+
+/**
+ * Constrói o comando cURL para `POST /v1/verify` com payload JSON serializado e
+ * escapamento seguro para shell POSIX.
+ * @param {CallerTokenCurlSnippetOptions} options
+ * @returns {string}
+ */
+export function buildCallerTokenCurlSnippet({
+  verifyUrl,
+  token,
+  showToken = false,
+  seat,
+  subject,
+}) {
+  void verifyUrl;
+  void token;
+  void showToken;
+  void seat;
+  void subject;
+  throw new Error('buildCallerTokenCurlSnippet não implementado.');
+}
+
 export function apiTokensConfig() {
   const rawUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim();
   return {
