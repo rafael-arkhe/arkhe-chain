@@ -24,10 +24,15 @@ contract AegisPolicyRegistry {
     error SkillAlreadyRevoked();
     error EmergencyRevokeAlreadyPending();
     error EmergencyRevokeNotPending();
+    error InsufficientReplicatorQuorum();
+    error DuplicateReplicatorAttestation();
     error StalePolicyEpoch(uint64 provided, uint64 current);
 
     /// @notice Janela de timelock de 48 horas (172800 segundos) para revogação emergencial por relayer.
     uint64 public constant EMERGENCY_REVOKE_TIMELOCK = 48 hours;
+
+    /// @notice Quórum mínimo absoluto de replicadores distintos e independentes para vereditos de consenso.
+    uint256 public constant MIN_REPLICATOR_QUORUM_FLOOR = 2;
 
     /// @notice Níveis canônicos de risco operacional de políticas e afirmações AEGIS.
     enum RiskLevel {
@@ -109,7 +114,42 @@ contract AegisPolicyRegistry {
         address emergencyRevokeInitiator;
     }
 
+    /// @notice Estado da máquina de quórum para vereditos de consenso replicados (fail-closed em HOLD até quórum).
+    enum VerdictStatus {
+        NONE,
+        HOLD,
+        ACTIVE
+    }
+
+    /// @notice Registro de um veredito de consenso sujeito a quórum mínimo de replicadores distintos.
+    struct ConsensusVerdict {
+        bytes32 verdictHash;
+        bytes32 policyId;
+        uint256 policyVersion;
+        VerdictStatus status;
+        uint256 attestationCount;
+        uint64 firstAttestedAt;
+        uint64 activatedAt;
+    }
+
     event IssuerAuthorizationUpdated(address indexed issuer, bool authorized);
+    event MinReplicatorQuorumUpdated(uint256 previousQuorum, uint256 newQuorum);
+    event ReplicationAttestationSubmitted(
+        bytes32 indexed verdictHash,
+        bytes32 indexed policyId,
+        uint256 policyVersion,
+        address indexed replicator,
+        uint256 attestationCount,
+        uint256 requiredQuorum,
+        VerdictStatus status
+    );
+    event ConsensusVerdictActivated(
+        bytes32 indexed verdictHash,
+        bytes32 indexed policyId,
+        uint256 policyVersion,
+        uint256 attestationCount,
+        uint64 activatedAt
+    );
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event RelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
     event SkillPinned(bytes32 indexed skillId, bytes32 indexed skillHash, address indexed governance);
@@ -149,6 +189,7 @@ contract AegisPolicyRegistry {
 
     address public immutable admin;
     mapping(address => bool) public authorizedIssuers;
+    uint256 public minReplicatorQuorum;
     address public governance;
     address public relayer;
 
@@ -164,11 +205,15 @@ contract AegisPolicyRegistry {
     mapping(bytes32 => TypedClaim) private _claims;
     mapping(bytes32 => TypedEdge) private _edges;
     mapping(bytes32 => SkillPinRecord) private _skills;
+    mapping(bytes32 => mapping(address => bool)) public hasAttested;
+    mapping(bytes32 => ConsensusVerdict) private _verdicts;
 
     constructor() {
         admin = msg.sender;
         authorizedIssuers[msg.sender] = true;
+        minReplicatorQuorum = MIN_REPLICATOR_QUORUM_FLOOR;
         emit IssuerAuthorizationUpdated(msg.sender, true);
+        emit MinReplicatorQuorumUpdated(0, MIN_REPLICATOR_QUORUM_FLOOR);
     }
 
     modifier onlyAdmin() {
@@ -199,6 +244,16 @@ contract AegisPolicyRegistry {
         }
         authorizedIssuers[issuer] = authorized;
         emit IssuerAuthorizationUpdated(issuer, authorized);
+    }
+
+    /// @notice Define o quórum mínimo de replicadores distintos para ativação de vereditos de consenso (>= 2).
+    function setMinReplicatorQuorum(uint256 newQuorum) external onlyAdmin {
+        if (newQuorum < MIN_REPLICATOR_QUORUM_FLOOR) {
+            revert InsufficientReplicatorQuorum();
+        }
+        uint256 previous = minReplicatorQuorum;
+        minReplicatorQuorum = newQuorum;
+        emit MinReplicatorQuorumUpdated(previous, newQuorum);
     }
 
     /// @notice Define o endereço de governança responsável por pinar e revogar skills.
@@ -371,6 +426,8 @@ contract AegisPolicyRegistry {
     }
 
     /// @notice Registra uma afirmação tipada imutável vinculada a uma versão de política AEGIS.
+    /// @dev Bloqueia ativação direta por emissor único para `ClaimKind.GOVERNANCE_RULE`,
+    ///      exigindo o fluxo de quórum de replicadores via `submitReplicationAttestation`.
     function registerClaim(
         bytes32 claimId,
         ClaimKind kind,
@@ -379,6 +436,9 @@ contract AegisPolicyRegistry {
         RiskLevel riskLevel,
         bytes32 contentHash
     ) external onlyAuthorizedIssuer {
+        if (kind == ClaimKind.GOVERNANCE_RULE) {
+            revert InsufficientReplicatorQuorum();
+        }
         if (claimId == bytes32(0) || contentHash == bytes32(0)) {
             revert InvalidClaim();
         }
@@ -401,6 +461,85 @@ contract AegisPolicyRegistry {
         });
 
         emit ClaimRegistered(claimId, kind, policyId, policyVersion, riskLevel, contentHash, msg.sender);
+    }
+
+    /// @notice Submete atestação de replicação independente para um veredito de consenso.
+    /// @dev Mantém o veredito em `HOLD` até atingir `minReplicatorQuorum` replicadores autorizados distintos.
+    ///      Bloqueia votos duplicados do mesmo replicador e exige consistência de `(policyId, policyVersion)`.
+    function submitReplicationAttestation(bytes32 verdictHash, bytes32 policyId, uint256 policyVersion)
+        external
+        onlyAuthorizedIssuer
+        returns (VerdictStatus status, uint256 attestationCount)
+    {
+        if (verdictHash == bytes32(0) || policyId == bytes32(0)) {
+            revert InvalidClaim();
+        }
+        if (policyVersion == 0 || policyVersion > latestVersion[policyId]) {
+            revert PolicyVersionNotFound();
+        }
+        if (minReplicatorQuorum < MIN_REPLICATOR_QUORUM_FLOOR) {
+            revert InsufficientReplicatorQuorum();
+        }
+        if (hasAttested[verdictHash][msg.sender]) {
+            revert DuplicateReplicatorAttestation();
+        }
+
+        ConsensusVerdict storage verdict = _verdicts[verdictHash];
+        if (verdict.firstAttestedAt == 0) {
+            verdict.verdictHash = verdictHash;
+            verdict.policyId = policyId;
+            verdict.policyVersion = policyVersion;
+            verdict.status = VerdictStatus.HOLD;
+            verdict.firstAttestedAt = uint64(block.timestamp);
+        } else if (verdict.policyId != policyId || verdict.policyVersion != policyVersion) {
+            revert InvalidClaim();
+        }
+
+        hasAttested[verdictHash][msg.sender] = true;
+        attestationCount = verdict.attestationCount + 1;
+        verdict.attestationCount = attestationCount;
+
+        if (attestationCount >= minReplicatorQuorum) {
+            if (verdict.status != VerdictStatus.ACTIVE) {
+                verdict.status = VerdictStatus.ACTIVE;
+                verdict.activatedAt = uint64(block.timestamp);
+                emit ConsensusVerdictActivated(
+                    verdictHash, policyId, policyVersion, attestationCount, verdict.activatedAt
+                );
+            }
+        } else {
+            verdict.status = VerdictStatus.HOLD;
+        }
+
+        status = verdict.status;
+        emit ReplicationAttestationSubmitted(
+            verdictHash, policyId, policyVersion, msg.sender, attestationCount, minReplicatorQuorum, status
+        );
+    }
+
+    /// @notice Exige em modo fail-closed que um veredito de consenso tenha atingido o quórum ativo.
+    function assertConsensusVerdictActive(bytes32 verdictHash) external view {
+        ConsensusVerdict storage verdict = _verdicts[verdictHash];
+        if (verdict.status != VerdictStatus.ACTIVE || verdict.attestationCount < minReplicatorQuorum) {
+            revert InsufficientReplicatorQuorum();
+        }
+    }
+
+    /// @notice Consulta em modo fail-closed se um veredito de consenso atingiu o quórum ativo.
+    function isConsensusVerdictActive(bytes32 verdictHash) external view returns (bool active, bytes32 reasonCode) {
+        ConsensusVerdict storage verdict = _verdicts[verdictHash];
+        if (verdict.firstAttestedAt == 0) {
+            return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
+        }
+        if (verdict.status == VerdictStatus.ACTIVE && verdict.attestationCount >= minReplicatorQuorum) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        return (false, ReasonCodes.SAFETY_HOLD);
+    }
+
+    /// @notice Retorna o registro completo de um veredito de consenso replicado.
+    function getConsensusVerdict(bytes32 verdictHash) external view returns (ConsensusVerdict memory) {
+        return _verdicts[verdictHash];
     }
 
     /// @notice Registra uma aresta tipada imutável entre duas afirmações previamente registradas.

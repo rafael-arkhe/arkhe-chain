@@ -39,6 +39,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
+    event ActiveEnvelopeDigestUpdated(bytes32 indexed envelopeDigest);
     event CircuitBreakerUpdated(bool tripped, address indexed guardian);
     event ModelPausedUpdated(bytes32 indexed modelId, bool paused, address indexed guardian);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed, address indexed guardian);
@@ -97,6 +98,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
 
     uint8 public constant WARDEN_QUORUM = 2;
     uint64 public constant RECOVERY_APPROVAL_TTL = 1 days;
+    uint64 public constant RECOVERY_PROOF_TTL = 1 hours;
     bytes32 public constant RECOVERY_DISARM_CIRCUIT_BREAKER = keccak256("DISARM_CIRCUIT_BREAKER");
     bytes32 public constant RECOVERY_UNPAUSE_MODEL = keccak256("UNPAUSE_MODEL");
     bytes32 public constant RECOVERY_RELEASE_HOLD = keccak256("RELEASE_HOLD");
@@ -125,6 +127,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
     address public authorizedGate;
     ISignatureVerifier public signatureVerifier;
 
+    bytes32 public activeEnvelopeDigest;
     uint256 public override activeEpochId;
     uint256 public nextEpochId = 1;
     mapping(uint256 => AtomicPolicyEpoch) private _policyEpochs;
@@ -269,6 +272,72 @@ contract SafetyPlane is ISafetyPlaneV3 {
         return keccak256(
             abi.encode("WARDEN_RECOVERY_ACTION", block.chainid, address(this), wardenEpoch, actionType, targetId, nonce)
         );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryProofDigest(bytes32 envelopeDigest, bytes32 recoveryEvidenceDigest, uint64 measuredAt)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                "ENVELOPE_RECOVERY_PROOF",
+                block.chainid,
+                address(this),
+                wardenEpoch,
+                envelopeDigest,
+                recoveryEvidenceDigest,
+                measuredAt
+            )
+        );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Verifica em modo fail-closed se `proof` comprova retorno válido, fresco e assinado ao envelope operacional saudável.
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata proof) public view override returns (bool) {
+        if (address(signatureVerifier) == address(0)) {
+            return false;
+        }
+        if (
+            proof.envelopeDigest == bytes32(0) || proof.recoveryEvidenceDigest == bytes32(0) || proof.measuredAt == 0
+                || proof.signature.length == 0 || proof.pubkey.length == 0 || proof.signatureScheme == bytes32(0)
+        ) {
+            return false;
+        }
+        bytes32 expectedEnvelope = activeEnvelopeDigest;
+        if (expectedEnvelope != bytes32(0) && proof.envelopeDigest != expectedEnvelope) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (uint256(proof.measuredAt) > block.timestamp + uint256(MAX_HEARTBEAT_FUTURE_SKEW_SECONDS)) {
+            return false;
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(proof.measuredAt) + uint256(RECOVERY_PROOF_TTL)) {
+            return false;
+        }
+        if (proof.pubkey.length == 20) {
+            // Conversão segura para bytes20 porque proof.pubkey.length == 20 foi validado acima.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            address proofSigner = address(bytes20(proof.pubkey));
+            if (!isWarden(proofSigner)) {
+                return false;
+            }
+        }
+
+        bytes32 digest =
+            computeRecoveryProofDigest(proof.envelopeDigest, proof.recoveryEvidenceDigest, proof.measuredAt);
+        (bool valid, bytes32 verifyReason) =
+            signatureVerifier.verify(digest, proof.signature, proof.pubkey, proof.signatureScheme);
+        return valid && verifyReason == ReasonCodes.APPROVED;
+    }
+
+    /// @notice Define o digest esperado do envelope operacional saudável (`bytes32(0)` remove a restrição estrita de digest).
+    function setActiveEnvelopeDigest(bytes32 envelopeDigest) external onlyAdmin {
+        activeEnvelopeDigest = envelopeDigest;
+        emit ActiveEnvelopeDigestUpdated(envelopeDigest);
     }
 
     /// @notice Autoriza ou revoga um atendente humano na lista governada central do `SafetyPlane`.
@@ -526,32 +595,68 @@ contract SafetyPlane is ISafetyPlaneV3 {
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Desarma o disjuntor global após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
-    function disarmCircuitBreaker() external override onlyWarden {
-        _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
+    /// @notice Desarma o disjuntor global após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata proof) external override onlyWarden {
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         circuitBreakerTripped = false;
         emit CircuitBreakerUpdated(false, msg.sender);
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_DISARM_CIRCUIT_BREAKER,
+            bytes32(0),
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Retoma um `modelId` pausado após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
-    function unpauseModel(bytes32 modelId) external override onlyWarden {
-        _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
+    /// @notice Retoma um `modelId` pausado após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
+    function unpauseModel(bytes32 modelId, EnvelopeRecoveryProof calldata proof) external override onlyWarden {
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         pausedModel[modelId] = false;
         emit ModelPausedUpdated(modelId, false, msg.sender);
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_UNPAUSE_MODEL,
+            modelId,
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Libera uma proposta em `HOLD` após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
+    /// @notice Libera uma proposta em `HOLD` após quórum 2-de-3 do `Warden Triumvirate` e `EnvelopeRecoveryProof` válido.
     /// @dev Nunca permite liberar uma proposta já escalada para `SAFETY_VETO` assinado irreversível.
-    function releaseProposalHold(bytes32 proposalHash) external override onlyWarden {
+    function releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof calldata proof)
+        external
+        override
+        onlyWarden
+    {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
         bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_RELEASE_HOLD, proposalHash);
+        if (!verifyRecoveryProof(proof)) revert InvalidRecoveryProof();
         _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
         proposalHoldReason[proposalHash] = bytes32(0);
-        emit ProposalHoldReleased(proposalHash, actionHash, msg.sender);
+        emit ProposalHoldReleased(
+            proposalHash, actionHash, msg.sender, proof.envelopeDigest, proof.recoveryEvidenceDigest
+        );
+        emit EnvelopeRecoveryExecuted(
+            RECOVERY_RELEASE_HOLD,
+            proposalHash,
+            actionHash,
+            msg.sender,
+            proof.envelopeDigest,
+            proof.recoveryEvidenceDigest,
+            proof.measuredAt
+        );
     }
 
     /// @inheritdoc IGuardianHierarchy
