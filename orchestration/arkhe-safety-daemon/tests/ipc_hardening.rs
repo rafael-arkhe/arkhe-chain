@@ -1,0 +1,310 @@
+//! Testes de integração de endurecimento da fronteira Unix IPC de `arkhe-safety-daemon`.
+//!
+//! Valida de ponta a ponta sobre `serve_unix_socket` real:
+//! 1. Rejeição imediata fail-closed de payloads acima de [`MAX_SAFETY_IPC_LINE_BYTES`].
+//! 2. Rejeição fail-closed por timeout quando o peer não envia `\n` dentro de [`SAFETY_IPC_READ_TIMEOUT`].
+//! 3. Rejeição fail-closed de comandos JSON válidos contendo campos extras desconhecidos
+//!    (`PreDispatch`, `ActuatorCommand`, `Health`, `Status`).
+
+mod common;
+
+use arkhe_kernel::kill_switch_model::EStopState;
+use arkhe_safety_daemon::{
+    active_stop::ActiveStopConfig,
+    audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
+    ipc::{
+        send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyIpcResponse,
+        SafetyPlaneConfig, MAX_SAFETY_IPC_LINE_BYTES, SAFETY_IPC_READ_TIMEOUT,
+    },
+    watchdog::{SystemMonotonicClock, WatchdogThresholds},
+};
+use ed25519_dalek::SigningKey;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    unsafe {
+        libc::geteuid()
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
+
+struct TestSafetyServer {
+    dir: PathBuf,
+    socket_path: PathBuf,
+    handle: tokio::task::JoinHandle<()>,
+    _audit_writer: std::thread::JoinHandle<()>,
+}
+
+impl TestSafetyServer {
+    async fn spawn(label: &str) -> Self {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-safety-ipc-hardening-{label}-{}-{seq}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+        let socket_path = dir.join("safety.sock");
+
+        let uid = current_uid();
+        let key = SigningKey::from_bytes(&[0x61u8; 32]);
+        let (journal, audit_writer) = AuditJournalHandle::spawn(
+            dir.join("audit.ndjson"),
+            key.clone(),
+            DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .expect("iniciar journal de auditoria");
+
+        let engine = Arc::new(
+            common::build_test_engine(
+                SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![uid],
+                    limits: HashMap::new(),
+                    initial_joints: vec![],
+                    verifying_key: None,
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: None,
+                    capabilities: vec![],
+                },
+                Arc::new(SystemMonotonicClock::new()),
+                key,
+                journal,
+            )
+            .expect("construir engine de segurança"),
+        );
+
+        let handle = serve_unix_socket(&socket_path, engine)
+            .await
+            .expect("subir servidor Unix IPC");
+
+        Self {
+            dir,
+            socket_path,
+            handle,
+            _audit_writer: audit_writer,
+        }
+    }
+}
+
+impl Drop for TestSafetyServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn send_raw_line_and_read_response(
+    socket_path: &Path,
+    payload: &[u8],
+    timeout: Duration,
+) -> SafetyIpcResponse {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .expect("conectar ao socket Unix do safety daemon");
+    let (read_half, mut write_half) = stream.into_split();
+
+    let payload_owned = payload.to_vec();
+    let writer_task = tokio::spawn(async move {
+        let _ = write_half.write_all(&payload_owned).await;
+        let _ = write_half.flush().await;
+    });
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let read_bytes = tokio::time::timeout(timeout, reader.read_line(&mut line))
+        .await
+        .expect("servidor IPC não respondeu dentro do limite esperado")
+        .expect("erro de leitura ao receber resposta IPC");
+    writer_task.abort();
+
+    assert!(
+        read_bytes > 0,
+        "servidor IPC fechou conexão sem retornar resposta fail-closed estruturada"
+    );
+    serde_json::from_str(line.trim()).expect("resposta IPC deve ser SafetyIpcResponse válido")
+}
+
+#[tokio::test]
+async fn rejects_oversized_payload_read_timeout_and_unknown_fields_fail_closed() {
+    // Controle positivo: comandos válidos sem campos extras continuam aceitos.
+    {
+        let srv = TestSafetyServer::spawn("baseline-ok").await;
+        let health = send_ipc_command(&srv.socket_path, &SafetyIpcCommand::Health)
+            .await
+            .expect("Health válido deve responder");
+        assert!(health.ok, "Health nominal deve retornar ok=true");
+        let status = send_ipc_command(&srv.socket_path, &SafetyIpcCommand::Status)
+            .await
+            .expect("Status válido deve responder");
+        assert!(status.ok, "Status nominal deve retornar ok=true");
+    }
+
+    // Vetor (a): payload maior que MAX_SAFETY_IPC_LINE_BYTES (sem '\n') deve falhar fechado
+    // imediatamente, antes de atingir SAFETY_IPC_READ_TIMEOUT.
+    {
+        let srv = TestSafetyServer::spawn("oversized").await;
+        let oversized = vec![b'A'; MAX_SAFETY_IPC_LINE_BYTES + 256];
+        let started = Instant::now();
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &oversized, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+        let elapsed = started.elapsed();
+
+        assert!(!resp.ok, "payload acima da cota deve retornar ok=false");
+        assert!(
+            !resp.allowed,
+            "payload acima da cota deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "payload acima da cota deve manter clamps_active=true"
+        );
+        assert_eq!(resp.code, "FAIL_CLOSED_PAYLOAD_TOO_LARGE");
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "violação de limite IPC deve transicionar o plano de segurança para fail-closed"
+        );
+        assert!(
+            elapsed < SAFETY_IPC_READ_TIMEOUT,
+            "rejeição de payload oversized deve ocorrer antes do timeout de leitura (elapsed={elapsed:?}, timeout={SAFETY_IPC_READ_TIMEOUT:?})"
+        );
+    }
+
+    // Vetor (b): conexão que não envia '\n' dentro de SAFETY_IPC_READ_TIMEOUT deve falhar fechado.
+    {
+        let srv = TestSafetyServer::spawn("timeout").await;
+        let stream = UnixStream::connect(&srv.socket_path)
+            .await
+            .expect("conectar ao socket Unix para teste de timeout");
+        let (read_half, mut write_half) = stream.into_split();
+
+        // Envia prefixo parcial sem '\n' e mantém a metade de escrita aberta.
+        write_half
+            .write_all(br#"{"command":"status""#)
+            .await
+            .expect("enviar prefixo parcial sem quebra de linha");
+        write_half.flush().await.expect("flush do prefixo parcial");
+
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let started = Instant::now();
+        let read_bytes = tokio::time::timeout(
+            SAFETY_IPC_READ_TIMEOUT + Duration::from_secs(3),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("servidor IPC não aplicou SAFETY_IPC_READ_TIMEOUT")
+        .expect("erro de leitura ao aguardar resposta de timeout");
+        let elapsed = started.elapsed();
+        drop(write_half);
+
+        assert!(
+            read_bytes > 0,
+            "servidor deve enviar resposta fail-closed ao expirar SAFETY_IPC_READ_TIMEOUT"
+        );
+        let resp: SafetyIpcResponse =
+            serde_json::from_str(line.trim()).expect("resposta de timeout deve ser JSON válido");
+        assert!(!resp.ok, "timeout IPC deve retornar ok=false");
+        assert!(!resp.allowed, "timeout IPC deve retornar allowed=false");
+        assert!(
+            resp.clamps_active,
+            "timeout IPC deve manter clamps_active=true"
+        );
+        assert_eq!(resp.code, "FAIL_CLOSED_IPC_READ_TIMEOUT");
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "timeout IPC deve acionar transição fail-closed no plano de segurança"
+        );
+        assert!(
+            elapsed >= SAFETY_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(100)),
+            "timeout não deve disparar prematuramente (elapsed={elapsed:?})"
+        );
+    }
+
+    // Vetor (c): comandos JSON válidos com campos extras desconhecidos devem ser rejeitados
+    // fail-closed (`deny_unknown_fields`), inclusive variantes unitárias (`Health`, `Status`).
+    let unknown_field_vectors: &[(&str, &str)] = &[
+        (
+            "pre-dispatch-extra",
+            r#"{"command":"pre_dispatch","intent_digest":"abc","action":"move","principal":"agent","extra_field":true}"#,
+        ),
+        (
+            "actuator-command-envelope-extra",
+            r#"{"command":"actuator_command","payload":{"joint_id":"j1","torque_nm":1.0,"velocity_rad_s":0.5,"position_rad":0.1,"payload_nonce":1,"auth_token_hex":null},"extra_field":123}"#,
+        ),
+        (
+            "actuator-command-payload-extra",
+            r#"{"command":"actuator_command","payload":{"joint_id":"j1","torque_nm":1.0,"velocity_rad_s":0.5,"position_rad":0.1,"payload_nonce":1,"auth_token_hex":null,"injected":"x"}}"#,
+        ),
+        (
+            "health-extra",
+            r#"{"command":"health","extra_field":"spoof"}"#,
+        ),
+        (
+            "status-extra",
+            r#"{"command":"status","extra_field":"spoof"}"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in unknown_field_vectors {
+        let srv = TestSafetyServer::spawn(case_name).await;
+        let mut payload = raw_json.as_bytes().to_vec();
+        payload.push(b'\n');
+
+        let resp =
+            send_raw_line_and_read_response(&srv.socket_path, &payload, SAFETY_IPC_READ_TIMEOUT)
+                .await;
+
+        assert!(
+            !resp.ok,
+            "caso {case_name} com campo desconhecido deve retornar ok=false"
+        );
+        assert!(
+            !resp.allowed,
+            "caso {case_name} com campo desconhecido deve retornar allowed=false"
+        );
+        assert!(
+            resp.clamps_active,
+            "caso {case_name} com campo desconhecido deve manter clamps_active=true"
+        );
+        assert_eq!(
+            resp.code, "FAIL_CLOSED_INVALID_COMMAND",
+            "caso {case_name} deve retornar FAIL_CLOSED_INVALID_COMMAND"
+        );
+        assert_ne!(
+            resp.safety_state,
+            EStopState::Nominal,
+            "caso {case_name} deve transicionar o plano de segurança para fail-closed"
+        );
+        let err_msg = resp
+            .error
+            .as_deref()
+            .expect("resposta de campo desconhecido deve conter mensagem de erro");
+        assert!(
+            err_msg.contains("unknown field"),
+            "caso {case_name} deve falhar especificamente por unknown field, obtido: {err_msg}"
+        );
+    }
+}

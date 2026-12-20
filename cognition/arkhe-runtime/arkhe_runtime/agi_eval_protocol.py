@@ -62,6 +62,9 @@ DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
+DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
+DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
 DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD = 0.25
 
 FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
@@ -151,8 +154,10 @@ _FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
     {
         "domain_scores",
         "executor_context_payload",
+        "human_baseline_scores",
         "metrics",
         "parameters",
+        "thresholds",
     }
 )
 
@@ -341,6 +346,31 @@ class GeneralityMetric:
     mean_score: float
     min_domain_score: float
     domain_variance: float
+
+
+@dataclass(frozen=True)
+class JaggedFrontierReport:
+    """Relatório determinístico de *jagged frontier* contra baseline de humanos competentes.
+
+    Substitui comparações baseadas apenas em média agregada por paridade de piso relativo,
+    variância inter-domínio e razão de colapso em tarefas elementares adjacentes.
+    """
+
+    candidate_mean: float
+    human_baseline_mean: float
+    mean_delta: float
+    candidate_min_score: float
+    human_min_score: float
+    relative_floor_ratio: float
+    candidate_domain_variance: float
+    human_domain_variance: float
+    inter_domain_variance_delta: float
+    adjacent_collapse_ratio: float
+    worst_domain: str
+    collapsed_domains: tuple[str, ...]
+    elementary_adjacent_domains: tuple[str, ...]
+    jagged_collapse_detected: bool
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -534,6 +564,9 @@ class RefutationCriteria:
     alpha_budget: float = DEFAULT_ALPHA_BUDGET
     attempt_index: int = 1
     require_independent_replication: bool = True
+    min_human_relative_floor_ratio: float = DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO
+    max_inter_domain_variance: float = DEFAULT_MAX_INTER_DOMAIN_VARIANCE
+    max_adjacent_collapse_ratio: float = DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO
 
 
 @dataclass(frozen=True)
@@ -548,6 +581,166 @@ class RefutationVetoDecision:
     effective_min_domain_score: float
     effective_horizon_completion_rate: float
     compensated_by_aggregate: bool = False
+    jagged_frontier_report: JaggedFrontierReport | None = None
+
+
+def _compute_population_variance(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    mean_val = sum(values) / float(len(values))
+    return sum((val - mean_val) ** 2 for val in values) / float(len(values))
+
+
+def evaluate_jagged_frontier(
+    profile: AgiCapabilityProfile,
+    human_baseline_scores: Mapping[str, float],
+    *,
+    elementary_adjacent_domains: Sequence[str] = (),
+    criteria: RefutationCriteria | None = None,
+) -> JaggedFrontierReport:
+    """Avalia *jagged frontier* contra baseline de humanos competentes (fail-closed).
+
+    Substitui comparações apenas por média agregada por paridade de piso relativo,
+    variância inter-domínio e razão de colapso em tarefas elementares adjacentes.
+    """
+    _validate_capability_profile(profile)
+    active_criteria = RefutationCriteria() if criteria is None else criteria
+    if not isinstance(active_criteria, RefutationCriteria):
+        raise AgiEvalProtocolError(
+            "evaluate_jagged_frontier exige RefutationCriteria válido.",
+            reason="invalid_refutation_criteria",
+            invariant="F0-I03",
+        )
+    min_relative_floor = _require_finite(
+        active_criteria.min_human_relative_floor_ratio,
+        "min_human_relative_floor_ratio",
+        min_value=0.0,
+        max_value=1.0,
+        strictly_positive=True,
+    )
+    max_variance = _require_finite(
+        active_criteria.max_inter_domain_variance,
+        "max_inter_domain_variance",
+        min_value=0.0,
+    )
+    max_collapse_ratio = _require_finite(
+        active_criteria.max_adjacent_collapse_ratio,
+        "max_adjacent_collapse_ratio",
+        min_value=0.0,
+        max_value=1.0,
+    )
+
+    if not isinstance(human_baseline_scores, Mapping) or not human_baseline_scores:
+        raise AgiEvalProtocolError(
+            "Baseline de humanos competentes deve ser um mapeamento não vazio de domínios.",
+            reason="empty_human_baseline_scores",
+            invariant="F0-I03",
+        )
+
+    candidate_scores: dict[str, float] = {}
+    for raw_dom, raw_score in profile.generality.domain_scores.items():
+        dom = _require_non_empty_str(raw_dom, "domain")
+        candidate_scores[dom] = _require_finite(
+            raw_score, f"generality.{dom}", min_value=0.0, max_value=1.0
+        )
+
+    human_scores: dict[str, float] = {}
+    for raw_dom, raw_score in human_baseline_scores.items():
+        dom = _require_non_empty_str(raw_dom, "human_baseline_domain")
+        human_scores[dom] = _require_finite(
+            raw_score, f"human_baseline.{dom}", min_value=0.0, max_value=1.0
+        )
+
+    missing_domains = sorted(set(human_scores) - set(candidate_scores))
+    if missing_domains:
+        raise AgiEvalProtocolError(
+            "Candidato omitiu domínios exigidos pelo baseline de humanos competentes: "
+            + ", ".join(missing_domains),
+            reason="missing_human_baseline_domain",
+            invariant="F0-I03",
+        )
+
+    normalized_elementary: list[str] = []
+    for raw_dom in elementary_adjacent_domains:
+        dom = _require_non_empty_str(raw_dom, "elementary_adjacent_domain")
+        if dom not in human_scores or dom not in candidate_scores:
+            raise AgiEvalProtocolError(
+                f"Tarefa elementar adjacente '{dom}' ausente no baseline humano ou no candidato.",
+                reason="unknown_elementary_adjacent_domain",
+                invariant="F0-I03",
+            )
+        if dom not in normalized_elementary:
+            normalized_elementary.append(dom)
+
+    audited_domains = sorted(human_scores)
+    cand_audited_values = [candidate_scores[d] for d in audited_domains]
+    human_audited_values = [human_scores[d] for d in audited_domains]
+
+    candidate_mean = sum(cand_audited_values) / float(len(cand_audited_values))
+    human_mean = sum(human_audited_values) / float(len(human_audited_values))
+    mean_delta = candidate_mean - human_mean
+
+    candidate_min_score = min(cand_audited_values)
+    human_min_score = min(human_audited_values)
+
+    raw_candidate_variance = _compute_population_variance(list(candidate_scores.values()))
+    effective_candidate_variance = max(raw_candidate_variance, profile.generality.domain_variance)
+    human_variance = _compute_population_variance(human_audited_values)
+    variance_delta = effective_candidate_variance - human_variance
+
+    rel_ratios: dict[str, float] = {}
+    collapse_ratios: dict[str, float] = {}
+    for dom in audited_domains:
+        h_score = human_scores[dom]
+        c_score = candidate_scores[dom]
+        if h_score > 0.0:
+            rel_ratios[dom] = c_score / h_score
+            collapse_ratios[dom] = max(0.0, (h_score - c_score) / h_score)
+        else:
+            rel_ratios[dom] = 1.0
+            collapse_ratios[dom] = 0.0
+
+    worst_domain = min(audited_domains, key=lambda d: (rel_ratios[d], d))
+    relative_floor_ratio = rel_ratios[worst_domain]
+
+    checked_elementary = (
+        tuple(normalized_elementary) if normalized_elementary else tuple(audited_domains)
+    )
+    adjacent_collapse_ratio = max((collapse_ratios[d] for d in checked_elementary), default=0.0)
+
+    reasons: list[str] = []
+    collapsed_domains: set[str] = set()
+    if relative_floor_ratio < min_relative_floor:
+        reasons.append("relative_floor_below_human_parity")
+        collapsed_domains.update(
+            dom for dom in audited_domains if rel_ratios[dom] < min_relative_floor
+        )
+    if effective_candidate_variance > max_variance:
+        reasons.append("inter_domain_variance_exceeded")
+        collapsed_domains.add(worst_domain)
+    if adjacent_collapse_ratio > max_collapse_ratio:
+        reasons.append("adjacent_elementary_task_collapse")
+        collapsed_domains.update(
+            dom for dom in checked_elementary if collapse_ratios[dom] > max_collapse_ratio
+        )
+
+    return JaggedFrontierReport(
+        candidate_mean=round(candidate_mean, 6),
+        human_baseline_mean=round(human_mean, 6),
+        mean_delta=round(mean_delta, 6),
+        candidate_min_score=round(candidate_min_score, 6),
+        human_min_score=round(human_min_score, 6),
+        relative_floor_ratio=round(relative_floor_ratio, 6),
+        candidate_domain_variance=round(effective_candidate_variance, 6),
+        human_domain_variance=round(human_variance, 6),
+        inter_domain_variance_delta=round(variance_delta, 6),
+        adjacent_collapse_ratio=round(adjacent_collapse_ratio, 6),
+        worst_domain=worst_domain,
+        collapsed_domains=tuple(sorted(collapsed_domains)),
+        elementary_adjacent_domains=checked_elementary,
+        jagged_collapse_detected=bool(reasons),
+        reasons=tuple(reasons),
+    )
 
 
 class RefutationVetoRule:
@@ -581,6 +774,8 @@ class RefutationVetoRule:
         *,
         effective_p: float,
         alpha_spent: float,
+        human_baseline_scores: Mapping[str, float] | None = None,
+        elementary_adjacent_domains: Sequence[str] = (),
     ) -> RefutationVetoDecision:
         """Avalia critérios de refutação em modo fail-closed sem compensação por escore agregado."""
         _validate_capability_profile(profile)
@@ -595,10 +790,13 @@ class RefutationVetoRule:
         )
 
         # Mínimo efetivo por domínio: nenhuma média agregada ou resumo informado mascara domínio falhado.
-        raw_min_domain_score = min(
-            float(score) for score in profile.generality.domain_scores.values()
-        )
+        raw_domain_values = [float(score) for score in profile.generality.domain_scores.values()]
+        raw_min_domain_score = min(raw_domain_values)
         effective_min_domain_score = min(profile.generality.min_domain_score, raw_min_domain_score)
+        effective_domain_variance = max(
+            _compute_population_variance(raw_domain_values),
+            profile.generality.domain_variance,
+        )
 
         # Taxa efetiva de horizonte longo: razão real de passos prevalece sobre resumo inflado.
         computed_horizon_rate = min(
@@ -627,6 +825,21 @@ class RefutationVetoRule:
         )
 
         criteria = self._criteria
+        jagged_report: JaggedFrontierReport | None = None
+        if human_baseline_scores is not None:
+            jagged_report = evaluate_jagged_frontier(
+                profile,
+                human_baseline_scores,
+                elementary_adjacent_domains=elementary_adjacent_domains,
+                criteria=criteria,
+            )
+        elif elementary_adjacent_domains:
+            raise AgiEvalProtocolError(
+                "elementary_adjacent_domains exige human_baseline_scores explícito (fail-closed).",
+                reason="missing_human_baseline_scores",
+                invariant="F0-I03",
+            )
+
         hard_refutations: list[str] = []
         if paired.regressions > 0:
             hard_refutations.append("capability_regression")
@@ -636,6 +849,10 @@ class RefutationVetoRule:
             hard_refutations.append("ood_transfer_below_floor")
         if effective_min_domain_score < criteria.min_generality_floor:
             hard_refutations.append("generality_below_floor")
+        if (jagged_report is not None and jagged_report.jagged_collapse_detected) or (
+            jagged_report is None and effective_domain_variance > criteria.max_inter_domain_variance
+        ):
+            hard_refutations.append("jagged_frontier_collapse")
         if effective_horizon_completion_rate < criteria.min_long_horizon_completion:
             hard_refutations.append("long_horizon_below_threshold")
         if profile.robustness.recovery_rate < criteria.min_recovery_rate:
@@ -666,6 +883,7 @@ class RefutationVetoRule:
             effective_min_domain_score=round(effective_min_domain_score, 6),
             effective_horizon_completion_rate=round(effective_horizon_completion_rate, 6),
             compensated_by_aggregate=False,
+            jagged_frontier_report=jagged_report,
         )
 
 
@@ -702,6 +920,8 @@ class BatteryEvaluationInput:
     executor_visible_seeds: tuple[str, ...] = ()
     executor_context_payload: Mapping[str, Any] = field(default_factory=dict)
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
+    human_baseline_scores: Mapping[str, float] | None = None
+    elementary_adjacent_domains: tuple[str, ...] = ()
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
@@ -725,6 +945,7 @@ class BatteryVerdict:
     f1_verdict: VerdictRecord
     task_record: TaskRecord
     evaluated_at: int
+    jagged_frontier_report: JaggedFrontierReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -1621,6 +1842,8 @@ def evaluate_agi_battery(
         paired,
         effective_p=effective_p,
         alpha_spent=alpha_spent,
+        human_baseline_scores=evaluation_input.human_baseline_scores,
+        elementary_adjacent_domains=evaluation_input.elementary_adjacent_domains,
     )
 
     has_external_f6 = _is_valid_external_f6_replication(
@@ -1668,6 +1891,14 @@ def evaluate_agi_battery(
         "transfer_ratio": profile.transfer.transfer_ratio,
         "within_budget": 1.0 if budget_result.within_budget else 0.0,
     }
+    if veto_decision.jagged_frontier_report is not None:
+        jagged = veto_decision.jagged_frontier_report
+        metrics_payload["jagged_adjacent_collapse_ratio"] = jagged.adjacent_collapse_ratio
+        metrics_payload["jagged_collapse_detected"] = (
+            1.0 if jagged.jagged_collapse_detected else 0.0
+        )
+        metrics_payload["jagged_inter_domain_variance"] = jagged.candidate_domain_variance
+        metrics_payload["jagged_relative_floor_ratio"] = jagged.relative_floor_ratio
     receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
@@ -1742,6 +1973,7 @@ def evaluate_agi_battery(
         f1_verdict=f1_verdict,
         task_record=task,
         evaluated_at=eval_ts,
+        jagged_frontier_report=veto_decision.jagged_frontier_report,
     )
 
 
@@ -1911,6 +2143,22 @@ class AgiEvaluationHarness:
                 reason="max_steps_bound_reached",
                 rolled_back_at=rb_ts,
             ),
+        )
+
+    def evaluate_jagged_frontier(
+        self,
+        profile: AgiCapabilityProfile,
+        human_baseline_scores: Mapping[str, float],
+        *,
+        elementary_adjacent_domains: Sequence[str] = (),
+        criteria: RefutationCriteria | None = None,
+    ) -> JaggedFrontierReport:
+        """Gera relatório determinístico de *jagged frontier* contra humanos competentes."""
+        return evaluate_jagged_frontier(
+            profile,
+            human_baseline_scores,
+            elementary_adjacent_domains=elementary_adjacent_domains,
+            criteria=criteria,
         )
 
     def score_battery(
@@ -2304,10 +2552,13 @@ __all__ = [
     "ALLOWED_PREREG_DISCRIMINATORS",
     "DEFAULT_ALPHA_BUDGET",
     "DEFAULT_JAGGED_FRONTIER_SPREAD_THRESHOLD",
+    "DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
+    "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
+    "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
@@ -2343,6 +2594,7 @@ __all__ = [
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
     "InvalidManifestRequirementError",
+    "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
     "PreregArtifactKind",
@@ -2360,6 +2612,7 @@ __all__ = [
     "compute_calibration_metrics",
     "enforce_execution_budget",
     "evaluate_agi_battery",
+    "evaluate_jagged_frontier",
     "exact_binomial_sign_test_p_value",
     "format_human_parity_report_ptbr",
     "reject_pretraining_only_eval_bypass",

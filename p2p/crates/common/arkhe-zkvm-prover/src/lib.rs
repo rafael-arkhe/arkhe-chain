@@ -18,11 +18,14 @@ pub use arkhe_zkvm_guest::{
     compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
     tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
     verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput,
-    BftQuorumPublicValues, GuestBftVote, GuestError, GuestProvenanceRoute, GuestQuorumCertificate,
-    GuestRequest, GuestValidatorSet, InferenceClaimInput, InferencePublicValues,
-    SettlementBatchInput, SettlementPublicValues, SettlementVoucher, TdxQuoteCollateralInput,
-    ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_DOMAIN,
-    SETTLEMENT_FIPS204_CONTEXT,
+    BftQuorumPublicValues, GuestBftVote, GuestError, GuestJournalHeader, GuestProvenanceRoute,
+    GuestQuorumCertificate, GuestRequest, GuestValidatorSet, InferenceClaimInput,
+    InferencePublicValues, SettlementBatchInput, SettlementPublicValues, SettlementVoucher,
+    TdxQuoteCollateralInput, ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT,
+    BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID, GUEST_JOURNAL_HEADER_ABI_LEN,
+    INFERENCE_CLAIM_WORKLOAD_DOMAIN, INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_DOMAIN,
+    SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_DOMAIN, SETTLEMENT_WORKLOAD_ID,
+    ZKVM_JOURNAL_ABI_VERSION,
 };
 
 use serde::{Deserialize, Serialize};
@@ -106,6 +109,17 @@ pub enum ProverError {
     ReceiptVerificationFailed(String),
     #[error("Journal do guest zkVM divergiu dos valores públicos esperados")]
     JournalMismatch,
+    #[error("Cabeçalho do journal zkVM inválido: {0}")]
+    InvalidJournalHeader(String),
+    #[error("workload_id do journal zkVM diverge do esperado")]
+    WorkloadIdMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+    #[error(
+        "abi_version do journal zkVM diverge da esperada: esperado {expected}, recebido {actual}"
+    )]
+    AbiVersionMismatch { expected: u64, actual: u64 },
     #[error("Falha na comunicação HTTP com o endpoint Bonsai: {0}")]
     BonsaiHttp(String),
 }
@@ -311,6 +325,60 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Decodifica e valida fail-closed o cabeçalho [`GuestJournalHeader`] de um journal público
+/// emitido pelo `arkhe-zkvm-guest`, exigindo correspondência exata com `expected_workload_id`
+/// e com a versão canônica [`ZKVM_JOURNAL_ABI_VERSION`].
+pub fn verify_journal_header(
+    journal: &[u8],
+    expected_workload_id: [u8; 32],
+) -> Result<GuestJournalHeader, ProverError> {
+    verify_journal_header_with_version(journal, expected_workload_id, ZKVM_JOURNAL_ABI_VERSION)
+}
+
+/// Decodifica e valida fail-closed o cabeçalho [`GuestJournalHeader`] de um journal público
+/// contra um `workload_id` e uma `abi_version` explicitamente esperados.
+pub fn verify_journal_header_with_version(
+    journal: &[u8],
+    expected_workload_id: [u8; 32],
+    expected_abi_version: u64,
+) -> Result<GuestJournalHeader, ProverError> {
+    if expected_workload_id == [0u8; 32] {
+        return Err(ProverError::InvalidJournalHeader(
+            "expected_workload_id não pode ser todo zero".into(),
+        ));
+    }
+    let header = GuestJournalHeader::abi_decode_prefix(journal)
+        .map_err(|e| ProverError::InvalidJournalHeader(e.to_string()))?;
+    if header.workload_id == [0u8; 32] {
+        return Err(ProverError::InvalidJournalHeader(
+            "workload_id no journal não pode ser todo zero".into(),
+        ));
+    }
+    if header.workload_id != expected_workload_id {
+        return Err(ProverError::WorkloadIdMismatch {
+            expected: expected_workload_id,
+            actual: header.workload_id,
+        });
+    }
+    if header.abi_version != expected_abi_version {
+        return Err(ProverError::AbiVersionMismatch {
+            expected: expected_abi_version,
+            actual: header.abi_version,
+        });
+    }
+    Ok(header)
+}
+
+impl ProofOutput {
+    /// Valida fail-closed o cabeçalho [`GuestJournalHeader`] comprometido em `public_values`.
+    pub fn verify_header(
+        &self,
+        expected_workload_id: [u8; 32],
+    ) -> Result<GuestJournalHeader, ProverError> {
+        verify_journal_header(&self.public_values, expected_workload_id)
+    }
+}
+
 /// Shared embedded RISC Zero prover handle safe to clone and share across P2P service tasks.
 #[derive(Clone, Debug)]
 pub struct EmbeddedZkvmProver {
@@ -353,15 +421,27 @@ impl EmbeddedZkvmProver {
         self.semaphore.available_permits()
     }
 
+    /// Retorna o `workload_id` canônico esperado para uma requisição de guest.
+    pub fn expected_workload_id(request: &GuestRequest) -> [u8; 32] {
+        match request {
+            GuestRequest::SettlementBatch(_) => SETTLEMENT_WORKLOAD_ID,
+            GuestRequest::BftQuorum(_) => BFT_QUORUM_WORKLOAD_ID,
+            GuestRequest::InferenceClaim(_) => INFERENCE_CLAIM_WORKLOAD_ID,
+        }
+    }
+
     /// Runs fast local pre-flight validation without invoking the zkVM prover.
     pub fn preflight(&self, request: &GuestRequest) -> Result<Vec<u8>, ProverError> {
-        Ok(execute_guest_request(request)?)
+        let journal = execute_guest_request(request)?;
+        verify_journal_header(&journal, Self::expected_workload_id(request))?;
+        Ok(journal)
     }
 
     /// Executes the embedded RISC-V guest inside the local RISC Zero executor (without Groth16
     /// shrink-wrapping) and returns the committed ABI-encoded journal bytes.
     #[cfg(all(feature = "local-prover", not(target_arch = "wasm32")))]
     pub async fn execute_in_zkvm(&self, request: GuestRequest) -> Result<Vec<u8>, ProverError> {
+        let expected_workload_id = Self::expected_workload_id(&request);
         let expected_public_values = self.preflight(&request)?;
         let input_frame = encode_guest_input_frame(&request)?;
         let _permit = self
@@ -371,13 +451,14 @@ impl EmbeddedZkvmProver {
             .await
             .map_err(|_| ProverError::ConcurrencyLimiterClosed)?;
 
-        local::execute_in_zkvm(input_frame, expected_public_values).await
+        local::execute_in_zkvm(input_frame, expected_workload_id, expected_public_values).await
     }
 
     /// Runs pre-flight validation, acquires the per-process concurrency semaphore, and generates
     /// a real RISC Zero `3.1.0` BN254 Groth16 proof via the configured backend.
     pub async fn prove(&self, request: GuestRequest) -> Result<ProofOutput, ProverError> {
         // 1. Fast-fail pre-flight check before acquiring semaphore or spawning proving cycles.
+        let expected_workload_id = Self::expected_workload_id(&request);
         let expected_public_values = self.preflight(&request)?;
         let input_frame = encode_guest_input_frame(&request)?;
 
@@ -396,6 +477,7 @@ impl EmbeddedZkvmProver {
                 {
                     local::prove_local_groth16(
                         input_frame,
+                        expected_workload_id,
                         expected_public_values,
                         *segment_limit_po2,
                     )
@@ -403,7 +485,12 @@ impl EmbeddedZkvmProver {
                 }
                 #[cfg(not(all(feature = "local-prover", not(target_arch = "wasm32"))))]
                 {
-                    let _ = (input_frame, expected_public_values, segment_limit_po2);
+                    let _ = (
+                        input_frame,
+                        expected_workload_id,
+                        expected_public_values,
+                        segment_limit_po2,
+                    );
                     Err(ProverError::BackendUnavailable(
                         "habilite a feature Cargo `local-prover` em alvos nativos para prova local",
                     ))
@@ -423,6 +510,7 @@ impl EmbeddedZkvmProver {
                         *poll_interval_ms,
                         *timeout_secs,
                         input_frame,
+                        expected_workload_id,
                         expected_public_values,
                     )
                     .await
@@ -435,6 +523,7 @@ impl EmbeddedZkvmProver {
                         poll_interval_ms,
                         timeout_secs,
                         input_frame,
+                        expected_workload_id,
                         expected_public_values,
                     );
                     Err(ProverError::BackendUnavailable(
@@ -467,5 +556,148 @@ impl EmbeddedZkvmProver {
         input: InferenceClaimInput,
     ) -> Result<ProofOutput, ProverError> {
         self.prove(GuestRequest::InferenceClaim(input)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifier_rejects_zkvm_journal_with_mismatched_workload_id_or_abi_version() {
+        // Garante alinhamento determinístico entre domínios e constantes de workload_id.
+        assert_eq!(
+            SETTLEMENT_WORKLOAD_ID,
+            hash_blake3(SETTLEMENT_WORKLOAD_DOMAIN)
+        );
+        assert_eq!(
+            BFT_QUORUM_WORKLOAD_ID,
+            hash_blake3(BFT_QUORUM_WORKLOAD_DOMAIN)
+        );
+        assert_eq!(
+            INFERENCE_CLAIM_WORKLOAD_ID,
+            hash_blake3(INFERENCE_CLAIM_WORKLOAD_DOMAIN)
+        );
+
+        let settlement_pv = SettlementPublicValues {
+            header: GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID),
+            chain_id: 31_337,
+            verifying_contract: [0x11; 20],
+            channel_id: [0x22; 32],
+            sender_pubkey_hash: [0x33; 32],
+            cumulative_amount: 1_000,
+            nonce: 7,
+        };
+        let settlement_journal = settlement_pv.abi_encode();
+        assert_eq!(settlement_journal.len(), 8 * 32);
+
+        let bft_pv = BftQuorumPublicValues {
+            header: GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID),
+            chain_id: 31_337,
+            governance_contract: [0x44; 20],
+            validator_set_hash: [0x55; 32],
+            epoch: 1,
+            proposal_id: [0x66; 32],
+            round: 2,
+            approve: true,
+            signed_weight: 3,
+            total_weight: 4,
+            certificate_hash: [0x77; 32],
+        };
+        let bft_journal = bft_pv.abi_encode();
+        assert_eq!(bft_journal.len(), 12 * 32);
+
+        let inference_pv = InferencePublicValues {
+            header: GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID),
+            chain_id: 31_337,
+            verifying_contract: [0x88; 20],
+            inference_root: [0x99; 32],
+            model_weights_cid_hash: [0xAA; 32],
+            provenance_route: GuestProvenanceRoute::AfirDefault,
+            proof_digest: [0xBB; 32],
+            measurement_digest: [0x00; 32],
+            prover_pubkey_hash: [0xCC; 32],
+        };
+        let inference_journal = inference_pv.abi_encode();
+        assert_eq!(inference_journal.len(), 10 * 32);
+
+        // 1. Journals válidos com workload_id e abi_version corretos são aceitos.
+        assert_eq!(
+            verify_journal_header(&settlement_journal, SETTLEMENT_WORKLOAD_ID).unwrap(),
+            GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID)
+        );
+        assert_eq!(
+            verify_journal_header(&bft_journal, BFT_QUORUM_WORKLOAD_ID).unwrap(),
+            GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID)
+        );
+        assert_eq!(
+            verify_journal_header(&inference_journal, INFERENCE_CLAIM_WORKLOAD_ID).unwrap(),
+            GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID)
+        );
+
+        // 2. Journal emitido por outro workload (confusão entre programas) é rejeitado fail-closed.
+        let cross_workload_err = verify_journal_header(&bft_journal, SETTLEMENT_WORKLOAD_ID)
+            .expect_err("journal BFT não pode ser aceito como Settlement");
+        assert!(matches!(
+            cross_workload_err,
+            ProverError::WorkloadIdMismatch {
+                expected,
+                actual,
+            } if expected == SETTLEMENT_WORKLOAD_ID && actual == BFT_QUORUM_WORKLOAD_ID
+        ));
+
+        // 3. Adulteração de 1 bit no workload_id é rejeitada fail-closed.
+        let mut tampered_workload = settlement_journal.clone();
+        tampered_workload[0] ^= 0x01;
+        assert!(matches!(
+            verify_journal_header(&tampered_workload, SETTLEMENT_WORKLOAD_ID),
+            Err(ProverError::WorkloadIdMismatch { .. })
+        ));
+
+        // 4. abi_version divergente (futura ou zero) é rejeitada fail-closed.
+        let mut future_abi_pv = settlement_pv.clone();
+        future_abi_pv.header.abi_version = ZKVM_JOURNAL_ABI_VERSION + 1;
+        let future_abi_err =
+            verify_journal_header(&future_abi_pv.abi_encode(), SETTLEMENT_WORKLOAD_ID)
+                .expect_err("abi_version futura deve ser rejeitada");
+        assert!(matches!(
+            future_abi_err,
+            ProverError::AbiVersionMismatch {
+                expected,
+                actual,
+            } if expected == ZKVM_JOURNAL_ABI_VERSION && actual == ZKVM_JOURNAL_ABI_VERSION + 1
+        ));
+
+        let mut zero_abi_pv = inference_pv.clone();
+        zero_abi_pv.header.abi_version = 0;
+        assert!(matches!(
+            verify_journal_header(&zero_abi_pv.abi_encode(), INFERENCE_CLAIM_WORKLOAD_ID),
+            Err(ProverError::AbiVersionMismatch {
+                expected: ZKVM_JOURNAL_ABI_VERSION,
+                actual: 0,
+            })
+        ));
+
+        // 5. Journal legado sem cabeçalho (apenas 6 palavras de payload) é rejeitado fail-closed.
+        let legacy_headerless = &settlement_journal[GUEST_JOURNAL_HEADER_ABI_LEN..];
+        assert!(verify_journal_header(legacy_headerless, SETTLEMENT_WORKLOAD_ID).is_err());
+
+        // 6. workload_id zerado, journal truncado ou padding não-zero em abi_version falham closed.
+        let mut zero_workload_pv = bft_pv;
+        zero_workload_pv.header.workload_id = [0u8; 32];
+        assert!(matches!(
+            verify_journal_header(&zero_workload_pv.abi_encode(), BFT_QUORUM_WORKLOAD_ID),
+            Err(ProverError::InvalidJournalHeader(_))
+        ));
+        assert!(matches!(
+            verify_journal_header(&settlement_journal[..32], SETTLEMENT_WORKLOAD_ID),
+            Err(ProverError::InvalidJournalHeader(_))
+        ));
+        let mut dirty_padding = settlement_journal;
+        dirty_padding[32] = 0x01;
+        assert!(matches!(
+            verify_journal_header(&dirty_padding, SETTLEMENT_WORKLOAD_ID),
+            Err(ProverError::InvalidJournalHeader(_))
+        ));
     }
 }
