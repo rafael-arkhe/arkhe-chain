@@ -198,6 +198,13 @@ canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
 
+[domain_crates.arkhe-btc-crypto]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-crypto"
+min_rev = "90beb63a0c843be5e8375bbaa1d5537535155192"
+license = "MIT OR Apache-2.0"
+description = "Primitivas criptográficas Bitcoin (DKG, segurança de hash e verificação BIP-322 sobre bitcoin 0.32) desambiguadas de arkhe-crypto"
+
 [domain_crates.arkhe-p2p-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/crates/common/arkhe-p2p-core"
