@@ -1195,7 +1195,8 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         external_replication_count=len(f6_decision.verified_blind_replications),
         evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
         f6_decision_digest=f6_decision.decision_digest,
-        shard_report_digest=_hex64("9"),
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1229,41 +1230,17 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
     assert dec_ok.external_replication_count == 1
 
 
-def _build_shard_report(
-    *,
-    contract_digest: str,
-    eval_contamination_rate_pct: float = 0.0,
-    contaminated_eval_items: int = 0,
-    passed: bool = True,
-    tamper_digest: bool = False,
-) -> ShardVerificationReport:
-    draft = ShardVerificationReport(
-        verified_shards=("shard-0001",),
-        duplicate_pairs_detected=0,
-        eval_contamination_rate_pct=eval_contamination_rate_pct,
-        report_digest="0" * 64,
-        contract_digest=contract_digest,
-        shard_digests={"shard-0001": _hex64("a")},
-        documents_scanned=100,
-        contaminated_eval_items=contaminated_eval_items,
-        total_eval_items=50,
-        passed=passed,
-    )
-    digest = _hex64("f") if tamper_digest else draft.compute_digest()
-    return replace(draft, report_digest=digest)
-
-
 def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard_report():
-    """PretrainingPromotionGate rejeita μP não medido, shard_report_digest ausente e relatório de shards contaminado."""
+    """Fronteira fail-closed F1 -> F6 rejeita μP sintético/não medido, digest divergente/adulterado e shard contaminado."""
     fx = _make_full_f1_to_f5_fixture()
     atts, reps = _sign_convergent_external_set(fx)
     f6_decision = fx["instrument"].evaluate_independent_assurance(
-        gate_id="gate-f6-pretraining-strict",
+        gate_id="gate-f6-pretraining-f1-closure",
         bundle=fx["bundle"],
         external_key_registry=fx["external_registry"],
         internal_key_registry=fx["internal_registry"],
         criteria=ExternalCriteriaSpec(
-            criteria_id="f6-pretraining-strict-criteria-v1",
+            criteria_id="f6-pretraining-f1-closure-v1",
             min_independent_evaluators=2,
             min_blind_replications=1,
             max_metric_divergence=0.02,
@@ -1274,14 +1251,20 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         now=NOW,
     )
     assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert f6_decision.global_agi_validated is False
 
     data_contract = PretrainingDataTokenizerContract(
         model_scale_billions=3.0,
         shards=(
             ShardManifestEntry(
-                shard_id="shard-0001",
+                shard_id="shard-ptbr-0001",
                 sha256=_hex64("a"),
-                token_count=1_024_000,
+                token_count=1_250_000,
+            ),
+            ShardManifestEntry(
+                shard_id="shard-code-0002",
+                sha256=_hex64("b"),
+                token_count=2_500_000,
             ),
         ),
         minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
@@ -1292,20 +1275,15 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         ),
         tokenizer=FrozenBpeTokenizerSpec(
             kind="byte_level_bpe",
-            vocab_size=64_000,
-            frozen_sha256=_hex64("b"),
+            vocab_size=65_536,
+            frozen_sha256=_hex64("1"),
             supported_domains=("pt-BR", "code", "en"),
-            pt_br_fertility=1.35,
-            max_pt_br_fertility=1.75,
+            pt_br_fertility=1.38,
+            max_pt_br_fertility=2.0,
         ),
     )
 
-    measured_mup_spec = run_mup_coordinate_check(
-        parameterization="mup",
-        transfer_ladder_scales_m=(50, 200, 500),
-        hyperparams_exported=True,
-    )
-    arch = ArchitectureSpec(
+    arch_spec = ArchitectureSpec(
         scale_tier=ScaleTier.LOCAL_FIRST,
         architecture_family="dense_transformer",
         total_params=3_000_000_000,
@@ -1314,55 +1292,112 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         qk_norm=True,
         qat_or_bitllm_compatible=True,
         mup_enabled=True,
+        router_z_loss_coeff=0.0,
     )
-    opt = OptimizerPartitionSpec(
+    opt_spec = OptimizerPartitionSpec(
         lr_schedule="WSD",
-        warmup_steps=1_000,
-        stable_steps=20_000,
-        decay_steps=4_000,
+        warmup_steps=2_000,
+        stable_steps=40_000,
+        decay_steps=8_000,
         muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
-        adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d"),
+        adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
     )
-    prec = NumericPrecisionSpec(
+    prec_spec = NumericPrecisionSpec(
         compute_dtype="BF16",
         master_accumulator_dtype="FP32",
         z_loss_coeff=1e-4,
     )
-    measured_arch_contract = PretrainingArchitectureOptimizerContract(
-        architecture=arch,
-        mup_coordinate_check=measured_mup_spec,
-        optimizer_partition=opt,
-        numeric_precision=prec,
-    )
-    unmeasured_arch_contract = PretrainingArchitectureOptimizerContract(
-        architecture=arch,
+
+    synthetic_arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=arch_spec,
         mup_coordinate_check=MuPCoordinateCheckSpec(
             mup_enabled=True,
             coordinate_check_passed=True,
             transfer_ladder_scales_m=(50, 200, 500),
-            transfer_ladder_widths=(64, 128, 256),
-            optimal_lr_drift=0.0,
-            max_optimal_lr_drift=0.05,
+            transfer_ladder_widths=(512, 1024, 2048),
+            optimal_lr_drift=0.04,
+            max_optimal_lr_drift=0.15,
             hyperparams_exported=True,
         ),
-        optimizer_partition=opt,
-        numeric_precision=prec,
+        optimizer_partition=opt_spec,
+        numeric_precision=prec_spec,
     )
 
-    measured_manifest = replace(
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    measured_arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=arch_spec,
+        mup_coordinate_check=measured_mup_spec,
+        optimizer_partition=opt_spec,
+        numeric_precision=prec_spec,
+    )
+
+    manifest_synthetic_mup = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=synthetic_arch_contract,
+    )
+    manifest_missing_arch = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=None,
+    )
+    manifest_measured_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=measured_arch_contract,
     )
-    unmeasured_manifest = replace(
-        measured_manifest,
-        pretraining_arch_contract=unmeasured_arch_contract,
+
+    def _build_shard_report(
+        *,
+        passed: bool,
+        contamination_rate_pct: float,
+        contaminated_shards: tuple[str, ...] = (),
+        contaminated_eval_items: int = 0,
+        tamper_digest: bool = False,
+    ) -> ShardVerificationReport:
+        draft = ShardVerificationReport(
+            verified_shards=("shard-ptbr-0001", "shard-code-0002"),
+            duplicate_pairs_detected=0,
+            eval_contamination_rate_pct=contamination_rate_pct,
+            report_digest="0" * 64,
+            contract_digest=data_contract.canonical_digest(),
+            shard_digests={
+                "shard-ptbr-0001": _hex64("a"),
+                "shard-code-0002": _hex64("b"),
+            },
+            documents_scanned=100,
+            contaminated_eval_items=contaminated_eval_items,
+            total_eval_items=100,
+            contaminated_shards=contaminated_shards,
+            passed=passed,
+        )
+        digest = _hex64("f") if tamper_digest else draft.compute_digest()
+        return replace(draft, report_digest=digest)
+
+    clean_shard_report = _build_shard_report(passed=True, contamination_rate_pct=0.0)
+    contaminated_shard_report = _build_shard_report(
+        passed=False,
+        contamination_rate_pct=0.5,
+        contaminated_shards=("shard-ptbr-0001",),
+        contaminated_eval_items=1,
     )
-    f4_forecast = ForecastRecord(
-        forecast_id="isoflop-fc-f4-strict-001",
-        experiment_id=measured_manifest.experiment_id,
-        dependency_root_digest=measured_manifest.dependency_graph().root_digest(),
+    tampered_shard_report = _build_shard_report(
+        passed=True,
+        contamination_rate_pct=0.0,
+        tamper_digest=True,
+    )
+
+    f4_isoflop_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-closure-001",
+        experiment_id=manifest_measured_mup.experiment_id,
+        dependency_root_digest=manifest_measured_mup.dependency_graph().root_digest(),
         predicted_metric="cross_entropy_loss",
         predicted_value=1.39,
         confidence_interval=(1.32, 1.46),
@@ -1371,102 +1406,244 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     )
     weights_sha256 = _hex64("7")
     gate = PretrainingPromotionGate(min_external_replications=1)
-    clean_shard_report = _build_shard_report(contract_digest=data_contract.canonical_digest())
 
-    valid_bundle = PretrainingPromotionBundle(
-        f1_experiment_hash=measured_manifest.artifact_digest(),
-        isoflop_forecast_id=f4_forecast.forecast_id,
-        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
-        f6_assurance_verdict=f6_decision.status,
-        weights_sha256=weights_sha256,
-        external_replication_count=len(f6_decision.verified_blind_replications),
-        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
-        f6_decision_digest=f6_decision.decision_digest,
+    def _make_bundle(
+        *,
+        f1_hash: str,
+        shard_report_digest: str | None,
+        mup_evidence_digest: str | None,
+    ) -> PretrainingPromotionBundle:
+        return PretrainingPromotionBundle(
+            f1_experiment_hash=f1_hash,
+            isoflop_forecast_id=f4_isoflop_forecast.forecast_id,
+            f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+            f6_assurance_verdict=f6_decision.status,
+            weights_sha256=weights_sha256,
+            external_replication_count=len(f6_decision.verified_blind_replications),
+            evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+            f6_decision_digest=f6_decision.decision_digest,
+            shard_report_digest=shard_report_digest,
+            mup_evidence_digest=mup_evidence_digest,
+            global_agi_validated=False,
+        )
+
+    # 1. Ausência de shard_report_digest e mup_evidence_digest no bundle -> bloqueado fail-closed
+    missing_digests_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=None,
+        mup_evidence_digest=None,
+    )
+    dec_missing = gate.evaluate(
+        missing_digests_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_measured_mup,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        shard_report=clean_shard_report,
+        now=NOW,
+    )
+    assert dec_missing.eligible is False
+    assert dec_missing.global_agi_validated is False
+    assert "missing_shard_report_digest" in dec_missing.reasons
+    assert "missing_mup_evidence_digest" in dec_missing.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_missing:
+        gate.enforce(
+            missing_digests_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+    assert "missing_shard_report_digest" in exc_missing.value.reasons
+
+    # 2. MuPCoordinateCheckSpec sintético (sem evidence_digest medido) -> rejeitado fail-closed
+    synthetic_mup_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
         shard_report_digest=clean_shard_report.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
-        global_agi_validated=False,
     )
-
-    # 1. Ausência de shard_report_digest bloqueia promoção fail-closed
-    missing_shard_bundle = replace(valid_bundle, shard_report_digest=None)
-    dec_missing_shard = gate.evaluate(
-        missing_shard_bundle,
+    dec_synthetic = gate.evaluate(
+        synthetic_mup_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=measured_manifest,
+        f1_manifest=manifest_synthetic_mup,
         f2_verdict=fx["f2_verdict"],
-        f4_forecast=f4_forecast,
+        f4_forecast=f4_isoflop_forecast,
         f6_decision=f6_decision,
+        shard_report=clean_shard_report,
         now=NOW,
     )
-    assert dec_missing_shard.eligible is False
-    assert "missing_or_invalid_shard_report_digest" in dec_missing_shard.reasons
+    assert dec_synthetic.eligible is False
+    assert dec_synthetic.global_agi_validated is False
+    assert "unmeasured_mup_coordinate_check" in dec_synthetic.reasons
+    assert "invalid_f1_manifest" in dec_synthetic.reasons
+    assert "missing_measured_mup_evidence_digest" in dec_synthetic.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_synthetic:
+        gate.enforce(
+            synthetic_mup_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_synthetic_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+    assert "unmeasured_mup_coordinate_check" in exc_synthetic.value.reasons
 
-    # 2. Manifesto de pré-treino com μP autodeclarado (sem evidência medida) é rejeitado fail-closed
-    dec_unmeasured_mup = gate.evaluate(
-        valid_bundle,
+    # 2b. Manifesto de pré-treino sem pretraining_arch_contract -> rejeitado fail-closed
+    missing_arch_bundle = _make_bundle(
+        f1_hash=manifest_missing_arch.artifact_digest(),
+        shard_report_digest=clean_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+    )
+    with pytest.raises(PretrainingPromotionError) as exc_missing_arch:
+        gate.enforce(
+            missing_arch_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_missing_arch,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+    assert "unmeasured_mup_coordinate_check" in exc_missing_arch.value.reasons
+
+    # 3. mup_evidence_digest divergente do evidence_digest medido no manifesto F1 -> rejeitado
+    mismatched_mup_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=clean_shard_report.report_digest,
+        mup_evidence_digest=_hex64("9"),
+    )
+    dec_mup_mismatch = gate.evaluate(
+        mismatched_mup_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=unmeasured_manifest,
+        f1_manifest=manifest_measured_mup,
         f2_verdict=fx["f2_verdict"],
-        f4_forecast=f4_forecast,
+        f4_forecast=f4_isoflop_forecast,
         f6_decision=f6_decision,
-        shard_verification_report=clean_shard_report,
+        shard_report=clean_shard_report,
         now=NOW,
     )
-    assert dec_unmeasured_mup.eligible is False
-    assert "invalid_f1_manifest" in dec_unmeasured_mup.reasons
-    assert "missing_measured_mup_evidence_digest" in dec_unmeasured_mup.reasons
+    assert dec_mup_mismatch.eligible is False
+    assert dec_mup_mismatch.global_agi_validated is False
+    assert "mup_evidence_digest_mismatch" in dec_mup_mismatch.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_mup_mismatch:
+        gate.enforce(
+            mismatched_mup_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+    assert "mup_evidence_digest_mismatch" in exc_mup_mismatch.value.reasons
 
-    # 3. Relatório de shards contaminado é rejeitado fail-closed mesmo com digest correspondente
-    contaminated_report = _build_shard_report(
-        contract_digest=data_contract.canonical_digest(),
-        eval_contamination_rate_pct=1.25,
-        contaminated_eval_items=2,
-        passed=False,
-    )
-    contaminated_bundle = replace(
-        valid_bundle,
-        shard_report_digest=contaminated_report.report_digest,
+    # 4. ShardVerificationReport com contaminação > 0% -> rejeitado fail-closed
+    contaminated_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=contaminated_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
     )
     dec_contaminated = gate.evaluate(
         contaminated_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=measured_manifest,
+        f1_manifest=manifest_measured_mup,
         f2_verdict=fx["f2_verdict"],
-        f4_forecast=f4_forecast,
+        f4_forecast=f4_isoflop_forecast,
         f6_decision=f6_decision,
-        shard_verification_report=contaminated_report,
+        shard_report=contaminated_shard_report,
         now=NOW,
     )
     assert dec_contaminated.eligible is False
+    assert dec_contaminated.global_agi_validated is False
     assert "shard_report_contaminated" in dec_contaminated.reasons
+    assert "shard_report_not_passed" in dec_contaminated.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_contaminated:
+        gate.enforce(
+            contaminated_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=contaminated_shard_report,
+            now=NOW,
+        )
+    assert "shard_report_contaminated" in exc_contaminated.value.reasons
 
-    # 4. Relatório de shards com digest adulterado é rejeitado fail-closed
-    tampered_report = _build_shard_report(
-        contract_digest=data_contract.canonical_digest(),
-        tamper_digest=True,
+    # 5. ShardVerificationReport com report_digest divergente do bundle -> rejeitado fail-closed
+    divergent_shard_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=_hex64("4"),
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+    )
+    dec_shard_mismatch = gate.evaluate(
+        divergent_shard_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_measured_mup,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        shard_report=clean_shard_report,
+        now=NOW,
+    )
+    assert dec_shard_mismatch.eligible is False
+    assert dec_shard_mismatch.global_agi_validated is False
+    assert "shard_report_digest_mismatch" in dec_shard_mismatch.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_shard_mismatch:
+        gate.enforce(
+            divergent_shard_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_measured_mup,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_isoflop_forecast,
+            f6_decision=f6_decision,
+            shard_report=clean_shard_report,
+            now=NOW,
+        )
+    assert "shard_report_digest_mismatch" in exc_shard_mismatch.value.reasons
+
+    # 5b. ShardVerificationReport com digest adulterado -> rejeitado fail-closed
+    tampered_shard_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=tampered_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
     )
     dec_tampered = gate.evaluate(
-        replace(valid_bundle, shard_report_digest=tampered_report.report_digest),
+        tampered_shard_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=measured_manifest,
+        f1_manifest=manifest_measured_mup,
         f2_verdict=fx["f2_verdict"],
-        f4_forecast=f4_forecast,
+        f4_forecast=f4_isoflop_forecast,
         f6_decision=f6_decision,
-        shard_verification_report=tampered_report,
+        shard_verification_report=tampered_shard_report,
         now=NOW,
     )
     assert dec_tampered.eligible is False
     assert "shard_report_digest_tampered" in dec_tampered.reasons
 
-    # 5. Evidência medida de μP + relatório limpo de shards libera promoção em escopo de protocolo (global_agi_validated=False)
-    dec_ok = gate.assert_eligible(
-        valid_bundle,
+    # 6. Controle positivo: μP medido + ShardVerificationReport limpo + digests consistentes
+    #    libera no escopo de protocolo mantendo global_agi_validated estritamente False.
+    valid_pretraining_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=clean_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+    )
+    dec_ok = gate.enforce(
+        valid_pretraining_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=measured_manifest,
+        f1_manifest=manifest_measured_mup,
         f2_verdict=fx["f2_verdict"],
-        f4_forecast=f4_forecast,
+        f4_forecast=f4_isoflop_forecast,
         f6_decision=f6_decision,
-        shard_verification_report=clean_shard_report,
+        shard_report=clean_shard_report,
         now=NOW,
     )
     assert dec_ok.eligible is True

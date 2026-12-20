@@ -309,6 +309,68 @@ def _load_eval_suite_item_views(suite_name: str, suite_path: Path) -> list[list[
     return items
 
 
+def _is_eval_item_contaminated(
+    item_views: Sequence[Sequence[str]],
+    *,
+    train_ngrams: set[tuple[str, ...]],
+    train_short_texts: set[str],
+    ngram_size: int,
+) -> bool:
+    """Verifica se alguma visão normalizada de um item de avaliação colide com o corpus de treino."""
+    for view_tokens in item_views:
+        if len(view_tokens) < ngram_size:
+            if " ".join(view_tokens) in train_short_texts:
+                return True
+        else:
+            eval_ngrams = _extract_token_ngrams(view_tokens, ngram_size)
+            if eval_ngrams & train_ngrams:
+                return True
+    return False
+
+
+def _compute_item_level_contamination(
+    eval_items_by_suite: Mapping[str, Sequence[Sequence[Sequence[str]]]],
+    *,
+    train_ngrams: set[tuple[str, ...]],
+    train_short_texts: set[str],
+    ngram_size: int,
+) -> tuple[dict[str, float], int, int, float, float]:
+    """Calcula a taxa de contaminação por item/documento e por suíte de avaliação."""
+    suite_rates: dict[str, float] = {}
+    total_eval_items = 0
+    total_contaminated_items = 0
+
+    for suite_name, eval_items in sorted(eval_items_by_suite.items()):
+        suite_contaminated = sum(
+            1
+            for item_views in eval_items
+            if _is_eval_item_contaminated(
+                item_views,
+                train_ngrams=train_ngrams,
+                train_short_texts=train_short_texts,
+                ngram_size=ngram_size,
+            )
+        )
+        suite_total = len(eval_items)
+        total_eval_items += suite_total
+        total_contaminated_items += suite_contaminated
+        suite_rates[suite_name] = (
+            round((suite_contaminated / suite_total) * 100.0, 6) if suite_total > 0 else 0.0
+        )
+
+    eval_contamination_ratio = (
+        total_contaminated_items / total_eval_items if total_eval_items > 0 else 0.0
+    )
+    eval_contamination_rate_pct = round(eval_contamination_ratio * 100.0, 6)
+    return (
+        suite_rates,
+        total_contaminated_items,
+        total_eval_items,
+        eval_contamination_ratio,
+        eval_contamination_rate_pct,
+    )
+
+
 def verify_pretraining_shards_on_disk_impl(
     contract: PretrainingDataTokenizerContract,
     shard_paths: Mapping[str, str | os.PathLike[str]],
@@ -393,36 +455,22 @@ def verify_pretraining_shards_on_disk_impl(
     duplicate_pairs_detected = _count_minhash_lsh_duplicates(all_documents, contract.minhash_lsh)
 
     resolved_suites = _resolve_benchmark_suites(benchmark_suite_paths)
-    suite_rates: dict[str, float] = {}
-    total_eval_items = 0
-    total_contaminated_items = 0
-
-    for suite_name, suite_path in sorted(resolved_suites.items()):
-        eval_items = _load_eval_suite_item_views(suite_name, suite_path)
-        suite_contaminated = 0
-        for item_views in eval_items:
-            contaminated = False
-            for view_tokens in item_views:
-                if len(view_tokens) < contamination_ngram_size:
-                    if " ".join(view_tokens) in train_short_texts:
-                        contaminated = True
-                        break
-                else:
-                    eval_ngrams = _extract_token_ngrams(view_tokens, contamination_ngram_size)
-                    if eval_ngrams & train_ngrams:
-                        contaminated = True
-                        break
-            if contaminated:
-                suite_contaminated += 1
-        suite_total = len(eval_items)
-        total_eval_items += suite_total
-        total_contaminated_items += suite_contaminated
-        suite_rates[suite_name] = round((suite_contaminated / suite_total) * 100.0, 6)
-
-    eval_contamination_ratio = (
-        total_contaminated_items / total_eval_items if total_eval_items > 0 else 0.0
+    eval_items_by_suite = {
+        suite_name: _load_eval_suite_item_views(suite_name, suite_path)
+        for suite_name, suite_path in sorted(resolved_suites.items())
+    }
+    (
+        suite_rates,
+        total_contaminated_items,
+        total_eval_items,
+        eval_contamination_ratio,
+        eval_contamination_rate_pct,
+    ) = _compute_item_level_contamination(
+        eval_items_by_suite,
+        train_ngrams=train_ngrams,
+        train_short_texts=train_short_texts,
+        ngram_size=contamination_ngram_size,
     )
-    eval_contamination_rate_pct = round(eval_contamination_ratio * 100.0, 6)
 
     draft_report = ShardVerificationReport(
         verified_shards=tuple(verified_shards),
@@ -714,8 +762,14 @@ def verify_shards_on_disk(
                 except ExperimentContractError:
                     pass
 
-    eval_texts_by_suite = load_eval_suite_texts(eval_suite_paths)
-    for suite_name in eval_texts_by_suite:
+    if not isinstance(eval_suite_paths, Mapping) or not eval_suite_paths:
+        raise ExperimentContractError(
+            "eval_suite_paths deve mapear ao menos uma suíte de avaliação em disco.",
+            reason="empty_eval_suite_paths",
+            invariant="F0-I03",
+        )
+    resolved_suites = _resolve_benchmark_suites(eval_suite_paths)
+    for suite_name in resolved_suites:
         if suite_name.lower() not in excluded_suites:
             if fail_closed:
                 raise ExperimentContractError(
@@ -725,15 +779,10 @@ def verify_shards_on_disk(
                 )
             reasons.append("uncovered_eval_suite")
 
-    eval_ngrams: set[tuple[str, ...]] = set()
-    eval_short_phrases: set[str] = set()
-    for suite_name, eval_texts in eval_texts_by_suite.items():
-        for eval_text in eval_texts:
-            tokens = _normalize_contamination_tokens(eval_text, f"eval_text[{suite_name}]")
-            if len(tokens) >= ngram_size:
-                eval_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
-            elif len(tokens) >= MIN_SHORT_EVAL_TOKENS:
-                eval_short_phrases.add(" ".join(tokens))
+    eval_items_by_suite = {
+        suite_name: _load_eval_suite_item_views(suite_name, suite_path)
+        for suite_name, suite_path in sorted(resolved_suites.items())
+    }
 
     missing_shards: list[str] = []
     hash_mismatches: list[str] = []
@@ -742,8 +791,8 @@ def verify_shards_on_disk(
     shard_digests: dict[str, str] = {}
     all_documents: list[list[str]] = []
     total_tokens = 0
-    matched_eval_ngrams: set[tuple[str, ...]] = set()
-    matched_short_phrases: set[str] = set()
+    train_ngrams: set[tuple[str, ...]] = set()
+    train_short_texts: set[str] = set()
 
     for entry in contract.shards:
         raw_shard_path = shard_paths.get(entry.shard_id)
@@ -760,26 +809,29 @@ def verify_shards_on_disk(
             hash_mismatches.append(entry.shard_id)
             continue
 
-        shard_texts = load_shard_texts(shard_file)
+        shard_docs = _iter_shard_document_tokens(shard_file, shard_id=entry.shard_id)
         shard_ngrams: set[tuple[str, ...]] = set()
-        shard_normalized_lines: list[str] = []
-        for text in shard_texts:
-            tokens = _normalize_contamination_tokens(text, f"shard[{entry.shard_id}]")
-            if tokens:
-                all_documents.append(tokens)
-                shard_normalized_lines.append(" ".join(tokens))
-                shard_ngrams.update(_extract_token_ngrams(tokens, ngram_size))
+        shard_short_texts: set[str] = set()
+        for doc_tokens in shard_docs:
+            all_documents.append(doc_tokens)
+            short_text = " ".join(doc_tokens)
+            shard_short_texts.add(short_text)
+            train_short_texts.add(short_text)
+            doc_ngrams = _extract_token_ngrams(doc_tokens, ngram_size)
+            shard_ngrams.update(doc_ngrams)
+            train_ngrams.update(doc_ngrams)
 
-        shard_shared_ngrams = shard_ngrams & eval_ngrams
-        shard_shared_short = {
-            phrase
-            for phrase in eval_short_phrases
-            if any(phrase in line for line in shard_normalized_lines)
-        }
-        if shard_shared_ngrams or shard_shared_short:
+        if any(
+            _is_eval_item_contaminated(
+                item_views,
+                train_ngrams=shard_ngrams,
+                train_short_texts=shard_short_texts,
+                ngram_size=ngram_size,
+            )
+            for eval_items in eval_items_by_suite.values()
+            for item_views in eval_items
+        ):
             contaminated_shards.append(entry.shard_id)
-            matched_eval_ngrams.update(shard_shared_ngrams)
-            matched_short_phrases.update(shard_shared_short)
 
         verified_shard_ids.append(entry.shard_id)
         shard_digests[entry.shard_id] = actual_sha256
@@ -792,12 +844,18 @@ def verify_shards_on_disk(
     if hash_mismatches:
         reasons.append("shard_sha256_mismatch")
 
-    total_eval_units = len(eval_ngrams) + len(eval_short_phrases)
-    matched_units = len(matched_eval_ngrams) + len(matched_short_phrases)
-    if total_eval_units > 0:
-        contamination_rate_pct = round(100.0 * matched_units / total_eval_units, 6)
-    else:
-        contamination_rate_pct = 0.0
+    (
+        suite_rates,
+        total_contaminated_items,
+        total_eval_items,
+        _eval_contamination_ratio,
+        contamination_rate_pct,
+    ) = _compute_item_level_contamination(
+        eval_items_by_suite,
+        train_ngrams=train_ngrams,
+        train_short_texts=train_short_texts,
+        ngram_size=ngram_size,
+    )
 
     if contamination_rate_pct > 0.0 or contaminated_shards:
         reasons.append("eval_contamination_detected")
@@ -816,11 +874,12 @@ def verify_shards_on_disk(
         report_digest="",
         contract_digest=contract_digest,
         shard_digests=shard_digests,
+        suite_contamination_rates_pct=suite_rates,
         documents_scanned=len(all_documents),
-        contaminated_eval_items=matched_units,
-        total_eval_items=total_eval_units,
+        contaminated_eval_items=total_contaminated_items,
+        total_eval_items=total_eval_items,
         total_tokens=total_tokens,
-        eval_suites_checked=tuple(sorted(eval_texts_by_suite.keys())),
+        eval_suites_checked=tuple(sorted(eval_items_by_suite.keys())),
         ngram_size=ngram_size,
         contaminated_shards=tuple(sorted(contaminated_shards)),
         hash_mismatches=tuple(sorted(hash_mismatches)),

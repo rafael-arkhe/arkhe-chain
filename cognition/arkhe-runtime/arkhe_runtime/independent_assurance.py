@@ -73,6 +73,10 @@ from arkhe_runtime.operational_governance import (
     OperationalGovernanceSummary,
     canonical_effect_ledger_schema_digest,
 )
+from arkhe_runtime.pretraining_arch_contract import (
+    PretrainingArchContractError,
+    validate_arch_optimizer_contract,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -4143,6 +4147,7 @@ def verify_pretraining_promotion_eligibility(
     f2_verdict: BatteryVerdict | None = None,
     f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
     f6_decision: ValidationGateDecision | None = None,
+    shard_report: ShardVerificationReport | None = None,
     shard_verification_report: ShardVerificationReport | None = None,
     requested_global_agi_claim: bool = False,
     min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
@@ -4237,15 +4242,21 @@ def verify_pretraining_promotion_eligibility(
     if weights_hex is None:
         reasons.append("invalid_or_missing_weights_sha256")
 
-    shard_report_digest = _normalize_sha256_hex(bundle.shard_report_digest)
-    if shard_report_digest is None:
-        reasons.append("missing_or_invalid_shard_report_digest")
+    shard_digest = _normalize_sha256_hex(bundle.shard_report_digest)
+    if shard_digest is None:
+        reasons.append("missing_shard_report_digest")
 
-    mup_evidence_digest: str | None = None
-    if bundle.mup_evidence_digest is not None:
-        mup_evidence_digest = _normalize_sha256_hex(bundle.mup_evidence_digest)
-        if mup_evidence_digest is None:
-            reasons.append("invalid_mup_evidence_digest")
+    mup_digest = _normalize_sha256_hex(bundle.mup_evidence_digest)
+    if mup_digest is None:
+        reasons.append("missing_mup_evidence_digest")
+
+    if (
+        shard_report is not None
+        and shard_verification_report is not None
+        and shard_report != shard_verification_report
+    ):
+        reasons.append("conflicting_shard_report_arguments")
+    effective_shard_report = shard_report if shard_report is not None else shard_verification_report
 
     if (
         isinstance(bundle.external_replication_count, bool)
@@ -4304,9 +4315,15 @@ def verify_pretraining_promotion_eligibility(
             try:
                 f1_manifest.validate(require_measured_mup_evidence=True)
                 if f1_manifest.pretraining_arch_contract is not None:
-                    f1_manifest.pretraining_arch_contract.validate(
-                        require_measured_mup_evidence=True
+                    validate_arch_optimizer_contract(
+                        f1_manifest.pretraining_arch_contract,
+                        require_measured_mup_evidence=True,
                     )
+            except PretrainingArchContractError as exc:
+                reasons.append("invalid_f1_manifest")
+                if exc.reason:
+                    reasons.append(exc.reason)
+                reasons.append("unmeasured_mup_coordinate_check")
             except ExperimentContractError as exc:
                 reasons.append("invalid_f1_manifest")
                 if exc.reason:
@@ -4314,73 +4331,77 @@ def verify_pretraining_promotion_eligibility(
             else:
                 if f1_hash != f1_manifest.artifact_digest():
                     reasons.append("f1_experiment_hash_mismatch")
-                if (
-                    mup_evidence_digest is not None
-                    and f1_manifest.pretraining_arch_contract is not None
-                ):
+                if f1_manifest.is_pretraining:
+                    if f1_manifest.pretraining_arch_contract is None:
+                        reasons.append("unmeasured_mup_coordinate_check")
+                    else:
+                        manifest_mup_digest = _normalize_sha256_hex(
+                            f1_manifest.pretraining_arch_contract.mup_coordinate_check.evidence_digest
+                        )
+                        if manifest_mup_digest is None:
+                            reasons.append("unmeasured_mup_coordinate_check")
+                        elif mup_digest is not None and not hmac.compare_digest(
+                            mup_digest, manifest_mup_digest
+                        ):
+                            reasons.append("mup_evidence_digest_mismatch")
+                elif f1_manifest.pretraining_arch_contract is not None:
                     manifest_mup_digest = _normalize_sha256_hex(
                         f1_manifest.pretraining_arch_contract.mup_coordinate_check.evidence_digest
                     )
-                    if manifest_mup_digest is None or not hmac.compare_digest(
-                        mup_evidence_digest, manifest_mup_digest
+                    if (
+                        manifest_mup_digest is not None
+                        and mup_digest is not None
+                        and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
 
-    # Verificação cruzada do relatório offline de shards (ShardVerificationReport).
-    if shard_verification_report is not None:
-        if not isinstance(shard_verification_report, ShardVerificationReport):
-            reasons.append("invalid_shard_verification_report")
+    # Verificação cruzada F1 (ShardVerificationReport em disco).
+    if effective_shard_report is not None:
+        if not isinstance(effective_shard_report, ShardVerificationReport):
+            reasons.append("invalid_shard_report")
         else:
-            report_digest = _normalize_sha256_hex(shard_verification_report.report_digest)
-            if report_digest is None:
-                reasons.append("invalid_shard_verification_report")
-            else:
-                try:
-                    recomputed_shard_digest = shard_verification_report.compute_digest()
-                except ExperimentContractError:
-                    reasons.append("invalid_shard_verification_report")
-                else:
-                    if not hmac.compare_digest(report_digest, recomputed_shard_digest):
-                        reasons.append("shard_report_digest_tampered")
-                    if shard_report_digest is not None and not hmac.compare_digest(
-                        shard_report_digest, report_digest
-                    ):
-                        reasons.append("shard_report_digest_mismatch")
-            if not shard_verification_report.verified_shards:
-                reasons.append("shard_report_missing_verified_shards")
-            if shard_verification_report.passed is False:
+            if effective_shard_report.passed is not True:
                 reasons.append("shard_report_not_passed")
-            if (
-                shard_verification_report.hash_mismatches
-                or shard_verification_report.missing_shards
-            ):
+            if not effective_shard_report.verified_shards:
+                reasons.append("shard_report_missing_verified_shards")
+            if effective_shard_report.hash_mismatches or effective_shard_report.missing_shards:
                 reasons.append("shard_report_integrity_failure")
-            rate_pct = shard_verification_report.eval_contamination_rate_pct
-            contaminated_items = shard_verification_report.contaminated_eval_items
+            rate_pct = effective_shard_report.eval_contamination_rate_pct
+            contaminated_items = effective_shard_report.contaminated_eval_items
             if (
                 isinstance(rate_pct, bool)
                 or not isinstance(rate_pct, (int, float))
                 or not math.isfinite(float(rate_pct))
-                or float(rate_pct) < 0.0
+                or float(rate_pct) != 0.0
+                or bool(effective_shard_report.contaminated_shards)
                 or isinstance(contaminated_items, bool)
                 or not isinstance(contaminated_items, int)
-                or contaminated_items < 0
-            ):
-                reasons.append("invalid_shard_verification_report")
-            elif (
-                float(rate_pct) > 0.0
-                or contaminated_items > 0
-                or bool(shard_verification_report.contaminated_shards)
+                or contaminated_items != 0
             ):
                 reasons.append("shard_report_contaminated")
+            report_digest = _normalize_sha256_hex(effective_shard_report.report_digest)
+            if report_digest is None:
+                reasons.append("invalid_shard_report_digest")
+            else:
+                try:
+                    recomputed_shard_digest = effective_shard_report.compute_digest()
+                except ExperimentContractError:
+                    reasons.append("invalid_shard_report")
+                else:
+                    if not hmac.compare_digest(report_digest, recomputed_shard_digest):
+                        reasons.append("shard_report_digest_tampered")
+                    if shard_digest is not None and not hmac.compare_digest(
+                        report_digest, shard_digest
+                    ):
+                        reasons.append("shard_report_digest_mismatch")
             if (
                 f1_manifest is not None
                 and isinstance(f1_manifest, ExperimentManifest)
                 and f1_manifest.pretraining_data_contract is not None
-                and shard_verification_report.contract_digest
+                and effective_shard_report.contract_digest
             ):
                 report_contract_digest = _normalize_sha256_hex(
-                    shard_verification_report.contract_digest
+                    effective_shard_report.contract_digest
                 )
                 try:
                     expected_contract_digest = (
@@ -4503,6 +4524,7 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
         f6_decision: ValidationGateDecision | None = None,
+        shard_report: ShardVerificationReport | None = None,
         shard_verification_report: ShardVerificationReport | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
@@ -4514,6 +4536,7 @@ class PretrainingPromotionGate:
             f2_verdict=f2_verdict,
             f4_forecast=f4_forecast,
             f6_decision=f6_decision,
+            shard_report=shard_report,
             shard_verification_report=shard_verification_report,
             requested_global_agi_claim=requested_global_agi_claim,
             min_external_replications=self._min_external_replications,
@@ -4529,6 +4552,7 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
         f6_decision: ValidationGateDecision | None = None,
+        shard_report: ShardVerificationReport | None = None,
         shard_verification_report: ShardVerificationReport | None = None,
         requested_global_agi_claim: bool = False,
         now: int | None = None,
@@ -4540,6 +4564,7 @@ class PretrainingPromotionGate:
             f2_verdict=f2_verdict,
             f4_forecast=f4_forecast,
             f6_decision=f6_decision,
+            shard_report=shard_report,
             shard_verification_report=shard_verification_report,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
@@ -4555,3 +4580,31 @@ class PretrainingPromotionGate:
                 reasons=decision.reasons,
             )
         return decision
+
+    def enforce(
+        self,
+        bundle: PretrainingPromotionBundle,
+        *,
+        expected_weights_sha256: str | None = None,
+        f1_manifest: ExperimentManifest | None = None,
+        f2_verdict: BatteryVerdict | None = None,
+        f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
+        f6_decision: ValidationGateDecision | None = None,
+        shard_report: ShardVerificationReport | None = None,
+        shard_verification_report: ShardVerificationReport | None = None,
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> PretrainingPromotionDecision:
+        """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
+        return self.assert_eligible(
+            bundle,
+            expected_weights_sha256=expected_weights_sha256,
+            f1_manifest=f1_manifest,
+            f2_verdict=f2_verdict,
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            shard_report=shard_report,
+            shard_verification_report=shard_verification_report,
+            requested_global_agi_claim=requested_global_agi_claim,
+            now=now,
+        )

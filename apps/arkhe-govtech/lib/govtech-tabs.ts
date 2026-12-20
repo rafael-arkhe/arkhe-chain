@@ -14,7 +14,30 @@ export type GovTechTab = (typeof GOVTECH_TABS)[number];
 
 export const DEFAULT_GOVTECH_TAB: GovTechTab = 'overview';
 
+export const DEFAULT_GOVTECH_FILTER_ALL = 'all';
+
+export const GOVTECH_CASE_STATUSES = [
+  'draft',
+  'review',
+  'revalidation_required',
+  'authorized',
+  'executed',
+  'rejected',
+] as const;
+
+export type GovTechCaseStatus = (typeof GOVTECH_CASE_STATUSES)[number];
+export type GovTechStatusFilter = typeof DEFAULT_GOVTECH_FILTER_ALL | GovTechCaseStatus;
+
+export type GovTechQueryState = {
+  tab: GovTechTab;
+  caseId: string | null;
+  q: string;
+  agency: string;
+  status: GovTechStatusFilter;
+};
+
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
+const VALID_CASE_STATUSES: ReadonlySet<string> = new Set(GOVTECH_CASE_STATUSES);
 
 export type GovTechSearchParamsInput =
   | URLSearchParams
@@ -36,28 +59,69 @@ export function isGovTechTab(value: unknown): value is GovTechTab {
   return typeof value === 'string' && VALID_TABS.has(value);
 }
 
-export function parseGovTechTab(searchParams?: GovTechSearchParamsInput): GovTechTab {
-  if (searchParams == null) return DEFAULT_GOVTECH_TAB;
+export function isGovTechCaseStatus(value: unknown): value is GovTechCaseStatus {
+  return typeof value === 'string' && VALID_CASE_STATUSES.has(value);
+}
 
-  let raw: string | null | undefined;
+function normalizeQueryString(raw: string): string {
+  const queryIndex = raw.indexOf('?');
+  if (queryIndex >= 0) return raw.slice(queryIndex + 1);
+  if (raw.startsWith('/')) return '';
+  return raw;
+}
+
+function readSearchParam(
+  searchParams: GovTechSearchParamsInput,
+  key: string,
+): string | null | undefined {
+  if (searchParams == null) return undefined;
   if (typeof searchParams === 'string') {
-    raw = new URLSearchParams(searchParams).get('tab');
-  } else if (typeof (searchParams as Pick<URLSearchParams, 'get'>).get === 'function') {
-    raw = (searchParams as Pick<URLSearchParams, 'get'>).get('tab');
-  } else {
-    const entry = (searchParams as Record<string, string | string[] | undefined>).tab;
-    raw = Array.isArray(entry) ? entry[0] : entry;
+    return new URLSearchParams(normalizeQueryString(searchParams)).get(key);
   }
+  if (typeof (searchParams as Pick<URLSearchParams, 'get'>).get === 'function') {
+    return (searchParams as Pick<URLSearchParams, 'get'>).get(key);
+  }
+  const entry = (searchParams as Record<string, string | string[] | undefined>)[key];
+  return Array.isArray(entry) ? entry[0] : entry;
+}
 
+export function parseGovTechTab(searchParams?: GovTechSearchParamsInput): GovTechTab {
+  const raw = readSearchParam(searchParams, 'tab');
   if (typeof raw !== 'string') return DEFAULT_GOVTECH_TAB;
   const candidate = raw.trim();
   return isGovTechTab(candidate) ? candidate : DEFAULT_GOVTECH_TAB;
 }
 
+export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput): GovTechQueryState {
+  const tab = parseGovTechTab(searchParams);
+
+  const rawCase = readSearchParam(searchParams, 'case');
+  const trimmedCase = typeof rawCase === 'string' ? rawCase.trim() : '';
+  const caseId = tab === 'cases' && trimmedCase.length > 0 ? trimmedCase : null;
+
+  const rawQ = readSearchParam(searchParams, 'q');
+  const q = typeof rawQ === 'string' && rawQ.trim().length > 0 ? rawQ : '';
+
+  const rawAgency = readSearchParam(searchParams, 'agency');
+  const trimmedAgency = typeof rawAgency === 'string' ? rawAgency.trim() : '';
+  const agency =
+    trimmedAgency.length > 0 && trimmedAgency !== DEFAULT_GOVTECH_FILTER_ALL
+      ? trimmedAgency
+      : DEFAULT_GOVTECH_FILTER_ALL;
+
+  const rawStatus = readSearchParam(searchParams, 'status');
+  const trimmedStatus = typeof rawStatus === 'string' ? rawStatus.trim() : '';
+  const status: GovTechStatusFilter = isGovTechCaseStatus(trimmedStatus)
+    ? trimmedStatus
+    : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status };
+}
+
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
   if (currentParams == null) return new URLSearchParams();
   if (currentParams instanceof URLSearchParams) return new URLSearchParams(currentParams.toString());
-  if (typeof currentParams === 'string') return new URLSearchParams(currentParams);
+  if (typeof currentParams === 'string') return new URLSearchParams(normalizeQueryString(currentParams));
   if (typeof (currentParams as Pick<URLSearchParams, 'toString'>).toString === 'function' && Object.prototype.toString.call(currentParams) !== '[object Object]') {
     return new URLSearchParams((currentParams as Pick<URLSearchParams, 'toString'>).toString());
   }
@@ -86,6 +150,66 @@ export function buildGovTechUrl(
     params.delete('tab');
   } else {
     params.set('tab', normalizedTab);
+  }
+
+  const query = params.toString();
+  return query ? `/?${query}` : '/';
+}
+
+export function buildGovTechQueryUrl(
+  state: Partial<GovTechQueryState>,
+  currentParams?: GovTechCurrentParamsInput,
+): string {
+  const params = toMutableSearchParams(currentParams);
+
+  const normalizedTab: GovTechTab =
+    state.tab !== undefined
+      ? isGovTechTab(state.tab)
+        ? state.tab
+        : DEFAULT_GOVTECH_TAB
+      : parseGovTechTab(params);
+
+  if (normalizedTab === DEFAULT_GOVTECH_TAB) {
+    params.delete('tab');
+  } else {
+    params.set('tab', normalizedTab);
+  }
+
+  if (normalizedTab !== 'cases') {
+    params.delete('case');
+  } else if (state.caseId !== undefined) {
+    const trimmedCase = typeof state.caseId === 'string' ? state.caseId.trim() : '';
+    if (trimmedCase.length > 0) {
+      params.set('case', trimmedCase);
+    } else {
+      params.delete('case');
+    }
+  }
+
+  if (state.q !== undefined) {
+    if (state.q.trim().length > 0) {
+      params.set('q', state.q);
+    } else {
+      params.delete('q');
+    }
+  }
+
+  if (state.agency !== undefined) {
+    const trimmedAgency = state.agency.trim();
+    if (trimmedAgency.length > 0 && trimmedAgency !== DEFAULT_GOVTECH_FILTER_ALL) {
+      params.set('agency', trimmedAgency);
+    } else {
+      params.delete('agency');
+    }
+  }
+
+  if (state.status !== undefined) {
+    const trimmedStatus = state.status.trim();
+    if (isGovTechCaseStatus(trimmedStatus)) {
+      params.set('status', trimmedStatus);
+    } else {
+      params.delete('status');
+    }
   }
 
   const query = params.toString();
