@@ -576,13 +576,11 @@ contract Governance {
         internal
         view
     {
-        bytes32[] memory publicInputs = new bytes32[](3);
-        publicInputs[0] = slhDsaEmergencyProgramVKey;
-        publicInputs[1] = publicValuesHash;
-        publicInputs[2] = envelopeHash;
+        bytes32[] memory publicInputs =
+            computeSlhDsaEmergencyPublicInputs(slhDsaEmergencyProgramVKey, publicValuesHash, envelopeHash);
 
         (bool valid,) =
-            slhDsaVerifier.verifyProofEnvelope(PROOF_SCHEME_SLH_DSA_EMERGENCY_STARK, proofBytes, publicInputs);
+            slhDsaVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, proofBytes, publicInputs);
         if (!valid) {
             revert InvalidProof();
         }
