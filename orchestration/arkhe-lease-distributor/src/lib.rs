@@ -79,10 +79,173 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
     ) -> Result<String, DistributorError>;
 }
 
+/// Envelope operacional on-chain (`ISeamS7OperationalEnvelope.OperationalEnvelope`) vinculado
+/// aos atestados `AuthorityToken` L8/L9 no contrato `SeamS7AuthorityVerifier.sol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainOperationalEnvelope {
+    pub model_id: [u8; 32],
+    pub chain_id: u64,
+    pub max_latency_ms: u64,
+    pub hardware_profile_hash: [u8; 32],
+}
+
+/// Contexto operacional observado (`ISeamS7OperationalEnvelope.OperationalContext`) enviado a
+/// `SeamS7AuthorityVerifier.sol::enforceSeamS7WithEnvelope`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainOperationalContext {
+    pub model_id: [u8; 32],
+    pub chain_id: u64,
+    pub observed_latency_ms: u64,
+    pub hardware_profile_hash: [u8; 32],
+}
+
+/// Interface de publicação off-chain L9 -> Seam S7 para `SeamS7AuthorityVerifier.sol`.
+#[async_trait]
+pub trait SeamS7AuthorityPublisher: Send + Sync {
+    /// Invoca `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(...)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn register_authority_token_with_envelope(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+        commit_certificate_digest: [u8; 32],
+        expires_at: u64,
+        envelope: &OnChainOperationalEnvelope,
+    ) -> Result<String, DistributorError>;
+
+    /// Invoca `SeamS7AuthorityVerifier.sol::enforceSeamS7WithEnvelope(...)`.
+    async fn enforce_seam_s7_with_envelope(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+        context: &OnChainOperationalContext,
+    ) -> Result<String, DistributorError>;
+
+    /// Invoca `SeamS7AuthorityVerifier.sol::revokeAuthorityToken(...)`.
+    async fn revoke_authority_token(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+    ) -> Result<String, DistributorError>;
+}
+
 /// Computes the 4-byte Solidity function selector `keccak256(signature)[0..4]`.
 pub fn solidity_selector(signature: &str) -> [u8; 4] {
     let digest = Keccak256::digest(signature.as_bytes());
     [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// Calcula o hash `keccak256` de 32 bytes compatível com Solidity `keccak256(bytes)`.
+pub fn keccak256_bytes(input: &[u8]) -> [u8; 32] {
+    let digest = Keccak256::digest(input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn encode_u64_abi_word(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..32].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+/// Calcula o digest determinístico de [`OnChainOperationalEnvelope`] idêntico a
+/// `SeamS7AuthorityVerifier.sol::computeEnvelopeDigest`.
+pub fn compute_operational_envelope_digest(envelope: &OnChainOperationalEnvelope) -> [u8; 32] {
+    let domain = keccak256_bytes(b"ARKHE_SEAM_S7_OPERATIONAL_ENVELOPE_V1");
+    let mut encoded = Vec::with_capacity(32 * 5);
+    encoded.extend_from_slice(&domain);
+    encoded.extend_from_slice(&envelope.model_id);
+    encoded.extend_from_slice(&encode_u64_abi_word(envelope.chain_id));
+    encoded.extend_from_slice(&encode_u64_abi_word(envelope.max_latency_ms));
+    encoded.extend_from_slice(&envelope.hardware_profile_hash);
+    keccak256_bytes(&encoded)
+}
+
+/// Assinatura canônica Solidity de `registerAuthorityTokenWithEnvelope`.
+pub const REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG: &str =
+    "registerAuthorityTokenWithEnvelope(bytes32,bytes32,bytes32,bytes32,bytes32,uint64,(bytes32,uint256,uint64,bytes32))";
+
+/// Assinatura canônica Solidity de `enforceSeamS7WithEnvelope`.
+pub const ENFORCE_SEAM_S7_WITH_ENVELOPE_SIG: &str =
+    "enforceSeamS7WithEnvelope(bytes32,bytes32,bytes32,bytes32,(bytes32,uint256,uint64,bytes32))";
+
+/// Assinatura canônica Solidity de `revokeAuthorityToken`.
+pub const REVOKE_AUTHORITY_TOKEN_SIG: &str =
+    "revokeAuthorityToken(bytes32,bytes32,bytes32,bytes32)";
+
+/// Codifica em ABI determinístico o calldata de
+/// `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_register_authority_token_with_envelope_calldata(
+    proposal_hash: [u8; 32],
+    model_id: [u8; 32],
+    message_hash: [u8; 32],
+    signer_key: [u8; 32],
+    commit_certificate_digest: [u8; 32],
+    expires_at: u64,
+    envelope: &OnChainOperationalEnvelope,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 10);
+    out.extend_from_slice(&solidity_selector(
+        REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG,
+    ));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&model_id);
+    out.extend_from_slice(&message_hash);
+    out.extend_from_slice(&signer_key);
+    out.extend_from_slice(&commit_certificate_digest);
+    out.extend_from_slice(&encode_u64_abi_word(expires_at));
+    out.extend_from_slice(&envelope.model_id);
+    out.extend_from_slice(&encode_u64_abi_word(envelope.chain_id));
+    out.extend_from_slice(&encode_u64_abi_word(envelope.max_latency_ms));
+    out.extend_from_slice(&envelope.hardware_profile_hash);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de
+/// `SeamS7AuthorityVerifier.sol::enforceSeamS7WithEnvelope(...)`.
+pub fn encode_enforce_seam_s7_with_envelope_calldata(
+    proposal_hash: [u8; 32],
+    model_id: [u8; 32],
+    message_hash: [u8; 32],
+    signer_key: [u8; 32],
+    context: &OnChainOperationalContext,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 8);
+    out.extend_from_slice(&solidity_selector(ENFORCE_SEAM_S7_WITH_ENVELOPE_SIG));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&model_id);
+    out.extend_from_slice(&message_hash);
+    out.extend_from_slice(&signer_key);
+    out.extend_from_slice(&context.model_id);
+    out.extend_from_slice(&encode_u64_abi_word(context.chain_id));
+    out.extend_from_slice(&encode_u64_abi_word(context.observed_latency_ms));
+    out.extend_from_slice(&context.hardware_profile_hash);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de
+/// `SeamS7AuthorityVerifier.sol::revokeAuthorityToken(...)`.
+pub fn encode_revoke_authority_token_calldata(
+    proposal_hash: [u8; 32],
+    model_id: [u8; 32],
+    message_hash: [u8; 32],
+    signer_key: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 4);
+    out.extend_from_slice(&solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&model_id);
+    out.extend_from_slice(&message_hash);
+    out.extend_from_slice(&signer_key);
+    out
 }
 
 /// ABI-encodes `SafetyPlane.sol::recordHeartbeat(uint64,uint64,bytes32)`.
@@ -946,5 +1109,90 @@ mod tests {
         metrics_handle.shutdown();
         let _ = std::fs::remove_file(&lease_path);
         let _ = std::fs::remove_file(&hb_file);
+    }
+
+    #[test]
+    fn seam_s7_envelope_abi_encoders_match_solidity_layout() {
+        let proposal_hash = [0x11u8; 32];
+        let model_id = [0x22u8; 32];
+        let message_hash = [0x33u8; 32];
+        let signer_key = [0x44u8; 32];
+        let commit_cert = [0x55u8; 32];
+        let hw_profile = [0x66u8; 32];
+        let expires_at = 1_900_000_000u64;
+        let chain_id = 421_614u64;
+        let max_latency_ms = 250u64;
+        let observed_latency_ms = 42u64;
+
+        let envelope = OnChainOperationalEnvelope {
+            model_id,
+            chain_id,
+            max_latency_ms,
+            hardware_profile_hash: hw_profile,
+        };
+        let context = OnChainOperationalContext {
+            model_id,
+            chain_id,
+            observed_latency_ms,
+            hardware_profile_hash: hw_profile,
+        };
+
+        let reg = encode_register_authority_token_with_envelope_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+            commit_cert,
+            expires_at,
+            &envelope,
+        );
+        assert_eq!(reg.len(), 4 + 32 * 10);
+        assert_eq!(
+            &reg[0..4],
+            &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
+        );
+        assert_eq!(&reg[4..36], &proposal_hash);
+        assert_eq!(&reg[36..68], &model_id);
+        assert_eq!(&reg[68..100], &message_hash);
+        assert_eq!(&reg[100..132], &signer_key);
+        assert_eq!(&reg[132..164], &commit_cert);
+        assert_eq!(&reg[164..196], &encode_u64_abi_word(expires_at));
+        assert_eq!(&reg[196..228], &model_id);
+        assert_eq!(&reg[228..260], &encode_u64_abi_word(chain_id));
+        assert_eq!(&reg[260..292], &encode_u64_abi_word(max_latency_ms));
+        assert_eq!(&reg[292..324], &hw_profile);
+
+        let enf = encode_enforce_seam_s7_with_envelope_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+            &context,
+        );
+        assert_eq!(enf.len(), 4 + 32 * 8);
+        assert_eq!(
+            &enf[0..4],
+            &solidity_selector(ENFORCE_SEAM_S7_WITH_ENVELOPE_SIG)
+        );
+        assert_eq!(&enf[132..164], &model_id);
+        assert_eq!(&enf[164..196], &encode_u64_abi_word(chain_id));
+        assert_eq!(&enf[196..228], &encode_u64_abi_word(observed_latency_ms));
+        assert_eq!(&enf[228..260], &hw_profile);
+
+        let rev = encode_revoke_authority_token_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+        );
+        assert_eq!(rev.len(), 4 + 32 * 4);
+        assert_eq!(&rev[0..4], &solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG));
+        assert_eq!(&rev[4..36], &proposal_hash);
+        assert_eq!(&rev[100..132], &signer_key);
+
+        let digest_a = compute_operational_envelope_digest(&envelope);
+        let digest_b = compute_operational_envelope_digest(&envelope);
+        assert_eq!(digest_a, digest_b);
+        assert_ne!(digest_a, [0u8; 32]);
     }
 }
