@@ -31,6 +31,10 @@
 <div id="toast-container" aria-live="polite"></div>
 
 <main class="container"><div id="deploymentNote" class="preview-banner" role="status">{{t "chladni.header.deployment_preview"}}</div>
+  <div id="degradationBanner" class="degradation-banner" role="status" aria-live="polite" aria-atomic="true" data-connection-state="disconnected_degraded" data-degraded="true">
+    <strong id="degradationBannerTitle">{{t "chladni.degradation.banner_title"}}</strong>
+    <span id="degradationBannerDetail">{{t "chladni.degradation.detail_initial"}}</span>
+  </div>
 
   <!-- ═══ CAMADA DE EVIDÊNCIAS ARKHE ═══ -->
   <section class="dashboard-section" aria-labelledby="section-evidence">
