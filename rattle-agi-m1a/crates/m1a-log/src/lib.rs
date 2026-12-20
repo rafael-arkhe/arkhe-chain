@@ -8,11 +8,14 @@
 use m0_root_policy::PolicyRoot;
 use m1a_checkpoint::CheckpointRecord;
 use m1a_crypto::HashDomain;
-use m1a_projection::PureBeliefProjector;
+use m1a_projection::{DeterministicRattleTypeChecker, PureBeliefProjector};
 use m1a_store::AtomicStore;
 use m1a_tx::WalTransactionManager;
-use m1a_types::{EngineState, M1aError, TrustedAnchorCursor};
-use m1a_validation::TransitionProposal;
+use m1a_types::{
+    EngineState, LeanExportArtifact, M1aError, RattleTerm, RattleTypeError, TrustedAnchorCursor,
+    TypeContext,
+};
+use m1a_validation::{DeterministicLeanLlmAgiBridge, LeanLlmAgiBridge, TransitionProposal};
 
 /// Estado honesto de implementação nas Fases 0–1.
 pub const PHASE_STATUS: &str = "NOT_IMPLEMENTED";
@@ -37,4 +40,16 @@ pub trait BeliefLogEngine {
     ) -> Result<TrustedAnchorCursor, M1aError>;
 
     fn latest_checkpoint(&self) -> Result<Option<CheckpointRecord>, M1aError>;
+}
+
+/// Executa o fluxo determinístico ponta a ponta do núcleo simbólico M1-A:
+/// `RattleTerm` -> `DeterministicRattleTypeChecker` (`m1a-projection`) ->
+/// `DeterministicLeanLlmAgiBridge` (`m1a-validation`), preservando `RATTLE / AnTT NOT_RUN`.
+pub fn run_deterministic_rattle_pipeline(
+    ctx: &TypeContext,
+    term: &RattleTerm,
+) -> Result<LeanExportArtifact, RattleTypeError> {
+    let checker = DeterministicRattleTypeChecker;
+    let bridge = DeterministicLeanLlmAgiBridge;
+    bridge.export_checked_term(&checker, ctx, term)
 }

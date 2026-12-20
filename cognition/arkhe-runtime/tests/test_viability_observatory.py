@@ -1580,6 +1580,8 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         f2_independent_eval_digest=_hex64("a"),
         f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
         weights_sha256=_hex64("b"),
+        shard_report_digest=_hex64("c"),
+        mup_evidence_digest=_hex64("e"),
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,
@@ -1685,7 +1687,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
             ),
             now=now_ts,
         )
-    assert unfitted_err.value.reason == "missing_isoflop_scaling_forecast"
+    assert unfitted_err.value.reason == "unfitted_isoflop_forecast_rejected"
 
     # 4c. Erro empírico de extrapolação acima do limiar pré-registrado (> 2.0%) -> rejeição fail-closed
     bad_report = IsoFlopEmpiricalRunReport.from_measurement(
@@ -1739,3 +1741,308 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
     assert approved_decision.approved is True
     assert approved_decision.ledger_state == EffectLedgerState.PREPARE
     assert approved_decision.global_agi_validated is False
+
+
+def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
+    from arkhe_runtime.operational_governance import (
+        ActionGateRejectedError,
+        EffectLedgerState,
+        OperationalActionRequest,
+        OperationalEnvelope,
+        OperationalGovernanceController,
+        RootPolicy,
+        issue_capability_token,
+    )
+
+    authority_priv, authority_pub = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({authority_pub}))
+    manifest = _make_manifest(experiment_id="exp-f5-isoflop-fitter-gate")
+    now = 1_700_002_000
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-f5-isoflop-v1",
+        policy_authority_id="f5-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("launch_target_training",),
+        max_token_ttl_s=3600,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-isoflop-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("launch_target_training",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=now - 100,
+        valid_until=now + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-isoflop-001",
+        root_policy=root_policy,
+        issuer_id="f5-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("launch_target_training",),
+        qualified_environment="sandbox-qualified",
+        issued_at=now - 50,
+        expires_at=now + 900,
+        nonce="nonce-isoflop-001",
+        issuer_private_key_hex=authority_priv,
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    full_ladder = _make_standard_50m_200m_500m_ladder()
+    target_3b = IsoFlopTargetSpec(
+        target_params=3_000_000_000,
+        allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+        target_tokens_per_param=150.0,
+        target_scale_label="3B-local-first-inference-optimal",
+    )
+    raw_unfitted_forecast = _make_isoflop_forecast(
+        manifest,
+        forecast_id="fc-unfitted-raw-001",
+        issued_at=now - 500,
+    )
+
+    def _build_req(
+        *,
+        op_char: str,
+        idem_key: str,
+        isoflop_forecast: object = None,
+        isoflop_ladder_rungs: object = None,
+        isoflop_target: object = None,
+    ) -> OperationalActionRequest:
+        return OperationalActionRequest(
+            operation_id=_hex64(op_char),
+            prepare_id=f"prep-{idem_key}",
+            idempotency_key=idem_key,
+            action="launch_target_training",
+            scope="bounded_operational_execution",
+            environment="sandbox-qualified",
+            actor_id="ops-executor-1",
+            requested_at=now,
+            estimated_cost_usd=1.0,
+            estimated_latency_ms=100.0,
+            current_rate_per_minute=2.0,
+            payload_digest=_hex64("7"),
+            manifest=manifest,
+            capability_token=token,
+            envelope=envelope,
+            isoflop_forecast=isoflop_forecast,  # type: ignore[arg-type]
+            isoflop_ladder_rungs=isoflop_ladder_rungs,  # type: ignore[arg-type]
+            isoflop_target=isoflop_target,  # type: ignore[arg-type]
+        )
+
+    # 1. ForecastRecord bruto (não ajustado) sem escada nem fitter -> rejeitado fail-closed.
+    with pytest.raises(ActionGateRejectedError) as raw_only_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="1",
+                idem_key="idem-raw-only",
+                isoflop_forecast=raw_unfitted_forecast,
+            ),
+            now=now,
+        )
+    assert raw_only_err.value.reason == "unfitted_isoflop_forecast_rejected"
+    assert raw_only_err.value.invariant == "F0-I08"
+
+    # 2. ForecastRecord bruto acompanhado de degraus e alvo (sem IsoFlopScalingForecast) -> rejeitado.
+    with pytest.raises(ActionGateRejectedError) as raw_with_rungs_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="2",
+                idem_key="idem-raw-with-rungs",
+                isoflop_forecast=raw_unfitted_forecast,
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert raw_with_rungs_err.value.reason == "unfitted_isoflop_forecast_rejected"
+    assert raw_with_rungs_err.value.invariant == "F0-I08"
+
+    # 3. Emite IsoFlopScalingForecast congelado real via observatório/fitter F4.
+    observatory = AvcViabilityObservatory(key_registry=registry)
+    fitted_forecast = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=full_ladder,
+        target=target_3b,
+        forecast_id="fc-fitted-3b-001",
+        issued_at=now - 500,
+        valid_until=now + 10_000,
+    )
+
+    # 4. Escada incompleta (sem 500M) -> bloqueada pelo evaluate_isoflop_f4_gate.
+    with pytest.raises(ActionGateRejectedError) as incomplete_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="3",
+                idem_key="idem-incomplete-ladder",
+                isoflop_forecast=fitted_forecast,
+                isoflop_ladder_rungs=full_ladder[:2],
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert incomplete_err.value.reason == "missing_required_isoflop_ladder_rungs"
+
+    # 5. Forecast adulterado (digest divergente) -> bloqueado pelo evaluate_isoflop_f4_gate.
+    with pytest.raises(ActionGateRejectedError) as tampered_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="4",
+                idem_key="idem-tampered-digest",
+                isoflop_forecast=replace(fitted_forecast, frozen_digest=_hex64("f")),
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert tampered_err.value.reason == "isoflop_forecast_digest_mismatch"
+
+    # 6. Forecast não congelado (frozen=False) -> bloqueado fail-closed.
+    with pytest.raises(ActionGateRejectedError) as unfrozen_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="5",
+                idem_key="idem-unfrozen",
+                isoflop_forecast=replace(fitted_forecast, frozen=False),
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert unfrozen_err.value.reason == "isoflop_forecast_not_frozen"
+
+    # 7. Forecast post-hoc (issued_at > now) -> bloqueado (F0-I10).
+    post_hoc_forecast = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=full_ladder,
+        target=target_3b,
+        forecast_id="fc-fitted-3b-posthoc",
+        issued_at=now + 10,
+        valid_until=now + 10_000,
+    )
+    with pytest.raises(ActionGateRejectedError) as post_hoc_err:
+        controller.prepare_action(
+            _build_req(
+                op_char="6",
+                idem_key="idem-post-hoc",
+                isoflop_forecast=post_hoc_forecast,
+                isoflop_ladder_rungs=full_ladder,
+                isoflop_target=target_3b,
+            ),
+            now=now,
+        )
+    assert post_hoc_err.value.reason == "post_hoc_isoflop_forecast_rejected"
+    assert post_hoc_err.value.invariant == "F0-I10"
+
+    # 8. Forecast ajustado + escada 50M->200M->500M válidos na requisição -> aprovado em Prepare.
+    decision = controller.prepare_action(
+        _build_req(
+            op_char="a",
+            idem_key="idem-fitted-valid",
+            isoflop_forecast=fitted_forecast,
+            isoflop_ladder_rungs=full_ladder,
+            isoflop_target=target_3b,
+        ),
+        now=now,
+    )
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.isoflop_gate_decision is not None
+    assert decision.isoflop_gate_decision.status is IsoFlopGateStatus.APPROVED_CONDITIONAL
+    assert decision.isoflop_gate_decision.allowed is True
+    assert decision.isoflop_gate_decision.frozen_digest == fitted_forecast.frozen_digest
+    assert decision.isoflop_gate_decision.counts_as_evidence is False
+    assert decision.isoflop_gate_decision.can_grant_authority is False
+    assert decision.global_agi_validated is False
+
+    # 9. Forecast ajustado configurado diretamente no contrato do OperationalGovernanceController.
+    bound_controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        isoflop_forecast=fitted_forecast,
+        isoflop_ladder_rungs=full_ladder,
+        isoflop_target=target_3b,
+    )
+    assert bound_controller.isoflop_forecast == fitted_forecast
+    bound_decision = bound_controller.prepare_action(
+        _build_req(op_char="b", idem_key="idem-bound-valid"),
+        now=now,
+    )
+    assert bound_decision.approved is True
+    assert bound_decision.isoflop_gate_decision is not None
+    assert bound_decision.isoflop_gate_decision.allowed is True
+    assert bound_decision.global_agi_validated is False
+
+
+def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from arkhe_runtime import pretraining_mup_runner as runner
+
+    # 1. Sem PyTorch instalado, --isoflop-ladder falha fechado com código 2 e FAIL_CLOSED no stderr.
+    def _raise_missing_torch() -> object:
+        raise runner.PretrainingDependencyError("PyTorch ausente para teste fail-closed.")
+
+    monkeypatch.setattr(runner, "require_torch", _raise_missing_torch)
+    exit_code_missing = runner.main(["--isoflop-ladder", "--scale", "cpu_1m"])
+    captured_missing = capsys.readouterr()
+    assert exit_code_missing == 2
+    assert "FAIL_CLOSED:" in captured_missing.err
+
+    # 2. Com PyTorch disponível (simulado de forma determinística), --isoflop-ladder emite 50M->200M->500M.
+    monkeypatch.setattr(runner, "require_torch", lambda: object())
+
+    def _fake_run_steps(
+        config: runner.MuPModelConfig,
+        schedule: runner.WSDSchedule,
+        **kwargs: object,
+    ) -> runner.PretrainingRunSummary:
+        del schedule, kwargs
+        total_params = config.d_model * config.n_layers * 100
+        # Perda convexa em função da largura para garantir sinal empírico estruturado.
+        loss = 2.5 + 0.05 * ((config.d_model - 128) / 64.0) ** 2 - 0.1 * config.n_layers
+        return runner.PretrainingRunSummary(
+            config=config,
+            device="cpu",
+            total_params=total_params,
+            muon_param_count=total_params // 2,
+            adamw_param_count=total_params - (total_params // 2),
+            initial_loss=loss + 0.3,
+            final_loss=max(0.5, loss),
+            loss_history=(loss + 0.3, max(0.5, loss)),
+            z_loss_history=(1e-4, 1e-4),
+            lr_history=(1e-3, 3e-3),
+            mean_activation_rms=1.0,
+            optimizer_partition=None,  # type: ignore[arg-type]
+            numeric_precision=None,  # type: ignore[arg-type]
+            qat_export=None,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(runner, "run_pretraining_steps", _fake_run_steps)
+    exit_code_ok = runner.main(
+        ["--isoflop-ladder", "--scale", "cpu_1m", "--rung-scales-m", "50,200,500"]
+    )
+    captured_ok = capsys.readouterr()
+    assert exit_code_ok == 0
+    payload = json.loads(captured_ok.out)
+    assert payload["rung_count"] == 3
+    assert [r["rung_scale_m"] for r in payload["rungs"]] == [50, 200, 500]
+    assert all(len(r["points"]) >= 3 for r in payload["rungs"])
+    computes = [r["compute_flops"] for r in payload["rungs"]]
+    assert computes[0] < computes[1] < computes[2]
