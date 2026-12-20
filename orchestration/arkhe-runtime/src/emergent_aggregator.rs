@@ -218,6 +218,9 @@ impl PersistedCorrelatedAuditLine {
 /// Capacidade padrão da fila limitada do actor de escrita NDJSON.
 pub const DEFAULT_NDJSON_AUDIT_QUEUE_CAPACITY: usize = 256;
 
+/// Alias legado de compatibilidade para o limite padrão de flushes concorrentes.
+pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 4;
+
 /// Configuração fail-closed para o sink durável NDJSON (`NdjsonCorrelatedAuditSink`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NdjsonAuditSinkConfig {
@@ -311,6 +314,20 @@ impl NdjsonCorrelatedAuditSink {
         Self::open_with_config(path, NdjsonAuditSinkConfig::default())
     }
 
+    /// Abre o sink durável NDJSON com limite explícito de flushes/enfileiramentos concorrentes
+    /// (`max_concurrent_flushes`), delegando para o actor dedicado com fila limitada.
+    ///
+    /// Falha fechado caso `max_concurrent_flushes == 0`.
+    pub fn open_with_max_concurrent_flushes(
+        path: PathBuf,
+        max_concurrent_flushes: usize,
+    ) -> Result<Self, String> {
+        if max_concurrent_flushes == 0 {
+            return Err("FAIL_CLOSED: max_concurrent_flushes must be > 0".into());
+        }
+        Self::open_with_config(path, NdjsonAuditSinkConfig::new(max_concurrent_flushes))
+    }
+
     /// Abre o sink NDJSON aplicando validação fail-closed sobre [`NdjsonAuditSinkConfig`]
     /// e inicializando o actor de escrita dedicado com o descritor `File` reutilizado.
     pub fn open_with_config(path: PathBuf, config: NdjsonAuditSinkConfig) -> Result<Self, String> {
@@ -391,6 +408,12 @@ impl NdjsonCorrelatedAuditSink {
     #[must_use]
     pub fn config(&self) -> &NdjsonAuditSinkConfig {
         &self.config
+    }
+
+    /// Retorna o limite máximo de flushes/enfileiramentos concorrentes configurado para o sink.
+    #[must_use]
+    pub fn max_concurrent_flushes(&self) -> usize {
+        self.config.queue_capacity
     }
 
     /// Injects a fail-closed persistence fault for testing.

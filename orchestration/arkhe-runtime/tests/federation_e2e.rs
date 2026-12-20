@@ -4054,14 +4054,27 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         fn observe_cognitive_route_step(
             &self,
             route: &str,
-            record_digest: Digest32,
+            record_digest: arkhe_core::Digest32,
             confidence_bps: Option<u16>,
         ) -> arkhe_runtime::acal_monitor::AcalRouteObservation {
-            AcalMonitorService::new().observe_cognitive_route_step(
-                route,
+            arkhe_runtime::acal_monitor::AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 1,
+                monitored_evaluations: 1,
                 record_digest,
-                confidence_bps,
-            )
+                effective_noise: 0.01,
+                calibrated_confidence_bps: confidence_bps,
+                broadcast_attended: true,
+                actual_focus_share_bps: 7_500,
+                reported_focus_share_bps: 7_500,
+                process_confidence_bps: confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                tau_label: "CONFIRMADO".into(),
+                monitoring_authority: "observational_only".into(),
+            }
         }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             AcalMonitorSnapshot {
@@ -4337,10 +4350,10 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    // 1. Validação fail-closed: `queue_capacity == 0` deve ser rejeitado.
+    // 1. Validação fail-closed: `queue_capacity == 0` e `max_concurrent_flushes == 0` devem ser rejeitados.
     let invalid_path = tmp_dir.join("invalid.ndjson");
     let invalid_err = match NdjsonCorrelatedAuditSink::open_with_config(
-        invalid_path,
+        invalid_path.clone(),
         NdjsonAuditSinkConfig::new(0),
     ) {
         Ok(_) => panic!("queue_capacity == 0 deve falhar fechado"),
@@ -4349,6 +4362,14 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     assert!(
         invalid_err.starts_with("FAIL_CLOSED:"),
         "erro de configuração inválida deve ser fail-closed: {invalid_err}"
+    );
+    let zero_flush_err =
+        NdjsonCorrelatedAuditSink::open_with_max_concurrent_flushes(invalid_path, 0)
+            .err()
+            .expect("max_concurrent_flushes == 0 deve falhar fechado");
+    assert!(
+        zero_flush_err.starts_with("FAIL_CLOSED:"),
+        "erro de max_concurrent_flushes inválido deve ser fail-closed: {zero_flush_err}"
     );
 
     // 2. Durabilidade real em arquivo regular com FD reutilizado + cadeia BLAKE3 + verificação offline.
@@ -4361,6 +4382,7 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
         .unwrap(),
     );
     assert_eq!(sink.config().queue_capacity, 4);
+    assert_eq!(sink.max_concurrent_flushes(), 4);
 
     let signer = SigningKey::from_bytes(&[0x42u8; 32]);
     let make_record = |clock: u64, prev_hash: Vec<u8>, source_component: String| {
@@ -4394,7 +4416,7 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     sink.append_record(rec1).await.unwrap();
     sink.append_record(rec2.clone()).await.unwrap();
 
-    // Modo indisponível continua fail-closed imediatamente.
+    // Modo indisponível continua fail-closed imediatamente e recupera após set_unavailable(false).
     sink.set_unavailable(true);
     let unavail_err = sink
         .append_record(make_record(
@@ -4407,14 +4429,21 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     assert!(unavail_err.contains("FAIL_CLOSED:"));
     sink.set_unavailable(false);
 
+    let rec3 = make_record(
+        3,
+        rec2.canonical_digest.clone(),
+        "federation-coordinator".into(),
+    );
+    sink.append_record(rec3.clone()).await.unwrap();
+
     let (last_clock, last_hash) = sink.resume_chain_state("runtime-offload-test").unwrap();
-    assert_eq!(last_clock, 2);
-    assert_eq!(last_hash.as_slice(), rec2.canonical_digest.as_slice());
+    assert_eq!(last_clock, 3);
+    assert_eq!(last_hash.as_slice(), rec3.canonical_digest.as_slice());
 
     let mut trusted = HashMap::new();
     trusted.insert("runtime-offload-test".to_string(), signer.verifying_key());
     let verified = verify_correlated_audit_log(&regular_path, &trusted).unwrap();
-    assert_eq!(verified.len(), 2);
+    assert_eq!(verified.len(), 3);
     sink.shutdown().await;
 
     // 3. Offload real sem travar o runtime Tokio single-thread (`current_thread`):

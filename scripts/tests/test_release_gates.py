@@ -555,6 +555,11 @@ class ReleaseGatesTests(unittest.TestCase):
                 "payload_sha256": ev.compute_canonical_payload_sha256(bundle),
                 "signer_identity": signer,
                 "signed_at_utc": "2026-12-12T12:00:00Z",
+                "git_commit": bundle.get("commit_sha")
+                or bundle.get("target_commit_sha")
+                or "cebf25e00ac253fb63615bc8073fb97ac382f1a7",
+                "workload_id": valid_digest,
+                "trusted_base_manifest_sha256": valid_digest,
                 "oidc_issuer": "https://token.actions.githubusercontent.com",
                 "certificate_identity": "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
                 "cosign_bundle_path": cosign_name,
@@ -685,7 +690,7 @@ class ReleaseGatesTests(unittest.TestCase):
             self.assertEqual(manifest_blocked["gates"]["M1"]["overall_status"], "OPEN")
             self.assertEqual(manifest_blocked["gates"]["M4"]["overall_status"], "OPEN")
 
-            # Valid ACAL epistemic attestation closes both M1 and M4
+            # Valid ACAL epistemic attestation + independent replication closes both M1 and M4
             valid_att = {
                 "tau_floor": 0.9,
                 "ablation_verdict": "PASS",
@@ -694,6 +699,41 @@ class ReleaseGatesTests(unittest.TestCase):
                 "epistemic_label": "CONFIRMADO",
                 "attestation_digest": valid_digest,
             }
+
+            def _make_repl(cosign_name: str) -> dict:
+                repl_payload = {
+                    "replicator_org": "Independent Replication Lab",
+                    "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
+                    "no_coi_attestation": True,
+                    "replicated_artifact_sha256": VALID_LINUX_SHA256,
+                    "reproduction_report_sha256": valid_digest,
+                }
+                signed_repl = _sign(repl_payload, "replicator@independent-lab.org", cosign_name)
+                statement = {
+                    "_type": "https://in-toto.io/Statement/v1",
+                    "subject": [
+                        {
+                            "name": cosign_name,
+                            "digest": {"sha256": signed_repl["signature"]["payload_sha256"]},
+                        }
+                    ],
+                    "predicateType": "https://slsa.dev/provenance/v1",
+                    "predicate": {},
+                }
+                cosign = {
+                    "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                    "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                    "dsseEnvelope": {
+                        "payloadType": "application/vnd.in-toto+json",
+                        "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode(
+                            "ascii"
+                        ),
+                        "signatures": [],
+                    },
+                }
+                (ledger / cosign_name).write_text(json.dumps(cosign), encoding="utf-8")
+                return signed_repl
+
             _write_signed(
                 ledger,
                 "m1.json",
@@ -701,6 +741,7 @@ class ReleaseGatesTests(unittest.TestCase):
                     **m1_base,
                     "epistemic_label": "CONFIRMADO",
                     "acal_epistemic_attestation": valid_att,
+                    "independent_replication_bundle": _make_repl("m1.repl.sigstore.json"),
                 },
                 "auditor@acme.org",
             )
@@ -711,6 +752,7 @@ class ReleaseGatesTests(unittest.TestCase):
                     **m4_base,
                     "epistemic_label": "CONFIRMADO",
                     "acal_epistemic_attestation": valid_att,
+                    "independent_replication_bundle": _make_repl("m4.repl.sigstore.json"),
                 },
                 "cfo@acme.org",
             )

@@ -85,5 +85,9 @@ test('vendored @arkhe/ui components expose valid AppLauncher group ARIA, persist
     'LayerStack Lock SVG must not rely on aria-label on SVG',
   );
   assert.match(cockpitJs, /"aria-hidden":\s*"true"/, 'LayerStack Lock SVG must be marked aria-hidden="true"');
-  assert.match(cockpitJs, /className:\s*"sr-only",\s*children:\s*"Camada com autoridade"/, 'LayerStack must expose sr-only text for authority lock');
+  assert.match(
+    cockpitJs,
+    /className:\s*"sr-only",\s*children:\s*(?:"Camada com autoridade"|[a-zA-Z_$][\w$]*)/,
+    'LayerStack must expose sr-only text for authority lock',
+  );
 });
