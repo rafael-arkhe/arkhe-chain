@@ -182,6 +182,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
     ) -> Result<(), String> {
         if !self.store.finish(job, outcome).await? {
             let op_hex = job.operation_id.to_hex();
+            tracing::error!(
+                operation_id = %op_hex,
+                fence = job.fence,
+                stage,
+                "FAIL_CLOSED: fenced transition finish rejected (lease/fencing lost)"
+            );
             return Err(format!(
                 "FAIL_CLOSED: fenced transition finish rejected at stage `{stage}` for operation {op_hex} (fence={}, lease/fencing lost)",
                 job.fence
@@ -210,10 +216,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             gate.decide(&job.requested_by, &job.action, &job.scope, now_u64)
         {
             let msg = format!("arkhe-gate denied capability: {reason:?}");
-            let _ = self
-                .store
-                .finish(&job, BrokerJobOutcome::Failed { reason: msg })
-                .await?;
+            self.finish_fenced(
+                &job,
+                BrokerJobOutcome::Failed { reason: msg },
+                "gate_denied",
+            )
+            .await?;
             return Ok(ProcessOutcome::DeniedByGate {
                 operation_id: op_hex,
                 reason,
@@ -233,10 +241,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             let expected = match parse_sealed_digest_hex(expected_hex) {
                 Ok(d) => d,
                 Err(msg) => {
-                    let _ = self
-                        .store
-                        .finish(&job, BrokerJobOutcome::Failed { reason: msg })
-                        .await?;
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed { reason: msg },
+                        "barrier_sealed_digest_parse",
+                    )
+                    .await?;
                     return Ok(ProcessOutcome::HeldByBarrier {
                         operation_id: op_hex,
                         channel: channels[0],
@@ -250,10 +260,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 let msg = format!(
                     "arkhe-barrier held effect: sealed qualification digest mismatch ({reason:?})"
                 );
-                let _ = self
-                    .store
-                    .finish(&job, BrokerJobOutcome::Failed { reason: msg })
-                    .await?;
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Failed { reason: msg },
+                    "barrier_sealed_digest_mismatch",
+                )
+                .await?;
                 return Ok(ProcessOutcome::HeldByBarrier {
                     operation_id: op_hex,
                     channel: channels[0],
@@ -275,10 +287,12 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             ) {
                 Release::Held(reason) => {
                     let msg = format!("arkhe-barrier held channel {channel:?}: {reason:?}");
-                    let _ = self
-                        .store
-                        .finish(&job, BrokerJobOutcome::Failed { reason: msg })
-                        .await?;
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed { reason: msg },
+                        "barrier_held",
+                    )
+                    .await?;
                     return Ok(ProcessOutcome::HeldByBarrier {
                         operation_id: op_hex,
                         channel,
@@ -291,15 +305,14 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
 
         // Re-check kill switch right before persisting checkpoint & starting.
         if let Err(reason) = self.kill_switch.check() {
-            let _ = self
-                .store
-                .finish(
-                    &job,
-                    BrokerJobOutcome::Retry {
-                        reason: format!("kill switch engaged pre-dispatch: {reason}"),
-                    },
-                )
-                .await?;
+            self.finish_fenced(
+                &job,
+                BrokerJobOutcome::Retry {
+                    reason: format!("kill switch engaged pre-dispatch: {reason}"),
+                },
+                "kill_switch_pre_dispatch",
+            )
+            .await?;
             return Ok(ProcessOutcome::BlockedByKillSwitch(reason));
         }
 
@@ -384,15 +397,14 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 );
                 persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
                     .map_err(|e| e.to_string())?;
-                let _ = self
-                    .store
-                    .finish(
-                        &job,
-                        BrokerJobOutcome::Uncertain {
-                            reason: reason.clone(),
-                        },
-                    )
-                    .await?;
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Uncertain {
+                        reason: reason.clone(),
+                    },
+                    "preempted_mid_execution",
+                )
+                .await?;
                 Ok(ProcessOutcome::Uncertain {
                     operation_id: op_hex,
                     fence: job.fence,
@@ -414,15 +426,14 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 );
                 persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
                     .map_err(|e| e.to_string())?;
-                let _ = self
-                    .store
-                    .finish(
-                        &job,
-                        BrokerJobOutcome::Uncertain {
-                            reason: reason.clone(),
-                        },
-                    )
-                    .await?;
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Uncertain {
+                        reason: reason.clone(),
+                    },
+                    "post_dispatch_error",
+                )
+                .await?;
                 Ok(ProcessOutcome::Uncertain {
                     operation_id: op_hex,
                     fence: job.fence,
@@ -446,15 +457,14 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                     );
                     persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
                         .map_err(|e| e.to_string())?;
-                    let _ = self
-                        .store
-                        .finish(
-                            &job,
-                            BrokerJobOutcome::Uncertain {
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await?;
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Uncertain {
+                            reason: reason.clone(),
+                        },
+                        "kill_switch_during_dispatch",
+                    )
+                    .await?;
                     return Ok(ProcessOutcome::Uncertain {
                         operation_id: op_hex,
                         fence: job.fence,
@@ -483,16 +493,15 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 );
                 persist_checkpoint(self.config.state_kind, &self.config.state_path, &cp)
                     .map_err(|e| e.to_string())?;
-                let _ = self
-                    .store
-                    .finish(
-                        &job,
-                        BrokerJobOutcome::Succeeded {
-                            receipt: receipt_bytes,
-                            details: json!({"receipt": signed}),
-                        },
-                    )
-                    .await?;
+                self.finish_fenced(
+                    &job,
+                    BrokerJobOutcome::Succeeded {
+                        receipt: receipt_bytes,
+                        details: json!({"receipt": signed}),
+                    },
+                    "succeeded",
+                )
+                .await?;
                 Ok(ProcessOutcome::Succeeded {
                     operation_id: op_hex,
                     fence: job.fence,

@@ -261,7 +261,13 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
                         }
                     }
                     _ = tokio::time::sleep(interval) => {
-                        let _ = self.reconcile_once().await;
+                        if let Err(err) = self.reconcile_once().await {
+                            tracing::warn!(
+                                worker = "reconcile_loop",
+                                error = %err,
+                                "reconciliation sweep failed"
+                            );
+                        }
                     }
                 }
             }
