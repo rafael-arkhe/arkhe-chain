@@ -23,6 +23,13 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
 )
+from arkhe_runtime.independent_assurance import (
+    AssuranceGateStatus,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ReplicationMode,
+    sign_blind_replication_attestation,
+)
 from arkhe_runtime.operational_governance import (
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
@@ -40,6 +47,7 @@ from arkhe_runtime.operational_governance import (
     FrontierStabilityReport,
     FrontierStabilityRequirement,
     FrontierStabilityViolationError,
+    IndependentReplicationQuorum,
     MonitoringSignal,
     OperationalActionRequest,
     OperationalEnvelope,
@@ -51,6 +59,7 @@ from arkhe_runtime.operational_governance import (
     assert_no_global_agi_declaration,
     canonical_effect_ledger_schema_digest,
     canonical_effect_ledger_schema_json,
+    compute_key_fingerprint,
     issue_capability_token,
     reject_metric_authority_escalation,
     sign_external_effect_receipt,
@@ -964,6 +973,319 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
             issuer_private_key_hex=authority_priv,
             source_artifact=forecast,
         )
+
+
+def test_requires_independent_non_coi_replication_before_l8_promote() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    trainer_priv, trainer_pub = generate_evaluator_keypair()
+    same_org_priv, same_org_pub = generate_evaluator_keypair()
+    indep_priv, indep_pub = generate_evaluator_keypair()
+    indep2_priv, indep2_pub = generate_evaluator_keypair()
+
+    trainer_org_id = "org-arkhe-training-lab"
+    trainer_key_fp = compute_key_fingerprint(trainer_pub)
+    trainer_env_digest = _hex64("4")
+    isolated_env_digest = _hex64("5")
+
+    registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[authority_pub, trainer_pub, same_org_pub, indep_pub, indep2_pub]
+    )
+    root_policy = RootPolicy(
+        policy_id="root-policy-l8-l9-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("promote_l8", "promote_l9"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-l8-promote-001")
+    manifest_digest = manifest.artifact_digest()
+    dep_root = manifest.dependency_graph().root_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-l8-promote-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("promote_l8", "promote_l9"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=dep_root,
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-l8-promote-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("promote_l8", "promote_l9"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-l8-promote-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    fx = {
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+    }
+
+    def _make_attestation(
+        *,
+        rep_id: str,
+        eval_id: str,
+        org_id: str,
+        priv_hex: str,
+        pub_hex: str,
+        mode: ReplicationMode = ReplicationMode.BLIND,
+        env_digest: str = isolated_env_digest,
+        criteria_satisfied: bool = True,
+        verdict: AssuranceGateStatus = AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+    ):
+        evaluator = ExternalEvaluatorIdentity(
+            evaluator_id=eval_id,
+            organization=org_id,
+            credential_id=f"cred-{eval_id}",
+            process_id=f"proc-{eval_id}",
+            pubkey_hex=pub_hex,
+            role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+        )
+        return sign_blind_replication_attestation(
+            replication_id=rep_id,
+            evaluator=evaluator,
+            replication_mode=mode,
+            replicated_bundle_digest=_hex64("a"),
+            replicated_artifact_digest=manifest_digest,
+            replicated_dependency_root_digest=dep_root,
+            environment_digest=env_digest,
+            replicated_metrics={"avc_composite_index": 0.91},
+            replicated_verdict=verdict,
+            criteria_satisfied=criteria_satisfied,
+            replicated_at=NOW - 20,
+            expires_at=NOW + 600,
+            evaluator_private_key_hex=priv_hex,
+        )
+
+    # 1) Promoção L8 sem IndependentReplicationQuorum -> rejeitada fail-closed
+    req_missing = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-l8-missing-quorum",
+        action="promote_l8",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_missing, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 2) Promoção L9 sem IndependentReplicationQuorum -> rejeitada fail-closed
+    req_l9_missing = _make_request(
+        fx,
+        op_char="2",
+        idem_key="idem-l9-missing-quorum",
+        action="promote_l9",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_l9_missing, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 3) COI por mesma organização (verifier_org_id == trainer_org_id, chave diferente) -> rejeitada
+    same_org_att = _make_attestation(
+        rep_id="rep-same-org",
+        eval_id="same-org-replicator",
+        org_id=trainer_org_id,
+        priv_hex=same_org_priv,
+        pub_hex=same_org_pub,
+    )
+    req_same_org = _make_request(
+        fx,
+        op_char="3",
+        idem_key="idem-l8-same-org",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(same_org_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_same_org, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 4) COI por mesma chave (organização diferente, verifier_key_fingerprint == trainer_key_fingerprint)
+    same_key_att = _make_attestation(
+        rep_id="rep-same-key",
+        eval_id="external-shell-replicator",
+        org_id="org-external-shell",
+        priv_hex=trainer_priv,
+        pub_hex=trainer_pub,
+    )
+    for trainer_key_ref in (trainer_key_fp, trainer_pub):
+        req_same_key = _make_request(
+            fx,
+            op_char="4",
+            idem_key=f"idem-l8-same-key-{trainer_key_ref[:8]}",
+            action="promote_l8",
+            independent_replication_quorum=IndependentReplicationQuorum(
+                trainer_org_id=trainer_org_id,
+                trainer_key_fingerprint=trainer_key_ref,
+                attestations=(same_key_att,),
+                min_independent_verifiers=1,
+                trainer_environment_digest=trainer_env_digest,
+            ),
+        )
+        with pytest.raises(CapabilityViolationError) as exc_info:
+            controller.prepare_action(req_same_key, now=NOW)
+        assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 5) Replicação não cega (OPEN_REPLAY) ou mesmo ambiente do treino -> rejeitada fail-closed
+    non_blind_att = _make_attestation(
+        rep_id="rep-open-replay",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+        mode=ReplicationMode.OPEN_REPLAY,
+    )
+    req_non_blind = _make_request(
+        fx,
+        op_char="5",
+        idem_key="idem-l8-open-replay",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(non_blind_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_non_blind, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    same_env_att = _make_attestation(
+        rep_id="rep-same-env",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+        env_digest=trainer_env_digest,
+    )
+    req_same_env = _make_request(
+        fx,
+        op_char="6",
+        idem_key="idem-l8-same-env",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(same_env_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_same_env, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 6) Assinatura adulterada ou quórum insuficiente -> rejeitada fail-closed
+    valid_indep_att = _make_attestation(
+        rep_id="rep-indep-valid-1",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+    )
+    tampered_att = replace(valid_indep_att, signature_hex="f" * 128)
+    req_tampered = _make_request(
+        fx,
+        op_char="7",
+        idem_key="idem-l8-tampered-sig",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(tampered_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_tampered, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    req_under_quorum = _make_request(
+        fx,
+        op_char="8",
+        idem_key="idem-l8-under-quorum",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att,),
+            min_independent_verifiers=2,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_under_quorum, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 7) Replicador independente sem COI válido -> promoção L8 aprovada
+    req_valid_l8 = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-l8-valid-indep",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    decision_l8 = controller.prepare_action(req_valid_l8, now=NOW)
+    assert decision_l8.approved is True
+    assert decision_l8.ledger_state == EffectLedgerState.PREPARE
+    assert decision_l8.global_agi_validated is False
+
+    # 8) Quórum de 2 replicadores independentes distintos sem COI -> promoção L9 aprovada
+    valid_indep_att_2 = _make_attestation(
+        rep_id="rep-indep-valid-2",
+        eval_id="indep-replicator-2",
+        org_id="org-independent-audit-2",
+        priv_hex=indep2_priv,
+        pub_hex=indep2_pub,
+        env_digest=_hex64("6"),
+    )
+    req_valid_l9 = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-l9-valid-quorum-2",
+        action="promote_l9",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att, valid_indep_att_2),
+            min_independent_verifiers=2,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    decision_l9 = controller.prepare_action(req_valid_l9, now=NOW)
+    assert decision_l9.approved is True
+    assert decision_l9.ledger_state == EffectLedgerState.PREPARE
+    assert decision_l9.global_agi_validated is False
 
 
 def test_blocks_promotion_on_jagged_frontier_collapse() -> None:

@@ -11,7 +11,10 @@
 //!   `arkhe-kernel` e uma [`InclusionProof`] `AKG-MMR-v2` de tamanho O(log N).
 
 use arkhe_safety_core::{SignedContainmentEventFrame, CONTAINMENT_EVENT_FRAME_BYTES};
-use arkhe_wormgraph::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
+use arkhe_wormgraph::akg_mmr::{
+    verify_inclusion_proof, Digest32, InclusionProof, MmrWormGraph, WorkloadAttestationKind,
+    WorkloadIdentity,
+};
 use ed25519_dalek::VerifyingKey;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -96,10 +99,27 @@ impl McuAuditStore {
         }
 
         let payload = encode_wormgraph_payload(&envelope);
+        let mcu_key_digest = Digest32(mcu_verifying_key.to_bytes());
+        let workload_identity = WorkloadIdentity::new(
+            format!("urn:arkhe:mcu-safety:{}", mcu_key_digest.to_hex()),
+            mcu_key_digest,
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(
+                b"AKG:MCU:FRAME-SIG:v1\0",
+                &envelope.signed_frame.mcu_signature,
+            ),
+        )
+        .map_err(|e| format!("invalid MCU workload identity: {e}"))?;
         let leaf_index = self.graph.len();
         let record_hash = self
             .graph
-            .append(payload, envelope.signed_frame.frame.mcu_uptime_ms);
+            .append(
+                workload_identity,
+                payload,
+                envelope.signed_frame.frame.mcu_uptime_ms,
+            )
+            .map_err(|e| format!("failed to append MCU audit node with workload identity: {e}"))?;
         let mmr_root = self.graph.root();
         let inclusion_proof = self
             .graph

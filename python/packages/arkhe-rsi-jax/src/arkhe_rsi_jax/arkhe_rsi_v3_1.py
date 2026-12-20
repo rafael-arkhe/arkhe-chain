@@ -35,6 +35,7 @@ Notas de implementacao (correcoes sobre o rascunho v3.1):
 
 import argparse
 import os
+import time
 import warnings
 
 warnings.filterwarnings("ignore", category=UserWarning, module="matplotlib")
@@ -376,13 +377,24 @@ def prepare_nostr_event(
 # ==============================================================================
 
 
-def build_metadata(args):
+def build_metadata(
+    args,
+    *,
+    initial_model_sha256=None,
+    harness_sha256=None,
+    seeds=None,
+    compute_cost=None,
+):
     return rsi_core.build_metadata(
         args,
         script_version=SCRIPT_VERSION,
         eig_jitter=0.0,
         train_key_mode="stochastic",
         git_commit=_get_git_commit(),
+        initial_model_sha256=initial_model_sha256,
+        harness_sha256=harness_sha256 or rsi_core.compute_harness_sha256(__file__),
+        seeds=[int(args.seed)] if seeds is None else seeds,
+        compute_cost=compute_cost,
     )
 
 
@@ -423,6 +435,8 @@ def main():
     root_key = random.PRNGKey(args.seed)
     k_init, k_train, k_eval, k_noise, k_nostr = random.split(root_key, 5)
     state = RSIState(args.dim, k_init)
+    initial_model_sha256 = rsi_core.compute_initial_state_sha256(state)
+    harness_sha256 = rsi_core.compute_harness_sha256(__file__)
 
     print(
         f"\n[1] Treinando ({args.mode}, {args.steps} passos, lr={args.lr}, "
@@ -430,6 +444,7 @@ def main():
         f"max_spec={args.max_spectral_norm}, max_1d_rms={args.max_1d_rms}, "
         f"warmup={args.warmup_steps})..."
     )
+    train_t0 = time.perf_counter()
     hist = train(
         state,
         k_train,
@@ -445,6 +460,11 @@ def main():
         warmup_steps=args.warmup_steps,
         eval_key=k_eval,
     )
+    wall_clock_seconds = max(time.perf_counter() - train_t0, 1e-6)
+    compute_cost = {
+        "estimated_flops": rsi_core.estimate_training_flops(args.dim, args.ensemble, args.steps),
+        "wall_clock_seconds": wall_clock_seconds,
+    }
     if hist["aborted"]:
         print(f"    [!] Treino abortado: {hist['abort_reason']}")
     if len(hist["S"]) > 0:
@@ -574,7 +594,16 @@ def main():
         J=np.asarray(final.J),
         dim=final.dim,
     )
-    meta_path = write_metadata_sidecar(state_path, build_metadata(args))
+    meta_path = write_metadata_sidecar(
+        state_path,
+        build_metadata(
+            args,
+            initial_model_sha256=initial_model_sha256,
+            harness_sha256=harness_sha256,
+            seeds=[int(args.seed)],
+            compute_cost=compute_cost,
+        ),
+    )
     print(f"\n[5] Estado final salvo em {state_path}")
     print(f"    Metadados salvos em {meta_path}")
     print("\n" + "=" * 70)
