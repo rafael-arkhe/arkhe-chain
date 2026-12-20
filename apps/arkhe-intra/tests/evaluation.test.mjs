@@ -906,9 +906,21 @@ test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
 
 test('test_worker_enforces_deterministic_episode_budget',async()=>{
   const {spawn}=await import('node:child_process');
-  const {EpisodeResourceBudget,normalizeEpisodeBudget}=await import('../lib/evaluation-core.mjs');
+  const {
+    EpisodeResourceBudget,
+    normalizeEpisodeBudget,
+    episodeBudgetReportSchemaVersion,
+    EPISODE_BUDGET_ALERT_CODES,
+    parseContainerMemoryBytes,
+  }=await import('../lib/evaluation-core.mjs');
   const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
 
+  // Garante substituição de Date.now() por performance.now() em evaluation-worker.mjs
+  const workerSource=readFileSync(new URL('../lib/evaluation-worker.mjs',import.meta.url),'utf8');
+  assert.ok(!workerSource.includes('Date.now('),'evaluation-worker.mjs não deve usar Date.now()');
+  assert.ok(workerSource.includes('performance.now('),'evaluation-worker.mjs deve usar performance.now()');
+
+  // Valida contrato EpisodeResourceBudget e normalizeEpisodeBudget
   assert.equal(Object.isFrozen(EpisodeResourceBudget),true);
   assert.deepEqual(Object.keys(EpisodeResourceBudget).sort(),[
     'episodeTimeoutMs',
@@ -922,10 +934,110 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
   assert.throws(()=>normalizeEpisodeBudget({maxMemoryMb:-1}),/invalid-episode-budget/);
   assert.throws(()=>normalizeEpisodeBudget({maxCpus:Number.NaN}),/invalid-episode-budget/);
 
+  // Valida parser de uso de memória reportado por podman stats
+  assert.equal(parseContainerMemoryBytes('128MiB / 1.5GiB'),128*1024*1024);
+  assert.equal(parseContainerMemoryBytes('1.5GiB / 1.5GiB'),Math.round(1.5*1024*1024*1024));
+  assert.equal(parseContainerMemoryBytes('512kB / 1.5GiB'),512000);
+  assert.equal(parseContainerMemoryBytes('0B / 1.5GiB'),0);
+  assert.equal(parseContainerMemoryBytes('-- / --'),null);
+
+  const workerScript=`
+    const readline = require('node:readline');
+    process.stderr.write('worker-ready-build-log\\n');
+    process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+    function evalExpr(expr) {
+      if (typeof expr === 'number') return expr;
+      const a = evalExpr(expr.a), b = evalExpr(expr.b);
+      if (expr.op === 'add') return a + b;
+      if (expr.op === 'sub') return a - b;
+      return a * b;
+    }
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const req = JSON.parse(line);
+      const answer = evalExpr(req.task.expression);
+      process.stdout.write(JSON.stringify({ id: req.id, response: { answer } }) + '\\n');
+    });
+  `;
+  const sampleTasks=makeTasks('budget-ret','budget-cycle',1).filter(item=>item.domain==='reasoning').slice(0,2);
+  const fakeBuildArgs=(image,name,snapshot,module)=>['--connection','test-conn','run','--name',name,image,'-c','noop','arg0',module.id];
+  const spawnNodeWorker=()=>spawn(process.execPath,['-e',workerScript],{stdio:['pipe','pipe','pipe']});
+  const removedContainers=[];
+  const fakeExec=async(_cmd,args)=>{
+    if(args.includes('rm'))removedContainers.push(args.at(-1));
+    return {stdout:'',stderr:''};
+  };
+
+  // 1. Episódio dentro do orçamento: withinBudget=true e zero alertas
+  const okTicks=[100,100,120,180,180,200,260,260];
+  let okIdx=0;
+  const okResult=await evaluateWorker('sha256:'+'a'.repeat(64),'/unused',sampleTasks,{
+    buildArgs:fakeBuildArgs,
+    spawnProcess:spawnNodeWorker,
+    execCommand:fakeExec,
+    now:()=>okTicks[Math.min(okIdx++,okTicks.length-1)],
+    readContainerMemory:async()=>'128MiB / 1.5GiB',
+    budget:{taskTimeoutMs:200,sessionTimeoutMs:500,maxMemoryBytes:512*1024*1024},
+  });
+  assert.equal(okResult.outcomes[sampleTasks[0].id],true);
+  assert.equal(okResult.outcomes[sampleTasks[1].id],true);
+  assert.equal(okResult.episodeBudgetReport.schemaVersion,episodeBudgetReportSchemaVersion);
+  assert.equal(okResult.episodeBudgetReport.clockSource,'monotonic:performance.now');
+  assert.equal(okResult.episodeBudgetReport.withinBudget,true);
+  assert.deepEqual(okResult.episodeBudgetReport.alerts,[]);
+  assert.equal(okResult.episodeBudgetReport.episodeDurationMs,160);
+  assert.deepEqual(okResult.episodeBudgetReport.tasks.map(t=>t.durationMs),[80,80]);
+  assert.equal(okResult.episodeBudgetReport.memory.usageBytes,128*1024*1024);
+  assert.equal(okResult.episodeBudgetReport.memory.exceeded,false);
+
+  // 2. Estouro determinístico de duração por tarefa, sessão e memória do contêiner -> registrado no retorno
+  const overrunTicks=[1000,1000,1050,1350,1350,1400,1460,1650];
+  let overrunIdx=0;
+  const overrunResult=await evaluateWorker('sha256:'+'b'.repeat(64),'/unused',sampleTasks,{
+    buildArgs:fakeBuildArgs,
+    spawnProcess:spawnNodeWorker,
+    execCommand:fakeExec,
+    now:()=>overrunTicks[Math.min(overrunIdx++,overrunTicks.length-1)],
+    readContainerMemory:async()=>'768MiB / 1.5GiB',
+    budget:{taskTimeoutMs:200,sessionTimeoutMs:500,maxMemoryBytes:512*1024*1024},
+  });
+  const report=overrunResult.episodeBudgetReport;
+  assert.equal(report.withinBudget,false);
+  assert.equal(report.tasks[0].taskId,sampleTasks[0].id);
+  assert.equal(report.tasks[0].durationMs,350);
+  assert.equal(report.tasks[0].exceededTimeout,true);
+  assert.equal(report.tasks[1].exceededTimeout,false);
+  assert.equal(report.episodeDurationMs,650);
+  assert.equal(report.memory.usageBytes,768*1024*1024);
+  assert.equal(report.memory.exceeded,true);
+  const alertCodes=report.alerts.map(a=>a.code);
+  assert.ok(alertCodes.includes(EPISODE_BUDGET_ALERT_CODES.TASK_DURATION_EXCEEDED));
+  assert.ok(alertCodes.includes(EPISODE_BUDGET_ALERT_CODES.EPISODE_DURATION_EXCEEDED));
+  assert.ok(alertCodes.includes(EPISODE_BUDGET_ALERT_CODES.CONTAINER_MEMORY_EXCEEDED));
+  const taskAlert=report.alerts.find(a=>a.code===EPISODE_BUDGET_ALERT_CODES.TASK_DURATION_EXCEEDED);
+  assert.equal(taskAlert.taskId,sampleTasks[0].id);
+  assert.equal(taskAlert.observed,350);
+  assert.equal(taskAlert.limit,200);
+
+  // 3. Leitura opcional de memória indisponível degrada sem falhar o worker
+  let fallbackIdx=0;
+  const fallbackResult=await evaluateWorker('sha256:'+'c'.repeat(64),'/unused',sampleTasks,{
+    buildArgs:fakeBuildArgs,
+    spawnProcess:spawnNodeWorker,
+    execCommand:fakeExec,
+    now:()=>okTicks[Math.min(fallbackIdx++,okTicks.length-1)],
+    readContainerMemory:async()=>{throw Error('stats-unavailable');},
+    budget:{taskTimeoutMs:200,sessionTimeoutMs:500,maxMemoryBytes:512*1024*1024},
+  });
+  assert.equal(fallbackResult.episodeBudgetReport.withinBudget,true);
+  assert.equal(fallbackResult.episodeBudgetReport.memory.usageBytes,null);
+  assert.equal(fallbackResult.episodeBudgetReport.memory.source,'unavailable');
+  assert.equal(fallbackResult.episodeBudgetReport.memory.exceeded,false);
+  assert.equal(removedContainers.length,3);
+
+  // 4. Episódios válidos com orçamento restrito: propaga --memory/--cpus e registra episodeBudgets determinístico
   const image='sha256:'+'a'.repeat(64);
   const snapshot=mkdtempSync(join(tmpdir(),'arkhe-budget-snap-'));
-  const tasks=makeTasks('budget-ret','budget-cycle',1).filter(t=>t.domain==='reasoning').slice(0,2);
-
   function spawnMockWorker(script,capturedArgs) {
     return (cmd,args,opts)=>{
       capturedArgs.push({cmd,args:[...args]});
@@ -933,8 +1045,6 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     };
   }
   const noopCleanup=async()=>({stdout:'',stderr:''});
-
-  // 1. Episódios válidos com orçamento restrito: propaga --memory/--cpus e registra episodeBudgets determinístico
   const restrictedBudget=normalizeEpisodeBudget({
     maxMemoryMb:512,
     maxCpus:1,
@@ -942,7 +1052,7 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     maxStdoutBytes:16384,
     maxLineBytes:2048,
   });
-  const expectedById=Object.fromEntries(tasks.map(t=>[t.id,t.expected]));
+  const expectedById=Object.fromEntries(sampleTasks.map(t=>[t.id,t.expected]));
   const fastWorkerScript=`
     const rl = require('node:readline').createInterface({ input: process.stdin });
     const answers = ${JSON.stringify(expectedById)};
@@ -954,7 +1064,7 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     });
   `;
   const capturedValid=[];
-  const validResult=await evaluateWorker(image,snapshot,tasks,{
+  const validResult=await evaluateWorker(image,snapshot,sampleTasks,{
     budget:restrictedBudget,
     spawn:spawnMockWorker(fastWorkerScript,capturedValid),
     execFile:noopCleanup,
@@ -964,8 +1074,8 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
   assert.ok(capturedValid[0].args.includes('--memory=512m'));
   assert.ok(capturedValid[0].args.includes('--cpus=1'));
   assert.ok(validResult.episodeBudgets&&typeof validResult.episodeBudgets==='object');
-  assert.deepEqual(Object.keys(validResult.episodeBudgets),tasks.map(t=>t.id));
-  for(const item of tasks) {
+  assert.deepEqual(Object.keys(validResult.episodeBudgets),sampleTasks.map(t=>t.id));
+  for(const item of sampleTasks) {
     assert.equal(validResult.outcomes[item.id],true);
     const entry=validResult.episodeBudgets[item.id];
     assert.deepEqual(entry.budget,restrictedBudget);
@@ -974,14 +1084,14 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     assert.equal(entry.withinBudget,true);
   }
 
-  // 2. Timeout excedido rejeita em fail-closed com episode-budget-exceeded
+  // 5. Timeout excedido rejeita em fail-closed com episode-budget-exceeded
   const slowWorkerScript=`
     const rl = require('node:readline').createInterface({ input: process.stdin });
     process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
     rl.on('line', () => { setTimeout(() => {}, 5000); });
   `;
   await assert.rejects(
-    ()=>evaluateWorker(image,snapshot,[tasks[0]],{
+    ()=>evaluateWorker(image,snapshot,[sampleTasks[0]],{
       budget:{...restrictedBudget,episodeTimeoutMs:40},
       spawn:spawnMockWorker(slowWorkerScript,[]),
       execFile:noopCleanup,
@@ -989,7 +1099,7 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     /episode-budget-exceeded/,
   );
 
-  // 3. Limite de linha/stdout excedido rejeita em fail-closed com episode-budget-exceeded
+  // 6. Limite de linha/stdout excedido rejeita em fail-closed com episode-budget-exceeded
   const oversizedLineWorkerScript=`
     const rl = require('node:readline').createInterface({ input: process.stdin });
     process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
@@ -999,7 +1109,7 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     });
   `;
   await assert.rejects(
-    ()=>evaluateWorker(image,snapshot,[tasks[0]],{
+    ()=>evaluateWorker(image,snapshot,[sampleTasks[0]],{
       budget:{...restrictedBudget,maxLineBytes:128,maxStdoutBytes:1024},
       spawn:spawnMockWorker(oversizedLineWorkerScript,[]),
       execFile:noopCleanup,
