@@ -6,9 +6,9 @@
       "file_sha256": "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937"
     },
     "AegisPolicyRegistry": {
-      "abi_sha256": "48d8f1b8087aa477f74685aaff1bcac824559e3c87369a7ff4eeb568d34f3d7e",
+      "abi_sha256": "da39c3e0b0dff43766285b61f6b53a9489c31ec50c9fbdca56e0fd78a0fefc5f",
       "file": "AegisPolicyRegistry.json",
-      "file_sha256": "818455d1bb1c552cc5f9af42c358cb504205f7caf1aaced151886f5d1aeca2f7"
+      "file_sha256": "e6e7397a5dd86bb81ccdd7f624e91fcd281b8097e934c01506480cbdf3f0359f"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
@@ -76,9 +76,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "6915b2f341db54cbdbf98d73edc44f084b2cae65386e8ce0841e8b02b2adfe4c",
+      "abi_sha256": "aacbc14db8710c7d5e248ceb91832d8913d93fa0830d1aca296fc3363b9e46eb",
       "file": "SafetyPlane.json",
-      "file_sha256": "9bd1fbabfcbc0281d1393aee1263bb9b92d82ddd129706f078f898812c0b0cb0"
+      "file_sha256": "67f7fd48a9bc3def2230fc96a2ffceeb7306a11255b7646c368cbabe8be96c06"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
@@ -212,7 +212,7 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "5ae10164e5dffe9aa99fde26797c8e9c8b52202633f065c829073d545259a976",
+    "seams_sha256": "b5deacfe76060fd0c005fb6cc73503ca51c07ebbca3623895a48565ddb2a0359",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
@@ -228,7 +228,7 @@
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
-        "sha256": "2d2f46b0eb31ef61c8e8655be61329bded036746f63d69b5fc869bc983a89530"
+        "sha256": "130fe202a3fbf75ea8f881cda6efd337fbda49f686585277727e5ac294f1d43b"
       }
     }
   },

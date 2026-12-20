@@ -17,6 +17,7 @@ use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const DOMAIN_BINDING: &[u8] = b"AKG:IDBIND:v1\0";
 pub const DOMAIN_BINDING_SIG: &[u8] = b"AKG:IDBIND-SIG:v1\0";
@@ -138,6 +139,38 @@ pub enum BindingViolation {
     NotYetValid,
     Expired,
     Revoked,
+}
+
+/// Estado de validade de um registro considerando revogações diretas e
+/// invalidação transitiva ao longo dos ancestrais em `causal_parents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitiveRevocationStatus {
+    /// Nenhum registro na cadeia causal até a raiz possui revogação efetiva em `at`.
+    Valid,
+    /// O próprio registro alvo foi revogado diretamente em `revoked_at <= at`.
+    DirectlyRevoked {
+        revoked_at: i64,
+        revocation_digest: Digest32,
+    },
+    /// Um ancestral causal em profundidade `depth >= 1` foi revogado em `revoked_at <= at`.
+    TransitivelyRevoked {
+        revoked_ancestor: Digest32,
+        depth: usize,
+        revoked_at: i64,
+        revocation_digest: Digest32,
+    },
+}
+
+impl TransitiveRevocationStatus {
+    /// Retorna `true` somente quando nenhuma revogação direta ou transitiva foi encontrada.
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    /// Retorna `true` quando o registro alvo foi invalidado direta ou transitivamente.
+    pub fn is_revoked(self) -> bool {
+        !self.is_valid()
+    }
 }
 
 impl IdentityBinding {
@@ -400,16 +433,21 @@ impl BindingRevocation {
         revocation
     }
 
-    /// The binding's own Arkhe key, or any roster member active at `revoked_at`,
-    /// may revoke: revocation only ever removes authority.
-    fn effective(&self, binding: &IdentityBinding, roster: &GovernanceRoster) -> bool {
-        let authorized = self.signer == binding.arkhe_key
+    /// A própria chave Arkhe da vinculação (quando informada) ou qualquer membro do
+    /// roster ativo em `revoked_at` pode revogar: a revogação apenas remove autoridade.
+    fn effective_for_digest(
+        &self,
+        target: Digest32,
+        binding_arkhe_key: Option<&[u8; 32]>,
+        roster: &GovernanceRoster,
+    ) -> bool {
+        let authorized = binding_arkhe_key.is_some_and(|k| &self.signer == k)
             || roster
                 .entry_for(&self.signer)
                 .is_some_and(|e| e.covers(self.revoked_at));
         self.revoked_at >= 0
             && self.reason.len() <= MAX_TEXT
-            && self.binding_digest == binding.digest()
+            && self.binding_digest == target
             && authorized
             && VerifyingKey::from_bytes(&self.signer).is_ok_and(|k| {
                 k.verify(
@@ -419,6 +457,84 @@ impl BindingRevocation {
                 .is_ok()
             })
     }
+}
+
+fn earliest_effective_revocation<'a>(
+    target: Digest32,
+    binding_arkhe_key: Option<&[u8; 32]>,
+    revocations: &'a [BindingRevocation],
+    roster: &GovernanceRoster,
+    at: i64,
+) -> Option<&'a BindingRevocation> {
+    revocations
+        .iter()
+        .filter(|r| r.revoked_at <= at && r.effective_for_digest(target, binding_arkhe_key, roster))
+        .min_by_key(|r| (r.revoked_at, r.core_digest()))
+}
+
+/// Resolve a validade de `target` no instante declarado `at` consultando revogações
+/// diretas e propagação transitiva sobre `causal_parents` em `envelopes`, preservando
+/// integralmente o histórico append-only.
+pub fn resolve_transitive_validity(
+    target: Digest32,
+    envelopes: &[EvidenceEnvelope],
+    revocations: &[BindingRevocation],
+    roster: &GovernanceRoster,
+    at: i64,
+) -> TransitiveRevocationStatus {
+    resolve_transitive_validity_with_key(target, None, envelopes, revocations, roster, at)
+}
+
+fn resolve_transitive_validity_with_key(
+    target: Digest32,
+    target_arkhe_key: Option<&[u8; 32]>,
+    envelopes: &[EvidenceEnvelope],
+    revocations: &[BindingRevocation],
+    roster: &GovernanceRoster,
+    at: i64,
+) -> TransitiveRevocationStatus {
+    let mut index: BTreeMap<Digest32, &EvidenceEnvelope> = BTreeMap::new();
+    for envelope in envelopes {
+        index.entry(envelope.record_hash).or_insert(envelope);
+    }
+
+    let mut visited: BTreeSet<Digest32> = BTreeSet::new();
+    let mut queue: VecDeque<(Digest32, usize)> = VecDeque::new();
+    visited.insert(target);
+    queue.push_back((target, 0));
+
+    while let Some((current, depth)) = queue.pop_front() {
+        let arkhe_key = if depth == 0 { target_arkhe_key } else { None };
+        if let Some(rev) =
+            earliest_effective_revocation(current, arkhe_key, revocations, roster, at)
+        {
+            return if depth == 0 {
+                TransitiveRevocationStatus::DirectlyRevoked {
+                    revoked_at: rev.revoked_at,
+                    revocation_digest: rev.core_digest(),
+                }
+            } else {
+                TransitiveRevocationStatus::TransitivelyRevoked {
+                    revoked_ancestor: current,
+                    depth,
+                    revoked_at: rev.revoked_at,
+                    revocation_digest: rev.core_digest(),
+                }
+            };
+        }
+
+        if let Some(envelope) = index.get(&current) {
+            let mut parents = envelope.causal_parents.clone();
+            parents.sort();
+            for parent in parents {
+                if visited.insert(parent) {
+                    queue.push_back((parent, depth + 1));
+                }
+            }
+        }
+    }
+
+    TransitiveRevocationStatus::Valid
 }
 
 /// Sign the Arkhe side. The external side is produced by the external key holder.
@@ -474,9 +590,15 @@ pub fn binding_in_force(
         return Err(BindingViolation::ArkheKeyOutsideWindow);
     }
     b.covers(at)?;
-    if revocations
-        .iter()
-        .any(|r| r.revoked_at <= at && r.effective(b, roster))
+    if resolve_transitive_validity_with_key(
+        b.digest(),
+        Some(&b.arkhe_key),
+        &[],
+        revocations,
+        roster,
+        at,
+    )
+    .is_revoked()
     {
         return Err(BindingViolation::Revoked);
     }

@@ -57,15 +57,27 @@
       </div>
       <canvas id="mmr-canvas" role="img" aria-label="Visualização da árvore MMR de evidências"></canvas>
     </div>
-    <div class="card">
+    <div class="card" data-testid="ood-recovery-panel">
       <h3><span aria-hidden="true">📜</span> Cadeia de Evidências</h3>
       <div class="evidence-row">
         <span class="evidence-label">Registros</span>
         <span class="evidence-value" id="evidenceCount">—</span>
       </div>
       <div class="evidence-row">
-        <span class="evidence-label">Verificados</span>
-        <span class="evidence-value" id="evidenceVerified">—</span>
+        <span class="evidence-label">Taxa de sucesso nominal</span>
+        <span class="evidence-value" id="nominalSuccessRate" data-testid="nominal-success-rate">—</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">Recuperação autônoma OOD</span>
+        <span class="evidence-value text-warning" id="oodRecoveryRate" data-testid="ood-recovery-rate">SEM_EVIDENCIA_OOD</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">Episódios OOD recuperados</span>
+        <span class="evidence-value text-dim" id="oodRecoveryEpisodes" data-testid="ood-recovery-episodes">0/0</span>
+      </div>
+      <div class="evidence-row">
+        <span class="evidence-label">Estado OOD</span>
+        <span class="evidence-value text-warning" id="oodRecoveryStatus" data-testid="ood-recovery-status" data-ood-status="SEM_EVIDENCIA_OOD">Sem evidência OOD</span>
       </div>
       <div class="evidence-row">
         <span class="evidence-label">Pendentes</span>
