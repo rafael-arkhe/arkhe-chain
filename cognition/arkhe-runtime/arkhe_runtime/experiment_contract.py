@@ -1655,7 +1655,12 @@ def validate_pretraining_data_contract(
 
 @dataclass(frozen=True)
 class ShardVerificationReport:
-    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1)."""
+    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1).
+
+    Consolida a métrica por item/documento (`eval_contamination_rate_pct` e
+    `suite_contamination_rates_pct`), integridade SHA-256, deduplicação MinHash/LSH
+    e estado de pinagem formal (`pin_id`, `pin_path`, `passed`, `reasons`).
+    """
 
     verified_shards: tuple[str, ...]
     duplicate_pairs_detected: int
@@ -1777,8 +1782,11 @@ def verify_pretraining_shards_on_disk(
         Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
     ) = None,
     chunk_size_bytes: int = 65_536,
+    pin_path: str | os.PathLike[str] | None = None,
+    manifest: ExperimentManifest | None = None,
+    fail_closed: bool = True,
 ) -> ShardVerificationReport:
-    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH e contaminação F2/F6)."""
+    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH, contaminação F2/F6 e pinagem)."""
     from arkhe_runtime.pretraining_shard_verifier import verify_pretraining_shards_on_disk_impl
 
     return verify_pretraining_shards_on_disk_impl(
@@ -1786,6 +1794,9 @@ def verify_pretraining_shards_on_disk(
         shard_paths,
         benchmark_suite_paths=benchmark_suite_paths,
         chunk_size_bytes=chunk_size_bytes,
+        pin_path=pin_path,
+        manifest=manifest,
+        fail_closed=fail_closed,
     )
 
 

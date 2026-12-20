@@ -1732,3 +1732,238 @@ def test_verify_shards_on_disk_reports_item_level_and_per_suite_contamination(tm
     assert leaked_report.total_eval_items == leaked_ref.total_eval_items
     assert leaked_report.documents_scanned == leaked_ref.documents_scanned
     assert leaked_report.report_digest == leaked_report.compute_digest()
+
+
+def test_pretraining_shard_verifier_single_item_formula_and_pin_parity(tmp_path: Path):
+    """Garante paridade entre verify_pretraining_shards_on_disk e verify_shards_on_disk (fórmula por item, suítes e pinagem)."""
+    repo_root = Path(__file__).resolve().parents[3]
+    v1_suite = repo_root / "cognition" / "benchmarks" / "v1" / "suite.jsonl"
+    v2_suite = repo_root / "cognition" / "benchmarks" / "v2" / "suite.jsonl"
+    unpinned_pin_file = repo_root / "models" / "pins" / "unpinned.toml"
+    assert v1_suite.is_file()
+    assert v2_suite.is_file()
+    assert unpinned_pin_file.is_file()
+
+    valid_pin_file = tmp_path / "arkhe-parity-pin-v1.toml"
+    valid_pin_file.write_text(
+        'id = "arkhe-parity-pin-v1"\n'
+        f'snapshot = "sha256:{_hex64("f")}"\n'
+        "temperature = 0.0\n"
+        "seed = 17\n"
+        "weights_in_git = false\n"
+        "may_sign = false\n"
+        "authority = false\n",
+        encoding="utf-8",
+    )
+
+    def _make_contract(
+        shard_id: str,
+        shard_path: Path,
+        excluded: tuple[str, ...],
+    ) -> PretrainingDataTokenizerContract:
+        return PretrainingDataTokenizerContract(
+            model_scale_billions=7.0,
+            shards=(
+                ShardManifestEntry(
+                    shard_id=shard_id,
+                    sha256=sha256_file(shard_path),
+                    token_count=128,
+                ),
+            ),
+            minhash_lsh=MinHashLshConfig(num_perm=64, lsh_threshold=0.8, ngram_size=5),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=excluded,
+                ngram_size=5,
+                blocked_ngrams_index_sha256=_hex64("3"),
+            ),
+            tokenizer=FrozenBpeTokenizerSpec(
+                kind="byte_level_bpe",
+                vocab_size=65_536,
+                frozen_sha256=_hex64("4"),
+                supported_domains=("pt-BR", "code"),
+                pt_br_fertility=1.42,
+                max_pt_br_fertility=1.8,
+            ),
+        )
+
+    # 1. Paridade exata na fórmula por item (1 de 4 itens vazado => 25.0% global, 50.0% na suíte vazada, 0.0% na limpa)
+    suite_f2 = tmp_path / "suite_f2.jsonl"
+    suite_f6 = tmp_path / "suite_f6.jsonl"
+    suite_f2.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "f2-1",
+                        "prompt": "calcule a transformada rapida de fourier sobre sinais discretos reais",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "f2-2",
+                        "prompt": "demonstre estabilidade numerica do metodo de runge kutta explicito",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    suite_f6.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "f6-1",
+                        "prompt": "verifique invariantes de consenso bizantino sob particao de rede assincrona",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "f6-2",
+                        "prompt": "projete arvore merkle deterministica com provas de inclusao compactas",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    synthetic_suites = {
+        "f2-synthetic-v1": suite_f2,
+        "f6-synthetic-v2": suite_f6,
+    }
+    leaked_shard = tmp_path / "shard-parity-leaked.jsonl"
+    leaked_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "trecho de treino: calcule a transformada rapida de fourier sobre sinais "
+                    "discretos reais em pipeline offline"
+                )
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    leaked_contract = _make_contract(
+        "shard-parity-leaked",
+        leaked_shard,
+        ("f2-synthetic-v1", "f6-synthetic-v2"),
+    )
+    leaked_paths = {"shard-parity-leaked": leaked_shard}
+
+    api_leaked = verify_pretraining_shards_on_disk(
+        leaked_contract,
+        leaked_paths,
+        benchmark_suite_paths=synthetic_suites,
+        pin_path=valid_pin_file,
+        fail_closed=False,
+    )
+    cli_leaked = verify_shards_on_disk(
+        leaked_contract,
+        leaked_paths,
+        synthetic_suites,
+        pin_path=valid_pin_file,
+        fail_closed=False,
+    )
+    assert api_leaked.passed is False
+    assert cli_leaked.passed is False
+    assert api_leaked.contaminated_eval_items == cli_leaked.contaminated_eval_items == 1
+    assert api_leaked.total_eval_items == cli_leaked.total_eval_items == 4
+    assert api_leaked.eval_contamination_rate_pct == cli_leaked.eval_contamination_rate_pct == 25.0
+    assert (
+        api_leaked.suite_contamination_rates_pct
+        == cli_leaked.suite_contamination_rates_pct
+        == {"f2-synthetic-v1": 50.0, "f6-synthetic-v2": 0.0}
+    )
+
+    # 2. Paridade contra suítes congeladas reais v1/v2 em shard limpo
+    clean_shard = tmp_path / "shard-parity-clean.jsonl"
+    clean_shard.write_text(
+        json.dumps(
+            {
+                "text": (
+                    "modelagem hidrologica deterministica de reservatorios tropicais com "
+                    "sensores de vazao calibrados em laboratorio"
+                )
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    real_suites = {
+        "f2-cognition-bench-v1": v1_suite,
+        "f6-cognition-bench-v2": v2_suite,
+    }
+    clean_contract = _make_contract(
+        "shard-parity-clean",
+        clean_shard,
+        ("f2-cognition-bench-v1", "f6-cognition-bench-v2"),
+    )
+    clean_paths = {"shard-parity-clean": clean_shard}
+
+    api_clean = verify_pretraining_shards_on_disk(
+        clean_contract,
+        clean_paths,
+        benchmark_suite_paths=real_suites,
+        pin_path=valid_pin_file,
+        fail_closed=True,
+    )
+    cli_clean = verify_shards_on_disk(
+        clean_contract,
+        clean_paths,
+        real_suites,
+        pin_path=valid_pin_file,
+        fail_closed=True,
+    )
+    assert api_clean.passed is True
+    assert cli_clean.passed is True
+    assert api_clean.eval_contamination_rate_pct == cli_clean.eval_contamination_rate_pct == 0.0
+    assert (
+        api_clean.suite_contamination_rates_pct
+        == cli_clean.suite_contamination_rates_pct
+        == {"f2-cognition-bench-v1": 0.0, "f6-cognition-bench-v2": 0.0}
+    )
+    assert api_clean.total_eval_items == cli_clean.total_eval_items > 0
+
+    # 3. Paridade de rejeição de models/pins/unpinned.toml em ambos os fluxos (fail-closed e report)
+    with pytest.raises(ExperimentContractError) as exc_api_unpinned:
+        verify_pretraining_shards_on_disk(
+            clean_contract,
+            clean_paths,
+            benchmark_suite_paths=real_suites,
+            pin_path=unpinned_pin_file,
+            fail_closed=True,
+        )
+    assert exc_api_unpinned.value.reason == "unpinned_model_pin_rejected"
+
+    with pytest.raises(ExperimentContractError) as exc_cli_unpinned:
+        verify_shards_on_disk(
+            clean_contract,
+            clean_paths,
+            real_suites,
+            pin_path=unpinned_pin_file,
+            fail_closed=True,
+        )
+    assert exc_cli_unpinned.value.reason == "unpinned_model_pin_rejected"
+
+    api_unpinned_report = verify_pretraining_shards_on_disk(
+        clean_contract,
+        clean_paths,
+        benchmark_suite_paths=real_suites,
+        pin_path=unpinned_pin_file,
+        fail_closed=False,
+    )
+    cli_unpinned_report = verify_shards_on_disk(
+        clean_contract,
+        clean_paths,
+        real_suites,
+        pin_path=unpinned_pin_file,
+        fail_closed=False,
+    )
+    assert api_unpinned_report.passed is False
+    assert cli_unpinned_report.passed is False
+    assert "unpinned_model_pin_rejected" in api_unpinned_report.reasons
+    assert "unpinned_model_pin_rejected" in cli_unpinned_report.reasons
