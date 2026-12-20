@@ -56,6 +56,9 @@ use arkhe_kernel::{
     broker::AsyncCapabilityExecutor, host_telemetry::SignedHostTelemetryBundle,
     AuthorizationDecision, ContainmentGate,
 };
+use arkhe_lease_distributor::{
+    keccak256_bytes, OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+};
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AcalEpistemicAttestationClaim, AuthorityTokenClaim,
     CognitiveProposalClaim, CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim,
@@ -659,6 +662,10 @@ pub enum FederationError {
     ExecutionFailed(String),
     #[error("FAIL_CLOSED: offline receipt verification failed: {0}")]
     ReceiptVerificationFailed(String),
+    #[error("FAIL_CLOSED: Seam S7 authority publication failed: {reason}")]
+    SeamS7PublicationFailed { reason: String },
+    #[error("FAIL_CLOSED: Seam S7 cascade revocation failed: {reason}")]
+    SeamS7RevocationFailed { reason: String },
 }
 
 impl FederationError {
@@ -679,8 +686,46 @@ impl FederationError {
             Self::AuditSinkFailed(_) => "AUDIT_SINK_FAILED",
             Self::ExecutionFailed(_) => "EXECUTION_FAILED",
             Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
+            Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
+            Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
         }
     }
+}
+
+/// Configuração do `OperationalEnvelope` publicado no contrato `SeamS7AuthorityVerifier.sol`
+/// após o commit formal L9.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeamS7EnvelopeConfig {
+    pub chain_id: u64,
+    pub max_latency_ms: u64,
+    pub hardware_profile_hash: [u8; 32],
+    pub token_ttl_secs: u64,
+}
+
+impl Default for SeamS7EnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            chain_id: 421_614,
+            max_latency_ms: 5_000,
+            hardware_profile_hash: keccak256_bytes(b"ARKHE_SEAM_S7_DEFAULT_HARDWARE_PROFILE_V1"),
+            token_ttl_secs: 300,
+        }
+    }
+}
+
+/// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
+/// revogação em cascata sob quarentena L10 ou revogação L9.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedSeamS7Authority {
+    pub token_id: String,
+    pub proposal_hash: [u8; 32],
+    pub model_id: [u8; 32],
+    pub message_hash: [u8; 32],
+    pub signer_key: [u8; 32],
+    pub commit_certificate_digest: [u8; 32],
+    pub expires_at: u64,
+    pub envelope: OnChainOperationalEnvelope,
+    pub tx_hash: String,
 }
 
 /// Complete verified outcome of a 5-layer multi-hub federated execution.
@@ -1212,6 +1257,10 @@ pub struct FederationCoordinator {
     health_tracker: Arc<dyn HubHealthTracker>,
     hedge_delay: Duration,
     max_hedged_attempts: usize,
+    seam_s7_publisher: Option<Arc<dyn SeamS7AuthorityPublisher>>,
+    require_seam_s7_publisher: bool,
+    seam_s7_envelope_config: SeamS7EnvelopeConfig,
+    active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
 }
 
 impl FederationCoordinator {
@@ -1273,7 +1322,246 @@ impl FederationCoordinator {
             health_tracker,
             hedge_delay,
             max_hedged_attempts: DEFAULT_MAX_HEDGED_ATTEMPTS,
+            seam_s7_publisher: None,
+            require_seam_s7_publisher: false,
+            seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
+            active_seam_s7_authorities: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Acopla um publicador off-chain [`SeamS7AuthorityPublisher`] para ancorar cada
+    /// `AuthorityToken` L9 com `OperationalEnvelope` no `SeamS7AuthorityVerifier.sol` e
+    /// disparar revogação em cascata sob quarentena L10 ou revogação L9.
+    #[must_use]
+    pub fn with_seam_s7_publisher(mut self, publisher: Arc<dyn SeamS7AuthorityPublisher>) -> Self {
+        self.seam_s7_publisher = Some(publisher);
+        self
+    }
+
+    /// Exige a presença de um [`SeamS7AuthorityPublisher`] em modo estrito fail-closed.
+    #[must_use]
+    pub fn with_strict_seam_s7_publishing(mut self, strict: bool) -> Self {
+        self.require_seam_s7_publisher = strict;
+        self
+    }
+
+    /// Configura o [`SeamS7EnvelopeConfig`] aplicado aos registros `OperationalEnvelope` L9 -> S7.
+    #[must_use]
+    pub fn with_seam_s7_envelope_config(mut self, cfg: SeamS7EnvelopeConfig) -> Self {
+        self.seam_s7_envelope_config = cfg;
+        self
+    }
+
+    /// Retorna cópia dos tokens `AuthorityToken` ativos atualmente ancorados no Seam S7.
+    #[must_use]
+    pub fn active_seam_s7_authorities(&self) -> Vec<PublishedSeamS7Authority> {
+        self.active_seam_s7_authorities
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
+    /// tokens L8/S7 ativos quando uma ordem de quarentena L10 ou revogação L9 é aplicada.
+    pub async fn cascade_revoke_seam_s7_authorities(
+        &self,
+        correlation_id: &str,
+        trigger_digest: [u8; 32],
+        trigger_reason: &str,
+    ) -> Result<Vec<String>, FederationError> {
+        let active_tokens = self.active_seam_s7_authorities();
+        if active_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ref publisher) = self.seam_s7_publisher else {
+            if self.require_seam_s7_publisher {
+                let err = FederationError::SeamS7RevocationFailed {
+                    reason: format!(
+                        "strict Seam S7 mode active without publisher during cascade revocation ({trigger_reason})"
+                    ),
+                };
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_cascade_revocation",
+                        trigger_digest,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+            return Ok(Vec::new());
+        };
+
+        let mut revoked_ids = Vec::new();
+        let mut revoked_txs = Vec::new();
+        let mut errors = Vec::new();
+
+        for token in &active_tokens {
+            match publisher
+                .revoke_authority_token(
+                    token.proposal_hash,
+                    token.model_id,
+                    token.message_hash,
+                    token.signer_key,
+                )
+                .await
+            {
+                Ok(tx_hash) => {
+                    revoked_ids.push(token.token_id.clone());
+                    revoked_txs.push(tx_hash);
+                }
+                Err(pub_err) => {
+                    errors.push(format!("token={}: {pub_err}", token.token_id));
+                }
+            }
+        }
+
+        if !revoked_ids.is_empty() {
+            if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
+                guard.retain(|t| !revoked_ids.contains(&t.token_id));
+            }
+        }
+
+        if !errors.is_empty() {
+            let err = FederationError::SeamS7RevocationFailed {
+                reason: format!(
+                    "cascade revocation failed for {}/{} tokens (trigger={trigger_reason}): {}",
+                    errors.len(),
+                    active_tokens.len(),
+                    errors.join("; ")
+                ),
+            };
+            let _ = self
+                .emit_correlated_audit(
+                    correlation_id,
+                    "seam_s7_cascade_revocation",
+                    trigger_digest,
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+            return Err(err);
+        }
+
+        let detail = format!(
+            "revoked_count={};trigger={trigger_reason};txs={}",
+            revoked_txs.len(),
+            revoked_txs.join(",")
+        );
+        let _ = self
+            .emit_correlated_audit(
+                correlation_id,
+                "seam_s7_cascade_revocation",
+                trigger_digest,
+                "",
+                &detail,
+            )
+            .await;
+        Ok(revoked_txs)
+    }
+
+    /// Revoga em cascata os tokens L8/S7 vinculados a uma proposta L9 (ou todos os tokens ativos
+    /// se `proposal_hash == [0u8; 32]`), falhando fechado e registrando auditoria em erro.
+    pub async fn revoke_l9_authority(
+        &self,
+        proposal_hash: [u8; 32],
+        reason: &str,
+    ) -> Result<Vec<String>, FederationError> {
+        let correlation_id = format!("l9-revoke-{}", hex::encode(&proposal_hash[..8]));
+        if proposal_hash == [0u8; 32] {
+            return self
+                .cascade_revoke_seam_s7_authorities(&correlation_id, proposal_hash, reason)
+                .await;
+        }
+        let matching: Vec<PublishedSeamS7Authority> = self
+            .active_seam_s7_authorities()
+            .into_iter()
+            .filter(|t| t.proposal_hash == proposal_hash)
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(ref publisher) = self.seam_s7_publisher else {
+            if self.require_seam_s7_publisher {
+                let err = FederationError::SeamS7RevocationFailed {
+                    reason: format!(
+                        "strict Seam S7 mode active without publisher for L9 revocation ({reason})"
+                    ),
+                };
+                let _ = self
+                    .emit_correlated_audit(
+                        &correlation_id,
+                        "seam_s7_l9_revocation",
+                        proposal_hash,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+            return Ok(Vec::new());
+        };
+
+        let mut revoked_ids = Vec::new();
+        let mut revoked_txs = Vec::new();
+        let mut errors = Vec::new();
+        for token in &matching {
+            match publisher
+                .revoke_authority_token(
+                    token.proposal_hash,
+                    token.model_id,
+                    token.message_hash,
+                    token.signer_key,
+                )
+                .await
+            {
+                Ok(tx_hash) => {
+                    revoked_ids.push(token.token_id.clone());
+                    revoked_txs.push(tx_hash);
+                }
+                Err(pub_err) => errors.push(format!("token={}: {pub_err}", token.token_id)),
+            }
+        }
+        if !revoked_ids.is_empty() {
+            if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
+                guard.retain(|t| !revoked_ids.contains(&t.token_id));
+            }
+        }
+        if !errors.is_empty() {
+            let err = FederationError::SeamS7RevocationFailed {
+                reason: format!(
+                    "L9 revocation failed for proposal={} ({reason}): {}",
+                    hex::encode(proposal_hash),
+                    errors.join("; ")
+                ),
+            };
+            let _ = self
+                .emit_correlated_audit(
+                    &correlation_id,
+                    "seam_s7_l9_revocation",
+                    proposal_hash,
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+            return Err(err);
+        }
+        let _ = self
+            .emit_correlated_audit(
+                &correlation_id,
+                "seam_s7_l9_revocation",
+                proposal_hash,
+                "",
+                &format!(
+                    "revoked_count={};reason={reason};txs={}",
+                    revoked_txs.len(),
+                    revoked_txs.join(",")
+                ),
+            )
+            .await;
+        Ok(revoked_txs)
     }
 
     /// Injeta um [`QuarantineLedgerStore`] durável explícito para o ciclo de vida da quarentena L10.
@@ -1790,6 +2078,11 @@ impl FederationCoordinator {
                 &order.reason,
             )
             .await;
+
+        if active {
+            self.cascade_revoke_seam_s7_authorities(&order.order_id, order_digest, &order.reason)
+                .await?;
+        }
 
         let mut ack = QuarantineAck {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -2786,6 +3079,93 @@ impl FederationCoordinator {
         let authority_token_digest =
             sign_authority_token(&mut proto_authority_token, &self.config.runtime_signing_key);
 
+        // Layer 4 -> Seam S7: Publicação off-chain fail-closed do AuthorityToken com OperationalEnvelope
+        // imediatamente após o commit formal L9.
+        let seam_s7_model_id = keccak256_bytes(proposal.model_id.as_bytes());
+        let seam_s7_signer_key = self.config.runtime_signing_key.verifying_key().to_bytes();
+        let seam_s7_expires_at =
+            (now_unix.max(0) as u64).saturating_add(self.seam_s7_envelope_config.token_ttl_secs);
+        let seam_s7_envelope = OnChainOperationalEnvelope {
+            model_id: seam_s7_model_id,
+            chain_id: self.seam_s7_envelope_config.chain_id,
+            max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
+            hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
+        };
+        if let Some(ref publisher) = self.seam_s7_publisher {
+            match publisher
+                .register_authority_token_with_envelope(
+                    proposal_digest,
+                    seam_s7_model_id,
+                    intent_digest,
+                    seam_s7_signer_key,
+                    commit_cert_digest,
+                    seam_s7_expires_at,
+                    &seam_s7_envelope,
+                )
+                .await
+            {
+                Ok(tx_hash) => {
+                    if let Ok(mut guard) = self.active_seam_s7_authorities.lock() {
+                        guard.push(PublishedSeamS7Authority {
+                            token_id: token_id.clone(),
+                            proposal_hash: proposal_digest,
+                            model_id: seam_s7_model_id,
+                            message_hash: intent_digest,
+                            signer_key: seam_s7_signer_key,
+                            commit_certificate_digest: commit_cert_digest,
+                            expires_at: seam_s7_expires_at,
+                            envelope: seam_s7_envelope.clone(),
+                            tx_hash: tx_hash.clone(),
+                        });
+                    }
+                    let _ = self
+                        .emit_correlated_audit(
+                            &correlation_id,
+                            "seam_s7_publish",
+                            intent_digest,
+                            "",
+                            &format!(
+                                "published;token_id={token_id};tx_hash={tx_hash};chain_id={};max_latency_ms={}",
+                                seam_s7_envelope.chain_id, seam_s7_envelope.max_latency_ms
+                            ),
+                        )
+                        .await;
+                }
+                Err(pub_err) => {
+                    let err = FederationError::SeamS7PublicationFailed {
+                        reason: pub_err.to_string(),
+                    };
+                    self.record_block(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "seam_s7_publish",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        } else if self.require_seam_s7_publisher {
+            let err = FederationError::SeamS7PublicationFailed {
+                reason: "strict Seam S7 mode enabled but no SeamS7AuthorityPublisher configured"
+                    .into(),
+            };
+            self.record_block(
+                store,
+                &correlation_id,
+                intent_digest,
+                policy.policy_digest,
+                "seam_s7_publish",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
+
         let core_authority_token = CoreAuthorityToken {
             token_id,
             intent_digest: Digest32(intent_digest),
@@ -3498,6 +3878,11 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                 )
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
+
+            self.coordinator
+                .cascade_revoke_seam_s7_authorities(&order.order_id, order_digest, &order.reason)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
 
             // 2. Avança para Execute ao iniciar o despacho / RPCs de propagação.
             self.coordinator

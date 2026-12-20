@@ -473,6 +473,132 @@ impl SafetyPlaneEvmClient for EvmJsonRpcSafetyPlaneClient {
     }
 }
 
+/// Publicador off-chain JSON-RPC para o contrato `SeamS7AuthorityVerifier.sol`.
+pub struct EvmJsonRpcSeamS7AuthorityPublisher {
+    client: reqwest::Client,
+    rpc_url: String,
+    contract_address: String,
+    governance_from: String,
+}
+
+impl EvmJsonRpcSeamS7AuthorityPublisher {
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol`.
+    pub fn new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        governance_from: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            rpc_url: rpc_url.into(),
+            contract_address: contract_address.into(),
+            governance_from: governance_from.into(),
+        }
+    }
+
+    async fn send_tx(&self, action: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendTransaction",
+            "params": [
+                {
+                    "from": self.governance_from,
+                    "to": self.contract_address,
+                    "data": format!("0x{}", hex::encode(calldata)),
+                }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(format!("{action} RPC transport error: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DistributorError::Evm(format!(
+                "{action} HTTP {} from SeamS7AuthorityVerifier RPC",
+                resp.status()
+            )));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| {
+            DistributorError::Evm(format!("{action} invalid JSON-RPC payload: {e}"))
+        })?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!("{action} tx failed: {err}")));
+        }
+        let tx_hash = val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DistributorError::Evm(format!("{action} missing JSON-RPC tx hash result"))
+            })?;
+        Ok(tx_hash.to_string())
+    }
+}
+
+#[async_trait]
+impl SeamS7AuthorityPublisher for EvmJsonRpcSeamS7AuthorityPublisher {
+    async fn register_authority_token_with_envelope(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+        commit_certificate_digest: [u8; 32],
+        expires_at: u64,
+        envelope: &OnChainOperationalEnvelope,
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_register_authority_token_with_envelope_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+            commit_certificate_digest,
+            expires_at,
+            envelope,
+        );
+        self.send_tx("registerAuthorityTokenWithEnvelope", calldata)
+            .await
+    }
+
+    async fn enforce_seam_s7_with_envelope(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+        context: &OnChainOperationalContext,
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_enforce_seam_s7_with_envelope_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+            context,
+        );
+        self.send_tx("enforceSeamS7WithEnvelope", calldata).await
+    }
+
+    async fn revoke_authority_token(
+        &self,
+        proposal_hash: [u8; 32],
+        model_id: [u8; 32],
+        message_hash: [u8; 32],
+        signer_key: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_revoke_authority_token_calldata(
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+        );
+        self.send_tx("revokeAuthorityToken", calldata).await
+    }
+}
+
 /// Rotatable Ed25519 signer entry used by [`LeaseDistributor`].
 #[derive(Clone)]
 pub struct LeaseSignerEntry {
