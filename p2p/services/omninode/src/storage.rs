@@ -3,19 +3,34 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 /// Alias de compatibilidade para erros de armazenamento local de chunks do OmniNode.
 pub type StorageError = ChunkStorageError;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
+/// Limite padrão de leituras assíncronas simultâneas no armazenamento de chunks.
+pub const DEFAULT_MAX_CONCURRENT_READS: usize = 32;
+
+/// Limite padrão de verificações de saúde assíncronas simultâneas no armazenamento de chunks.
+pub const DEFAULT_MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
+
+/// Tempo limite padrão para leituras assíncronas de chunks.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(BUSY_TIMEOUT_MS);
+
+/// Tempo limite padrão para verificações assíncronas de saúde do armazenamento de chunks.
+pub const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(1_000);
+
 /// Erros tipados do armazenamento durável de chunks do OmniNode.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ChunkStorageError {
     #[error("armazenamento de chunks indisponível: lock envenenado")]
     LockPoisoned,
+    #[error("tempo limite excedido ao acessar armazenamento de chunks")]
+    Timeout,
     #[error("falha de persistência SQLite WAL no armazenamento de chunks: {0}")]
     Persistence(String),
 }
@@ -141,6 +156,10 @@ impl ChunkStore for SqliteChunkStore {
 #[derive(Clone)]
 pub struct ChunkStorage {
     store: Arc<dyn ChunkStore>,
+    read_semaphore: Arc<Semaphore>,
+    health_semaphore: Arc<Semaphore>,
+    read_timeout: Duration,
+    health_check_timeout: Duration,
 }
 
 impl Default for ChunkStorage {
@@ -158,22 +177,47 @@ impl ChunkStorage {
     /// Abre um armazenamento durável de chunks apoiado por SQLite WAL em `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ChunkStorageError> {
         let store = SqliteChunkStore::open(path)?;
-        Ok(Self {
-            store: Arc::new(store),
-        })
+        Ok(Self::with_store(Arc::new(store)))
     }
 
     /// Cria um armazenamento SQLite em memória com tratamento explícito de erro.
     pub fn in_memory() -> Result<Self, ChunkStorageError> {
         let store = SqliteChunkStore::in_memory()?;
-        Ok(Self {
-            store: Arc::new(store),
-        })
+        Ok(Self::with_store(Arc::new(store)))
     }
 
     /// Constrói um `ChunkStorage` sobre uma implementação customizada de [`ChunkStore`].
     pub fn with_store(store: Arc<dyn ChunkStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            read_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_READS)),
+            health_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_HEALTH_CHECKS)),
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
+        }
+    }
+
+    /// Configura o tempo limite máximo para leituras assíncronas de chunks.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// Configura o tempo limite máximo para verificações assíncronas de saúde.
+    pub fn with_health_check_timeout(mut self, timeout: Duration) -> Self {
+        self.health_check_timeout = timeout;
+        self
+    }
+
+    /// Configura o limite máximo de leituras assíncronas simultâneas.
+    pub fn with_max_concurrent_reads(mut self, max_concurrent_reads: usize) -> Self {
+        self.read_semaphore = Arc::new(Semaphore::new(max_concurrent_reads.max(1)));
+        self
+    }
+
+    /// Retorna o tempo limite configurado para verificações assíncronas de saúde.
+    pub fn health_check_timeout(&self) -> Duration {
+        self.health_check_timeout
     }
 
     pub fn put(&self, cid: CidV1, data: Vec<u8>) -> Result<(), ChunkStorageError> {
@@ -188,8 +232,40 @@ impl ChunkStorage {
         self.store.get_chunk(cid)
     }
 
+    /// Lê um chunk por CID de forma assíncrona com limite de concorrência (semáforo) e timeout.
+    pub async fn get_by_cid_str_async(
+        &self,
+        cid: String,
+    ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        let deadline = Instant::now() + self.read_timeout;
+        let _permit = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            Arc::clone(&self.read_semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ChunkStorageError::Timeout)?
+        .map_err(|_| ChunkStorageError::LockPoisoned)?;
+
+        self.store.get_chunk(&cid)
+    }
+
     /// Verifica se o armazenamento local de chunks SQLite WAL está saudável e acessível.
     pub fn is_healthy(&self) -> bool {
+        self.store.health_check().is_ok()
+    }
+
+    /// Verifica de forma assíncrona se o armazenamento local de chunks está saudável dentro do timeout.
+    pub async fn is_healthy_async(&self) -> bool {
+        let deadline = Instant::now() + self.health_check_timeout;
+        let Ok(Ok(_permit)) = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            Arc::clone(&self.health_semaphore).acquire_owned(),
+        )
+        .await
+        else {
+            return false;
+        };
+
         self.store.health_check().is_ok()
     }
 }
