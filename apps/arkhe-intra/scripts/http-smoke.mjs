@@ -63,9 +63,41 @@ try {
     for (const path of ['/', '/login', '/juridico', '/documentos', '/documentos/novo', `/documentos/${id}`, `/recibos/${id}`, `/certificados/${id}`, '/auditoria', '/assistente', '/verificar', '/offline/index.html', '/offline/app.mjs', '/offline/verify.mjs', '/verifier/arkhe_verify_wasm.js', '/verifier/arkhe_verify_wasm_bg.wasm']) {
       const response = await fetch(origin + path); assert.equal(response.status, 200, path);
       assert.equal(response.headers.get('x-frame-options'), 'DENY');
+      assert.equal(response.headers.get('x-content-type-options'), 'nosniff', path);
+      const csp = response.headers.get('content-security-policy') || '';
+      if (csp) {
+        const scriptSrc = csp.split(';').map(d => d.trim()).find(d => d.startsWith('script-src ')) || '';
+        assert.equal(scriptSrc.includes("'unsafe-inline'"), false, `${path} script-src must not allow unsafe-inline: ${scriptSrc}`);
+      }
       if (path.endsWith('.wasm')) assert.match(response.headers.get('content-type'), /application\/wasm/);
     }
-    console.log('PASS real Next HTTP: sessions -> create -> three signatures -> SQLite -> export/verify; 16 pages/assets; Rekor fail-closed; no remote writes.');
+    const [firstRoot, secondRoot] = await Promise.all([fetch(origin + '/'), fetch(origin + '/')]);
+    assert.equal(firstRoot.status, 200);
+    assert.equal(secondRoot.status, 200);
+    const csp1 = firstRoot.headers.get('content-security-policy') || '';
+    const csp2 = secondRoot.headers.get('content-security-policy') || '';
+    const nonceMatch1 = csp1.match(/script-src[^;]*'nonce-([0-9a-f]{32})'/);
+    const nonceMatch2 = csp2.match(/script-src[^;]*'nonce-([0-9a-f]{32})'/);
+    assert.ok(nonceMatch1, `First GET / must emit 32-hex CSP nonce: ${csp1}`);
+    assert.ok(nonceMatch2, `Second GET / must emit 32-hex CSP nonce: ${csp2}`);
+    assert.notEqual(nonceMatch1[1], nonceMatch2[1], 'Consecutive GET / requests must emit distinct nonces');
+    for (const [label, res, csp] of [['first', firstRoot, csp1], ['second', secondRoot, csp2]]) {
+      const scriptSrc = csp.split(';').map(d => d.trim()).find(d => d.startsWith('script-src ')) || '';
+      assert.equal(scriptSrc.includes("'unsafe-inline'"), false, `${label} GET / script-src must not contain unsafe-inline`);
+      assert.match(scriptSrc, /'strict-dynamic'/, `${label} GET / script-src must include strict-dynamic`);
+      assert.match(scriptSrc, /'wasm-unsafe-eval'/, `${label} GET / script-src must include wasm-unsafe-eval`);
+      assert.match(csp, /script-src-attr\s+'none'/, `${label} GET / must set script-src-attr 'none'`);
+      assert.match(csp, /object-src\s+'none'/, `${label} GET / must set object-src 'none'`);
+      assert.match(csp, /base-uri\s+'none'/, `${label} GET / must set base-uri 'none'`);
+      assert.match(csp, /form-action\s+'self'/, `${label} GET / must set form-action 'self'`);
+      assert.match(csp, /frame-ancestors\s+'none'/, `${label} GET / must set frame-ancestors 'none'`);
+      const cacheControl = res.headers.get('cache-control') || '';
+      assert.match(cacheControl, /\bno-store\b/i, `${label} GET / must set Cache-Control: no-store (got: ${cacheControl})`);
+      const vary = res.headers.get('vary') || '';
+      assert.match(vary, /\bCookie\b/i, `${label} GET / must include Cookie in Vary (got: ${vary})`);
+      assert.match(vary, /\bAuthorization\b/i, `${label} GET / must include Authorization in Vary (got: ${vary})`);
+    }
+    console.log('PASS real Next HTTP: sessions -> create -> three signatures -> SQLite -> export/verify; 16 pages/assets; dynamic CSP nonce; Rekor fail-closed; no remote writes.');
     stop();
   }
 } catch (error) { stop(); console.error(logs); throw error; }
