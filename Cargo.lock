@@ -1178,6 +1178,7 @@ name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
  "arkhe-health",
+ "arkhe-observability",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -1304,6 +1305,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-mmr",
+ "arkhe-observability",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-wormgraph",
@@ -1320,7 +1322,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1360,6 +1361,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -1566,6 +1568,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-chain",
  "arkhe-health",
+ "arkhe-observability",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -1588,7 +1591,6 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -2799,6 +2801,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-safety-core",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",

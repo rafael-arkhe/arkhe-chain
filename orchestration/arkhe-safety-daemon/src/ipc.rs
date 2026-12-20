@@ -1120,8 +1120,10 @@ impl SafetyPlaneEngine {
             SafetyIpcCommand::Health => "health",
         };
         let response = self.handle_command_inner(peer_uid, peer_pid, command);
+        let elapsed = start.elapsed();
         let status = arkhe_telemetry::rpc_status(response.ok);
-        arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
+        arkhe_observability::record_rpc_request("arkhe-safety-daemon", rpc_method, status, elapsed);
         arkhe_telemetry::meter("arkhe-safety-daemon")
             .u64_counter("safety.commands")
             .with_description("Total safety-plane IPC commands evaluated")
