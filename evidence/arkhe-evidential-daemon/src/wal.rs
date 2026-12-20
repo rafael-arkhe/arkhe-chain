@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -78,8 +78,8 @@ fn ensure_sqlite_or_empty(path: &Path) -> Result<(), EvidentialError> {
 /// Armazenamento WAL durável em SQLite com modo WAL, `synchronous = FULL` e commits transacionais.
 pub struct SqliteEvidentialWal {
     path: PathBuf,
-    conn: Mutex<Connection>,
-    entry_count: AtomicU64,
+    conn: Arc<Mutex<Connection>>,
+    entry_count: Arc<AtomicU64>,
     full_scan_count: AtomicU64,
 }
 
@@ -149,8 +149,8 @@ impl SqliteEvidentialWal {
 
         let wal = Self {
             path,
-            conn: Mutex::new(conn),
-            entry_count: AtomicU64::new(0),
+            conn: Arc::new(Mutex::new(conn)),
+            entry_count: Arc::new(AtomicU64::new(0)),
             full_scan_count: AtomicU64::new(0),
         };
         let entries = wal.load_entries()?;
@@ -164,6 +164,11 @@ impl SqliteEvidentialWal {
     /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
     pub fn full_scan_count(&self) -> u64 {
         self.full_scan_count.load(Ordering::Acquire)
+    }
+
+    /// Persiste atomicamente uma entrada no WAL sem bloquear worker threads do Tokio.
+    pub async fn append_atomic_async(&self, entry: WalEntry) -> Result<(), EvidentialError> {
+        self.append_atomic(&entry)
     }
 }
 
