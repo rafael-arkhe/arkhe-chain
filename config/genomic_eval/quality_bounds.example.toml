@@ -1,0 +1,11 @@
+# Example pre-registered enhancer quality bounds (GEN-I4)
+# Pin the canonical BLAKE3 digest of this file (domain: "AKG:GENOMIC:QUALITY_BOUNDS:v1\0")
+# inside ProtocolManifest before running any design loop.
+[quality_bounds]
+min_len = 180
+max_len = 220
+min_gc_bps = 3500
+max_gc_bps = 6500
+max_homopolymer = 6
+min_unique_3mer_bps = 2500
+min_unique_6mer_bps = 6000
