@@ -39,9 +39,42 @@ jobs:
             **/*.py
             python/**
             cognition/arkhe-runtime/**
+            cognition/benchmarks/**
+            models/pins/**
             integrations/arkhe-python-runtime/**
             scripts/sync_agi_params.py
             .github/workflows/python-monorepo-ci.yml
+
+  pretraining-shard-verifier:
+    name: Pretraining Shard Verifier & Formal Model Pin Gate
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Verify pretraining fixture shards against v1/v2 suites and reject unpinned model pin
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: |
+          uv run --no-project --with cryptography python \
+            cognition/arkhe-runtime/arkhe_runtime/pretraining_shard_verifier.py \
+            --ci-fixture-check \
+            --v1-suite cognition/benchmarks/v1/suite.jsonl \
+            --v2-suite cognition/benchmarks/v2/suite.jsonl \
+            --unpinned-pin models/pins/unpinned.toml
 
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
@@ -119,6 +152,15 @@ jobs:
             -k "not test_connections_move_the_critical_action_and_not_saturation and not test_step_exception_after_projector_update_rolls_back_projector_gate_lineage" \
             --import-mode=importlib \
             -v
+
+      - name: Verify pretraining fixture shards and model pin gate
+        run: |
+          uv run --frozen --no-sync python \
+            cognition/arkhe-runtime/arkhe_runtime/pretraining_shard_verifier.py \
+            --ci-fixture-check \
+            --v1-suite cognition/benchmarks/v1/suite.jsonl \
+            --v2-suite cognition/benchmarks/v2/suite.jsonl \
+            --unpinned-pin models/pins/unpinned.toml
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:

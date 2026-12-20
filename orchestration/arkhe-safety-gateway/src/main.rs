@@ -12,7 +12,7 @@ use arkhe_safety_gateway::{
         CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, GatewayQuarantineRelayService,
         HeartbeatRelayer, QuarantineMeshConfig, QuarantineMeshEnvArgs, RelayerConfig,
         SafetyPlaneEvmClient, UnconfiguredSafetyPlaneClient, UnconfiguredXClockObserver,
-        XClockObserver,
+        XClockObserver, DEFAULT_MAX_CONCURRENT_PEERS,
     },
 };
 use arkhe_safety_transport::load_required_signing_key;
@@ -150,6 +150,14 @@ struct Cli {
     #[arg(long, env = "ARKHE_QUARANTINE_RPC_TIMEOUT_MS", default_value_t = 5000)]
     quarantine_rpc_timeout_ms: u64,
 
+    /// Limite máximo de peers consultados concorrentemente durante broadcast de quarentena.
+    #[arg(
+        long,
+        env = "ARKHE_QUARANTINE_MAX_CONCURRENT_PEERS",
+        default_value_t = DEFAULT_MAX_CONCURRENT_PEERS
+    )]
+    quarantine_max_concurrent_peers: usize,
+
     /// Endereço opcional de escuta gRPC mTLS do gateway para receber `CoherenceReport` e encaminhar via malha.
     #[arg(long, env = "ARKHE_QUARANTINE_LISTEN")]
     quarantine_listen: Option<SocketAddr>,
@@ -267,6 +275,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             mtls_key_path: cli.quarantine_mtls_key.clone(),
             quarantine_ttl_secs: Some(cli.quarantine_ttl_secs),
             rpc_timeout_ms: Some(cli.quarantine_rpc_timeout_ms),
+            max_concurrent_peers: Some(cli.quarantine_max_concurrent_peers),
         },
         signing_key.clone(),
     )?;

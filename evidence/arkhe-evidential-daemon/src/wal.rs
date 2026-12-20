@@ -11,11 +11,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use std::sync::{mpsc, Arc};
+use tokio::sync::oneshot;
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const DEFAULT_MAX_PENDING_WAL_WRITES: usize = 16;
+const WAL_ACTOR_QUEUE_CAPACITY: usize = 64;
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de entradas
 /// recém-criadas ou renomeadas atomicamente no sistema de arquivos.
@@ -77,24 +77,21 @@ fn ensure_sqlite_or_empty(path: &Path) -> Result<(), EvidentialError> {
     Ok(())
 }
 
-/// Armazenamento WAL durável em SQLite com modo WAL, `synchronous = FULL` e commits transacionais.
-pub struct SqliteEvidentialWal {
-    path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
+/// Conexão SQLite exclusiva (sem `Mutex`) destinada à posse direta em thread/actor dedicada.
+pub(crate) struct SqliteWalConnection {
+    conn: Connection,
     entry_count: Arc<AtomicU64>,
-    full_scan_count: AtomicU64,
-    write_semaphore: Arc<Semaphore>,
+    full_scan_count: Arc<AtomicU64>,
 }
 
-impl SqliteEvidentialWal {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
-        let (wal, _entries) = Self::open_and_load(path)?;
-        Ok(wal)
-    }
-
-    /// Abre o WAL evidencial e carrega todas as entradas existentes em uma única varredura.
-    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
-        let path = path.as_ref().to_path_buf();
+impl SqliteWalConnection {
+    /// Abre o banco SQLite WAL em modo durável (`journal_mode = WAL`, `synchronous = FULL`,
+    /// `foreign_keys = ON`) e realiza uma única varredura completa das entradas existentes.
+    pub(crate) fn open_and_load(
+        path: &Path,
+        entry_count: Arc<AtomicU64>,
+        full_scan_count: Arc<AtomicU64>,
+    ) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -106,10 +103,10 @@ impl SqliteEvidentialWal {
             }
         }
 
-        ensure_sqlite_or_empty(&path)?;
+        ensure_sqlite_or_empty(path)?;
         let existed = path.exists();
 
-        let conn = Connection::open(&path).map_err(|e| {
+        let conn = Connection::open(path).map_err(|e| {
             EvidentialError::Wal(format!("falha ao abrir WAL SQLite {}: {e}", path.display()))
         })?;
 
@@ -142,7 +139,7 @@ impl SqliteEvidentialWal {
         })?;
 
         if !existed {
-            sync_parent_dir(&path).map_err(|e| {
+            sync_parent_dir(path).map_err(|e| {
                 EvidentialError::Wal(format!(
                     "falha ao sincronizar diretório pai do WAL {}: {e}",
                     path.display()
@@ -150,141 +147,19 @@ impl SqliteEvidentialWal {
             })?;
         }
 
-        let wal = Self {
-            path,
-            conn: Arc::new(Mutex::new(conn)),
-            entry_count: Arc::new(AtomicU64::new(0)),
-            full_scan_count: AtomicU64::new(0),
-            write_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_PENDING_WAL_WRITES)),
+        let mut wal = Self {
+            conn,
+            entry_count,
+            full_scan_count,
         };
         let entries = wal.load_entries()?;
         Ok((wal, entries))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
-    pub fn full_scan_count(&self) -> u64 {
-        self.full_scan_count.load(Ordering::Acquire)
-    }
-
-    /// Persiste atomicamente uma entrada no WAL sem bloquear worker threads do Tokio,
-    /// despachando a transação SQLite via `spawn_blocking` protegido por semáforo limitado (fail-closed).
-    pub async fn append_atomic_async(&self, entry: WalEntry) -> Result<(), EvidentialError> {
-        let permit = Arc::clone(&self.write_semaphore)
-            .try_acquire_owned()
-            .map_err(|_| {
-                EvidentialError::Wal(
-                    "limite de escritas pendentes no WAL excedido (fail-closed)".into(),
-                )
-            })?;
-        let conn = Arc::clone(&self.conn);
-        let entry_count = Arc::clone(&self.entry_count);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            Self::append_atomic_inner(&conn, &entry_count, &entry)
-        })
-        .await
-        .map_err(|e| {
-            EvidentialError::Wal(format!(
-                "falha na tarefa bloqueante de escrita do WAL (fail-closed): {e}"
-            ))
-        })?
-    }
-
-    fn append_atomic_inner(
-        conn_lock: &Mutex<Connection>,
-        entry_count: &AtomicU64,
-        entry: &WalEntry,
-    ) -> Result<(), EvidentialError> {
-        let seq_i64 = i64::try_from(entry.wal_sequence).map_err(|_| {
-            EvidentialError::Wal(format!(
-                "sequência WAL fora do intervalo suportado: {}",
-                entry.wal_sequence
-            ))
-        })?;
-        let record_hash = entry.envelope.record_hash.to_hex();
-        let envelope_json = serde_json::to_string(&entry.envelope).map_err(|e| {
-            EvidentialError::Wal(format!("falha ao serializar envelope para o WAL: {e}"))
-        })?;
-        let anchor_proof_json = serde_json::to_string(&entry.anchor_proof).map_err(|e| {
-            EvidentialError::Wal(format!(
-                "falha ao serializar prova de ancoragem para o WAL: {e}"
-            ))
-        })?;
-        let receipt_json = serde_json::to_string(&entry.receipt).map_err(|e| {
-            EvidentialError::Wal(format!("falha ao serializar recibo para o WAL: {e}"))
-        })?;
-
-        let mut conn = conn_lock
-            .lock()
-            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
-                EvidentialError::Wal(format!("falha ao iniciar transação SQLite WAL: {e}"))
-            })?;
-
-        let current_max_i64: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(wal_sequence), 0) FROM evidential_wal_entries",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| {
-                EvidentialError::Wal(format!("falha ao consultar sequência atual do WAL: {e}"))
-            })?;
-        let current_max = u64::try_from(current_max_i64).map_err(|_| {
-            EvidentialError::Wal(format!(
-                "sequência máxima WAL inválida no banco: {current_max_i64}"
-            ))
-        })?;
-        let expected_seq = current_max.saturating_add(1);
-        if entry.wal_sequence != expected_seq {
-            return Err(EvidentialError::Wal(format!(
-                "sequência WAL duplicada ou não contígua rejeitada em modo fail-closed: esperado {expected_seq}, recebido {}",
-                entry.wal_sequence
-            )));
-        }
-
-        tx.execute(
-            "INSERT INTO evidential_wal_entries
-                (wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                seq_i64,
-                record_hash,
-                envelope_json,
-                anchor_proof_json,
-                receipt_json
-            ],
-        )
-        .map_err(|e| {
-            EvidentialError::Wal(format!(
-                "falha ao inserir entrada na sequência WAL {}: {e}",
-                entry.wal_sequence
-            ))
-        })?;
-
-        tx.commit().map_err(|e| {
-            EvidentialError::Wal(format!("falha ao confirmar transação SQLite WAL: {e}"))
-        })?;
-
-        entry_count.fetch_add(1, Ordering::AcqRel);
-        Ok(())
-    }
-}
-
-impl EvidentialWalStore for SqliteEvidentialWal {
-    fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+    pub(crate) fn load_entries(&mut self) -> Result<Vec<WalEntry>, EvidentialError> {
         self.full_scan_count.fetch_add(1, Ordering::AcqRel);
-        let mut stmt = conn
+        let mut stmt = self
+            .conn
             .prepare(
                 "SELECT wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json
                  FROM evidential_wal_entries
@@ -356,20 +231,85 @@ impl EvidentialWalStore for SqliteEvidentialWal {
         Ok(entries)
     }
 
-    fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError> {
-        Self::append_atomic_inner(&self.conn, &self.entry_count, entry)
-    }
+    pub(crate) fn append_atomic(&mut self, entry: &WalEntry) -> Result<(), EvidentialError> {
+        let seq_i64 = i64::try_from(entry.wal_sequence).map_err(|_| {
+            EvidentialError::Wal(format!(
+                "sequência WAL fora do intervalo suportado: {}",
+                entry.wal_sequence
+            ))
+        })?;
+        let record_hash = entry.envelope.record_hash.to_hex();
+        let envelope_json = serde_json::to_string(&entry.envelope).map_err(|e| {
+            EvidentialError::Wal(format!("falha ao serializar envelope para o WAL: {e}"))
+        })?;
+        let anchor_proof_json = serde_json::to_string(&entry.anchor_proof).map_err(|e| {
+            EvidentialError::Wal(format!(
+                "falha ao serializar prova de ancoragem para o WAL: {e}"
+            ))
+        })?;
+        let receipt_json = serde_json::to_string(&entry.receipt).map_err(|e| {
+            EvidentialError::Wal(format!("falha ao serializar recibo para o WAL: {e}"))
+        })?;
 
-    fn len(&self) -> Result<u64, EvidentialError> {
-        Ok(self.entry_count.load(Ordering::Acquire))
-    }
-
-    fn wal_tip(&self) -> Result<WalTip, EvidentialError> {
-        let conn = self
+        let tx = self
             .conn
-            .lock()
-            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
-        let row: Option<(i64, String, String)> = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao iniciar transação SQLite WAL: {e}"))
+            })?;
+
+        let current_max_i64: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(wal_sequence), 0) FROM evidential_wal_entries",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar sequência atual do WAL: {e}"))
+            })?;
+        let current_max = u64::try_from(current_max_i64).map_err(|_| {
+            EvidentialError::Wal(format!(
+                "sequência máxima WAL inválida no banco: {current_max_i64}"
+            ))
+        })?;
+        let expected_seq = current_max.saturating_add(1);
+        if entry.wal_sequence != expected_seq {
+            return Err(EvidentialError::Wal(format!(
+                "sequência WAL duplicada ou não contígua rejeitada em modo fail-closed: esperado {expected_seq}, recebido {}",
+                entry.wal_sequence
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO evidential_wal_entries
+                (wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                seq_i64,
+                record_hash,
+                envelope_json,
+                anchor_proof_json,
+                receipt_json
+            ],
+        )
+        .map_err(|e| {
+            EvidentialError::Wal(format!(
+                "falha ao inserir entrada na sequência WAL {}: {e}",
+                entry.wal_sequence
+            ))
+        })?;
+
+        tx.commit().map_err(|e| {
+            EvidentialError::Wal(format!("falha ao confirmar transação SQLite WAL: {e}"))
+        })?;
+
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub(crate) fn wal_tip(&mut self) -> Result<WalTip, EvidentialError> {
+        let row: Option<(i64, String, String)> = self
+            .conn
             .query_row(
                 "SELECT wal_sequence, record_hash, receipt_json
                  FROM evidential_wal_entries
@@ -407,5 +347,193 @@ impl EvidentialWalStore for SqliteEvidentialWal {
             record_hash,
             mmr_root,
         })
+    }
+}
+
+enum WalActorRequest {
+    LoadEntries(mpsc::SyncSender<Result<Vec<WalEntry>, EvidentialError>>),
+    AppendAtomic {
+        entry: Box<WalEntry>,
+        reply: mpsc::SyncSender<Result<(), EvidentialError>>,
+    },
+    AppendAtomicAsync {
+        entry: Box<WalEntry>,
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
+    },
+    WalTip(mpsc::SyncSender<Result<WalTip, EvidentialError>>),
+}
+
+/// Armazenamento WAL durável em SQLite com modo WAL, `synchronous = FULL` e commits transacionais
+/// executados em uma thread dedicada proprietária da conexão SQLite (sem `std::sync::Mutex`).
+pub struct SqliteEvidentialWal {
+    path: PathBuf,
+    tx: mpsc::SyncSender<WalActorRequest>,
+    entry_count: Arc<AtomicU64>,
+    full_scan_count: Arc<AtomicU64>,
+}
+
+impl SqliteEvidentialWal {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
+        let (wal, _entries) = Self::open_and_load(path)?;
+        Ok(wal)
+    }
+
+    /// Abre o WAL evidencial em uma thread dedicada e carrega todas as entradas existentes em uma única varredura.
+    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
+        let path = path.as_ref().to_path_buf();
+        let entry_count = Arc::new(AtomicU64::new(0));
+        let full_scan_count = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<WalActorRequest>(WAL_ACTOR_QUEUE_CAPACITY);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<Vec<WalEntry>, EvidentialError>>(1);
+
+        let actor_path = path.clone();
+        let actor_entry_count = Arc::clone(&entry_count);
+        let actor_full_scan_count = Arc::clone(&full_scan_count);
+        std::thread::Builder::new()
+            .name("arkhe-evidential-wal".into())
+            .spawn(move || {
+                let (mut conn, entries) = match SqliteWalConnection::open_and_load(
+                    &actor_path,
+                    actor_entry_count,
+                    actor_full_scan_count,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if init_tx.send(Ok(entries)).is_err() {
+                    return;
+                }
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        WalActorRequest::LoadEntries(reply) => {
+                            let _ = reply.send(conn.load_entries());
+                        }
+                        WalActorRequest::AppendAtomic { entry, reply } => {
+                            let _ = reply.send(conn.append_atomic(&entry));
+                        }
+                        WalActorRequest::AppendAtomicAsync { entry, reply } => {
+                            let _ = reply.send(conn.append_atomic(&entry));
+                        }
+                        WalActorRequest::WalTip(reply) => {
+                            let _ = reply.send(conn.wal_tip());
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                EvidentialError::Wal(format!(
+                    "falha ao iniciar thread dedicada do WAL SQLite: {e}"
+                ))
+            })?;
+
+        let entries = init_rx.recv().map_err(|_| {
+            EvidentialError::Wal(
+                "thread dedicada do WAL SQLite encerrou antes da inicialização".into(),
+            )
+        })??;
+
+        Ok((
+            Self {
+                path,
+                tx,
+                entry_count,
+                full_scan_count,
+            },
+            entries,
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
+    }
+
+    /// Persiste atomicamente uma entrada no WAL sem bloquear worker threads do Tokio,
+    /// despachando a transação SQLite para a thread dedicada do WAL via fila limitada (fail-closed).
+    pub async fn append_atomic_async(&self, entry: WalEntry) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(WalActorRequest::AppendAtomicAsync {
+                entry: Box::new(entry),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: WAL_ACTOR_QUEUE_CAPACITY,
+                },
+                mpsc::TrySendError::Disconnected(_) => {
+                    EvidentialError::Wal("actor dedicado do WAL encerrado".into())
+                }
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::Wal("actor dedicado do WAL encerrou antes de responder".into())
+        })?
+    }
+}
+
+impl EvidentialWalStore for SqliteEvidentialWal {
+    fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(WalActorRequest::LoadEntries(reply_tx))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: WAL_ACTOR_QUEUE_CAPACITY,
+                },
+                mpsc::TrySendError::Disconnected(_) => {
+                    EvidentialError::Wal("actor dedicado do WAL encerrado".into())
+                }
+            })?;
+        reply_rx.recv().map_err(|_| {
+            EvidentialError::Wal("actor dedicado do WAL encerrou antes de responder".into())
+        })?
+    }
+
+    fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(WalActorRequest::AppendAtomic {
+                entry: Box::new(entry.clone()),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: WAL_ACTOR_QUEUE_CAPACITY,
+                },
+                mpsc::TrySendError::Disconnected(_) => {
+                    EvidentialError::Wal("actor dedicado do WAL encerrado".into())
+                }
+            })?;
+        reply_rx.recv().map_err(|_| {
+            EvidentialError::Wal("actor dedicado do WAL encerrou antes de responder".into())
+        })?
+    }
+
+    fn len(&self) -> Result<u64, EvidentialError> {
+        Ok(self.entry_count.load(Ordering::Acquire))
+    }
+
+    fn wal_tip(&self) -> Result<WalTip, EvidentialError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(WalActorRequest::WalTip(reply_tx))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: WAL_ACTOR_QUEUE_CAPACITY,
+                },
+                mpsc::TrySendError::Disconnected(_) => {
+                    EvidentialError::Wal("actor dedicado do WAL encerrado".into())
+                }
+            })?;
+        reply_rx.recv().map_err(|_| {
+            EvidentialError::Wal("actor dedicado do WAL encerrou antes de responder".into())
+        })?
     }
 }

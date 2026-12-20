@@ -12,11 +12,11 @@ use async_trait::async_trait;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, oneshot};
 
 /// Limite padrão de escritas bloqueantes pendentes no ledger de ancoragem.
 pub const DEFAULT_MAX_PENDING_ANCHOR_WRITES: usize = 16;
+const DEFAULT_ANCHOR_QUEUE_CAPACITY: usize = 64;
 
 /// Verifica fail-closed uma `AnchorProof` contra `AnchorCommitment` e a chave pública `ML-DSA-65`
 /// fixada da autoridade de ancoragem.
@@ -82,40 +82,17 @@ pub fn verify_anchor_proof(
     Ok(())
 }
 
-/// Âncora local durável separada do WAL, assinando cada compromisso com chave `ML-DSA-65`
-/// da autoridade de ancoragem e persistindo com `fsync` antes de liberar o commit no WAL.
-pub struct FileLedgerEvidenceAnchor {
+/// Núcleo síncrono da âncora em arquivo, de posse exclusiva da thread dedicada do actor (sem `Mutex`).
+struct FileLedgerAnchorCore {
     anchor_id: String,
     ledger_path: PathBuf,
     authority_signer: MlDsa65DaemonSigner,
-    write_lock: Arc<Mutex<()>>,
-    write_semaphore: Arc<Semaphore>,
+    file: Option<File>,
 }
 
-impl FileLedgerEvidenceAnchor {
-    pub fn new(
-        anchor_id: impl Into<String>,
-        ledger_path: impl AsRef<Path>,
-        authority_signer: MlDsa65DaemonSigner,
-    ) -> Self {
-        Self {
-            anchor_id: anchor_id.into(),
-            ledger_path: ledger_path.as_ref().to_path_buf(),
-            authority_signer,
-            write_lock: Arc::new(Mutex::new(())),
-            write_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_PENDING_ANCHOR_WRITES)),
-        }
-    }
-
-    pub fn authority_public_key_hex(&self) -> String {
-        self.authority_signer.public_key_hex()
-    }
-}
-
-#[async_trait]
-impl EvidenceAnchor for FileLedgerEvidenceAnchor {
-    async fn anchor_commitment(
-        &self,
+impl FileLedgerAnchorCore {
+    fn anchor_commitment_blocking(
+        &mut self,
         commitment: &AnchorCommitment,
     ) -> Result<AnchorProof, EvidentialError> {
         let proof_digest = AnchorProof::expected_proof_digest(commitment, &self.anchor_id);
@@ -139,23 +116,9 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
         })?;
         encoded.push(b'\n');
 
-        let permit = Arc::clone(&self.write_semaphore)
-            .try_acquire_owned()
-            .map_err(|_| {
-                EvidentialError::AnchorFailed(
-                    "limite de escritas pendentes da âncora excedido (fail-closed)".into(),
-                )
-            })?;
-        let write_lock = Arc::clone(&self.write_lock);
-        let ledger_path = self.ledger_path.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _guard = write_lock
-                .lock()
-                .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
-
-            if let Some(parent) = ledger_path.parent() {
+        let mut created_now = false;
+        if self.file.is_none() {
+            if let Some(parent) = self.ledger_path.parent() {
                 if !parent.as_os_str().is_empty() && !parent.exists() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         EvidentialError::AnchorFailed(format!(
@@ -166,52 +129,54 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
                 }
             }
 
-            let existed = ledger_path.exists();
-            let mut file = OpenOptions::new()
+            let existed = self.ledger_path.exists();
+            let opened = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&ledger_path)
+                .open(&self.ledger_path)
                 .map_err(|e| {
                     EvidentialError::AnchorFailed(format!(
                         "falha ao abrir ledger de ancoragem {}: {e}",
-                        ledger_path.display()
+                        self.ledger_path.display()
                     ))
                 })?;
-            file.write_all(&encoded)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| {
-                    EvidentialError::AnchorFailed(format!(
-                        "falha ao persistir âncora em {}: {e}",
-                        ledger_path.display()
-                    ))
-                })?;
-            if !existed {
-                sync_parent_dir(&ledger_path).map_err(|e| {
-                    EvidentialError::AnchorFailed(format!(
-                        "falha ao sincronizar diretório pai do ledger de ancoragem {}: {e}",
-                        ledger_path.display()
-                    ))
-                })?;
-            }
-            Ok::<(), EvidentialError>(())
-        })
-        .await
-        .map_err(|e| {
-            EvidentialError::AnchorFailed(format!(
-                "falha na tarefa bloqueante de ancoragem (fail-closed): {e}"
-            ))
-        })??;
+            self.file = Some(opened);
+            created_now = !existed;
+        }
+
+        let write_res = {
+            let file = self
+                .file
+                .as_mut()
+                .expect("arquivo de âncora inicializado acima");
+            file.write_all(&encoded).and_then(|_| file.sync_all())
+        };
+        if let Err(e) = write_res {
+            self.file = None;
+            return Err(EvidentialError::AnchorFailed(format!(
+                "falha ao persistir âncora em {}: {e}",
+                self.ledger_path.display()
+            )));
+        }
+
+        if created_now {
+            sync_parent_dir(&self.ledger_path).map_err(|e| {
+                EvidentialError::AnchorFailed(format!(
+                    "falha ao sincronizar diretório pai do ledger de ancoragem {}: {e}",
+                    self.ledger_path.display()
+                ))
+            })?;
+        }
 
         Ok(proof)
     }
 
-    async fn reconcile_with_wal_tip(
-        &self,
+    fn reconcile_with_wal_tip_blocking(
+        &mut self,
         tip: &WalTip,
     ) -> Result<AnchorReconciliationReport, EvidentialError> {
-        let _guard = self.write_lock.lock().map_err(|_| {
-            EvidentialError::AnchorReconciliationFailed("lock da âncora envenenado".into())
-        })?;
+        // Fecha qualquer descritor aberto antes de ler/substituir atomicamente o arquivo de âncora.
+        self.file = None;
 
         if !self.ledger_path.exists() || self.ledger_path.is_dir() {
             return Ok(AnchorReconciliationReport::default());
@@ -341,5 +306,129 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
             retained_anchors: retained.len() as u64,
             reconciled_orphans,
         })
+    }
+}
+
+enum AnchorActorCommand {
+    Anchor {
+        commitment: AnchorCommitment,
+        reply: oneshot::Sender<Result<AnchorProof, EvidentialError>>,
+    },
+    Reconcile {
+        tip: WalTip,
+        reply: oneshot::Sender<Result<AnchorReconciliationReport, EvidentialError>>,
+    },
+}
+
+/// Âncora local durável separada do WAL, assinando cada compromisso com chave `ML-DSA-65`
+/// da autoridade de ancoragem e persistindo com `fsync` em thread dedicada (sem `std::sync::Mutex`)
+/// antes de liberar o commit no WAL.
+pub struct FileLedgerEvidenceAnchor {
+    authority_public_key_hex: String,
+    tx: mpsc::Sender<AnchorActorCommand>,
+    queue_capacity: usize,
+}
+
+impl FileLedgerEvidenceAnchor {
+    pub fn new(
+        anchor_id: impl Into<String>,
+        ledger_path: impl AsRef<Path>,
+        authority_signer: MlDsa65DaemonSigner,
+    ) -> Self {
+        let authority_public_key_hex = authority_signer.public_key_hex();
+        let queue_capacity = DEFAULT_ANCHOR_QUEUE_CAPACITY;
+        let (tx, mut rx) = mpsc::channel::<AnchorActorCommand>(queue_capacity);
+        let mut core = FileLedgerAnchorCore {
+            anchor_id: anchor_id.into(),
+            ledger_path: ledger_path.as_ref().to_path_buf(),
+            authority_signer,
+            file: None,
+        };
+
+        let spawn_res = std::thread::Builder::new()
+            .name("arkhe-evidential-anchor".into())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        AnchorActorCommand::Anchor { commitment, reply } => {
+                            let _ = reply.send(core.anchor_commitment_blocking(&commitment));
+                        }
+                        AnchorActorCommand::Reconcile { tip, reply } => {
+                            let _ = reply.send(core.reconcile_with_wal_tip_blocking(&tip));
+                        }
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            tracing::error!(
+                error = %err,
+                "falha ao iniciar thread dedicada da âncora; requisições falharão fechado"
+            );
+        }
+
+        Self {
+            authority_public_key_hex,
+            tx,
+            queue_capacity,
+        }
+    }
+
+    pub fn authority_public_key_hex(&self) -> String {
+        self.authority_public_key_hex.clone()
+    }
+}
+
+#[async_trait]
+impl EvidenceAnchor for FileLedgerEvidenceAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(AnchorActorCommand::Anchor {
+                commitment: commitment.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: self.queue_capacity,
+                },
+                mpsc::error::TrySendError::Closed(_) => EvidentialError::AnchorFailed(
+                    "actor dedicado de ancoragem indisponível (fail-closed)".into(),
+                ),
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::AnchorFailed(
+                "actor dedicado de ancoragem encerrou antes de responder".into(),
+            )
+        })?
+    }
+
+    async fn reconcile_with_wal_tip(
+        &self,
+        tip: &WalTip,
+    ) -> Result<AnchorReconciliationReport, EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(AnchorActorCommand::Reconcile {
+                tip: tip.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: self.queue_capacity,
+                },
+                mpsc::error::TrySendError::Closed(_) => {
+                    EvidentialError::AnchorReconciliationFailed(
+                        "actor dedicado de ancoragem indisponível (fail-closed)".into(),
+                    )
+                }
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::AnchorReconciliationFailed(
+                "actor dedicado de ancoragem encerrou antes de reconciliar".into(),
+            )
+        })?
     }
 }

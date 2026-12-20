@@ -139,6 +139,13 @@ def _write_synthetic_checkpoint(
             "script_version": "RSI-v3.3",
             "git_commit": git_commit,
             "timestamp_utc": "2026-12-12T00:00:00Z",
+            "initial_model_sha256": "1" * 64,
+            "harness_sha256": "2" * 64,
+            "seeds": [42],
+            "compute_cost": {
+                "estimated_flops": 1.5e7,
+                "wall_clock_seconds": 1.25,
+            },
             "versions": {
                 "python": "3.12.0",
                 "jax": "0.12.0",
@@ -565,6 +572,13 @@ def test_validator_checkpoint_norm_ceil_rounding_rejects_above_25(tmp_path, monk
             "script_version": "RSI-v3.3",
             "git_commit": "d" * 40,
             "timestamp_utc": "2026-12-13T00:00:00Z",
+            "initial_model_sha256": "3" * 64,
+            "harness_sha256": "4" * 64,
+            "seeds": [42],
+            "compute_cost": {
+                "estimated_flops": 1.2e7,
+                "wall_clock_seconds": 0.95,
+            },
             "versions": {
                 "python": "3.12.0",
                 "jax": "0.12.0",

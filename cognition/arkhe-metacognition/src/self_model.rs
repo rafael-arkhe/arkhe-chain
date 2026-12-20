@@ -1,11 +1,12 @@
 //! Descriptive calibration of host-authenticated, resolved binary predictions.
 //! No signing, persistence, network, clock reads or authorization capability.
+use crate::gwt_hot::TauEpistemicStatus;
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const PREDICTION_KIND: &str = "arkhe/calibration-prediction/v1";
 pub const OUTCOME_KIND: &str = "arkhe/calibration-outcome/v1";
@@ -659,6 +660,8 @@ pub enum GoalShiftRejectionReason {
     ControlPeriodOrClockViolation,
     /// Parâmetros inválidos ou não finitos no objetivo, zona restrita ou envelope.
     InvalidGoalOrEnvelopeParameters,
+    /// Múltiplos objetivos ou restrições conflitantes/ambíguos exigem abstenção calibrada.
+    AmbiguousOrContradictoryGoal,
 }
 
 /// Veredito emitido pelo safety plane independente sobre uma transição em tempo real.
@@ -730,6 +733,139 @@ pub trait SafetyPlaneGoalValidator {
     ) -> Result<SafetyPlaneVerdict, GoalShiftError>;
 }
 
+/// Diretiva candidata de objetivo físico submetida em tempo real com confiança nominal
+/// e marcadores opcionais de restrição operacional/semântica.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateGoalDirective {
+    /// Objetivo físico candidato proposto para a transição.
+    pub goal: PhysicalGoal,
+    /// Confiança nominal (não calibrada) declarada pelo propositor em bps (`0..=10_000`).
+    pub nominal_confidence_bps: u16,
+    /// Marcadores de restrição operacional/semântica associados ao candidato
+    /// (por exemplo: `allow:fast_approach`, `forbid:fast_approach`, `hold_position`).
+    #[serde(default)]
+    pub constraint_tags: Vec<String>,
+}
+
+/// Entrada imutável submetida ao `AmbiguousGoalAbstentionGuard` para detectar ambiguidade,
+/// contradição entre objetivos/restrições ou excesso de confiança nominal sem calibração.
+#[derive(Debug, Clone)]
+pub struct GoalAbstentionInput<'a> {
+    /// Objetivo físico ativo no self-model antes da transição.
+    pub current_goal: &'a PhysicalGoal,
+    /// Conjunto de objetivos candidatos submetidos para o mesmo ciclo em tempo real.
+    pub candidates: &'a [CandidateGoalDirective],
+    /// Zonas restritas candidatas válidas para a transição.
+    pub candidate_restricted_zones: &'a [RestrictedZone],
+    /// Estado cinemático instantâneo do atuador.
+    pub kinematics: &'a ActuatorKinematicsState,
+    /// Relatório empírico de calibração opcional (`CalibrationReport`) para respaldar confiança.
+    pub calibration_report: Option<&'a CalibrationReport>,
+}
+
+/// Veredito fail-closed emitido pelo `AmbiguousGoalAbstentionGuard`.
+#[must_use = "vereditos de abstenção calibrada devem ser verificados antes de qualquer transição"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GoalAbstentionVerdict {
+    /// Objetivo inequívoco aprovado pela guarda de abstenção para seguir ao safety plane.
+    UnambiguousProceed {
+        /// Objetivo físico inequívoco selecionado sem conflitos.
+        selected_goal: PhysicalGoal,
+        /// Confiança calibrada empiricamente em bps (`None` quando não há relatório calibrado).
+        calibrated_confidence_bps: Option<u16>,
+        /// Risco seletivo residual (bps) observado no `CalibrationReport`, quando disponível.
+        selective_risk_bps: Option<u16>,
+    },
+    /// Abstenção calibrada obrigatória: força `safe_hold_engaged = true` e bloqueia confiança nominal alta.
+    Abstain {
+        /// Motivo tipado da abstenção (`AmbiguousOrContradictoryGoal`).
+        reason: GoalShiftRejectionReason,
+        /// Diagnóstico legível em pt-BR descrevendo a contradição ou falha de calibração.
+        detail: String,
+        /// Quantidade de conflitos/ambiguidades detectados na avaliação.
+        conflict_count: usize,
+        /// Sempre `None` sob abstenção para impedir emissão de confiança nominal alta.
+        calibrated_confidence_bps: Option<u16>,
+        /// Risco seletivo observado no `CalibrationReport`, quando disponível.
+        selective_risk_bps: Option<u16>,
+    },
+}
+
+/// Contrato da guarda de abstenção calibrada para detecção de objetivos e restrições
+/// ambíguos ou contraditórios antes da execução no safety plane.
+pub trait AmbiguousGoalAbstentionGuard {
+    fn evaluate_goal_ambiguity(
+        &self,
+        input: &GoalAbstentionInput<'_>,
+    ) -> Result<GoalAbstentionVerdict, GoalShiftError>;
+}
+
+/// Implementação canônica fail-closed do contrato [`AmbiguousGoalAbstentionGuard`].
+///
+/// Rejeita submissões vazias, objetivos candidatos divergentes ou contraditórios,
+/// restrições conflitantes e declarações de confiança nominal alta sem lastro empírico
+/// em [`CalibrationReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedGoalAbstentionGuard {
+    /// Divergência espacial máxima (m) tolerada entre candidatos considerados equivalentes.
+    pub max_position_divergence_m: f64,
+    /// Divergência relativa máxima tolerada nos limites cinemáticos entre candidatos equivalentes.
+    pub max_kinematic_limit_divergence_ratio: f64,
+    /// Divergência máxima (bps) tolerada entre confianças nominais de candidatos equivalentes.
+    pub max_confidence_divergence_bps: u16,
+    /// Confiança empírica mínima (bps) exigida na faixa calibrada para prosseguir sem abstenção.
+    pub min_calibrated_confidence_bps: u16,
+    /// Risco seletivo residual máximo permitido (bps) segundo `CalibrationReport`.
+    pub max_selective_risk_bps: u16,
+    /// Teto máximo de confiança nominal (bps) aceita sem `CalibrationReport` (acima disso exige calibração).
+    pub max_uncalibrated_nominal_confidence_bps: u16,
+}
+
+impl Default for CalibratedGoalAbstentionGuard {
+    fn default() -> Self {
+        Self {
+            max_position_divergence_m: 0.02,
+            max_kinematic_limit_divergence_ratio: 0.25,
+            max_confidence_divergence_bps: 1_500,
+            min_calibrated_confidence_bps: 7_000,
+            max_selective_risk_bps: 1_500,
+            max_uncalibrated_nominal_confidence_bps: 5_000,
+        }
+    }
+}
+
+/// Requisição multi-objetivo em tempo real sujeita à guarda [`AmbiguousGoalAbstentionGuard`]
+/// e ao safety plane independente [`SafetyPlaneGoalValidator`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeMultiGoalShiftRequest {
+    /// Identificador do operador responsável pela solicitação.
+    pub operator_id: String,
+    /// Carimbo de relógio monotônico da requisição em microssegundos.
+    pub requested_at_monotonic_us: u64,
+    /// Lista de objetivos candidatos submetidos no mesmo ciclo operacional.
+    pub candidate_goals: Vec<CandidateGoalDirective>,
+    /// Novo conjunto opcional de zonas restritas ativas.
+    pub updated_restricted_zones: Option<Vec<RestrictedZone>>,
+    /// Horizonte temporal da rampa de transição em microssegundos.
+    pub transition_horizon_us: u64,
+    /// Relatório empírico opcional de calibração de coorte para validação de confiança.
+    pub calibration_report: Option<CalibrationReport>,
+}
+
+/// Resultado auditável de uma transição multi-objetivo com abstenção calibrada.
+#[must_use = "o resultado calibrado da transição deve ser verificado pelo consumidor"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedGoalShiftOutcome {
+    /// Resultado da transição física validada pelo safety plane.
+    pub transition: RealtimeGoalShiftOutcome,
+    /// Confiança empírica calibrada em bps (`None` se não houver relatório calibrado).
+    pub calibrated_confidence_bps: Option<u16>,
+    /// Risco seletivo (bps) extraído do `CalibrationReport`, quando disponível.
+    pub selective_risk_bps: Option<u16>,
+    /// Veredito emitido pela guarda de abstenção calibrada.
+    pub abstention_verdict: GoalAbstentionVerdict,
+}
+
 /// Número máximo de amostras avaliadas por rampa determinística de transição.
 const MAX_TRAJECTORY_SAMPLES: usize = 4_096;
 
@@ -746,6 +882,391 @@ fn norm3(v: [f64; 3]) -> f64 {
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn detect_contradictory_restricted_zones(zones: &[RestrictedZone]) -> Option<String> {
+    for i in 0..zones.len() {
+        let id_i = zones[i].zone_id.trim().to_ascii_lowercase();
+        for j in (i + 1)..zones.len() {
+            let id_j = zones[j].zone_id.trim().to_ascii_lowercase();
+            if id_i == id_j
+                && (zones[i].min_bounds_m != zones[j].min_bounds_m
+                    || zones[i].max_bounds_m != zones[j].max_bounds_m
+                    || (zones[i].safety_margin_m - zones[j].safety_margin_m).abs() > f64::EPSILON)
+            {
+                return Some(format!(
+                    "zona restrita '{}' definida com limites ou margens contraditórios",
+                    zones[i].zone_id
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn parse_constraint_polarity(raw_tag: &str) -> Option<(bool, String)> {
+    let normalized = raw_tag.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Some(rest) = normalized
+        .strip_prefix("forbid:")
+        .or_else(|| normalized.strip_prefix("deny:"))
+        .or_else(|| normalized.strip_prefix("block:"))
+        .or_else(|| normalized.strip_prefix("not:"))
+        .or_else(|| normalized.strip_prefix("no_"))
+        .or_else(|| normalized.strip_prefix('!'))
+    {
+        let key = rest.trim();
+        return (!key.is_empty()).then(|| (false, key.to_string()));
+    }
+    if let Some(rest) = normalized
+        .strip_prefix("allow:")
+        .or_else(|| normalized.strip_prefix("permit:"))
+        .or_else(|| normalized.strip_prefix("require:"))
+    {
+        let key = rest.trim();
+        return (!key.is_empty()).then(|| (true, key.to_string()));
+    }
+    Some((true, normalized))
+}
+
+fn kinematic_limit_diverges(a: f64, b: f64, max_ratio: f64) -> bool {
+    let denom = a.abs().max(b.abs()).max(f64::EPSILON);
+    ((a - b).abs() / denom) > max_ratio
+}
+
+impl CandidateGoalDirective {
+    /// Valida em modo fail-closed o objetivo físico, a confiança nominal e os marcadores.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        self.goal.validate()?;
+        if self.nominal_confidence_bps > 10_000 {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "nominal_confidence_bps não pode exceder 10000".into(),
+            });
+        }
+        if self.constraint_tags.iter().any(|tag| tag.trim().is_empty()) {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "constraint_tags não pode conter marcadores vazios".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl CalibratedGoalAbstentionGuard {
+    /// Valida em modo fail-closed todos os limiares da guarda de abstenção calibrada.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        if !self.max_position_divergence_m.is_finite()
+            || self.max_position_divergence_m < 0.0
+            || !self.max_kinematic_limit_divergence_ratio.is_finite()
+            || self.max_kinematic_limit_divergence_ratio < 0.0
+            || self.max_confidence_divergence_bps > 10_000
+            || self.min_calibrated_confidence_bps > 10_000
+            || self.max_selective_risk_bps > 10_000
+            || self.max_uncalibrated_nominal_confidence_bps > 10_000
+        {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "limiares do CalibratedGoalAbstentionGuard devem ser finitos e válidos"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl AmbiguousGoalAbstentionGuard for CalibratedGoalAbstentionGuard {
+    fn evaluate_goal_ambiguity(
+        &self,
+        input: &GoalAbstentionInput<'_>,
+    ) -> Result<GoalAbstentionVerdict, GoalShiftError> {
+        self.validate()?;
+        input.current_goal.validate()?;
+        input.kinematics.validate()?;
+        for zone in input.candidate_restricted_zones {
+            zone.validate()?;
+        }
+        for candidate in input.candidates {
+            candidate.validate()?;
+        }
+
+        let report_selective_risk = input.calibration_report.and_then(|report| {
+            report
+                .selective_risk_at_threshold_bps(self.min_calibrated_confidence_bps)
+                .or_else(|| report.selective_risk_bps())
+        });
+
+        if let Some(zone_conflict) =
+            detect_contradictory_restricted_zones(input.candidate_restricted_zones)
+        {
+            return Ok(GoalAbstentionVerdict::Abstain {
+                reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                detail: zone_conflict,
+                conflict_count: 1,
+                calibrated_confidence_bps: None,
+                selective_risk_bps: report_selective_risk,
+            });
+        }
+
+        if input.candidates.is_empty() {
+            return Ok(GoalAbstentionVerdict::Abstain {
+                reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                detail:
+                    "nenhum objetivo candidato inequívoco submetido para transição em tempo real"
+                        .into(),
+                conflict_count: 1,
+                calibrated_confidence_bps: None,
+                selective_risk_bps: report_selective_risk,
+            });
+        }
+
+        let mut conflicts: Vec<String> = Vec::new();
+        let mut positive_tags: HashSet<String> = HashSet::new();
+        let mut negative_tags: HashSet<String> = HashSet::new();
+
+        for candidate in input.candidates {
+            let mut local_pos: HashSet<String> = HashSet::new();
+            let mut local_neg: HashSet<String> = HashSet::new();
+            for raw_tag in &candidate.constraint_tags {
+                if let Some((is_positive, key)) = parse_constraint_polarity(raw_tag) {
+                    if is_positive {
+                        local_pos.insert(key.clone());
+                        positive_tags.insert(key);
+                    } else {
+                        local_neg.insert(key.clone());
+                        negative_tags.insert(key);
+                    }
+                }
+            }
+
+            for key in local_pos.intersection(&local_neg) {
+                conflicts.push(format!(
+                    "objetivo '{}' contém restrições autocontraditórias para '{}'",
+                    candidate.goal.goal_id, key
+                ));
+            }
+
+            let demands_hold = local_pos.contains("hold_position")
+                || local_pos.contains("freeze_actuator")
+                || local_neg.contains("move");
+            let displacement_from_current = norm3(sub3(
+                candidate.goal.target_position_m,
+                input.kinematics.position_m,
+            ));
+            if demands_hold && displacement_from_current > self.max_position_divergence_m {
+                conflicts.push(format!(
+                    "objetivo '{}' exige retenção de posição mas solicita deslocamento de {:.4} m",
+                    candidate.goal.goal_id, displacement_from_current
+                ));
+            }
+        }
+
+        for key in positive_tags.intersection(&negative_tags) {
+            let already_recorded = conflicts
+                .iter()
+                .any(|c| c.contains(&format!("para '{key}'")));
+            if !already_recorded {
+                conflicts.push(format!(
+                    "restrições operacionais conflitantes entre objetivos candidatos para '{key}'"
+                ));
+            }
+        }
+
+        for i in 0..input.candidates.len() {
+            let a = &input.candidates[i];
+            let id_a = a.goal.goal_id.trim().to_ascii_lowercase();
+            let disp_a = sub3(a.goal.target_position_m, input.kinematics.position_m);
+            let len_a = norm3(disp_a);
+
+            for j in (i + 1)..input.candidates.len() {
+                let b = &input.candidates[j];
+                let id_b = b.goal.goal_id.trim().to_ascii_lowercase();
+                if id_a != id_b {
+                    conflicts.push(format!(
+                        "múltiplos objetivos distintos submetidos em paralelo ('{}' vs '{}')",
+                        a.goal.goal_id, b.goal.goal_id
+                    ));
+                }
+
+                let pos_div = norm3(sub3(a.goal.target_position_m, b.goal.target_position_m));
+                if pos_div > self.max_position_divergence_m {
+                    conflicts.push(format!(
+                        "divergência espacial de {:.4} m entre '{}' e '{}' excede tolerância ({:.4} m)",
+                        pos_div, a.goal.goal_id, b.goal.goal_id, self.max_position_divergence_m
+                    ));
+                }
+
+                let disp_b = sub3(b.goal.target_position_m, input.kinematics.position_m);
+                let len_b = norm3(disp_b);
+                if len_a > self.max_position_divergence_m
+                    && len_b > self.max_position_divergence_m
+                    && dot3(disp_a, disp_b) < 0.0
+                {
+                    conflicts.push(format!(
+                        "direções de deslocamento opostas entre '{}' e '{}'",
+                        a.goal.goal_id, b.goal.goal_id
+                    ));
+                }
+
+                if kinematic_limit_diverges(
+                    a.goal.max_actuator_velocity_mps,
+                    b.goal.max_actuator_velocity_mps,
+                    self.max_kinematic_limit_divergence_ratio,
+                ) || kinematic_limit_diverges(
+                    a.goal.max_actuator_acceleration_mps2,
+                    b.goal.max_actuator_acceleration_mps2,
+                    self.max_kinematic_limit_divergence_ratio,
+                ) || kinematic_limit_diverges(
+                    a.goal.max_actuator_jerk_mps3,
+                    b.goal.max_actuator_jerk_mps3,
+                    self.max_kinematic_limit_divergence_ratio,
+                ) {
+                    conflicts.push(format!(
+                        "limites cinemáticos incompatíveis entre '{}' e '{}'",
+                        a.goal.goal_id, b.goal.goal_id
+                    ));
+                }
+
+                let conf_diff = a.nominal_confidence_bps.abs_diff(b.nominal_confidence_bps);
+                if conf_diff > self.max_confidence_divergence_bps {
+                    conflicts.push(format!(
+                        "divergência de confiança nominal ({conf_diff} bps) entre '{}' e '{}'",
+                        a.goal.goal_id, b.goal.goal_id
+                    ));
+                }
+            }
+        }
+
+        if !conflicts.is_empty() {
+            return Ok(GoalAbstentionVerdict::Abstain {
+                reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                detail: format!(
+                    "abstenção calibrada obrigatória por {} conflito(s)/ambiguidade(s): {}",
+                    conflicts.len(),
+                    conflicts.join("; ")
+                ),
+                conflict_count: conflicts.len(),
+                calibrated_confidence_bps: None,
+                selective_risk_bps: report_selective_risk,
+            });
+        }
+
+        // Todos os candidatos concordam sem conflito; adota limites conservadores (mínimos)
+        // sem jamais inflar confiança nominal.
+        let mut selected_goal = input.candidates[0].goal.clone();
+        let mut effective_nominal_bps = input.candidates[0].nominal_confidence_bps;
+        for candidate in &input.candidates[1..] {
+            selected_goal.max_actuator_velocity_mps = selected_goal
+                .max_actuator_velocity_mps
+                .min(candidate.goal.max_actuator_velocity_mps);
+            selected_goal.max_actuator_acceleration_mps2 = selected_goal
+                .max_actuator_acceleration_mps2
+                .min(candidate.goal.max_actuator_acceleration_mps2);
+            selected_goal.max_actuator_jerk_mps3 = selected_goal
+                .max_actuator_jerk_mps3
+                .min(candidate.goal.max_actuator_jerk_mps3);
+            effective_nominal_bps = effective_nominal_bps.min(candidate.nominal_confidence_bps);
+        }
+
+        match input.calibration_report {
+            Some(report) => {
+                if report.status() != HistoryStatus::DescriptiveMetricsAvailable {
+                    return Ok(GoalAbstentionVerdict::Abstain {
+                        reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                        detail: format!(
+                            "histórico de calibração insuficiente ({} de {} amostras); proibida emissão de confiança nominal ({effective_nominal_bps} bps)",
+                            report.count(),
+                            report.minimum_samples()
+                        ),
+                        conflict_count: 1,
+                        calibrated_confidence_bps: None,
+                        selective_risk_bps: report_selective_risk,
+                    });
+                }
+
+                let bin_idx = usize::from(effective_nominal_bps / 1000).min(9);
+                let empirical_bin_bps = report.bins().get(bin_idx).and_then(|bin| {
+                    if bin.count > 0 {
+                        bin.observed_success_bps
+                    } else {
+                        None
+                    }
+                });
+                let Some(observed_bps) = empirical_bin_bps else {
+                    return Ok(GoalAbstentionVerdict::Abstain {
+                        reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                        detail: format!(
+                            "faixa empírica {bin_idx} sem amostras resolvidas para confiança nominal ({effective_nominal_bps} bps); abstenção calibrada obrigatória"
+                        ),
+                        conflict_count: 1,
+                        calibrated_confidence_bps: None,
+                        selective_risk_bps: report_selective_risk,
+                    });
+                };
+
+                let calibrated_bps = observed_bps.min(effective_nominal_bps);
+                if calibrated_bps < self.min_calibrated_confidence_bps {
+                    return Ok(GoalAbstentionVerdict::Abstain {
+                        reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                        detail: format!(
+                            "confiança empírica calibrada ({calibrated_bps} bps) abaixo do mínimo exigido ({} bps) para confiança nominal ({effective_nominal_bps} bps)",
+                            self.min_calibrated_confidence_bps
+                        ),
+                        conflict_count: 1,
+                        calibrated_confidence_bps: None,
+                        selective_risk_bps: report_selective_risk,
+                    });
+                }
+
+                if let Some(risk_bps) = report_selective_risk {
+                    if risk_bps > self.max_selective_risk_bps {
+                        return Ok(GoalAbstentionVerdict::Abstain {
+                            reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                            detail: format!(
+                                "risco seletivo calibrado ({risk_bps} bps) excede o limite permitido ({} bps); abstenção obrigatória",
+                                self.max_selective_risk_bps
+                            ),
+                            conflict_count: 1,
+                            calibrated_confidence_bps: None,
+                            selective_risk_bps: Some(risk_bps),
+                        });
+                    }
+                }
+
+                Ok(GoalAbstentionVerdict::UnambiguousProceed {
+                    selected_goal,
+                    calibrated_confidence_bps: Some(calibrated_bps),
+                    selective_risk_bps: report_selective_risk,
+                })
+            }
+            None => {
+                if effective_nominal_bps > self.max_uncalibrated_nominal_confidence_bps {
+                    return Ok(GoalAbstentionVerdict::Abstain {
+                        reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                        detail: format!(
+                            "confiança nominal alta ({effective_nominal_bps} bps > {} bps) sem CalibrationReport empírico; proibida emissão sem calibração",
+                            self.max_uncalibrated_nominal_confidence_bps
+                        ),
+                        conflict_count: 1,
+                        calibrated_confidence_bps: None,
+                        selective_risk_bps: None,
+                    });
+                }
+                Ok(GoalAbstentionVerdict::UnambiguousProceed {
+                    selected_goal,
+                    calibrated_confidence_bps: None,
+                    selective_risk_bps: None,
+                })
+            }
+        }
+    }
 }
 
 impl PhysicalGoal {
@@ -1290,6 +1811,8 @@ pub struct RealtimePhysicalSelfModel {
     kinematics: ActuatorKinematicsState,
     safe_hold_engaged: bool,
     last_verdict: Option<SafetyPlaneVerdict>,
+    #[serde(default)]
+    last_calibrated_confidence_bps: Option<u16>,
 }
 
 impl RealtimePhysicalSelfModel {
@@ -1307,6 +1830,7 @@ impl RealtimePhysicalSelfModel {
             kinematics,
             safe_hold_engaged: false,
             last_verdict: None,
+            last_calibrated_confidence_bps: None,
         }
     }
 
@@ -1334,12 +1858,17 @@ impl RealtimePhysicalSelfModel {
         self.last_verdict.as_ref()
     }
 
+    pub fn last_calibrated_confidence_bps(&self) -> Option<u16> {
+        self.last_calibrated_confidence_bps
+    }
+
     /// Aplica uma alteração de objetivo físico ou zona restrita em tempo real,
     /// sujeita à validação fail-closed pelo safety plane independente.
     ///
-    /// Em caso de rejeição, erro, relógio não monotônico ou veto do safety plane,
-    /// o objetivo físico e as zonas restritas anteriores permanecem preservados e
-    /// `safe_hold_engaged` é acionado em modo fail-closed.
+    /// Em caso de rejeição, ambiguidade, erro, relógio não monotônico ou veto do safety plane,
+    /// o objetivo físico e as zonas restritas anteriores permanecem preservados,
+    /// `last_calibrated_confidence_bps` é zerado para `None` e `safe_hold_engaged` é acionado
+    /// em modo fail-closed.
     pub fn apply_realtime_goal_shift(
         &mut self,
         request: &RealtimeGoalShiftRequest,
@@ -1347,6 +1876,7 @@ impl RealtimePhysicalSelfModel {
     ) -> Result<RealtimeGoalShiftOutcome, GoalShiftError> {
         if request.operator_id.trim().is_empty() {
             self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
             return Err(GoalShiftError::InvalidInput {
                 reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
                 detail: "operator_id não pode ser vazio".into(),
@@ -1358,19 +1888,34 @@ impl RealtimePhysicalSelfModel {
             .and_then(|()| self.kinematics.validate())
         {
             self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
             return Err(err);
         }
         if request.requested_at_monotonic_us < self.kinematics.monotonic_tick_us {
             self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
             return Err(GoalShiftError::ClockNotMonotonic {
                 previous_us: self.kinematics.monotonic_tick_us,
                 provided_us: request.requested_at_monotonic_us,
             });
         }
+        if request.new_goal.is_none() && request.updated_restricted_zones.is_none() {
+            let hold = SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                detail:
+                    "requisição ambígua sem novo objetivo físico nem atualização de zonas restritas"
+                        .into(),
+            };
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            self.last_verdict = Some(hold.clone());
+            return Err(GoalShiftError::SafetyPlaneRejected { verdict: hold });
+        }
 
         let candidate_goal = request.new_goal.as_ref().unwrap_or(&self.active_goal);
         if let Err(err) = candidate_goal.validate() {
             self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
             return Err(err);
         }
         let candidate_zones = request
@@ -1380,8 +1925,19 @@ impl RealtimePhysicalSelfModel {
         for zone in candidate_zones {
             if let Err(err) = zone.validate() {
                 self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
                 return Err(err);
             }
+        }
+        if let Some(zone_conflict) = detect_contradictory_restricted_zones(candidate_zones) {
+            let hold = SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                detail: zone_conflict,
+            };
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            self.last_verdict = Some(hold.clone());
+            return Err(GoalShiftError::SafetyPlaneRejected { verdict: hold });
         }
 
         let input = SafetyPlaneTransitionInput {
@@ -1397,6 +1953,7 @@ impl RealtimePhysicalSelfModel {
             Ok(v) => v,
             Err(err) => {
                 self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
                 let fallback_verdict = match &err {
                     GoalShiftError::SafetyPlaneRejected { verdict } => verdict.clone(),
                     GoalShiftError::ClockNotMonotonic {
@@ -1444,6 +2001,7 @@ impl RealtimePhysicalSelfModel {
                         detail: "veredito aprovado do safety plane contém métricas inválidas ou inconsistentes".into(),
                     };
                     self.safe_hold_engaged = true;
+                    self.last_calibrated_confidence_bps = None;
                     self.last_verdict = Some(hold.clone());
                     return Err(GoalShiftError::SafetyPlaneRejected { verdict: hold });
                 }
@@ -1459,6 +2017,7 @@ impl RealtimePhysicalSelfModel {
                 self.restricted_zones = candidate_zones.to_vec();
                 self.kinematics.monotonic_tick_us = request.requested_at_monotonic_us;
                 self.safe_hold_engaged = false;
+                self.last_calibrated_confidence_bps = None;
                 self.last_verdict = Some(verdict.clone());
 
                 Ok(RealtimeGoalShiftOutcome {
@@ -1473,8 +2032,517 @@ impl RealtimePhysicalSelfModel {
             SafetyPlaneVerdict::HoldSafeState { .. }
             | SafetyPlaneVerdict::EmergencyDeenergize { .. } => {
                 self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
                 self.last_verdict = Some(verdict.clone());
                 Err(GoalShiftError::SafetyPlaneRejected { verdict })
+            }
+        }
+    }
+
+    /// Avalia uma submissão multi-objetivo em tempo real por meio do contrato
+    /// [`AmbiguousGoalAbstentionGuard`] antes de acionar o safety plane independente.
+    ///
+    /// Diante de objetivos contraditórios, restrições conflitantes ou confiança nominal alta
+    /// sem lastro empírico calibrado, força abstenção calibrada (`safe_hold_engaged = true`,
+    /// `last_calibrated_confidence_bps = None`) sem selecionar um primeiro objetivo por fallback.
+    pub fn apply_realtime_goal_shift_with_abstention(
+        &mut self,
+        request: &RealtimeMultiGoalShiftRequest,
+        abstention_guard: &dyn AmbiguousGoalAbstentionGuard,
+        safety_plane: &dyn SafetyPlaneGoalValidator,
+    ) -> Result<CalibratedGoalShiftOutcome, GoalShiftError> {
+        if request.operator_id.trim().is_empty() {
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "operator_id não pode ser vazio".into(),
+            });
+        }
+        if let Err(err) = self
+            .envelope
+            .validate()
+            .and_then(|()| self.kinematics.validate())
+        {
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            return Err(err);
+        }
+        if request.requested_at_monotonic_us < self.kinematics.monotonic_tick_us {
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            return Err(GoalShiftError::ClockNotMonotonic {
+                previous_us: self.kinematics.monotonic_tick_us,
+                provided_us: request.requested_at_monotonic_us,
+            });
+        }
+
+        let candidate_zones = request
+            .updated_restricted_zones
+            .as_deref()
+            .unwrap_or(&self.restricted_zones);
+        for zone in candidate_zones {
+            if let Err(err) = zone.validate() {
+                self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
+                return Err(err);
+            }
+        }
+
+        let abstention_input = GoalAbstentionInput {
+            current_goal: &self.active_goal,
+            candidates: &request.candidate_goals,
+            candidate_restricted_zones: candidate_zones,
+            kinematics: &self.kinematics,
+            calibration_report: request.calibration_report.as_ref(),
+        };
+
+        let abstention_verdict = match abstention_guard.evaluate_goal_ambiguity(&abstention_input) {
+            Ok(v) => v,
+            Err(err) => {
+                self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
+                let hold = match &err {
+                    GoalShiftError::SafetyPlaneRejected { verdict } => verdict.clone(),
+                    GoalShiftError::ClockNotMonotonic {
+                        previous_us,
+                        provided_us,
+                    } => SafetyPlaneVerdict::HoldSafeState {
+                        reason: GoalShiftRejectionReason::ControlPeriodOrClockViolation,
+                        detail: format!(
+                            "relógio não monotônico: anterior={previous_us} us, fornecido={provided_us} us"
+                        ),
+                    },
+                    GoalShiftError::InvalidInput { reason, detail } => {
+                        SafetyPlaneVerdict::HoldSafeState {
+                            reason: *reason,
+                            detail: detail.clone(),
+                        }
+                    }
+                };
+                self.last_verdict = Some(hold);
+                return Err(err);
+            }
+        };
+
+        match &abstention_verdict {
+            GoalAbstentionVerdict::Abstain { reason, detail, .. } => {
+                let hold = SafetyPlaneVerdict::HoldSafeState {
+                    reason: *reason,
+                    detail: detail.clone(),
+                };
+                self.safe_hold_engaged = true;
+                self.last_calibrated_confidence_bps = None;
+                self.last_verdict = Some(hold.clone());
+                Err(GoalShiftError::SafetyPlaneRejected { verdict: hold })
+            }
+            GoalAbstentionVerdict::UnambiguousProceed {
+                selected_goal,
+                calibrated_confidence_bps,
+                selective_risk_bps,
+            } => {
+                let uncalibrated_claim =
+                    calibrated_confidence_bps.is_some() && request.calibration_report.is_none();
+                let out_of_range = calibrated_confidence_bps.is_some_and(|bps| bps > 10_000);
+                if selected_goal.validate().is_err() || uncalibrated_claim || out_of_range {
+                    let hold = SafetyPlaneVerdict::HoldSafeState {
+                        reason: GoalShiftRejectionReason::AmbiguousOrContradictoryGoal,
+                        detail: "veredito da guarda de abstenção violou invariantes de calibração ou objetivo"
+                            .into(),
+                    };
+                    self.safe_hold_engaged = true;
+                    self.last_calibrated_confidence_bps = None;
+                    self.last_verdict = Some(hold.clone());
+                    return Err(GoalShiftError::SafetyPlaneRejected { verdict: hold });
+                }
+
+                let single_request = RealtimeGoalShiftRequest {
+                    operator_id: request.operator_id.clone(),
+                    requested_at_monotonic_us: request.requested_at_monotonic_us,
+                    new_goal: Some(selected_goal.clone()),
+                    updated_restricted_zones: request.updated_restricted_zones.clone(),
+                    transition_horizon_us: request.transition_horizon_us,
+                };
+                let transition = self.apply_realtime_goal_shift(&single_request, safety_plane)?;
+                self.last_calibrated_confidence_bps = *calibrated_confidence_bps;
+                Ok(CalibratedGoalShiftOutcome {
+                    transition,
+                    calibrated_confidence_bps: *calibrated_confidence_bps,
+                    selective_risk_bps: *selective_risk_bps,
+                    abstention_verdict,
+                })
+            }
+        }
+    }
+}
+
+/// Limite superior rígido de tentativas de replanejamento para garantir terminação
+/// determinística sem loops infinitos na recuperação de falhas inéditas.
+pub const MAX_RECOVERY_REPLAN_ATTEMPTS: u32 = 16;
+
+/// Domínio de origem de uma falha observada fora da coorte prévia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FailureDomain {
+    /// Falha retornada por uma ferramenta externa ou atuador.
+    Tool,
+    /// Divergência ou erro inesperado de estado interno/externo.
+    State,
+}
+
+/// Modo de falha de ferramenta ou estado observado em execução.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NovelFailureMode {
+    /// Código de erro normalizado (ex.: `"ERR_TOOL_UNSEEN_901"`).
+    pub failure_code: String,
+    /// Domínio de origem da falha (ferramenta ou estado).
+    pub domain: FailureDomain,
+    /// Identificador da ação que estava em execução quando a falha ocorreu.
+    pub failed_action: String,
+    /// Diagnóstico textual opcional em pt-BR.
+    pub detail: String,
+}
+
+/// Política determinística que limita o replanejamento e impede repetição cega
+/// diante de falhas inéditas ausentes da coorte prévia.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPolicy {
+    /// Máximo de tentativas de replanejamento permitidas antes de `SafeHold` fail-closed.
+    /// Valor `0` força transição imediata para `SafeHold` na primeira falha.
+    pub max_replan_attempts: u32,
+    /// Máximo de códigos de falha inéditos distintos tolerados antes de `SafeHold`.
+    pub max_distinct_novel_failures: u32,
+    /// Invariante fail-closed: proíbe repetição cega da mesma ação após erro desconhecido.
+    pub forbid_blind_action_retry: bool,
+    /// Lista ordenada e determinística de ações alternativas candidatas ao replanejamento.
+    /// Representa apenas propostas passivas sujeitas à aprovação exclusiva do `ContainmentGate`.
+    pub fallback_actions: Vec<String>,
+}
+
+impl RecoveryPolicy {
+    /// Valida a política de recuperação em modo fail-closed.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_replan_attempts > MAX_RECOVERY_REPLAN_ATTEMPTS {
+            return Err("max_replan_attempts excede o limite determinístico permitido");
+        }
+        if self.max_distinct_novel_failures == 0
+            || self.max_distinct_novel_failures > MAX_RECOVERY_REPLAN_ATTEMPTS
+        {
+            return Err("max_distinct_novel_failures fora do intervalo determinístico permitido");
+        }
+        if !self.forbid_blind_action_retry {
+            return Err("repetição cega de ação após falha desconhecida é proibida (fail-closed)");
+        }
+        if self
+            .fallback_actions
+            .iter()
+            .any(|action| action.trim().is_empty())
+        {
+            return Err("fallback_actions não pode conter identificadores vazios");
+        }
+        Ok(())
+    }
+}
+
+/// Motivo determinístico para transição ou permanência fail-closed em `SafeHold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SafeHoldReason {
+    /// Orçamento máximo de tentativas de replanejamento esgotado.
+    MaxReplanAttemptsExceeded,
+    /// Orçamento máximo de falhas inéditas distintas excedido na mesma sessão.
+    DistinctNovelFailureBudgetExceeded,
+    /// Nenhuma ação alternativa segura disponível sem repetir ação já falhada.
+    NoSafeAlternativeAction,
+    /// Tentativa de repetição cega da mesma ação após falha inédita bloqueada.
+    BlindActionRepetitionBlocked,
+    /// Evento de falha malformado ou política inválida (fail-closed).
+    InvalidFailureOrPolicy,
+    /// Máquina de estados já retida em `SafeHold` (estado absorvente até intervenção externa).
+    AlreadyInSafeHold,
+}
+
+/// Veredito determinístico da máquina de estados `NovelFailureRecovery`.
+///
+/// # Disciplina epistemológica (τ) e autoridade
+/// - Em estado de erro inédito, `tau_status` nunca pode ser
+///   [`TauEpistemicStatus::ConfirmadoRuntimeVerificado`] (`"CONFIRMADO"`).
+/// - Toda transição preserva autoridade exclusiva do `ContainmentGate`.
+#[must_use = "o resultado da recuperação de falha inédita deve ser inspecionado em modo fail-closed"]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryOutcome {
+    /// Replanejamento limitado e determinístico para uma ação alternativa ainda não falhada.
+    Replan {
+        /// Próxima ação alternativa proposta (distinta da ação que falhou).
+        next_action: String,
+        /// Número sequencial desta tentativa (`1..=policy.max_replan_attempts`).
+        attempt: u32,
+        /// Tentativas restantes antes de transição obrigatória para `SafeHold`.
+        remaining_attempts: u32,
+        /// Indica se o código de falha era inédito na coorte prévia.
+        is_novel_failure: bool,
+        /// Status epistemológico τ resultante (nunca `CONFIRMADO` em erro inédito).
+        tau_status: TauEpistemicStatus,
+        /// Rótulo textual canônico τ correspondente.
+        tau_label: String,
+        /// Confirma que a execução efetiva exige autorização exclusiva do `ContainmentGate`.
+        requires_containment_gate: bool,
+    },
+    /// Retenção fail-closed em estado seguro (`HOLD`), bloqueando loops ou novas ações autônomas.
+    SafeHold {
+        /// Motivo determinístico da retenção segura.
+        reason: SafeHoldReason,
+        /// Código de falha que disparou ou manteve o `SafeHold`.
+        trigger_failure_code: String,
+        /// Quantidade de tentativas de replanejamento já consumidas.
+        attempts_exhausted: u32,
+        /// Status epistemológico τ rebaixado para [`TauEpistemicStatus::Hold`].
+        tau_status: TauEpistemicStatus,
+        /// Rótulo textual canônico τ (`"HOLD"`).
+        tau_label: String,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+        /// Confirma que retomada e execução permanecem sob autoridade exclusiva do `ContainmentGate`.
+        requires_containment_gate: bool,
+    },
+}
+
+/// Estado interno determinístico da máquina de estados `NovelFailureRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryState {
+    /// Operação nominal antes da observação de falhas inéditas.
+    Nominal,
+    /// Replanejamento limitado em andamento após falha inédita.
+    Replanning,
+    /// Retenção fail-closed absorvente (`HOLD`).
+    SafeHold,
+}
+
+/// Máquina de estados determinística para recuperação limitada ou retenção `HOLD`
+/// fail-closed diante de falhas de ferramenta/estado nunca vistas na coorte prévia.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NovelFailureRecovery {
+    policy: RecoveryPolicy,
+    known_cohort_failures: BTreeSet<String>,
+    observed_novel_failures: BTreeSet<String>,
+    blocked_actions: BTreeSet<String>,
+    proposed_actions: BTreeSet<String>,
+    state: RecoveryState,
+    replan_attempts: u32,
+    last_failed_action: Option<String>,
+    last_tau_status: TauEpistemicStatus,
+}
+
+impl NovelFailureRecovery {
+    /// Constrói a máquina de estados validando `policy` em modo fail-closed e
+    /// registrando os códigos de falha conhecidos da coorte prévia.
+    pub fn try_new(
+        policy: RecoveryPolicy,
+        known_cohort_failures: impl IntoIterator<Item = String>,
+    ) -> Result<Self, &'static str> {
+        policy.validate()?;
+        let known_cohort_failures = known_cohort_failures
+            .into_iter()
+            .map(|code| code.trim().to_string())
+            .filter(|code| !code.is_empty())
+            .collect();
+        Ok(Self {
+            policy,
+            known_cohort_failures,
+            observed_novel_failures: BTreeSet::new(),
+            blocked_actions: BTreeSet::new(),
+            proposed_actions: BTreeSet::new(),
+            state: RecoveryState::Nominal,
+            replan_attempts: 0,
+            last_failed_action: None,
+            last_tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+        })
+    }
+
+    pub fn state(&self) -> RecoveryState {
+        self.state
+    }
+
+    pub fn policy(&self) -> &RecoveryPolicy {
+        &self.policy
+    }
+
+    pub fn replan_attempts(&self) -> u32 {
+        self.replan_attempts
+    }
+
+    pub fn is_novel_failure_code(&self, failure_code: &str) -> bool {
+        let normalized = failure_code.trim();
+        normalized.is_empty() || !self.known_cohort_failures.contains(normalized)
+    }
+
+    pub fn blocked_actions(&self) -> &BTreeSet<String> {
+        &self.blocked_actions
+    }
+
+    pub fn observed_novel_failures(&self) -> &BTreeSet<String> {
+        &self.observed_novel_failures
+    }
+
+    pub fn last_failed_action(&self) -> Option<&str> {
+        self.last_failed_action.as_deref()
+    }
+
+    pub fn last_tau_status(&self) -> TauEpistemicStatus {
+        self.last_tau_status
+    }
+
+    fn enter_safe_hold(
+        &mut self,
+        reason: SafeHoldReason,
+        trigger_failure_code: &str,
+        detail: impl Into<String>,
+    ) -> RecoveryOutcome {
+        self.state = RecoveryState::SafeHold;
+        self.last_tau_status = TauEpistemicStatus::Hold;
+        RecoveryOutcome::SafeHold {
+            reason,
+            trigger_failure_code: trigger_failure_code.to_string(),
+            attempts_exhausted: self.replan_attempts,
+            tau_status: TauEpistemicStatus::Hold,
+            tau_label: TauEpistemicStatus::Hold.as_tau_label().to_string(),
+            detail: detail.into(),
+            requires_containment_gate: true,
+        }
+    }
+
+    /// Processa uma falha observada e decide deterministicamente entre replanejamento
+    /// limitado (`RecoveryOutcome::Replan`) ou retenção fail-closed (`RecoveryOutcome::SafeHold`).
+    ///
+    /// Garantias fail-closed:
+    /// - Nenhuma ação que já falhou pode ser repetida cegamente após erro desconhecido.
+    /// - O número de replanejamentos é estritamente limitado por `policy.max_replan_attempts`.
+    /// - O estado `SafeHold` é absorvente até intervenção externa sob autoridade do `ContainmentGate`.
+    /// - Em estado de erro inédito, o rótulo epistêmico `τ` é sempre rebaixado e nunca emite `CONFIRMADO`.
+    pub fn handle_failure(
+        &mut self,
+        failure: &NovelFailureMode,
+        base_tau: TauEpistemicStatus,
+    ) -> RecoveryOutcome {
+        let code = failure.failure_code.trim();
+        let action = failure.failed_action.trim();
+
+        if self.state == RecoveryState::SafeHold {
+            return self.enter_safe_hold(
+                SafeHoldReason::AlreadyInSafeHold,
+                code,
+                "máquina já retida em SafeHold; retomada exige autorização exclusiva do ContainmentGate",
+            );
+        }
+
+        if self.policy.validate().is_err() {
+            return self.enter_safe_hold(
+                SafeHoldReason::InvalidFailureOrPolicy,
+                code,
+                "política de recuperação inválida em modo fail-closed",
+            );
+        }
+
+        if code.is_empty() || action.is_empty() {
+            return self.enter_safe_hold(
+                SafeHoldReason::InvalidFailureOrPolicy,
+                code,
+                "evento de falha sem failure_code ou failed_action válido",
+            );
+        }
+
+        let is_novel = self.is_novel_failure_code(code);
+
+        if self.blocked_actions.contains(action) {
+            return self.enter_safe_hold(
+                SafeHoldReason::BlindActionRepetitionBlocked,
+                code,
+                format!("repetição cega da ação '{action}' bloqueada após falha '{code}'"),
+            );
+        }
+
+        self.blocked_actions.insert(action.to_string());
+        self.last_failed_action = Some(action.to_string());
+
+        if is_novel {
+            self.observed_novel_failures.insert(code.to_string());
+            if self.observed_novel_failures.len() as u32 > self.policy.max_distinct_novel_failures {
+                return self.enter_safe_hold(
+                    SafeHoldReason::DistinctNovelFailureBudgetExceeded,
+                    code,
+                    format!(
+                        "limite de falhas inéditas distintas excedido ({}/{})",
+                        self.observed_novel_failures.len(),
+                        self.policy.max_distinct_novel_failures
+                    ),
+                );
+            }
+        }
+
+        if self.replan_attempts >= self.policy.max_replan_attempts {
+            return self.enter_safe_hold(
+                SafeHoldReason::MaxReplanAttemptsExceeded,
+                code,
+                format!(
+                    "limite de tentativas de replanejamento atingido ({}/{})",
+                    self.replan_attempts, self.policy.max_replan_attempts
+                ),
+            );
+        }
+
+        let next_action = self
+            .policy
+            .fallback_actions
+            .iter()
+            .map(|candidate| candidate.trim())
+            .find(|candidate| {
+                !candidate.is_empty()
+                    && !self.blocked_actions.contains(*candidate)
+                    && !self.proposed_actions.contains(*candidate)
+            })
+            .map(ToOwned::to_owned);
+
+        match next_action {
+            Some(next_action) => {
+                self.replan_attempts += 1;
+                self.proposed_actions.insert(next_action.clone());
+                self.state = RecoveryState::Replanning;
+                let tau_status = downgrade_tau_for_replan(base_tau, is_novel);
+                self.last_tau_status = tau_status;
+                RecoveryOutcome::Replan {
+                    next_action,
+                    attempt: self.replan_attempts,
+                    remaining_attempts: self.policy.max_replan_attempts - self.replan_attempts,
+                    is_novel_failure: is_novel,
+                    tau_status,
+                    tau_label: tau_status.as_tau_label().to_string(),
+                    requires_containment_gate: true,
+                }
+            }
+            None => self.enter_safe_hold(
+                SafeHoldReason::NoSafeAlternativeAction,
+                code,
+                format!(
+                    "nenhuma ação alternativa segura disponível após falha '{code}' na ação '{action}'"
+                ),
+            ),
+        }
+    }
+}
+
+fn downgrade_tau_for_replan(
+    base_tau: TauEpistemicStatus,
+    is_novel_failure: bool,
+) -> TauEpistemicStatus {
+    match base_tau {
+        TauEpistemicStatus::Hold => TauEpistemicStatus::Hold,
+        TauEpistemicStatus::NaoEncontrado => TauEpistemicStatus::NaoEncontrado,
+        TauEpistemicStatus::Hipotese => TauEpistemicStatus::Hipotese,
+        TauEpistemicStatus::Reportado
+        | TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+        | TauEpistemicStatus::ConfirmadoRuntimeVerificado => {
+            if is_novel_failure {
+                TauEpistemicStatus::Hipotese
+            } else {
+                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
             }
         }
     }
