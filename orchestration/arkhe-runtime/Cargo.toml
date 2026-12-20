@@ -102,3 +102,4 @@ arkhe-learning = { path = "../../cognition/arkhe-learning" }
 arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 
 tower = { version = "0.5", features = ["util"] }
+tracing-subscriber.workspace = true

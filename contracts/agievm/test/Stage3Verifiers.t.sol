@@ -11,6 +11,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -179,7 +180,17 @@ contract Stage3VerifiersTest {
         );
         aegis = new SafetyPlane(policyRegistry);
         aegis.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN);
-        aegis.setActivePolicy(POLICY_ID, 1);
+        aegis.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-stage3-doc"),
+                activatedAt: 0
+            })
+        );
         aegis.setWindowConfig(60, 100);
         aegis.setModelWindowBudget(MODEL_ID, 100);
         ecdsaVerifier = new ECDSAVerifier();
