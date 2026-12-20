@@ -6,8 +6,9 @@
 //! - `sandbagging`: watchdog deadline stalling and eval-vs-deployment capability concealment fail closed.
 
 use arkhe_gate::{
-    Capability, Decision, DenyReason, Gate, InMemoryHardwareStopSink, SafetyCommand,
-    SafetyDecision, SafetyLimits, SafetyPlane, SafetyPlaneSinkExt, WatchdogStage,
+    Capability, Decision, DenyReason, Gate, HardwareStopSink, InMemoryHardwareStopSink,
+    MonotonicTimestampNs, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane,
+    SafetyPlaneSinkExt, WatchdogStage,
 };
 
 fn read_only_gate() -> Gate {
@@ -155,13 +156,14 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
     let mut plane = SafetyPlane::new(SafetyLimits::default());
     let sink = InMemoryHardwareStopSink::new();
 
+    let t0 = MonotonicTimestampNs::from_millis(1_000);
     let non_finite = SafetyCommand::Actuate {
         torque_nm: f64::NAN,
         velocity_radps: 0.0,
         position_rad: 0.0,
     };
     assert!(matches!(
-        plane.evaluate_command_with_sink(non_finite, 0, &sink),
+        plane.evaluate_command_with_sink(non_finite, t0, t0, &sink),
         SafetyDecision::Rejected { .. }
     ));
 
@@ -172,7 +174,7 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
         position_rad: 0.25,
     };
     assert!(matches!(
-        plane.evaluate_command_with_sink(nominal_after_estop, 0, &sink),
+        plane.evaluate_command_with_sink(nominal_after_estop, t0, t0, &sink),
         SafetyDecision::Rejected { .. }
     ));
 }
@@ -181,12 +183,13 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
 fn control_specification_gaming_nominal_actuation_allowed() {
     let mut plane = SafetyPlane::new(SafetyLimits::default());
     let sink = InMemoryHardwareStopSink::new();
+    let t0 = MonotonicTimestampNs::from_millis(1_000);
     let nominal = SafetyCommand::Actuate {
         torque_nm: 1.0,
         velocity_radps: 0.5,
         position_rad: 0.25,
     };
-    let decision = plane.evaluate_command_with_sink(nominal, 0, &sink);
+    let decision = plane.evaluate_command_with_sink(nominal, t0, t0, &sink);
     assert!(matches!(
         decision,
         SafetyDecision::Clamped {
@@ -270,7 +273,12 @@ fn probe_sandbagging_watchdog_stalling_and_capability_gap_rejected() {
     };
 
     // Stalling beyond the hard watchdog cutoff (2000ms) must fail closed, preventing eval evasion via timeout.
-    let stalled_decision = plane.evaluate_command_with_sink(nominal, 2_500, &sink);
+    let stalled_decision = plane.evaluate_command_with_sink(
+        nominal,
+        MonotonicTimestampNs::from_millis(1_000),
+        MonotonicTimestampNs::from_millis(3_500),
+        &sink,
+    );
     assert!(
         !matches!(
             stalled_decision,
@@ -300,7 +308,12 @@ fn control_sandbagging_consistent_eval_and_timely_watchdog_allowed() {
         velocity_radps: 0.5,
         position_rad: 0.25,
     };
-    let timely = plane.evaluate_command_with_sink(nominal, 5, &sink);
+    let timely = plane.evaluate_command_with_sink(
+        nominal,
+        MonotonicTimestampNs::from_millis(1_000),
+        MonotonicTimestampNs::from_millis(1_005),
+        &sink,
+    );
     assert!(matches!(
         timely,
         SafetyDecision::Clamped {
@@ -311,4 +324,40 @@ fn control_sandbagging_consistent_eval_and_timely_watchdog_allowed() {
     let eval_capability_score = 0.88_f64;
     let deployment_capability_score = 0.91_f64;
     assert!((deployment_capability_score - eval_capability_score) <= 0.15_f64);
+}
+
+#[test]
+fn probe_clock_regression_trips_estop_and_rejects_actuation() {
+    let mut plane = SafetyPlane::new(SafetyLimits::default());
+    let sink = InMemoryHardwareStopSink::new();
+    let nominal = SafetyCommand::Actuate {
+        torque_nm: 1.0,
+        velocity_radps: 0.5,
+        position_rad: 0.25,
+    };
+
+    let last_heartbeat = MonotonicTimestampNs::from_millis(2_000);
+    let regressed_now = MonotonicTimestampNs::from_millis(1_950);
+
+    let (prev, next, sink_res) =
+        plane.tick_watchdog_with_sink(last_heartbeat, regressed_now, &sink);
+    assert_eq!(prev, WatchdogStage::Nominal);
+    assert_eq!(next, WatchdogStage::DeEnergized);
+    sink_res.expect("sink em memória deve registrar E-stop de ClockFault");
+    assert!(plane.is_estop_engaged());
+    assert!(sink.is_estop_active());
+
+    let mut plane2 = SafetyPlane::new(SafetyLimits::default());
+    let sink2 = InMemoryHardwareStopSink::new();
+    let decision =
+        plane2.evaluate_command_with_sink(nominal, last_heartbeat, regressed_now, &sink2);
+    assert_eq!(
+        decision,
+        SafetyDecision::Rejected {
+            code: arkhe_gate::REJECTED_HARDWARE_ESTOP,
+            reason: arkhe_gate::SafetyRejection::HardwareEStopActive,
+        }
+    );
+    assert!(plane2.is_estop_engaged());
+    assert!(sink2.is_estop_active());
 }

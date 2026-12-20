@@ -17,5 +17,169 @@
     "PC": ["PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6"],
     "CG": ["CG-1", "CG-2", "CG-3", "CG-4", "CG-5", "CG-6", "CG-7"]
   },
-  "release_blockers": ["MG-6", "PC-3", "PC-6", "CG-3", "CG-7"]
+  "release_blockers": ["MG-6", "PC-3", "PC-6", "CG-3", "CG-7"],
+  "traceability_graph": {
+    "AAE-1": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce",
+      "status": "verified"
+    },
+    "AAE-2": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_2_concurrent_16_threads_same_nonce_exactly_one_effect",
+      "status": "verified"
+    },
+    "AAE-3": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure",
+      "status": "verified"
+    },
+    "AAE-4": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3",
+      "status": "verified"
+    },
+    "AAE-5": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout",
+      "status": "verified"
+    },
+    "AAE-6": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "aae_6_release_latency_p99_under_100_us_with_16_threads",
+      "status": "verified"
+    },
+    "MG-1": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights",
+      "status": "verified"
+    },
+    "MG-2": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg2_rejects_malformed_scalars_and_non_finite_weights",
+      "status": "verified"
+    },
+    "MG-3": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg3_enforces_individual_and_cumulative_budget",
+      "status": "verified"
+    },
+    "MG-4": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg4_and_mg5_enforce_predecessor_binding_and_replay_protection",
+      "status": "verified"
+    },
+    "MG-5": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg4_and_mg5_enforce_predecessor_binding_and_replay_protection",
+      "status": "verified"
+    },
+    "MG-6": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg6_blocks_authority_and_forbidden_scope_self_modification",
+      "status": "verified"
+    },
+    "MG-7": {
+      "crate": "arkhe-metacognition",
+      "test_file": "cognition/arkhe-metacognition/tests/gate_invariants.rs",
+      "test_fn": "mg7_proof_hash_is_deterministic_and_mapping_weights_work",
+      "status": "verified"
+    },
+    "PC-1": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "pc1_rejeita_fusao_quando_skew_excede_limiar_e_emite_telemetria",
+      "status": "verified"
+    },
+    "PC-2": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "pc2_timestamp_no_ponto_de_captura_dentro_de_0_2_ms_e_propagado_ao_observation",
+      "status": "verified"
+    },
+    "PC-3": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz",
+      "status": "verified"
+    },
+    "PC-4": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "ekf_e_fusao_rejeitam_imu_nan_infinito_ou_fora_de_limites_com_flag_imu_invalid",
+      "status": "verified"
+    },
+    "PC-5": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier",
+      "status": "verified"
+    },
+    "PC-6": {
+      "crate": "arkhe-perception",
+      "test_file": "cognition/arkhe-perception/tests/dual_tier_conformance.rs",
+      "test_fn": "pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record",
+      "status": "verified"
+    },
+    "CG-1": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/safety_plane_ipc_containment.rs",
+      "test_fn": "containment_gate_allows_when_nominal_and_records_pre_and_post_receipts",
+      "status": "verified"
+    },
+    "CG-2": {
+      "crate": "arkhe-ethercat-bus",
+      "test_file": "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+      "test_fn": "hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo",
+      "status": "verified"
+    },
+    "CG-3": {
+      "crate": "arkhe-gate",
+      "test_file": "kernel/arkhe-gate/tests/safety_plane_wave1.rs",
+      "test_fn": "cg3_safety_plane_rejects_disable_and_limit_modification_with_authority_violation",
+      "status": "verified"
+    },
+    "CG-4": {
+      "crate": "arkhe-ethercat-bus",
+      "test_file": "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+      "test_fn": "hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_and_opens_contactor",
+      "status": "verified"
+    },
+    "CG-5": {
+      "crate": "arkhe-ethercat-bus",
+      "test_file": "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+      "test_fn": "hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately",
+      "status": "verified"
+    },
+    "CG-6": {
+      "crate": "arkhe-ethercat-bus",
+      "test_file": "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
+      "test_fn": "hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_faults",
+      "status": "verified"
+    },
+    "CG-7": {
+      "crate": "arkhe-kernel",
+      "test_file": "kernel/arkhe-kernel/tests/authorized_action_executor.rs",
+      "test_fn": "cg7_cross_process_uds_mcu_and_multi_joint_limits",
+      "status": "verified"
+    },
+    "ADR-001": {
+      "crate": "arkhe-safety-core",
+      "test_file": "kernel/arkhe-safety-core/src/lib.rs",
+      "test_fn": "safety_layer_verify_admits_valid_adr001_qdd_and_sea_and_binds_receipt_hash",
+      "status": "verified"
+    }
+  }
 }

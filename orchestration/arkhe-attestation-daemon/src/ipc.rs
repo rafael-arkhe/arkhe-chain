@@ -259,7 +259,12 @@ impl ThirdPartyAttestationHeader {
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "command",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    from = "AttestationIpcCommandWire"
+)]
 pub enum AttestationIpcCommand {
     Health,
     GetPublicKey,
@@ -273,6 +278,42 @@ pub enum AttestationIpcCommand {
     },
 }
 
+/// Representação interna de desserialização estrita para `AttestationIpcCommand`.
+///
+/// No `serde`, variantes unitárias de enums com tag interna (`#[serde(tag = "...")]`)
+/// ignoram `deny_unknown_fields`; modelá-las como variantes struct vazias garante que
+/// campos extras sejam rejeitados em `health`, `get_public_key` e `attest`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum AttestationIpcCommandWire {
+    Health {},
+    GetPublicKey {},
+    Attest {
+        request: Box<AttestationRequest>,
+        #[serde(default)]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
+        policy_version_digest: Digest32,
+    },
+}
+
+impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
+    fn from(wire: AttestationIpcCommandWire) -> Self {
+        match wire {
+            AttestationIpcCommandWire::Health {} => Self::Health,
+            AttestationIpcCommandWire::GetPublicKey {} => Self::GetPublicKey,
+            AttestationIpcCommandWire::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            } => Self::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            },
+        }
+    }
+}
+
 /// Código estruturado de erro fail-closed retornado pela fronteira IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +324,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    CoiViolation,
     ConflictOfInterestRejected,
     AttestationRejected,
     SerializationError,
@@ -934,6 +976,14 @@ async fn handle_connection(
                                     | VerifierError::Ledger(LedgerError::LockPoisoned)),
                                 ) => AttestationIpcResponse::fail_closed(
                                     AttestationIpcErrorCode::LedgerPersistenceIo,
+                                    err.to_string(),
+                                ),
+                                Err(
+                                    err @ (VerifierError::InvalidReplicationKey { .. }
+                                    | VerifierError::SameAuthorAndReplicatorKey { .. }
+                                    | VerifierError::CoiViolation(_)),
+                                ) => AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::CoiViolation,
                                     err.to_string(),
                                 ),
                                 Err(err) => AttestationIpcResponse::fail_closed(

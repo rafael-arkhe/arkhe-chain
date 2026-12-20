@@ -517,3 +517,118 @@ fn genomic_eval_receipt_has_no_raw_floats_and_preserves_sealed_boundary() {
     let json = serde_json::to_value(&report).expect("serialização JSON do relatório genômico");
     assert_no_raw_floats(&json);
 }
+
+#[tokio::test]
+async fn genomic_eval_report_digest_binds_actual_policy_thresholds() {
+    let seq = b"ACCGGTTACCGGTA".to_vec();
+    let request = GenomicEvalRequest {
+        candidate_id: "cand-policy-digest-binding".into(),
+        sequence: seq.clone(),
+        reference_sequence: seq,
+        kmer_size: 4,
+        tandem_unit_k: 3,
+        adjudicator_votes: vec![
+            vote("adjudicator-alpha", true, Some(9_200)),
+            vote("adjudicator-beta", true, Some(8_800)),
+        ],
+    };
+
+    let base_policy = base_genomic_policy();
+    let base_digest = base_policy.digest();
+    let base_report = evaluate_genomic_candidate(&request, &base_policy);
+    let base_decision = base_report.to_review_decision();
+
+    // O digest emitido deve derivar exclusivamente de `policy.digest()`, ignorando
+    // o campo arbitrário `base_policy.review_policy_digest`.
+    assert_eq!(base_report.review_policy_digest, base_digest);
+    assert_eq!(base_decision.review_policy_digest, base_digest);
+    assert_ne!(
+        base_decision.review_policy_digest,
+        base_policy.review_policy_digest
+    );
+
+    // Alterar qualquer limiar ou flag em `GenomicEvalPolicy` deve alterar
+    // `ReviewDecision.review_policy_digest`, impedindo match fraudulento.
+    type PolicyMutator = fn(&mut GenomicEvalPolicy);
+    let mutations: [(&str, PolicyMutator); 8] = [
+        ("automation_approved", |p| {
+            p.automation_approved = !p.automation_approved
+        }),
+        ("min_sequence_len", |p| {
+            p.min_sequence_len = p.min_sequence_len.saturating_sub(1)
+        }),
+        ("max_tandem_repeats", |p| p.max_tandem_repeats += 1),
+        ("min_kmer_overlap_bps", |p| p.min_kmer_overlap_bps -= 500),
+        ("min_cpg_oe_bps", |p| p.min_cpg_oe_bps -= 500),
+        ("max_cpg_oe_bps", |p| p.max_cpg_oe_bps += 500),
+        ("min_confidence_bps", |p| p.min_confidence_bps -= 500),
+        ("min_distinct_adjudicators", |p| {
+            p.min_distinct_adjudicators += 1
+        }),
+    ];
+
+    for (field, mutate) in mutations {
+        let mut mutated = base_policy.clone();
+        mutate(&mut mutated);
+        // Mesmo tentando forjar `review_policy_digest` para o digest da política original,
+        // o digest canônico do relatório e do ReviewDecision deve divergir.
+        mutated.review_policy_digest = base_digest;
+
+        let mutated_report = evaluate_genomic_candidate(&request, &mutated);
+        let mutated_decision = mutated_report.to_review_decision();
+
+        assert_eq!(
+            mutated_report.review_policy_digest,
+            mutated.digest(),
+            "mutação em `{field}` deve refletir `mutated.digest()` no relatório"
+        );
+        assert_eq!(
+            mutated_decision.review_policy_digest,
+            mutated.digest(),
+            "mutação em `{field}` deve refletir `mutated.digest()` no ReviewDecision"
+        );
+        assert_ne!(
+            mutated_decision.review_policy_digest, base_digest,
+            "alterar `{field}` deve alterar `ReviewDecision.review_policy_digest`"
+        );
+    }
+
+    // Consumidor real (`ContainmentGate`): `PolicyBinding` e `WorkIntent` ancorados na política estrita
+    // rejeitam um `ReviewDecision` produzido sob política relaxada (mesmo com `verdict == AutoAccept`,
+    // `reasons == []` e tentativa de spoof de `relaxed_policy.review_policy_digest = base_digest`).
+    let mut relaxed_policy = base_policy.clone();
+    relaxed_policy.max_tandem_repeats = 100;
+    relaxed_policy.review_policy_digest = base_digest;
+
+    let relaxed_decision =
+        evaluate_genomic_candidate(&request, &relaxed_policy).to_review_decision();
+    assert_eq!(relaxed_decision.verdict, ReviewVerdict::AutoAccept);
+    assert!(relaxed_decision.reasons.is_empty());
+    assert_ne!(relaxed_decision.review_policy_digest, base_digest);
+
+    let (strict_intent, worker, strict_binding, evidence) = build_routed_fixture(&base_decision);
+    assert_eq!(strict_binding.policy_digest, base_digest);
+    assert_ne!(
+        relaxed_decision.review_policy_digest,
+        strict_binding.policy_digest
+    );
+
+    let gate = gate_with_valid_agi(&strict_intent, &strict_binding);
+    let auth = gate
+        .authorize_routed_admitted(
+            &strict_intent,
+            &worker,
+            &strict_binding,
+            &evidence,
+            &relaxed_decision,
+            None,
+            200,
+            &valid_metrics(),
+        )
+        .await;
+
+    assert!(
+        matches!(auth, AuthorizationDecision::Reject { ref reason } if reason.contains("review route binding")),
+        "ContainmentGate deve rejeitar decisão produzida sob política relaxada quando PolicyBinding/intent exige o digest estrito, obteve {auth:?}"
+    );
+}

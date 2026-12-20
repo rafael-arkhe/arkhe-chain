@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-agi-lean-bridge.workspace = true
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
-arkhe-pqc-core.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
