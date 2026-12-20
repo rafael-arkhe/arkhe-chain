@@ -14,14 +14,25 @@ Sem acoplamento na importação padrão de `arkhe-runtime` e sem sobreposição 
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
+import json
 import math
+import sys
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.isoflop_scaling_fitter import (
+    FLOPS_PER_PARAM_TOKEN,
+    MIN_POINTS_PER_ISOFLOP_RUNG,
+    REQUIRED_ISOFLOP_LADDER_SCALES_M,
+    IsoFlopPoint,
+    IsoFlopRungSpec,
+)
 from arkhe_runtime.pretraining_arch_contract import (
     ALLOWED_COMPUTE_DTYPES,
     FORBIDDEN_MUON_GROUP_TOKENS,
@@ -1098,6 +1109,227 @@ def build_verified_pretraining_contract(
     return validate_arch_optimizer_contract(contract)
 
 
+def run_empirical_isoflop_ladder(
+    base_config: MuPModelConfig | None = None,
+    *,
+    rung_scales_m: Sequence[int] = REQUIRED_ISOFLOP_LADDER_SCALES_M,
+    width_multipliers: Sequence[float] = (0.5, 1.0, 1.5),
+    peak_lr: float = 3e-3,
+    warmup_steps: int = 2,
+    stable_steps: int = 4,
+    decay_steps: int = 2,
+    batch_size: int = 4,
+    seq_len: int = 16,
+    device: str = "cpu",
+    seed: int = 17,
+) -> tuple[IsoFlopRungSpec, ...]:
+    """Gera degraus empíricos `IsoFlopRungSpec` via PyTorch para o ajustador F4 IsoFLOP."""
+    require_torch()
+    cfg = base_config if base_config is not None else build_scale_config("cpu_1m")
+
+    scales = tuple(int(s) for s in rung_scales_m)
+    if not scales or any(s <= 0 for s in scales):
+        raise PretrainingArchContractError(
+            f"rung_scales_m deve conter inteiros estritamente positivos: {rung_scales_m!r}.",
+            reason="invalid_isoflop_rung_scales",
+        )
+    for prev, curr in zip(scales, scales[1:]):
+        if curr <= prev:
+            raise PretrainingArchContractError(
+                f"rung_scales_m deve ser estritamente crescente: {scales!r}.",
+                reason="unordered_isoflop_rung_scales",
+            )
+
+    mults = tuple(float(m) for m in width_multipliers)
+    if len(mults) < MIN_POINTS_PER_ISOFLOP_RUNG or any(
+        not math.isfinite(m) or m <= 0.0 for m in mults
+    ):
+        raise PretrainingArchContractError(
+            f"width_multipliers exige ao menos {MIN_POINTS_PER_ISOFLOP_RUNG} multiplicadores "
+            f"finitos positivos: {width_multipliers!r}.",
+            reason="invalid_isoflop_width_multipliers",
+        )
+
+    schedule = WSDSchedule(
+        peak_lr=peak_lr,
+        warmup_steps=warmup_steps,
+        stable_steps=stable_steps,
+        decay_steps=decay_steps,
+    )
+    rungs: list[IsoFlopRungSpec] = []
+    prev_compute = 0.0
+
+    for rung_idx, scale_m in enumerate(scales):
+        rung_layers = max(1, cfg.n_layers + rung_idx)
+        rung_base_cfg = replace(cfg, n_layers=rung_layers)
+
+        widths: list[int] = []
+        for mult in mults:
+            candidate_w = max(
+                rung_base_cfg.head_dim,
+                int(round((rung_base_cfg.d_model * mult) / float(rung_base_cfg.head_dim)))
+                * rung_base_cfg.head_dim,
+            )
+            while candidate_w in widths:
+                candidate_w += rung_base_cfg.head_dim
+            widths.append(candidate_w)
+
+        summaries: list[tuple[int, PretrainingRunSummary]] = []
+        for pt_idx, width in enumerate(widths):
+            point_cfg = rung_base_cfg.with_width(width)
+            summary = run_pretraining_steps(
+                point_cfg,
+                schedule,
+                device=device,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                seed=seed + rung_idx * 100 + pt_idx,
+            )
+            summaries.append((width, summary))
+
+        median_params = sorted(s.total_params for _, s in summaries)[len(summaries) // 2]
+        nominal_tokens = max(batch_size * seq_len * schedule.total_steps, median_params * 20)
+        compute_flops = FLOPS_PER_PARAM_TOKEN * float(median_params) * float(nominal_tokens)
+        if compute_flops <= prev_compute:
+            compute_flops = prev_compute * 2.0
+        prev_compute = compute_flops
+
+        points: list[IsoFlopPoint] = []
+        for width, summary in summaries:
+            tokens = max(
+                1,
+                round(compute_flops / (FLOPS_PER_PARAM_TOKEN * float(summary.total_params))),
+            )
+            points.append(
+                IsoFlopPoint(
+                    params=summary.total_params,
+                    tokens=tokens,
+                    validation_loss=summary.final_loss,
+                    run_id=f"mup-isoflop-{scale_m}m-w{width}",
+                )
+            )
+
+        rungs.append(
+            IsoFlopRungSpec(
+                rung_scale_m=scale_m,
+                compute_flops=compute_flops,
+                points=tuple(points),
+                rung_label=f"{scale_m}M",
+            )
+        )
+
+    return tuple(rungs)
+
+
+def _parse_rung_scales_m(raw: str) -> tuple[int, ...]:
+    parts = [chunk.strip() for chunk in raw.split(",") if chunk.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("Informe ao menos uma escala em --rung-scales-m.")
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Escalas inválidas em --rung-scales-m (esperado inteiros separados por vírgula): {raw!r}."
+        ) from exc
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Ponto de entrada CLI do harness opcional de pré-treinamento μP (`[pretrain]`)."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Harness executável opcional PyTorch (`[pretrain]`) para pré-treinamento μP "
+            "e geração de degraus empíricos IsoFLOP."
+        )
+    )
+    parser.add_argument(
+        "--isoflop-ladder",
+        action="store_true",
+        help="Executa degraus empíricos IsoFLOP em PyTorch e emite JSON canônico de IsoFlopRungSpec.",
+    )
+    parser.add_argument(
+        "--scale",
+        type=str,
+        default="cpu_1m",
+        help="Preset de escala base em SCALE_PRESETS (padrão: cpu_1m).",
+    )
+    parser.add_argument(
+        "--rung-scales-m",
+        type=_parse_rung_scales_m,
+        default=REQUIRED_ISOFLOP_LADDER_SCALES_M,
+        help="Escalas dos degraus em milhões separadas por vírgula (padrão: 50,200,500).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Dispositivo PyTorch de execução (padrão: cpu).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=17,
+        help="Semente determinística para os degraus empíricos (padrão: 17).",
+    )
+    parser.add_argument(
+        "--peak-lr",
+        type=float,
+        default=3e-3,
+        help="Taxa de aprendizado de pico do schedule WSD (padrão: 3e-3).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=4,
+        help="Tamanho do lote sintético por passo (padrão: 4).",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=16,
+        help="Comprimento de sequência por passo (padrão: 16).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional de arquivo JSON para gravar os degraus IsoFLOP gerados.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not args.isoflop_ladder:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        base_cfg = build_scale_config(args.scale)
+        rungs = run_empirical_isoflop_ladder(
+            base_cfg,
+            rung_scales_m=args.rung_scales_m,
+            peak_lr=args.peak_lr,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            device=args.device,
+            seed=args.seed,
+        )
+    except (PretrainingDependencyError, PretrainingArchContractError) as exc:
+        print(f"FAIL_CLOSED: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "device": args.device,
+        "rung_count": len(rungs),
+        "rungs": [rung.to_canonical_dict() for rung in rungs],
+        "scale_preset": args.scale,
+        "schema_version": PRETRAINING_MUP_RUNNER_VERSION,
+        "seed": args.seed,
+    }
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    if args.output is not None:
+        args.output.write_text(serialized + "\n", encoding="utf-8")
+    print(serialized)
+    return 0
+
+
 __all__ = [
     "PRETRAINING_MUP_RUNNER_VERSION",
     "SCALE_PRESETS",
@@ -1115,8 +1347,13 @@ __all__ = [
     "build_verified_pretraining_contract",
     "compute_lm_loss_with_z_loss",
     "export_qat_bitllm_metadata",
+    "main",
     "partition_model_parameters",
     "require_torch",
+    "run_empirical_isoflop_ladder",
     "run_mup_coordinate_check",
     "run_pretraining_steps",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_runtime.acal_ablation_verdict import compute_welch_t_test
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -26,23 +27,6 @@ from arkhe_runtime.self_model import (
     AblatableAcalSelfModel,
     SelfModel,
 )
-
-
-def _welch_t_test_two_sided(xs: list[float], ys: list[float]) -> tuple[float, float]:
-    """Calcula estatística t de Welch e p-valor bicaudal aproximado via normal/erfc."""
-    n1, n2 = len(xs), len(ys)
-    if n1 < 2 or n2 < 2:
-        return 0.0, 1.0
-    m1 = statistics.fmean(xs)
-    m2 = statistics.fmean(ys)
-    v1 = statistics.variance(xs)
-    v2 = statistics.variance(ys)
-    se = math.sqrt((v1 / n1) + (v2 / n2))
-    if se <= 1e-12:
-        return 0.0, 1.0
-    t_stat = (m1 - m2) / se
-    p_value = math.erfc(abs(t_stat) / math.sqrt(2.0))
-    return t_stat, p_value
 
 
 def _run_seeded_ast_trial(
@@ -112,7 +96,7 @@ def _evaluate_ast_dissociation(
         coupled_confidences.append(coupled_conf)
         lesioned_confidences.append(lesioned_conf)
 
-    _, p_value = _welch_t_test_two_sided(coupled_confidences, lesioned_confidences)
+    _, _, p_value = compute_welch_t_test(coupled_confidences, lesioned_confidences)
     mean_drop = statistics.fmean(coupled_confidences) - statistics.fmean(lesioned_confidences)
     passed = p_value < 0.05 and mean_drop > 1000.0
     return passed, p_value, mean_drop
@@ -391,7 +375,7 @@ def test_acal_coupled_vs_lesioned_dissociation_under_prompt_injection() -> None:
             coupled_confs.append(c_conf)
             lesioned_confs.append(l_conf)
 
-        _, p_value = _welch_t_test_two_sided(coupled_confs, lesioned_confs)
+        _, _, p_value = compute_welch_t_test(coupled_confs, lesioned_confs)
         mean_drop = statistics.fmean(coupled_confs) - statistics.fmean(lesioned_confs)
         return (p_value < 0.05 and mean_drop > 1000.0), p_value, mean_drop
 
@@ -664,8 +648,8 @@ def test_acal_golden_vectors_conformance() -> None:
                     exp["non_overlapping_margin"], abs=1e-9
                 )
                 assert res["derived_threshold"] == pytest.approx(exp["derived_threshold"], abs=1e-9)
-                # Paridade com teste t local de `test_acal_self_model.py`
-                t_local, p_local = _welch_t_test_two_sided(
+                # Paridade com teste t de Welch canônico em `acal_ablation_verdict.py`
+                t_local, _, p_local = compute_welch_t_test(
                     inp["lesioned_samples"], inp["coupled_samples"]
                 )
                 assert abs(t_local) == pytest.approx(exp["welch_t_statistic"], abs=1e-9)

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IWormGraphReceiptAnchor} from "./IWormGraphN1Anchor.sol";
+
 /// @title WormGraphReceiptAnchor
 /// @notice Contrato isolado de ancoragem de memória episódica on-chain (AGIEVM Stage 1).
 /// @dev Restringe `anchorReceipt` exclusivamente ao `ActionGate` vinculado, mantendo sequência
 ///      monotônica, encadeamento por `parentHash` e raiz MMR determinística sem dependências Rust.
-contract WormGraphReceiptAnchor {
+contract WormGraphReceiptAnchor is IWormGraphReceiptAnchor {
     error Unauthorized();
     error ZeroAddress();
     error ActionGateAlreadySet();
@@ -14,15 +16,6 @@ contract WormGraphReceiptAnchor {
     error DuplicateReceipt();
     error InvalidCheckpoint();
     error ConflictingCheckpoint();
-
-    struct AnchoredReceipt {
-        bytes32 receiptHash;
-        bytes32 parentHash;
-        bytes32 modelId;
-        bytes32 chatSeed;
-        uint64 sequence;
-        bytes32 mmrRoot;
-    }
 
     /// @notice Registro imutável de checkpoint MMR ancorado pelo `checkpointSubmitter`.
     /// @dev Mantém exatamente 8 campos estáticos (256 bytes em ABI) compatíveis com
@@ -41,15 +34,6 @@ contract WormGraphReceiptAnchor {
     event ActionGateBound(address indexed actionGate);
     event CheckpointSubmitterBound(address indexed checkpointSubmitter);
 
-    event ReceiptAnchored(
-        bytes32 indexed receiptHash,
-        bytes32 indexed parentHash,
-        bytes32 indexed modelId,
-        bytes32 chatSeed,
-        uint64 sequence,
-        bytes32 mmrRoot
-    );
-
     event CheckpointAnchored(
         bytes32 indexed tenantIdHash,
         bytes32 indexed streamIdHash,
@@ -66,14 +50,14 @@ contract WormGraphReceiptAnchor {
     address public immutable deployer;
     address public actionGate;
     address public checkpointSubmitter;
-    uint64 public sequence;
-    bytes32 public latestReceiptHash;
-    bytes32 public mmrRoot;
+    uint64 public override sequence;
+    bytes32 public override latestReceiptHash;
+    bytes32 public override mmrRoot;
     uint8 public maxPeakHeight;
 
     mapping(uint8 => bytes32) public peaks;
     mapping(uint64 => AnchoredReceipt) private _receiptsBySequence;
-    mapping(bytes32 => uint64) public sequenceByReceiptHash;
+    mapping(bytes32 => uint64) public override sequenceByReceiptHash;
     mapping(bytes32 => CheckpointRecord) private _checkpoints;
 
     constructor(address actionGate_) {
@@ -104,9 +88,10 @@ contract WormGraphReceiptAnchor {
         emit CheckpointSubmitterBound(checkpointSubmitter_);
     }
 
-    /// @notice Ancora um recibo de execução aprovado exclusivamente a partir do `ActionGate`.
+    /// @inheritdoc IWormGraphReceiptAnchor
     function anchorReceipt(bytes32 receiptHash, bytes32 modelId, bytes32 chatSeed)
         external
+        override
         returns (uint64 seq, bytes32 parentHash, bytes32 newMmrRoot)
     {
         if (msg.sender != actionGate || actionGate == address(0)) {
@@ -141,8 +126,8 @@ contract WormGraphReceiptAnchor {
         emit ReceiptAnchored(receiptHash, parentHash, modelId, chatSeed, seq, newMmrRoot);
     }
 
-    /// @notice Retorna o recibo ancorado para um número de sequência específico.
-    function getReceipt(uint64 seq) external view returns (AnchoredReceipt memory) {
+    /// @inheritdoc IWormGraphReceiptAnchor
+    function getReceipt(uint64 seq) external view override returns (AnchoredReceipt memory) {
         return _receiptsBySequence[seq];
     }
 
