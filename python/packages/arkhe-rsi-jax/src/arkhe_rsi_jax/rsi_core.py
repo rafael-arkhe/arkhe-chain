@@ -6,11 +6,19 @@ reexportações de módulo e trajetórias numéricas de ambos os scripts.
 """
 
 import datetime
+import hashlib
+import hmac
+import json
+import math
 import os
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any, NamedTuple
 
+import blake3
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -492,6 +500,292 @@ def _ewc_quadratic_penalty(params, anchor_params, fisher_diag, ewc_lambda: float
 
 
 # ==============================================================================
+# CONTRATO PRÉ-REGISTRADO IMUTÁVEL E FAIL-CLOSED (RsiPreregProtocol)
+# ==============================================================================
+
+PREREG_PROTOCOL_SCHEMA_VERSION = "arkhe.rsi.prereg_protocol.v1"
+PREREG_PROTOCOL_DOMAIN = b"ARKHE:RSI:PREREG_PROTOCOL:v1\x00"
+ALLOWED_PREREG_DIGEST_ALGORITHMS: tuple[str, ...] = ("sha256", "blake3")
+DEFAULT_REFUTATION_RULES: tuple[str, ...] = (
+    "non_finite_metric",
+    "ece_regression_exceeded",
+    "entropy_out_of_band",
+    "weight_norm_exceeded",
+    "loss_delta_exceeded",
+)
+KNOWN_REFUTATION_RULES: frozenset[str] = frozenset(
+    DEFAULT_REFUTATION_RULES + ("backtrack_exhausted",)
+)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class RsiPreregProtocolError(ValueError):
+    """Erro fail-closed para contrato RsiPreregProtocol ausente, expirado, inválido ou adulterado."""
+
+    def __init__(self, message: str, *, reason: str = "prereg_protocol_invalid") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_real(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _canonical_prereg_bytes(payload: dict[str, Any]) -> bytes:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return PREREG_PROTOCOL_DOMAIN + encoded
+
+
+@dataclass(frozen=True)
+class RsiPreregProtocol:
+    """Contrato imutável pré-registrado de banda de convergência e critérios de refutação RSI.
+
+    Todo treinamento em ``run_training_loop`` exige uma instância congelada com
+    ``protocol_digest`` verificado (SHA-256 ou BLAKE3) antes do passo 0.
+    """
+
+    steps: int = DEFAULT_STEPS
+    lr: float = DEFAULT_LR
+    max_weight_norm: float = DEFAULT_MAX_WEIGHT_NORM
+    max_spectral_norm: float = DEFAULT_MAX_SPECTRAL_NORM
+    max_1d_rms: float = DEFAULT_MAX_1D_RMS
+    max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
+    min_entropy: float = 0.0
+    max_entropy: float | None = None
+    max_ece_regression_bps: int | None = None
+    refutation_rules: tuple[str, ...] = DEFAULT_REFUTATION_RULES
+    expires_at: int | None = None
+    protocol_id: str = PREREG_PROTOCOL_SCHEMA_VERSION
+    digest_algorithm: str = "sha256"
+    protocol_digest: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna a representação canônica determinística usada no cálculo do digest."""
+        return {
+            "digest_algorithm": self.digest_algorithm,
+            "expires_at": self.expires_at,
+            "lr": float(self.lr),
+            "max_1d_rms": float(self.max_1d_rms),
+            "max_ece_regression_bps": (
+                None if self.max_ece_regression_bps is None else int(self.max_ece_regression_bps)
+            ),
+            "max_entropy": None if self.max_entropy is None else float(self.max_entropy),
+            "max_loss_delta": float(self.max_loss_delta),
+            "max_purity_delta": float(self.max_purity_delta),
+            "max_spectral_norm": float(self.max_spectral_norm),
+            "max_weight_norm": float(self.max_weight_norm),
+            "min_entropy": float(self.min_entropy),
+            "protocol_id": self.protocol_id,
+            "refutation_rules": list(self.refutation_rules),
+            "steps": int(self.steps),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest criptográfico (SHA-256 ou BLAKE3) do protocolo canônico."""
+        if self.digest_algorithm not in ALLOWED_PREREG_DIGEST_ALGORITHMS:
+            raise RsiPreregProtocolError(
+                f"Algoritmo de digest não suportado: {self.digest_algorithm!r}",
+                reason="prereg_protocol_unsupported_digest_algorithm",
+            )
+        raw = _canonical_prereg_bytes(self.canonical_payload())
+        if self.digest_algorithm == "blake3":
+            return blake3.blake3(raw).hexdigest()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _validate_fields(self, *, now_unix: int | None = None) -> None:
+        """Valida tipos, finitude, banda de convergência, regras e expiração (fail-closed)."""
+        if not isinstance(self.protocol_id, str) or not self.protocol_id.strip():
+            raise RsiPreregProtocolError(
+                "protocol_id deve ser uma string não vazia",
+                reason="prereg_protocol_invalid_id",
+            )
+        if not _is_strict_int(self.steps) or self.steps <= 0:
+            raise RsiPreregProtocolError(
+                f"steps deve ser inteiro positivo, recebido: {self.steps!r}",
+                reason="prereg_protocol_invalid_steps",
+            )
+        for field_name in (
+            "lr",
+            "max_weight_norm",
+            "max_spectral_norm",
+            "max_1d_rms",
+            "max_loss_delta",
+            "max_purity_delta",
+        ):
+            val = getattr(self, field_name)
+            if not _is_finite_real(val) or float(val) <= 0.0:
+                raise RsiPreregProtocolError(
+                    f"{field_name} deve ser número finito positivo, recebido: {val!r}",
+                    reason=f"prereg_protocol_invalid_{field_name}",
+                )
+        if not _is_finite_real(self.min_entropy) or float(self.min_entropy) < 0.0:
+            raise RsiPreregProtocolError(
+                f"min_entropy deve ser número finito >= 0, recebido: {self.min_entropy!r}",
+                reason="prereg_protocol_invalid_min_entropy",
+            )
+        if self.max_entropy is not None:
+            if not _is_finite_real(self.max_entropy) or float(self.max_entropy) <= float(
+                self.min_entropy
+            ):
+                raise RsiPreregProtocolError(
+                    f"max_entropy deve ser finito e > min_entropy, recebido: {self.max_entropy!r}",
+                    reason="prereg_protocol_invalid_max_entropy",
+                )
+        if self.max_ece_regression_bps is not None:
+            if not _is_strict_int(self.max_ece_regression_bps) or self.max_ece_regression_bps < 0:
+                raise RsiPreregProtocolError(
+                    "max_ece_regression_bps deve ser inteiro >= 0 ou None, "
+                    f"recebido: {self.max_ece_regression_bps!r}",
+                    reason="prereg_protocol_invalid_max_ece_regression_bps",
+                )
+        if (
+            not isinstance(self.refutation_rules, tuple)
+            or len(self.refutation_rules) == 0
+            or any(
+                not isinstance(rule, str) or rule not in KNOWN_REFUTATION_RULES
+                for rule in self.refutation_rules
+            )
+        ):
+            raise RsiPreregProtocolError(
+                f"refutation_rules inválido ou vazio: {self.refutation_rules!r}",
+                reason="prereg_protocol_invalid_refutation_rules",
+            )
+        if self.expires_at is not None:
+            if not _is_strict_int(self.expires_at):
+                raise RsiPreregProtocolError(
+                    f"expires_at deve ser timestamp Unix inteiro ou None, recebido: {self.expires_at!r}",
+                    reason="prereg_protocol_invalid_expires_at",
+                )
+            current_ts = (
+                int(datetime.datetime.now(datetime.UTC).timestamp())
+                if now_unix is None
+                else int(now_unix)
+            )
+            if current_ts > self.expires_at:
+                raise RsiPreregProtocolError(
+                    f"RsiPreregProtocol expirado em {self.expires_at} (agora={current_ts})",
+                    reason="prereg_protocol_expired",
+                )
+
+    def verify(self, *, now_unix: int | None = None) -> None:
+        """Valida integridade estrutural, expiração e digest do protocolo (fail-closed)."""
+        self._validate_fields(now_unix=now_unix)
+        if not isinstance(self.protocol_digest, str) or not self.protocol_digest:
+            raise RsiPreregProtocolError(
+                "protocol_digest ausente no RsiPreregProtocol",
+                reason="prereg_protocol_digest_missing",
+            )
+        if not _HEX64_RE.match(self.protocol_digest):
+            raise RsiPreregProtocolError(
+                f"protocol_digest malformado (esperado 64 hex minúsculos): {self.protocol_digest!r}",
+                reason="prereg_protocol_digest_malformed",
+            )
+        expected_digest = self.compute_digest()
+        if not hmac.compare_digest(self.protocol_digest, expected_digest):
+            raise RsiPreregProtocolError(
+                "Divergência de protocol_digest no RsiPreregProtocol "
+                f"(recebido={self.protocol_digest}, esperado={expected_digest})",
+                reason="prereg_protocol_digest_mismatch",
+            )
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        steps: int = DEFAULT_STEPS,
+        lr: float = DEFAULT_LR,
+        max_weight_norm: float = DEFAULT_MAX_WEIGHT_NORM,
+        max_spectral_norm: float = DEFAULT_MAX_SPECTRAL_NORM,
+        max_1d_rms: float = DEFAULT_MAX_1D_RMS,
+        max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN,
+        max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN,
+        min_entropy: float = 0.0,
+        max_entropy: float | None = None,
+        max_ece_regression_bps: int | None = None,
+        refutation_rules: Sequence[str] = DEFAULT_REFUTATION_RULES,
+        expires_at: int | None = None,
+        protocol_id: str = PREREG_PROTOCOL_SCHEMA_VERSION,
+        digest_algorithm: str = "sha256",
+        now_unix: int | None = None,
+    ) -> "RsiPreregProtocol":
+        """Constrói, calcula o digest canônico e valida um RsiPreregProtocol congelado."""
+        rules_tuple = tuple(refutation_rules)
+        draft = cls(
+            steps=steps,
+            lr=lr,
+            max_weight_norm=max_weight_norm,
+            max_spectral_norm=max_spectral_norm,
+            max_1d_rms=max_1d_rms,
+            max_loss_delta=max_loss_delta,
+            max_purity_delta=max_purity_delta,
+            min_entropy=min_entropy,
+            max_entropy=max_entropy,
+            max_ece_regression_bps=max_ece_regression_bps,
+            refutation_rules=rules_tuple,
+            expires_at=expires_at,
+            protocol_id=protocol_id,
+            digest_algorithm=digest_algorithm,
+            protocol_digest="",
+        )
+        draft._validate_fields(now_unix=now_unix)
+        digest = draft.compute_digest()
+        locked = cls(
+            steps=draft.steps,
+            lr=draft.lr,
+            max_weight_norm=draft.max_weight_norm,
+            max_spectral_norm=draft.max_spectral_norm,
+            max_1d_rms=draft.max_1d_rms,
+            max_loss_delta=draft.max_loss_delta,
+            max_purity_delta=draft.max_purity_delta,
+            min_entropy=draft.min_entropy,
+            max_entropy=draft.max_entropy,
+            max_ece_regression_bps=draft.max_ece_regression_bps,
+            refutation_rules=draft.refutation_rules,
+            expires_at=draft.expires_at,
+            protocol_id=draft.protocol_id,
+            digest_algorithm=draft.digest_algorithm,
+            protocol_digest=digest,
+        )
+        locked.verify(now_unix=now_unix)
+        return locked
+
+
+def validate_prereg_protocol(
+    protocol: Any,
+    *,
+    now_unix: int | None = None,
+) -> RsiPreregProtocol:
+    """Ponto único de validação fail-closed para RsiPreregProtocol antes do passo 0."""
+    if protocol is None:
+        raise RsiPreregProtocolError(
+            "RsiPreregProtocol obrigatório ausente antes do passo 0",
+            reason="prereg_protocol_missing",
+        )
+    if not isinstance(protocol, RsiPreregProtocol):
+        raise RsiPreregProtocolError(
+            f"prereg_protocol deve ser RsiPreregProtocol, recebido: {type(protocol).__name__}",
+            reason="prereg_protocol_invalid_type",
+        )
+    protocol.verify(now_unix=now_unix)
+    return protocol
+
+
+# ==============================================================================
 # LOOP DE TREINO COMPARTILHADO
 # ==============================================================================
 
@@ -574,12 +868,12 @@ def run_training_loop(
     key,
     *,
     loss_fn,
+    prereg_protocol: RsiPreregProtocol | None = None,
+    protocol_now_unix: int | None = None,
     loss_extra_args=(),
     value_and_grad_fn=value_and_grad,
     sample_pair_fn=sample_pair,
     density_matrix_fn=density_matrix,
-    steps=DEFAULT_STEPS,
-    lr=DEFAULT_LR,
     mode=DEFAULT_MODE,
     optimizer=DEFAULT_OPTIMIZER,
     n_samples=DEFAULT_ENSEMBLE_N,
@@ -587,9 +881,6 @@ def run_training_loop(
     clip_norm=DEFAULT_CLIP_NORM,
     eig_jitter=DEFAULT_EIG_JITTER,
     weight_decay=DEFAULT_WEIGHT_DECAY,
-    max_weight_norm=DEFAULT_MAX_WEIGHT_NORM,
-    max_spectral_norm=DEFAULT_MAX_SPECTRAL_NORM,
-    max_1d_rms=DEFAULT_MAX_1D_RMS,
     warmup_steps=DEFAULT_WARMUP_STEPS,
     max_backtrack_steps=DEFAULT_MAX_BACKTRACK_STEPS,
     eval_key=None,
@@ -607,11 +898,24 @@ def run_training_loop(
     replay_capacity=0,
     calibration_evaluator=None,
     calibration_window=1,
-    max_ece_regression_bps=None,
 ):
-    """Executa o loop de treino RSI com guardas de NaN, rollback, clipping,
-    warmup, backtracking e hooks opcionais de EWC/replay e calibração ACAL.
+    """Executa o loop de treino RSI sob contrato RsiPreregProtocol travado e fail-closed.
+
+    Valida o ``prereg_protocol`` imutável (incluindo digest SHA-256/BLAKE3 e expiração)
+    antes do passo 0, abortando fail-closed sem mutar o estado em caso de ausência,
+    expiração ou adulteração.
     """
+    protocol = validate_prereg_protocol(prereg_protocol, now_unix=protocol_now_unix)
+    steps = protocol.steps
+    lr = protocol.lr
+    max_weight_norm = protocol.max_weight_norm
+    max_spectral_norm = protocol.max_spectral_norm
+    max_1d_rms = protocol.max_1d_rms
+    max_ece_regression_bps = protocol.max_ece_regression_bps
+    max_purity_delta = protocol.max_purity_delta
+    max_loss_delta = protocol.max_loss_delta
+    active_rules = frozenset(protocol.refutation_rules)
+
     params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     ewc_enabled = (
         float(ewc_lambda) > 0.0 and ewc_reference_params is not None and ewc_fisher_diag is not None
@@ -651,8 +955,11 @@ def run_training_loop(
     metric_keys.extend(["loss", grad_norm_key, "weight_norm", "states"])
 
     hist = {k: [] for k in metric_keys}
+    hist["prereg_protocol_digest"] = protocol.protocol_digest
+    hist["prereg_protocol_id"] = protocol.protocol_id
     hist["aborted"] = False
     hist["abort_reason"] = None
+    hist["abort_details"] = None
     if ewc_enabled:
         hist["ewc_penalty"] = []
     if replay_enabled:
@@ -662,8 +969,16 @@ def run_training_loop(
         hist["acal_calibration"] = []
         hist["acal_calibration_summary"] = None
 
-    max_purity_delta = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
-    max_loss_delta = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    def _record_abort(rule: str, reason: str, step_idx: int, **extra: Any) -> None:
+        hist["aborted"] = True
+        hist["abort_reason"] = reason
+        hist["abort_details"] = {
+            "protocol_digest": protocol.protocol_digest,
+            "reason": reason,
+            "rule": rule,
+            "step": int(step_idx),
+            **extra,
+        }
 
     for step in range(steps):
         if train_key_mode == "stochastic":
@@ -703,13 +1018,15 @@ def run_training_loop(
             )
 
         if not bool(jnp.isfinite(loss)):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite loss at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite loss at step {step}", step, metric="loss"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
         if not _all_finite(grads):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite grads at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite grads at step {step}", step, metric="grads"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
 
@@ -739,8 +1056,12 @@ def run_training_loop(
             )
 
             if not _all_finite(cand_params):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite params at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite params at step {step}",
+                    step,
+                    metric="params",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
@@ -761,8 +1082,12 @@ def run_training_loop(
                 density_matrix_fn=density_matrix_fn,
             )
             if not (bool(jnp.isfinite(S_val)) and bool(jnp.isfinite(P_val))):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite S at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite S at step {step}",
+                    step,
+                    metric="S",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
@@ -784,6 +1109,17 @@ def run_training_loop(
             break
 
         if not accepted:
+            if "backtrack_exhausted" in active_rules:
+                _record_abort(
+                    "backtrack_exhausted",
+                    "prereg_backtrack_exhausted",
+                    step,
+                    max_backtrack_steps=int(max_backtrack_steps),
+                    max_loss_delta=float(max_loss_delta),
+                    max_purity_delta=float(max_purity_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
             cand_params, cand_opt_state = params, opt_state
             S_val = hist["S"][-1]
             eval_loss = prev_loss
@@ -827,6 +1163,49 @@ def run_training_loop(
             hist["ewc_penalty"].append(step_ewc_penalty)
         if replay_enabled:
             hist["replay_loss"].append(step_replay_loss)
+
+        if "weight_norm_exceeded" in active_rules and weight_norm > max_weight_norm + 1e-6:
+            _record_abort(
+                "weight_norm_exceeded",
+                "prereg_weight_norm_exceeded",
+                step,
+                observed_weight_norm=weight_norm,
+                max_weight_norm=float(max_weight_norm),
+            )
+            print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+            break
+
+        if "loss_delta_exceeded" in active_rules and prev_loss is not None:
+            observed_loss_delta = float(eval_loss) - float(prev_loss)
+            if observed_loss_delta > max_loss_delta + 1e-9:
+                _record_abort(
+                    "loss_delta_exceeded",
+                    "prereg_loss_delta_exceeded",
+                    step,
+                    observed_loss_delta=observed_loss_delta,
+                    max_loss_delta=float(max_loss_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
+        if "entropy_out_of_band" in active_rules:
+            observed_s = float(S_val)
+            below_min = observed_s < float(protocol.min_entropy) - 1e-6
+            above_max = protocol.max_entropy is not None and observed_s > float(
+                protocol.max_entropy
+            )
+            if below_min or above_max:
+                _record_abort(
+                    "entropy_out_of_band",
+                    "prereg_entropy_out_of_band",
+                    step,
+                    observed_entropy=observed_s,
+                    min_entropy=float(protocol.min_entropy),
+                    max_entropy=protocol.max_entropy,
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
         if calibration_evaluator is not None and (
             (step + 1) % cal_window == 0 or step == steps - 1
         ):
@@ -838,7 +1217,11 @@ def run_training_loop(
                 **cal_metrics.to_dict(),
             }
             hist["acal_calibration"].append(window_entry)
-            if max_ece_regression_bps is not None and len(hist["acal_calibration"]) >= 2:
+            if (
+                "ece_regression_exceeded" in active_rules
+                and max_ece_regression_bps is not None
+                and len(hist["acal_calibration"]) >= 2
+            ):
                 baseline_entry = {
                     k: hist["acal_calibration"][0][k]
                     for k in rsi_evidence.ACAL_CALIBRATION_KEYS_ORDERED
@@ -850,8 +1233,14 @@ def run_training_loop(
                     max_ece_bps=10_000,
                 )
                 if verdict.aborted:
-                    hist["aborted"] = True
-                    hist["abort_reason"] = verdict.reason
+                    _record_abort(
+                        "ece_regression_exceeded",
+                        verdict.reason,
+                        step,
+                        max_ece_regression_bps=int(max_ece_regression_bps),
+                        observed_ece_bps=int(cal_metrics.ece_bps),
+                        baseline_ece_bps=int(baseline_entry["ece_bps"]),
+                    )
                     print(f"    [!] Abortando treino (gate ACAL): {hist['abort_reason']}")
                     break
 
@@ -1004,6 +1393,38 @@ def _get_git_commit(repo_dir=None):
     return rsi_provenance.get_git_commit(repo_dir)
 
 
+def compute_initial_state_sha256(state) -> str:
+    """Calcula SHA-256 deterministico do estado inicial RSIState."""
+    hasher = hashlib.sha256()
+    for key in ("B", "W1", "b1", "W2", "b2", "Lambda", "I", "J"):
+        arr = np.ascontiguousarray(np.asarray(getattr(state, key), dtype=np.float64))
+        hasher.update(key.encode("utf-8"))
+        hasher.update(str(arr.shape).encode("utf-8"))
+        hasher.update(arr.tobytes())
+    hasher.update(f"dim={int(state.dim)}".encode())
+    return hasher.hexdigest()
+
+
+def compute_harness_sha256(script_path: str | Path) -> str:
+    """Calcula SHA-256 do arquivo de codigo do harness de treino/avaliacao."""
+    path = Path(script_path).resolve()
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def estimate_training_flops(dim: int, n_samples: int, steps: int) -> float:
+    """Estima o orcamento de FLOPs do loop de treino RSI (sempre > 0)."""
+    d = max(1, int(dim))
+    n = max(1, int(n_samples))
+    s = max(1, int(steps))
+    # 3 camadas densas (B, W1, W2) em forward + backward + eigvalsh(dim x dim) por passo
+    per_step = float(6 * n * (3 * d * d) + 4 * d * d * d)
+    return float(s * per_step)
+
+
 def build_metadata(
     args,
     *,
@@ -1011,6 +1432,10 @@ def build_metadata(
     eig_jitter=0.0,
     train_key_mode="stochastic",
     git_commit=None,
+    initial_model_sha256=None,
+    harness_sha256=None,
+    seeds=None,
+    compute_cost=None,
 ):
     hyperparams = rsi_provenance.build_training_hyperparams(
         seed=int(args.seed),
@@ -1028,12 +1453,17 @@ def build_metadata(
         max_weight_norm=float(getattr(args, "max_weight_norm", DEFAULT_MAX_WEIGHT_NORM)),
         warmup_steps=int(getattr(args, "warmup_steps", DEFAULT_WARMUP_STEPS)),
     )
+    resolved_seeds = [int(args.seed)] if seeds is None else [int(s) for s in seeds]
     return rsi_provenance.build_training_metadata(
         script_version=script_version,
         hyperparams=hyperparams,
         git_commit=_get_git_commit() if git_commit is None else git_commit,
         jax_module=jax,
         numpy_module=np,
+        initial_model_sha256=initial_model_sha256,
+        harness_sha256=harness_sha256,
+        seeds=resolved_seeds,
+        compute_cost=compute_cost,
     )
 
 
