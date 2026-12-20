@@ -37,6 +37,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.acal_ablation_verdict import (
+    AblationVerdict,
+    evaluate_ood_episodes_ablation,
+)
 from arkhe_runtime.agi_eval_protocol import (
     AgiCapabilityProfile,
     AgiEvaluationHarness,
@@ -651,6 +655,7 @@ class AgiDef01RunResult:
     receipt: AgiDef01EvidenceReceipt
     episodes: tuple[AgiDef01EpisodeRecord, ...]
     f1_to_f6: AgiDef01F1ToF6Context | None = None
+    ablation_verdict: AblationVerdict | None = None
 
 
 @runtime_checkable
@@ -823,6 +828,7 @@ def _run_ood_pillar(
                 metadata={
                     "meta_tracking_accuracy": round(cand_meta_score, 6),
                     "ood_pred_score": round(cand_ood_pred_score, 6),
+                    "self_report_active": bool(cand_meta_score > 0.0),
                 },
             )
         )
@@ -839,8 +845,11 @@ def _run_ood_pillar(
             seed=seed,
         )
         base_self = SelfModel(identity=f"agi-def-01-base-{seed}")
-        base_self.lesion_attention_schema()
-        base_self.lesion_metacognition()
+        ast_lesion_res = base_self.lesion_attention_schema()
+        meta_lesion_res = base_self.lesion_metacognition()
+        base_lesion_applied = bool(
+            ast_lesion_res.get("applied", False) and meta_lesion_res.get("applied", False)
+        )
         for idx, sample in enumerate(id_train):
             base_model.propose_and_apply(
                 sample, f"id-b-{seed}-{idx}", reward=_source_reward(sample)
@@ -897,8 +906,10 @@ def _run_ood_pillar(
                 inference_ms=max(base_wall_ms, 1e-4),
                 state_digest=compute_weights_hash(base_model._encoder_weights()),
                 metadata={
+                    "lesion_applied": base_lesion_applied,
                     "meta_tracking_accuracy": round(base_meta_score, 6),
                     "ood_pred_score": round(base_ood_pred_score, 6),
+                    "self_report_active": bool(base_meta_score > 0.0),
                 },
             )
         )
@@ -1895,11 +1906,27 @@ def run_agi_def_01_prereg_harness(
         expected_prereg_digest=prereg_digest,
         expected_manifest_digest=manifest_digest,
     )
+    ablation_verdict = evaluate_ood_episodes_ablation(
+        ood_episodes,
+        protocol_id=f"agi-def-01-ood-acal-{valid_spec.experiment_id}",
+        min_seeds=min(len(valid_spec.seeds), valid_spec.min_seeds)
+        if len(valid_spec.seeds) >= 5
+        else valid_spec.min_seeds,
+        alpha=valid_spec.alpha,
+        min_degradation=valid_spec.min_ood_gain,
+        min_ood_score=valid_spec.min_ood_score,
+        max_budget_ratio=valid_spec.max_budget_ratio,
+        ood_score=ood_outcome.candidate_mean,
+        budget_ratio=compute_budget.budget_ratio,
+        require_external_replication=valid_spec.require_external_replication,
+        external_replication_verified=effective_ext_verified,
+    )
     return AgiDef01RunResult(
         spec=valid_spec,
         receipt=signed_receipt,
         episodes=all_episodes,
         f1_to_f6=None,
+        ablation_verdict=ablation_verdict,
     )
 
 
@@ -2475,11 +2502,27 @@ def evaluate_agi_def_01_with_f1_to_f6(
             f6_bundle=f6_bundle,
             f6_decision=f6_decision,
         )
+    ablation_verdict = evaluate_ood_episodes_ablation(
+        ood_episodes,
+        protocol_id=f"agi-def-01-ood-acal-{valid_spec.experiment_id}",
+        min_seeds=min(len(valid_spec.seeds), valid_spec.min_seeds)
+        if len(valid_spec.seeds) >= 5
+        else valid_spec.min_seeds,
+        alpha=valid_spec.alpha,
+        min_degradation=valid_spec.min_ood_gain,
+        min_ood_score=valid_spec.min_ood_score,
+        max_budget_ratio=valid_spec.max_budget_ratio,
+        ood_score=ood_outcome.candidate_mean,
+        budget_ratio=compute_budget.budget_ratio,
+        require_external_replication=valid_spec.require_external_replication,
+        external_replication_verified=ext_verified,
+    )
     return AgiDef01RunResult(
         spec=valid_spec,
         receipt=signed_receipt,
         episodes=all_episodes,
         f1_to_f6=f1_to_f6,
+        ablation_verdict=ablation_verdict,
     )
 
 

@@ -436,6 +436,27 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
         (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
         vetoReason = allowed ? bytes32(0) : reasonCode;
     }
+
+    /// @inheritdoc ISafetyPlane
+    function isStrictContextAllowed(StrictSafetyContext calldata ctx, bytes calldata)
+        public
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        (allowed, reasonCode) = isActionAllowed(ctx.proposalHash, ctx.modelId);
+        vetoReason = allowed ? bytes32(0) : reasonCode;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function evaluateStrictAction(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
+    {
+        return isStrictContextAllowed(ctx, payload);
+    }
 }
 
 /// @title SeamS7Stub

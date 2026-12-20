@@ -38,7 +38,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
             </p>
           </div>
           @if (currentlyPlaying()) {
-            <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-cyan-950/80 border border-cyan-700/60 text-cyan-300 text-xs font-mono animate-pulse">
+            <div class="craft-status-indicator px-3 py-1.5 rounded-full bg-cyan-950 border border-cyan-500 text-cyan-200 text-xs font-mono">
               <mat-icon class="text-sm" svgIcon="volume_up"></mat-icon>
               <span>Reproduzindo Alvo {{ currentlyPlaying() }} ({{ audioPlayProgress().toFixed(0) }}%)</span>
             </div>

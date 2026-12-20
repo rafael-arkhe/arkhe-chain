@@ -5,9 +5,9 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
-import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
+import {IDualFactorGroth16Verifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
-import {IHTNStepVerifier} from "./IHTNStepVerifier.sol";
+import {IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
@@ -36,6 +36,7 @@ contract ActionGate {
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
     error NonProductionOpenACVerifier();
+    error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
 
     enum ActionType {
         CHAT,
@@ -56,6 +57,7 @@ contract ActionGate {
         uint256[2][2] b;
         uint256[2] c;
         uint256[2] publicInputs;
+        bytes32 workloadId;
         bytes teeAttestation;
     }
 
@@ -81,6 +83,7 @@ contract ActionGate {
         ActionType actionType;
         string dappName;
         bytes32 proofSchemeId;
+        bytes32 workloadId;
         bytes proofEnvelope;
         bytes32[] proofPublicInputs;
         bytes teeAttestation;
@@ -184,6 +187,13 @@ contract ActionGate {
     );
     event DefaultActionScopeUpdated(bytes32 indexed previousScope, bytes32 indexed newScope);
     event HtnStepVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event PlanHorizonHalted(
+        bytes32 indexed planId,
+        uint256 indexed stepIndex,
+        bytes32 indexed reasonCode,
+        bytes32 proposalHash,
+        bytes32 modelId
+    );
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
     uint256 public constant CAP_TYPED_ACTION = 1 << 1;
@@ -258,6 +268,9 @@ contract ActionGate {
     address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
     IBitLlmReceiptValidator public bitLlmReceiptValidator;
+    mapping(bytes32 => bool) public planHalted;
+    mapping(bytes32 => bytes32) public planHaltReason;
+    mapping(bytes32 => uint256) public planHaltedAtStep;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -611,7 +624,9 @@ contract ActionGate {
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
-        bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+        bytes32 htnDigest = req.workloadId == bytes32(0)
+            ? keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash))
+            : keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash, req.workloadId));
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -634,20 +649,22 @@ contract ActionGate {
     }
 
     /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
-    ///         vinculando `(messageHash, modelId)` no corpo escalar do esquema ativo.
-    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
-    function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
-        public
-        pure
-        returns (bytes32[] memory expectedInputs)
-    {
+    ///         vinculando `(messageHash, workloadId)` no corpo escalar do esquema ativo.
+    /// @dev `messageHash` já compromete `modelId` em `computeRequestV2MessageHash`.
+    ///      Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
+    function computeExpectedProofPublicInputs(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32, /* modelId */
+        bytes32 workloadId
+    ) public pure returns (bytes32[] memory expectedInputs) {
         uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
         if (modulus == 0) {
             revert InvalidScheme();
         }
         expectedInputs = new bytes32[](2);
         expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
-        expectedInputs[1] = bytes32(uint256(modelId) % modulus);
+        expectedInputs[1] = bytes32(uint256(workloadId) % modulus);
     }
 
     function _proofSchemeScalarModulus(bytes32 proofSchemeId) internal pure returns (uint256) {
@@ -897,6 +914,18 @@ contract ActionGate {
                     return _shortCircuitGFail(typedSkillReason, req.proposalHash);
                 }
             }
+            if (req.planId != bytes32(0)) {
+                if (planHalted[req.planId]) {
+                    return _shortCircuitGFail(ReasonCodes.REJECTED_PLAN_HALTED, req.proposalHash);
+                }
+                if (address(htnStepVerifier) != address(0)) {
+                    (bool oodAllowed, bytes32 oodReason) = _verifyOodHorizon(req);
+                    if (!oodAllowed) {
+                        _haltPlanHorizon(req.planId, req.stepIndex, oodReason, req.proposalHash, req.modelId);
+                        return _shortCircuitGFail(oodReason, req.proposalHash);
+                    }
+                }
+            }
             if ((req.capabilityFlags & CAP_HTN_STEP) != 0) {
                 (bool htnAllowed, bytes32 htnReason) = _verifyHtnStep(req.planId, req.stepIndex, req.parentReceiptHash);
                 if (!htnAllowed) {
@@ -905,10 +934,13 @@ contract ActionGate {
             }
         }
 
-        // 6. Resolução do modelo via ModelRegistry (S3) e verificação de política/ciclo de vida do esquema de prova
+        // 6. Resolução do modelo via ModelRegistry (S3), bloqueio fail-closed de modelo refutado e política do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash);
+        }
+        if (modelRegistry.isModelRefuted(req.modelId)) {
+            return _shortCircuitGFail(ReasonCodes.REJECTED_MODEL_REFUTED, req.proposalHash);
         }
 
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
@@ -1145,7 +1177,8 @@ contract ActionGate {
                     bytes32(0)
                 );
             }
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
+            (bool dfOk, bytes32 dfReason) =
+                _verifyDualFactor(bn254SchemeId, messageHash, req.workloadId, req.dualFactor);
             if (!dfOk) {
                 return (false, dfReason, bytes32(0));
             }
@@ -1182,12 +1215,16 @@ contract ActionGate {
         if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
         }
-        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
-        if (
-            req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
-                || req.proofPublicInputs[1] != expectedInputs[1]
-        ) {
+        if (req.workloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
+        }
+        bytes32[] memory expectedInputs =
+            computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId, req.workloadId);
+        if (req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
+        if (req.proofPublicInputs[1] != expectedInputs[1]) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
         }
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
@@ -1195,8 +1232,9 @@ contract ActionGate {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
         proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
-        (bool teeOk, bytes32 teeReason) =
-            teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
+        (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
+            req.proofSchemeId, messageHash, proofDigest, req.workloadId, req.teeAttestation
+        );
         if (!teeOk) {
             return
                 (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason, bytes32(0));
@@ -1427,23 +1465,37 @@ contract ActionGate {
     }
 
     /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
-    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
-    function _verifyDualFactor(bytes32 messageHash, bytes32 modelId, DualFactorProof memory dualFactor)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
+    ///      vinculadas ao mesmo digest `messageHash` e ao mesmo `workloadId` não nulo. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 requestWorkloadId,
+        DualFactorProof memory dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
         if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
         if (zkVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
+        if (
+            requestWorkloadId != bytes32(0) && dualFactor.workloadId != bytes32(0)
+                && requestWorkloadId != dualFactor.workloadId
+        ) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
+        bytes32 effectiveWorkloadId = dualFactor.workloadId != bytes32(0) ? dualFactor.workloadId : requestWorkloadId;
+        if (effectiveWorkloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
 
         uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
-        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
-        if (dualFactor.publicInputs[0] != expectedMsgField || dualFactor.publicInputs[1] != expectedModelField) {
+        uint256 expectedWorkloadField = uint256(effectiveWorkloadId) % BN254_SCALAR_FIELD;
+        if (dualFactor.publicInputs[0] != expectedMsgField) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+        if (dualFactor.publicInputs[1] != expectedWorkloadField) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
 
         bool zkOk = IDualFactorGroth16Verifier(zkVerifier)
@@ -1452,9 +1504,13 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
 
-        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(messageHash, dualFactor.teeAttestation);
+        bytes32 proofDigest = keccak256(abi.encode(dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs));
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(
+                proofSchemeId, messageHash, proofDigest, effectiveWorkloadId, dualFactor.teeAttestation
+            );
         if (!teeOk) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
         }
 
         return (true, ReasonCodes.APPROVED);
@@ -1522,6 +1578,52 @@ contract ActionGate {
             return (true, ReasonCodes.APPROVED);
         } catch {
             return (false, ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        }
+    }
+
+    /// @dev Avalia o contexto OOD de um passo multi-passo em modo estritamente fail-closed antes de `chat()`.
+    function _verifyOodHorizon(ActionRequestV2 memory req) internal view returns (bool allowed, bytes32 reasonCode) {
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_HTN_VERIFIER_UNSET);
+        }
+        bytes32 effectiveScope = req.actionScope != bytes32(0) ? req.actionScope : defaultActionScope;
+        IHTNStepVerifier.OodStepContext memory ctx = IHTNStepVerifier.OodStepContext({
+            planId: req.planId,
+            stepIndex: req.stepIndex,
+            parentReceiptHash: req.parentReceiptHash,
+            proposalHash: req.proposalHash,
+            modelId: req.modelId,
+            actionScope: effectiveScope,
+            capabilityFlags: req.capabilityFlags
+        });
+        try IHTNOodStepVerifier(verifierAddr).verifyOodStep(ctx) returns (bool inDistribution, bytes32 reason) {
+            if (!inDistribution) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION);
+        }
+    }
+
+    /// @dev Interrompe permanentemente o horizonte do `planId` em modo fail-closed após violação OOD.
+    function _haltPlanHorizon(
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 reasonCode,
+        bytes32 proposalHash,
+        bytes32 modelId
+    ) private {
+        if (!planHalted[planId]) {
+            planHalted[planId] = true;
+            planHaltReason[planId] = reasonCode;
+            planHaltedAtStep[planId] = stepIndex;
+            emit PlanHorizonHalted(planId, stepIndex, reasonCode, proposalHash, modelId);
+        }
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr != address(0) && verifierAddr.code.length > 0) {
+            try IHTNOodStepVerifier(verifierAddr).haltPlan(planId, stepIndex, reasonCode, proposalHash) {} catch {}
         }
     }
 

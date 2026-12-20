@@ -48,6 +48,38 @@ pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 /// Raio padrão de sonda de perturbação adversarial (em milionésimos = `0.025`).
 pub const DEFAULT_PERTURBATION_RADIUS_E6: u64 = 25_000;
 
+/// Declaração explícita de conflito de interesse (COI) para replicação independente por terceiros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoiDeclaration {
+    /// Indica se existe conflito de interesse declarado (`true` bloqueia em modo fail-closed).
+    pub has_conflict: bool,
+    /// Declaração textual auditável e não vazia confirmando independência do replicador.
+    pub statement: String,
+}
+
+/// Contexto estruturado de identidade e COI da requisição de atestação.
+///
+/// Substitui metadados soltos de identidade na fronteira `verifier.rs`/`ipc.rs`:
+/// fluxos internos declaram explicitamente [`AttestationIdentity::Internal`], enquanto
+/// replicações por terceiros exigem separação criptográfica de chaves Ed25519
+/// (autor vs. replicador) e declaração explícita de ausência de COI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AttestationIdentity {
+    /// Fluxo interno que não envolve replicação independente por terceiros.
+    Internal,
+    /// Replicação independente por terceiros sujeita à separação de chaves e validação de COI.
+    ThirdPartyReplication {
+        /// Chave pública Ed25519 (hexadecimal de 32 bytes) do autor original.
+        author_key_hex: String,
+        /// Chave pública Ed25519 (hexadecimal de 32 bytes) do replicador independente.
+        replicator_key_hex: String,
+        /// Declaração explícita de conflito de interesse (COI).
+        coi: CoiDeclaration,
+    },
+}
+
 /// Estado de revogação reportado pela resposta OCSP/C2PA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +184,8 @@ impl OcspFreshnessEnvelope {
 pub struct AttestationRequest {
     /// Escopo lógico do razão `CommittedFormalState` (ex.: `"default"`).
     pub scope: String,
+    /// Identidade estruturada da requisição e contexto opcional de COI para replicação por terceiros.
+    pub identity: AttestationIdentity,
     pub intent: WorkIntent,
     pub worker: WorkerExecutionRecord,
     pub policy: PolicyBinding,
@@ -201,6 +235,12 @@ pub enum VerifierError {
     AgiGateRejected(String),
     #[error("FAIL_CLOSED: violação constitucional detectada: {0}")]
     ConstitutionalViolation(String),
+    #[error("FAIL_CLOSED: chave {role} inválida na declaração de replicação: {reason}")]
+    InvalidReplicationKey { role: &'static str, reason: String },
+    #[error("FAIL_CLOSED: violação de separação autor/replicador — chave do replicador coincide com a chave do autor ({key_hex})")]
+    SameAuthorAndReplicatorKey { key_hex: String },
+    #[error("FAIL_CLOSED: violação de declaração de COI: {0}")]
+    CoiViolation(String),
     #[error(
         "FAIL_CLOSED: envelope de frescor/revogação OCSP/C2PA ausente, revogado ou expirado: {0}"
     )]
@@ -282,6 +322,9 @@ impl IsolatedAttestationService {
         let intent_digest = req.intent.digest();
         let operation_id = req.intent.operation_id();
         let worker_digest = req.worker.digest();
+
+        // 0. Validar separação criptográfica de chaves autor/replicador e declaração de COI.
+        self.validate_identity_and_coi(req)?;
 
         // 1. Verificar identidade e diário durável de replay (INV-ARKHE-07).
         if req.intent.request_identity.0 == Digest32::ZERO {
@@ -398,6 +441,62 @@ impl IsolatedAttestationService {
         };
         SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))
+    }
+
+    fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
+        match &req.identity {
+            AttestationIdentity::Internal => Ok(()),
+            AttestationIdentity::ThirdPartyReplication {
+                author_key_hex,
+                replicator_key_hex,
+                coi,
+            } => {
+                let author_vk = Self::parse_ed25519_key_hex("autor", author_key_hex)?;
+                let replicator_vk = Self::parse_ed25519_key_hex("replicador", replicator_key_hex)?;
+                if author_vk.to_bytes() == replicator_vk.to_bytes() {
+                    return Err(VerifierError::SameAuthorAndReplicatorKey {
+                        key_hex: hex::encode(author_vk.to_bytes()),
+                    });
+                }
+                if coi.has_conflict {
+                    return Err(VerifierError::CoiViolation(
+                        "conflito de interesse declarado (has_conflict = true) impede atestação de replicação independente"
+                            .into(),
+                    ));
+                }
+                if coi.statement.trim().is_empty() {
+                    return Err(VerifierError::CoiViolation(
+                        "declaração de ausência de COI vazia ou ausente".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn parse_ed25519_key_hex(role: &'static str, raw: &str) -> Result<VerifyingKey, VerifierError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(VerifierError::InvalidReplicationKey {
+                role,
+                reason: "chave hexadecimal ausente".into(),
+            });
+        }
+        let bytes = hex::decode(trimmed).map_err(|err| VerifierError::InvalidReplicationKey {
+            role,
+            reason: format!("hexadecimal inválido: {err}"),
+        })?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| VerifierError::InvalidReplicationKey {
+                role,
+                reason: "chave pública Ed25519 deve ter exatamente 32 bytes (64 caracteres hex)"
+                    .into(),
+            })?;
+        VerifyingKey::from_bytes(&arr).map_err(|err| VerifierError::InvalidReplicationKey {
+            role,
+            reason: format!("ponto Ed25519 inválido: {err}"),
+        })
     }
 
     fn verify_evidence_binding(&self, req: &AttestationRequest, worker_digest: Digest32) -> bool {

@@ -206,7 +206,7 @@ async fn run(args: Args) -> Result<()> {
     let distributor = LeaseDistributor::new(xclock, evm, bus, config)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let ready = Arc::new(AtomicBool::new(true));
+    let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = admin_listen {
         let registry = Arc::new(HealthRegistry::new("arkhe-lease-distributor").with_check(
@@ -233,6 +233,7 @@ async fn run(args: Args) -> Result<()> {
         &distributor,
         Duration::from_millis(args.poll_interval_ms.max(100)),
         args.heartbeat_file.as_deref(),
+        Arc::clone(&ready),
         shutdown_rx,
     )
     .await;

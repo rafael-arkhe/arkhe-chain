@@ -94,6 +94,7 @@ async fn links_ood_fault_to_verified_autonomous_recovery() {
                 anchor_state: Some("VERIFIED_NOMINAL".into()),
                 action: Some("RESTORE_SAFE_ENVELOPE".into()),
                 outcome: Some("RECOVERED".into()),
+                ..EpisodicReceiptMetadata::default()
             },
         )
         .await

@@ -22,7 +22,6 @@ blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 reqwest.workspace = true
@@ -35,8 +34,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-anonymize = { path = "../arkhe-anonymize" }
+arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 ed25519-dalek.workspace = true
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 
 [[bin]]
 name = "arkhe-provenance-mcp"
