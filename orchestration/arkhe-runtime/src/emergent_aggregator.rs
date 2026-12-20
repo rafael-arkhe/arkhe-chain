@@ -214,15 +214,95 @@ impl PersistedCorrelatedAuditLine {
     }
 }
 
+/// Capacidade padrão da fila limitada do actor de escrita NDJSON.
+pub const DEFAULT_NDJSON_AUDIT_QUEUE_CAPACITY: usize = 256;
+
+/// Configuração fail-closed para o sink durável NDJSON (`NdjsonCorrelatedAuditSink`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NdjsonAuditSinkConfig {
+    /// Capacidade máxima da fila limitada (`mpsc::channel`) entre produtores assíncronos
+    /// e o actor de escrita dedicado em thread bloqueante.
+    pub queue_capacity: usize,
+}
+
+impl Default for NdjsonAuditSinkConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: DEFAULT_NDJSON_AUDIT_QUEUE_CAPACITY,
+        }
+    }
+}
+
+impl NdjsonAuditSinkConfig {
+    /// Cria uma configuração explícita com a capacidade de fila informada.
+    #[must_use]
+    pub const fn new(queue_capacity: usize) -> Self {
+        Self { queue_capacity }
+    }
+
+    /// Valida invariantes fail-closed da configuração antes de inicializar o sink.
+    pub fn validate(&self) -> Result<(), NdjsonAuditSinkError> {
+        if self.queue_capacity == 0 {
+            return Err(NdjsonAuditSinkError::InvalidConfig(
+                "queue_capacity must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Erros fail-closed emitidos pela interface de escrita do `NdjsonCorrelatedAuditSink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NdjsonAuditSinkError {
+    /// Configuração inválida rejeitada antes da abertura do sink.
+    InvalidConfig(String),
+    /// Sink explicitamente indisponível (falha injetada ou estado degradado).
+    Unavailable,
+    /// Fila limitada do actor de escrita atingiu sua capacidade máxima (backpressure fail-closed).
+    QueueFull { capacity: usize },
+    /// Actor de escrita dedicado foi encerrado e não aceita novos registros.
+    ActorClosed,
+}
+
+impl std::fmt::Display for NdjsonAuditSinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfig(reason) => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: invalid correlated audit sink config: {reason}"
+                )
+            }
+            Self::Unavailable => write!(f, "FAIL_CLOSED: correlated audit sink unavailable"),
+            Self::QueueFull { capacity } => write!(
+                f,
+                "FAIL_CLOSED: correlated audit sink write queue full (capacity={capacity})"
+            ),
+            Self::ActorClosed => {
+                write!(f, "FAIL_CLOSED: correlated audit sink writer actor closed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NdjsonAuditSinkError {}
+
 /// Durable append-only NDJSON sink for signed [`CorrelatedAuditRecord`]s with `sync_data` durability.
 pub struct NdjsonCorrelatedAuditSink {
     path: PathBuf,
+    config: NdjsonAuditSinkConfig,
     write_lock: Mutex<()>,
     unavailable: AtomicBool,
 }
 
 impl NdjsonCorrelatedAuditSink {
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_with_config(path, NdjsonAuditSinkConfig::default())
+    }
+
+    /// Abre o sink NDJSON aplicando validação fail-closed sobre [`NdjsonAuditSinkConfig`].
+    pub fn open_with_config(path: PathBuf, config: NdjsonAuditSinkConfig) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -241,6 +321,7 @@ impl NdjsonCorrelatedAuditSink {
             })?;
         Ok(Self {
             path,
+            config,
             write_lock: Mutex::new(()),
             unavailable: AtomicBool::new(false),
         })
@@ -249,6 +330,12 @@ impl NdjsonCorrelatedAuditSink {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna a configuração ativa do sink NDJSON.
+    #[must_use]
+    pub fn config(&self) -> &NdjsonAuditSinkConfig {
+        &self.config
     }
 
     /// Injects a fail-closed persistence fault for testing.
@@ -352,8 +439,7 @@ pub fn verify_correlated_audit_log(
             .map_err(|e| format!("line {}: {e}", idx + 1))?;
         if rec.error_code.is_empty() {
             if let Some(att) = rec.acal_attestation.as_ref() {
-                validate_acal_tau_discipline(att)
-                    .map_err(|e| format!("line {}: {e}", idx + 1))?;
+                validate_acal_tau_discipline(att).map_err(|e| format!("line {}: {e}", idx + 1))?;
             }
         }
         let expected_prev = last_hash_by_instance
