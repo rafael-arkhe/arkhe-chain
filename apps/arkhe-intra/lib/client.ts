@@ -56,3 +56,159 @@ export function extractInviteTokenFromHash(hash: string | null | undefined): str
   }
   return null;
 }
+
+export type BulkInviteRole = 'author' | 'reviewer';
+
+export type BulkInviteRow = {
+  email: string;
+  role: BulkInviteRole;
+};
+
+export type BulkInviteParseResult = {
+  rows: BulkInviteRow[];
+  duplicates: number;
+  invalid: string[];
+  truncated: number;
+};
+
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizeHeaderToken(value: string): string {
+  return stripWrappingQuotes(value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z]/g, '');
+}
+
+function normalizeBulkInviteEmail(value: string): string | null {
+  const email = stripWrappingQuotes(value).toLowerCase();
+  if (!email || email.length > 254) return null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  return email;
+}
+
+function parseBulkInviteRole(value: string): BulkInviteRole | null {
+  const normalized = normalizeHeaderToken(value);
+  if (normalized === 'author' || normalized === 'autoria' || normalized === 'autor' || normalized === 'autora') {
+    return 'author';
+  }
+  if (normalized === 'reviewer' || normalized === 'revisao' || normalized === 'revisor' || normalized === 'revisora') {
+    return 'reviewer';
+  }
+  return null;
+}
+
+function isCsvHeaderRow(cells: string[]): boolean {
+  if (cells.length === 0) return false;
+  const first = normalizeHeaderToken(cells[0]);
+  if (first !== 'email') return false;
+  if (cells.length === 1) return true;
+  const validRoleHeaders = new Set(['', 'role', 'papel', 'funcao', 'perfil']);
+  return cells.slice(1).every(cell => validRoleHeaders.has(normalizeHeaderToken(cell)));
+}
+
+export function parseBulkInviteInput(
+  rawText: string,
+  defaultRole: BulkInviteRole = 'author',
+  maxItems = 50,
+): BulkInviteParseResult {
+  const safeDefaultRole: BulkInviteRole = defaultRole === 'reviewer' ? 'reviewer' : 'author';
+  const limit = Number.isFinite(maxItems) ? Math.max(0, Math.floor(maxItems)) : 50;
+  const rows: BulkInviteRow[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  let duplicates = 0;
+  let truncated = 0;
+
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { rows, duplicates, invalid, truncated };
+  }
+
+  const pushCandidate = (rawEmail: string, role: BulkInviteRole, rawFallback: string) => {
+    const email = normalizeBulkInviteEmail(rawEmail);
+    if (!email) {
+      if (rawFallback) invalid.push(rawFallback);
+      return;
+    }
+    if (seen.has(email)) {
+      duplicates += 1;
+      return;
+    }
+    seen.add(email);
+    if (rows.length >= limit) {
+      truncated += 1;
+      return;
+    }
+    rows.push({ email, role });
+  };
+
+  const lines = rawText.replace(/^\uFEFF/, '').split(/\r?\n/);
+  let sawContentLine = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const commaParts = line.split(',').map(stripWrappingQuotes);
+    const nonEmptyCommaParts = commaParts.filter(Boolean);
+
+    if (!sawContentLine) {
+      sawContentLine = true;
+      const headerCells = line.includes(';') && !line.includes(',')
+        ? line.split(';').map(stripWrappingQuotes)
+        : commaParts;
+      if (isCsvHeaderRow(headerCells)) {
+        continue;
+      }
+    }
+
+    if (!line.includes(';') && nonEmptyCommaParts.length === 2 && !nonEmptyCommaParts[1].includes('@')) {
+      const parsedRole = parseBulkInviteRole(nonEmptyCommaParts[1]);
+      if (!parsedRole) {
+        invalid.push(line);
+        continue;
+      }
+      pushCandidate(nonEmptyCommaParts[0], parsedRole, line);
+      continue;
+    }
+
+    for (const segment of nonEmptyCommaParts) {
+      const semiParts = segment.split(';').map(stripWrappingQuotes).filter(Boolean);
+      if (semiParts.length === 2 && !semiParts[1].includes('@')) {
+        const parsedRole = parseBulkInviteRole(semiParts[1]);
+        if (!parsedRole) {
+          invalid.push(segment);
+          continue;
+        }
+        pushCandidate(semiParts[0], parsedRole, segment);
+        continue;
+      }
+      for (const token of semiParts) {
+        pushCandidate(token, safeDefaultRole, token);
+      }
+    }
+  }
+
+  return { rows, duplicates, invalid, truncated };
+}
+
+export function formatIssuedInvitesBulkCopy(
+  origin: string,
+  issued: ReadonlyArray<{ email: string; token: string }>,
+): string {
+  const lines: string[] = [];
+  for (const item of issued) {
+    const email = typeof item?.email === 'string' ? item.email.replace(/[\r\n]+/g, ' ').trim() : '';
+    const link = buildInviteRegistrationLink(origin, typeof item?.token === 'string' ? item.token : '');
+    if (!email || !link) continue;
+    lines.push(`${email} — ${link}`);
+  }
+  return lines.join('\n');
+}

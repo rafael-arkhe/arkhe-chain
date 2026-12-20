@@ -1181,3 +1181,93 @@ async fn multi_family_remote_adapters_consensus_authorizes_unprotected_policy_an
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() {
+    let base_cfg = || {
+        RemoteProviderConfig::new(
+            RemoteProviderKind::OpenAi,
+            SecretKey::new("sk-egress-policy-test").unwrap(),
+            "gpt-4.1",
+            "snap-policy-1",
+        )
+        .unwrap()
+    };
+
+    // 1. Rejeita HTTP em texto claro fora de loopback explícito.
+    for rejected_http in [
+        "http://api.openai.com/v1",
+        "http://127.0.0.2:8080/v1",
+        "http://[::ffff:127.0.0.1]:8080/v1",
+    ] {
+        let Err(err) = base_cfg().with_base_url(rejected_http) else {
+            panic!("deve rejeitar URL HTTP não-loopback {rejected_http}");
+        };
+        assert!(
+            matches!(err, ModelProviderError::InvalidRequest(_)),
+            "esperado InvalidRequest para {rejected_http}, obteve {err:?}"
+        );
+    }
+
+    // 2. Rejeita endereços link-local / metadata de nuvem / indefinidos em qualquer esquema.
+    for blocked_url in [
+        "http://169.254.169.254/latest",
+        "https://169.254.169.254/latest",
+        "http://169.254.0.1/v1",
+        "https://169.254.255.254/v1",
+        "http://[fe80::1]/v1",
+        "https://[fe80::1]/v1",
+        "https://[febf::1]/v1",
+        "http://0.0.0.0:8080/v1",
+        "https://0.0.0.0/v1",
+        "http://[::]:8080/v1",
+        "https://[::]/v1",
+        "https://[::ffff:169.254.169.254]/latest",
+        "https://[::ffff:0.0.0.0]/v1",
+    ] {
+        let Err(err) = base_cfg().with_base_url(blocked_url) else {
+            panic!("deve rejeitar URL link-local/metadata/indefinida {blocked_url}");
+        };
+        assert!(
+            matches!(err, ModelProviderError::InvalidRequest(_)),
+            "esperado InvalidRequest para {blocked_url}, obteve {err:?}"
+        );
+
+        // Mesmo com mutação direta do campo público, o construtor do adapter falha fechado.
+        let mut raw = base_cfg();
+        raw.base_url = blocked_url.to_string();
+        let Err(adapter_err) = RemoteModelAdapter::from_config(raw) else {
+            panic!("RemoteModelAdapter::from_config deve rejeitar {blocked_url}");
+        };
+        assert!(
+            matches!(adapter_err, ModelProviderError::InvalidRequest(_)),
+            "esperado InvalidRequest em from_config para {blocked_url}, obteve {adapter_err:?}"
+        );
+    }
+
+    // 3. Preserva loopback explícito em HTTP e endpoints remotos em HTTPS.
+    let (local_base, _state, handle) = start_local_server().await;
+    let loopback_url = format!("{local_base}/openai/v1");
+    let loopback_cfg = base_cfg()
+        .with_base_url(&loopback_url)
+        .expect("http://127.0.0.1:<port> deve permanecer permitido");
+    let loopback_adapter = RemoteModelAdapter::from_config(loopback_cfg)
+        .expect("adapter em http://127.0.0.1:<port> deve inicializar");
+    let proposal = loopback_adapter
+        .propose(&sample_request())
+        .await
+        .expect("requisição offline em http://127.0.0.1:<port> deve funcionar");
+    assert_eq!(proposal.finish_reason, FinishReason::Stop);
+
+    for allowed_url in [
+        "http://[::1]:8080/v1",
+        "http://localhost:8080/v1",
+        "https://api.openai.com/v1",
+    ] {
+        base_cfg()
+            .with_base_url(allowed_url)
+            .unwrap_or_else(|err| panic!("URL permitida {allowed_url} falhou: {err:?}"));
+    }
+
+    handle.abort();
+}

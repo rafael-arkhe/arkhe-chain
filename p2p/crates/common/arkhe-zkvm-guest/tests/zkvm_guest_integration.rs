@@ -1,3 +1,4 @@
+use arkhe_pqc_core::{generate_ml_dsa_65_keypair, MlDsa65PrivateKey};
 use arkhe_zkvm_guest::{
     afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
     compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
@@ -13,12 +14,10 @@ use arkhe_zkvm_guest::{
     TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
 use std::collections::BTreeMap;
 
 fn make_mldsa65_voucher(
-    sk: &ml_dsa_65::PrivateKey,
+    sk: &MlDsa65PrivateKey,
     chain_id: u64,
     verifying_contract: [u8; 20],
     channel_id: [u8; 32],
@@ -34,7 +33,7 @@ fn make_mldsa65_voucher(
     );
     let settlement_digest = hash_blake3(&payload);
     let signature = sk
-        .try_sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
+        .sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .expect("ML-DSA-65 signing must succeed")
         .to_vec();
 
@@ -51,8 +50,8 @@ fn make_mldsa65_voucher(
 
 #[test]
 fn test_guest_verifies_real_mldsa65_settlement_batch_and_rejects_forgeries() {
-    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
-    let pk_bytes = pk.into_bytes().to_vec();
+    let (pk, sk) = generate_ml_dsa_65_keypair().expect("ML-DSA-65 keygen must succeed");
+    let pk_bytes = pk.to_bytes().to_vec();
     let pk_hash = hash_blake3(&pk_bytes);
 
     let chain_id = 31337u64;
@@ -277,7 +276,7 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
 
 #[test]
 fn test_guest_verifies_afir_inference_claim() {
-    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
+    let (pk, sk) = generate_ml_dsa_65_keypair().expect("ML-DSA-65 keygen must succeed");
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root");
@@ -286,7 +285,7 @@ fn test_guest_verifies_afir_inference_claim() {
 
     let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
     let sig = sk
-        .try_sign(&payload, AFIR_INFERENCE_FIPS204_CONTEXT)
+        .sign(&payload, AFIR_INFERENCE_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
 
@@ -298,7 +297,7 @@ fn test_guest_verifies_afir_inference_claim() {
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.into_bytes().to_vec(),
+        prover_pubkey: pk.to_bytes().to_vec(),
         signature_or_evidence: sig,
         tdx_collateral: None,
         zkml_input: None,
@@ -324,7 +323,10 @@ fn test_guest_verifies_afir_inference_claim() {
 
     // Rejeição fail-closed de assinatura AFiR com contexto FIPS 204 vazio (&[])
     let mut empty_ctx_afir = afir.clone();
-    empty_ctx_afir.signature_or_evidence = sk.try_sign(&payload, &[]).unwrap().to_vec();
+    empty_ctx_afir.signature_or_evidence = sk
+        .sign_deterministic_legacy_empty_context(&payload)
+        .unwrap()
+        .to_vec();
     assert!(matches!(
         verify_inference_claim(&empty_ctx_afir),
         Err(GuestError::InvalidInferenceClaim(_))
@@ -333,7 +335,7 @@ fn test_guest_verifies_afir_inference_claim() {
     // Rejeição fail-closed de assinatura AFiR com contexto de liquidação (domínio cruzado)
     let mut wrong_ctx_afir = afir;
     wrong_ctx_afir.signature_or_evidence = sk
-        .try_sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
+        .sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
     assert!(matches!(

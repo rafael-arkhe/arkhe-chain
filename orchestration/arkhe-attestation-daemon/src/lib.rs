@@ -7,16 +7,17 @@ pub mod ledger;
 pub mod verifier;
 
 pub use evidential::{
-    send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_shutdown,
-    AnchorPersistence, EvidentialError, EvidentialIpcCommand, EvidentialIpcResponse,
-    EvidentialService, EvidentialSigningKey, FileAnchorStore, PeerAuthPolicy,
-    SignedEvidentialReceipt, WorkloadIdentity, EVIDENTIAL_MLDSA65_CONTEXT,
+    preview_incremental_mmr_root, send_evidential_ipc_command_pinned,
+    serve_evidential_unix_socket_with_shutdown, AnchorPersistence, EvidentialError,
+    EvidentialIoEnvelope, EvidentialIpcCommand, EvidentialIpcResponse, EvidentialService,
+    EvidentialSigningKey, FileAnchorStore, MmrRootPreview, PeerAuthPolicy, SignedEvidentialReceipt,
+    WorkloadIdentity, DEFAULT_HEALTH_TIMEOUT, DEFAULT_MAX_BLOCKING_OPS, EVIDENTIAL_MLDSA65_CONTEXT,
     EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN, EVIDENTIAL_MLDSA65_SK_LEN,
 };
 
 pub use ipc::{
-    build_health_registry, send_ipc_command, serve_unix_socket,
-    serve_unix_socket_with_persistence_and_shutdown,
+    build_health_registry, build_health_registry_with_envelope, send_ipc_command,
+    serve_unix_socket, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_persistence_policy_and_shutdown,
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
     ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
@@ -31,6 +32,7 @@ pub use ledger::{
     SqliteDurabilitySnapshot,
 };
 pub use verifier::{
-    AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
-    VerifiedHostTelemetry, VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
+    AttestationIdentity, AttestationRequest, CoiDeclaration, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry, VerifierError,
+    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };

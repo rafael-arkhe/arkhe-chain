@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUDIT_ACTION_NAMES,
+  AUDIT_DATE_PRESETS,
+  DEFAULT_AUDIT_QUERY_STATE,
   buildAuditCsv,
   buildAuditJson,
+  buildAuditQueryParams,
   deriveAuditFilterOptions,
   escapeCsvCell,
   filterAuditRows,
@@ -11,6 +14,8 @@ import {
   getAuditActionLabel,
   isDocumentResourceId,
   paginateRows,
+  parseAuditQueryParams,
+  resolveAuditDatePreset,
   triggerBlobDownload,
 } from '../lib/audit-client.mjs';
 
@@ -210,4 +215,102 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
   assert.equal(removed, true);
   assert.equal(created.length, 1);
   assert.deepEqual(revoked, ['blob:mock-1']);
+});
+
+test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {
+  const raw =
+    '?actor=Mariana%20Costa&action=api-key-revoked&from=2026-12-13&to=2026-12-20&order=asc';
+  const parsed = parseAuditQueryParams(raw);
+  assert.deepEqual(parsed, {
+    q: '',
+    actor: 'Mariana Costa',
+    action: 'api-key-revoked',
+    from: '2026-12-13',
+    to: '2026-12-20',
+    order: 'asc',
+    page: 1,
+  });
+
+  const built = buildAuditQueryParams(parsed);
+  assert.equal(built.get('actor'), 'Mariana Costa');
+  assert.equal(built.get('action'), 'api-key-revoked');
+  assert.equal(built.get('from'), '2026-12-13');
+  assert.equal(built.get('to'), '2026-12-20');
+  assert.equal(built.get('order'), 'asc');
+  assert.equal(built.get('page'), null);
+  assert.equal(built.get('q'), null);
+  assert.deepEqual(parseAuditQueryParams(built), parsed);
+
+  const fullState = {
+    q: 'BLAKE3',
+    actor: 'Rafael Mendes',
+    action: 'request_changes',
+    from: '2026-12-01',
+    to: '2026-12-20',
+    order: 'desc',
+    page: 4,
+  };
+  const fullBuilt = buildAuditQueryParams(fullState);
+  assert.equal(fullBuilt.get('order'), null);
+  assert.equal(fullBuilt.get('page'), '4');
+  assert.deepEqual(parseAuditQueryParams(fullBuilt.toString()), fullState);
+});
+
+test('parseAuditQueryParams safely discards malformed values and unknown parameters', () => {
+  const malformed = new URLSearchParams(
+    'from=invalido&to=2026-02-30&page=-3&order=foo&unknown=bar&utm_source=test',
+  );
+  assert.deepEqual(parseAuditQueryParams(malformed), { ...DEFAULT_AUDIT_QUERY_STATE });
+
+  assert.equal(parseAuditQueryParams('page=0').page, 1);
+  assert.equal(parseAuditQueryParams('page=1.5').page, 1);
+  assert.equal(parseAuditQueryParams('page=abc').page, 1);
+  assert.equal(parseAuditQueryParams('from=2026-13-01').from, '');
+  assert.equal(parseAuditQueryParams('to=2026-12-20T10:00:00Z').to, '');
+  assert.equal(parseAuditQueryParams('order=ASC').order, 'asc');
+  assert.deepEqual(parseAuditQueryParams(null), { ...DEFAULT_AUDIT_QUERY_STATE });
+
+  const builtInvalid = buildAuditQueryParams({
+    q: '   ',
+    from: 'invalido',
+    to: '2026-02-30',
+    order: 'foo',
+    page: -3,
+  });
+  assert.equal(builtInvalid.toString(), '');
+});
+
+test('resolveAuditDatePreset deterministically computes 24h, 7d, and 30d ranges from injected now', () => {
+  assert.deepEqual(
+    AUDIT_DATE_PRESETS.map(p => p.id),
+    ['24h', '7d', '30d'],
+  );
+
+  const base = new Date('2026-12-20T15:30:00.000Z');
+  assert.deepEqual(resolveAuditDatePreset('24h', base), {
+    from: '2026-12-19',
+    to: '2026-12-20',
+  });
+  assert.deepEqual(resolveAuditDatePreset('7d', base), {
+    from: '2026-12-13',
+    to: '2026-12-20',
+  });
+  assert.deepEqual(resolveAuditDatePreset('30d', base), {
+    from: '2026-11-20',
+    to: '2026-12-20',
+  });
+
+  // Year and month boundaries
+  const janBase = new Date('2026-01-05T08:00:00.000Z');
+  assert.deepEqual(resolveAuditDatePreset('7d', janBase), {
+    from: '2025-12-29',
+    to: '2026-01-05',
+  });
+  assert.deepEqual(resolveAuditDatePreset('30d', janBase), {
+    from: '2025-12-06',
+    to: '2026-01-05',
+  });
+
+  assert.throws(() => resolveAuditDatePreset('90d', base), RangeError);
+  assert.throws(() => resolveAuditDatePreset('7d', 'not-a-date'), RangeError);
 });

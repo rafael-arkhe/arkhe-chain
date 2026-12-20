@@ -1,6 +1,9 @@
 //! Binário `arkhe-safety-gateway` — gateway federado de E-stop e relayer on-chain.
 
-use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
+use arkhe_health::{
+    axum::spawn_loopback_admin_server, AsyncHealthCheck, ComponentStatus, HealthRegistry,
+    SyncHealthCheck, DEFAULT_CHECK_TIMEOUT,
+};
 use arkhe_safety_gateway::{
     admin_socket::{
         serve_admin_socket, AdminEndpoint, DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
@@ -316,7 +319,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             )
         };
 
-    let ready = Arc::new(AtomicBool::new(true));
+    let ready = Arc::new(AtomicBool::new(false));
 
     let relayer = if let Some(ref mesh_cfg) = quarantine_mesh {
         Some(Arc::new(
@@ -354,6 +357,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     } else {
         cli.allowed_admin_uids
     };
+    let daemon_probe = daemon.clone();
     let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
 
     let read_timeout = Duration::from_millis(cli.admin_read_timeout_ms.max(50));
@@ -363,11 +367,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = cli.admin_listen {
-        let registry = Arc::new(HealthRegistry::new("arkhe-safety-gateway").with_check(
-            SyncHealthCheck::new("gateway_sockets", move || ready_flag.load(Ordering::SeqCst)),
-        ));
+        let registry = build_gateway_health_registry(
+            Arc::clone(&ready),
+            daemon_probe,
+            cli.sidecar_socket.clone(),
+        );
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await
@@ -393,6 +398,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         drain_timeout,
     )
     .await?;
+    ready.store(true, Ordering::SeqCst);
 
     let relayer_loop_handle = if has_onchain_relayer {
         relayer.as_ref().map(|r| Arc::clone(r).spawn_loop())
@@ -493,4 +499,260 @@ async fn run(cli: Cli) -> Result<(), String> {
     let _ = std::fs::remove_file(&cli.gateway_socket);
     let _ = std::fs::remove_file(&cli.admin_socket);
     Ok(())
+}
+
+/// Constrói o [`HealthRegistry`] fail-closed do `arkhe-safety-gateway` com sondas
+/// grosseiras para os sockets locais, `SafetyDaemonClient::query_status` e alcançabilidade
+/// do socket downstream do sidecar dentro de [`DEFAULT_CHECK_TIMEOUT`].
+fn build_gateway_health_registry(
+    ready: Arc<AtomicBool>,
+    daemon: SafetyDaemonClient,
+    sidecar_socket: PathBuf,
+) -> Arc<HealthRegistry> {
+    let ready_flag = Arc::clone(&ready);
+    let daemon_probe = daemon;
+    let sidecar_probe = sidecar_socket;
+    Arc::new(
+        HealthRegistry::new("arkhe-safety-gateway")
+            .with_timeout(DEFAULT_CHECK_TIMEOUT)
+            .with_check(SyncHealthCheck::new("gateway_sockets", move || {
+                ready_flag.load(Ordering::SeqCst)
+            }))
+            .with_check(AsyncHealthCheck::new("safety_daemon", move || {
+                let daemon = daemon_probe.clone();
+                async move {
+                    match daemon.query_status().await {
+                        Ok(status) if status.ok => ComponentStatus::Ready,
+                        _ => ComponentStatus::Unavailable,
+                    }
+                }
+            }))
+            .with_check(AsyncHealthCheck::new("sidecar_socket", move || {
+                let sidecar = sidecar_probe.clone();
+                async move {
+                    match tokio::net::UnixStream::connect(&sidecar).await {
+                        Ok(_) => ComponentStatus::Ready,
+                        Err(_) => ComponentStatus::Unavailable,
+                    }
+                }
+            })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_kernel::kill_switch_model::EStopState;
+    use arkhe_safety_daemon::{ipc::SafetyIpcResponse, watchdog::WatchdogLevel};
+    use ed25519_dalek::SigningKey;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    async fn http_get_readyz(addr: SocketAddr) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn safety_gateway_readyz_requires_bound_sockets_and_daemon_probe() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-gateway-readyz-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let daemon_sock = dir.join("daemon.sock");
+        let sidecar_sock = dir.join("sidecar.sock");
+        let gateway_sock = dir.join("gateway.sock");
+        let admin_sock = dir.join("admin.sock");
+
+        // Mock do arkhe-safety-daemon respondendo ao comando Status com flag alternável.
+        let daemon_ok = Arc::new(AtomicBool::new(true));
+        let daemon_ok_task = Arc::clone(&daemon_ok);
+        let daemon_listener = UnixListener::bind(&daemon_sock).unwrap();
+        let daemon_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = daemon_listener.accept().await {
+                let ok_flag = Arc::clone(&daemon_ok_task);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut line = String::new();
+                    let mut buf = BufReader::new(reader);
+                    if buf.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let is_ok = ok_flag.load(Ordering::SeqCst);
+                    let reply = SafetyIpcResponse {
+                        ok: is_ok,
+                        allowed: is_ok,
+                        code: if is_ok {
+                            "OK".into()
+                        } else {
+                            "DEGRADED".into()
+                        },
+                        safety_state: EStopState::Nominal,
+                        watchdog_level: WatchdogLevel::Healthy,
+                        watchdog_stage: None,
+                        hardware_estop_active: false,
+                        sto_latched: false,
+                        quick_stop_latched: false,
+                        audit_healthy: is_ok,
+                        clamps_active: false,
+                        onchain_heartbeat_fresh: is_ok,
+                        onchain_heartbeat_ttl_remaining_ms: Some(10_000),
+                        pinned_cpu: None,
+                        peer_uid: None,
+                        audit_events: 0,
+                        external_heartbeat_fresh: is_ok,
+                        external_heartbeat_ttl_remaining_secs: Some(10),
+                        command_evaluation: None,
+                        active_stop_telemetry: None,
+                        capability_decision: None,
+                        receipt: None,
+                        error: None,
+                    };
+                    let mut bytes = serde_json::to_vec(&reply).unwrap();
+                    bytes.push(b'\n');
+                    let _ = writer.write_all(&bytes).await;
+                    let _ = writer.flush().await;
+                });
+            }
+        });
+
+        // Mock do sidecar Unix socket downstream.
+        let sidecar_listener = UnixListener::bind(&sidecar_sock).unwrap();
+        let sidecar_task =
+            tokio::spawn(
+                async move { while let Ok((_stream, _)) = sidecar_listener.accept().await {} },
+            );
+
+        let daemon = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+        let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let bridge = Arc::new(JulesBridge::new(
+            daemon.clone(),
+            &sidecar_sock,
+            Duration::from_millis(300),
+            signing_key,
+            "gateway-readyz-test".to_string(),
+            ContentHash::ZERO,
+        ));
+        let admin = Arc::new(AdminEndpoint::new(
+            daemon.clone(),
+            vec![unsafe { libc::geteuid() }],
+        ));
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let registry =
+            build_gateway_health_registry(Arc::clone(&ready), daemon.clone(), sidecar_sock.clone());
+        let (admin_addr, admin_server) = spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            shutdown_rx.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Antes do bind de serve_jules_bridge e serve_admin_socket, /readyz deve retornar HTTP 503.
+        let (pre_status, pre_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            pre_status, 503,
+            "deve retornar 503 antes do bind: {pre_body}"
+        );
+        let pre_json: serde_json::Value = serde_json::from_str(&pre_body).unwrap();
+        assert_eq!(pre_json["ready"], false);
+        assert_eq!(pre_json["components"]["gateway_sockets"], "unavailable");
+        assert_eq!(pre_json["components"]["safety_daemon"], "ready");
+        assert_eq!(pre_json["components"]["sidecar_socket"], "ready");
+
+        // 2. Após bind de ambos os sockets e ativação de `ready`, /readyz deve retornar HTTP 200.
+        let jules_handle = serve_jules_bridge(
+            &gateway_sock,
+            bridge,
+            shutdown_rx.clone(),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        let admin_handle = serve_admin_socket(
+            &admin_sock,
+            admin,
+            shutdown_rx.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        ready.store(true, Ordering::SeqCst);
+
+        let (ok_status, ok_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            ok_status, 200,
+            "deve retornar 200 após bind e sondas saudáveis: {ok_body}"
+        );
+        let ok_json: serde_json::Value = serde_json::from_str(&ok_body).unwrap();
+        assert_eq!(ok_json["ready"], true);
+        assert_eq!(ok_json["components"]["gateway_sockets"], "ready");
+        assert_eq!(ok_json["components"]["safety_daemon"], "ready");
+        assert_eq!(ok_json["components"]["sidecar_socket"], "ready");
+
+        // 3. Quando `SafetyDaemonClient::query_status` reporta erro/degradação, /readyz deve virar HTTP 503
+        // sem vazar caminhos de socket no payload JSON.
+        daemon_ok.store(false, Ordering::SeqCst);
+        let (degraded_status, degraded_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            degraded_status, 503,
+            "deve retornar 503 quando safety_daemon está degradado: {degraded_body}"
+        );
+        let degraded_json: serde_json::Value = serde_json::from_str(&degraded_body).unwrap();
+        assert_eq!(degraded_json["ready"], false);
+        assert_eq!(degraded_json["components"]["safety_daemon"], "unavailable");
+        assert!(
+            !degraded_body.contains(&daemon_sock.display().to_string()),
+            "payload /readyz não deve vazar caminhos de socket"
+        );
+
+        // 4. Restaura daemon e derruba sidecar -> /readyz deve retornar HTTP 503.
+        daemon_ok.store(true, Ordering::SeqCst);
+        sidecar_task.abort();
+        let _ = std::fs::remove_file(&sidecar_sock);
+        let (sidecar_down_status, sidecar_down_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            sidecar_down_status, 503,
+            "deve retornar 503 quando sidecar_socket está inacessível: {sidecar_down_body}"
+        );
+        let sidecar_down_json: serde_json::Value =
+            serde_json::from_str(&sidecar_down_body).unwrap();
+        assert_eq!(
+            sidecar_down_json["components"]["sidecar_socket"],
+            "unavailable"
+        );
+
+        ready.store(false, Ordering::SeqCst);
+        let _ = shutdown_tx.send(true);
+        let _ = jules_handle.await;
+        let _ = admin_handle.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), admin_server).await;
+        daemon_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

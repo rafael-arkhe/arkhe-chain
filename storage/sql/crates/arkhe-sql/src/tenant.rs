@@ -1,5 +1,5 @@
 use crate::error::ArkheSqlError;
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 /// Tenant context must be transaction-local.
 /// Using `set_config(..., true)` avoids leaking tenant identity through pooled connections.
@@ -21,13 +21,5 @@ pub async fn set_tenant(
         .execute(&mut **tx)
         .await?;
 
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub async fn assert_tenant_connection(conn: &mut PgConnection) -> Result<(), ArkheSqlError> {
-    sqlx::query("SELECT arkhe_assert_tenant()")
-        .execute(conn)
-        .await?;
     Ok(())
 }

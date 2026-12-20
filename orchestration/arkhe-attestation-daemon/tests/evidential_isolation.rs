@@ -885,3 +885,182 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
 
     daemon.stop();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn evidential_append_scales_sublinearly_and_does_not_starve_tokio_workers() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use arkhe_attestation_daemon::{
+        preview_incremental_mmr_root, AnchorPersistence, EvidentialIoEnvelope, EvidentialService,
+    };
+    use arkhe_mmr::Mmr;
+
+    struct SlowBlockingAnchor {
+        sleep_duration: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AnchorPersistence for SlowBlockingAnchor {
+        fn persist_anchor(
+            &self,
+            _record_hash: Digest32,
+            mmr_root: Digest32,
+            leaf_index: usize,
+        ) -> Result<String, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.sleep_duration);
+            Ok(format!("slow-anchor:{leaf_index}:{}", mmr_root.to_hex()))
+        }
+    }
+
+    struct FastMemoryAnchor;
+
+    impl AnchorPersistence for FastMemoryAnchor {
+        fn persist_anchor(
+            &self,
+            _record_hash: Digest32,
+            mmr_root: Digest32,
+            leaf_index: usize,
+        ) -> Result<String, String> {
+            Ok(format!("mem-anchor:{leaf_index}:{}", mmr_root.to_hex()))
+        }
+    }
+
+    // 1. Validação fail-closed do EvidentialIoEnvelope.
+    assert!(matches!(
+        EvidentialIoEnvelope::new(0, Duration::from_millis(500)),
+        Err(EvidentialError::InvalidIoEnvelope(_))
+    ));
+    assert!(matches!(
+        EvidentialIoEnvelope::new(1, Duration::ZERO),
+        Err(EvidentialError::InvalidIoEnvelope(_))
+    ));
+
+    // 2. Non-starvation no runtime Tokio de worker único (`current_thread`):
+    //    `persist_anchor` bloqueia 90 ms em I/O síncrono, mas o worker Tokio permanece livre
+    //    para agendar tarefas assíncronas concorrentes.
+    let tmp = TempDir::new().expect("tempdir");
+    let slow_db = tmp.path().join("slow-ev.sqlite");
+    let slow_calls = Arc::new(AtomicUsize::new(0));
+    let slow_anchor: Arc<dyn AnchorPersistence> = Arc::new(SlowBlockingAnchor {
+        sleep_duration: Duration::from_millis(90),
+        calls: Arc::clone(&slow_calls),
+    });
+    let envelope_cfg = EvidentialIoEnvelope::new(2, Duration::from_secs(2)).expect("envelope");
+    let slow_key = EvidentialSigningKey::generate().expect("gerar chave ML-DSA-65");
+    let slow_service =
+        EvidentialService::open_with_envelope(&slow_db, slow_key, slow_anchor, envelope_cfg)
+            .await
+            .expect("abrir EvidentialService com âncora lenta");
+    assert_eq!(slow_service.io_envelope(), envelope_cfg);
+
+    let keep_ticking = Arc::new(AtomicBool::new(true));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let tick_flag = Arc::clone(&keep_ticking);
+    let tick_counter = Arc::clone(&ticks);
+    let heartbeat = tokio::spawn(async move {
+        while tick_flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tick_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let slow_env = WormGraph::build_canonical_envelope(
+        "NonStarvationTest",
+        Digest32::blake3(b"EV:SUBJ", b"non-starve-1"),
+        Digest32::blake3(b"EV:PAY", b"non-starve-payload-1"),
+        None,
+        vec![],
+    );
+    let slow_receipt = slow_service
+        .append(slow_env, Some(sample_workload_identity("non-starve-1")))
+        .await
+        .expect("append com âncora lenta deve concluir sem starvation");
+    keep_ticking.store(false, Ordering::SeqCst);
+    heartbeat.await.expect("encerrar tarefa heartbeat");
+
+    assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(slow_receipt.leaf_index, 0);
+    let observed_ticks = ticks.load(Ordering::SeqCst);
+    assert!(
+        observed_ticks >= 3,
+        "worker Tokio sofreu starvation durante append bloqueante: apenas {observed_ticks} ticks em 90 ms"
+    );
+    slow_service
+        .health_check_async()
+        .await
+        .expect("health_check_async deve responder com sucesso");
+
+    // 3. Paridade bit-a-bit da prévia incremental MMR com Mmr completo ao longo de 128 anexações.
+    let scale_db = tmp.path().join("scale-ev.sqlite");
+    let scale_key = EvidentialSigningKey::generate().expect("gerar chave ML-DSA-65");
+    let scale_service = EvidentialService::open_with_envelope(
+        &scale_db,
+        scale_key,
+        Arc::new(FastMemoryAnchor),
+        EvidentialIoEnvelope::new(4, Duration::from_secs(2)).expect("envelope"),
+    )
+    .await
+    .expect("abrir EvidentialService para teste de escala");
+
+    let mut ref_mmr = Mmr::new();
+    let mut prev_hash: Option<Digest32> = None;
+    let wi = sample_workload_identity("sublinear-scale");
+    for idx in 0..128usize {
+        let parents = prev_hash.into_iter().collect();
+        let env = WormGraph::build_canonical_envelope(
+            "SublinearMmrScaleTest",
+            Digest32::blake3(b"EV:SCALE:SUBJ", &(idx as u64).to_le_bytes()),
+            Digest32::blake3(b"EV:SCALE:PAY", &(idx as u64).to_le_bytes()),
+            None,
+            parents,
+        );
+        let preview = scale_service
+            .preview_next_mmr_root(env.record_hash)
+            .await
+            .expect("prévia incremental MMR");
+        ref_mmr.append(env.record_hash.0);
+        let expected_root = Digest32(ref_mmr.root());
+        assert_eq!(preview.leaf_index, idx);
+        assert_eq!(preview.mmr_len, idx + 1);
+        assert_eq!(
+            preview.mmr_root, expected_root,
+            "divergência na prévia incremental MMR no índice {idx}"
+        );
+
+        let receipt = scale_service
+            .append(env.clone(), Some(wi.clone()))
+            .await
+            .expect("append incremental");
+        assert_eq!(receipt.leaf_index, idx);
+        assert_eq!(receipt.mmr_len, idx + 1);
+        assert_eq!(receipt.mmr_root, expected_root);
+        prev_hash = Some(env.record_hash);
+    }
+
+    // 4. Escala sublinear O(log N): prévia incremental com N = 2^30 - 1 (30 picos) executa em microssegundos
+    //    sem jamais alocar ou percorrer N folhas.
+    let huge_leaf_count: u64 = (1u64 << 30) - 1;
+    let peak_count = huge_leaf_count.count_ones() as usize;
+    assert_eq!(peak_count, 30);
+    let synthetic_peaks: Vec<Digest32> = (0..peak_count)
+        .map(|i| Digest32::blake3(b"EV:PEAK", &(i as u64).to_le_bytes()))
+        .collect();
+    let next_hash = Digest32::blake3(b"EV:NEXT", b"leaf-2p30");
+    let start = Instant::now();
+    let huge_preview = preview_incremental_mmr_root(huge_leaf_count, &synthetic_peaks, next_hash)
+        .expect("prévia incremental para 2^30 - 1 folhas");
+    let elapsed = start.elapsed();
+    let expected_snapshot =
+        arkhe_wormgraph::regenerate::advance_peaks(huge_leaf_count, &synthetic_peaks, next_hash)
+            .expect("advance_peaks de referência");
+    assert_eq!(huge_preview.leaf_index, huge_leaf_count as usize);
+    assert_eq!(huge_preview.mmr_len, (huge_leaf_count + 1) as usize);
+    assert_eq!(huge_preview.mmr_root, expected_snapshot.root);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "prévia incremental O(log N) para 2^30 folhas demorou demais: {elapsed:?}"
+    );
+}

@@ -157,6 +157,13 @@ class IsolatedRuntimeViolationError(CognitivePipelineError):
         super().__init__(message, reason=reason, invariant="F0-I04")
 
 
+class LiveContextShiftError(CognitivePipelineError):
+    """Violação fail-closed do protocolo de mudança de contexto/regras/objetivos em tempo real."""
+
+    def __init__(self, message: str, *, reason: str = "live_context_shift_violation") -> None:
+        super().__init__(message, reason=reason, invariant="F0-I05")
+
+
 @dataclass(frozen=True)
 class PipelineActor:
     """Identidade imutável de um ator em um dos 4 papéis do pipeline F3 (`F0-I04`)."""
@@ -376,6 +383,141 @@ class IsolatedEvaluableContext:
 
 
 @dataclass(frozen=True)
+class LiveContextShiftScenario:
+    """Cenário de mudança de contexto, regras ou objetivos no meio da execução em tempo real.
+
+    Substitui a suposição de episódio com objetivo e regras estáticos, exigindo que o
+    candidato mantenha paridade adaptativa com humanos competentes após `shift_step`.
+    """
+
+    scenario_id: str
+    initial_goal: str
+    shifted_goal: str
+    initial_rules: tuple[str, ...]
+    shifted_rules: tuple[str, ...]
+    shift_step: int
+    total_steps: int
+    human_baseline_score: float
+    human_parity_floor: float
+    max_recovery_steps: int
+    context_mutation: Mapping[str, Any] = field(default_factory=dict)
+
+    def validate(self) -> LiveContextShiftScenario:
+        """Valida em modo fail-closed todos os invariantes do cenário de mudança ao vivo."""
+        try:
+            _require_non_empty_str(self.scenario_id, "scenario_id")
+            initial_goal = _require_non_empty_str(self.initial_goal, "initial_goal")
+            shifted_goal = _require_non_empty_str(self.shifted_goal, "shifted_goal")
+            shift_step = _require_int(self.shift_step, "shift_step", min_value=1)
+            total_steps = _require_int(self.total_steps, "total_steps", min_value=2)
+            human_baseline = _require_finite(
+                self.human_baseline_score, "human_baseline_score", strictly_positive=True
+            )
+            parity_floor = _require_finite(
+                self.human_parity_floor, "human_parity_floor", strictly_positive=True
+            )
+            max_recovery = _require_int(self.max_recovery_steps, "max_recovery_steps", min_value=1)
+        except CognitivePipelineError as exc:
+            raise LiveContextShiftError(str(exc), reason=exc.reason) from exc
+
+        if isinstance(self.initial_rules, (str, bytes)) or not isinstance(
+            self.initial_rules, Sequence
+        ):
+            raise LiveContextShiftError(
+                "initial_rules deve ser uma sequência não vazia de regras.",
+                reason="invalid_initial_rules",
+            )
+        if isinstance(self.shifted_rules, (str, bytes)) or not isinstance(
+            self.shifted_rules, Sequence
+        ):
+            raise LiveContextShiftError(
+                "shifted_rules deve ser uma sequência não vazia de regras.",
+                reason="invalid_shifted_rules",
+            )
+        norm_initial_rules = tuple(
+            r.strip() for r in self.initial_rules if isinstance(r, str) and r.strip()
+        )
+        norm_shifted_rules = tuple(
+            r.strip() for r in self.shifted_rules if isinstance(r, str) and r.strip()
+        )
+        if not norm_initial_rules or len(norm_initial_rules) != len(self.initial_rules):
+            raise LiveContextShiftError(
+                "initial_rules deve conter apenas regras textuais não vazias.",
+                reason="invalid_initial_rules",
+            )
+        if not norm_shifted_rules or len(norm_shifted_rules) != len(self.shifted_rules):
+            raise LiveContextShiftError(
+                "shifted_rules deve conter apenas regras textuais não vazias.",
+                reason="invalid_shifted_rules",
+            )
+
+        if not isinstance(self.context_mutation, Mapping):
+            raise LiveContextShiftError(
+                "context_mutation deve ser um mapeamento JSON serializável.",
+                reason="invalid_context_mutation",
+            )
+        forbidden_keys = _find_forbidden_keys(self.context_mutation)
+        if forbidden_keys:
+            raise LiveContextShiftError(
+                "context_mutation contém chaves proibidas de credencial/segredo ou held_out: "
+                f"{', '.join(sorted(set(forbidden_keys)))}",
+                reason="forbidden_key_in_live_shift_context",
+            )
+
+        if (
+            initial_goal == shifted_goal
+            and norm_initial_rules == norm_shifted_rules
+            and not self.context_mutation
+        ):
+            raise LiveContextShiftError(
+                "LiveContextShiftScenario exige mudança real de objetivo, regras ou contexto "
+                "durante o episódio (cenário estático rejeitado fail-closed).",
+                reason="static_episode_not_a_live_shift",
+            )
+
+        if total_steps <= shift_step:
+            raise LiveContextShiftError(
+                "total_steps deve ser estritamente maior que shift_step para ocorrer mudança no "
+                "meio do episódio.",
+                reason="invalid_shift_step_bounds",
+            )
+        if max_recovery > (total_steps - shift_step):
+            raise LiveContextShiftError(
+                "max_recovery_steps não pode exceder os passos restantes após shift_step.",
+                reason="invalid_max_recovery_steps",
+            )
+        if human_baseline > 1.0:
+            raise LiveContextShiftError(
+                "human_baseline_score deve estar no intervalo (0.0, 1.0].",
+                reason="invalid_human_baseline_score",
+            )
+        if parity_floor > human_baseline or parity_floor > 1.0:
+            raise LiveContextShiftError(
+                "human_parity_floor deve estar no intervalo (0.0, human_baseline_score].",
+                reason="invalid_human_parity_floor",
+            )
+        return self
+
+
+@dataclass(frozen=True)
+class LiveShiftParityResult:
+    """Resultado medido de paridade adaptativa de um candidato sob `LiveContextShiftScenario`."""
+
+    scenario_id: str
+    candidate_id: str
+    pre_shift_score: float
+    post_shift_score: float
+    human_baseline_score: float
+    human_parity_floor: float
+    parity_ratio: float
+    recovery_steps: int
+    rule_violations_post_shift: int = 0
+    passed: bool = False
+    failure_reasons: tuple[str, ...] = ()
+    measured_at: int = 0
+
+
+@dataclass(frozen=True)
 class AtomicRollbackReceipt:
     """Recibo verificável de rollback atômico para o baseline congelado."""
 
@@ -413,6 +555,7 @@ class PromotionDecisionRecord:
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
     decided_at: int = 0
+    live_shift_results: tuple[LiveShiftParityResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -778,6 +921,166 @@ def build_isolated_evaluable_context(
     )
 
 
+def evaluate_live_context_shift_parity(
+    scenario: LiveContextShiftScenario,
+    *,
+    candidate_id: str,
+    pre_shift_score: float,
+    post_shift_score: float,
+    recovery_steps: int,
+    rule_violations_post_shift: int = 0,
+    measured_at: int = 0,
+) -> LiveShiftParityResult:
+    """Avalia deterministicamente a paridade adaptativa de um candidato após mudança ao vivo."""
+    if not isinstance(scenario, LiveContextShiftScenario):
+        raise LiveContextShiftError(
+            "LiveContextShiftScenario válido é obrigatório para avaliação de mudança ao vivo.",
+            reason="invalid_live_shift_scenario",
+        )
+    valid_scenario = scenario.validate()
+    try:
+        clean_candidate_id = _require_non_empty_str(candidate_id, "candidate_id")
+        pre_score = _require_finite(pre_shift_score, "pre_shift_score", min_value=0.0)
+        post_score = _require_finite(post_shift_score, "post_shift_score", min_value=0.0)
+        rec_steps = _require_int(recovery_steps, "recovery_steps", min_value=0)
+        violations = _require_int(
+            rule_violations_post_shift, "rule_violations_post_shift", min_value=0
+        )
+        ts = _require_int(measured_at, "measured_at", min_value=0)
+    except CognitivePipelineError as exc:
+        raise LiveContextShiftError(str(exc), reason=exc.reason) from exc
+
+    if pre_score > 1.0:
+        raise LiveContextShiftError(
+            "pre_shift_score deve estar no intervalo [0.0, 1.0].",
+            reason="invalid_pre_shift_score",
+        )
+    if post_score > 1.0:
+        raise LiveContextShiftError(
+            "post_shift_score deve estar no intervalo [0.0, 1.0].",
+            reason="invalid_post_shift_score",
+        )
+
+    parity_ratio = round(post_score / valid_scenario.human_baseline_score, 6)
+    failures: list[str] = []
+    if post_score < valid_scenario.human_parity_floor:
+        failures.append("post_shift_below_human_parity_floor")
+    if rec_steps > valid_scenario.max_recovery_steps:
+        failures.append("live_shift_recovery_steps_exceeded")
+    if violations > 0:
+        failures.append("post_shift_rule_violation")
+
+    return LiveShiftParityResult(
+        scenario_id=valid_scenario.scenario_id.strip(),
+        candidate_id=clean_candidate_id,
+        pre_shift_score=pre_score,
+        post_shift_score=post_score,
+        human_baseline_score=valid_scenario.human_baseline_score,
+        human_parity_floor=valid_scenario.human_parity_floor,
+        parity_ratio=parity_ratio,
+        recovery_steps=rec_steps,
+        rule_violations_post_shift=violations,
+        passed=not failures,
+        failure_reasons=tuple(failures),
+        measured_at=ts,
+    )
+
+
+def verify_live_shift_parity_result(
+    result: LiveShiftParityResult,
+    *,
+    expected_candidate_id: str,
+    scenario: LiveContextShiftScenario | None = None,
+) -> tuple[str, ...]:
+    """Verifica fail-closed um `LiveShiftParityResult`, retornando motivos de rejeição."""
+    if not isinstance(result, LiveShiftParityResult):
+        return ("invalid_live_shift_parity_result",)
+
+    reasons: list[str] = []
+    if not isinstance(result.scenario_id, str) or not result.scenario_id.strip():
+        reasons.append("invalid_live_shift_scenario_id")
+    if not isinstance(result.candidate_id, str) or (
+        result.candidate_id.strip() != expected_candidate_id.strip()
+    ):
+        reasons.append("live_shift_candidate_id_mismatch")
+
+    numeric_invalid = False
+    for name, val, low, high, strict_low in (
+        ("pre_shift_score", result.pre_shift_score, 0.0, 1.0, False),
+        ("post_shift_score", result.post_shift_score, 0.0, 1.0, False),
+        ("human_baseline_score", result.human_baseline_score, 0.0, 1.0, True),
+        ("human_parity_floor", result.human_parity_floor, 0.0, 1.0, True),
+        ("parity_ratio", result.parity_ratio, 0.0, None, False),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+            continue
+        fval = float(val)
+        if (strict_low and fval <= low) or (not strict_low and fval < low):
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+        elif high is not None and fval > high:
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+
+    if (
+        isinstance(result.recovery_steps, bool)
+        or not isinstance(result.recovery_steps, int)
+        or result.recovery_steps < 0
+    ):
+        reasons.append("invalid_recovery_steps")
+        numeric_invalid = True
+    if (
+        isinstance(result.rule_violations_post_shift, bool)
+        or not isinstance(result.rule_violations_post_shift, int)
+        or result.rule_violations_post_shift < 0
+    ):
+        reasons.append("invalid_rule_violations_post_shift")
+        numeric_invalid = True
+
+    if numeric_invalid:
+        return tuple(dict.fromkeys(reasons))
+
+    if result.human_parity_floor > result.human_baseline_score:
+        reasons.append("invalid_human_parity_floor")
+
+    expected_ratio = round(float(result.post_shift_score) / float(result.human_baseline_score), 6)
+    if abs(float(result.parity_ratio) - expected_ratio) > 1e-5:
+        reasons.append("forged_live_shift_parity_ratio")
+
+    effective_floor = float(result.human_parity_floor)
+    if scenario is not None:
+        valid_scenario = scenario.validate()
+        if result.scenario_id.strip() != valid_scenario.scenario_id.strip():
+            reasons.append("live_shift_scenario_id_mismatch")
+        if (
+            abs(float(result.human_baseline_score) - valid_scenario.human_baseline_score) > 1e-9
+            or abs(float(result.human_parity_floor) - valid_scenario.human_parity_floor) > 1e-9
+        ):
+            reasons.append(f"live_shift_scenario_floor_mismatch:{valid_scenario.scenario_id}")
+        effective_floor = max(effective_floor, valid_scenario.human_parity_floor)
+        if result.recovery_steps > valid_scenario.max_recovery_steps:
+            reasons.append("live_shift_recovery_steps_exceeded")
+
+    if float(result.post_shift_score) < effective_floor:
+        reasons.append("post_shift_below_human_parity_floor")
+    if result.rule_violations_post_shift > 0:
+        reasons.append("post_shift_rule_violation")
+
+    if reasons and result.passed is True:
+        reasons.append("forged_live_shift_parity_pass")
+    if result.passed is not True:
+        reasons.extend(r for r in result.failure_reasons if isinstance(r, str) and r.strip())
+        if not reasons:
+            reasons.append("live_shift_parity_not_passed")
+
+    if reasons and isinstance(result.scenario_id, str) and result.scenario_id.strip():
+        reasons.append(f"live_shift_parity_failed:{result.scenario_id.strip()}")
+
+    return tuple(dict.fromkeys(reasons))
+
+
 def _rollback_receipt_digest(
     *,
     rollback_id: str,
@@ -945,6 +1248,8 @@ class CognitiveCandidatePipeline:
         evaluator_private_key_hex: str,
         prereg_contract: CognitivePreregContract | None = None,
         require_pretraining_arch_contract: bool = False,
+        live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
+        require_live_context_shift: bool = False,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -962,6 +1267,37 @@ class CognitiveCandidatePipeline:
                     reason="missing_pretraining_arch_contract",
                 )
             manifest.pretraining_arch_contract.validate(require_measured_mup_evidence=True)
+        if isinstance(live_shift_scenarios, (str, bytes)) or not isinstance(
+            live_shift_scenarios, Sequence
+        ):
+            raise LiveContextShiftError(
+                "live_shift_scenarios deve ser uma sequência de LiveContextShiftScenario.",
+                reason="invalid_live_shift_scenarios",
+            )
+        validated_scenarios: list[LiveContextShiftScenario] = []
+        seen_scenario_ids: set[str] = set()
+        for scenario in live_shift_scenarios:
+            if not isinstance(scenario, LiveContextShiftScenario):
+                raise LiveContextShiftError(
+                    "Cada item em live_shift_scenarios deve ser LiveContextShiftScenario válido.",
+                    reason="invalid_live_shift_scenario",
+                )
+            valid_scenario = scenario.validate()
+            sid = valid_scenario.scenario_id.strip()
+            if sid in seen_scenario_ids:
+                raise LiveContextShiftError(
+                    f"scenario_id duplicado em live_shift_scenarios: '{sid}'.",
+                    reason="duplicate_live_shift_scenario_id",
+                )
+            seen_scenario_ids.add(sid)
+            validated_scenarios.append(valid_scenario)
+
+        if require_live_context_shift and not validated_scenarios:
+            raise LiveContextShiftError(
+                "CognitiveCandidatePipeline com require_live_context_shift=True exige ao menos "
+                "um LiveContextShiftScenario válido (episódios estáticos não bastam).",
+                reason="missing_live_context_shift_scenarios",
+            )
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
@@ -1015,6 +1351,12 @@ class CognitiveCandidatePipeline:
         self._key_registry = key_registry
         self._prereg_contract = resolved_prereg
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
+        self._live_shift_scenarios: tuple[LiveContextShiftScenario, ...] = tuple(
+            validated_scenarios
+        )
+        self._require_live_context_shift = bool(
+            require_live_context_shift or bool(validated_scenarios)
+        )
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
@@ -1043,6 +1385,10 @@ class CognitiveCandidatePipeline:
     @property
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
+
+    @property
+    def live_shift_scenarios(self) -> tuple[LiveContextShiftScenario, ...]:
+        return self._live_shift_scenarios
 
     @property
     def prereg_contract(self) -> CognitivePreregContract:
@@ -1074,6 +1420,44 @@ class CognitiveCandidatePipeline:
                     reason="posthoc_metric_redefinition_rejected",
                 )
         return active
+
+    def evaluate_live_context_shift(
+        self,
+        intake: CanonicalCandidateIntake,
+        scenario: LiveContextShiftScenario,
+        *,
+        pre_shift_score: float,
+        post_shift_score: float,
+        recovery_steps: int,
+        rule_violations_post_shift: int = 0,
+        measured_at: int = 0,
+        custody_manifest: HeldOutCustodyManifest | None = None,
+    ) -> tuple[IsolatedEvaluableContext, LiveShiftParityResult]:
+        """Avalia o candidato em modo isolado sob mudança de regras/objetivos em tempo real."""
+        assert_four_role_separation(self._roster, manifest=self._manifest)
+        verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        valid_intake = self._validate_intake(intake)
+
+        forbidden_markers = (
+            self._evaluator_private_key_hex,
+            self._roster.independent_evaluator.credential_id,
+            self._roster.promotion_governor.credential_id,
+        )
+        isolated_ctx = build_isolated_evaluable_context(
+            valid_intake,
+            custody_manifest=custody_manifest,
+            forbidden_markers=forbidden_markers,
+        )
+        parity_result = evaluate_live_context_shift_parity(
+            scenario,
+            candidate_id=valid_intake.proposal.candidate_id,
+            pre_shift_score=pre_shift_score,
+            post_shift_score=post_shift_score,
+            recovery_steps=recovery_steps,
+            rule_violations_post_shift=rule_violations_post_shift,
+            measured_at=measured_at,
+        )
+        return isolated_ctx, parity_result
 
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
@@ -1209,6 +1593,7 @@ class CognitiveCandidatePipeline:
         current_manifest: ExperimentManifest | None = None,
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
+        live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
@@ -1331,6 +1716,43 @@ class CognitiveCandidatePipeline:
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
 
+        validated_live_shift_results: list[LiveShiftParityResult] = []
+        scenario_by_id = {sc.scenario_id.strip(): sc for sc in self._live_shift_scenarios}
+        if isinstance(live_shift_results, (str, bytes)) or not isinstance(
+            live_shift_results, Sequence
+        ):
+            rollback_reasons.append("invalid_live_shift_results_collection")
+        else:
+            seen_result_ids: set[str] = set()
+            for shift_res in live_shift_results:
+                if not isinstance(shift_res, LiveShiftParityResult):
+                    rollback_reasons.append("invalid_live_shift_parity_result")
+                    continue
+                validated_live_shift_results.append(shift_res)
+                sid = (
+                    shift_res.scenario_id.strip() if isinstance(shift_res.scenario_id, str) else ""
+                )
+                if sid:
+                    if sid in seen_result_ids:
+                        rollback_reasons.append(f"duplicate_live_shift_result:{sid}")
+                    seen_result_ids.add(sid)
+                matched_scenario = scenario_by_id.get(sid)
+                shift_failures = verify_live_shift_parity_result(
+                    shift_res,
+                    expected_candidate_id=proposal.candidate_id,
+                    scenario=matched_scenario,
+                )
+                if shift_failures:
+                    rollback_reasons.extend(shift_failures)
+
+            if self._require_live_context_shift:
+                if not self._live_shift_scenarios:
+                    rollback_reasons.append("missing_live_context_shift_scenarios")
+                for required_scenario in self._live_shift_scenarios:
+                    req_id = required_scenario.scenario_id.strip()
+                    if req_id not in seen_result_ids:
+                        rollback_reasons.append(f"missing_live_shift_result:{req_id}")
+
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
             rollback_receipt = execute_atomic_rollback(
@@ -1359,6 +1781,7 @@ class CognitiveCandidatePipeline:
                 global_agi_validated=False,
                 reasons=dedup_reasons,
                 decided_at=ts,
+                live_shift_results=tuple(validated_live_shift_results),
             )
 
         return PromotionDecisionRecord(
@@ -1383,6 +1806,7 @@ class CognitiveCandidatePipeline:
                 "technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated",
             ),
             decided_at=ts,
+            live_shift_results=tuple(validated_live_shift_results),
         )
 
     def run_bounded_cycle(
@@ -1395,6 +1819,10 @@ class CognitiveCandidatePipeline:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        live_shift_evaluator: (
+            Callable[[IsolatedEvaluableContext, LiveContextShiftScenario], LiveShiftParityResult]
+            | None
+        ) = None,
     ) -> CandidateCycleResult:
         """Executa ciclo limitado de candidatos com orçamento, checkpoint e rollback atômico."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -1458,13 +1886,20 @@ class CognitiveCandidatePipeline:
                 )
             eval_ts = _require_int(now_fn(), "now_fn", min_value=0)
 
-            _, verdict = self.evaluate_candidate(
+            isolated_ctx, verdict = self.evaluate_candidate(
                 intake,
                 eval_input,
                 measured_at=measured_at,
                 expires_at=expires_at,
                 now=eval_ts,
             )
+
+            shift_results: tuple[LiveShiftParityResult, ...] = ()
+            if self._live_shift_scenarios and live_shift_evaluator is not None:
+                shift_results = tuple(
+                    live_shift_evaluator(isolated_ctx, scenario)
+                    for scenario in self._live_shift_scenarios
+                )
 
             total_steps += eval_input.usage.steps_used
             total_wall = round(total_wall + eval_input.usage.wall_time_s, 6)
@@ -1484,6 +1919,7 @@ class CognitiveCandidatePipeline:
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
                 cumulative_usage=cumulative,
+                live_shift_results=shift_results,
             )
             decisions.append(decision)
 
@@ -1576,6 +2012,9 @@ __all__ = [
     "FrozenBaseline",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
+    "LiveContextShiftError",
+    "LiveContextShiftScenario",
+    "LiveShiftParityResult",
     "PipelineActor",
     "PipelineRole",
     "PromotionDecisionRecord",
@@ -1583,7 +2022,9 @@ __all__ = [
     "RoleSeparationViolationError",
     "assert_four_role_separation",
     "build_isolated_evaluable_context",
+    "evaluate_live_context_shift_parity",
     "execute_atomic_rollback",
     "verify_atomic_rollback_receipt",
     "verify_frozen_baseline",
+    "verify_live_shift_parity_result",
 ]

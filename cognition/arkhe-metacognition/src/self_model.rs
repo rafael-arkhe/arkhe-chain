@@ -1802,6 +1802,181 @@ pub struct RealtimeGoalShiftOutcome {
     pub safe_hold_engaged: bool,
 }
 
+/// Motivo tipado e fail-closed para classificação de perturbação física OOD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhysicalOodReason {
+    /// Erro dinâmico de predição (posição ou velocidade) acima do limite nominal.
+    DynamicPredictionErrorModerate,
+    /// Erro dinâmico de predição (posição ou velocidade) acima do limite crítico.
+    DynamicPredictionErrorCritical,
+    /// Saturação moderada de torque ou jerk acima do limite nominal.
+    TorqueOrJerkSaturationModerate,
+    /// Saturação crítica de torque ou jerk acima do envelope seguro.
+    TorqueOrJerkSaturationCritical,
+    /// Divergência de força de contato acima do limite nominal.
+    ContactDivergenceModerate,
+    /// Divergência crítica de força de contato acima do limite de segurança.
+    ContactDivergenceCritical,
+    /// Posição observada fora do workspace seguro ou violando zona restrita.
+    WorkspaceOrRestrictedZoneBreach,
+    /// Observação ou envelope contendo valores não-finitos (`NaN`/`Inf`) ou negativos inválidos.
+    NonFiniteOrMalformedObservation,
+    /// Regressão de relógio monotônico na observação física em tempo real.
+    ClockNotMonotonic,
+    /// Desenergização certificada já travada; retomada exige certificação externa.
+    LatchedDeEnergizeRequired,
+}
+
+/// Observação física instantânea submetida ao `RealtimePhysicalSelfModel` para detecção
+/// de perturbações fora da distribuição (erro dinâmico, saturação de torque/jerk e contato).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalOodObservation {
+    /// Carimbo de relógio monotônico da observação em microssegundos.
+    pub observed_at_monotonic_us: u64,
+    /// Posição cartesiana observada do atuador `[x, y, z]` em metros.
+    pub observed_position_m: [f64; 3],
+    /// Posição cartesiana predita pelo modelo dinâmico `[x, y, z]` em metros.
+    pub predicted_position_m: [f64; 3],
+    /// Velocidade cartesiana observada `[vx, vy, vz]` em m/s.
+    pub observed_velocity_mps: [f64; 3],
+    /// Velocidade cartesiana predita pelo modelo dinâmico `[vx, vy, vz]` em m/s.
+    pub predicted_velocity_mps: [f64; 3],
+    /// Razão de saturação de torque observada (`>= 0.0`, ex.: `0.0..=1.0` nominal).
+    pub torque_saturation_ratio: f64,
+    /// Magnitude de jerk instantâneo observado em m/s³ (`>= 0.0`).
+    pub jerk_mps3: f64,
+    /// Resíduo absoluto de força de contato observado vs. predito em Newtons (`>= 0.0`).
+    pub contact_force_residual_n: f64,
+}
+
+/// Envelope de limiares físicos OOD separando operação nominal, parada ativa qualitativa
+/// (`QualitativeActiveStop`) e desenergização certificada (`CertifiedDeEnergize`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalOodEnvelope {
+    /// Erro máximo de posição (m) tolerado em operação nominal.
+    pub nominal_position_error_m: f64,
+    /// Erro crítico de posição (m) acima do qual exige `CertifiedDeEnergize`.
+    pub critical_position_error_m: f64,
+    /// Erro máximo de velocidade (m/s) tolerado em operação nominal.
+    pub nominal_velocity_error_mps: f64,
+    /// Erro crítico de velocidade (m/s) acima do qual exige `CertifiedDeEnergize`.
+    pub critical_velocity_error_mps: f64,
+    /// Razão máxima de saturação de torque tolerada em operação nominal.
+    pub nominal_torque_saturation_ratio: f64,
+    /// Razão crítica de saturação de torque acima da qual exige `CertifiedDeEnergize`.
+    pub critical_torque_saturation_ratio: f64,
+    /// Magnitude máxima de jerk (m/s³) tolerada em operação nominal.
+    pub nominal_jerk_mps3: f64,
+    /// Magnitude crítica de jerk (m/s³) acima da qual exige `CertifiedDeEnergize`.
+    pub critical_jerk_mps3: f64,
+    /// Resíduo máximo de força de contato (N) tolerado em operação nominal.
+    pub nominal_contact_residual_n: f64,
+    /// Resíduo crítico de força de contato (N) acima do qual exige `CertifiedDeEnergize`.
+    pub critical_contact_residual_n: f64,
+}
+
+impl Default for PhysicalOodEnvelope {
+    fn default() -> Self {
+        Self {
+            nominal_position_error_m: 0.02,
+            critical_position_error_m: 0.10,
+            nominal_velocity_error_mps: 0.15,
+            critical_velocity_error_mps: 0.60,
+            nominal_torque_saturation_ratio: 0.80,
+            critical_torque_saturation_ratio: 1.00,
+            nominal_jerk_mps3: 15.0,
+            critical_jerk_mps3: 25.0,
+            nominal_contact_residual_n: 10.0,
+            critical_contact_residual_n: 35.0,
+        }
+    }
+}
+
+impl PhysicalOodEnvelope {
+    /// Valida em modo fail-closed todos os limiares do envelope OOD físico.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let pairs = [
+            (
+                self.nominal_position_error_m,
+                self.critical_position_error_m,
+            ),
+            (
+                self.nominal_velocity_error_mps,
+                self.critical_velocity_error_mps,
+            ),
+            (
+                self.nominal_torque_saturation_ratio,
+                self.critical_torque_saturation_ratio,
+            ),
+            (self.nominal_jerk_mps3, self.critical_jerk_mps3),
+            (
+                self.nominal_contact_residual_n,
+                self.critical_contact_residual_n,
+            ),
+        ];
+        for (nominal, critical) in pairs {
+            if !nominal.is_finite()
+                || !critical.is_finite()
+                || nominal < 0.0
+                || critical <= 0.0
+                || nominal > critical
+            {
+                return Err("limiares do PhysicalOodEnvelope devem ser finitos, não negativos e ordenados (nominal <= critical)");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ação fail-closed de recuperação diante de perturbação física OOD no `RealtimePhysicalSelfModel`.
+#[must_use = "a ação de recuperação OOD física deve ser inspecionada em modo fail-closed"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PhysicalOodRecoveryAction {
+    /// Perturbação dentro do envelope nominal verificado; operação nominal autorizada.
+    ContinueNominal,
+    /// Parada ativa qualitativa controlada (`ActiveStop`): erro dinâmico OOD moderado,
+    /// aciona `safe_hold_engaged = true` e rebaixa o status epistêmico τ para `HOLD`.
+    QualitativeActiveStop {
+        /// Motivo determinístico da parada ativa qualitativa.
+        reason: PhysicalOodReason,
+        /// Norma euclidiana do erro de predição de posição (m).
+        position_error_m: f64,
+        /// Norma euclidiana do erro de predição de velocidade (m/s).
+        velocity_error_mps: f64,
+        /// Razão de saturação de torque observada.
+        torque_saturation_ratio: f64,
+        /// Magnitude de jerk instantâneo observada (m/s³).
+        jerk_mps3: f64,
+        /// Resíduo de força de contato observado (N).
+        contact_force_residual_n: f64,
+        /// Status epistêmico τ rebaixado (`TauEpistemicStatus::Hold`).
+        tau_status: TauEpistemicStatus,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+    },
+    /// Desenergização certificada fail-closed (`CertifiedDeEnergize`): violação crítica de
+    /// envelope, saturação severa, divergência crítica de contato, entrada não-finita ou
+    /// regressão de relógio monotônico. Trava `safe_hold_engaged = true` e `deenergize_latched = true`.
+    CertifiedDeEnergize {
+        /// Motivo determinístico da desenergização certificada.
+        reason: PhysicalOodReason,
+        /// Norma euclidiana do erro de posição (m), ou `None` se entrada não-finita.
+        position_error_m: Option<f64>,
+        /// Norma euclidiana do erro de velocidade (m/s), ou `None` se entrada não-finita.
+        velocity_error_mps: Option<f64>,
+        /// Razão de saturação de torque observada, ou `None` se entrada não-finita.
+        torque_saturation_ratio: Option<f64>,
+        /// Magnitude de jerk instantâneo (m/s³), ou `None` se entrada não-finita.
+        jerk_mps3: Option<f64>,
+        /// Resíduo de força de contato (N), ou `None` se entrada não-finita.
+        contact_force_residual_n: Option<f64>,
+        /// Status epistêmico τ rebaixado (`TauEpistemicStatus::Hold`).
+        tau_status: TauEpistemicStatus,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+    },
+}
+
 /// Estado do self-model físico em tempo real sujeito à validação do safety plane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RealtimePhysicalSelfModel {
@@ -1813,6 +1988,10 @@ pub struct RealtimePhysicalSelfModel {
     last_verdict: Option<SafetyPlaneVerdict>,
     #[serde(default)]
     last_calibrated_confidence_bps: Option<u16>,
+    #[serde(default)]
+    last_ood_action: Option<PhysicalOodRecoveryAction>,
+    #[serde(default)]
+    deenergize_latched: bool,
 }
 
 impl RealtimePhysicalSelfModel {
@@ -1831,6 +2010,8 @@ impl RealtimePhysicalSelfModel {
             safe_hold_engaged: false,
             last_verdict: None,
             last_calibrated_confidence_bps: None,
+            last_ood_action: None,
+            deenergize_latched: false,
         }
     }
 
@@ -1862,6 +2043,14 @@ impl RealtimePhysicalSelfModel {
         self.last_calibrated_confidence_bps
     }
 
+    pub fn last_ood_action(&self) -> Option<&PhysicalOodRecoveryAction> {
+        self.last_ood_action.as_ref()
+    }
+
+    pub fn deenergize_latched(&self) -> bool {
+        self.deenergize_latched
+    }
+
     /// Aplica uma alteração de objetivo físico ou zona restrita em tempo real,
     /// sujeita à validação fail-closed pelo safety plane independente.
     ///
@@ -1874,6 +2063,19 @@ impl RealtimePhysicalSelfModel {
         request: &RealtimeGoalShiftRequest,
         safety_plane: &dyn SafetyPlaneGoalValidator,
     ) -> Result<RealtimeGoalShiftOutcome, GoalShiftError> {
+        if self.deenergize_latched {
+            let deenergize = SafetyPlaneVerdict::EmergencyDeenergize {
+                reason: GoalShiftRejectionReason::SafetyPlaneVeto,
+                detail: "self-model travado em desenergização certificada (OOD); retomada exige certificação externa"
+                    .into(),
+            };
+            self.safe_hold_engaged = true;
+            self.last_calibrated_confidence_bps = None;
+            self.last_verdict = Some(deenergize.clone());
+            return Err(GoalShiftError::SafetyPlaneRejected {
+                verdict: deenergize,
+            });
+        }
         if request.operator_id.trim().is_empty() {
             self.safe_hold_engaged = true;
             self.last_calibrated_confidence_bps = None;
@@ -2173,6 +2375,352 @@ impl RealtimePhysicalSelfModel {
                 })
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn latch_certified_deenergize(
+        &mut self,
+        reason: PhysicalOodReason,
+        verdict_reason: GoalShiftRejectionReason,
+        position_error_m: Option<f64>,
+        velocity_error_mps: Option<f64>,
+        torque_saturation_ratio: Option<f64>,
+        jerk_mps3: Option<f64>,
+        contact_force_residual_n: Option<f64>,
+        detail: String,
+    ) -> PhysicalOodRecoveryAction {
+        self.safe_hold_engaged = true;
+        self.deenergize_latched = true;
+        self.last_calibrated_confidence_bps = None;
+        self.last_verdict = Some(SafetyPlaneVerdict::EmergencyDeenergize {
+            reason: verdict_reason,
+            detail: detail.clone(),
+        });
+        let action = PhysicalOodRecoveryAction::CertifiedDeEnergize {
+            reason,
+            position_error_m,
+            velocity_error_mps,
+            torque_saturation_ratio,
+            jerk_mps3,
+            contact_force_residual_n,
+            tau_status: TauEpistemicStatus::Hold,
+            detail,
+        };
+        self.last_ood_action = Some(action.clone());
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engage_qualitative_active_stop(
+        &mut self,
+        reason: PhysicalOodReason,
+        verdict_reason: GoalShiftRejectionReason,
+        position_error_m: f64,
+        velocity_error_mps: f64,
+        torque_saturation_ratio: f64,
+        jerk_mps3: f64,
+        contact_force_residual_n: f64,
+        detail: String,
+    ) -> PhysicalOodRecoveryAction {
+        self.safe_hold_engaged = true;
+        self.last_calibrated_confidence_bps = None;
+        self.last_verdict = Some(SafetyPlaneVerdict::HoldSafeState {
+            reason: verdict_reason,
+            detail: detail.clone(),
+        });
+        let action = PhysicalOodRecoveryAction::QualitativeActiveStop {
+            reason,
+            position_error_m,
+            velocity_error_mps,
+            torque_saturation_ratio,
+            jerk_mps3,
+            contact_force_residual_n,
+            tau_status: TauEpistemicStatus::Hold,
+            detail,
+        };
+        self.last_ood_action = Some(action.clone());
+        action
+    }
+
+    /// Avalia uma observação física em tempo real contra o `PhysicalOodEnvelope` e o envelope
+    /// seguro do atuador, classificando perturbações OOD em modo estritamente fail-closed:
+    ///
+    /// - Entradas não-finitas (`NaN`/`Inf`), valores negativos inválidos, envelope malformado,
+    ///   regressão de relógio monotônico, invasão de workspace/zona restrita ou violação crítica
+    ///   de resíduo dinâmico/torque/jerk/contato -> [`PhysicalOodRecoveryAction::CertifiedDeEnergize`]
+    ///   (trava `safe_hold_engaged = true` e `deenergize_latched = true`).
+    /// - Erro dinâmico de predição, saturação de torque/jerk ou divergência de contato acima do
+    ///   limiar nominal (mas dentro do limiar crítico) -> [`PhysicalOodRecoveryAction::QualitativeActiveStop`]
+    ///   (aciona `safe_hold_engaged = true`).
+    /// - Observação dentro do envelope nominal -> [`PhysicalOodRecoveryAction::ContinueNominal`],
+    ///   preservando `safe_hold_engaged = true` caso já estivesse engatado (sem liberação otimista).
+    pub fn evaluate_physical_ood_perturbation(
+        &mut self,
+        observation: &PhysicalOodObservation,
+        ood_envelope: &PhysicalOodEnvelope,
+    ) -> PhysicalOodRecoveryAction {
+        if self.deenergize_latched {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::LatchedDeEnergizeRequired,
+                GoalShiftRejectionReason::SafetyPlaneVeto,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "desenergização certificada já travada; retomada exige certificação externa".into(),
+            );
+        }
+
+        if let Err(err) = self
+            .envelope
+            .validate()
+            .and_then(|()| self.kinematics.validate())
+        {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::NonFiniteOrMalformedObservation,
+                GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                None,
+                None,
+                None,
+                None,
+                None,
+                format!("envelope ou estado cinemático interno inválido: {err:?}"),
+            );
+        }
+        if let Err(err) = ood_envelope.validate() {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::NonFiniteOrMalformedObservation,
+                GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                None,
+                None,
+                None,
+                None,
+                None,
+                format!("envelope OOD físico inválido: {err}"),
+            );
+        }
+        for zone in &self.restricted_zones {
+            if let Err(err) = zone.validate() {
+                return self.latch_certified_deenergize(
+                    PhysicalOodReason::NonFiniteOrMalformedObservation,
+                    GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    format!("zona restrita interna inválida: {err:?}"),
+                );
+            }
+        }
+
+        let pos_err_opt = (is_finite_vec3(observation.observed_position_m)
+            && is_finite_vec3(observation.predicted_position_m))
+        .then(|| {
+            norm3(sub3(
+                observation.observed_position_m,
+                observation.predicted_position_m,
+            ))
+        })
+        .filter(|v| v.is_finite());
+        let vel_err_opt = (is_finite_vec3(observation.observed_velocity_mps)
+            && is_finite_vec3(observation.predicted_velocity_mps))
+        .then(|| {
+            norm3(sub3(
+                observation.observed_velocity_mps,
+                observation.predicted_velocity_mps,
+            ))
+        })
+        .filter(|v| v.is_finite());
+        let torque_opt = (observation.torque_saturation_ratio.is_finite()
+            && observation.torque_saturation_ratio >= 0.0)
+            .then_some(observation.torque_saturation_ratio);
+        let jerk_opt = (observation.jerk_mps3.is_finite() && observation.jerk_mps3 >= 0.0)
+            .then_some(observation.jerk_mps3);
+        let contact_opt = (observation.contact_force_residual_n.is_finite()
+            && observation.contact_force_residual_n >= 0.0)
+            .then_some(observation.contact_force_residual_n);
+
+        let (Some(pos_err), Some(vel_err), Some(torque), Some(jerk), Some(contact)) =
+            (pos_err_opt, vel_err_opt, torque_opt, jerk_opt, contact_opt)
+        else {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::NonFiniteOrMalformedObservation,
+                GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                pos_err_opt,
+                vel_err_opt,
+                torque_opt,
+                jerk_opt,
+                contact_opt,
+                "observação física OOD contém valores não-finitos (NaN/Inf) ou negativos inválidos"
+                    .into(),
+            );
+        };
+
+        if observation.observed_at_monotonic_us < self.kinematics.monotonic_tick_us {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::ClockNotMonotonic,
+                GoalShiftRejectionReason::ControlPeriodOrClockViolation,
+                Some(pos_err),
+                Some(vel_err),
+                Some(torque),
+                Some(jerk),
+                Some(contact),
+                format!(
+                    "regressão de relógio monotônico na observação OOD: anterior={} us, observado={} us",
+                    self.kinematics.monotonic_tick_us, observation.observed_at_monotonic_us
+                ),
+            );
+        }
+
+        if !self
+            .envelope
+            .contains_point(observation.observed_position_m)
+        {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::WorkspaceOrRestrictedZoneBreach,
+                GoalShiftRejectionReason::WorkspaceEnvelopeViolation,
+                Some(pos_err),
+                Some(vel_err),
+                Some(torque),
+                Some(jerk),
+                Some(contact),
+                "posição física observada fora dos limites do workspace seguro".into(),
+            );
+        }
+        for zone in &self.restricted_zones {
+            if zone.contains_or_violates_margin(observation.observed_position_m) {
+                let zone_id = zone.zone_id.clone();
+                return self.latch_certified_deenergize(
+                    PhysicalOodReason::WorkspaceOrRestrictedZoneBreach,
+                    GoalShiftRejectionReason::RestrictedZoneViolation,
+                    Some(pos_err),
+                    Some(vel_err),
+                    Some(torque),
+                    Some(jerk),
+                    Some(contact),
+                    format!(
+                        "posição física observada viola a zona restrita '{zone_id}' (incluindo margem de segurança)"
+                    ),
+                );
+            }
+        }
+
+        if pos_err > ood_envelope.critical_position_error_m
+            || vel_err > ood_envelope.critical_velocity_error_mps
+        {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::DynamicPredictionErrorCritical,
+                GoalShiftRejectionReason::ActuatorVelocityOrAccelExceeded,
+                Some(pos_err),
+                Some(vel_err),
+                Some(torque),
+                Some(jerk),
+                Some(contact),
+                format!(
+                    "erro dinâmico de predição crítico (pos={pos_err:.4}/{:.4} m, vel={vel_err:.4}/{:.4} m/s): desenergização certificada obrigatória",
+                    ood_envelope.critical_position_error_m, ood_envelope.critical_velocity_error_mps
+                ),
+            );
+        }
+
+        let effective_critical_jerk = ood_envelope
+            .critical_jerk_mps3
+            .min(self.envelope.max_jerk_mps3);
+        if torque > ood_envelope.critical_torque_saturation_ratio || jerk > effective_critical_jerk
+        {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::TorqueOrJerkSaturationCritical,
+                GoalShiftRejectionReason::ActuatorOscillationOrJerkExceeded,
+                Some(pos_err),
+                Some(vel_err),
+                Some(torque),
+                Some(jerk),
+                Some(contact),
+                format!(
+                    "saturação crítica de torque/jerk (torque={torque:.3}/{:.3}, jerk={jerk:.3}/{effective_critical_jerk:.3} m/s³): desenergização certificada obrigatória",
+                    ood_envelope.critical_torque_saturation_ratio
+                ),
+            );
+        }
+
+        if contact > ood_envelope.critical_contact_residual_n {
+            return self.latch_certified_deenergize(
+                PhysicalOodReason::ContactDivergenceCritical,
+                GoalShiftRejectionReason::SafetyPlaneVeto,
+                Some(pos_err),
+                Some(vel_err),
+                Some(torque),
+                Some(jerk),
+                Some(contact),
+                format!(
+                    "divergência crítica de força de contato ({contact:.2}/{:.2} N): desenergização certificada obrigatória",
+                    ood_envelope.critical_contact_residual_n
+                ),
+            );
+        }
+
+        self.kinematics.position_m = observation.observed_position_m;
+        self.kinematics.velocity_mps = observation.observed_velocity_mps;
+        self.kinematics.monotonic_tick_us = observation.observed_at_monotonic_us;
+
+        if pos_err > ood_envelope.nominal_position_error_m
+            || vel_err > ood_envelope.nominal_velocity_error_mps
+        {
+            return self.engage_qualitative_active_stop(
+                PhysicalOodReason::DynamicPredictionErrorModerate,
+                GoalShiftRejectionReason::ActuatorVelocityOrAccelExceeded,
+                pos_err,
+                vel_err,
+                torque,
+                jerk,
+                contact,
+                format!(
+                    "erro dinâmico de predição OOD moderado (pos={pos_err:.4}/{:.4} m, vel={vel_err:.4}/{:.4} m/s): parada ativa qualitativa acionada",
+                    ood_envelope.nominal_position_error_m, ood_envelope.nominal_velocity_error_mps
+                ),
+            );
+        }
+
+        if torque > ood_envelope.nominal_torque_saturation_ratio
+            || jerk > ood_envelope.nominal_jerk_mps3
+        {
+            return self.engage_qualitative_active_stop(
+                PhysicalOodReason::TorqueOrJerkSaturationModerate,
+                GoalShiftRejectionReason::ActuatorOscillationOrJerkExceeded,
+                pos_err,
+                vel_err,
+                torque,
+                jerk,
+                contact,
+                format!(
+                    "saturação moderada de torque/jerk OOD (torque={torque:.3}/{:.3}, jerk={jerk:.3}/{:.3} m/s³): parada ativa qualitativa acionada",
+                    ood_envelope.nominal_torque_saturation_ratio, ood_envelope.nominal_jerk_mps3
+                ),
+            );
+        }
+
+        if contact > ood_envelope.nominal_contact_residual_n {
+            return self.engage_qualitative_active_stop(
+                PhysicalOodReason::ContactDivergenceModerate,
+                GoalShiftRejectionReason::SafetyPlaneVeto,
+                pos_err,
+                vel_err,
+                torque,
+                jerk,
+                contact,
+                format!(
+                    "divergência moderada de força de contato OOD ({contact:.2}/{:.2} N): parada ativa qualitativa acionada",
+                    ood_envelope.nominal_contact_residual_n
+                ),
+            );
+        }
+
+        // Observação dentro do envelope nominal. Preserva `safe_hold_engaged` se já estiver ativo
+        // para impedir liberação otimista sem validação do safety plane independente.
+        self.last_ood_action = Some(PhysicalOodRecoveryAction::ContinueNominal);
+        PhysicalOodRecoveryAction::ContinueNominal
     }
 }
 

@@ -1,0 +1,375 @@
+"""Contrato e schema canônico `InferenceEnvelope` para validação G4 de inferência BitLLM.
+
+Este módulo define exclusivamente a interface, os tipos imutáveis, os protocolos e as
+funções puras de especificação criptográfica (digests e contabilização de tokens)
+consumidos pela integração BitLLM Gateway -> `ActionGate` G4 (`executeActionWithBitLlmReceipt`
+/ `IBitLlmReceiptValidator`), em paridade com `contracts/agievm/src/BitLlmReceiptValidator.sol`.
+
+Nenhuma lógica de execução de runtime, transporte de rede ou assinatura ativa deve ser
+adicionada aqui.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256, keccak256_hex
+
+# Marcador explícito obrigatório para execução local sem atestação de hardware TEE (SGX/TDX/WAVS).
+UNATTESTED_LOCAL_HARDWARE_QUOTE = "UNATTESTED_LOCAL"
+
+# Prefixos aceitos para cotações TEE estruturadas (SGX, TDX, WAVS).
+TEE_HARDWARE_QUOTE_PREFIXES: tuple[str, ...] = ("SGX:", "TDX:", "WAVS:")
+
+# Separação de domínio canônica — paridade exata com `BitLlmReceiptValidator.sol`.
+BITLLM_RECEIPT_DOMAIN = keccak256_hex(b"ARKHE_BITLLM_INFERENCE_RECEIPT_V0")
+INFERENCE_ENVELOPE_DOMAIN = keccak256_hex(b"ARKHE_BITLLM_INFERENCE_ENVELOPE_V1")
+
+# Códigos de decisão canônicos — paridade exata com `ReasonCodes.sol`.
+REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
+REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX = keccak256_hex(b"REJECTED_INVALID_INFERENCE_RECEIPT")
+REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX = keccak256_hex(b"REJECTED_MODEL_WEIGHTS_MISMATCH")
+REASON_REJECTED_INDETERMINATE_HEX = keccak256_hex(b"REJECTED_INDETERMINATE")
+
+# Constantes da curva secp256k1 para checagem explícita de low-s (EIP-2).
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+
+ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
+
+
+def _abi_bytes32(hex_value: str) -> bytes:
+    cleaned = hex_value[2:] if hex_value.startswith(("0x", "0X")) else hex_value
+    raw = bytes.fromhex(cleaned)
+    if len(raw) != 32:
+        raise ValueError(f"bytes32 inválido: esperado 32 bytes, obtido {len(raw)}")
+    return raw
+
+
+def _abi_uint256(value: int) -> bytes:
+    if value < 0:
+        raise ValueError(f"inteiro sem sinal negativo não permitido: {value}")
+    return int(value).to_bytes(32, "big")
+
+
+def _abi_address(address_hex: str) -> bytes:
+    cleaned = address_hex[2:] if address_hex.startswith(("0x", "0X")) else address_hex
+    raw = bytes.fromhex(cleaned)
+    if len(raw) != 20:
+        raise ValueError(f"endereço EVM inválido: esperado 20 bytes, obtido {len(raw)}")
+    return (b"\x00" * 12) + raw
+
+
+def normalize_bytes32_strict(value: str | None) -> str | None:
+    """Valida e normaliza uma string `bytes32` estrita (`0x` + 64 hex) ou retorna `None`."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    return "0x" + cleaned
+
+
+def normalize_evm_address_strict(value: str | None) -> str | None:
+    """Valida e normaliza um endereço EVM não nulo (`0x` + 40 hex) ou retorna `None`."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 40:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    addr = "0x" + cleaned
+    return None if addr == ZERO_ADDRESS_HEX else addr
+
+
+def compute_sha256_hex(data: bytes) -> str:
+    """Calcula `SHA-256(data)` em formato hexadecimal `0x` + 64 caracteres."""
+    return "0x" + hashlib.sha256(data).hexdigest()
+
+
+def compute_accounted_tokens(prompt_tokens: int, completion_tokens: int) -> int:
+    """Calcula a fórmula canônica BitLLM: `prompt_tokens // 4 + completion_tokens`."""
+    if prompt_tokens < 0 or completion_tokens < 0:
+        raise ValueError("Contagem de tokens não pode ser negativa")
+    return (int(prompt_tokens) // 4) + int(completion_tokens)
+
+
+def compute_bitllm_receipt_digest(
+    *,
+    proposal_hash: str,
+    model_id: str,
+    weights_sha256: str,
+    response_sha256: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    accounted_tokens: int,
+    client_signer: str,
+    server_signer: str,
+) -> str:
+    """Calcula o digest canônico do recibo BitLLM em paridade exata com `BitLlmReceiptValidator.sol`."""
+    encoded = (
+        _abi_bytes32(BITLLM_RECEIPT_DOMAIN)
+        + _abi_bytes32(proposal_hash)
+        + _abi_bytes32(model_id)
+        + _abi_bytes32(weights_sha256)
+        + _abi_bytes32(response_sha256)
+        + _abi_uint256(prompt_tokens)
+        + _abi_uint256(completion_tokens)
+        + _abi_uint256(accounted_tokens)
+        + _abi_address(client_signer)
+        + _abi_address(server_signer)
+    )
+    return keccak256_hex(encoded)
+
+
+def compute_inference_envelope_digest(
+    *,
+    proposal_hash: str,
+    model_id: str,
+    weights_sha256: str,
+    seed: str,
+    quantization_profile: str,
+    workload_id: str,
+    hardware_quote: str,
+    receipt_digest: str,
+) -> str:
+    """Calcula o digest canônico do `InferenceEnvelope` vinculando metadados e recibo G4."""
+    encoded = (
+        _abi_bytes32(INFERENCE_ENVELOPE_DOMAIN)
+        + _abi_bytes32(proposal_hash)
+        + _abi_bytes32(model_id)
+        + _abi_bytes32(weights_sha256)
+        + _abi_bytes32(seed)
+        + keccak256(quantization_profile.encode("utf-8"))
+        + keccak256(workload_id.encode("utf-8"))
+        + keccak256(hardware_quote.encode("utf-8"))
+        + _abi_bytes32(receipt_digest)
+    )
+    return keccak256_hex(encoded)
+
+
+def is_valid_hardware_quote(hardware_quote: str | None, *, require_tee: bool = False) -> bool:
+    """Valida o formato da cotação de hardware em modo fail-closed.
+
+    - Quando `require_tee=False`: aceita o marcador explícito `UNATTESTED_LOCAL` ou uma
+      cotação TEE não vazia com prefixo canônico (`SGX:`, `TDX:`, `WAVS:`) ou hex `0x` >= 32 bytes.
+    - Quando `require_tee=True`: rejeita `UNATTESTED_LOCAL` e exige cotação TEE estruturada.
+    """
+    if not isinstance(hardware_quote, str):
+        return False
+    quote = hardware_quote.strip()
+    if not quote:
+        return False
+    if quote == UNATTESTED_LOCAL_HARDWARE_QUOTE:
+        return not require_tee
+    for prefix in TEE_HARDWARE_QUOTE_PREFIXES:
+        if quote.startswith(prefix) and len(quote[len(prefix) :].strip()) >= 8:
+            return True
+    if quote.startswith(("0x", "0X")) and len(quote) >= 66 and len(quote) % 2 == 0:
+        try:
+            bytes.fromhex(quote[2:])
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+@dataclass(frozen=True)
+class BitLlmInferenceReceiptPayload:
+    """Espelho imutável da struct `IBitLlmReceiptValidator.BitLlmInferenceReceipt`."""
+
+    weights: str
+    response_bytes: bytes
+    response_sha256: str
+    prompt_tokens: int
+    completion_tokens: int
+    accounted_tokens: int
+    client_signer: str
+    server_signer: str
+    client_sig: bytes
+    server_sig: bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "weights": self.weights,
+            "response_hex": "0x" + self.response_bytes.hex(),
+            "response_sha256": self.response_sha256,
+            "prompt_tokens": int(self.prompt_tokens),
+            "completion_tokens": int(self.completion_tokens),
+            "accounted_tokens": int(self.accounted_tokens),
+            "client_signer": self.client_signer,
+            "server_signer": self.server_signer,
+            "client_sig_hex": "0x" + self.client_sig.hex(),
+            "server_sig_hex": "0x" + self.server_sig.hex(),
+        }
+
+
+@dataclass(frozen=True)
+class InferenceEnvelope:
+    """Contrato canônico assinado de inferência BitLLM para a camada G4 do `ActionGate`.
+
+    Contém todos os campos obrigatórios de proveniência (`model_id`, `weights_sha256`,
+    `seed`, `quantization_profile`, `workload_id`, `hardware_quote`) bem como o recibo
+    `BitLlmInferenceReceiptPayload` e os digests/assinaturas exigidos para verificação G4.
+    """
+
+    proposal_hash: str
+    model_id: str
+    weights_sha256: str
+    seed: str
+    quantization_profile: str
+    workload_id: str
+    hardware_quote: str
+    receipt: BitLlmInferenceReceiptPayload
+    receipt_digest: str
+    envelope_digest: str
+    envelope_sig: bytes
+    envelope_signer: str
+    schema_version: str = "arkhe-bitllm-inference-envelope-v1"
+
+    @property
+    def is_unattested_local(self) -> bool:
+        return self.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "proposal_hash": self.proposal_hash,
+            "model_id": self.model_id,
+            "weights_sha256": self.weights_sha256,
+            "seed": self.seed,
+            "quantization_profile": self.quantization_profile,
+            "workload_id": self.workload_id,
+            "hardware_quote": self.hardware_quote,
+            "is_unattested_local": self.is_unattested_local,
+            "receipt": self.receipt.to_dict(),
+            "receipt_digest": self.receipt_digest,
+            "envelope_digest": self.envelope_digest,
+            "envelope_sig_hex": "0x" + self.envelope_sig.hex(),
+            "envelope_signer": self.envelope_signer,
+        }
+
+
+@dataclass(frozen=True)
+class BitLlmInferenceOutput:
+    """Resultado bruto emitido por um backend BitLLM antes do empacotamento em `InferenceEnvelope`."""
+
+    response_bytes: bytes
+    prompt_tokens: int
+    completion_tokens: int
+    weights_sha256: str
+    quantization_profile: str
+    workload_id: str
+    hardware_quote: str = UNATTESTED_LOCAL_HARDWARE_QUOTE
+
+
+@dataclass(frozen=True)
+class EnvelopeValidationResult:
+    """Veredito fail-closed da validação G4 de um `InferenceEnvelope`."""
+
+    valid: bool
+    reason_code: str
+    receipt_digest: str = ZERO_BYTES32_HEX
+    envelope_digest: str = ZERO_BYTES32_HEX
+    detail: str = ""
+
+
+class BitLlmInferenceTimeoutError(TimeoutError):
+    """Erro tipado indicando timeout de inferência BitLLM (mapeado fail-closed para `REJECTED_INDETERMINATE`)."""
+
+
+class BitLlmGatewayError(RuntimeError):
+    """Erro tipado de falha operacional do gateway BitLLM (mapeado fail-closed para `REJECTED_INDETERMINATE`)."""
+
+
+@runtime_checkable
+class ModelWeightsRegistryProtocol(Protocol):
+    """Interface somente leitura compatível com `ModelRegistry.modelWeightsHash(bytes32)`."""
+
+    def model_weights_hash(self, model_id: str) -> str | None: ...
+
+
+@runtime_checkable
+class BitLlmInferenceBackendProtocol(Protocol):
+    """Interface de backend de inferência determinística BitLLM."""
+
+    def infer(
+        self,
+        *,
+        prompt: bytes,
+        model_id: str,
+        seed: str,
+        quantization_profile: str,
+        timeout_secs: float,
+    ) -> BitLlmInferenceOutput: ...
+
+
+@runtime_checkable
+class BitLlmGatewayProtocol(Protocol):
+    """Interface do gateway BitLLM que emite envelopes assinados para o `ActionGate` G4."""
+
+    def infer_and_sign(
+        self,
+        *,
+        proposal_hash: str,
+        model_id: str,
+        prompt: bytes,
+        seed: str,
+        quantization_profile: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> InferenceEnvelope: ...
+
+    def replay(
+        self,
+        *,
+        proposal_hash: str,
+        model_id: str,
+        prompt: bytes,
+        seed: str,
+        quantization_profile: str | None = None,
+        timeout_secs: float | None = None,
+    ) -> InferenceEnvelope: ...
+
+
+__all__ = [
+    "BITLLM_RECEIPT_DOMAIN",
+    "BitLlmGatewayError",
+    "BitLlmGatewayProtocol",
+    "BitLlmInferenceBackendProtocol",
+    "BitLlmInferenceOutput",
+    "BitLlmInferenceReceiptPayload",
+    "BitLlmInferenceTimeoutError",
+    "EnvelopeValidationResult",
+    "INFERENCE_ENVELOPE_DOMAIN",
+    "InferenceEnvelope",
+    "ModelWeightsRegistryProtocol",
+    "REASON_APPROVED_HEX",
+    "REASON_REJECTED_INDETERMINATE_HEX",
+    "REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX",
+    "REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX",
+    "SECP256K1_HALF_N",
+    "SECP256K1_N",
+    "TEE_HARDWARE_QUOTE_PREFIXES",
+    "UNATTESTED_LOCAL_HARDWARE_QUOTE",
+    "ZERO_ADDRESS_HEX",
+    "compute_accounted_tokens",
+    "compute_bitllm_receipt_digest",
+    "compute_inference_envelope_digest",
+    "compute_sha256_hex",
+    "is_valid_hardware_quote",
+    "normalize_bytes32_strict",
+    "normalize_evm_address_strict",
+]

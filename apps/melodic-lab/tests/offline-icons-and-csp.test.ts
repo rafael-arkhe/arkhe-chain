@@ -47,12 +47,32 @@ test('styles.css imports @arkhe/ui and maps offline typography variables', () =>
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
 
-test('server.ts enforces Content-Security-Policy with font-src self', () => {
+test('server.ts enforces Content-Security-Policy with font-src self', async () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
+  const {OFFLINE_CSP, securityHeadersMiddleware} = await import('../src/security-headers.ts');
   assert.match(serverTs, /securityHeadersMiddleware/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
-  assert.match(securityHeadersTs, /font-src\s+'self'/);
+  assert.match(OFFLINE_CSP, /font-src\s+'self'/);
+  assert.match(OFFLINE_CSP, /script-src-attr\s+'none'/);
+  assert.match(OFFLINE_CSP, /base-uri\s+'none'/);
+
+  const headers = new Map<string, string>();
+  let nextCalled = false;
+  securityHeadersMiddleware(
+    {} as never,
+    {
+      setHeader(name: string, value: string) {
+        headers.set(name.toLowerCase(), value);
+      },
+    } as never,
+    () => {
+      nextCalled = true;
+    },
+  );
+  assert.equal(nextCalled, true);
+  assert.equal(headers.get('content-security-policy'), OFFLINE_CSP);
+  assert.equal(headers.get('x-content-type-options'), 'nosniff');
 });
 
 test('all <mat-icon> usages in Melodic Lab use registered svgIcon names with zero ligatures', () => {
