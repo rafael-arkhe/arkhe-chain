@@ -310,6 +310,11 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "computeMessageHash",
@@ -468,6 +473,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -592,6 +602,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "executeAction",
@@ -673,6 +688,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -811,6 +831,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -1063,6 +1088,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1258,6 +1288,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -3085,7 +3120,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "9c3501f96b061f2dce535e4ffaba9f845215a64f7f6a7694befc578d0d9129d4",
+  "abi_sha256": "2146aa33fe56fbe1f83e8816c06e507bbf729e9e4dba78f59baa205d6c8b6f0d",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

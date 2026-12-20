@@ -55,7 +55,8 @@ contract ActionGateRefutedModelTest is Test {
         view
         returns (bytes memory sig)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest =
+            gate.computeMessageHash(proposalHash, modelId, nonce, prompt, safetyPlane.currentPolicyEpoch().epochId);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -86,8 +87,16 @@ contract ActionGateRefutedModelTest is Test {
         uint64 chatCallCount = 0;
         vm.recordLogs();
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), chatCallCount);
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_HASH_1, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH_1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
+        );
 
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_MODEL_REFUTED);
@@ -111,6 +120,7 @@ contract ActionGateRefutedModelTest is Test {
         reqV2.pubkey = pubkey;
         reqV2.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
         reqV2.actionType = ActionGate.ActionType.CHAT;
+        reqV2.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         reqV2.signature = _signRequestV2(reqV2);
 
         ActionGate.GateResult memory resV2 = gate.executeRequestV2(reqV2);
@@ -129,7 +139,14 @@ contract ActionGateRefutedModelTest is Test {
         bytes memory sigBefore = _signAction(PROPOSAL_HASH_1, MODEL_ID, 1, PROMPT);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
         ActionGate.GateResult memory beforeRes = gate.executeAction(
-            PROPOSAL_HASH_1, MODEL_ID, 1, PROMPT, sigBefore, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH_1,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sigBefore,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertTrue(beforeRes.approved);
         assertEq(beforeRes.reasonCode, ReasonCodes.APPROVED);
@@ -168,7 +185,14 @@ contract ActionGateRefutedModelTest is Test {
         bytes memory sigAfter = _signAction(PROPOSAL_HASH_2, MODEL_ID, 2, PROMPT);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory afterRes = gate.executeAction(
-            PROPOSAL_HASH_2, MODEL_ID, 2, PROMPT, sigAfter, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH_2,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sigAfter,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
         );
         assertFalse(afterRes.approved);
         assertEq(afterRes.reasonCode, ReasonCodes.REJECTED_MODEL_REFUTED);

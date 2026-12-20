@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "9c3501f96b061f2dce535e4ffaba9f845215a64f7f6a7694befc578d0d9129d4",
+      "abi_sha256": "2146aa33fe56fbe1f83e8816c06e507bbf729e9e4dba78f59baa205d6c8b6f0d",
       "file": "ActionGate.json",
-      "file_sha256": "4942f1199f689e05d329fa878c4295c6dee52725a3f56621fa7e2b8c10c68927"
+      "file_sha256": "17adc3174839b880532651608abbcab34ac0164c8227ebb7cb1d8768331f8d7f"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
@@ -140,6 +140,7 @@
       "REJECTED_POLICY_REVOKED",
       "REJECTED_POLICY_MODEL_MISMATCH",
       "REJECTED_POLICY_SCOPE_MISMATCH",
+      "REJECTED_STALE_POLICY_EPOCH",
       "REJECTED_GAS_LIMIT_EXCEEDED",
       "REJECTED_HTN_STEP_OUT_OF_ORDER",
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
@@ -217,11 +218,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "b9d5a9c6091c9168c45a3cefb3942b0a9b6582cb53df0ece3a65e049f9d789de",
+    "seams_sha256": "9c9b5cd2d1a09718f9f240aa518540f37bff41dc9a5894258b342ca06a35ff43",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "f3200c260926fed4e9445da3a512830f1de0a877dc571e557c4e4e1f7b564ba1"
+        "sha256": "02ce9c2a8545c7290f911e9173e789a35c0c0bc3d3d8ad89a053adafbfab6fc0"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -229,7 +230,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "43512c8a2610c70e887c2b6df0694de3c371c602b91356601e18515a39468319"
+        "sha256": "59d8aefe0be1226fb8cf978149b788d173415e71c1452feda288242fba890f77"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",

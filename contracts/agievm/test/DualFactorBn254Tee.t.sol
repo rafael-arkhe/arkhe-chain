@@ -247,7 +247,9 @@ contract DualFactorBn254TeeTest is Test {
         view
         returns (bytes memory sig, bytes32 msgHash)
     {
-        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        msgHash = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, msgHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -440,7 +442,14 @@ contract DualFactorBn254TeeTest is Test {
 
         // Chamada single-factor (executeAction) para modelo que exige duplo fator falha fechado sem consumir nonce.
         ActionGate.GateResult memory singleRes = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, singleSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            singleSig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(singleRes.approved);
         assertEq(singleRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
