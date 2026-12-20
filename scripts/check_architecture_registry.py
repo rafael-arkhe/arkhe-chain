@@ -10,6 +10,7 @@ Valida:
 6. Centralização e paridade SHA-256 do registro e do validador em `rafael-arkhe/arkhe-chain`.
 7. Propriedade, pinos `solc`/`evm_version`, fronteiras `.sol` e pinos Foundry em workflows CI.
 8. Fronteira do copiloto Python AGI-N1 (rejeição fail-closed de módulos `agi_n1_copilot` fora de `rafael-arkhe/quadratic-agi`).
+9. Registro obrigatório fail-closed de servidores MCP (`[canonical_mcp_servers]`) e verificadores (`[canonical_verifiers]`).
 """
 
 from __future__ import annotations
@@ -72,10 +73,20 @@ ARCH_SECTION_START = "1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundari
 ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
 EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
 CANONICAL_REGISTRY_REPO = "rafael-arkhe/arkhe-chain"
+CANONICAL_REUSABLE_GUARD_WORKFLOW = ".github/workflows/reusable-architecture-guard.yml"
+SATELLITE_GUARD_WORKFLOW_PATH = ".github/workflows/architecture-registry-guard.yml"
 QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
+GUARD_WORKFLOW_USES_RE = re.compile(
+    r"^\s*uses\s*:\s*[\"']?(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/(?P<workflow>[^@\s\"'#]+)@(?P<ref>[^\s\"'#]+)[\"']?"
+)
+GUARD_REGISTRY_REF_RE = re.compile(
+    r"^\s*registry_ref\s*:\s*[\"']?(?P<ref>[^\s\"'#]+)[\"']?"
+)
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
+MCP_SERVER_CRATE_RE = re.compile(r"(?:^|[-_])mcp(?:$|[-_])", re.IGNORECASE)
+VERIFIER_CRATE_RE = re.compile(r"(?:^|[-_])(?:verify|verifier)(?:$|[-_])", re.IGNORECASE)
 # Wire-format lowercase serde DTO in p2p/services/governance-sidecar inside arkhe-chain
 # (not an external crate; preserved for Python agi_core IPC compatibility).
 LEGACY_WIRE_VERIFICATION_OUTCOME_PATHS = {
@@ -104,6 +115,15 @@ def load_registry(registry_path: Path) -> dict:
     if not registry_path.is_file():
         raise FileNotFoundError(f"Registro arquitetural ausente: {registry_path}")
     data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+
+    registry_meta = data.get("registry", {})
+    if isinstance(registry_meta, dict) and "min_guard_workflow_rev" in registry_meta:
+        min_guard_rev = registry_meta.get("min_guard_workflow_rev")
+        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.match(min_guard_rev.strip()):
+            raise ValueError(
+                "[registry].min_guard_workflow_rev inválido "
+                f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
+            )
 
     reserved = data.get("reserved_crates")
     if not isinstance(reserved, dict) or not reserved:
@@ -414,6 +434,29 @@ def load_registry(registry_path: Path) -> dict:
                 raise ValueError(
                     "Campo [repositories.quadratic-agi].agi_n1_copilot_forbidden_modules deve ser "
                     "lista não vazia de nomes de módulos"
+                )
+
+    for section_key, label in (
+        ("canonical_mcp_servers", "Servidor MCP canônico"),
+        ("canonical_verifiers", "Verificador canônico"),
+    ):
+        section = data.get(section_key, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"Seção [{section_key}] inválida em architecture-registry.toml")
+        for crate_name, entry in section.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"Entrada inválida em [{section_key}.{crate_name}]")
+            for field in ("owner_repo", "canonical_path"):
+                val = entry.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(
+                        f"{label} {crate_name!r} sem campo obrigatório {field!r} em [{section_key}]"
+                    )
+            norm_path = entry["canonical_path"].strip()
+            if ":" in norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
+                raise ValueError(
+                    f"{label} {crate_name!r} com canonical_path inválido em [{section_key}]: "
+                    f"{norm_path!r}"
                 )
 
     return data
@@ -1676,6 +1719,9 @@ def validate_repository(
                 f"Crate duplicado intra-repositório {crate_name!r} em {repo_name}: {joined}"
             )
 
+    # 4b. Validar servidores MCP canônicos e verificadores canônicos (fail-closed).
+    errors.extend(validate_canonical_mcp_and_verifiers(repo_name, manifests, registry))
+
     # 5. Validar fronteiras de espelhos solana/ e os/.
     solana_repo = registry.get("repositories", {}).get("arkhe-solana", {}).get("repo")
     if solana_repo and repo_name != solana_repo and (repo_root / "solana").exists():
@@ -1775,6 +1821,241 @@ def validate_repository(
 
     # 15. Validar existência de caminhos canônicos registrados e alcançabilidade de min_rev na branch main.
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))
+
+    # 16. Validar workflow architecture-registry-guard.yml nos repositórios satélites.
+    canonical_repo_root = (
+        known_repo_roots.get(canonical_source) if isinstance(known_repo_roots, dict) else None
+    )
+    if canonical_repo_root is None and (registry_path.parent / ".git").exists():
+        canonical_repo_root = registry_path.parent
+    errors.extend(
+        validate_satellite_guard_workflow(
+            repo_root,
+            repo_name,
+            registry,
+            canonical_repo_root=canonical_repo_root,
+        )
+    )
+
+    return errors
+
+
+def validate_satellite_guard_workflow(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    canonical_repo_root: Path | None = None,
+    require_exists: bool = False,
+) -> list[str]:
+    """Valida que o workflow `architecture-registry-guard.yml` de um satélite pina o workflow reutilizável canônico."""
+    errors: list[str] = []
+    registry_meta = registry.get("registry", {})
+    canonical_source = (
+        str(registry_meta.get("canonical_source", CANONICAL_REGISTRY_REPO)).strip()
+        or CANONICAL_REGISTRY_REPO
+    )
+    if repo_name == canonical_source:
+        return errors
+
+    raw_min_rev = registry_meta.get("min_guard_workflow_rev") if isinstance(registry_meta, dict) else None
+    if not isinstance(raw_min_rev, str) or not raw_min_rev.strip():
+        if require_exists:
+            return [
+                "Campo obrigatório [registry].min_guard_workflow_rev ausente ou vazio "
+                "em architecture-registry.toml"
+            ]
+        return errors
+
+    min_guard_rev = raw_min_rev.strip()
+    if not GIT_REV_RE.match(min_guard_rev):
+        return [
+            "[registry].min_guard_workflow_rev inválido "
+            f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
+        ]
+
+    wf_path = repo_root / SATELLITE_GUARD_WORKFLOW_PATH
+    if not wf_path.is_file():
+        if require_exists or (repo_root / ".git").exists():
+            return [
+                f"Workflow obrigatório {SATELLITE_GUARD_WORKFLOW_PATH} ausente em {repo_name}; "
+                f"referencie {canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@{min_guard_rev}"
+            ]
+        return errors
+
+    text = wf_path.read_text(encoding="utf-8", errors="replace")
+    expected_wf_name = Path(CANONICAL_REUSABLE_GUARD_WORKFLOW).name
+    canonical_uses_refs: list[str] = []
+    divergent_uses: list[tuple[str, str]] = []
+    registry_refs: list[str] = []
+
+    for line in text.splitlines():
+        uses_match = GUARD_WORKFLOW_USES_RE.match(line)
+        if uses_match and uses_match.group("repo") == canonical_source:
+            wf_name = uses_match.group("workflow").strip()
+            ref_val = uses_match.group("ref").strip()
+            if wf_name != expected_wf_name:
+                divergent_uses.append((wf_name, ref_val))
+            else:
+                canonical_uses_refs.append(ref_val)
+            continue
+
+        ref_match = GUARD_REGISTRY_REF_RE.match(line)
+        if ref_match:
+            registry_refs.append(ref_match.group("ref").strip())
+
+    for wf_name, ref_val in divergent_uses:
+        errors.append(
+            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} referencia caminho divergente "
+            f"{canonical_source}/.github/workflows/{wf_name}@{ref_val}; "
+            f"esperado {canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@<SHA> (>= {min_guard_rev})"
+        )
+
+    if not canonical_uses_refs:
+        if not divergent_uses:
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} não referencia "
+                f"{canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@<SHA> (>= {min_guard_rev})"
+            )
+        return errors
+
+    def _is_rev_at_least_min(pinned_sha: str) -> bool:
+        if pinned_sha == min_guard_rev:
+            return True
+        if canonical_repo_root is not None and (canonical_repo_root / ".git").exists():
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(canonical_repo_root),
+                    "merge-base",
+                    "--is-ancestor",
+                    min_guard_rev,
+                    pinned_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.returncode == 0
+        return False
+
+    valid_uses_shas: list[str] = []
+    for ref_val in canonical_uses_refs:
+        if not GIT_REV_RE.match(ref_val):
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} fixa referência inválida "
+                f"{ref_val!r} em {CANONICAL_REUSABLE_GUARD_WORKFLOW} "
+                f"(esperado SHA Git de 40 hex minúsculos >= {min_guard_rev})"
+            )
+            continue
+        valid_uses_shas.append(ref_val)
+        if not _is_rev_at_least_min(ref_val):
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} pina SHA {ref_val} "
+                f"abaixo do mínimo canônico [registry].min_guard_workflow_rev={min_guard_rev}"
+            )
+
+    if not registry_refs:
+        errors.append(
+            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} deve declarar "
+            f"inputs.registry_ref explícito com SHA >= {min_guard_rev}"
+        )
+    else:
+        for reg_ref in registry_refs:
+            if not GIT_REV_RE.match(reg_ref):
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref inválido {reg_ref!r} (esperado SHA Git de 40 hex minúsculos)"
+                )
+                continue
+            if valid_uses_shas and reg_ref not in valid_uses_shas:
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref={reg_ref} divergente do SHA pinado em uses ({valid_uses_shas[0]})"
+                )
+            elif not _is_rev_at_least_min(reg_ref):
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref={reg_ref} abaixo do mínimo canônico "
+                    f"[registry].min_guard_workflow_rev={min_guard_rev}"
+                )
+
+    return errors
+
+
+def validate_canonical_mcp_and_verifiers(
+    repo_name: str,
+    manifests: list[tuple[str, str]],
+    registry: dict,
+) -> list[str]:
+    """Bloqueia em modo fail-closed servidores MCP não registrados e verificadores duplicados/não registrados."""
+    errors: list[str] = []
+    canonical_mcp = registry.get("canonical_mcp_servers", {})
+    if not isinstance(canonical_mcp, dict):
+        canonical_mcp = {}
+    canonical_verifiers = registry.get("canonical_verifiers", {})
+    if not isinstance(canonical_verifiers, dict):
+        canonical_verifiers = {}
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+
+    canonical_mcp_names = ", ".join(sorted(canonical_mcp)) or "<nenhum>"
+    canonical_verifier_names = ", ".join(sorted(canonical_verifiers)) or "<nenhum>"
+
+    for crate_name, rel_dir in sorted(manifests, key=lambda item: (item[1], item[0])):
+        norm_dir = rel_dir.strip().rstrip("/")
+        if MCP_SERVER_CRATE_RE.search(crate_name):
+            spec = canonical_mcp.get(crate_name)
+            if not isinstance(spec, dict):
+                errors.append(
+                    f"Servidor MCP não registrado {crate_name!r} em {repo_name} ({norm_dir}/Cargo.toml); "
+                    f"registre explicitamente em [canonical_mcp_servers] em architecture-registry.toml "
+                    f"ou consolide nos servidores MCP canônicos: {canonical_mcp_names}"
+                )
+            else:
+                owner_repo = spec["owner_repo"].strip()
+                canonical_path = spec["canonical_path"].strip().rstrip("/")
+                allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+                if (repo_name, norm_dir) == (owner_repo, canonical_path):
+                    pass
+                elif (repo_name, norm_dir) in allowed_legacy:
+                    pass
+                elif repo_name != owner_repo:
+                    errors.append(
+                        f"Servidor MCP canônico {crate_name!r} duplicado ou proibido em {repo_name} "
+                        f"({norm_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                    )
+                else:
+                    errors.append(
+                        f"Servidor MCP canônico {crate_name!r} fora do caminho canônico em {repo_name}: "
+                        f"encontrado em {norm_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+                    )
+
+        if VERIFIER_CRATE_RE.search(crate_name):
+            spec = canonical_verifiers.get(crate_name)
+            if not isinstance(spec, dict):
+                errors.append(
+                    f"Verificador não registrado ou duplicado {crate_name!r} em {repo_name} "
+                    f"({norm_dir}/Cargo.toml); consolide nos crates canônicos em [canonical_verifiers] "
+                    f"({canonical_verifier_names}) ou registre explicitamente em architecture-registry.toml"
+                )
+            else:
+                owner_repo = spec["owner_repo"].strip()
+                canonical_path = spec["canonical_path"].strip().rstrip("/")
+                allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+                if (repo_name, norm_dir) == (owner_repo, canonical_path):
+                    pass
+                elif (repo_name, norm_dir) in allowed_legacy:
+                    pass
+                elif repo_name != owner_repo:
+                    errors.append(
+                        f"Verificador canônico {crate_name!r} duplicado ou proibido em {repo_name} "
+                        f"({norm_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                    )
+                else:
+                    errors.append(
+                        f"Verificador canônico {crate_name!r} fora do caminho canônico em {repo_name}: "
+                        f"encontrado em {norm_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+                    )
 
     return errors
 

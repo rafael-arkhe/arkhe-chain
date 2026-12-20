@@ -624,6 +624,38 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "policyEpoch",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "policyEpochById",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -884,6 +916,40 @@
       "name": "setRelayer",
       "outputs": [],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "version",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expectedPolicyEpoch",
+          "type": "uint64"
+        }
+      ],
+      "name": "verifyCrossChainPolicyAction",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "active",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -1198,6 +1264,31 @@
           "type": "bytes32"
         },
         {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "newEpoch",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "sourceChainId",
+          "type": "uint256"
+        }
+      ],
+      "name": "PolicyEpochAdvanced",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
           "indexed": true,
           "internalType": "uint256",
           "name": "version",
@@ -1460,6 +1551,22 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "provided",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "current",
+          "type": "uint64"
+        }
+      ],
+      "name": "StalePolicyEpoch",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "Unauthorized",
       "type": "error"
@@ -1470,7 +1577,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "7bab9aaf867f182beac35fab2bdf5641dcd997abf2ad5e58290a889214d50d98",
+  "abi_sha256": "33d1429eb2baf09ca183a0f74ef2b972c0567df78535405fc55525cb2699c682",
   "contract": "AegisPolicyRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
