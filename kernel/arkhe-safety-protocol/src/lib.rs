@@ -124,6 +124,52 @@ pub struct EtherCatRingDiagnostics {
     pub alert: Option<String>,
 }
 
+impl EtherCatRingDiagnostics {
+    /// Avalia a topologia e o envelope de latência de 1 kHz do anel EtherCAT de forma fail-closed.
+    ///
+    /// - Mantém [`SafetyEStopState::Nominal`] em [`EtherCatRingTopologyState::ClosedRing`] e em
+    ///   [`EtherCatRingTopologyState::SingleCutDegraded`] quando `upper_dof == 18`, `lower_dof == 15`
+    ///   e `cycle_time_us <= 1000`.
+    /// - Transiciona fail-closed para [`SafetyEStopState::DeEnergized`] em
+    ///   [`EtherCatRingTopologyState::DoubleCutFault`], estouro de latência (`cycle_time_us > 1000`)
+    ///   ou perda de DOFs em qualquer um dos dois anéis.
+    #[must_use = "avaliação de falha do anel EtherCAT não deve ser descartada silenciosamente"]
+    pub fn evaluate_ring_fault(&self) -> SafetyEStopState {
+        if self.upper_dof != ETHERCAT_UPPER_DOF_COUNT || self.lower_dof != ETHERCAT_LOWER_DOF_COUNT
+        {
+            return SafetyEStopState::DeEnergized;
+        }
+        if self.cycle_time_us > ETHERCAT_MAX_CYCLE_TIME_US {
+            return SafetyEStopState::DeEnergized;
+        }
+        match self.topology_state {
+            EtherCatRingTopologyState::ClosedRing
+            | EtherCatRingTopologyState::SingleCutDegraded => SafetyEStopState::Nominal,
+            EtherCatRingTopologyState::DoubleCutFault => SafetyEStopState::DeEnergized,
+        }
+    }
+
+    /// Retorna o código de alerta determinístico quando o anel está degradado ou fora do envelope.
+    #[must_use = "código de alerta do anel EtherCAT não deve ser descartado silenciosamente"]
+    pub fn degraded_alert_code(&self) -> Option<&'static str> {
+        if self.topology_state == EtherCatRingTopologyState::DoubleCutFault {
+            return Some("ETHERCAT_DOUBLE_CUT_FAULT");
+        }
+        if self.upper_dof != ETHERCAT_UPPER_DOF_COUNT || self.lower_dof != ETHERCAT_LOWER_DOF_COUNT
+        {
+            return Some("ETHERCAT_DOF_MISMATCH");
+        }
+        if self.cycle_time_us > ETHERCAT_MAX_CYCLE_TIME_US {
+            return Some("ETHERCAT_CYCLE_LATENCY_OVERRUN");
+        }
+        match self.topology_state {
+            EtherCatRingTopologyState::ClosedRing => None,
+            EtherCatRingTopologyState::SingleCutDegraded => Some("ETHERCAT_SINGLE_CUT_DEGRADED"),
+            EtherCatRingTopologyState::DoubleCutFault => Some("ETHERCAT_DOUBLE_CUT_FAULT"),
+        }
+    }
+}
+
 /// Decisão serializável de verificação de capacidade (`check_capability`).
 #[must_use = "decisões de capacidade não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,7 +588,8 @@ pub struct CanonicalSafetyResponse {
 
 impl CanonicalSafetyResponse {
     /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
-    /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain/externo válido.
+    /// saudável, sem E-stop/STO ativo, auditoria íntegra, heartbeat on-chain/externo válido
+    /// e anel EtherCAT (quando reportado) dentro do envelope fail-closed.
     ///
     /// # Exemplo (`compile_fail`)
     ///
@@ -586,10 +633,15 @@ impl CanonicalSafetyResponse {
             Some(stage) => stage == "NOMINAL",
             None => true,
         };
+        let ring_nominal = match self.ethercat_ring.as_ref() {
+            Some(ring) => ring.evaluate_ring_fault() == SafetyEStopState::Nominal,
+            None => true,
+        };
         self.ok
             && self.safety_state == SafetyEStopState::Nominal
             && self.watchdog_level == SafetyWatchdogLevel::Healthy
             && stage_nominal
+            && ring_nominal
             && !self.hardware_estop_active
             && !self.sto_latched
             && self.audit_healthy
