@@ -7,6 +7,7 @@ import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @title DeployLocal
@@ -69,7 +70,17 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(ANVIL_SAFETY_SIGNER, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: DEFAULT_POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-stage0-local-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(DEFAULT_CONSENT_SCOPE, true, uint64(block.timestamp + 365 days), bytes32(0));
 

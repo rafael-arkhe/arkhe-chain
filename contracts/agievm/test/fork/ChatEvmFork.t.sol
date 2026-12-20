@@ -11,6 +11,7 @@ import {IChatModel} from "../../src/IChatModel.sol";
 import {MockChatModel} from "../../src/MockChatModel.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../../src/SafetyPlane.sol";
 import {IReplayDifferentialOracle, ReplayDifferentialOracle} from "../ReplayDifferentialOracle.t.sol";
 
@@ -98,7 +99,17 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: policyId,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agievm-m4-actiongate-policy-doc"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
@@ -195,7 +206,17 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: policyId,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-fork-policy-doc"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
