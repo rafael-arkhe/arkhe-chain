@@ -698,6 +698,7 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/error.rs",
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
+    "tests/test_anchor_relayer_parity.py",
 ]
 
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---
