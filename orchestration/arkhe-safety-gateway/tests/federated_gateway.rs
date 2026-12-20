@@ -1194,6 +1194,331 @@ async fn federated_quarantine_broadcast_bounds_latency_under_stalled_peer() {
         FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
         PROTOCOL_VERSION,
     };
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        SanType,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+    use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
+    use tonic::{transport::Server, Request, Response, Status};
+
+    struct ConfigurablePeerHub {
+        peer_id: String,
+        region_id: String,
+        peer_key: SigningKey,
+        rogue_key: SigningKey,
+        trusted_gateway: ed25519_dalek::VerifyingKey,
+        stall_duration: Option<Duration>,
+        corrupt_ack: Arc<AtomicBool>,
+        received_at: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    #[tonic::async_trait]
+    impl FederationQuarantineService for ConfigurablePeerHub {
+        async fn report_coherence(
+            &self,
+            _request: Request<CoherenceReport>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            Err(Status::unimplemented(
+                "peer only receives quarantine orders",
+            ))
+        }
+
+        async fn propagate_quarantine(
+            &self,
+            request: Request<NetworkQuarantineOrder>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            if let Some(delay) = self.stall_duration {
+                tokio::time::sleep(delay).await;
+            }
+            let order = request.into_inner();
+            verify_quarantine_order(&order, &self.trusted_gateway)
+                .map_err(|e| Status::permission_denied(format!("invalid quarantine order: {e}")))?;
+            self.received_at.lock().unwrap().push(Instant::now());
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: self.peer_id.clone(),
+                region_id: self.region_id.clone(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: 1_735_000_900,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            let signing_key = if self.corrupt_ack.load(Ordering::SeqCst) {
+                &self.rogue_key
+            } else {
+                &self.peer_key
+            };
+            sign_quarantine_ack(&mut ack, signing_key);
+            Ok(Response::new(ack))
+        }
+    }
+
+    // Emite PKI mTLS efêmera para o gateway e os 3 hubs pares (1 travado + 2 saudáveis).
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "arkhe-stalled-peer-ca");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let issue_mtls = |dns: &str| -> MtlsMaterials {
+        let mut p = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns);
+        p.distinguished_name = dn;
+        p.subject_alt_names = vec![
+            SanType::DnsName(dns.try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        let k = KeyPair::generate().unwrap();
+        let c = p.signed_by(&k, &issuer).unwrap();
+        MtlsMaterials {
+            ca_cert_pem: ca_pem.clone(),
+            cert_pem: c.pem().into_bytes(),
+            key_pem: k.serialize_pem().into_bytes(),
+        }
+    };
+
+    let rpc_timeout = Duration::from_millis(400);
+    let gateway_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let stalled_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let healthy1_key = SigningKey::from_bytes(&[0x53u8; 32]);
+    let healthy2_key = SigningKey::from_bytes(&[0x54u8; 32]);
+    let rogue_key = SigningKey::from_bytes(&[0x55u8; 32]);
+
+    // 1. Hub travado (posicionado primeiro na lista de peers para detectar waterfall sequencial).
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_listener.local_addr().unwrap();
+    let stalled_tls = issue_mtls("peer-stalled.arkhe.local");
+    let stalled_svc = ConfigurablePeerHub {
+        peer_id: "hub-stalled".into(),
+        region_id: "us-west-2".into(),
+        peer_key: stalled_key.clone(),
+        rogue_key: rogue_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        stall_duration: Some(rpc_timeout * 5),
+        corrupt_ack: Arc::new(AtomicBool::new(false)),
+        received_at: Arc::new(Mutex::new(Vec::new())),
+    };
+    let stalled_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .tls_config(stalled_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(stalled_svc))
+            .serve_with_incoming(TcpListenerStream::new(stalled_listener))
+            .await;
+    });
+
+    // 2. Hub saudável 1 com contador de conexões TCP aceitas para validar reuso do pool.
+    let healthy1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy1_addr = healthy1_listener.local_addr().unwrap();
+    let healthy1_tls = issue_mtls("peer-healthy-1.arkhe.local");
+    let healthy1_accepts = Arc::new(AtomicUsize::new(0));
+    let healthy1_accepts_bg = Arc::clone(&healthy1_accepts);
+    let healthy1_corrupt = Arc::new(AtomicBool::new(false));
+    let healthy1_received = Arc::new(Mutex::new(Vec::new()));
+    let healthy1_svc = ConfigurablePeerHub {
+        peer_id: "hub-healthy-1".into(),
+        region_id: "eu-west-1".into(),
+        peer_key: healthy1_key.clone(),
+        rogue_key: rogue_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        stall_duration: None,
+        corrupt_ack: Arc::clone(&healthy1_corrupt),
+        received_at: Arc::clone(&healthy1_received),
+    };
+    let healthy1_incoming = TcpListenerStream::new(healthy1_listener).map(move |item| {
+        if item.is_ok() {
+            healthy1_accepts_bg.fetch_add(1, Ordering::SeqCst);
+        }
+        item
+    });
+    let healthy1_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .tls_config(healthy1_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(healthy1_svc))
+            .serve_with_incoming(healthy1_incoming)
+            .await;
+    });
+
+    // 3. Hub saudável 2 com contador de conexões TCP aceitas e flag para forjar QuarantineAck.
+    let healthy2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy2_addr = healthy2_listener.local_addr().unwrap();
+    let healthy2_tls = issue_mtls("peer-healthy-2.arkhe.local");
+    let healthy2_accepts = Arc::new(AtomicUsize::new(0));
+    let healthy2_accepts_bg = Arc::clone(&healthy2_accepts);
+    let healthy2_corrupt = Arc::new(AtomicBool::new(false));
+    let healthy2_received = Arc::new(Mutex::new(Vec::new()));
+    let healthy2_svc = ConfigurablePeerHub {
+        peer_id: "hub-healthy-2".into(),
+        region_id: "ap-south-1".into(),
+        peer_key: healthy2_key.clone(),
+        rogue_key: rogue_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        stall_duration: None,
+        corrupt_ack: Arc::clone(&healthy2_corrupt),
+        received_at: Arc::clone(&healthy2_received),
+    };
+    let healthy2_incoming = TcpListenerStream::new(healthy2_listener).map(move |item| {
+        if item.is_ok() {
+            healthy2_accepts_bg.fetch_add(1, Ordering::SeqCst);
+        }
+        item
+    });
+    let healthy2_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .tls_config(healthy2_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(healthy2_svc))
+            .serve_with_incoming(healthy2_incoming)
+            .await;
+    });
+
+    let dir = unique_dir("stalled-peer-fanout");
+    let daemon_client =
+        SafetyDaemonClient::new(dir.join("unused.sock"), Duration::from_millis(100));
+    let relayer = HeartbeatRelayer::new(
+        Arc::new(arkhe_safety_gateway::relayer::UnconfiguredXClockObserver),
+        Arc::new(arkhe_safety_gateway::relayer::UnconfiguredSafetyPlaneClient),
+        daemon_client,
+        RelayerConfig::default(),
+    )
+    .with_quarantine_mesh(arkhe_safety_gateway::relayer::QuarantineMeshConfig {
+        issuer_hub_id: "gateway-fanout-test".into(),
+        region_id: "us-east-1".into(),
+        signing_key: gateway_key,
+        trusted_coherence_signers: Vec::new(),
+        mtls: issue_mtls("gateway.arkhe.local"),
+        peers: vec![
+            arkhe_safety_gateway::relayer::QuarantinePeerEndpoint {
+                hub_id: "hub-stalled".into(),
+                region_id: "us-west-2".into(),
+                url: format!("https://{stalled_addr}"),
+                server_domain: "peer-stalled.arkhe.local".into(),
+                verifying_key: stalled_key.verifying_key(),
+            },
+            arkhe_safety_gateway::relayer::QuarantinePeerEndpoint {
+                hub_id: "hub-healthy-1".into(),
+                region_id: "eu-west-1".into(),
+                url: format!("https://{healthy1_addr}"),
+                server_domain: "peer-healthy-1.arkhe.local".into(),
+                verifying_key: healthy1_key.verifying_key(),
+            },
+            arkhe_safety_gateway::relayer::QuarantinePeerEndpoint {
+                hub_id: "hub-healthy-2".into(),
+                region_id: "ap-south-1".into(),
+                url: format!("https://{healthy2_addr}"),
+                server_domain: "peer-healthy-2.arkhe.local".into(),
+                verifying_key: healthy2_key.verifying_key(),
+            },
+        ],
+        quarantine_ttl_secs: 3600,
+        rpc_timeout,
+        max_concurrent_peers:
+            arkhe_safety_gateway::relayer::QuarantineMeshConfig::default_max_concurrent_peers(),
+    });
+
+    // Rodada 1: 1 hub travado + 2 hubs saudáveis.
+    // Os hubs saudáveis devem receber a ordem em tempo < 1 * rpc_timeout (sem bloqueio pelo peer travado).
+    let start_round1 = Instant::now();
+    let acks_round1 = relayer
+        .broadcast_network_quarantine("stalled_peer_fanout_round1", 100_000, 750_000)
+        .await
+        .expect("broadcast deve confirmar nos 2 hubs saudáveis mesmo com 1 hub travado");
+    let total_round1 = start_round1.elapsed();
+    assert_eq!(acks_round1.len(), 2);
+    assert!(acks_round1.iter().all(|a| a.quarantine_active));
+
+    let healthy1_latency = healthy1_received.lock().unwrap()[0].duration_since(start_round1);
+    let healthy2_latency = healthy2_received.lock().unwrap()[0].duration_since(start_round1);
+    assert!(
+        healthy1_latency < rpc_timeout,
+        "propagação ao hub-healthy-1 ({healthy1_latency:?}) excedeu 1 * rpc_timeout ({rpc_timeout:?})"
+    );
+    assert!(
+        healthy2_latency < rpc_timeout,
+        "propagação ao hub-healthy-2 ({healthy2_latency:?}) excedeu 1 * rpc_timeout ({rpc_timeout:?})"
+    );
+    assert!(
+        total_round1 < rpc_timeout * 2,
+        "latência total da rodada 1 ({total_round1:?}) não ficou limitada pelo fan-out concorrente"
+    );
+
+    // Rodada 2: verifica reuso de canais mTLS em PeerChannelPool nos hubs saudáveis.
+    let start_round2 = Instant::now();
+    let acks_round2 = relayer
+        .broadcast_network_quarantine("stalled_peer_fanout_round2", 100_000, 750_000)
+        .await
+        .expect("segunda rodada deve reutilizar canais mTLS saudáveis");
+    assert_eq!(acks_round2.len(), 2);
+    assert_eq!(healthy1_received.lock().unwrap().len(), 2);
+    assert_eq!(healthy2_received.lock().unwrap().len(), 2);
+    assert!(
+        healthy1_received.lock().unwrap()[1].duration_since(start_round2) < rpc_timeout,
+        "reuso de canal no hub-healthy-1 excedeu 1 * rpc_timeout"
+    );
+    assert!(
+        healthy2_received.lock().unwrap()[1].duration_since(start_round2) < rpc_timeout,
+        "reuso de canal no hub-healthy-2 excedeu 1 * rpc_timeout"
+    );
+    assert_eq!(
+        healthy1_accepts.load(Ordering::SeqCst),
+        1,
+        "PeerChannelPool deve reutilizar a conexão mTLS existente no hub-healthy-1"
+    );
+    assert_eq!(
+        healthy2_accepts.load(Ordering::SeqCst),
+        1,
+        "PeerChannelPool deve reutilizar a conexão mTLS existente no hub-healthy-2"
+    );
+
+    // Rodada 3: hub-healthy-2 retorna QuarantineAck assinado por chave inválida -> deve ser rejeitado.
+    healthy2_corrupt.store(true, Ordering::SeqCst);
+    let acks_round3 = relayer
+        .broadcast_network_quarantine("invalid_ack_partial", 100_000, 750_000)
+        .await
+        .expect(
+            "hub-healthy-1 válido deve manter quorum parcial enquanto ACK inválido é rejeitado",
+        );
+    assert_eq!(
+        acks_round3.len(),
+        1,
+        "QuarantineAck inválido não pode ser aceito"
+    );
+    assert_eq!(acks_round3[0].hub_id, "hub-healthy-1");
+
+    // Rodada 4: todos os hubs saudáveis retornam QuarantineAck inválido -> falha fechada (FAIL_CLOSED).
+    healthy1_corrupt.store(true, Ordering::SeqCst);
+    let err = relayer
+        .broadcast_network_quarantine("invalid_ack_all", 100_000, 750_000)
+        .await
+        .expect_err("broadcast sem nenhum QuarantineAck válido deve falhar fechado");
+    assert!(
+        err.contains("FAIL_CLOSED:") && err.contains("invalid QuarantineAck"),
+        "erro inesperado ao rejeitar QuarantineAck inválido: {err}"
+    );
+
+    stalled_handle.abort();
+    healthy1_handle.abort();
+    healthy2_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn federated_quarantine_broadcast_enforces_max_concurrent_peers_cap() {
+    use arkhe_federation_proto::{
+        sign_quarantine_ack, verify_quarantine_order, CoherenceReport, FederationQuarantineService,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
+        PROTOCOL_VERSION,
+    };
     use arkhe_safety_gateway::relayer::{
         QuarantineMeshConfig, QuarantinePeerEndpoint, UnconfiguredSafetyPlaneClient,
         UnconfiguredXClockObserver,
