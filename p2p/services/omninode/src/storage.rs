@@ -188,9 +188,36 @@ impl ChunkStorage {
         self.store.get_chunk(cid)
     }
 
+    /// Executa a leitura de chunk por CID em uma thread bloqueante dedicada via
+    /// `tokio::task::spawn_blocking`, evitando bloquear workers do runtime Tokio
+    /// sob o `Mutex<Connection>` de [`SqliteChunkStore`].
+    pub async fn get_by_cid_str_async(
+        &self,
+        cid: impl Into<String>,
+    ) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+        let store = Arc::clone(&self.store);
+        let cid = cid.into();
+        tokio::task::spawn_blocking(move || store.get_chunk(&cid))
+            .await
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de leitura de chunk: {err}"
+                ))
+            })?
+    }
+
     /// Verifica se o armazenamento local de chunks SQLite WAL está saudável e acessível.
     pub fn is_healthy(&self) -> bool {
         self.store.health_check().is_ok()
+    }
+
+    /// Verifica de forma assíncrona se o armazenamento local de chunks está saudável,
+    /// executando a sonda bloqueante em `tokio::task::spawn_blocking` (fail-closed em erro).
+    pub async fn is_healthy_async(&self) -> bool {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.health_check().is_ok())
+            .await
+            .unwrap_or(false)
     }
 }
 
