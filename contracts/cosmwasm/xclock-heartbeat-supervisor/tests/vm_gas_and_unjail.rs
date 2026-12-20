@@ -129,6 +129,7 @@ fn vm_clock_end_block_gas_is_well_under_100k_cap_and_sudo_unjail_succeeds() {
     let init_msg = serde_json::to_vec(&InstantiateMsg {
         admin: None,
         max_endblocker_gas: Some(JUNO_XCLOCK_V2_GAS_CAP),
+        ..InstantiateMsg::default()
     })
     .unwrap();
     let init_raw = call_instantiate_raw(&mut instance, &env_bytes, &info_bytes, &init_msg).unwrap();
