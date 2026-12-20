@@ -1384,6 +1384,7 @@ dependencies = [
 name = "arkhe-bugbounty"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",

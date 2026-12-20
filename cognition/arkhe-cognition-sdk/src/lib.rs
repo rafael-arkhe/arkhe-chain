@@ -16,8 +16,10 @@ pub use invariant::{
     COMPILED_AGI_PARAMS_DIGEST_HEX,
 };
 pub use model_provider::{
-    ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
-    ModelProviderError, ModelRequest, WeightPin,
+    ComparableProposal, ConsensusPolicy, ConsensusReviewRouter, FinishReason, ModelFuture,
+    ModelProposal, ModelProvider, ModelProviderError, ModelRequest, WeightPin,
+    CONSENSUS_ROUTER_HOLDS_KEYS, CONSENSUS_ROUTER_RELEASES_EFFECT,
+    CONSENSUS_ROUTER_WRITES_EVIDENCE,
 };
 pub mod output_proof {
     pub use arkhe_core::output_proof::*;

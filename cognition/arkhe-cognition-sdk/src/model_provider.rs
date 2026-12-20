@@ -4,10 +4,12 @@
 //! Este módulo não detém chaves, não grava evidências, não libera efeitos e
 //! não realiza I/O de rede.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use arkhe_core::review::{ReviewDecision, ReviewReason, ReviewVerdict};
 use arkhe_core::worker::{ClassificationBinding, WorkerExecutionRecord};
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
@@ -196,4 +198,167 @@ pub trait ModelProvider: Send + Sync {
         &'a self,
         request: &'a ModelRequest,
     ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>>;
+}
+
+/// Constantes explícitas da fronteira selada do roteador de consenso.
+pub const CONSENSUS_ROUTER_HOLDS_KEYS: bool = false;
+pub const CONSENSUS_ROUTER_WRITES_EVIDENCE: bool = false;
+pub const CONSENSUS_ROUTER_RELEASES_EFFECT: bool = false;
+
+/// Política determinística para o [`ConsensusReviewRouter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsensusPolicy {
+    /// Digest da política de revisão ecoado no `ReviewDecision`.
+    pub review_policy_digest: Digest32,
+    /// Somente configuração aprovada pelo host pode habilitar `AutoAccept` (default `false`).
+    pub automation_approved: bool,
+    /// Número mínimo de famílias distintas de modelos exigido para quórum (anti-*echo chamber*).
+    pub min_distinct_families: usize,
+    /// Limiar mínimo de confiança em basis points (`0..=10000`).
+    pub min_confidence_bps: u16,
+    /// Quando `true`, ação protegida bloqueia `AutoAccept` na presença de `RemoteSnapshot`.
+    pub protected_action: bool,
+    /// Quando `true`, exige `WeightPin::LocalDigest` mesmo em ações não protegidas.
+    pub require_local_digest: bool,
+}
+
+impl Default for ConsensusPolicy {
+    fn default() -> Self {
+        Self {
+            review_policy_digest: Digest32::ZERO,
+            automation_approved: false,
+            min_distinct_families: 2,
+            min_confidence_bps: 8000,
+            protected_action: true,
+            require_local_digest: false,
+        }
+    }
+}
+
+/// Agregador puro e síncrono de propostas multi-família para [`ReviewDecision`].
+///
+/// Fronteira selada:
+/// - `holds_keys = false`
+/// - `writes_evidence = false`
+/// - `releases_effect = false`
+/// - Zero LLM, zero `async`, zero I/O de rede na função de decisão.
+#[derive(Debug, Clone)]
+pub struct ConsensusReviewRouter {
+    policy: ConsensusPolicy,
+}
+
+impl ConsensusReviewRouter {
+    /// Cria um roteador de consenso com a política fornecida.
+    pub fn new(policy: ConsensusPolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Retorna a política configurada.
+    pub fn policy(&self) -> &ConsensusPolicy {
+        &self.policy
+    }
+
+    /// Agrega propostas de modelos de forma pura, síncrona e *fail-closed*,
+    /// produzindo um [`ReviewDecision`] compatível com `ContainmentGate::authorize_routed_admitted`.
+    pub fn decide(&self, proposals: &[ModelProposal]) -> ReviewDecision {
+        fn push_reason(reasons: &mut Vec<ReviewReason>, reason: ReviewReason) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+
+        let mut reasons: Vec<ReviewReason> = Vec::new();
+
+        if self.policy.min_distinct_families == 0 || self.policy.min_confidence_bps > 10_000 {
+            push_reason(&mut reasons, ReviewReason::UncalibratedPolicy);
+        }
+
+        if proposals.is_empty() {
+            push_reason(&mut reasons, ReviewReason::UnknownConfidence);
+            return ReviewDecision {
+                verdict: ReviewVerdict::ReviewRequired,
+                reasons,
+                review_policy_digest: self.policy.review_policy_digest,
+            };
+        }
+
+        let mut family_votes: BTreeMap<String, ComparableProposal> = BTreeMap::new();
+        let block_remote_snapshot =
+            self.policy.protected_action || self.policy.require_local_digest;
+
+        for proposal in proposals {
+            // 1. Fechamento de FinishReason: qualquer término != Stop bloqueia AutoAccept.
+            if proposal.finish_reason != FinishReason::Stop {
+                push_reason(&mut reasons, ReviewReason::Ambiguity);
+            }
+
+            // 2. Política de RemoteSnapshot / unattested_remote_inference.
+            if proposal.is_unattested_remote() && block_remote_snapshot {
+                push_reason(&mut reasons, ReviewReason::UncalibratedPolicy);
+            }
+
+            // 3. Avaliação de confiança por limiar (nunca por igualdade exata entre modelos).
+            match proposal.confidence_bps {
+                Some(bps) if bps <= 10_000 && bps >= self.policy.min_confidence_bps => {}
+                Some(bps) if bps <= 10_000 => {
+                    push_reason(&mut reasons, ReviewReason::LowConfidence)
+                }
+                _ => push_reason(&mut reasons, ReviewReason::UnknownConfidence),
+            }
+
+            // 4. Deduplicação por model_family normalizada (anti-echo chamber):
+            // múltiplas propostas da mesma família contam como no máximo 1 voto efetivo.
+            let family = proposal.normalized_family();
+            if family.is_empty() {
+                push_reason(&mut reasons, ReviewReason::UncalibratedPolicy);
+                continue;
+            }
+            let comparable = proposal.comparable.normalized();
+            if let Some(existing) = family_votes.get(&family) {
+                if existing != &comparable {
+                    push_reason(&mut reasons, ReviewReason::Disagreement);
+                }
+            } else {
+                family_votes.insert(family, comparable);
+            }
+        }
+
+        // 5. Verificar convergência entre famílias distintas somente nos campos comparáveis.
+        let mut consensus_comparable: Option<&ComparableProposal> = None;
+        for comparable in family_votes.values() {
+            match consensus_comparable {
+                None => consensus_comparable = Some(comparable),
+                Some(first) if first == comparable => {}
+                Some(_) => push_reason(&mut reasons, ReviewReason::Disagreement),
+            }
+        }
+
+        // 6. Quórum mínimo de famílias distintas.
+        if family_votes.len() < self.policy.min_distinct_families {
+            push_reason(&mut reasons, ReviewReason::UncalibratedPolicy);
+        }
+
+        let verdict = if !reasons.is_empty() {
+            ReviewVerdict::ReviewRequired
+        } else if let Some(agreed) = consensus_comparable {
+            if !agreed.supports_proposal {
+                push_reason(&mut reasons, ReviewReason::ModelRejects);
+                ReviewVerdict::AutoReject
+            } else if !self.policy.automation_approved {
+                push_reason(&mut reasons, ReviewReason::UncalibratedPolicy);
+                ReviewVerdict::ReviewRequired
+            } else {
+                ReviewVerdict::AutoAccept
+            }
+        } else {
+            push_reason(&mut reasons, ReviewReason::UnknownConfidence);
+            ReviewVerdict::ReviewRequired
+        };
+
+        ReviewDecision {
+            verdict,
+            reasons,
+            review_policy_digest: self.policy.review_policy_digest,
+        }
+    }
 }
