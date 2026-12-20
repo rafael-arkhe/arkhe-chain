@@ -181,6 +181,22 @@ def _make_cognitive_m1_payload(
             "signed_at_utc": "2026-12-19T09:00:00Z",
             "signature_scheme": "cosign-oidc-bundle-v0.3",
         },
+        "trusted_base_manifest": {
+            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": ev.GATE_ID_M1,
+            "source_hash": ARTIFACT_SHA256,
+            "binary_hash": ATTESTATION_DIGEST,
+            "proof_hash": REPORT_SHA256,
+            "compiler_version": "rustc 1.100.1",
+            "trusted_keys": [
+                {
+                    "key_id": "replication-lab-key-01",
+                    "algorithm": "ed25519",
+                    "public_key_sha256": ARTIFACT_SHA256,
+                }
+            ],
+            "tau_classification": "CONFIRMADO",
+        },
     }
     if include_replication:
         base[ev.REPLICATION_BUNDLE_FIELD] = _make_replication_bundle()

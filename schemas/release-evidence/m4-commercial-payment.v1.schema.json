@@ -21,6 +21,7 @@
     "reconcile_ok",
     "witness",
     "prereg_manifest_ref",
+    "trusted_base_manifest",
     "signature"
   ],
   "properties": {
@@ -240,6 +241,9 @@
           "minLength": 3
         }
       }
+    },
+    "trusted_base_manifest": {
+      "$ref": "./trusted-base-manifest.v1.schema.json"
     },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"

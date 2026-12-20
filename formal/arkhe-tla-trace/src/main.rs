@@ -560,9 +560,9 @@ fn kind_str(k: Kind) -> &'static str {
 
 fn resume_outcome_and_status(r: &Resume) -> (&'static str, &'static str) {
     match r {
-        Resume::Unavailable(UnavailableReason::NotImplemented) => ("Unavailable", "NotImplemented"),
         Resume::Unavailable(UnavailableReason::NotConfigured) => ("Unavailable", "NotConfigured"),
         Resume::Unavailable(UnavailableReason::StorageError) => ("Unavailable", "StorageError"),
+        Resume::Atomic(_) => ("Atomic", "Recovered"),
         Resume::Journal(_) => ("Journal", "Recovered"),
     }
 }
