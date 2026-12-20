@@ -487,3 +487,143 @@ fn runtime_contract_preserves_unsealed_pre_review_state_and_no_auto_seal() {
     assert_eq!(a01["state"].as_str(), Some("OBSERVATIONS_COMPLETE"));
     assert_eq!(a01["execution_authority"].as_bool(), Some(false));
 }
+
+#[test]
+fn test_production_sandbox_rejects_firecracker_and_landlock_without_permissive_fallback() {
+    use arkhe_barrier::{
+        enforce_host_isolation_for_mode, reject_permissive_fallback_env_with,
+        validate_host_isolation_for_mode, SandboxRuntimeMode,
+        FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS,
+    };
+
+    // 1. Modo de runtime faz fallback fail-closed para Production quando ausente ou desconhecido.
+    assert_eq!(
+        SandboxRuntimeMode::from_env_value(None),
+        SandboxRuntimeMode::Production
+    );
+    assert_eq!(
+        SandboxRuntimeMode::from_env_value(Some("")),
+        SandboxRuntimeMode::Production
+    );
+    assert_eq!(
+        SandboxRuntimeMode::from_env_value(Some("production")),
+        SandboxRuntimeMode::Production
+    );
+    assert_eq!(
+        SandboxRuntimeMode::from_env_value(Some("staging")),
+        SandboxRuntimeMode::Production
+    );
+    assert_eq!(
+        SandboxRuntimeMode::from_env_value(Some("development")),
+        SandboxRuntimeMode::Development
+    );
+
+    // 2. Ausência de política de sandbox (`None`) falha fechado em produção (sem fallback sem isolamento).
+    let missing_err =
+        validate_host_isolation_for_mode(None, SandboxRuntimeMode::Production).unwrap_err();
+    assert!(
+        missing_err.contains("FAIL_CLOSED") && missing_err.contains("permissive"),
+        "esperado erro FAIL_CLOSED para host_isolation ausente, obtido: {missing_err}"
+    );
+    let enforce_missing_err =
+        enforce_host_isolation_for_mode(None, SandboxRuntimeMode::Production).unwrap_err();
+    assert!(enforce_missing_err.contains("FAIL_CLOSED"));
+
+    // 3. Qualquer variável de ambiente de fallback permissivo falha fechado em produção.
+    for var in FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS {
+        for permissive_val in ["1", "true", "permissive", "unconfined"] {
+            let err = reject_permissive_fallback_env_with(SandboxRuntimeMode::Production, |k| {
+                (k == *var).then(|| permissive_val.to_owned())
+            })
+            .unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED") && err.contains(var),
+                "esperado bloqueio FAIL_CLOSED para {var}={permissive_val}, obtido: {err}"
+            );
+        }
+        // Valores explicitamente desabilitados permanecem aceitos.
+        assert!(
+            reject_permissive_fallback_env_with(SandboxRuntimeMode::Production, |k| {
+                (k == *var).then(|| "false".to_owned())
+            })
+            .is_ok()
+        );
+    }
+
+    // 4. Em produção, Landlock sem `restrict_network: true` ou com `min_abi_version < 4` falha fechado
+    //    (proibido degradar silenciosamente para filesystem-only ou ABI < 4).
+    let ll_no_net = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+        min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+        allowed_read_paths: vec![PathBuf::from("/etc")],
+        allowed_rw_paths: vec![PathBuf::from("/tmp")],
+        restrict_network: false,
+    });
+    let no_net_err =
+        validate_host_isolation_for_mode(Some(&ll_no_net), SandboxRuntimeMode::Production)
+            .unwrap_err();
+    assert!(
+        no_net_err.contains("FAIL_CLOSED") && no_net_err.contains("restrict_network=true"),
+        "Landlock sem restrict_network deve falhar fechado em produção, obtido: {no_net_err}"
+    );
+    assert!(
+        enforce_host_isolation_for_mode(Some(&ll_no_net), SandboxRuntimeMode::Production).is_err()
+    );
+
+    let ll_low_abi = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+        min_abi_version: 1,
+        allowed_read_paths: vec![PathBuf::from("/etc")],
+        allowed_rw_paths: vec![PathBuf::from("/tmp")],
+        restrict_network: true,
+    });
+    let low_abi_err =
+        validate_host_isolation_for_mode(Some(&ll_low_abi), SandboxRuntimeMode::Production)
+            .unwrap_err();
+    assert!(
+        low_abi_err.contains("FAIL_CLOSED") && low_abi_err.contains("min_abi_version"),
+        "Landlock com ABI < 4 deve falhar fechado em produção, obtido: {low_abi_err}"
+    );
+
+    // 5. Em produção, Firecracker inválido (`seccomp_strict: false` ou binário/KVM ausente) falha fechado
+    //    sem degradar silenciosamente para Landlock ou execução sem isolamento.
+    let fc_no_seccomp = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
+        jailer_binary: PathBuf::from("/usr/bin/jailer"),
+        firecracker_binary: PathBuf::from("/usr/bin/firecracker"),
+        kernel_image_path: PathBuf::from("/var/lib/arkhe/vmlinux"),
+        kernel_image_sha256: format!("sha256:{}", "a".repeat(64)),
+        rootfs_path: PathBuf::from("/var/lib/arkhe/rootfs.ext4"),
+        rootfs_sha256: format!("sha256:{}", "b".repeat(64)),
+        uid: 10001,
+        gid: 10001,
+        vcpu_count: 1,
+        mem_size_mib: 128,
+        seccomp_strict: false,
+    });
+    let fc_seccomp_err =
+        enforce_host_isolation_for_mode(Some(&fc_no_seccomp), SandboxRuntimeMode::Production)
+            .unwrap_err();
+    assert!(
+        fc_seccomp_err.contains("FAIL_CLOSED") && fc_seccomp_err.contains("seccomp_strict"),
+        "Firecracker sem seccomp_strict deve falhar fechado em produção, obtido: {fc_seccomp_err}"
+    );
+
+    let fc_missing_bins = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
+        jailer_binary: PathBuf::from("/nonexistent/arkhe-jailer"),
+        firecracker_binary: PathBuf::from("/nonexistent/arkhe-firecracker"),
+        kernel_image_path: PathBuf::from("/nonexistent/vmlinux"),
+        kernel_image_sha256: format!("sha256:{}", "a".repeat(64)),
+        rootfs_path: PathBuf::from("/nonexistent/rootfs.ext4"),
+        rootfs_sha256: format!("sha256:{}", "b".repeat(64)),
+        uid: 10001,
+        gid: 10001,
+        vcpu_count: 1,
+        mem_size_mib: 128,
+        seccomp_strict: true,
+    });
+    let fc_missing_err =
+        enforce_host_isolation_for_mode(Some(&fc_missing_bins), SandboxRuntimeMode::Production)
+            .unwrap_err();
+    assert!(
+        fc_missing_err.contains("FAIL_CLOSED") && fc_missing_err.contains("jailer binary not found"),
+        "Firecracker ausente deve falhar fechado em produção sem fallback, obtido: {fc_missing_err}"
+    );
+}
