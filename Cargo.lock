@@ -2742,6 +2742,7 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
