@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import json
 from dataclasses import replace
 from functools import lru_cache
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -52,6 +56,8 @@ from arkhe_runtime.experiment_contract import (
     ShardManifestEntry,
     TaskRecord,
     TaskState,
+    TokenizerFertilityBenchmarkReport,
+    TokenizerFertilityEntry,
     TokenizerFertilityReport,
     assert_independent_evaluator,
     assert_prereg_metrics_and_thresholds_unchanged,
@@ -1367,6 +1373,152 @@ def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection()
     with pytest.raises(PretrainingArchContractError) as exc_missing:
         self_declared_contract.validate(require_measured_mup_evidence=True)
     assert exc_missing.value.reason == "missing_measured_mup_evidence_digest"
+
+
+def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Treina e compara BPE byte-level 32k/64k/128k sobre shards F1 e emite FrozenBpeTokenizerSpec válido."""
+    repo_root = Path(__file__).resolve().parents[3]
+    corpus_path = repo_root / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    script_path = (
+        repo_root / "cognition" / "arkhe-runtime" / "scripts" / "benchmark_bpe_fertility.py"
+    )
+    assert corpus_path.is_file(), f"Corpus congelado ausente: {corpus_path}"
+    assert script_path.is_file(), f"Script de benchmark ausente: {script_path}"
+
+    spec_loader = importlib.util.spec_from_file_location("benchmark_bpe_fertility", script_path)
+    assert spec_loader is not None and spec_loader.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec_loader)
+    spec_loader.loader.exec_module(bench_mod)
+
+    # Constrói dois shards F1 sintéticos (JSONL pt-BR e TXT código) a partir do corpus congelado
+    corpus_records = [
+        json.loads(line)
+        for line in corpus_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ptbr_shard = tmp_path / "f1_shard_ptbr.jsonl"
+    code_shard = tmp_path / "f1_shard_code.txt"
+
+    ptbr_lines = [
+        json.dumps({"text": rec["text"]}, ensure_ascii=False)
+        for rec in corpus_records
+        if str(rec["domain"]).strip().lower() == "pt-br"
+    ] * 4
+    ptbr_shard.write_text("\n".join(ptbr_lines) + "\n", encoding="utf-8")
+
+    code_lines = [
+        rec["text"] for rec in corpus_records if str(rec["domain"]).strip().lower() == "code"
+    ] * 4
+    code_shard.write_text("\n".join(code_lines) + "\n", encoding="utf-8")
+
+    out_64k = tmp_path / "bench_64k"
+    report_64k, spec_64k, artifacts_64k = bench_mod.run_bpe_fertility_benchmark(
+        shard_paths=(ptbr_shard, code_shard),
+        output_dir=out_64k,
+        corpus_path=corpus_path,
+        vocab_sizes=(32_000, 64_000, 128_000),
+        model_scale_billions=3.0,
+        selected_vocab_size=64_000,
+        min_frequency=2,
+    )
+    assert isinstance(report_64k, TokenizerFertilityBenchmarkReport)
+    assert isinstance(spec_64k, FrozenBpeTokenizerSpec)
+
+    canonical = report_64k.to_canonical_dict()
+    by_vocab = canonical["by_vocab_size"]
+    assert set(by_vocab.keys()) == {"32k", "64k", "128k"}
+    for label in ("32k", "64k", "128k"):
+        entry = by_vocab[label]
+        assert entry["pt_br_fertility"] > 0.0
+        assert entry["code_fertility"] > 0.0
+        assert len(entry["frozen_sha256"]) == 64
+        tok_file = artifacts_64k[label]
+        assert tok_file.is_file()
+        assert hashlib.sha256(tok_file.read_bytes()).hexdigest() == entry["frozen_sha256"]
+
+    # tokenizer.json congelado corresponde exatamente ao spec 64k emitido
+    selected_tok_file = artifacts_64k["selected_tokenizer"]
+    assert selected_tok_file.is_file()
+    assert hashlib.sha256(selected_tok_file.read_bytes()).hexdigest() == spec_64k.frozen_sha256
+    assert spec_64k.vocab_size == 64_000
+    assert spec_64k.pt_br_fertility <= spec_64k.max_pt_br_fertility
+
+    # O FrozenBpeTokenizerSpec emitido passa fail-closed no contrato F1 de pré-treino (escala 3B)
+    f1_contract_3b = PretrainingDataTokenizerContract(
+        model_scale_billions=3.0,
+        shards=report_64k.shards,
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2_reasoning_v1", "f6_safety_v1"),
+            ngram_size=13,
+            blocked_ngrams_index_sha256=HEX_C,
+            detected_overlap_count=0,
+            observed_overlap_ratio=0.0,
+            max_overlap_ratio=0.0,
+        ),
+        tokenizer=spec_64k,
+    )
+    validate_pretraining_data_contract(f1_contract_3b)
+
+    # 32k emite spec F1 válido para escala <1B (0.5B), mas é rejeitado fail-closed em escala 3B
+    report_32k_sub1b = replace(report_64k, model_scale_billions=0.5, selected_vocab_size=32_000)
+    spec_32k = report_32k_sub1b.selected_tokenizer_spec()
+    assert spec_32k.vocab_size == 32_000
+    validate_pretraining_data_contract(
+        replace(f1_contract_3b, model_scale_billions=0.5, tokenizer=spec_32k)
+    )
+
+    with pytest.raises(ExperimentContractError) as exc_band:
+        replace(
+            report_64k, model_scale_billions=3.0, selected_vocab_size=32_000
+        ).to_canonical_dict()
+    assert exc_band.value.reason == "vocab_size_out_of_scale_band"
+
+    with pytest.raises(ExperimentContractError) as exc_missing:
+        replace(report_64k, selected_vocab_size=96_000).to_canonical_dict()
+    assert exc_missing.value.reason == "selected_vocab_size_not_in_results"
+
+    high_fert_entry = TokenizerFertilityEntry(
+        vocab_label="64k",
+        vocab_size=64_000,
+        pt_br_fertility=2.5,
+        code_fertility=1.9,
+        frozen_sha256=HEX_1,
+        max_pt_br_fertility=2.0,
+    )
+    with pytest.raises(ExperimentContractError) as exc_fert:
+        high_fert_entry.to_frozen_spec()
+    assert exc_fert.value.reason == "pt_br_fertility_exceeded"
+
+    # Execução via CLI grava fertility_report.json e emite JSON comparativo em stdout
+    cli_out = tmp_path / "cli_out"
+    exit_code = bench_mod.main(
+        [
+            "--shards",
+            str(ptbr_shard),
+            str(code_shard),
+            "--corpus",
+            str(corpus_path),
+            "--output-dir",
+            str(cli_out),
+            "--vocab-sizes",
+            "32000",
+            "64000",
+            "128000",
+            "--model-scale-billions",
+            "3.0",
+            "--min-frequency",
+            "2",
+        ]
+    )
+    assert exit_code == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert set(cli_payload["by_vocab_size"].keys()) == {"32k", "64k", "128k"}
+    assert (cli_out / "fertility_report.json").is_file()
+    assert (cli_out / "tokenizer.json").is_file()
 
 
 def test_frozen_bpe_tokenizer_fertility_measured_on_ptbr_code_and_digits() -> None:
