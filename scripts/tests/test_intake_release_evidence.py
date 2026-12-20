@@ -155,6 +155,25 @@ def _write_bundle_with_cosign(path: Path, bundle: dict) -> Path:
     return path
 
 
+def _make_tcb_manifest(gate_id: str) -> dict:
+    return {
+        "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+        "gate_id": gate_id,
+        "source_hash": VALID_SHA256,
+        "binary_hash": VALID_SHA256,
+        "proof_hash": VALID_SHA256,
+        "compiler_version": "rustc 1.100.1",
+        "trusted_keys": [
+            {
+                "key_id": "acme-audit-key-01",
+                "algorithm": "cosign-oidc-ecdsa-p256",
+                "public_key_sha256": VALID_SHA256,
+            }
+        ],
+        "tau_classification": "DERIVADO",
+    }
+
+
 def _make_m4_bundle() -> dict:
     return _make_signed(
         {
@@ -179,6 +198,7 @@ def _make_m4_bundle() -> dict:
                 "signed_at_utc": "2026-12-13T08:00:00Z",
                 "signature_scheme": "cosign-oidc-bundle-v0.3",
             },
+            "trusted_base_manifest": _make_tcb_manifest(ev.GATE_ID_M4),
         },
         signer="cfo@acme.org",
     )
@@ -287,6 +307,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "signed_at_utc": "2026-12-12T09:00:00Z",
                     "signature_scheme": "cosign-oidc-bundle-v0.3",
                 },
+                trusted_base_manifest=_make_tcb_manifest(ev.GATE_ID_M1),
             )
             tmp_bundle = _write_bundle_with_cosign(Path(td) / "m1-acme.json", bundle)
 
@@ -366,6 +387,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "signed_at_utc": "2026-12-12T09:00:00Z",
                     "signature_scheme": "cosign-oidc-bundle-v0.3",
                 },
+                trusted_base_manifest=_make_tcb_manifest(ev.GATE_ID_M1),
             )
             _write_bundle_with_cosign(tmp / "m1.json", m1_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])
