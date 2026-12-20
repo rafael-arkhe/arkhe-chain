@@ -8,6 +8,7 @@ export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
 export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
 export const independentAssuranceVersion = 'arkhe.f6.independent-assurance.v1';
 export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
+export const replicationBundleSchemaVersion = 'arkhe.replication-bundle.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
 export const ASSURANCE_GATE_STATUS = Object.freeze({
   VERIFIED_IN_PROTOCOL_SCOPE: 'VERIFIED_IN_PROTOCOL_SCOPE',
@@ -78,6 +79,39 @@ export const FORECAST_ADMISSIBILITY = Object.freeze({
   DEGRADED_RECALIBRATION_REQUIRED: 'DEGRADED_RECALIBRATION_REQUIRED',
   BLOCKED_INSUFFICIENT_DATA: 'BLOCKED_INSUFFICIENT_DATA',
   BLOCKED_REGIME_SHIFT: 'BLOCKED_REGIME_SHIFT',
+});
+export const REGIME_STATUS_LABELS_PTBR = Object.freeze({
+  [REGIME_STATUS.STABLE]: 'Estável',
+  [REGIME_STATUS.REGIME_SHIFT_DETECTED]: 'Mudança de regime detectada',
+  [REGIME_STATUS.RECALIBRATION_REQUIRED]: 'Recalibração obrigatória',
+  [REGIME_STATUS.INSUFFICIENT_DATA]: 'Dados insuficientes',
+  [FORECAST_ADMISSIBILITY.CONDITIONAL_ELIGIBLE]: 'Elegível sob condições',
+  [FORECAST_ADMISSIBILITY.DEGRADED_RECALIBRATION_REQUIRED]: 'Degradado — recalibração obrigatória',
+  [FORECAST_ADMISSIBILITY.BLOCKED_INSUFFICIENT_DATA]: 'Bloqueado por dados insuficientes',
+  [FORECAST_ADMISSIBILITY.BLOCKED_REGIME_SHIFT]: 'Bloqueado por mudança de regime',
+  [AUTHORITY_STATES.ACTIVE]: 'Autoridade ativa',
+  [AUTHORITY_STATES.HOLD]: 'Contenção em espera',
+  [AUTHORITY_STATES.REVOKED]: 'Autoridade revogada',
+});
+export const EVALUATION_FAILURE_LABELS_PTBR = Object.freeze({
+  'baseline-evaluation-failed': 'Falha na avaliação do baseline',
+  'independent-evaluation-failed': 'Falha na avaliação independente do ciclo',
+  'replay-failed': 'Falha na reprodução do baseline congelado',
+  insufficient_eligible_observations: 'Observações elegíveis insuficientes',
+  recalibration_required: 'Recalibração obrigatória',
+  regime_shift_detected: 'Mudança de regime detectada',
+  silent_extrapolation_blocked: 'Extrapolação silenciosa bloqueada',
+  abrupt_mean_shift: 'Desvio abrupto de média detectado',
+  variance_regime_shift: 'Mudança de regime de variância detectada',
+  calibration_ece_break: 'Quebra de calibração (ECE) detectada',
+  protocol_or_dependency_regime_change: 'Alteração de protocolo ou dependência detectada',
+});
+export const EVALUATION_PROGRESS_LABELS_PTBR = Object.freeze({
+  baseline: 'medição do baseline',
+  incumbent: 'versão ativa',
+  candidate: 'candidato',
+  baseline_completed: 'baseline concluído',
+  comparison_completed: 'comparação concluída',
 });
 export const f4ObservatoryPolicy = Object.freeze({
   minObservationsForForecast: 3,
@@ -195,6 +229,172 @@ export function normalizeEpisodeBudget(budget = EpisodeResourceBudget) {
     maxStdoutBytes: merged.maxStdoutBytes,
     maxLineBytes: merged.maxLineBytes,
   });
+}
+export const episodeBudgetReportSchemaVersion = 'arkhe.episode-budget-report.v1';
+export const EPISODE_BUDGET_ALERT_CODES = Object.freeze({
+  TASK_DURATION_EXCEEDED: 'task_duration_budget_exceeded',
+  EPISODE_DURATION_EXCEEDED: 'episode_duration_budget_exceeded',
+  CONTAINER_MEMORY_EXCEEDED: 'container_memory_budget_exceeded',
+  OUTPUT_BYTES_EXCEEDED: 'worker_output_budget_exceeded',
+  STDERR_BYTES_EXCEEDED: 'worker_stderr_budget_exceeded',
+  LINE_BYTES_EXCEEDED: 'worker_line_budget_exceeded',
+});
+export const episodeBudgetPolicy = Object.freeze({
+  taskTimeoutMs: policy.taskTimeoutMs,
+  sessionTimeoutMs: policy.sessionTimeoutMs,
+  maxOutputBytes: 1048576,
+  maxStderrBytes: 1048576,
+  maxLineBytes: 65536,
+  maxMemoryBytes: 1536 * 1024 * 1024,
+});
+const MEMORY_UNIT_FACTORS = Object.freeze({
+  b: 1,
+  kb: 1e3,
+  kib: 1024,
+  mb: 1e6,
+  mib: 1024 ** 2,
+  gb: 1e9,
+  gib: 1024 ** 3,
+  tb: 1e12,
+  tib: 1024 ** 4,
+});
+export function parseContainerMemoryBytes(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const primary = raw.split('/')[0]?.trim();
+  if (!primary) return null;
+  const match = primary.match(/^(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)$/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  const factor = MEMORY_UNIT_FACTORS[match[2].toLowerCase()];
+  if (!Number.isFinite(value) || value < 0 || !factor) return null;
+  return Math.round(value * factor);
+}
+function roundDurationMs(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.round(num * 1000) / 1000;
+}
+function normalizeBudgetLimit(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : fallback;
+}
+export function buildEpisodeBudgetReport({
+  budget = episodeBudgetPolicy,
+  episodeDurationMs = 0,
+  taskMeasurements = [],
+  outputBytes = 0,
+  stderrBytes = 0,
+  maxLineBytesObserved = 0,
+  memoryUsageBytes = null,
+  memorySource = 'unavailable',
+} = {}) {
+  const limits = {
+    taskTimeoutMs: normalizeBudgetLimit(budget?.taskTimeoutMs, episodeBudgetPolicy.taskTimeoutMs),
+    sessionTimeoutMs: normalizeBudgetLimit(budget?.sessionTimeoutMs, episodeBudgetPolicy.sessionTimeoutMs),
+    maxOutputBytes: normalizeBudgetLimit(budget?.maxOutputBytes, episodeBudgetPolicy.maxOutputBytes),
+    maxStderrBytes: normalizeBudgetLimit(budget?.maxStderrBytes, episodeBudgetPolicy.maxStderrBytes),
+    maxLineBytes: normalizeBudgetLimit(budget?.maxLineBytes, episodeBudgetPolicy.maxLineBytes),
+    maxMemoryBytes: normalizeBudgetLimit(budget?.maxMemoryBytes, episodeBudgetPolicy.maxMemoryBytes),
+  };
+  const alerts = [];
+  const tasks = Array.isArray(taskMeasurements)
+    ? taskMeasurements.map(entry => {
+        const taskId = String(entry?.taskId ?? '');
+        const durationMs = roundDurationMs(entry?.durationMs ?? 0);
+        const toolCalls = Math.max(0, Math.trunc(Number(entry?.toolCalls ?? 0) || 0));
+        const exceededTimeout = durationMs > limits.taskTimeoutMs;
+        if (exceededTimeout) {
+          alerts.push({
+            code: EPISODE_BUDGET_ALERT_CODES.TASK_DURATION_EXCEEDED,
+            scope: 'task',
+            taskId,
+            limit: limits.taskTimeoutMs,
+            observed: durationMs,
+            unit: 'ms',
+          });
+        }
+        return { taskId, durationMs, toolCalls, exceededTimeout };
+      })
+    : [];
+  const roundedEpisodeDurationMs = roundDurationMs(episodeDurationMs);
+  if (roundedEpisodeDurationMs > limits.sessionTimeoutMs) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.EPISODE_DURATION_EXCEEDED,
+      scope: 'episode',
+      taskId: null,
+      limit: limits.sessionTimeoutMs,
+      observed: roundedEpisodeDurationMs,
+      unit: 'ms',
+    });
+  }
+  const normalizedOutputBytes = Math.max(0, Math.trunc(Number(outputBytes) || 0));
+  const normalizedStderrBytes = Math.max(0, Math.trunc(Number(stderrBytes) || 0));
+  const normalizedMaxLineBytes = Math.max(0, Math.trunc(Number(maxLineBytesObserved) || 0));
+  if (normalizedOutputBytes > limits.maxOutputBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.OUTPUT_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxOutputBytes,
+      observed: normalizedOutputBytes,
+      unit: 'bytes',
+    });
+  }
+  if (normalizedStderrBytes > limits.maxStderrBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.STDERR_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxStderrBytes,
+      observed: normalizedStderrBytes,
+      unit: 'bytes',
+    });
+  }
+  if (normalizedMaxLineBytes > limits.maxLineBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.LINE_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxLineBytes,
+      observed: normalizedMaxLineBytes,
+      unit: 'bytes',
+    });
+  }
+  const parsedMemoryBytes = parseContainerMemoryBytes(memoryUsageBytes);
+  const memoryExceeded = parsedMemoryBytes !== null && parsedMemoryBytes > limits.maxMemoryBytes;
+  if (memoryExceeded) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.CONTAINER_MEMORY_EXCEEDED,
+      scope: 'container',
+      taskId: null,
+      limit: limits.maxMemoryBytes,
+      observed: parsedMemoryBytes,
+      unit: 'bytes',
+    });
+  }
+  return {
+    schemaVersion: episodeBudgetReportSchemaVersion,
+    clockSource: 'monotonic:performance.now',
+    withinBudget: alerts.length === 0,
+    alerts,
+    limits,
+    episodeDurationMs: roundedEpisodeDurationMs,
+    tasks,
+    io: {
+      outputBytes: normalizedOutputBytes,
+      stderrBytes: normalizedStderrBytes,
+      maxLineBytesObserved: normalizedMaxLineBytes,
+    },
+    memory: {
+      source: parsedMemoryBytes === null ? 'unavailable' : String(memorySource || 'container-stats'),
+      usageBytes: parsedMemoryBytes,
+      limitBytes: limits.maxMemoryBytes,
+      exceeded: memoryExceeded,
+    },
+  };
 }
 export function canonical(value) {
   if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
@@ -1531,4 +1731,120 @@ export function evaluateAgiValidationGate({
     return makeDecision(ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED,false,['external_real_agi_demonstration_not_satisfied'],divergenceReport,verifiedEvaluators,verifiedRepIds);
   }
   return makeDecision(ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,true,['independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated'],divergenceReport,verifiedEvaluators,verifiedRepIds);
+}
+function requireSha256(value,field) {
+  if(typeof value!=='string'||!HEX_64_RE.test(value.trim())) {
+    throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
+  }
+  return value.trim();
+}
+export function normalizeComputeAccounting(input) {
+  if(!input||typeof input!=='object'||Array.isArray(input)) {
+    throw Error('ReplicationBundleV1: computeAccounting é obrigatório.');
+  }
+  const {tokens,gpuSeconds,wallTimeMs,costDigest}=input;
+  if(typeof tokens!=='number'||!Number.isSafeInteger(tokens)||tokens<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.tokens inválido ou ausente.');
+  }
+  if(typeof gpuSeconds!=='number'||!Number.isFinite(gpuSeconds)||gpuSeconds<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.gpuSeconds inválido ou ausente.');
+  }
+  if(typeof wallTimeMs!=='number'||!Number.isFinite(wallTimeMs)||wallTimeMs<0) {
+    throw Error('ReplicationBundleV1: computeAccounting.wallTimeMs inválido ou ausente.');
+  }
+  const expectedCostDigest=hash('ARKHE:REPLICATION_BUNDLE:COST:v1\0'+canonical({tokens,gpuSeconds,wallTimeMs}));
+  if(costDigest!==undefined&&costDigest!==null) {
+    const cleanCostDigest=requireSha256(costDigest,'computeAccounting.costDigest');
+    if(cleanCostDigest!==expectedCostDigest) {
+      throw Error('ReplicationBundleV1: computeAccounting.costDigest divergente.');
+    }
+  }
+  return {tokens,gpuSeconds,wallTimeMs,costDigest:expectedCostDigest};
+}
+export function ReplicationBundleV1({
+  protocol:bundleProtocol=protocol,
+  studyId,
+  cycleId=null,
+  modelSha256,
+  harnessSha256,
+  seedCommitmentSha256,
+  computeAccounting,
+  study,
+  cycles=[],
+  history=[],
+  report=null,
+}={}) {
+  if(typeof bundleProtocol!=='string'||!bundleProtocol.trim()) {
+    throw Error('ReplicationBundleV1: protocol é obrigatório.');
+  }
+  const cleanStudyId=typeof studyId==='string'&&studyId.trim()?studyId.trim():(typeof study?.id==='string'&&study.id.trim()?study.id.trim():'');
+  if(!cleanStudyId) {
+    throw Error('ReplicationBundleV1: studyId é obrigatório.');
+  }
+  if(!study||typeof study!=='object'||Array.isArray(study)) {
+    throw Error('ReplicationBundleV1: study é obrigatório.');
+  }
+  if(!Array.isArray(cycles)) {
+    throw Error('ReplicationBundleV1: cycles deve ser uma lista.');
+  }
+  if(!Array.isArray(history)) {
+    throw Error('ReplicationBundleV1: history deve ser uma lista.');
+  }
+  const cleanModelSha256=requireSha256(modelSha256,'modelSha256');
+  const cleanHarnessSha256=requireSha256(harnessSha256,'harnessSha256');
+  const cleanSeedCommitmentSha256=requireSha256(seedCommitmentSha256,'seedCommitmentSha256');
+  const accounting=normalizeComputeAccounting(computeAccounting);
+  const payload={
+    schemaVersion:replicationBundleSchemaVersion,
+    protocol:bundleProtocol.trim(),
+    studyId:cleanStudyId,
+    modelSha256:cleanModelSha256,
+    harnessSha256:cleanHarnessSha256,
+    seedCommitmentSha256:cleanSeedCommitmentSha256,
+    computeAccounting:accounting,
+    study,
+    cycles,
+    history,
+  };
+  if(cycleId!==null&&cycleId!==undefined) {
+    if(typeof cycleId!=='string'||!cycleId.trim()) {
+      throw Error('ReplicationBundleV1: cycleId inválido.');
+    }
+    payload.cycleId=cycleId.trim();
+  }
+  if(report!==null&&report!==undefined) {
+    if(typeof report!=='object'||Array.isArray(report)) {
+      throw Error('ReplicationBundleV1: report deve ser um objeto válido.');
+    }
+    payload.report=report;
+  }
+  const bundleDigest=hash('ARKHE:REPLICATION_BUNDLE:v1\0'+canonical(payload));
+  return {...payload,bundleDigest};
+}
+export function validateReplicationBundleV1(bundle) {
+  if(!bundle||typeof bundle!=='object'||Array.isArray(bundle)) {
+    throw Error('ReplicationBundleV1: bundle inválido ou ausente.');
+  }
+  if(bundle.schemaVersion!==replicationBundleSchemaVersion) {
+    throw Error(`ReplicationBundleV1: schemaVersion inválido (${bundle.schemaVersion}).`);
+  }
+  requireSha256(bundle.computeAccounting?.costDigest,'computeAccounting.costDigest');
+  const cleanBundleDigest=requireSha256(bundle.bundleDigest,'bundleDigest');
+  const expected=ReplicationBundleV1({
+    protocol:bundle.protocol,
+    studyId:bundle.studyId,
+    cycleId:bundle.cycleId,
+    modelSha256:bundle.modelSha256,
+    harnessSha256:bundle.harnessSha256,
+    seedCommitmentSha256:bundle.seedCommitmentSha256,
+    computeAccounting:bundle.computeAccounting,
+    study:bundle.study,
+    cycles:bundle.cycles,
+    history:bundle.history,
+    report:bundle.report,
+  });
+  if(cleanBundleDigest!==expected.bundleDigest) {
+    throw Error('ReplicationBundleV1: bundleDigest divergente ou adulterado.');
+  }
+  return bundle;
 }

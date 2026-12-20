@@ -99,6 +99,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     };
 
     // 1. Tenant não corresponde ao tenant do recibo de admissão

@@ -8,6 +8,7 @@
 
 pub mod anchor;
 pub mod crypto;
+pub mod persistence;
 pub mod protocol;
 pub mod server;
 pub mod wal;
@@ -16,6 +17,10 @@ pub use anchor::{verify_anchor_proof, FileLedgerEvidenceAnchor};
 pub use crypto::{
     keygen_ml_dsa_65_from_seed_hex, parse_ml_dsa_65_public_key_hex, MlDsa65DaemonSigner,
     PinnedMlDsa65Verifier,
+};
+pub use persistence::{
+    AnchorAndAppendOutcome, AnchorAndAppendRequest, AsyncPersistenceHandle, PersistenceCommand,
+    PersistenceOverloadPolicy, PersistenceStageError, DEFAULT_PERSISTENCE_QUEUE_CAPACITY,
 };
 pub use server::{
     serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine, DEFAULT_DRAIN_TIMEOUT,
