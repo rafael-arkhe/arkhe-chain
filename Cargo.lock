@@ -1361,6 +1361,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-probes",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
