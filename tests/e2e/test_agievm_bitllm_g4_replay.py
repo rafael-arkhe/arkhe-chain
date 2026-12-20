@@ -250,9 +250,10 @@ def test_bitllm_g4_rpc_path_encodes_execute_action_with_bitllm_receipt_and_match
         for entry in abi
         if entry.get("type") == "function" and entry.get("name") == "executeActionWithBitLlmReceipt"
     )
-    assert len(fn_entry["inputs"]) == 8
-    assert fn_entry["inputs"][7]["name"] == "bitLlmReceipt"
-    assert len(fn_entry["inputs"][7]["components"]) == 10
+    assert len(fn_entry["inputs"]) == 9
+    assert fn_entry["inputs"][7]["name"] == "policyEpoch"
+    assert fn_entry["inputs"][8]["name"] == "bitLlmReceipt"
+    assert len(fn_entry["inputs"][8]["components"]) == 10
 
     registry = InMemoryModelWeightsRegistry({MODEL_ID_BITLLM: CANONICAL_WEIGHTS_SHA256})
     tee_quote = "TDX:attestation-quote-0123456789abcdef"

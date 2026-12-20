@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkhe_attestation_daemon::{
-    send_ipc_command, serve_unix_socket_with_shutdown, AttestationIpcCommand,
+    send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationRequest,
     AuthorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
     PersistedFormalState, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
@@ -108,6 +108,7 @@ fn build_valid_request(
     };
     AttestationRequest {
         scope: "default".into(),
+        identity: AttestationIdentity::Internal,
         intent,
         worker,
         policy,
