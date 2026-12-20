@@ -4,9 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  GOVTECH_CASE_STATUSES,
   GOVTECH_TABS,
+  buildGovTechQueryUrl,
   buildGovTechUrl,
+  parseGovTechQueryState,
   parseGovTechTab,
 } from '../lib/govtech-tabs.ts';
 
@@ -78,6 +82,19 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
     buildGovTechUrl('invalida', new URLSearchParams('tab=cases')),
     '/',
   );
+  assert.equal(
+    buildGovTechQueryUrl(
+      { tab: 'cases', caseId: 'proc-42', q: 'merenda', agency: 'semed', status: 'review' },
+    ),
+    '/?tab=cases&case=proc-42&q=merenda&agency=semed&status=review',
+  );
+  assert.equal(
+    buildGovTechQueryUrl(
+      { tab: 'policies' },
+      new URLSearchParams('tab=cases&case=proc-42&q=merenda'),
+    ),
+    '/?tab=policies&q=merenda',
+  );
 
   const pageSrc = readFileSync(resolve(root, 'app/page.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
@@ -88,9 +105,117 @@ test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () =>
 
   assert.match(appSrc, /useSearchParams/);
   assert.match(appSrc, /useRouter/);
-  assert.match(appSrc, /parseGovTechTab/);
-  assert.match(appSrc, /buildGovTechUrl/);
+  assert.match(appSrc, /parseGovTechQueryState/);
+  assert.match(appSrc, /buildGovTechQueryUrl/);
   assert.doesNotMatch(appSrc, /useState\(\s*['"]overview['"]\s*\)/);
+});
+
+test('test_govtech_shell_restores_case_and_filters_from_url', () => {
+  const fullState = {
+    tab: 'cases',
+    caseId: 'case-2026-001',
+    q: 'contrato merenda',
+    agency: 'semed',
+    status: 'review',
+  };
+
+  const builtUrl = buildGovTechQueryUrl(fullState);
+  assert.equal(
+    builtUrl,
+    '/?tab=cases&case=case-2026-001&q=contrato+merenda&agency=semed&status=review',
+  );
+  assert.deepEqual(parseGovTechQueryState(builtUrl), fullState);
+  assert.deepEqual(parseGovTechQueryState(new URLSearchParams(builtUrl.slice(2))), fullState);
+  assert.deepEqual(
+    parseGovTechQueryState({
+      tab: 'cases',
+      case: ['case-2026-001', 'ignored'],
+      q: 'contrato merenda',
+      agency: 'semed',
+      status: 'review',
+    }),
+    fullState,
+  );
+
+  for (const status of GOVTECH_CASE_STATUSES) {
+    const parsed = parseGovTechQueryState(`?tab=cases&status=${status}`);
+    assert.equal(parsed.status, status);
+  }
+
+  // Returning to the list clears `case` while preserving active queue filters
+  const backToListUrl = buildGovTechQueryUrl(
+    { tab: 'cases', caseId: null },
+    new URLSearchParams(builtUrl.slice(2)),
+  );
+  assert.equal(
+    backToListUrl,
+    '/?tab=cases&q=contrato+merenda&agency=semed&status=review',
+  );
+  assert.deepEqual(parseGovTechQueryState(backToListUrl), {
+    tab: 'cases',
+    caseId: null,
+    q: 'contrato merenda',
+    agency: 'semed',
+    status: 'review',
+  });
+
+  // Clearing queue filters removes q, agency, and status from URL
+  const clearedFiltersUrl = buildGovTechQueryUrl(
+    { tab: 'cases', q: '', agency: DEFAULT_GOVTECH_FILTER_ALL, status: DEFAULT_GOVTECH_FILTER_ALL },
+    new URLSearchParams(backToListUrl.slice(2)),
+  );
+  assert.equal(clearedFiltersUrl, '/?tab=cases');
+  assert.deepEqual(parseGovTechQueryState(clearedFiltersUrl), {
+    tab: 'cases',
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+
+  // Safe fallback for invalid or missing parameters
+  assert.deepEqual(parseGovTechQueryState(undefined), {
+    tab: DEFAULT_GOVTECH_TAB,
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+  assert.deepEqual(
+    parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
+    {
+      tab: 'cases',
+      caseId: null,
+      q: '',
+      agency: DEFAULT_GOVTECH_FILTER_ALL,
+      status: DEFAULT_GOVTECH_FILTER_ALL,
+    },
+  );
+  assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
+    tab: 'overview',
+    caseId: null,
+    q: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+    status: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+
+  // Canonical case share link omits unrelated filters when built without currentParams
+  assert.equal(
+    buildGovTechQueryUrl({ tab: 'cases', caseId: 'case-2026-001' }),
+    '/?tab=cases&case=case-2026-001',
+  );
+
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /\[\s*selected\s*,\s*setSelected\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*filter\s*,\s*setFilter\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*agency\s*,\s*setAgency\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*status\s*,\s*setStatus\s*\]\s*=\s*useState/);
+  assert.match(appSrc, /router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
+  assert.match(appSrc, /missingCaseNotice/);
+  assert.match(appSrc, /Copiar link do processo/);
+  assert.match(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
