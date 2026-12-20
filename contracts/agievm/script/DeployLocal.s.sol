@@ -7,6 +7,7 @@ import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
@@ -63,7 +64,17 @@ contract DeployLocal is Script {
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(deployer, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: DEFAULT_POLICY_ID,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: DEFAULT_POLICY_METADATA_HASH,
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
         registry = new ModelRegistry();

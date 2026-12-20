@@ -21,6 +21,88 @@ pub struct PersistedFormalState {
     pub committed_at: i64,
 }
 
+/// Instantâneo dos pragmas de durabilidade ativos em uma conexão SQLite do razão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteDurabilitySnapshot {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: i64,
+}
+
+/// Política canônica de durabilidade SQLite do razão de atestação.
+///
+/// Aplica e verifica de forma fail-closed `journal_mode = WAL` (obrigatório em
+/// bancos persistidos em disco), `synchronous = FULL` (`2`) e `foreign_keys = ON` (`1`).
+pub struct SqliteDurabilityPolicy;
+
+impl SqliteDurabilityPolicy {
+    /// Modo de journal exigido em bancos SQLite em disco.
+    pub const REQUIRED_JOURNAL_MODE: &'static str = "wal";
+    /// Valor numérico de `PRAGMA synchronous = FULL` no SQLite.
+    pub const REQUIRED_SYNCHRONOUS: i64 = 2;
+    /// Valor numérico de `PRAGMA foreign_keys = ON` no SQLite.
+    pub const REQUIRED_FOREIGN_KEYS: i64 = 1;
+
+    /// Aplica os pragmas de durabilidade na conexão e verifica de forma fail-closed
+    /// que os valores efetivamente ativos cumprem o contrato.
+    pub fn apply_and_verify(conn: &Connection) -> Result<SqliteDurabilitySnapshot, LedgerError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let snapshot = Self::read_snapshot(conn)?;
+        let on_disk = conn.path().is_some_and(|path| !path.is_empty());
+        Self::verify_snapshot(&snapshot, on_disk)?;
+        Ok(snapshot)
+    }
+
+    /// Lê os pragmas efetivos de durabilidade ativos em `conn`.
+    pub fn read_snapshot(conn: &Connection) -> Result<SqliteDurabilitySnapshot, LedgerError> {
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))?;
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+        Ok(SqliteDurabilitySnapshot {
+            journal_mode: journal_mode.to_ascii_lowercase(),
+            synchronous,
+            foreign_keys,
+        })
+    }
+
+    /// Valida de forma fail-closed se `snapshot` cumpre o contrato de durabilidade.
+    ///
+    /// Em bancos em disco (`on_disk == true`), exige `journal_mode == "wal"`.
+    /// Em qualquer banco (disco ou memória), exige `synchronous == 2` (`FULL`)
+    /// e `foreign_keys == 1` (`ON`).
+    pub fn verify_snapshot(
+        snapshot: &SqliteDurabilitySnapshot,
+        on_disk: bool,
+    ) -> Result<(), LedgerError> {
+        if on_disk && snapshot.journal_mode != Self::REQUIRED_JOURNAL_MODE {
+            return Err(LedgerError::DurabilityViolation(format!(
+                "journal_mode esperado='{}', efetivo='{}'",
+                Self::REQUIRED_JOURNAL_MODE,
+                snapshot.journal_mode
+            )));
+        }
+        if snapshot.synchronous != Self::REQUIRED_SYNCHRONOUS {
+            return Err(LedgerError::DurabilityViolation(format!(
+                "synchronous esperado={} (FULL), efetivo={}",
+                Self::REQUIRED_SYNCHRONOUS,
+                snapshot.synchronous
+            )));
+        }
+        if snapshot.foreign_keys != Self::REQUIRED_FOREIGN_KEYS {
+            return Err(LedgerError::DurabilityViolation(format!(
+                "foreign_keys esperado={} (ON), efetivo={}",
+                Self::REQUIRED_FOREIGN_KEYS,
+                snapshot.foreign_keys
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Erros determinísticos do razão durável de estado formal e replay.
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -30,6 +112,8 @@ pub enum LedgerError {
     LockPoisoned,
     #[error("FAIL_CLOSED: INV-ARKHE-07 replay detectado no diário durável para operation_id={0}")]
     ReplayDetected(String),
+    #[error("FAIL_CLOSED: política de durabilidade SQLite violada ({0})")]
+    DurabilityViolation(String),
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -51,11 +135,9 @@ impl AttestationLedger {
     }
 
     fn init_connection(conn: Connection) -> Result<Self, LedgerError> {
+        SqliteDurabilityPolicy::apply_and_verify(&conn)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS committed_formal_state (
+            "CREATE TABLE IF NOT EXISTS committed_formal_state (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  scope TEXT NOT NULL,
                  safety_e6 INTEGER NOT NULL,
@@ -85,6 +167,13 @@ impl AttestationLedger {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(())
+    }
+
+    /// Consulta os pragmas efetivos de durabilidade (`journal_mode`, `synchronous`, `foreign_keys`)
+    /// ativos na conexão SQLite do razão.
+    pub fn durability_snapshot(&self) -> Result<SqliteDurabilitySnapshot, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        SqliteDurabilityPolicy::read_snapshot(&conn)
     }
 
     /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o WAL antes do encerramento.
