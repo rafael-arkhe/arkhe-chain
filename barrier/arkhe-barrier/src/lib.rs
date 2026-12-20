@@ -18,10 +18,12 @@ pub use host_isolation::{
     LANDLOCK_ACCESS_NET_TCP_ALL, MIN_LANDLOCK_ABI_VERSION, MIN_LANDLOCK_NET_ABI_VERSION,
 };
 
+use arkhe_core::worker::WorkerExecutionRecord;
 use container::ContainerIsolationSpec;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Maximum validity window (24 hours) for a signed qualification document,
 /// matching `docs/PREVIEW-EXECUTION.md`.
@@ -85,6 +87,109 @@ pub enum Channel {
     Filesystem,
     LocalIpc,
     SharedMemory,
+}
+
+/// Token criptográfico de capacidade assinado em Ed25519 exigido para atravessar a barreira `barrier -> world`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityToken {
+    pub token_id: String,
+    pub operation_id: String,
+    pub actor: String,
+    pub capability_scope: String,
+    pub channel: Channel,
+    pub policy_digest: [u8; 32],
+    pub issued_at: i64,
+    pub expires_at: i64,
+    /// Chave pública Ed25519 do emissor em hexadecimal minúsculo (64 caracteres).
+    pub issuer_pubkey_hex: String,
+    /// Assinatura Ed25519 em hexadecimal minúsculo (128 caracteres).
+    pub signature_hex: String,
+}
+
+/// Ação autorizada portando explicitamente seu [`CapabilityToken`] validável (proibindo autoridade ambiente).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizedAction {
+    pub operation_id: String,
+    pub actor: String,
+    pub capability_scope: String,
+    pub channel: Channel,
+    pub input_digest: [u8; 32],
+    pub payload: Vec<u8>,
+    pub capability_token: CapabilityToken,
+}
+
+/// Resultado bruto devolvido por um executor externo mediado após validação na barreira.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediatedEffectOutput {
+    pub output_digest: [u8; 32],
+    pub evidence_refs: Vec<[u8; 32]>,
+    pub detail: Option<String>,
+}
+
+/// Registro canônico [`WorkerExecutionRecord`] assinado em Ed25519 pela barreira após execução mediada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedWorkerExecutionRecord {
+    pub worker: WorkerExecutionRecord,
+    pub grant: MediatedGrant,
+    pub action_digest: [u8; 32],
+    pub capability_token_digest: [u8; 32],
+    pub completed_at_unix: i64,
+    /// Chave pública Ed25519 da barreira em hexadecimal minúsculo (64 caracteres).
+    pub barrier_public_key_hex: String,
+    /// Assinatura Ed25519 em hexadecimal minúsculo (128 caracteres).
+    pub signature_hex: String,
+}
+
+/// Erros fail-closed da barreira de efeitos [`EffectBarrier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BarrierError {
+    /// Ação bloqueada pela barreira (sem mediação, política negada, qualificação inválida ou expirada).
+    Held(HoldReason),
+    /// Token de capacidade inválido, adulterado ou incompatível com a ação autorizada.
+    CapabilityInvalid(String),
+    /// Token de capacidade expirado ou ainda não vigente.
+    CapabilityExpired,
+    /// Falha do executor externo mediado após admissão.
+    ExecutionFailed(String),
+}
+
+impl fmt::Display for BarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(reason) => write!(f, "efeito retido pela barreira: {reason:?}"),
+            Self::CapabilityInvalid(msg) => write!(f, "token de capacidade inválido: {msg}"),
+            Self::CapabilityExpired => write!(f, "token de capacidade expirado ou não vigente"),
+            Self::ExecutionFailed(msg) => write!(f, "falha na execução mediada: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BarrierError {}
+
+/// Executor de efeitos externos que só pode ser acionado com um [`MediatedGrant`] emitido pela barreira.
+pub trait MediatedWorldExecutor: Send + Sync {
+    /// Executa o efeito externo sob mediação explícita da barreira.
+    fn apply_mediated(
+        &self,
+        action: &AuthorizedAction,
+        grant: &MediatedGrant,
+    ) -> Result<MediatedEffectOutput, String>;
+}
+
+/// Contrato puro da barreira de efeitos `barrier -> world`.
+///
+/// Recebe exclusivamente uma [`AuthorizedAction`] portando [`CapabilityToken`] validável
+/// (fail-closed, sem caminho não mediado) e emite um [`SignedWorkerExecutionRecord`] após
+/// a execução mediada.
+pub trait EffectBarrier: Send + Sync {
+    /// Valida capacidade, política, isolamento e qualificação, executa o efeito mediado e
+    /// emite o [`SignedWorkerExecutionRecord`] assinado pela barreira.
+    fn execute_mediated(
+        &self,
+        action: &AuthorizedAction,
+        now: i64,
+        executor: &dyn MediatedWorldExecutor,
+    ) -> Result<SignedWorkerExecutionRecord, BarrierError>;
 }
 
 /// Independently signed sandbox qualification document modeled on

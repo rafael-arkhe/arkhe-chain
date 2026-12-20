@@ -40,6 +40,83 @@ pub enum CheckpointStatus {
     Completed,
     Failed,
     Preempted,
+    RolledBack,
+}
+
+/// Endereço determinístico baseado em conteúdo (BLAKE3-256) de um checkpoint durável.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ContentAddress(pub [u8; 32]);
+
+/// Registro durável de checkpoint acompanhado de seu endereço content-addressed e sequência opcional no WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableCheckpointRecord {
+    pub content_address: ContentAddress,
+    pub checkpoint: FencedCheckpoint,
+    pub tx: Option<journal::Tx>,
+}
+
+/// Registro imutável de rollback compensatório aplicado para evitar duplicação de efeitos externos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompensatingRollback {
+    pub operation_id: String,
+    pub original_content_address: ContentAddress,
+    pub compensation_action: String,
+    pub compensation_digest: String,
+    pub fence: u64,
+    pub rolled_back_at_unix: i64,
+}
+
+/// Decisão determinística de retomada produzida por [`DurableState::resume_operation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeDecision {
+    /// Nenhum efeito externo foi despachado ou concluído; seguro executar pela primeira vez.
+    ExecuteFresh { operation_id: String },
+    /// Efeito já concluído anteriormente; proibido re-despachar (idempotência fail-closed).
+    SkipAlreadyCompleted {
+        checkpoint: FencedCheckpoint,
+        content_address: ContentAddress,
+    },
+    /// Efeito em trânsito ou preemptado; exige reconciliação externa ou rollback compensatório.
+    ReconcileUncertain {
+        checkpoint: FencedCheckpoint,
+        content_address: ContentAddress,
+    },
+    /// Operação compensada por rollback durável; proibido duplicar o efeito original.
+    SkipRolledBack {
+        checkpoint: FencedCheckpoint,
+        content_address: ContentAddress,
+    },
+}
+
+/// Contrato puro de estado durável com checkpoints content-addressed, retomada idempotente
+/// e rollback compensatório sem duplicação de efeitos externos.
+pub trait DurableState: Send + Sync {
+    /// Persiste um checkpoint cercado por fence monotônico e retorna seu endereço content-addressed.
+    fn persist(&self, checkpoint: &FencedCheckpoint)
+        -> Result<DurableCheckpointRecord, StateError>;
+
+    /// Carrega um checkpoint pelo seu endereço content-addressed, validando a integridade do conteúdo.
+    fn load_by_address(
+        &self,
+        address: &ContentAddress,
+    ) -> Result<Option<FencedCheckpoint>, StateError>;
+
+    /// Avalia deterministicamente como retomar `operation_id` sem duplicar efeitos externos.
+    fn resume_operation(&self, operation_id: &str) -> Result<ResumeDecision, StateError>;
+
+    /// Recupera todos os checkpoints mais recentes com seus respectivos endereços content-addressed.
+    fn resume_all(&self) -> Result<Vec<DurableCheckpointRecord>, StateError>;
+
+    /// Registra rollback compensatório durável sob fence monotônico mais alto, impedindo re-execução.
+    fn record_compensating_rollback(
+        &self,
+        operation_id: &str,
+        caller: &str,
+        next_fence: u64,
+        compensation_action: &str,
+        compensation_receipt: &[u8],
+        now_unix: i64,
+    ) -> Result<DurableCheckpointRecord, StateError>;
 }
 
 impl CheckpointStatus {

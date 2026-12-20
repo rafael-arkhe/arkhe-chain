@@ -1340,6 +1340,7 @@ dependencies = [
 name = "arkhe-barrier"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -2586,6 +2587,10 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "arkhe-state",
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
