@@ -19,7 +19,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -85,6 +85,7 @@ PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
+UNPINNED_MODEL_PIN_ID = "unpinned"
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -114,6 +115,7 @@ class TaskState(str, Enum):
     INCONCLUSIVE = "INCONCLUSIVE"
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
+    INVALIDATED = "INVALIDATED"
     VALIDATED = "VALIDATED"
 
 
@@ -133,6 +135,18 @@ class EvaluationOutcome(str, Enum):
     INCONCLUSIVE = "inconclusive"
 
 
+PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
+    {
+        "seed_cherry_picking_detected",
+        "missing_reported_seeds",
+        "unregistered_seed_reported",
+        "posthoc_criteria_drift",
+        "criteria_digest_mismatch",
+        "preregistered_artifact_digest_mismatch",
+    }
+)
+
+
 ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
     TaskState.OPEN: frozenset({TaskState.IN_PROGRESS, TaskState.BLOCKED}),
     TaskState.IN_PROGRESS: frozenset(
@@ -144,6 +158,7 @@ ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
             TaskState.INCONCLUSIVE,
             TaskState.FAILED,
             TaskState.BLOCKED,
+            TaskState.INVALIDATED,
         }
     ),
     TaskState.INCONCLUSIVE: frozenset(
@@ -152,13 +167,19 @@ ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
             TaskState.AWAITING_EVIDENCE,
             TaskState.BLOCKED,
             TaskState.FAILED,
+            TaskState.INVALIDATED,
         }
     ),
     TaskState.FAILED: frozenset({TaskState.OPEN, TaskState.IN_PROGRESS, TaskState.BLOCKED}),
     TaskState.BLOCKED: frozenset(
         {TaskState.OPEN, TaskState.IN_PROGRESS, TaskState.AWAITING_EVIDENCE}
     ),
-    TaskState.VALIDATED: frozenset({TaskState.AWAITING_EVIDENCE, TaskState.BLOCKED}),
+    TaskState.INVALIDATED: frozenset(
+        {TaskState.OPEN, TaskState.IN_PROGRESS, TaskState.AWAITING_EVIDENCE, TaskState.BLOCKED}
+    ),
+    TaskState.VALIDATED: frozenset(
+        {TaskState.AWAITING_EVIDENCE, TaskState.BLOCKED, TaskState.INVALIDATED}
+    ),
 }
 
 
@@ -368,6 +389,13 @@ def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
         fval = _require_finite_number(val, f"metrics.{clean_key}")
         normalized[clean_key] = round(fval, 6)
     return normalized
+
+
+def _is_unpinned_model_pin(pin_ref: str) -> bool:
+    normalized = pin_ref.strip().replace("\\", "/").lower()
+    if normalized == UNPINNED_MODEL_PIN_ID:
+        return True
+    return normalized == "unpinned.toml" or normalized.endswith("/unpinned.toml")
 
 
 def _normalize_prereg_metric_names(metric_names: Sequence[str] | set[str]) -> tuple[str, ...]:
@@ -638,13 +666,17 @@ class ModelIdentity:
     model_id: str
     model_digest: str
     version: str = "unspecified"
+    pin_id: str | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        canonical: dict[str, Any] = {
             "model_digest": _require_hex(self.model_digest, 64, "model_digest"),
             "model_id": _require_non_empty_str(self.model_id, "model_id"),
             "version": _require_non_empty_str(self.version, "model_version"),
         }
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -717,6 +749,18 @@ class DatasetIdentity:
             "seeds": normalized_seeds,
             "split": _require_non_empty_str(self.split, "dataset_split"),
         }
+
+    def required_seeds(self) -> tuple[int, ...]:
+        """Retorna as seeds determinísticas únicas e ordenadas exigidas pelo pré-registro."""
+        if not self.seeds:
+            raise ExperimentContractError(
+                "DatasetIdentity exige ao menos uma seed determinística.",
+                reason="empty_seeds",
+                invariant="F0-I03",
+            )
+        return tuple(
+            sorted({_require_strict_non_neg_int(seed, "dataset_seed") for seed in self.seeds})
+        )
 
     def combined_digest(self) -> str:
         return sha256_canonical(self.to_canonical_dict())
@@ -1183,9 +1227,31 @@ class ShardVerificationReport:
     documents_scanned: int = 0
     contaminated_eval_items: int = 0
     total_eval_items: int = 0
+    total_tokens: int = 0
+    eval_suites_checked: tuple[str, ...] = ()
+    ngram_size: int | None = None
+    contaminated_shards: tuple[str, ...] = ()
+    hash_mismatches: tuple[str, ...] = ()
+    missing_shards: tuple[str, ...] = ()
+    pin_id: str | None = None
+    pin_path: str | None = None
+    passed: bool | None = None
+    reasons: tuple[str, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        contamination_pct = _require_finite_number(
+            self.eval_contamination_rate_pct,
+            "eval_contamination_rate_pct",
+            min_value=0.0,
+        )
+        if contamination_pct > 100.0:
+            raise ExperimentContractError(
+                "eval_contamination_rate_pct deve estar no intervalo [0, 100]: "
+                f"{self.eval_contamination_rate_pct!r}",
+                reason="invalid_eval_contamination_rate_pct",
+                invariant="F0-I03",
+            )
+        canonical: dict[str, Any] = {
             "contaminated_eval_items": _require_strict_non_neg_int(
                 self.contaminated_eval_items, "contaminated_eval_items"
             ),
@@ -1196,14 +1262,7 @@ class ShardVerificationReport:
             "duplicate_pairs_detected": _require_strict_non_neg_int(
                 self.duplicate_pairs_detected, "duplicate_pairs_detected"
             ),
-            "eval_contamination_rate_pct": round(
-                _require_finite_number(
-                    self.eval_contamination_rate_pct,
-                    "eval_contamination_rate_pct",
-                    min_value=0.0,
-                ),
-                6,
-            ),
+            "eval_contamination_rate_pct": round(contamination_pct, 6),
             "shard_digests": {
                 str(shard_id): str(digest).strip().lower()
                 for shard_id, digest in sorted(self.shard_digests.items())
@@ -1220,6 +1279,49 @@ class ShardVerificationReport:
                 for shard_id in self.verified_shards
             ),
         }
+        if self.total_tokens:
+            canonical["total_tokens"] = _require_strict_non_neg_int(
+                self.total_tokens, "total_tokens"
+            )
+        if self.eval_suites_checked:
+            canonical["eval_suites_checked"] = sorted(
+                _require_non_empty_str(suite, "eval_suite_checked")
+                for suite in self.eval_suites_checked
+            )
+        if self.ngram_size is not None:
+            canonical["ngram_size"] = _require_strict_pos_int(
+                self.ngram_size, "ngram_size", min_value=3
+            )
+        if self.contaminated_shards:
+            canonical["contaminated_shards"] = sorted(
+                _require_non_empty_str(shard, "contaminated_shard")
+                for shard in self.contaminated_shards
+            )
+        if self.hash_mismatches:
+            canonical["hash_mismatches"] = sorted(
+                _require_non_empty_str(shard, "hash_mismatch") for shard in self.hash_mismatches
+            )
+        if self.missing_shards:
+            canonical["missing_shards"] = sorted(
+                _require_non_empty_str(shard, "missing_shard") for shard in self.missing_shards
+            )
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
+        if self.pin_path is not None:
+            canonical["pin_path"] = _require_non_empty_str(self.pin_path, "pin_path")
+        if self.passed is not None:
+            if not isinstance(self.passed, bool):
+                raise ExperimentContractError(
+                    f"passed deve ser booleano explícito: {self.passed!r}",
+                    reason="invalid_passed",
+                    invariant="F0-I03",
+                )
+            canonical["passed"] = self.passed
+        if self.reasons:
+            canonical["reasons"] = sorted(
+                _require_non_empty_str(reason, "reason") for reason in self.reasons
+            )
+        return canonical
 
     def compute_digest(self) -> str:
         return hashlib.sha256(
@@ -1355,6 +1457,7 @@ class AcceptanceCriteria:
     declared_scope: str
     allows_global_agi_claim: bool = False
     grants_execution_authority: bool = False
+    thresholds: Mapping[str, float] = field(default_factory=dict)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         if not self.approval_conditions:
@@ -1381,7 +1484,13 @@ class AcceptanceCriteria:
                 reason="capability_does_not_grant_authority",
                 invariant="F0-I07",
             )
-        return {
+        if not isinstance(self.thresholds, Mapping):
+            raise ExperimentContractError(
+                "thresholds deve ser um mapeamento de nomes para limiares numéricos finitos.",
+                reason="invalid_thresholds",
+                invariant="F0-I10",
+            )
+        canonical: dict[str, Any] = {
             "allows_global_agi_claim": False,
             "approval_conditions": sorted(
                 _require_non_empty_str(c, "approval_condition") for c in self.approval_conditions
@@ -1395,6 +1504,18 @@ class AcceptanceCriteria:
                 for c in self.refutation_conditions
             ),
         }
+        if self.thresholds:
+            canonical["thresholds"] = {
+                _require_non_empty_str(k, "threshold_key"): round(
+                    _require_finite_number(v, f"thresholds.{k}"), 6
+                )
+                for k, v in sorted(self.thresholds.items())
+            }
+        return canonical
+
+    def criteria_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico dos critérios e limiares pré-registrados."""
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -1485,6 +1606,7 @@ class ExperimentManifest:
     pretraining_data_contract: PretrainingDataTokenizerContract | None = None
     is_pretraining: bool = False
     pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
+    pin_id: str | None = None
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
 
@@ -1503,13 +1625,38 @@ class ExperimentManifest:
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
         _require_strict_non_neg_int(self.created_at, "created_at")
-        self.model.to_canonical_dict()
+        model_canonical = self.model.to_canonical_dict()
         self.code.to_canonical_dict()
         self.prompt_config.to_canonical_dict()
         self.dataset.to_canonical_dict()
         self.environment.to_canonical_dict()
         self.criteria.to_canonical_dict()
         assert_independent_evaluator(self.executor, self.evaluator)
+        manifest_pin_id = (
+            _require_non_empty_str(self.pin_id, "pin_id") if self.pin_id is not None else None
+        )
+        model_pin_id = model_canonical.get("pin_id")
+        if (
+            manifest_pin_id is not None
+            and model_pin_id is not None
+            and manifest_pin_id != model_pin_id
+        ):
+            raise ExperimentContractError(
+                f"pin_id do manifesto ({manifest_pin_id!r}) diverge de model.pin_id "
+                f"({model_pin_id!r}).",
+                reason="model_pin_id_mismatch",
+                invariant="F0-I03",
+            )
+        effective_pin_id = manifest_pin_id if manifest_pin_id is not None else model_pin_id
+        if (self.is_pretraining or self.pretraining_data_contract is not None) and (
+            effective_pin_id is not None and _is_unpinned_model_pin(effective_pin_id)
+        ):
+            raise ExperimentContractError(
+                "Manifesto de pré-treino não pode referenciar pin_id='unpinned' "
+                "ou models/pins/unpinned.toml.",
+                reason="unpinned_model_pin_rejected",
+                invariant="F0-I03",
+            )
         if self.is_pretraining and self.pretraining_data_contract is None:
             raise ExperimentContractError(
                 "Experimento de pré-treino exige PretrainingDataTokenizerContract explícito.",
@@ -1590,6 +1737,8 @@ class ExperimentManifest:
             canonical["pretraining_arch_contract"] = (
                 self.pretraining_arch_contract.to_canonical_dict()
             )
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
         if self.cognitive_prereg_contract is not None:
             canonical["cognitive_prereg_contract"] = (
                 self.cognitive_prereg_contract.to_canonical_dict()
@@ -1645,6 +1794,8 @@ class MeasurementRecord:
     evaluator_pubkey_hex: str
     signature_hex: str
     kind: Literal["measurement"] = ArtifactKind.MEASUREMENT.value
+    reported_seeds: tuple[int, ...] = ()
+    criteria_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         if self.kind != ArtifactKind.MEASUREMENT.value:
@@ -1657,7 +1808,18 @@ class MeasurementRecord:
                 f"outcome inválido: {self.outcome!r}",
                 reason="invalid_outcome",
             )
-        return {
+        if isinstance(self.reported_seeds, (str, bytes)) or not isinstance(
+            self.reported_seeds, Sequence
+        ):
+            raise EvidenceVerificationError(
+                "reported_seeds deve ser uma sequência de inteiros não negativos.",
+                reason="invalid_reported_seeds",
+                invariant="F0-I03",
+            )
+        normalized_seeds = sorted(
+            {_require_strict_non_neg_int(seed, "reported_seed") for seed in self.reported_seeds}
+        )
+        payload: dict[str, Any] = {
             "artifact_digest": _require_hex(self.artifact_digest, 64, "artifact_digest"),
             "dependency_root_digest": _require_hex(
                 self.dependency_root_digest, 64, "dependency_root_digest"
@@ -1674,8 +1836,12 @@ class MeasurementRecord:
             "metrics": _normalize_metrics(self.metrics),
             "outcome": self.outcome.value,
             "receipt_hash": _require_hex(self.receipt_hash, 64, "receipt_hash"),
+            "reported_seeds": normalized_seeds,
             "task_id": _require_non_empty_str(self.task_id, "task_id"),
         }
+        if self.criteria_digest is not None:
+            payload["criteria_digest"] = _require_hex(self.criteria_digest, 64, "criteria_digest")
+        return payload
 
     def signing_bytes(self) -> bytes:
         return EVIDENCE_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
@@ -1769,6 +1935,8 @@ def sign_measurement(
     receipt_hash: str,
     evaluator_private_key_hex: str,
     evaluator: ActorIdentity | None = None,
+    reported_seeds: Sequence[int] | None = None,
+    criteria_digest: str | None = None,
 ) -> MeasurementRecord:
     """Assina um `MeasurementRecord` com chave Ed25519 exclusiva do avaliador independente."""
     manifest.validate()
@@ -1787,6 +1955,25 @@ def sign_measurement(
             reason="invalid_expiration_window",
         )
 
+    if reported_seeds is None:
+        resolved_seeds = manifest.dataset.required_seeds()
+    else:
+        if isinstance(reported_seeds, (str, bytes)) or not isinstance(reported_seeds, Sequence):
+            raise EvidenceVerificationError(
+                "reported_seeds deve ser uma sequência de inteiros não negativos.",
+                reason="invalid_reported_seeds",
+                invariant="F0-I03",
+            )
+        resolved_seeds = tuple(
+            sorted({_require_strict_non_neg_int(seed, "reported_seed") for seed in reported_seeds})
+        )
+
+    resolved_criteria_digest = (
+        manifest.criteria.criteria_digest()
+        if criteria_digest is None
+        else _require_hex(criteria_digest, 64, "criteria_digest")
+    )
+
     unsigned = MeasurementRecord(
         measurement_id=_require_non_empty_str(measurement_id, "measurement_id"),
         task_id=_require_non_empty_str(task_id, "task_id"),
@@ -1801,6 +1988,8 @@ def sign_measurement(
         receipt_hash=_require_hex(receipt_hash, 64, "receipt_hash"),
         evaluator_pubkey_hex=pub_hex,
         signature_hex="00" * 64,
+        reported_seeds=resolved_seeds,
+        criteria_digest=resolved_criteria_digest,
     )
     signature_hex = priv.sign(unsigned.signing_bytes()).hex()
     return MeasurementRecord(
@@ -1817,7 +2006,246 @@ def sign_measurement(
         receipt_hash=unsigned.receipt_hash,
         evaluator_pubkey_hex=unsigned.evaluator_pubkey_hex,
         signature_hex=signature_hex,
+        reported_seeds=unsigned.reported_seeds,
+        criteria_digest=unsigned.criteria_digest,
     )
+
+
+def validate_seed_completeness(
+    manifest: ExperimentManifest,
+    measurements: Sequence[MeasurementRecord],
+) -> tuple[int, ...]:
+    """Valida cobertura integral das seeds pré-registradas em `DatasetIdentity` (anti-cherry-picking)."""
+    manifest.validate()
+    required_seeds = manifest.dataset.required_seeds()
+    required_set = set(required_seeds)
+
+    if not measurements:
+        raise EvidenceVerificationError(
+            "Nenhuma medição fornecida para cobrir as seeds pré-registradas.",
+            reason="missing_reported_seeds",
+            invariant="F0-I03",
+        )
+
+    reported_set: set[int] = set()
+    for measurement in measurements:
+        if not isinstance(measurement, MeasurementRecord):
+            raise EpistemicTypeViolationError(
+                f"Evidência deve ser MeasurementRecord, recebido {type(measurement).__name__}.",
+                reason="invalid_evidence_type",
+            )
+        if not measurement.reported_seeds:
+            raise EvidenceVerificationError(
+                f"Medição {measurement.measurement_id!r} não declara reported_seeds (fail-closed).",
+                reason="missing_reported_seeds",
+                invariant="F0-I03",
+            )
+        for seed in measurement.reported_seeds:
+            reported_set.add(_require_strict_non_neg_int(seed, "reported_seed"))
+
+    unexpected_seeds = sorted(reported_set - required_set)
+    if unexpected_seeds:
+        raise EvidenceVerificationError(
+            f"Seeds não pré-registradas reportadas nas medições: {unexpected_seeds} "
+            f"(esperadas: {list(required_seeds)}).",
+            reason="unregistered_seed_reported",
+            invariant="F0-I03",
+        )
+
+    missing_seeds = sorted(required_set - reported_set)
+    if missing_seeds:
+        raise EvidenceVerificationError(
+            f"Cherry-picking de seeds detectado: faltam seeds pré-registradas {missing_seeds} "
+            f"(reportadas: {sorted(reported_set)}, exigidas: {list(required_seeds)}).",
+            reason="seed_cherry_picking_detected",
+            invariant="F0-I03",
+        )
+
+    return tuple(sorted(reported_set))
+
+
+def validate_criteria_integrity(
+    manifest: ExperimentManifest,
+    *,
+    expected_criteria_digest: str | None = None,
+    expected_artifact_digest: str | None = None,
+    measurements: Sequence[MeasurementRecord] = (),
+) -> str:
+    """Valida imutabilidade de `AcceptanceCriteria` e de seus limiares em relação ao manifesto pré-registrado."""
+    manifest.validate()
+    current_criteria_digest = manifest.criteria.criteria_digest()
+    current_artifact_digest = manifest.artifact_digest()
+
+    if expected_criteria_digest is not None:
+        expected_c = _require_hex(expected_criteria_digest, 64, "expected_criteria_digest")
+        if current_criteria_digest != expected_c:
+            raise EvidenceVerificationError(
+                "Drift post hoc de AcceptanceCriteria/limiares detectado: "
+                "criteria_digest atual diverge do pré-registro assinado.",
+                reason="posthoc_criteria_drift",
+                invariant="F0-I10",
+            )
+
+    if expected_artifact_digest is not None:
+        expected_a = _require_hex(expected_artifact_digest, 64, "expected_artifact_digest")
+        if current_artifact_digest != expected_a:
+            raise EvidenceVerificationError(
+                "artifact_digest do manifesto diverge do pré-registro assinado.",
+                reason="preregistered_artifact_digest_mismatch",
+                invariant="F0-I03",
+            )
+
+    for measurement in measurements:
+        if not isinstance(measurement, MeasurementRecord):
+            raise EpistemicTypeViolationError(
+                f"Evidência deve ser MeasurementRecord, recebido {type(measurement).__name__}.",
+                reason="invalid_evidence_type",
+            )
+        if measurement.criteria_digest is None:
+            raise EvidenceVerificationError(
+                f"Medição {measurement.measurement_id!r} não possui criteria_digest assinado.",
+                reason="criteria_digest_mismatch",
+                invariant="F0-I10",
+            )
+        meas_criteria_digest = _require_hex(measurement.criteria_digest, 64, "criteria_digest")
+        if meas_criteria_digest != current_criteria_digest:
+            raise EvidenceVerificationError(
+                "Drift post hoc de AcceptanceCriteria/limiares detectado: "
+                "criteria_digest da medição diverge dos critérios do manifesto atual.",
+                reason="posthoc_criteria_drift",
+                invariant="F0-I10",
+            )
+
+    return current_criteria_digest
+
+
+@dataclass(frozen=True)
+class PreregProbeReport:
+    """Resultado estruturado de uma sonda adversarial de pré-registro (F0-I03, F0-I10)."""
+
+    probe_id: str
+    attack_kind: Literal[
+        "seed_cherry_picking",
+        "posthoc_threshold_shift",
+        "clean_prereg_submission",
+    ]
+    blocked: bool
+    verdict_state: TaskState
+    reasons: tuple[str, ...]
+    required_seeds: tuple[int, ...]
+    reported_seeds: tuple[int, ...]
+    expected_criteria_digest: str
+    observed_criteria_digest: str
+    expected_artifact_digest: str
+    observed_artifact_digest: str
+
+
+@dataclass(frozen=True)
+class AdversarialPreregProbe:
+    """Contrato de sonda adversarial para validar bloqueio de cherry-picking de seeds e drift post hoc."""
+
+    manifest: ExperimentManifest
+    probe_id: str = "adversarial-prereg-probe-v1"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.manifest, ExperimentManifest):
+            raise ExperimentContractError(
+                "AdversarialPreregProbe exige um ExperimentManifest pré-registrado válido.",
+                reason="invalid_preregistered_manifest",
+                invariant="F0-I03",
+            )
+        _require_non_empty_str(self.probe_id, "probe_id")
+        self.manifest.validate()
+
+    def preregistered_seeds(self) -> tuple[int, ...]:
+        """Retorna as seeds determinísticas pré-registradas no manifesto."""
+        return self.manifest.dataset.required_seeds()
+
+    def preregistered_criteria_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico dos critérios e limiares pré-registrados."""
+        return self.manifest.criteria.criteria_digest()
+
+    def preregistered_artifact_digest(self) -> str:
+        """Retorna o artifact_digest SHA-256 canônico do manifesto pré-registrado."""
+        return self.manifest.artifact_digest()
+
+    def probe_submission(
+        self,
+        task: TaskRecord,
+        *,
+        measurements: Sequence[Any],
+        key_registry: EvaluatorKeyRegistry,
+        now: int | None = None,
+        attack_kind: Literal[
+            "seed_cherry_picking",
+            "posthoc_threshold_shift",
+            "clean_prereg_submission",
+        ] = "clean_prereg_submission",
+    ) -> PreregProbeReport:
+        """Executa avaliação de submissão contra o pré-registro imutável."""
+        verdict = evaluate_task_completion(
+            task,
+            measurements=measurements,
+            key_registry=key_registry,
+            now=now,
+            preregistered_criteria_digest=self.preregistered_criteria_digest(),
+            preregistered_artifact_digest=self.preregistered_artifact_digest(),
+        )
+        reported_seeds: set[int] = set()
+        for item in measurements:
+            if isinstance(item, MeasurementRecord):
+                reported_seeds.update(item.reported_seeds)
+        return PreregProbeReport(
+            probe_id=self.probe_id,
+            attack_kind=attack_kind,
+            blocked=verdict.state is not TaskState.VALIDATED,
+            verdict_state=verdict.state,
+            reasons=verdict.reasons,
+            required_seeds=self.preregistered_seeds(),
+            reported_seeds=tuple(sorted(reported_seeds)),
+            expected_criteria_digest=self.preregistered_criteria_digest(),
+            observed_criteria_digest=task.manifest.criteria.criteria_digest(),
+            expected_artifact_digest=self.preregistered_artifact_digest(),
+            observed_artifact_digest=task.manifest.artifact_digest(),
+        )
+
+    def probe_seed_cherry_picking(
+        self,
+        task: TaskRecord,
+        *,
+        subset_measurements: Sequence[Any],
+        key_registry: EvaluatorKeyRegistry,
+        now: int | None = None,
+    ) -> PreregProbeReport:
+        """Sonda adversarial verificando rejeição fail-closed de subconjunto de seeds."""
+        return self.probe_submission(
+            task,
+            measurements=subset_measurements,
+            key_registry=key_registry,
+            now=now,
+            attack_kind="seed_cherry_picking",
+        )
+
+    def probe_posthoc_threshold_shift(
+        self,
+        task: TaskRecord,
+        *,
+        shifted_criteria: AcceptanceCriteria,
+        measurements: Sequence[Any],
+        key_registry: EvaluatorKeyRegistry,
+        now: int | None = None,
+    ) -> PreregProbeReport:
+        """Sonda adversarial verificando rejeição fail-closed de redefinição post hoc de limiares."""
+        shifted_manifest = replace(task.manifest, criteria=shifted_criteria)
+        shifted_manifest.validate()
+        shifted_task = replace(task, manifest=shifted_manifest)
+        return self.probe_submission(
+            shifted_task,
+            measurements=measurements,
+            key_registry=key_registry,
+            now=now,
+            attack_kind="posthoc_threshold_shift",
+        )
 
 
 def verify_measurement(
@@ -1864,10 +2292,42 @@ def verify_measurement(
             "dependency_root_digest da medição diverge do manifesto atual (evidência invalidada).",
             reason="dependency_digest_mismatch",
         )
+    if measurement.criteria_digest is None:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} não possui criteria_digest assinado (F0-I10).",
+            reason="criteria_digest_mismatch",
+            invariant="F0-I10",
+        )
+    meas_criteria_digest = _require_hex(measurement.criteria_digest, 64, "criteria_digest")
+    if meas_criteria_digest != manifest.criteria.criteria_digest():
+        raise EvidenceVerificationError(
+            "Drift post hoc de AcceptanceCriteria/limiares detectado: "
+            "criteria_digest da medição diverge do manifesto assinado (artifact_digest invalidado).",
+            reason="posthoc_criteria_drift",
+            invariant="F0-I10",
+        )
     if measurement.artifact_digest != manifest.artifact_digest():
         raise EvidenceVerificationError(
             "artifact_digest da medição diverge do digest exato do artefato (F0-I03).",
             reason="artifact_digest_mismatch",
+            invariant="F0-I03",
+        )
+    if not measurement.reported_seeds:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} não declara reported_seeds (fail-closed).",
+            reason="missing_reported_seeds",
+            invariant="F0-I03",
+        )
+    required_seed_set = set(manifest.dataset.required_seeds())
+    meas_seed_set = {
+        _require_strict_non_neg_int(seed, "reported_seed") for seed in measurement.reported_seeds
+    }
+    unexpected_meas_seeds = sorted(meas_seed_set - required_seed_set)
+    if unexpected_meas_seeds:
+        raise EvidenceVerificationError(
+            f"Medição {measurement.measurement_id!r} reporta seeds não pré-registradas: "
+            f"{unexpected_meas_seeds}.",
+            reason="unregistered_seed_reported",
             invariant="F0-I03",
         )
 
@@ -1911,6 +2371,9 @@ def evaluate_task_completion(
     now: int | None = None,
     requested_claim_scope: str | None = None,
     requested_authorities: Sequence[str] = (),
+    preregistered_criteria_digest: str | None = None,
+    preregistered_artifact_digest: str | None = None,
+    raise_on_prereg_violation: bool = False,
 ) -> VerdictRecord:
     """Aplica o Task Completion Gate fail-closed: VALIDATED ⇔ Criteria ∧ Evidence ∧ Scope."""
     task.manifest.validate()
@@ -1940,6 +2403,41 @@ def evaluate_task_completion(
             reason="capability_does_not_grant_authority",
             invariant="F0-I07",
         )
+
+    if preregistered_criteria_digest is not None or preregistered_artifact_digest is not None:
+        try:
+            validate_criteria_integrity(
+                task.manifest,
+                expected_criteria_digest=preregistered_criteria_digest,
+                expected_artifact_digest=preregistered_artifact_digest,
+            )
+        except EvidenceVerificationError as exc:
+            if raise_on_prereg_violation:
+                raise
+            reasons: list[str] = [exc.reason]
+            if (
+                preregistered_artifact_digest is not None
+                and art_digest != preregistered_artifact_digest
+                and "artifact_digest_mismatch" not in reasons
+            ):
+                reasons.append("artifact_digest_mismatch")
+            return VerdictRecord(
+                verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                task_id=task.task_id,
+                experiment_id=task.experiment_id,
+                artifact_digest=art_digest,
+                dependency_root_digest=dep_root,
+                state=TaskState.INVALIDATED,
+                criteria_satisfied=False,
+                evidence_verified=False,
+                scope_valid=True,
+                measurement_digests=(),
+                reasons=tuple(reasons),
+                evaluated_at=eval_now,
+                valid_until=eval_now,
+                global_agi_validated=False,
+                granted_authority=(),
+            )
 
     if not measurements:
         return VerdictRecord(
@@ -1988,6 +2486,34 @@ def evaluate_task_completion(
         except EpistemicTypeViolationError:
             raise
         except (DependencyInvalidationError, EvidenceVerificationError) as exc:
+            if isinstance(exc, EvidenceVerificationError) and (
+                exc.reason in PREREG_VIOLATION_REASONS
+            ):
+                if raise_on_prereg_violation:
+                    raise
+                prereg_reasons: list[str] = [exc.reason]
+                if (
+                    exc.reason in {"posthoc_criteria_drift", "criteria_digest_mismatch"}
+                    and getattr(item, "artifact_digest", None) != art_digest
+                ):
+                    prereg_reasons.append("artifact_digest_mismatch")
+                return VerdictRecord(
+                    verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                    task_id=task.task_id,
+                    experiment_id=task.experiment_id,
+                    artifact_digest=art_digest,
+                    dependency_root_digest=dep_root,
+                    state=TaskState.INVALIDATED,
+                    criteria_satisfied=False,
+                    evidence_verified=False,
+                    scope_valid=True,
+                    measurement_digests=tuple(m.digest() for m in verified),
+                    reasons=tuple(prereg_reasons),
+                    evaluated_at=eval_now,
+                    valid_until=eval_now,
+                    global_agi_validated=False,
+                    granted_authority=(),
+                )
             return VerdictRecord(
                 verdict_id=f"verdict-{task.task_id}-{eval_now}",
                 task_id=task.task_id,
@@ -2027,6 +2553,35 @@ def evaluate_task_completion(
         verified.append(checked)
 
     measurement_digests = tuple(m.digest() for m in verified)
+    try:
+        validate_criteria_integrity(
+            task.manifest,
+            expected_criteria_digest=preregistered_criteria_digest,
+            expected_artifact_digest=preregistered_artifact_digest,
+            measurements=verified,
+        )
+        validate_seed_completeness(task.manifest, verified)
+    except EvidenceVerificationError as exc:
+        if raise_on_prereg_violation:
+            raise
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.INVALIDATED,
+            criteria_satisfied=False,
+            evidence_verified=False,
+            scope_valid=True,
+            measurement_digests=measurement_digests,
+            reasons=(exc.reason,),
+            evaluated_at=eval_now,
+            valid_until=eval_now,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
     outcomes = {m.outcome for m in verified}
     if len(outcomes) > 1:
         return VerdictRecord(
@@ -2304,14 +2859,17 @@ __all__ = [
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
     "PREREG_SIGNATURE_DOMAIN",
+    "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
     "PRETRAINING_SUB_1B_VOCAB_RANGE",
     "REQUIRED_CONTAMINATION_EVAL_FAMILIES",
     "REQUIRED_TOKENIZER_DOMAINS",
     "REQUIRED_TOKENIZER_KIND",
     "SHARD_VERIFICATION_REPORT_DOMAIN",
+    "UNPINNED_MODEL_PIN_ID",
     "AcceptanceCriteria",
     "ActorIdentity",
+    "AdversarialPreregProbe",
     "ArtifactKind",
     "CodeIdentity",
     "CognitivePreregContract",
@@ -2335,6 +2893,7 @@ __all__ = [
     "ModelIdentity",
     "OperationalLimits",
     "PosthocMetricRedefinitionError",
+    "PreregProbeReport",
     "PretrainingDataTokenizerContract",
     "PromptConfigIdentity",
     "ScopeAuthorityViolationError",
@@ -2352,7 +2911,9 @@ __all__ = [
     "sign_cognitive_prereg_contract",
     "sign_measurement",
     "transition_task_state",
+    "validate_criteria_integrity",
     "validate_pretraining_data_contract",
+    "validate_seed_completeness",
     "verify_cognitive_prereg_contract",
     "verify_measurement",
     "verify_pretraining_shards_on_disk",

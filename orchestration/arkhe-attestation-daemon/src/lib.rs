@@ -21,8 +21,10 @@ pub use ipc::{
     serve_unix_socket_with_policy_and_shutdown, serve_unix_socket_with_shutdown,
     ActivePolicyVersionError, ActivePolicyVersionProvider, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
-    AttestationPersistenceError, DurablePersistenceProof, LedgerMmrPersistence,
-    RealtimePolicyVersionProvider, RequestPolicyBindingProvider, DEFAULT_SHUTDOWN_TIMEOUT,
+    AttestationPersistenceError, AuthorIdentity, DurablePersistenceProof,
+    IndependentReplicatorIdentity, LedgerMmrPersistence, RealtimePolicyVersionProvider,
+    RequestPolicyBindingProvider, SignedCoiDeclaration, ThirdPartyAttestationHeader,
+    COI_DECLARATION_DOMAIN, DEFAULT_SHUTDOWN_TIMEOUT,
 };
 pub use ledger::{
     AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilityPolicy,

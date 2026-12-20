@@ -208,7 +208,7 @@ contract Uni7BridgeReceiver {
         lastBridgeNonce = payload.bridgeNonce;
 
         bytes32 modelId = modelVersionRegistry.computeModelId(payload.modelName, payload.modelVersion);
-        modelRegistry.registerModel(modelId, payload.newModelAddress);
+        modelRegistry.registerModel(modelId, payload.newModelAddress, payload.proofHash);
         modelVersionRegistry.recordAndPromoteFromBridge(
             payload.modelName, payload.modelVersion, payload.newModelAddress, payload.pinVersion
         );
