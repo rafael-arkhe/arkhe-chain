@@ -92,8 +92,9 @@
 }
 
 .billing-catalog-panel:focus {
-  outline: 3px solid var(--arkhe-focus-ring, #7c3aed);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
 .billing-catalog-head {
