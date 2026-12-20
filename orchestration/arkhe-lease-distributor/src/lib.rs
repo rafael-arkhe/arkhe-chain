@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -546,8 +546,10 @@ pub async fn run_distributor_loop(
     distributor: &LeaseDistributor,
     poll_interval: std::time::Duration,
     heartbeat_file: Option<&std::path::Path>,
+    ready: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _ = &ready;
     let mut interval =
         tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
@@ -909,6 +911,7 @@ mod tests {
                 &dist_clone,
                 std::time::Duration::from_millis(50),
                 Some(&hb_clone),
+                Arc::new(AtomicBool::new(false)),
                 shutdown_rx,
             )
             .await;

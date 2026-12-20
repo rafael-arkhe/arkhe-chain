@@ -18,7 +18,7 @@ use sha3::{Digest, Keccak256};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -572,8 +572,10 @@ pub async fn run_bridge_loop(
     bridge: &HeartbeatBridge,
     poll_interval: Duration,
     heartbeat_file: Option<&Path>,
+    ready: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _ = &ready;
     let mut interval = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
     loop {
         tokio::select! {
