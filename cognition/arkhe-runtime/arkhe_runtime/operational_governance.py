@@ -62,7 +62,9 @@ from arkhe_runtime.experiment_contract import (
     VerdictRecord,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
+    DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
     AllocationRegime,
+    IsoFlopEmpiricalRunReport,
     IsoFlopGateDecision,
     IsoFlopRungSpec,
     IsoFlopScalingError,
@@ -1359,9 +1361,12 @@ class OperationalActionRequest:
     envelope: OperationalEnvelope
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
-    isoflop_forecast: ForecastRecord | IsoFlopScalingForecast | None = None
+    isoflop_forecast: IsoFlopScalingForecast | ForecastRecord | None = None
     isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None
     isoflop_target: IsoFlopTargetSpec | None = None
+    isoflop_target_spec: IsoFlopTargetSpec | None = None
+    isoflop_empirical_report: IsoFlopEmpiricalRunReport | None = None
+    max_isoflop_prediction_error_pct: float | None = None
     target_stage: str | None = None
     promotion_gate: CapabilityVsAuthorityGate | None = None
     independent_replication_quorum: IndependentReplicationQuorum | None = None
@@ -2514,6 +2519,7 @@ class OperationalGovernanceController:
         isoflop_forecast: IsoFlopScalingForecast | None = None,
         isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None,
         isoflop_target: IsoFlopTargetSpec | None = None,
+        max_isoflop_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
@@ -2539,6 +2545,16 @@ class OperationalGovernanceController:
             raise OperationalGovernanceError(
                 "isoflop_forecast deve ser instância válida de IsoFlopScalingForecast.",
                 reason="invalid_isoflop_forecast",
+            )
+        if (
+            isinstance(max_isoflop_prediction_error_pct, bool)
+            or not isinstance(max_isoflop_prediction_error_pct, (int, float))
+            or not math.isfinite(float(max_isoflop_prediction_error_pct))
+            or float(max_isoflop_prediction_error_pct) <= 0.0
+        ):
+            raise OperationalGovernanceError(
+                "max_isoflop_prediction_error_pct deve ser finito e estritamente positivo.",
+                reason="invalid_max_isoflop_prediction_error_pct",
             )
         normalized_rungs: tuple[IsoFlopRungSpec, ...] | None = None
         if isoflop_ladder_rungs is not None:
@@ -2579,6 +2595,7 @@ class OperationalGovernanceController:
         self._isoflop_forecast: IsoFlopScalingForecast | None = isoflop_forecast
         self._isoflop_ladder_rungs: tuple[IsoFlopRungSpec, ...] | None = normalized_rungs
         self._isoflop_target: IsoFlopTargetSpec | None = isoflop_target
+        self._max_isoflop_prediction_error_pct: float = float(max_isoflop_prediction_error_pct)
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
@@ -2882,16 +2899,20 @@ class OperationalGovernanceController:
                     invariant="F0-I03",
                 )
 
-        rungs_to_check: Sequence[IsoFlopRungSpec] = (
-            effective_rungs if effective_rungs is not None else ()
+        effective_max_err = (
+            self._max_isoflop_prediction_error_pct
+            if request.max_isoflop_prediction_error_pct is None
+            else request.max_isoflop_prediction_error_pct
         )
         try:
             return evaluate_isoflop_f4_gate(
                 manifest=request.manifest,
                 target=resolved_target,
-                ladder_rungs=rungs_to_check,
+                ladder_rungs=effective_rungs,
                 frozen_forecast=effective_forecast,
                 target_run_started_at=decided_at,
+                empirical_report=request.isoflop_empirical_report,
+                max_prediction_error_pct=effective_max_err,
             )
         except IsoFlopScalingError as exc:
             raise ActionGateRejectedError(
@@ -2965,7 +2986,13 @@ class OperationalGovernanceController:
             else self._isoflop_ladder_rungs
         )
         effective_isoflop_target = (
-            request.isoflop_target if request.isoflop_target is not None else self._isoflop_target
+            request.isoflop_target
+            if request.isoflop_target is not None
+            else (
+                request.isoflop_target_spec
+                if request.isoflop_target_spec is not None
+                else self._isoflop_target
+            )
         )
 
         requires_isoflop_gate = (
@@ -2975,6 +3002,7 @@ class OperationalGovernanceController:
             or effective_isoflop_forecast is not None
             or effective_isoflop_rungs is not None
             or effective_isoflop_target is not None
+            or request.isoflop_empirical_report is not None
         )
         isoflop_gate_decision: IsoFlopGateDecision | None = None
         if requires_isoflop_gate:
@@ -2982,6 +3010,7 @@ class OperationalGovernanceController:
                 isinstance(effective_isoflop_forecast, IsoFlopScalingForecast)
                 or effective_isoflop_rungs is not None
                 or effective_isoflop_target is not None
+                or request.isoflop_empirical_report is not None
             )
             if use_fitter_f4_gate:
                 isoflop_gate_decision = self._evaluate_isoflop_f4_gate_for_request(
@@ -3032,8 +3061,8 @@ class OperationalGovernanceController:
                 )
             else:
                 raise ActionGateRejectedError(
-                    "Lançamento de treino alvo exige escada IsoFLOP e ForecastRecord F4 "
-                    "pré-registrados e congelados antes da execução.",
+                    "Lançamento ou promoção de treino alvo exige IsoFlopScalingForecast "
+                    "(ou escada IsoFLOP + ForecastRecord F4) congelado antes da execução.",
                     reason="missing_preregistered_isoflop_forecast",
                     invariant="F0-I08",
                 )
