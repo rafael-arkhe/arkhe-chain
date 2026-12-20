@@ -1166,12 +1166,170 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("canonical_mcp_servers", str(ctx.exception))
 
+    def test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha(self) -> None:
+        """Garante que os workflows satélites pinam reusable-architecture-guard.yml >= min_guard_workflow_rev."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        min_rev = registry.get("registry", {}).get("min_guard_workflow_rev", "")
+        self.assertRegex(min_rev, r"^[0-9a-f]{40}$")
+
+        # 1. min_guard_workflow_rev deve ser alcançável a partir do HEAD de arkhe-chain.
+        ancestry_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", min_rev, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            ancestry_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} não é ancestral do HEAD de arkhe-chain",
+        )
+
+        # 2. Se os clones irmãos dos 4 satélites estiverem presentes no workspace, validar todos eles.
+        satellites = ("arkhe", "arkhe-os", "arkhe-solana", "quadratic-agi")
+        for sat_name in satellites:
+            sat_root = ROOT.parent / sat_name
+            if not sat_root.is_dir():
+                continue
+            sat_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_root,
+                f"rafael-arkhe/{sat_name}",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertEqual(
+                sat_errors,
+                [],
+                msg=f"Satélite rafael-arkhe/{sat_name} falhou na validação do workflow guardião: {sat_errors}",
+            )
+
+        # 3. Fixture válido com reusable-architecture-guard.yml@<min_rev> e registry_ref explícito passa.
+        with tempfile.TemporaryDirectory() as tmp:
+            sat_dir = Path(tmp)
+            wf_dir = sat_dir / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            wf_file = wf_dir / "architecture-registry-guard.yml"
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-solana\n"
+                f"      registry_ref: {min_rev}\n",
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
+            # 4. Reverter o SHA para b1d7d51d... (abaixo do mínimo canônico) deve falhar fechado.
+            stale_sha = "b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b"
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-solana\n"
+                f"      registry_ref: {stale_sha}\n",
+                encoding="utf-8",
+            )
+            stale_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("abaixo do mínimo canônico" in err for err in stale_errors),
+                msg=stale_errors,
+            )
+
+            # 5. Caminho divergente architecture-registry-guard.yml deve falhar fechado.
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/architecture-registry-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe\n"
+                f"      registry_ref: {min_rev}\n",
+                encoding="utf-8",
+            )
+            div_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("caminho divergente" in err for err in div_errors),
+                msg=div_errors,
+            )
+
+            # 6. Ausência de registry_ref explícito deve falhar fechado.
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-os\n",
+                encoding="utf-8",
+            )
+            missing_ref_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-os",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("inputs.registry_ref explícito" in err for err in missing_ref_errors),
+                msg=missing_ref_errors,
+            )
+
+        # 7. Schema deve rejeitar min_guard_workflow_rev inválido em modo fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "bad-guard-rev.toml"
+            bad_reg.write_text(
+                REGISTRY_PATH.read_text(encoding="utf-8").replace(
+                    f'min_guard_workflow_rev = "{min_rev}"',
+                    'min_guard_workflow_rev = "main"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                check_architecture_registry.load_registry(bad_reg)
+            self.assertIn("min_guard_workflow_rev", str(ctx.exception))
+
 
 def test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
     CheckArchitectureRegistryTests(
         "test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier"
     ).test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier()
+
+
+def test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha"
+    ).test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha()
 
 
 if __name__ == "__main__":

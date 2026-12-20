@@ -73,7 +73,15 @@ ARCH_SECTION_START = "1. **INV-ARKHE-01 a INV-ARKHE-06 (TCB & Epistemic Boundari
 ARCH_SECTION_END_MARKER = "\n---\n\n## 5."
 EXPECTED_INVARIANT_IDS = [f"INV-ARKHE-{idx:02d}" for idx in range(1, 19)]
 CANONICAL_REGISTRY_REPO = "rafael-arkhe/arkhe-chain"
+CANONICAL_REUSABLE_GUARD_WORKFLOW = ".github/workflows/reusable-architecture-guard.yml"
+SATELLITE_GUARD_WORKFLOW_PATH = ".github/workflows/architecture-registry-guard.yml"
 QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
+GUARD_WORKFLOW_USES_RE = re.compile(
+    r"^\s*uses\s*:\s*[\"']?(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/(?P<workflow>[^@\s\"'#]+)@(?P<ref>[^\s\"'#]+)[\"']?"
+)
+GUARD_REGISTRY_REF_RE = re.compile(
+    r"^\s*registry_ref\s*:\s*[\"']?(?P<ref>[^\s\"'#]+)[\"']?"
+)
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
@@ -107,6 +115,15 @@ def load_registry(registry_path: Path) -> dict:
     if not registry_path.is_file():
         raise FileNotFoundError(f"Registro arquitetural ausente: {registry_path}")
     data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+
+    registry_meta = data.get("registry", {})
+    if isinstance(registry_meta, dict) and "min_guard_workflow_rev" in registry_meta:
+        min_guard_rev = registry_meta.get("min_guard_workflow_rev")
+        if not isinstance(min_guard_rev, str) or not GIT_REV_RE.match(min_guard_rev.strip()):
+            raise ValueError(
+                "[registry].min_guard_workflow_rev inválido "
+                f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
+            )
 
     reserved = data.get("reserved_crates")
     if not isinstance(reserved, dict) or not reserved:
@@ -2191,6 +2208,164 @@ def validate_repository(
 
     # 15. Validar existência de caminhos canônicos registrados e alcançabilidade de min_rev na branch main.
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))
+
+    # 16. Validar workflow architecture-registry-guard.yml nos repositórios satélites.
+    canonical_repo_root = (
+        known_repo_roots.get(canonical_source) if isinstance(known_repo_roots, dict) else None
+    )
+    if canonical_repo_root is None and (registry_path.parent / ".git").exists():
+        canonical_repo_root = registry_path.parent
+    errors.extend(
+        validate_satellite_guard_workflow(
+            repo_root,
+            repo_name,
+            registry,
+            canonical_repo_root=canonical_repo_root,
+        )
+    )
+
+    return errors
+
+
+def validate_satellite_guard_workflow(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    canonical_repo_root: Path | None = None,
+    require_exists: bool = False,
+) -> list[str]:
+    """Valida que o workflow `architecture-registry-guard.yml` de um satélite pina o workflow reutilizável canônico."""
+    errors: list[str] = []
+    registry_meta = registry.get("registry", {})
+    canonical_source = (
+        str(registry_meta.get("canonical_source", CANONICAL_REGISTRY_REPO)).strip()
+        or CANONICAL_REGISTRY_REPO
+    )
+    if repo_name == canonical_source:
+        return errors
+
+    raw_min_rev = registry_meta.get("min_guard_workflow_rev") if isinstance(registry_meta, dict) else None
+    if not isinstance(raw_min_rev, str) or not raw_min_rev.strip():
+        if require_exists:
+            return [
+                "Campo obrigatório [registry].min_guard_workflow_rev ausente ou vazio "
+                "em architecture-registry.toml"
+            ]
+        return errors
+
+    min_guard_rev = raw_min_rev.strip()
+    if not GIT_REV_RE.match(min_guard_rev):
+        return [
+            "[registry].min_guard_workflow_rev inválido "
+            f"(esperado SHA Git de 40 hex minúsculos): {min_guard_rev!r}"
+        ]
+
+    wf_path = repo_root / SATELLITE_GUARD_WORKFLOW_PATH
+    if not wf_path.is_file():
+        if require_exists or (repo_root / ".git").exists():
+            return [
+                f"Workflow obrigatório {SATELLITE_GUARD_WORKFLOW_PATH} ausente em {repo_name}; "
+                f"referencie {canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@{min_guard_rev}"
+            ]
+        return errors
+
+    text = wf_path.read_text(encoding="utf-8", errors="replace")
+    expected_wf_name = Path(CANONICAL_REUSABLE_GUARD_WORKFLOW).name
+    canonical_uses_refs: list[str] = []
+    divergent_uses: list[tuple[str, str]] = []
+    registry_refs: list[str] = []
+
+    for line in text.splitlines():
+        uses_match = GUARD_WORKFLOW_USES_RE.match(line)
+        if uses_match and uses_match.group("repo") == canonical_source:
+            wf_name = uses_match.group("workflow").strip()
+            ref_val = uses_match.group("ref").strip()
+            if wf_name != expected_wf_name:
+                divergent_uses.append((wf_name, ref_val))
+            else:
+                canonical_uses_refs.append(ref_val)
+            continue
+
+        ref_match = GUARD_REGISTRY_REF_RE.match(line)
+        if ref_match:
+            registry_refs.append(ref_match.group("ref").strip())
+
+    for wf_name, ref_val in divergent_uses:
+        errors.append(
+            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} referencia caminho divergente "
+            f"{canonical_source}/.github/workflows/{wf_name}@{ref_val}; "
+            f"esperado {canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@<SHA> (>= {min_guard_rev})"
+        )
+
+    if not canonical_uses_refs:
+        if not divergent_uses:
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} não referencia "
+                f"{canonical_source}/{CANONICAL_REUSABLE_GUARD_WORKFLOW}@<SHA> (>= {min_guard_rev})"
+            )
+        return errors
+
+    def _is_rev_at_least_min(pinned_sha: str) -> bool:
+        if pinned_sha == min_guard_rev:
+            return True
+        if canonical_repo_root is not None and (canonical_repo_root / ".git").exists():
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(canonical_repo_root),
+                    "merge-base",
+                    "--is-ancestor",
+                    min_guard_rev,
+                    pinned_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.returncode == 0
+        return False
+
+    valid_uses_shas: list[str] = []
+    for ref_val in canonical_uses_refs:
+        if not GIT_REV_RE.match(ref_val):
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} fixa referência inválida "
+                f"{ref_val!r} em {CANONICAL_REUSABLE_GUARD_WORKFLOW} "
+                f"(esperado SHA Git de 40 hex minúsculos >= {min_guard_rev})"
+            )
+            continue
+        valid_uses_shas.append(ref_val)
+        if not _is_rev_at_least_min(ref_val):
+            errors.append(
+                f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} pina SHA {ref_val} "
+                f"abaixo do mínimo canônico [registry].min_guard_workflow_rev={min_guard_rev}"
+            )
+
+    if not registry_refs:
+        errors.append(
+            f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} deve declarar "
+            f"inputs.registry_ref explícito com SHA >= {min_guard_rev}"
+        )
+    else:
+        for reg_ref in registry_refs:
+            if not GIT_REV_RE.match(reg_ref):
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref inválido {reg_ref!r} (esperado SHA Git de 40 hex minúsculos)"
+                )
+                continue
+            if valid_uses_shas and reg_ref not in valid_uses_shas:
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref={reg_ref} divergente do SHA pinado em uses ({valid_uses_shas[0]})"
+                )
+            elif not _is_rev_at_least_min(reg_ref):
+                errors.append(
+                    f"Workflow {SATELLITE_GUARD_WORKFLOW_PATH} em {repo_name} declara "
+                    f"registry_ref={reg_ref} abaixo do mínimo canônico "
+                    f"[registry].min_guard_workflow_rev={min_guard_rev}"
+                )
 
     return errors
 

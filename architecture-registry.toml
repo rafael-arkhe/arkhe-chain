@@ -7,6 +7,7 @@
 schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
+min_guard_workflow_rev = "7626a4b6b106ddcd0fe33baebe37dc982e255d30"
 
 [constitutional_manifest]
 version = "1.0.0"

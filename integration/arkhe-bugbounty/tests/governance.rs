@@ -393,21 +393,39 @@ fn source() -> arkhe_bugbounty::ReportDetails {
     }
 }
 struct TestAnalyzer(Option<ClassificationBinding>);
-#[async_trait]
-impl arkhe_bugbounty::LlmAnalyzer for TestAnalyzer {
+impl arkhe_bugbounty::ModelProvider for TestAnalyzer {
+    fn model_family(&self) -> &str {
+        "governance-test"
+    }
+    fn weight_pin(&self) -> arkhe_bugbounty::WeightPin {
+        arkhe_bugbounty::WeightPin::LocalDigest(Digest32([4; 32]))
+    }
     fn classification_evidence(&self) -> Option<ClassificationBinding> {
         self.0
     }
-    async fn analyze(
-        &self,
-        report: &arkhe_bugbounty::ReportDetails,
-        p: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
-        let mut w = worker(self.0.map(|b| b.policy_digest).unwrap_or(Digest32::ZERO));
-        w.classification = self.0;
-        w.input_digest = report.digest();
-        w.output_digest = p.digest_for(self.0);
-        Ok(w)
+    fn propose<'a>(
+        &'a self,
+        request: &'a arkhe_bugbounty::ModelRequest,
+    ) -> arkhe_bugbounty::ModelFuture<
+        'a,
+        Result<arkhe_bugbounty::ModelProposal, arkhe_bugbounty::ModelProviderError>,
+    > {
+        let result = arkhe_bugbounty::parse_triage_model_request(request).map(|payload| {
+            let mut w = worker(self.0.map(|b| b.policy_digest).unwrap_or(Digest32::ZERO));
+            w.classification = self.0;
+            w.input_digest = payload.report.digest();
+            w.output_digest = payload.params.digest_for(self.0);
+            arkhe_bugbounty::triage_proposal_from_record(
+                self.model_family(),
+                "1",
+                self.weight_pin(),
+                payload.params,
+                self.0,
+                true,
+                w,
+            )
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 struct TestClient(std::sync::Arc<std::sync::atomic::AtomicUsize>);
