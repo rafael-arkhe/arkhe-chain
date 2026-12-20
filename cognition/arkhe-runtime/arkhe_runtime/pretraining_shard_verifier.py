@@ -725,6 +725,12 @@ def verify_shards_on_disk(
     fail_closed: bool = True,
 ) -> ShardVerificationReport:
     """Verifica offline os shards em disco (SHA-256 + contaminação por item/suíte + pinagem)."""
+    if not isinstance(eval_suite_paths, Mapping) or not eval_suite_paths:
+        raise ExperimentContractError(
+            "eval_suite_paths deve mapear ao menos uma suíte de avaliação em disco.",
+            reason="empty_eval_suite_paths",
+            invariant="F0-I03",
+        )
     return _verify_shards_canonical(
         contract,
         shard_paths,
