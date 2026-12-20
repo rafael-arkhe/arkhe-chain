@@ -1743,6 +1743,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
+ "arkhe-safety-protocol",
  "serde",
  "serde_json",
 ]
