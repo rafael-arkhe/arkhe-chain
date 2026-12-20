@@ -673,6 +673,92 @@ jobs:
             {".ext-tools", ".quoted-tools", ".single-quoted"},
         )
 
+    def test_audit_all_workflows_accepts_manifest_under_declared_checkout_and_rejects_others(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "dynamic-checkout.yml").write_text(
+                """
+name: dynamic-checkout
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout external tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/arkhe
+          path: .ext-tools
+      - name: Build external tool and missing tool
+        run: |
+          cargo build --locked --manifest-path .ext-tools/Cargo.toml
+          cargo build --locked --manifest-path .ext-tools/crates/helper/Cargo.toml
+          cargo build --locked --manifest-path .missing-tools/Cargo.toml
+          cargo build --locked --manifest-path .ext-tools/../missing/Cargo.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.audit_all_workflows(root)
+            self.assertEqual(len(errors), 2, f"Expected 2 errors, got: {errors}")
+            joined = "\n".join(errors)
+            self.assertNotIn("'.ext-tools/Cargo.toml'", joined)
+            self.assertNotIn("'.ext-tools/crates/helper/Cargo.toml'", joined)
+            self.assertIn("'.missing-tools/Cargo.toml'", joined)
+            self.assertIn("'.ext-tools/../missing/Cargo.toml'", joined)
+
+    def test_audit_all_workflows_does_not_exempt_paths_filters_or_check_match_via_checkout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "checkout-scope.yml").write_text(
+                """
+name: checkout-scope
+on:
+  pull_request:
+    paths:
+      - ".ext-tools/**"
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: .ext-tools
+      - run: |
+          echo "hit=$(check_match '^(.ext-tools/)')"
+          cargo build --manifest-path .ext-tools/Cargo.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.audit_all_workflows(root)
+            self.assertEqual(len(errors), 2, f"Expected 2 errors, got: {errors}")
+            joined = "\n".join(errors)
+            self.assertIn("'.ext-tools/**'", joined)
+            self.assertIn("'.ext-tools'", joined)
+            self.assertNotIn("--manifest-path", joined)
+
+    def test_audit_all_workflows_fails_when_checkout_step_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "no-checkout.yml").write_text(
+                """
+name: no-checkout
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo build --locked --manifest-path .adversarial-harness-tools/Cargo.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.audit_all_workflows(root)
+            self.assertEqual(len(errors), 1, f"Expected 1 error, got: {errors}")
+            self.assertIn("'.adversarial-harness-tools/Cargo.toml'", errors[0])
+
 
 class WorkflowManifestPathGuardTests(unittest.TestCase):
     def test_repository_workflows_have_valid_manifest_and_filter_paths(self):

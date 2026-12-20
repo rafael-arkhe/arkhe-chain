@@ -424,6 +424,7 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
             errors.append(f"{rel}: failed to read workflow file: {exc}")
             continue
 
+        checkout_paths = _extract_checkout_paths(lines)
         in_paths_block = False
         paths_indent = -1
 
@@ -461,7 +462,13 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
                 manifest_arg = next(g for g in m.groups() if g is not None)
                 if "$" in manifest_arg:
                     continue
-                if not (repo_root / manifest_arg).is_file():
+                norm_manifest = manifest_arg.removeprefix("./")
+                in_checkout = ".." not in Path(norm_manifest).parts and any(
+                    norm_manifest == f"{checkout_dir}/Cargo.toml"
+                    or norm_manifest.startswith(f"{checkout_dir}/")
+                    for checkout_dir in checkout_paths
+                )
+                if not (repo_root / manifest_arg).is_file() and not in_checkout:
                     errors.append(
                         f"{rel}:{lineno}: --manifest-path references missing manifest "
                         f"{manifest_arg!r}"
