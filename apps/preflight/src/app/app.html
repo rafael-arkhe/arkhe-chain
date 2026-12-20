@@ -1,4 +1,4 @@
-<div class="min-h-screen lg:h-screen bg-[#0d1322] text-[#dde2f8] flex flex-col selection:bg-cyan-400/20 selection:text-cyan-300 ambient-grid lg:overflow-hidden">
+<div class="min-h-screen lg:h-screen bg-[#0d1322] text-[#dde2f8] flex flex-col selection:bg-cyan-400/20 selection:text-cyan-300 lg:overflow-hidden">
   <a href="#preflight-main" class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-cyan-400 focus:text-slate-950 focus:font-semibold focus:shadow-lg">
     {{ i18n.t('a11y.skipToMain') }}
   </a>
@@ -7,15 +7,15 @@
   <app-toast-host />
 
   <!-- Header -->
-  <header class="border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md sticky top-0 z-40 shrink-0">
+  <header class="border-b border-slate-700 bg-[#0b1120] sticky top-0 z-40 shrink-0">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/20 via-slate-800 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-inner">
+        <div class="w-10 h-10 rounded-xl bg-slate-900 border border-cyan-500/60 flex items-center justify-center text-cyan-300">
           <mat-icon class="text-2xl" aria-hidden="true" svgIcon="verified_user"></mat-icon>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <h1 class="font-bold tracking-tight text-white text-base">{{ i18n.t('header.title') }}</h1>
-          <span data-testid="header-version-badge" class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">v{{ appVersion() }} · {{ releaseDate() }}</span>
+          <span data-testid="header-version-badge" class="craft-tabular text-xs font-mono text-cyan-300 bg-slate-900 border border-cyan-700 px-2 py-0.5 rounded">v{{ appVersion() }} · {{ releaseDate() }}</span>
           <span
             data-testid="header-epistemic-tau-badge"
             role="status"
@@ -38,7 +38,7 @@
           <span>{{ online() ? 'Solana Online' : 'Offline' }}</span>
         </button>
 
-        <button type="button" (click)="executeVerification()" class="preflight-target-min px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold transition-all shadow-md hover:shadow-cyan-500/20 flex items-center gap-1.5 cursor-pointer">
+        <button type="button" (click)="executeVerification()" class="preflight-target-min px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer">
           <mat-icon class="text-sm" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
           <span>Verificar</span>
         </button>
@@ -56,7 +56,7 @@
     <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
       <!-- Dismissible Verification Error Alert Banner -->
       @if (verificationError(); as err) {
-        <div role="alert" data-testid="top-error-banner" class="mb-6 rounded-xl bg-rose-950/70 border border-rose-500/50 backdrop-blur-md p-4 flex flex-wrap items-center justify-between gap-4">
+        <div role="alert" data-testid="top-error-banner" class="mb-6 rounded-xl bg-rose-950 border border-rose-500 p-4 flex flex-wrap items-center justify-between gap-4">
           <div class="flex items-start gap-3 min-w-0 flex-1">
             <div class="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-300 shrink-0 mt-0.5">
               <mat-icon class="text-xl" svgIcon="error"></mat-icon>
@@ -91,7 +91,7 @@
             <span class="preflight-tab-label" data-testid="nav-tab-verification">
               <mat-icon class="text-base" aria-hidden="true" svgIcon="verified_user"></mat-icon>
               <span>Verificação</span>
-              <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300" data-testid="verification-tab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
+              <span class="craft-tabular text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-200" data-testid="verification-tab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
             </span>
           </ng-template>
           <ng-template matTabContent>
@@ -102,7 +102,7 @@
                 </button>
                 <button type="button" data-testid="subtab-matrix" [arkheCurrentPage]="activeTab() === 'matrix'" (click)="setTab('matrix')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="checklist"></mat-icon><span>Matriz I1–I15b</span>
-                  <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300" data-testid="matrix-subtab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
+                  <span class="craft-tabular text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-200" data-testid="matrix-subtab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
                 </button>
                 <button type="button" [arkheCurrentPage]="activeTab() === 'audio'" (click)="setTab('audio')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="graphic_eq"></mat-icon><span>Laboratório de Áudio</span>

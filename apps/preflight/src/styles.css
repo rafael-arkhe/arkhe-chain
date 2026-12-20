@@ -6,6 +6,26 @@
   :root {
     --font-sans: var(--arkhe-font-sans);
     --font-mono: var(--arkhe-font-mono);
+    --craft-duration-instant: 0ms;
+    --craft-duration-fast: 120ms;
+    --craft-duration-base: 180ms;
+    --craft-duration-deliberate: 240ms;
+    --craft-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --craft-ease-decelerate: cubic-bezier(0, 0, 0.2, 1);
+    --craft-ease-tactile: cubic-bezier(0.22, 1, 0.36, 1);
+    --craft-chart-surface: #0b1220;
+    --craft-chart-border: #5b7390;
+    --craft-chart-gridline: #5c738f;
+    --craft-chart-axis: #94a3b8;
+    --craft-chart-primary: #38bdf8;
+    --craft-chart-secondary: #c084fc;
+    --craft-chart-success: #34d399;
+    --craft-chart-warning: #fbbf24;
+    --craft-chart-danger: #f87171;
+    --craft-skeleton-base: #162235;
+    --craft-skeleton-highlight: #243652;
+    --craft-skeleton-border: #5b7390;
+    --craft-skeleton-duration: 1400ms;
   }
 
   body {
@@ -53,26 +73,75 @@ mat-icon.mat-icon svg {
   font-family: var(--font-mono);
 }
 
-.terminal-glow {
-  box-shadow: 0 0 25px -5px rgba(6, 182, 212, 0.15);
+.craft-tabular {
+  font-variant-numeric: tabular-nums;
 }
 
-.glass-panel {
-  background: rgba(15, 23, 42, 0.75);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.craft-surface {
+  background-color: #0f172a;
+  border: 1px solid var(--craft-chart-border);
+  transition: border-color var(--craft-duration-base) var(--craft-ease-standard);
 }
 
-.glass-panel-elevated {
-  background: rgba(30, 41, 59, 0.7);
-  backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+.craft-surface-elevated {
+  background-color: #131e33;
+  border: 1px solid var(--craft-chart-border);
 }
 
-.ambient-grid {
-  background-image:
-    radial-gradient(circle at 15% 15%, rgba(76, 215, 246, 0.06) 0%, transparent 40%),
-    radial-gradient(circle at 85% 80%, rgba(78, 222, 163, 0.04) 0%, transparent 45%);
+.craft-loading-panel {
+  background-color: #0b1220;
+  border: 1px solid var(--craft-skeleton-border);
+}
+
+.craft-skeleton {
+  display: block;
+  min-height: 12px;
+  border-radius: 4px;
+  border: 1px solid var(--craft-skeleton-border);
+  background: linear-gradient(
+    90deg,
+    var(--craft-skeleton-base) 25%,
+    var(--craft-skeleton-highlight) 50%,
+    var(--craft-skeleton-base) 75%
+  );
+  background-size: 200% 100%;
+  animation: preflightSkeletonSweep var(--craft-skeleton-duration) var(--craft-ease-standard) infinite;
+}
+
+.craft-status-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--craft-duration-fast) var(--craft-ease-tactile),
+    background-color var(--craft-duration-fast) var(--craft-ease-tactile);
+}
+
+@keyframes preflightSkeletonSweep {
+  from {
+    opacity: 0.65;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Angular Material tabs theme overrides for Preflight (dark navy + cyan) */
