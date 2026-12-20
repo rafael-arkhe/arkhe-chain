@@ -261,7 +261,12 @@ impl ThirdPartyAttestationHeader {
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "command",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    from = "AttestationIpcCommandWire"
+)]
 pub enum AttestationIpcCommand {
     Health,
     GetPublicKey,
@@ -275,6 +280,42 @@ pub enum AttestationIpcCommand {
     },
 }
 
+/// Representação interna de desserialização estrita para `AttestationIpcCommand`.
+///
+/// No `serde`, variantes unitárias de enums com tag interna (`#[serde(tag = "...")]`)
+/// ignoram `deny_unknown_fields`; modelá-las como variantes struct vazias garante que
+/// campos extras sejam rejeitados em `health`, `get_public_key` e `attest`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum AttestationIpcCommandWire {
+    Health {},
+    GetPublicKey {},
+    Attest {
+        request: Box<AttestationRequest>,
+        #[serde(default)]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
+        policy_version_digest: Digest32,
+    },
+}
+
+impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
+    fn from(wire: AttestationIpcCommandWire) -> Self {
+        match wire {
+            AttestationIpcCommandWire::Health {} => Self::Health,
+            AttestationIpcCommandWire::GetPublicKey {} => Self::GetPublicKey,
+            AttestationIpcCommandWire::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            } => Self::Attest {
+                request,
+                third_party_header,
+                policy_version_digest,
+            },
+        }
+    }
+}
+
 /// Código estruturado de erro fail-closed retornado pela fronteira IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,6 +326,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    CoiViolation,
     ConflictOfInterestRejected,
     AttestationRejected,
     SerializationError,
@@ -847,6 +889,7 @@ async fn handle_connection(
     policy_provider: Arc<dyn ActivePolicyVersionProvider>,
     health_registry: Arc<HealthRegistry>,
 ) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -854,10 +897,13 @@ async fn handle_connection(
     if bytes == 0 {
         return Ok(());
     }
-    let response = if line.len() > MAX_IPC_LINE_BYTES {
-        AttestationIpcResponse::fail_closed(
-            AttestationIpcErrorCode::PayloadTooLarge,
-            "FAIL_CLOSED: payload IPC excede limite máximo",
+    let (rpc_method, response) = if line.len() > MAX_IPC_LINE_BYTES {
+        (
+            "payload_too_large",
+            AttestationIpcResponse::fail_closed(
+                AttestationIpcErrorCode::PayloadTooLarge,
+                "FAIL_CLOSED: payload IPC excede limite máximo",
+            ),
         )
     } else {
         match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
@@ -865,115 +911,147 @@ async fn handle_connection(
                 let report = health_registry.readiness().await;
                 let health = HealthIpcResponse::from_report(report);
                 let ok = health.ready;
+                (
+                    "health",
+                    AttestationIpcResponse {
+                        ok,
+                        verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
+                        policy_version_digest: None,
+                        attestation: None,
+                        persistence_proof: None,
+                        health: Some(health),
+                        error_code: if ok {
+                            None
+                        } else {
+                            Some(AttestationIpcErrorCode::ServiceUnavailable)
+                        },
+                        error: if ok {
+                            None
+                        } else {
+                            Some("service_unavailable".into())
+                        },
+                    },
+                )
+            }
+            Ok(AttestationIpcCommand::GetPublicKey) => (
+                "get_public_key",
                 AttestationIpcResponse {
-                    ok,
+                    ok: true,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     policy_version_digest: None,
                     attestation: None,
                     persistence_proof: None,
-                    health: Some(health),
-                    error_code: if ok {
-                        None
-                    } else {
-                        Some(AttestationIpcErrorCode::ServiceUnavailable)
-                    },
-                    error: if ok {
-                        None
-                    } else {
-                        Some("service_unavailable".into())
-                    },
-                }
-            }
-            Ok(AttestationIpcCommand::GetPublicKey) => AttestationIpcResponse {
-                ok: true,
-                verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                policy_version_digest: None,
-                attestation: None,
-                persistence_proof: None,
-                health: None,
-                error_code: None,
-                error: None,
-            },
+                    health: None,
+                    error_code: None,
+                    error: None,
+                },
+            ),
             Ok(AttestationIpcCommand::Attest {
                 request,
                 third_party_header,
                 policy_version_digest,
-            }) => match validate_policy_version_digest(
-                policy_provider.as_ref(),
-                &request,
-                policy_version_digest,
-            ) {
-                Err(reason) => AttestationIpcResponse::fail_closed(
-                    AttestationIpcErrorCode::PolicyVersionMismatch,
-                    reason,
-                ),
-                Ok(active_digest) => {
-                    let operation_id = request.intent.operation_id();
-                    let header_validation = match third_party_header.as_ref() {
-                        Some(header) => header.validate_for_operation(operation_id),
-                        None => Err(
-                            "FAIL_CLOSED: cabeçalho ThirdPartyAttestationHeader obrigatório ausente na fronteira IPC"
-                                .into(),
-                        ),
-                    };
-                    if let Err(err) = header_validation {
-                        AttestationIpcResponse::fail_closed(
-                            AttestationIpcErrorCode::ConflictOfInterestRejected,
-                            err,
-                        )
-                    } else {
-                        match service.attest(&request) {
-                            Ok(attestation) if attestation.payload.policy_digest != active_digest => {
-                                AttestationIpcResponse::fail_closed(
-                                    AttestationIpcErrorCode::PolicyVersionMismatch,
-                                    format!(
-                                        "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
-                                        active_digest.to_hex(),
-                                        attestation.payload.policy_digest.to_hex()
+            }) => (
+                "attest",
+                match validate_policy_version_digest(
+                    policy_provider.as_ref(),
+                    &request,
+                    policy_version_digest,
+                ) {
+                    Err(reason) => AttestationIpcResponse::fail_closed(
+                        AttestationIpcErrorCode::PolicyVersionMismatch,
+                        reason,
+                    ),
+                    Ok(active_digest) => {
+                        let operation_id = request.intent.operation_id();
+                        let header_validation = match third_party_header.as_ref() {
+                            Some(header) => header.validate_for_operation(operation_id),
+                            None => Err(
+                                "FAIL_CLOSED: cabeçalho ThirdPartyAttestationHeader obrigatório ausente na fronteira IPC"
+                                    .into(),
+                            ),
+                        };
+                        if let Err(err) = header_validation {
+                            AttestationIpcResponse::fail_closed(
+                                AttestationIpcErrorCode::ConflictOfInterestRejected,
+                                err,
+                            )
+                        } else {
+                            match service.attest(&request) {
+                                Ok(attestation)
+                                    if attestation.payload.policy_digest != active_digest =>
+                                {
+                                    AttestationIpcResponse::fail_closed(
+                                        AttestationIpcErrorCode::PolicyVersionMismatch,
+                                        format!(
+                                            "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
+                                            active_digest.to_hex(),
+                                            attestation.payload.policy_digest.to_hex()
+                                        ),
+                                    )
+                                }
+                                Ok(attestation) => match persistence
+                                    .persist_durable_attestation(&attestation, active_digest)
+                                {
+                                    Ok(proof) => AttestationIpcResponse {
+                                        ok: true,
+                                        verifying_key_hex: Some(hex::encode(
+                                            service.verifying_key().to_bytes(),
+                                        )),
+                                        policy_version_digest: Some(active_digest),
+                                        attestation: Some(attestation),
+                                        persistence_proof: Some(proof),
+                                        health: None,
+                                        error_code: None,
+                                        error: None,
+                                    },
+                                    Err(err) => AttestationIpcResponse::fail_closed(
+                                        err.error_code(),
+                                        err.to_string(),
                                     ),
-                                )
-                            }
-                            Ok(attestation) => match persistence
-                                .persist_durable_attestation(&attestation, active_digest)
-                            {
-                                Ok(proof) => AttestationIpcResponse {
-                                    ok: true,
-                                    verifying_key_hex: Some(hex::encode(
-                                        service.verifying_key().to_bytes(),
-                                    )),
-                                    policy_version_digest: Some(active_digest),
-                                    attestation: Some(attestation),
-                                    persistence_proof: Some(proof),
-                                    health: None,
-                                    error_code: None,
-                                    error: None,
                                 },
-                                Err(err) => AttestationIpcResponse::fail_closed(
-                                    err.error_code(),
+                                Err(
+                                    err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
+                                    | VerifierError::Ledger(LedgerError::LockPoisoned)),
+                                ) => AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::LedgerPersistenceIo,
                                     err.to_string(),
                                 ),
-                            },
-                            Err(
-                                err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
-                                | VerifierError::Ledger(LedgerError::LockPoisoned)),
-                            ) => AttestationIpcResponse::fail_closed(
-                                AttestationIpcErrorCode::LedgerPersistenceIo,
-                                err.to_string(),
-                            ),
-                            Err(err) => AttestationIpcResponse::fail_closed(
-                                AttestationIpcErrorCode::AttestationRejected,
-                                err.to_string(),
-                            ),
+                                Err(
+                                    err @ (VerifierError::InvalidReplicationKey { .. }
+                                    | VerifierError::SameAuthorAndReplicatorKey { .. }
+                                    | VerifierError::CoiViolation(_)),
+                                ) => AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::CoiViolation,
+                                    err.to_string(),
+                                ),
+                                Err(err) => AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::AttestationRejected,
+                                    err.to_string(),
+                                ),
+                            }
                         }
                     }
-                }
-            },
-            Err(err) => AttestationIpcResponse::fail_closed(
-                AttestationIpcErrorCode::InvalidCommand,
-                format!("FAIL_CLOSED: comando IPC inválido: {err}"),
+                },
+            ),
+            Err(err) => (
+                "invalid_command",
+                AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::InvalidCommand,
+                    format!("FAIL_CLOSED: comando IPC inválido: {err}"),
+                ),
             ),
         }
     };
+
+    let elapsed = start.elapsed();
+    let status = arkhe_telemetry::rpc_status(response.ok);
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
+    arkhe_observability::record_rpc_request(
+        "arkhe-attestation-daemon",
+        rpc_method,
+        status,
+        elapsed,
+    );
 
     let mut out = serde_json::to_vec(&response).unwrap_or_else(|_| {
         b"{\"ok\":false,\"error_code\":\"serialization_error\",\"error\":\"FAIL_CLOSED: erro de serializacao\"}"

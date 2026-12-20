@@ -1797,6 +1797,35 @@ impl FederationCoordinator {
         quarantine_order_from_snapshot(&entry.order).ok()
     }
 
+    /// Constrói um [`crate::fleet_quarantine::QuarantineController`] acoplado ao
+    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10.
+    #[must_use]
+    pub fn quarantine_controller(&self) -> crate::fleet_quarantine::QuarantineController {
+        crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&self.quarantine_ledger),
+            self.config.runtime_signing_key.clone(),
+            self.config.instance_id.clone(),
+            self.config.region_id.clone(),
+        )
+    }
+
+    /// Gancho consumidor de revogação proveniente do Seam S7 (`authorityRevoked` /
+    /// `OodHoldState` / `EMERGENCY_HALT`) acoplado ao ledger durável L10 sem duplicar
+    /// o publicador off-chain L9 → Seam S7.
+    pub fn apply_seam_s7_revocation(
+        &self,
+        signal: crate::fleet_quarantine::SeamS7RevocationSignal,
+        credentials: crate::fleet_quarantine::CredentialIsolationManifest,
+        forensic_state_digest_hex: String,
+    ) -> Result<
+        crate::fleet_quarantine::FleetQuarantineReceipt,
+        crate::fleet_quarantine::FleetQuarantineError,
+    > {
+        use crate::fleet_quarantine::IFleetQuarantine;
+        let controller = self.quarantine_controller();
+        controller.consume_seam_s7_revocation(signal, credentials, forensic_state_digest_hex)
+    }
+
     /// Reconcilia uma entrada de quarentena L10 pendente (`Prepare`, `Execute` ou
     /// `ReconciliationRequired`) reenviando a ordem assinada aos `pending_peer_hub_ids`
     /// e avançando para `EffectLedgerState::Commit` somente quando todos confirmarem.

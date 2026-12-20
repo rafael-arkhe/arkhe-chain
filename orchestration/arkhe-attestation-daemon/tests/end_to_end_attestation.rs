@@ -13,11 +13,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arkhe_attestation_daemon::{
-    send_ipc_command, AttestationIpcCommand, AttestationRequest, AuthorIdentity,
-    OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
+    send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationRequest,
+    AuthorIdentity, OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -32,7 +33,9 @@ use arkhe_kernel::{
     attestation::AttestedRsiStepDelta,
     capability_for_intent,
     kill_switch_model::EStopState,
-    AuthorizationDecision, ContainmentGate, SignedConstitutionalAttestation,
+    to_protocol_estop_state, AuthorizationDecision, CanonicalSafetyReceipt, CapabilityChecker,
+    ContainmentGate, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedConstitutionalAttestation, SignedSafetyReceipt,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -197,7 +200,159 @@ fn build_fixture(
     (intent, worker, pol, envelope, MapEvidence(map))
 }
 
-fn gate_with_vk(
+struct ReceiptChainState {
+    seq: u64,
+    prev_hash_hex: String,
+}
+
+/// Cliente nominal local para testes E2E do plano de segurança, espelhando
+/// `NominalTestSafetyClient` de `arkhe-kernel` sem relaxar a semântica fail-closed
+/// de `ContainmentGate`.
+struct NominalTestSafetyClient {
+    key: SigningKey,
+    chain: Mutex<ReceiptChainState>,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x73u8; 32]),
+            chain: Mutex::new(ReceiptChainState {
+                seq: 0,
+                prev_hash_hex: "0".repeat(64),
+            }),
+        }
+    }
+
+    fn sign(&self, phase: &str, subject: &str, applied_torque_nm: f64) -> SignedSafetyReceipt {
+        let mut state = self
+            .chain
+            .lock()
+            .expect("lock do estado de encadeamento de recibos não deve estar envenenado");
+        state.seq += 1;
+        let seq = state.seq;
+        let prev_hash_hex = state.prev_hash_hex.clone();
+        let receipt = CanonicalSafetyReceipt::seal(
+            &self.key,
+            seq,
+            prev_hash_hex,
+            phase,
+            1_000_000 + seq,
+            subject,
+            seq,
+            applied_torque_nm,
+            true,
+            true,
+            to_protocol_estop_state(EStopState::Nominal),
+            "NOMINAL",
+            false,
+        );
+        state.prev_hash_hex = receipt.receipt_digest_hex.clone();
+        receipt
+    }
+}
+
+#[async_trait]
+impl CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id, cmd.torque_nm);
+        Ok(PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(Into::into)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action, 0.0))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign("post_execution", outcome, 0.0))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action, 0.0))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign("post_execution", outcome, 0.0))
+    }
+}
+
+fn gate_with_vk_unconfigured_safety(
     intent: &WorkIntent,
     pol: &PolicyBinding,
     vk: VerifyingKey,
@@ -211,6 +366,15 @@ fn gate_with_vk(
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(vk)
+}
+
+fn gate_with_vk(
+    intent: &WorkIntent,
+    pol: &PolicyBinding,
+    vk: VerifyingKey,
+) -> ContainmentGate<AllowPolicy> {
+    gate_with_vk_unconfigured_safety(intent, pol, vk)
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new()))
 }
 
 async fn request_attestation(
@@ -302,6 +466,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel.clone(),
             worker: worker_rel.clone(),
             policy: pol_rel.clone(),
@@ -329,6 +494,31 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
     )
     .await
     .expect("daemon deve emitir atestação válida para ReleaseSoftware");
+
+    // 2a. ContainmentGate sem SafetyPlaneClient configurado deve continuar rejeitando fail-closed
+    // mesmo diante de uma atestação Ed25519 válida emitida pelo daemon.
+    let gate_without_safety_client = gate_with_vk_unconfigured_safety(&intent_rel, &pol_rel, vk);
+    match gate_without_safety_client
+        .authorize_admitted_with_attestation(
+            &intent_rel,
+            &worker_rel,
+            &pol_rel,
+            &ev_rel,
+            &att_rel,
+            1_020,
+        )
+        .await
+    {
+        AuthorizationDecision::Reject { reason } => {
+            assert!(
+                reason.contains("safety plane unreachable (fail-closed)"),
+                "ContainmentGate sem SafetyPlaneClient deve rejeitar fail-closed, obtido: {reason}"
+            );
+        }
+        AuthorizationDecision::Allow { .. } => {
+            panic!("ContainmentGate sem SafetyPlaneClient jamais deve autorizar intenção");
+        }
+    }
 
     let receipt_rel = gate_rel
         .authorize_admitted_with_attestation_and_receipt(
@@ -384,6 +574,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_agent.clone(),
             worker: worker_agent.clone(),
             policy: pol_agent.clone(),
@@ -488,6 +679,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rsi,
             worker: worker_rsi,
             policy: pol_rsi,
@@ -528,6 +720,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_down,
             worker: worker_down,
             policy: pol_down,
@@ -565,6 +758,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_rel,
             worker: worker_rel,
             policy: pol_rel,
@@ -596,6 +790,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
         &socket,
         AttestationRequest {
             scope: "default".into(),
+            identity: AttestationIdentity::Internal,
             intent: intent_next,
             worker: worker_next,
             policy: pol_next,

@@ -1,7 +1,18 @@
 use crate::bundle::{
     OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle, VerificationReport,
 };
+use arkhe_afir::{AfirReceipt, AfirVerifier};
+use arkhe_crypto::MlDsa65PublicKey;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
+
+/// Relatório JSON retornado pela verificação criptográfica offline de recibo AFiR em WASM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfirVerificationReport {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// WASM export interface for lightweight web/embedded verification
 #[wasm_bindgen]
@@ -13,6 +24,39 @@ pub fn verify_bundle_json(bundle_json: &str, trust_root_json: &str) -> Result<St
     let report: VerificationReport = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
     serde_json::to_string(&report)
         .map_err(|e| format!("Failed to serialize VerificationReport JSON: {}", e))
+}
+
+/// Verifica um recibo AFiR via ML-DSA-65 contra chaves confiáveis externas em modo fail-closed.
+#[wasm_bindgen]
+pub fn verify_afir_receipt_json(
+    receipt_json: &str,
+    trusted_keys_json: &str,
+) -> Result<String, String> {
+    let receipt: AfirReceipt = serde_json::from_str(receipt_json)
+        .map_err(|e| format!("Falha ao desserializar AfirReceipt JSON: {}", e))?;
+    let trusted_keys: Vec<MlDsa65PublicKey> = serde_json::from_str(trusted_keys_json)
+        .map_err(|e| format!("Falha ao desserializar chaves confiáveis AFiR JSON: {}", e))?;
+
+    let report = if trusted_keys.is_empty() {
+        AfirVerificationReport {
+            valid: false,
+            error: Some("Lista de chaves confiáveis AFiR vazia; verificação fail-closed".into()),
+        }
+    } else {
+        match AfirVerifier::verify_offline(&receipt, &trusted_keys) {
+            Ok(()) => AfirVerificationReport {
+                valid: true,
+                error: None,
+            },
+            Err(err) => AfirVerificationReport {
+                valid: false,
+                error: Some(err.to_string()),
+            },
+        }
+    };
+
+    serde_json::to_string(&report)
+        .map_err(|e| format!("Falha ao serializar AfirVerificationReport JSON: {}", e))
 }
 
 #[cfg(test)]
@@ -185,5 +229,61 @@ mod tests {
             serde_json::from_str(&verify_bundle_json(&tee_json, &trust_json).unwrap()).unwrap();
         assert!(!tee_report.overall_valid);
         assert!(!tee_report.tee_attestation_valid);
+    }
+
+    #[test]
+    fn test_wasm_verify_afir_receipt_json_rejects_untrusted_keys_and_forged_signature() {
+        let keypair = MlDsa65KeyPair::generate();
+        let trusted_keys = vec![keypair.public.clone()];
+        let signer = AfirSigner::new(keypair);
+
+        let receipt = signer
+            .issue_receipt(
+                "sess-wasm-afir",
+                1,
+                1770000000,
+                [0x7E; 16],
+                "bafk2-blake3-llama",
+                arkhe_core::hash_blake3(b"in"),
+                arkhe_core::hash_blake3(b"out"),
+                arkhe_core::hash_blake3(b"root"),
+            )
+            .unwrap();
+
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        let trusted_keys_json = serde_json::to_string(&trusted_keys).unwrap();
+
+        // 1. Recibo válido com chave confiável é aprovado
+        let ok_report: AfirVerificationReport = serde_json::from_str(
+            &verify_afir_receipt_json(&receipt_json, &trusted_keys_json).unwrap(),
+        )
+        .unwrap();
+        assert!(ok_report.valid);
+        assert!(ok_report.error.is_none());
+
+        // 2. Lista vazia de chaves confiáveis falha de forma fechada
+        let empty_report: AfirVerificationReport =
+            serde_json::from_str(&verify_afir_receipt_json(&receipt_json, "[]").unwrap()).unwrap();
+        assert!(!empty_report.valid);
+        assert!(empty_report.error.is_some());
+
+        // 3. Chave fora da lista confiável é rejeitada
+        let foreign_keys_json =
+            serde_json::to_string(&vec![MlDsa65KeyPair::generate().public]).unwrap();
+        let untrusted_report: AfirVerificationReport = serde_json::from_str(
+            &verify_afir_receipt_json(&receipt_json, &foreign_keys_json).unwrap(),
+        )
+        .unwrap();
+        assert!(!untrusted_report.valid);
+
+        // 4. Assinatura ML-DSA-65 adulterada é rejeitada
+        let mut forged = receipt;
+        forged.signature.sig_bytes[0] ^= 0xFF;
+        let forged_json = serde_json::to_string(&forged).unwrap();
+        let forged_report: AfirVerificationReport = serde_json::from_str(
+            &verify_afir_receipt_json(&forged_json, &trusted_keys_json).unwrap(),
+        )
+        .unwrap();
+        assert!(!forged_report.valid);
     }
 }

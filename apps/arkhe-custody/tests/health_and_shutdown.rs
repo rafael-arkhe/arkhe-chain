@@ -266,3 +266,82 @@ async fn custody_graceful_shutdown_drains_inflight_request_and_closes_pool() {
     assert!(draining.load(Ordering::SeqCst));
     assert!(pool.is_closed());
 }
+
+#[tokio::test]
+async fn custody_router_exposes_prometheus_metrics_and_accepts_w3c_traceparent() {
+    let (kms_url, kms_handle) =
+        spawn_mock_http(Router::new().route("/v1/sign", head(|| async { StatusCode::OK }))).await;
+    let (tsa_url, tsa_handle) =
+        spawn_mock_http(Router::new().route("/tsa", head(|| async { StatusCode::OK }))).await;
+
+    let store: Arc<dyn CustodyStore> = Arc::new(InMemoryCustodyStore::new());
+    let kms = Arc::new(
+        HttpKmsCheckpointSigner::new(
+            format!("{kms_url}/v1/sign"),
+            "kms-secret",
+            "key-1",
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
+    let tsa = Arc::new(
+        HttpTsaClient::new(format!("{tsa_url}/tsa"), None, Duration::from_secs(2)).unwrap(),
+    );
+    let service = Arc::new(CustodyService::new(
+        store,
+        SnapshotCheckpointTrust::single_key("default", [0x11; 32]),
+        kms,
+        tsa,
+        vec![],
+        Arc::new(NoopRevocationFetcher),
+        None,
+        None,
+    ));
+
+    let registry = build_health_registry(Arc::clone(&service), Arc::new(AtomicBool::new(false)));
+    let app = build_router_with_health(
+        Arc::new(CustodyAppState {
+            service,
+            bearer_token: "test-token".into(),
+        }),
+        registry,
+    );
+
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/healthz")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    let metrics_resp = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("http_requests_total"));
+    assert!(body.contains("http_request_duration_seconds_bucket"));
+    assert!(body.contains("service=\"arkhe-custody\""));
+    assert!(body.contains("path=\"/healthz\""));
+
+    kms_handle.abort();
+    tsa_handle.abort();
+}

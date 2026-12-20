@@ -25,6 +25,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -279,12 +280,25 @@ ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
     }
 )
 ACAL_MIN_TAU_FLOOR = 0.05
+ZERO_SHA1 = "0" * 40
 ZERO_SHA256 = "0" * 64
+
+REQUIRED_ENVELOPE_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "git_commit",
+    "workload_id",
+    "trusted_base_manifest_sha256",
+)
 
 EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+EVIDENCE_GIT_COMMIT_INVALID = "EVIDENCE_GIT_COMMIT_INVALID"
+EVIDENCE_GIT_COMMIT_MISMATCH = "EVIDENCE_GIT_COMMIT_MISMATCH"
+EVIDENCE_WORKLOAD_ID_INVALID = "EVIDENCE_WORKLOAD_ID_INVALID"
+EVIDENCE_WORKLOAD_ID_MISMATCH = "EVIDENCE_WORKLOAD_ID_MISMATCH"
+EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID = "EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID"
+EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH = "EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH"
 EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
 
 HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
@@ -293,6 +307,185 @@ HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
     "min_parity_floor",
     "jagged_frontier_worst_slice_score",
 )
+
+
+class SignedEnvelopeProvenance:
+    """Contrato imutável de proveniência obrigatória do envelope assinado."""
+
+    __slots__ = ("git_commit", "workload_id", "trusted_base_manifest_sha256")
+
+    def __init__(
+        self,
+        *,
+        git_commit: str,
+        workload_id: str,
+        trusted_base_manifest_sha256: str,
+    ) -> None:
+        object.__setattr__(self, "git_commit", git_commit)
+        object.__setattr__(self, "workload_id", workload_id)
+        object.__setattr__(self, "trusted_base_manifest_sha256", trusted_base_manifest_sha256)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"SignedEnvelopeProvenance is immutable (cannot set {name!r})")
+
+    def validate(self) -> None:
+        if (
+            not isinstance(self.git_commit, str)
+            or not HEX40_RE.match(self.git_commit)
+            or self.git_commit == ZERO_SHA1
+        ):
+            raise ValueError(
+                "git_commit deve ser um SHA-1 hexadecimal minúsculo não-nulo de 40 caracteres"
+            )
+        if (
+            not isinstance(self.workload_id, str)
+            or not HEX64_RE.match(self.workload_id)
+            or self.workload_id == ZERO_SHA256
+        ):
+            raise ValueError(
+                "workload_id deve ser um digest SHA-256 hexadecimal minúsculo não-nulo de 64 caracteres"
+            )
+        if (
+            not isinstance(self.trusted_base_manifest_sha256, str)
+            or not HEX64_RE.match(self.trusted_base_manifest_sha256)
+            or self.trusted_base_manifest_sha256 == ZERO_SHA256
+        ):
+            raise ValueError(
+                "trusted_base_manifest_sha256 deve ser um digest SHA-256 hexadecimal minúsculo não-nulo de 64 caracteres"
+            )
+
+    def to_envelope_fields(self) -> dict[str, str]:
+        self.validate()
+        return {
+            "git_commit": self.git_commit,
+            "workload_id": self.workload_id,
+            "trusted_base_manifest_sha256": self.trusted_base_manifest_sha256,
+        }
+
+
+def validate_envelope_provenance(
+    bundle: dict[str, Any],
+    signature: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
+) -> None:
+    """Valida fail-closed o vínculo de git_commit, workload_id e trusted_base_manifest_sha256."""
+    git_commit = signature.get("git_commit")
+    git_commit_valid = (
+        isinstance(git_commit, str) and bool(HEX40_RE.match(git_commit)) and git_commit != ZERO_SHA1
+    )
+    if not git_commit_valid:
+        _add_error(
+            errors,
+            EVIDENCE_GIT_COMMIT_INVALID,
+            "signature.git_commit",
+            "signature.git_commit must be a non-zero 40-char lowercase hex SHA-1 digest",
+        )
+    else:
+        for payload_field in ("commit_sha", "target_commit_sha", "git_commit"):
+            payload_commit = bundle.get(payload_field)
+            if isinstance(payload_commit, str) and payload_commit and payload_commit != git_commit:
+                _add_error(
+                    errors,
+                    EVIDENCE_GIT_COMMIT_MISMATCH,
+                    "signature.git_commit",
+                    f"signature.git_commit ({git_commit}) does not match {payload_field} ({payload_commit})",
+                )
+        if expected_git_commit is not None and git_commit != expected_git_commit:
+            _add_error(
+                errors,
+                EVIDENCE_GIT_COMMIT_MISMATCH,
+                "signature.git_commit",
+                f"signature.git_commit ({git_commit}) does not match expected_git_commit ({expected_git_commit})",
+            )
+
+    workload_id = signature.get("workload_id")
+    if workload_id == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "signature.workload_id",
+            "signature.workload_id must not be all-zero SHA-256",
+        )
+    workload_valid = (
+        isinstance(workload_id, str)
+        and bool(HEX64_RE.match(workload_id))
+        and workload_id != ZERO_SHA256
+    )
+    if not workload_valid:
+        _add_error(
+            errors,
+            EVIDENCE_WORKLOAD_ID_INVALID,
+            "signature.workload_id",
+            "signature.workload_id must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    else:
+        payload_workload = bundle.get("workload_id")
+        if (
+            isinstance(payload_workload, str)
+            and payload_workload
+            and payload_workload != workload_id
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_WORKLOAD_ID_MISMATCH,
+                "signature.workload_id",
+                f"signature.workload_id ({workload_id}) does not match payload workload_id ({payload_workload})",
+            )
+        if expected_workload_id is not None and workload_id != expected_workload_id:
+            _add_error(
+                errors,
+                EVIDENCE_WORKLOAD_ID_MISMATCH,
+                "signature.workload_id",
+                f"signature.workload_id ({workload_id}) does not match expected_workload_id ({expected_workload_id})",
+            )
+
+    manifest_sha = signature.get("trusted_base_manifest_sha256")
+    if manifest_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "signature.trusted_base_manifest_sha256",
+            "signature.trusted_base_manifest_sha256 must not be all-zero SHA-256",
+        )
+    manifest_valid = (
+        isinstance(manifest_sha, str)
+        and bool(HEX64_RE.match(manifest_sha))
+        and manifest_sha != ZERO_SHA256
+    )
+    if not manifest_valid:
+        _add_error(
+            errors,
+            EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID,
+            "signature.trusted_base_manifest_sha256",
+            "signature.trusted_base_manifest_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    else:
+        payload_manifest = bundle.get("trusted_base_manifest_sha256")
+        if (
+            isinstance(payload_manifest, str)
+            and payload_manifest
+            and payload_manifest != manifest_sha
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH,
+                "signature.trusted_base_manifest_sha256",
+                f"signature.trusted_base_manifest_sha256 ({manifest_sha}) does not match payload trusted_base_manifest_sha256 ({payload_manifest})",
+            )
+        if (
+            expected_trusted_base_manifest_sha256 is not None
+            and manifest_sha != expected_trusted_base_manifest_sha256
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH,
+                "signature.trusted_base_manifest_sha256",
+                f"signature.trusted_base_manifest_sha256 ({manifest_sha}) does not match expected_trusted_base_manifest_sha256 ({expected_trusted_base_manifest_sha256})",
+            )
 
 
 class ReleaseHumanParityFloor(NamedTuple):
@@ -626,6 +819,188 @@ class TargetSandboxOodEvidence(NamedTuple):
         }
 
 
+REPLICATION_BUNDLE_FIELD = "independent_replication_bundle"
+REPLICATION_COI_NO_CONFLICT = "NO_CONFLICT"
+REPLICATION_ALLOWED_KEYS = frozenset(
+    {
+        "replicator_org",
+        "coi_declaration_status",
+        "no_coi_attestation",
+        "replicated_artifact_sha256",
+        "reproduction_report_sha256",
+        "signature",
+    }
+)
+EVIDENCE_REPLICATION_BUNDLE_MISSING = "EVIDENCE_REPLICATION_BUNDLE_MISSING"
+EVIDENCE_REPLICATION_COI_CONFLICT = "EVIDENCE_REPLICATION_COI_CONFLICT"
+EVIDENCE_REPLICATION_HASH_INVALID = "EVIDENCE_REPLICATION_HASH_INVALID"
+EVIDENCE_REPLICATION_SIGNATURE_INVALID = "EVIDENCE_REPLICATION_SIGNATURE_INVALID"
+EVIDENCE_REPLICATION_ORG_INVALID = "EVIDENCE_REPLICATION_ORG_INVALID"
+
+
+@dataclass(frozen=True)
+class ReleaseReplicationRequirement:
+    """Contrato imutável de replicação independente por terceiros sem conflito de interesse (COI)."""
+
+    replicator_org: str
+    coi_declaration_status: str
+    replicated_artifact_sha256: str
+    reproduction_report_sha256: str
+    signature: dict[str, Any]
+    no_coi_attestation: bool = True
+
+
+def validate_independent_replication_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> ReleaseReplicationRequirement | None:
+    """Validar `independent_replication_bundle` em modo fail-closed conforme `ReleaseReplicationRequirement`."""
+    repl = bundle.get(REPLICATION_BUNDLE_FIELD)
+    if not isinstance(repl, dict) or not repl:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_BUNDLE_MISSING,
+            REPLICATION_BUNDLE_FIELD,
+            "Qualificação empírica de release exige `independent_replication_bundle` não vazio",
+        )
+        return None
+
+    initial_error_count = len(errors)
+    _validate_not_observational_telemetry(repl, errors)
+
+    extra_keys = sorted(set(repl.keys()) - REPLICATION_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_BUNDLE_MISSING,
+            REPLICATION_BUNDLE_FIELD,
+            f"Propriedades inesperadas em independent_replication_bundle: {extra_keys!r}",
+        )
+
+    replicator_org = repl.get("replicator_org")
+    if not isinstance(replicator_org, str) or len(replicator_org.strip()) < 3:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_ORG_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+            "replicator_org deve ser uma organização terceira não vazia (>= 3 caracteres)",
+        )
+        replicator_org_clean = ""
+    else:
+        replicator_org_clean = replicator_org.strip()
+        tok = _contains_forbidden_token(replicator_org_clean)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+                f"Token proibido {tok!r} em replicator_org",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_REPLICATION_COI_CONFLICT,
+                f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+                f"Auto-replicação ou organização não independente ({tok!r}) viola ausência de COI",
+            )
+
+    coi_status = repl.get("coi_declaration_status")
+    if not isinstance(coi_status, str) or coi_status != REPLICATION_COI_NO_CONFLICT:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_COI_CONFLICT,
+            f"{REPLICATION_BUNDLE_FIELD}.coi_declaration_status",
+            f"coi_declaration_status deve ser {REPLICATION_COI_NO_CONFLICT!r} (recebido {coi_status!r})",
+        )
+
+    no_coi_attestation = repl.get("no_coi_attestation", True)
+    if "no_coi_attestation" in repl and repl.get("no_coi_attestation") is not True:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_COI_CONFLICT,
+            f"{REPLICATION_BUNDLE_FIELD}.no_coi_attestation",
+            "no_coi_attestation deve ser true para confirmar ausência de conflito de interesse",
+        )
+        no_coi_attestation = False
+
+    artifact_sha = repl.get("replicated_artifact_sha256")
+    if artifact_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{REPLICATION_BUNDLE_FIELD}.replicated_artifact_sha256",
+            "replicated_artifact_sha256 não pode ser SHA-256 zerado",
+        )
+    if (
+        not isinstance(artifact_sha, str)
+        or not HEX64_RE.match(artifact_sha)
+        or artifact_sha == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_HASH_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.replicated_artifact_sha256",
+            "replicated_artifact_sha256 deve ser um SHA-256 hex minúsculo de 64 caracteres não zerado",
+        )
+
+    report_sha = repl.get("reproduction_report_sha256")
+    if report_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{REPLICATION_BUNDLE_FIELD}.reproduction_report_sha256",
+            "reproduction_report_sha256 não pode ser SHA-256 zerado",
+        )
+    if (
+        not isinstance(report_sha, str)
+        or not HEX64_RE.match(report_sha)
+        or report_sha == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_HASH_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.reproduction_report_sha256",
+            "reproduction_report_sha256 deve ser um SHA-256 hex minúsculo de 64 caracteres não zerado",
+        )
+
+    sig_errors: list[dict[str, Any]] = []
+    _verify_signature_envelope(
+        repl,
+        bundle_dir=bundle_dir,
+        require_independent_signer=True,
+        trusted_pubkeys=trusted_pubkeys,
+        errors=sig_errors,
+    )
+    if sig_errors:
+        for err in sig_errors:
+            _add_error(
+                errors,
+                err["code"],
+                f"{REPLICATION_BUNDLE_FIELD}.{err['field']}",
+                err["message"],
+            )
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_SIGNATURE_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.signature",
+            "Assinatura independente de independent_replication_bundle ausente ou inválida",
+        )
+
+    if len(errors) > initial_error_count:
+        return None
+
+    return ReleaseReplicationRequirement(
+        replicator_org=replicator_org_clean,
+        coi_declaration_status=str(coi_status),
+        replicated_artifact_sha256=str(artifact_sha),
+        reproduction_report_sha256=str(report_sha),
+        signature=dict(repl["signature"]),
+        no_coi_attestation=bool(no_coi_attestation),
+    )
+
+
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
     payload = {k: v for k, v in bundle.items() if k != "signature"}
@@ -933,6 +1308,9 @@ def _verify_signature_envelope(
     require_independent_signer: bool,
     trusted_pubkeys: dict[str, str | bytes] | None,
     errors: list[dict[str, Any]],
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> None:
     sig = bundle.get("signature")
     if not isinstance(sig, dict):
@@ -1001,6 +1379,15 @@ def _verify_signature_envelope(
             "signature.signed_at_utc must be a valid UTC ISO-8601 timestamp",
         )
 
+    validate_envelope_provenance(
+        bundle,
+        sig,
+        errors,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
+    )
+
     if scheme == "cosign-oidc-bundle-v0.3":
         if not isinstance(sig.get("oidc_issuer"), str) or not sig["oidc_issuer"].startswith(
             "https://"
@@ -1055,6 +1442,8 @@ def _validate_acal_epistemic_attestation(
     errors: list[dict[str, Any]],
     *,
     require_cognitive_flag: bool = False,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> None:
     """Fail-closed ACAL epistemic attestation validator for M1/M4 release bundles.
 
@@ -1105,6 +1494,14 @@ def _validate_acal_epistemic_attestation(
     has_attestation = "acal_epistemic_attestation" in bundle
     attestation = bundle.get("acal_epistemic_attestation")
     requires_attestation = (packages_cognitive is True) or (top_label == "CONFIRMADO")
+
+    if requires_attestation:
+        validate_independent_replication_bundle(
+            bundle,
+            errors,
+            bundle_dir=bundle_dir,
+            trusted_pubkeys=trusted_pubkeys,
+        )
 
     if not has_attestation:
         if top_label == "CONFIRMADO":
@@ -1738,7 +2135,13 @@ def validate_trusted_base_manifest(
     )
 
 
-def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_m1_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
     if not isinstance(bundle.get("release_tag"), str) or not bundle["release_tag"].strip():
@@ -1815,12 +2218,24 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
         if bundle.get(flag) is not True:
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
-    _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
+    _validate_acal_epistemic_attestation(
+        bundle,
+        errors,
+        require_cognitive_flag=True,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
     validate_prereg_manifest_ref(bundle, execution_timestamp_field="executed_at_utc", errors=errors)
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M1, errors=errors)
 
 
-def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_m4_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "M4":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M4'")
     if bundle.get("invoice_status") != "issued":
@@ -1875,7 +2290,12 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
                 f"Forbidden token {tok!r} in M4 field {field}",
             )
 
-    _validate_acal_epistemic_attestation(bundle, errors)
+    _validate_acal_epistemic_attestation(
+        bundle,
+        errors,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
     m4_exec_field = "executed_at_utc" if "executed_at_utc" in bundle else "settled_at_utc"
     validate_prereg_manifest_ref(bundle, execution_timestamp_field=m4_exec_field, errors=errors)
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M4, errors=errors)
@@ -2537,7 +2957,13 @@ def _validate_acal_tau_label(
     return normalized
 
 
-def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_acal_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "acal_epistemic_qualification":
         _add_error(
             errors,
@@ -2721,6 +3147,12 @@ def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) 
             "executed_at_utc",
             "Invalid UTC ISO-8601 timestamp",
         )
+    validate_independent_replication_bundle(
+        bundle,
+        errors,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
 
 
 def verify_evidence_bundle(
@@ -2728,6 +3160,9 @@ def verify_evidence_bundle(
     *,
     bundle_dir: Path | None = None,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed signed evidence bundle JSON object offline."""
     assert_verifier_tcb_isolated()
@@ -2777,12 +3212,15 @@ def verify_evidence_bundle(
         require_independent_signer=require_independent_signer,
         trusted_pubkeys=trusted_pubkeys,
         errors=errors,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
     )
 
     if schema == SCHEMA_M1:
-        _validate_m1_bundle(bundle, errors)
+        _validate_m1_bundle(bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys)
     elif schema == SCHEMA_M4:
-        _validate_m4_bundle(bundle, errors)
+        _validate_m4_bundle(bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys)
     elif schema == SCHEMA_SALESFORCE:
         _validate_salesforce_bundle(bundle, errors)
     elif schema == SCHEMA_ONPREM:
@@ -2794,7 +3232,24 @@ def verify_evidence_bundle(
     elif schema == SCHEMA_PODMAN:
         _validate_podman_bundle(bundle, errors)
     elif schema == SCHEMA_ACAL:
-        _validate_acal_bundle(bundle, errors)
+        _validate_acal_bundle(
+            bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys
+        )
+
+    already_validated_replication = schema == SCHEMA_ACAL or (
+        schema in (SCHEMA_M1, SCHEMA_M4)
+        and (
+            bundle.get("packages_cognitive_modules") is True
+            or bundle.get("epistemic_label") == "CONFIRMADO"
+        )
+    )
+    if REPLICATION_BUNDLE_FIELD in bundle and not already_validated_replication:
+        validate_independent_replication_bundle(
+            bundle,
+            errors,
+            bundle_dir=bundle_dir,
+            trusted_pubkeys=trusted_pubkeys,
+        )
 
     if "human_parity_floor" in bundle:
         _validate_human_parity_floor(bundle.get("human_parity_floor"), errors)
@@ -2868,6 +3323,9 @@ def verify_evidence_file(
     path: Path,
     *,
     trusted_pubkeys: dict[str, str | bytes] | None = None,
+    expected_git_commit: str | None = None,
+    expected_workload_id: str | None = None,
+    expected_trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read and verify a signed evidence bundle JSON file offline."""
     try:
@@ -2882,7 +3340,14 @@ def verify_evidence_file(
             "error_codes": ["EVIDENCE_PARSE_ERROR"],
             "errors": [{"code": "EVIDENCE_PARSE_ERROR", "field": "$", "message": str(exc)}],
         }
-    res = verify_evidence_bundle(parsed, bundle_dir=path.parent, trusted_pubkeys=trusted_pubkeys)
+    res = verify_evidence_bundle(
+        parsed,
+        bundle_dir=path.parent,
+        trusted_pubkeys=trusted_pubkeys,
+        expected_git_commit=expected_git_commit,
+        expected_workload_id=expected_workload_id,
+        expected_trusted_base_manifest_sha256=expected_trusted_base_manifest_sha256,
+    )
     res["path"] = str(path)
     return res
 
@@ -3445,6 +3910,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSON file mapping Ed25519 public_key_id to 64-char hex public key.",
     )
     parser.add_argument(
+        "--expected-git-commit",
+        default=None,
+        help="Optional expected 40-char lowercase hex SHA-1 git_commit for strict envelope matching.",
+    )
+    parser.add_argument(
+        "--expected-workload-id",
+        default=None,
+        help="Optional expected 64-char lowercase hex SHA-256 workload_id for strict envelope matching.",
+    )
+    parser.add_argument(
+        "--expected-trusted-base-manifest-sha256",
+        default=None,
+        help="Optional expected 64-char lowercase hex SHA-256 trusted_base_manifest_sha256.",
+    )
+    parser.add_argument(
         "--human-parity-floor",
         type=Path,
         help="Optional JSON file containing ReleaseHumanParityFloor metrics.",
@@ -3473,7 +3953,13 @@ def main(argv: list[str] | None = None) -> int:
     resolved_runbooks_root = args.runbooks_root.resolve() if args.runbooks_root else None
 
     if args.bundle:
-        result = verify_evidence_file(args.bundle.resolve(), trusted_pubkeys=trusted_pubkeys)
+        result = verify_evidence_file(
+            args.bundle.resolve(),
+            trusted_pubkeys=trusted_pubkeys,
+            expected_git_commit=args.expected_git_commit,
+            expected_workload_id=args.expected_workload_id,
+            expected_trusted_base_manifest_sha256=args.expected_trusted_base_manifest_sha256,
+        )
         ok = bool(result["ok"])
     elif args.evaluate_release_train:
         result = evaluate_release_train(

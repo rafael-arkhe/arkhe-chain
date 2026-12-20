@@ -1,7 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Search,
@@ -16,7 +17,17 @@ import {
   Loader2,
   RotateCcw,
   ShieldCheck,
+  Check,
+  Link2,
 } from 'lucide-react';
+import {
+  AUDIT_DATE_PRESETS,
+  buildAuditQueryParams,
+  parseAuditQueryParams,
+  resolveAuditDatePreset,
+  type AuditDatePreset,
+  type AuditOrder,
+} from '@/lib/audit-client';
 import { api, signLocally } from '@/lib/client';
 import {
   canAccessRoute,
@@ -128,19 +139,24 @@ function formatEventSeq(seq: number): string {
   return `EVT-${String(seq).padStart(5, '0')}`;
 }
 
-export default function Audit() {
+function AuditTrail() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
+  const copyLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [actorFilter, setActorFilter] = useState('');
-  const [actionFilter, setActionFilter] = useState('');
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [order, setOrder] = useState<'desc' | 'asc'>('desc');
-  const [page, setPage] = useState(1);
+  const [initialQuery] = useState(() => parseAuditQueryParams(searchParams));
+  const [searchInput, setSearchInput] = useState(initialQuery.q);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQuery.q);
+  const [actorFilter, setActorFilter] = useState(initialQuery.actor);
+  const [actionFilter, setActionFilter] = useState(initialQuery.action);
+  const [fromDate, setFromDate] = useState(initialQuery.from);
+  const [toDate, setToDate] = useState(initialQuery.to);
+  const [order, setOrder] = useState<AuditOrder>(initialQuery.order);
+  const [page, setPage] = useState(initialQuery.page);
+  const [linkCopied, setLinkCopied] = useState(false);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<AuditExportFormat>('bundle-json');
@@ -162,23 +178,56 @@ export default function Audit() {
   const isOwner = canAccessRoute('/auditoria', user.data?.role);
 
   useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === debouncedSearch) return;
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
+      setDebouncedSearch(trimmed);
       setPage(1);
     }, 200);
     return () => clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, debouncedSearch]);
+
+  useEffect(() => {
+    return () => {
+      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
+    };
+  }, []);
+
+  const urlQueryString = useMemo(
+    () =>
+      buildAuditQueryParams({
+        q: debouncedSearch,
+        actor: actorFilter,
+        action: actionFilter,
+        from: fromDate,
+        to: toDate,
+        order,
+        page,
+      }).toString(),
+    [debouncedSearch, actorFilter, actionFilter, fromDate, toDate, order, page],
+  );
+
+  const currentSearchString = searchParams.toString();
+
+  useEffect(() => {
+    if (urlQueryString === currentSearchString) return;
+    const nextUrl = urlQueryString ? `/auditoria?${urlQueryString}` : '/auditoria';
+    router.replace(nextUrl, { scroll: false });
+  }, [urlQueryString, currentSearchString, router]);
 
   const queryParams = useMemo(() => {
-    const params = new URLSearchParams();
+    const params = buildAuditQueryParams({
+      q: debouncedSearch,
+      actor: actorFilter,
+      action: actionFilter,
+      from: fromDate,
+      to: toDate,
+      order,
+      page,
+    });
     params.set('page', String(page));
     params.set('pageSize', String(PAGE_SIZE));
     params.set('order', order);
-    if (debouncedSearch) params.set('q', debouncedSearch);
-    if (actorFilter) params.set('actor', actorFilter);
-    if (actionFilter) params.set('action', actionFilter);
-    if (fromDate) params.set('from', fromDate);
-    if (toDate) params.set('to', toDate);
     return params.toString();
   }, [page, order, debouncedSearch, actorFilter, actionFilter, fromDate, toDate]);
 
@@ -246,11 +295,66 @@ export default function Audit() {
   const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
   const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
 
+  const actorOptions = useMemo(() => {
+    const set = new Set<string>(data?.facets.actors ?? []);
+    if (actorFilter) set.add(actorFilter);
+    return [...set].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [data?.facets.actors, actorFilter]);
+
   const actionOptions = useMemo(() => {
     const set = new Set<string>(Object.keys(actionNames));
     for (const action of data?.facets.actions ?? []) set.add(action);
+    if (actionFilter) set.add(actionFilter);
     return [...set].sort((a, b) => (actionNames[a] || a).localeCompare(actionNames[b] || b, 'pt-BR'));
-  }, [data?.facets.actions]);
+  }, [data?.facets.actions, actionFilter]);
+
+  const activePreset = useMemo<AuditDatePreset | null>(() => {
+    if (!fromDate || !toDate) return null;
+    const now = new Date();
+    for (const preset of AUDIT_DATE_PRESETS) {
+      const range = resolveAuditDatePreset(preset.id, now);
+      if (range.from === fromDate && range.to === toDate) {
+        return preset.id;
+      }
+    }
+    return null;
+  }, [fromDate, toDate]);
+
+  function applyDatePreset(preset: AuditDatePreset) {
+    const range = resolveAuditDatePreset(preset);
+    setFromDate(range.from);
+    setToDate(range.to);
+    setPage(1);
+  }
+
+  async function handleCopyQueryLink() {
+    const liveQuery = buildAuditQueryParams({
+      q: searchInput.trim(),
+      actor: actorFilter,
+      action: actionFilter,
+      from: fromDate,
+      to: toDate,
+      order,
+      page,
+    }).toString();
+    const path = liveQuery ? `/auditoria?${liveQuery}` : '/auditoria';
+    const fullUrl =
+      typeof window !== 'undefined' && window.location?.origin
+        ? `${window.location.origin}${path}`
+        : path;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setLinkCopied(true);
+      announce('Link da consulta copiado para a área de transferência.');
+      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
+      copyLinkTimerRef.current = setTimeout(() => {
+        setLinkCopied(false);
+        copyLinkTimerRef.current = null;
+      }, 2000);
+    } catch {
+      announce('Não foi possível copiar o link da consulta.');
+    }
+  }
 
   const filterSummaryText = useMemo(() => {
     const count = data?.total ?? 0;
@@ -466,7 +570,7 @@ export default function Audit() {
                 }}
               >
                 <option value="">Todos</option>
-                {(data?.facets.actors ?? []).map(actor => (
+                {actorOptions.map(actor => (
                   <option key={actor} value={actor}>
                     {actor}
                   </option>
@@ -520,6 +624,24 @@ export default function Audit() {
               </label>
             </div>
 
+            <div className="auditoria-date-presets" role="group" aria-label="Atalhos rápidos de período">
+              {AUDIT_DATE_PRESETS.map(preset => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={
+                    activePreset === preset.id
+                      ? 'button secondary auditoria-preset-btn active'
+                      : 'button secondary auditoria-preset-btn'
+                  }
+                  aria-pressed={activePreset === preset.id}
+                  onClick={() => applyDatePreset(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
             <button
               type="button"
               className="button secondary"
@@ -530,6 +652,15 @@ export default function Audit() {
             >
               <ArrowDownUp size={15} aria-hidden="true" />
               {order === 'desc' ? 'Mais recentes' : 'Mais antigos'}
+            </button>
+
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => void handleCopyQueryLink()}
+            >
+              {linkCopied ? <Check size={15} aria-hidden="true" /> : <Link2 size={15} aria-hidden="true" />}
+              {linkCopied ? 'Link copiado' : 'Copiar link da consulta'}
             </button>
 
             {hasFilters ? (
@@ -928,5 +1059,13 @@ export default function Audit() {
         </ArkheDrawer>
       </div>
     </>
+  );
+}
+
+export default function Audit() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <AuditTrail />
+    </Suspense>
   );
 }

@@ -307,6 +307,74 @@ impl FileLedgerAnchorCore {
             reconciled_orphans,
         })
     }
+
+    fn probe_health_blocking(&self, tip: &WalTip) -> Result<(), EvidentialError> {
+        if tip.wal_sequence == 0 {
+            if self.ledger_path.exists() {
+                let meta = std::fs::metadata(&self.ledger_path).map_err(|e| {
+                    EvidentialError::AnchorFailed(format!(
+                        "falha ao inspecionar ledger de ancoragem {}: {e}",
+                        self.ledger_path.display()
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(EvidentialError::AnchorFailed(format!(
+                        "caminho do ledger de ancoragem {} não é arquivo regular",
+                        self.ledger_path.display()
+                    )));
+                }
+            } else if let Some(parent) = self.ledger_path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    return Err(EvidentialError::AnchorFailed(format!(
+                        "diretório pai do ledger de ancoragem inacessível: {}",
+                        parent.display()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        let file = File::open(&self.ledger_path).map_err(|e| {
+            EvidentialError::AnchorFailed(format!(
+                "ledger de ancoragem inacessível em {}: {e}",
+                self.ledger_path.display()
+            ))
+        })?;
+        let mut last_proof: Option<AnchorProof> = None;
+        for line_res in BufReader::new(file).lines() {
+            let line = line_res.map_err(|e| {
+                EvidentialError::AnchorFailed(format!(
+                    "falha ao ler ledger de ancoragem {}: {e}",
+                    self.ledger_path.display()
+                ))
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let proof: AnchorProof = serde_json::from_str(trimmed).map_err(|e| {
+                EvidentialError::AnchorFailed(format!(
+                    "registro corrompido no ledger de ancoragem {}: {e}",
+                    self.ledger_path.display()
+                ))
+            })?;
+            last_proof = Some(proof);
+        }
+
+        let Some(last) = last_proof else {
+            return Err(EvidentialError::AnchorFailed(format!(
+                "ledger de ancoragem vazio com WAL na sequência {}",
+                tip.wal_sequence
+            )));
+        };
+        if last.leaf_count < tip.wal_sequence {
+            return Err(EvidentialError::AnchorFailed(format!(
+                "ledger de ancoragem atrasado (leaf_count={}, wal_sequence={})",
+                last.leaf_count, tip.wal_sequence
+            )));
+        }
+        Ok(())
+    }
 }
 
 enum AnchorActorCommand {
@@ -317,6 +385,10 @@ enum AnchorActorCommand {
     Reconcile {
         tip: WalTip,
         reply: oneshot::Sender<Result<AnchorReconciliationReport, EvidentialError>>,
+    },
+    ProbeHealth {
+        tip: WalTip,
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
     },
 }
 
@@ -355,6 +427,9 @@ impl FileLedgerEvidenceAnchor {
                         }
                         AnchorActorCommand::Reconcile { tip, reply } => {
                             let _ = reply.send(core.reconcile_with_wal_tip_blocking(&tip));
+                        }
+                        AnchorActorCommand::ProbeHealth { tip, reply } => {
+                            let _ = reply.send(core.probe_health_blocking(&tip));
                         }
                     }
                 }
@@ -428,6 +503,28 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
         reply_rx.await.map_err(|_| {
             EvidentialError::AnchorReconciliationFailed(
                 "actor dedicado de ancoragem encerrou antes de reconciliar".into(),
+            )
+        })?
+    }
+
+    async fn probe_health(&self, tip: &WalTip) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(AnchorActorCommand::ProbeHealth {
+                tip: tip.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: self.queue_capacity,
+                },
+                mpsc::error::TrySendError::Closed(_) => EvidentialError::AnchorFailed(
+                    "actor dedicado de ancoragem indisponível (fail-closed)".into(),
+                ),
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::AnchorFailed(
+                "actor dedicado de ancoragem encerrou antes de responder sonda de saúde".into(),
             )
         })?
     }

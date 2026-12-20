@@ -136,6 +136,34 @@ def check_manifests(repo_root: Path) -> tuple[list[str], int, int]:
             continue
         parsed[manifest] = data
 
+        pkg_name = (
+            data.get("package", {}).get("name") if isinstance(data.get("package"), dict) else None
+        )
+        if pkg_name != "arkhe-pqc-core":
+            dep_tables: list[tuple[str, dict]] = []
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec = data.get(section)
+                if isinstance(sec, dict):
+                    dep_tables.append((section, sec))
+            ws_sec = data.get("workspace")
+            if isinstance(ws_sec, dict) and isinstance(ws_sec.get("dependencies"), dict):
+                dep_tables.append(("workspace.dependencies", ws_sec["dependencies"]))
+            target_sec = data.get("target")
+            if isinstance(target_sec, dict):
+                for target_cfg, target_body in target_sec.items():
+                    if not isinstance(target_body, dict):
+                        continue
+                    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        sec = target_body.get(section)
+                        if isinstance(sec, dict):
+                            dep_tables.append((f"target.{target_cfg}.{section}", sec))
+            for sec_name, sec_map in dep_tables:
+                if "fips204" in sec_map:
+                    errors.append(
+                        f"{rel}: dependência direta proibida de 'fips204' em [{sec_name}]; "
+                        "consuma exclusivamente via arkhe-pqc-core"
+                    )
+
     workspace_count = 0
     for manifest, data in parsed.items():
         workspace = data.get("workspace")
