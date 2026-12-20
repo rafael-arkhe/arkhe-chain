@@ -98,6 +98,7 @@ contract ActionGate {
         bytes32 bitLlmReceiptDigest;
         bytes32 seamS7Digest;
         bytes32 chatSeed;
+        uint256 chatGasUsed;
         bytes32 replyHash;
         bytes replyBytes;
         bool enforceG0;
@@ -135,6 +136,7 @@ contract ActionGate {
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -147,6 +149,7 @@ contract ActionGate {
         bytes32 indexed modelId,
         uint256 nonce,
         bytes32 chatSeed,
+        uint256 gasUsed,
         bytes32 replyHash,
         bytes32 gateVersion,
         bytes32 policyId,
@@ -1616,6 +1619,7 @@ contract ActionGate {
                 req.modelId,
                 req.nonce,
                 digests.chatSeed,
+                digests.chatGasUsed,
                 digests.replyHash,
                 gateVersion,
                 policyId,
@@ -1655,6 +1659,7 @@ contract ActionGate {
             req.proposalHash,
             req.modelId,
             digests.chatSeed,
+            digests.chatGasUsed,
             digests.replyHash,
             gateVersion,
             policyId,
