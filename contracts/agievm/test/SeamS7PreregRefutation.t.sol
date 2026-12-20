@@ -65,7 +65,9 @@ contract SeamS7PreregRefutationTest is Test {
         view
         returns (bytes32 msgHash, bytes memory sig)
     {
-        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
+        msgHash = gate.computeMessageHash(
+            proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, msgHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -120,7 +122,14 @@ contract SeamS7PreregRefutationTest is Test {
 
         // Sem registro válido, ActionGate falha fechado em G_FAIL sem invocar chat().
         ActionGate.GateResult memory resUnreg = gate.executeAction(
-            proposalHash, modelId, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig1,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resUnreg.approved, "ActionGate deve bloquear quando registro sem preregRefutationHash reverte");
         assertEq(resUnreg.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
@@ -167,7 +176,14 @@ contract SeamS7PreregRefutationTest is Test {
         assertEq(verifyDigest, expectedSeamDigest);
 
         ActionGate.GateResult memory resOk = gate.executeAction(
-            proposalHash, modelId, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig1,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertTrue(resOk.approved, "ActionGate deve aprovar concessao com preregRefutationHash valido");
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
@@ -222,7 +238,14 @@ contract SeamS7PreregRefutationTest is Test {
         assertEq(envDigest, bytes32(0));
 
         ActionGate.GateResult memory resLegacy = gate.executeAction(
-            proposalHash, modelId, 2, PROMPT, sig2, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+            proposalHash,
+            modelId,
+            2,
+            PROMPT,
+            sig2,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
         );
         assertFalse(resLegacy.approved, "ActionGate deve bloquear registro legado sem preregRefutationHash");
         assertEq(resLegacy.reasonCode, ReasonCodes.REJECTED_MISSING_PREREG_REFUTATION);

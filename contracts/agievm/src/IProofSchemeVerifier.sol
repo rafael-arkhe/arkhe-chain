@@ -19,17 +19,19 @@ interface IProofSchemeVerifier {
 /// @title ITeeAttestationVerifier
 /// @notice Interface plugável para verificação de co-atestação WAVS/SGX/TDX TEE vinculada por domínio.
 interface ITeeAttestationVerifier {
-    /// @notice Verifica uma atestação TEE WAVS/SGX vinculada a `proofSchemeId`, `actionDigest` e `proofDigest`.
+    /// @notice Verifica uma atestação TEE WAVS/SGX vinculada a `proofSchemeId`, `actionDigest`, `proofDigest` e `workloadId`.
     /// @param proofSchemeId Identificador canônico do esquema de prova associado.
     /// @param actionDigest Resumo criptográfico da ação ou liquidação sendo atestada.
     /// @param proofDigest Resumo criptográfico do envelope de prova ZK/PQ.
+    /// @param workloadId Identificador canônico de carga de trabalho (não nulo) vinculado simultaneamente à prova ZK e ao TEE.
     /// @param teeAttestation Pacote de atestação WAVS/SGX codificado.
-    /// @return valid Verdadeiro somente se a atestação TEE for válida, fresca e vinculada ao domínio.
-    /// @return reasonCode Código de decisão canônico (`APPROVED`, `REJECTED_MISSING_TEE_ATTESTATION` ou `REJECTED_INVALID_TEE_ATTESTATION`).
+    /// @return valid Verdadeiro somente se a atestação TEE for válida, fresca e vinculada ao domínio e `workloadId`.
+    /// @return reasonCode Código de decisão canônico (`APPROVED`, `REJECTED_MISSING_TEE_ATTESTATION`, `REJECTED_WORKLOAD_ID_MISMATCH` ou `REJECTED_INVALID_TEE_ATTESTATION`).
     function verifyTeeAttestation(
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest,
+        bytes32 workloadId,
         bytes calldata teeAttestation
     ) external view returns (bool valid, bytes32 reasonCode);
 

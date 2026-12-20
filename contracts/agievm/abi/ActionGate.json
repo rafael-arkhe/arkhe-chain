@@ -274,7 +274,7 @@
         },
         {
           "internalType": "bytes32",
-          "name": "preregManifestDigest",
+          "name": "workloadId",
           "type": "bytes32"
         }
       ],
@@ -304,6 +304,16 @@
         {
           "internalType": "bytes32",
           "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregManifestDigest",
           "type": "bytes32"
         }
       ],
@@ -339,6 +349,11 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "computeMessageHash",
@@ -422,6 +437,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -459,6 +479,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -487,6 +512,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             },
             {
               "internalType": "bytes32",
@@ -616,6 +646,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         }
       ],
       "name": "executeAction",
@@ -697,6 +732,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -835,6 +875,11 @@
           "internalType": "bytes32",
           "name": "signatureScheme",
           "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "policyEpoch",
+          "type": "uint64"
         },
         {
           "components": [
@@ -1012,6 +1057,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1049,6 +1099,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -1077,6 +1132,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             },
             {
               "internalType": "bytes32",
@@ -1202,6 +1262,11 @@
               "type": "bytes32"
             },
             {
+              "internalType": "bytes32",
+              "name": "workloadId",
+              "type": "bytes32"
+            },
+            {
               "internalType": "bytes",
               "name": "proofEnvelope",
               "type": "bytes"
@@ -1239,6 +1304,11 @@
                   "type": "uint256[2]"
                 },
                 {
+                  "internalType": "bytes32",
+                  "name": "workloadId",
+                  "type": "bytes32"
+                },
+                {
                   "internalType": "bytes",
                   "name": "teeAttestation",
                   "type": "bytes"
@@ -1267,6 +1337,11 @@
               "internalType": "bytes32",
               "name": "parentReceiptHash",
               "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "policyEpoch",
+              "type": "uint64"
             },
             {
               "internalType": "bytes32",
@@ -3166,7 +3241,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "3a0f11018733ccb84a5b4541233097507abff4f48bfb81b0cf3dd65c0b31ee62",
+  "abi_sha256": "30dcf9882c39e10821da0f7c721e03aedf89e41c0f7c377da25fecff2d39f2e0",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -287,7 +287,8 @@ contract ProofSchemeMigrationTest is Test {
         view
         returns (bytes memory)
     {
-        bytes32 reportData = teeVerifier.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 workloadId = keccak256("agievm-migration-workload-v1");
+        bytes32 reportData = teeVerifier.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
         bytes32 digest = teeVerifier.computeCoAttestationDigestV2(
             ENCLAVE_MEASUREMENT, ENCLAVE_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
         );
@@ -300,7 +301,9 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     function _signAction(bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig, bytes32 messageHash) {
-        messageHash = gate.computeMessageHash(PROPOSAL_HASH, modelId, nonce, PROMPT);
+        messageHash = gate.computeMessageHash(
+            PROPOSAL_HASH, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -422,8 +425,10 @@ contract ProofSchemeMigrationTest is Test {
         view
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
-        publicInputs =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, modelId);
+        bytes32 workloadId = keccak256("agievm-migration-workload-v1");
+        publicInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, modelId, workloadId
+        );
         uint256 in0 = uint256(publicInputs[0]);
         uint256 in1 = uint256(publicInputs[1]);
 
@@ -473,8 +478,10 @@ contract ProofSchemeMigrationTest is Test {
         view
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
-        publicInputs =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, messageHash, modelId);
+        bytes32 workloadId = keccak256("agievm-migration-workload-v1");
+        publicInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, messageHash, modelId, workloadId
+        );
         uint256 in0 = uint256(publicInputs[0]);
         uint256 in1 = uint256(publicInputs[1]);
 
@@ -494,9 +501,10 @@ contract ProofSchemeMigrationTest is Test {
         internal
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
+        bytes32 workloadId = keccak256("agievm-migration-workload-v1");
         (proofEnvelope,) = _loadRealPqStarkProof();
         publicInputs = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId, PQ_PREREG_MANIFEST_DIGEST
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId, workloadId, PQ_PREREG_MANIFEST_DIGEST
         );
         winterfellExternalVerifier.registerCanonicalProof(proofEnvelope, publicInputs);
     }
@@ -520,6 +528,7 @@ contract ProofSchemeMigrationTest is Test {
         req.skillId = skillId;
         req.skillHash = skillHash;
         req.proofSchemeId = proofSchemeId;
+        req.workloadId = keccak256("agievm-migration-workload-v1");
         if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
             req.preregManifestDigest = PQ_PREREG_MANIFEST_DIGEST;
         }
@@ -867,22 +876,30 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(bnRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
     }
 
-    /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) entre
-    ///         EVM (`WavsSgxTeeVerifier`), `arkhe-tee` e CosmWasm `proof-scheme-router`.
+    /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) com `workloadId`
+    ///         em `WavsSgxTeeVerifier`.
     function test_tee_co_attestation_v2_golden_vector_parity() public view {
         bytes32 actionDigest = 0x1111111111111111111111111111111111111111111111111111111111111111;
         bytes32 proofDigest = 0x2222222222222222222222222222222222222222222222222222222222222222;
-        bytes32 expectedDigest = 0x976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049;
+        bytes32 workloadId = 0x3333333333333333333333333333333333333333333333333333333333333333;
+        bytes32 expectedDigest = sha256(
+            abi.encodePacked(
+                "ARKHE-TEE-COATTEST-V2", "PROOF_SCHEME_BN254_GROTH16", actionDigest, proofDigest, workloadId
+            )
+        );
 
-        bytes32 gotById =
-            teeVerifier.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest);
-        bytes32 gotByTag =
-            teeVerifier.computeReportDataDigestByTag("PROOF_SCHEME_BN254_GROTH16", actionDigest, proofDigest);
+        bytes32 gotById = teeVerifier.computeReportDataDigest(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest, workloadId
+        );
+        bytes32 gotByTag = teeVerifier.computeReportDataDigestByTag(
+            "PROOF_SCHEME_BN254_GROTH16", actionDigest, proofDigest, workloadId
+        );
         assertEq(gotById, expectedDigest);
         assertEq(gotByTag, expectedDigest);
 
-        bytes memory reportData =
-            teeVerifier.computeReportData(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest);
+        bytes memory reportData = teeVerifier.computeReportData(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, actionDigest, proofDigest, workloadId
+        );
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
@@ -1203,7 +1220,11 @@ contract ProofSchemeMigrationTest is Test {
             MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
         bytes32[] memory expectedPqUnroutedInputs = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, MODEL_PQ, PQ_PREREG_MANIFEST_DIGEST
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgPqUnrouted,
+            MODEL_PQ,
+            keccak256("agievm-migration-workload-v1"),
+            PQ_PREREG_MANIFEST_DIGEST
         );
         pqReqUnrouted.proofEnvelope = pqEnvelope;
         pqReqUnrouted.proofPublicInputs = expectedPqUnroutedInputs;
@@ -1290,23 +1311,28 @@ contract ProofSchemeMigrationTest is Test {
 
         // 0. Verifica `computeExpectedProofPublicInputs` para os 3 esquemas canônicos e falha fechada para desconhecido.
         bytes32 sampleMsg = keccak256("sample-message-hash");
-        bytes32[] memory expBn =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, sampleMsg, MODEL_BN254);
+        bytes32 sampleWorkload = keccak256("agievm-migration-workload-v1");
+        bytes32[] memory expBn = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, sampleMsg, MODEL_BN254, sampleWorkload
+        );
         assertEq(expBn.length, 2);
         assertEq(expBn[0], bytes32(uint256(sampleMsg) % BN254_R));
-        assertEq(expBn[1], bytes32(uint256(MODEL_BN254) % BN254_R));
+        assertEq(expBn[1], bytes32(uint256(sampleWorkload) % BN254_R));
 
-        bytes32[] memory expBls =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, sampleMsg, MODEL_BLS12);
+        bytes32[] memory expBls = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, sampleMsg, MODEL_BLS12, sampleWorkload
+        );
         assertEq(expBls.length, 2);
         assertEq(expBls[0], bytes32(uint256(sampleMsg) % BLS12_381_R));
-        assertEq(expBls[1], bytes32(uint256(MODEL_BLS12) % BLS12_381_R));
+        assertEq(expBls[1], bytes32(uint256(sampleWorkload) % BLS12_381_R));
 
         vm.expectRevert(abi.encodeWithSelector(ActionGate.InvalidPreregManifestDigest.selector, bytes32(0), bytes32(0)));
-        gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ);
+        gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, sampleWorkload
+        );
 
         bytes32[] memory expPq = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, PQ_PREREG_MANIFEST_DIGEST
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, sampleWorkload, PQ_PREREG_MANIFEST_DIGEST
         );
         assertEq(expPq.length, 2);
         assertLt(uint256(expPq[0]), STARK_P);
@@ -1316,7 +1342,7 @@ contract ProofSchemeMigrationTest is Test {
         );
 
         vm.expectRevert(ActionGate.InvalidScheme.selector);
-        gate.computeExpectedProofPublicInputs(keccak256("UNSUPPORTED_SCHEME"), sampleMsg, MODEL_PQ);
+        gate.computeExpectedProofPublicInputs(keccak256("UNSUPPORTED_SCHEME"), sampleMsg, MODEL_PQ, sampleWorkload);
 
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
         bytes32 altProposal = keccak256("proposal-cross-action-replay-002");

@@ -59,6 +59,7 @@ contract ActionGatePqStarkPreregTest is Test {
 
     bytes32 private constant PREREG_MANIFEST_A = keccak256("prereg-manifest-digest-A");
     bytes32 private constant PREREG_MANIFEST_B = keccak256("prereg-manifest-digest-B");
+    bytes32 private constant WORKLOAD_ID = keccak256("agievm-pq-prereg-workload-v1");
 
     ActionGate private gate;
     ModelRegistry private registry;
@@ -115,8 +116,9 @@ contract ActionGatePqStarkPreregTest is Test {
     }
 
     function _makeTeeAttestation(bytes32 messageHash, bytes32 proofDigest) internal view returns (bytes memory) {
-        bytes32 reportDataDigest =
-            teeVerifier.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, proofDigest);
+        bytes32 reportDataDigest = teeVerifier.computeReportDataDigest(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, proofDigest, WORKLOAD_ID
+        );
         uint64 issuedAt = uint64(block.timestamp);
         bytes32 digest = teeVerifier.computeCoAttestationDigestV2(
             ENCLAVE_MEASUREMENT, ENCLAVE_SIGNER, reportDataDigest, issuedAt, TCB_UP_TO_DATE
@@ -141,6 +143,7 @@ contract ActionGatePqStarkPreregTest is Test {
         req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
         req.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
         req.proofSchemeId = ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH;
+        req.workloadId = WORKLOAD_ID;
         req.proofEnvelope = canonicalPqEnvelope;
         req.preregManifestDigest = preregManifestDigest;
 
@@ -156,13 +159,15 @@ contract ActionGatePqStarkPreregTest is Test {
         gate.setExpectedPreregManifestDigest(PREREG_MANIFEST_A);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
 
-        // (0) Caminho legado de 3 argumentos e digest zero revertem explicitamente com InvalidPreregManifestDigest.
+        // (0) Caminho legado de 4 argumentos (sem prereg) e digest zero revertem explicitamente com InvalidPreregManifestDigest.
         bytes32 sampleMsg = keccak256("sample-msg-prereg");
         vm.expectRevert(abi.encodeWithSelector(ActionGate.InvalidPreregManifestDigest.selector, bytes32(0), bytes32(0)));
-        gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ);
+        gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, WORKLOAD_ID);
 
         vm.expectRevert(abi.encodeWithSelector(ActionGate.InvalidPreregManifestDigest.selector, bytes32(0), bytes32(0)));
-        gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, bytes32(0));
+        gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, WORKLOAD_ID, bytes32(0)
+        );
 
         // (a) Prova PQ-STARK aceita quando preregManifestDigest coincide com o manifesto esperado.
         // Exatamente 1 chamada a IChatModel.chat() neste caso aceito + 0 chamadas nos 4 casos rejeitados abaixo.
@@ -170,7 +175,7 @@ contract ActionGatePqStarkPreregTest is Test {
         {
             (ActionGate.ActionRequestV2 memory okReq, bytes32 msgOk) = _buildSignedPqRequest(1, PREREG_MANIFEST_A);
             bytes32[] memory okInputs = gate.computeExpectedProofPublicInputs(
-                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgOk, MODEL_PQ, PREREG_MANIFEST_A
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgOk, MODEL_PQ, WORKLOAD_ID, PREREG_MANIFEST_A
             );
             winterfellExternal.registerCanonicalProof(canonicalPqEnvelope, okInputs);
             bytes32 proofDigest = keccak256(abi.encode(canonicalPqEnvelope, okInputs));
@@ -209,7 +214,7 @@ contract ActionGatePqStarkPreregTest is Test {
         {
             (ActionGate.ActionRequestV2 memory divReq, bytes32 msgDiv) = _buildSignedPqRequest(2, PREREG_MANIFEST_B);
             bytes32[] memory divInputs = gate.computeExpectedProofPublicInputs(
-                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgDiv, MODEL_PQ, PREREG_MANIFEST_B
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgDiv, MODEL_PQ, WORKLOAD_ID, PREREG_MANIFEST_B
             );
             winterfellExternal.registerCanonicalProof(canonicalPqEnvelope, divInputs);
             divReq.proofPublicInputs = divInputs;
@@ -226,7 +231,7 @@ contract ActionGatePqStarkPreregTest is Test {
             (ActionGate.ActionRequestV2 memory wrongInputsReq, bytes32 msgWrong) =
                 _buildSignedPqRequest(2, PREREG_MANIFEST_A);
             bytes32[] memory mismatchedInputs = gate.computeExpectedProofPublicInputs(
-                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgWrong, MODEL_PQ, PREREG_MANIFEST_B
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgWrong, MODEL_PQ, WORKLOAD_ID, PREREG_MANIFEST_B
             );
             winterfellExternal.registerCanonicalProof(canonicalPqEnvelope, mismatchedInputs);
             wrongInputsReq.proofPublicInputs = mismatchedInputs;
@@ -277,7 +282,7 @@ contract ActionGatePqStarkPreregTest is Test {
 
         (ActionGate.ActionRequestV2 memory divReq, bytes32 msgDiv) = _buildSignedPqRequest(1, PREREG_MANIFEST_B);
         bytes32[] memory divInputs = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgDiv, MODEL_PQ, PREREG_MANIFEST_B
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgDiv, MODEL_PQ, WORKLOAD_ID, PREREG_MANIFEST_B
         );
         winterfellExternal.registerCanonicalProof(canonicalPqEnvelope, divInputs);
         divReq.proofPublicInputs = divInputs;

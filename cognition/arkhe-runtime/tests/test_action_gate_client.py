@@ -157,14 +157,16 @@ def test_encode_execute_request_v2_calldata_encodes_htn_metadata_and_action_scop
     assert raw_exec[:4] == _EXECUTE_REQUEST_V2_SELECTOR
     assert (len(raw_exec) - 4) % 32 == 0
 
-    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 17..20 são actionScope..parentReceiptHash.
+    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 18..23 são actionScope..preregManifestDigest.
     body = raw_exec[4:]
     assert int.from_bytes(body[0:32], "big") == 32
     tuple_base = body[32:]
-    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
-    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
-    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 3
-    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == action_scope
+    assert "0x" + tuple_base[19 * 32 : 20 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big") == 3
+    assert "0x" + tuple_base[21 * 32 : 22 * 32].hex() == parent_receipt_hash
+    assert int.from_bytes(tuple_base[22 * 32 : 23 * 32], "big") == 0
+    assert "0x" + tuple_base[23 * 32 : 24 * 32].hex() == "0x" + ("00" * 32)
 
 
 def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatch: Any) -> None:
@@ -264,10 +266,11 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
     sent_raw = bytes.fromhex(send_call[0][2:])
     assert sent_raw[:4] == _EXECUTE_REQUEST_V2_SELECTOR
     tuple_base = sent_raw[4 + 32 :]
-    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
-    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
-    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 4
-    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == action_scope
+    assert "0x" + tuple_base[19 * 32 : 20 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big") == 4
+    assert "0x" + tuple_base[21 * 32 : 22 * 32].hex() == parent_receipt_hash
+    assert int.from_bytes(tuple_base[22 * 32 : 23 * 32], "big") == 0
 
 
 def test_encode_execute_action_with_bitllm_receipt_calldata_matches_g4_abi() -> None:
