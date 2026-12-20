@@ -117,6 +117,10 @@ def build_training_metadata(
     jax_module: Any = None,
     numpy_module: Any = None,
     repo_dir: str | Path | None = None,
+    initial_model_sha256: str | None = None,
+    harness_sha256: str | None = None,
+    seeds: Sequence[int] | None = None,
+    compute_cost: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a validated ``rsi_training_metadata`` provenance envelope."""
     prov = build_provenance(
@@ -127,10 +131,25 @@ def build_training_metadata(
         numpy_module=numpy_module,
         repo_dir=repo_dir,
     )
+    payload_fields: dict[str, Any] = {}
+    if initial_model_sha256 is not None:
+        payload_fields["initial_model_sha256"] = str(initial_model_sha256)
+    if harness_sha256 is not None:
+        payload_fields["harness_sha256"] = str(harness_sha256)
+    if seeds is not None:
+        payload_fields["seeds"] = [int(s) for s in seeds]
+    elif "seed" in hyperparams:
+        payload_fields["seeds"] = [int(hyperparams["seed"])]
+    if compute_cost is not None:
+        payload_fields["compute_cost"] = {
+            "estimated_flops": float(compute_cost["estimated_flops"]),
+            "wall_clock_seconds": float(compute_cost["wall_clock_seconds"]),
+        }
     return rsi_evidence.build_provenance_envelope(
         artifact_kind="rsi_training_metadata",
         script_version=script_version,
         hyperparams=hyperparams,
+        payload_fields=payload_fields or None,
         git_commit=prov["git_commit"],
         timestamp_utc=prov["timestamp_utc"],
         versions=prov["versions"],

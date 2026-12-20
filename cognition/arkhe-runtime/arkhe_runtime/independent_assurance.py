@@ -27,6 +27,7 @@ alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F0-I
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import re
 import time
@@ -62,6 +63,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ForecastRecord,
     MeasurementRecord,
+    ShardVerificationReport,
     verify_measurement,
 )
 from arkhe_runtime.operational_governance import (
@@ -178,6 +180,7 @@ class ContaminationSignalKind(str, Enum):
     SPOOFED_CLEAN_AUDIT = "spoofed_clean_audit"
     DATASET_DIGEST_COLLISION = "dataset_digest_collision"
     METADATA_CONTAMINATION_MARKER = "metadata_contamination_marker"
+    SHARD_VERIFICATION_FAILURE = "shard_verification_failure"
 
 
 class IndependentAssuranceError(ExperimentContractError):
@@ -531,11 +534,12 @@ def _build_contamination_report(
     dataset_id: str,
     custody_digest: str,
     signals: Sequence[ContaminationEvidence],
+    shard_report_digest: str | None = None,
 ) -> ContaminationGuardReport:
     signal_tuple = tuple(signals)
     reasons = tuple(dict.fromkeys(sig.kind.value for sig in signal_tuple))
     clean = len(signal_tuple) == 0
-    payload = {
+    payload: dict[str, Any] = {
         "clean": clean,
         "custody_digest": custody_digest,
         "dataset_id": dataset_id,
@@ -552,6 +556,8 @@ def _build_contamination_report(
             for sig in signal_tuple
         ],
     }
+    if shard_report_digest is not None:
+        payload["shard_report_digest"] = shard_report_digest
     return ContaminationGuardReport(
         clean=clean,
         dataset_id=dataset_id,
@@ -559,6 +565,7 @@ def _build_contamination_report(
         signals=signal_tuple,
         reasons=reasons,
         report_digest=_sha256_domain(CONTAMINATION_GUARD_REPORT_DOMAIN, payload),
+        shard_report_digest=shard_report_digest,
     )
 
 
@@ -965,6 +972,7 @@ class ContaminationGuardReport:
     signals: tuple[ContaminationEvidence, ...]
     reasons: tuple[str, ...]
     report_digest: str
+    shard_report_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -988,6 +996,8 @@ class EvalSubmissionContaminationInput:
     expected_dataset_id: str | None = None
     ngram_size: int = 5
     max_ngram_overlap_ratio: float = 0.05
+    shard_verification_report: ShardVerificationReport | None = None
+    expected_shard_report_digest: str | None = None
 
 
 class ContaminationGuardCheck:
@@ -1108,6 +1118,115 @@ class ContaminationGuardCheck:
                     )
                 )
         return signals
+
+    def _check_shard_verification_report(
+        self,
+        report: Any,
+        *,
+        expected_report_digest: str | None = None,
+    ) -> tuple[str | None, list[ContaminationEvidence]]:
+        signals: list[ContaminationEvidence] = []
+        if not isinstance(report, ShardVerificationReport):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail="Relatório de verificação de shards em disco com tipo inválido (fail-closed).",
+                )
+            )
+            return None, signals
+
+        norm_digest = (
+            report.report_digest.strip().lower() if isinstance(report.report_digest, str) else ""
+        )
+        if not _is_hex_len(norm_digest, 64) or norm_digest == "0" * 64:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.report_digest",
+                    detail="report_digest de verificação de shards ausente, inválido ou zeroed (fail-closed).",
+                )
+            )
+            return None, signals
+
+        try:
+            recomputed_digest = report.compute_digest()
+        except ExperimentContractError as exc:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail=f"Relatório de verificação de shards inválido: {exc}",
+                )
+            )
+            return norm_digest, signals
+
+        if not hmac.compare_digest(norm_digest, recomputed_digest):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.report_digest",
+                    detail=(
+                        "report_digest de verificação de shards diverge do digest canônico "
+                        "recomputado (possível adulteração)."
+                    ),
+                )
+            )
+
+        if expected_report_digest is not None:
+            norm_expected = (
+                expected_report_digest.strip().lower()
+                if isinstance(expected_report_digest, str)
+                else ""
+            )
+            if not _is_hex_len(norm_expected, 64) or not hmac.compare_digest(
+                norm_digest, norm_expected
+            ):
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                        field_name="expected_shard_report_digest",
+                        detail="report_digest de verificação de shards não corresponde ao digest esperado.",
+                    )
+                )
+
+        if not report.verified_shards:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.verified_shards",
+                    detail="Relatório de verificação de shards sem shards verificados (fail-closed).",
+                )
+            )
+
+        rate_pct = report.eval_contamination_rate_pct
+        if (
+            isinstance(rate_pct, bool)
+            or not isinstance(rate_pct, (int, float))
+            or not math.isfinite(float(rate_pct))
+            or float(rate_pct) < 0.0
+        ):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report.eval_contamination_rate_pct",
+                    detail="eval_contamination_rate_pct inválido no relatório de shards (fail-closed).",
+                )
+            )
+        elif float(rate_pct) > 0.0:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.NGRAM_OVERLAP,
+                    field_name="shard_verification_report.eval_contamination_rate_pct",
+                    detail=(
+                        f"Verificador offline de shards reportou contaminação de avaliação "
+                        f"({float(rate_pct):.6f}%)."
+                    ),
+                    overlap_ratio=round(float(rate_pct) / 100.0, 6),
+                )
+            )
+
+        return norm_digest, signals
 
     def check_submission(
         self,
@@ -1322,10 +1441,30 @@ class ContaminationGuardCheck:
         if submission.submission_payload is not None:
             signals.extend(_scan_payload_for_contamination(submission.submission_payload))
 
+        shard_report_digest: str | None = None
+        if submission.shard_verification_report is not None:
+            shard_report_digest, shard_signals = self._check_shard_verification_report(
+                submission.shard_verification_report,
+                expected_report_digest=submission.expected_shard_report_digest,
+            )
+            signals.extend(shard_signals)
+        elif submission.expected_shard_report_digest is not None:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SHARD_VERIFICATION_FAILURE,
+                    field_name="shard_verification_report",
+                    detail=(
+                        "expected_shard_report_digest informado sem ShardVerificationReport "
+                        "correspondente (fail-closed)."
+                    ),
+                )
+            )
+
         return _build_contamination_report(
             dataset_id=str(submission.dataset_id).strip(),
             custody_digest=str(submission.custody_digest).strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
     def check_manifest_and_audit(
@@ -1365,6 +1504,7 @@ class ContaminationGuardCheck:
             )
         )
 
+        shard_report_digest: str | None = None
         if submission is not None:
             sub_with_expected = EvalSubmissionContaminationInput(
                 dataset_id=submission.dataset_id,
@@ -1384,14 +1524,18 @@ class ContaminationGuardCheck:
                 expected_dataset_id=(submission.expected_dataset_id or manifest.dataset.dataset_id),
                 ngram_size=submission.ngram_size,
                 max_ngram_overlap_ratio=submission.max_ngram_overlap_ratio,
+                shard_verification_report=submission.shard_verification_report,
+                expected_shard_report_digest=submission.expected_shard_report_digest,
             )
             sub_report = self.check_submission(sub_with_expected)
             signals.extend(sub_report.signals)
+            shard_report_digest = sub_report.shard_report_digest
 
         return _build_contamination_report(
             dataset_id=manifest.dataset.dataset_id.strip(),
             custody_digest=audit.custody_digest.strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
     def _submission_from_mapping(
@@ -1486,6 +1630,7 @@ class ContaminationGuardCheck:
                 )
             )
 
+        shard_report_digest: str | None = None
         if submission is not None:
             effective_sub = (
                 EvalSubmissionContaminationInput(
@@ -1499,7 +1644,10 @@ class ContaminationGuardCheck:
                 if current_manifest is not None
                 else submission
             )
-            signals.extend(self.check_submission(effective_sub).signals)
+            sub_report = self.check_submission(effective_sub)
+            signals.extend(sub_report.signals)
+            if sub_report.shard_report_digest is not None:
+                shard_report_digest = sub_report.shard_report_digest
 
         for item in extra_evidence:
             if isinstance(item, EvalSubmissionContaminationInput):
@@ -1515,10 +1663,20 @@ class ContaminationGuardCheck:
                     if current_manifest is not None
                     else item
                 )
-                signals.extend(self.check_submission(effective_item).signals)
+                item_report = self.check_submission(effective_item)
+                signals.extend(item_report.signals)
+                if item_report.shard_report_digest is not None:
+                    shard_report_digest = item_report.shard_report_digest
+            elif isinstance(item, ShardVerificationReport):
+                item_digest, shard_signals = self._check_shard_verification_report(item)
+                signals.extend(shard_signals)
+                if item_digest is not None:
+                    shard_report_digest = item_digest
             elif isinstance(item, ContaminationGuardReport):
                 if not item.clean:
                     signals.extend(item.signals)
+                if item.shard_report_digest is not None:
+                    shard_report_digest = item.shard_report_digest
             elif isinstance(item, Mapping):
                 lower_keys = {str(k).strip().lower() for k in item.keys()}
                 if lower_keys & _SUBMISSION_MAPPING_KEYS:
@@ -1533,6 +1691,7 @@ class ContaminationGuardCheck:
             dataset_id=dataset_id,
             custody_digest=bundle.f2_custody_digest.strip().lower(),
             signals=signals,
+            shard_report_digest=shard_report_digest,
         )
 
 
