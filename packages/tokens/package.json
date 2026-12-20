@@ -53,6 +53,7 @@
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
     "check": "pnpm run build && pnpm run test",
+    "slop:gate": "node scripts/build.mjs --gate",
     "pack:vendor": "node scripts/pack-vendor.mjs"
   }
 }

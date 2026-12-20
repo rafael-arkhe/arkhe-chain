@@ -1,3 +1,9 @@
+:root {
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
 .billing-page {
   display: flex;
   flex-direction: column;
@@ -39,7 +45,7 @@
   min-height: 40px;
   padding: 0 34px 0 14px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -54,7 +60,7 @@
   min-height: 40px;
   padding: 0 16px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -79,7 +85,7 @@
   min-height: 40px;
   padding: 0 16px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #1d4ed8;
   color: #ffffff;
   font-size: 13px;
@@ -121,7 +127,7 @@
   gap: 20px;
   padding: 20px;
   border: 1px solid var(--arkhe-border, #e2e8f0);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
 }
 
@@ -141,7 +147,7 @@
   display: inline-flex;
   align-items: center;
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #dce1ff;
   color: #0039b5;
   font-size: 11px;
@@ -182,7 +188,7 @@
   min-height: 40px;
   padding: 0 14px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -226,7 +232,7 @@
 
 .billing-panel {
   padding: 22px 24px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--arkhe-border, #e2e8f0);
   background: #ffffff;
 }
@@ -266,7 +272,7 @@
   align-items: center;
   gap: 6px;
   padding: 3px 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.4;
@@ -319,7 +325,7 @@
   position: relative;
   width: 100%;
   height: 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   background: var(--arkhe-surface-container);
   border: 1px solid var(--arkhe-input-border);
   overflow: hidden;
@@ -349,7 +355,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   border: 1px solid var(--arkhe-border, #e2e8f0);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #f8fafc;
 }
 
@@ -428,14 +434,14 @@
 .billing-swatch-local {
   width: 10px;
   height: 10px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   background: #1d4ed8;
 }
 
 .billing-swatch-stripe {
   width: 14px;
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
   background: #0f766e;
 }
 
@@ -443,14 +449,14 @@
   display: inline-flex;
   padding: 2px;
   border: 1px solid var(--border-control);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #f8fafc;
 }
 
 .billing-segmented button {
   padding: 5px 12px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--arkhe-muted, #64748b);
   font-size: 12px;
@@ -479,7 +485,7 @@
 .billing-chart-empty {
   padding: 36px 20px;
   border: 1px dashed var(--arkhe-border, #cbd5e1);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   text-align: center;
   font-size: 13px;
   color: var(--arkhe-muted, #64748b);
@@ -551,7 +557,7 @@
   align-items: flex-start;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   font-size: 13px;
   font-weight: 600;
   margin-bottom: 14px;
@@ -604,7 +610,7 @@
   gap: 8px;
   min-height: 40px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -644,7 +650,7 @@
   min-height: 34px;
   padding: 5px 11px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 12px;
@@ -683,7 +689,7 @@
   flex-wrap: wrap;
   padding: 10px 12px;
   border: 1px solid var(--arkhe-border, #e2e8f0);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
 }
 
@@ -708,7 +714,7 @@
   min-height: 32px;
   padding: 4px 8px;
   border: 1px solid var(--arkhe-border, #cbd5e1);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: #b91c1c;
   font-size: 12px;
@@ -730,7 +736,7 @@
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #f8fafc;
   padding: 2px 8px 2px 6px;
 }
@@ -779,7 +785,7 @@
   -webkit-appearance: none;
   width: 40px;
   height: 22px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   background: var(--arkhe-input-border);
   border: 1px solid var(--arkhe-input-border, #64748b);
   position: relative;
@@ -795,7 +801,7 @@
   left: 2px;
   width: 16px;
   height: 16px;
-  border-radius: 50%;
+  border-radius: var(--radius-lg);
   background: var(--arkhe-on-primary);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.25);
   transition: transform 0.2s ease;
@@ -835,7 +841,7 @@
   min-height: 40px;
   padding: 0 12px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -845,7 +851,7 @@
   width: 100%;
   min-height: 42px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #1d4ed8;
   color: #ffffff;
   font-size: 13px;
@@ -962,7 +968,7 @@
   min-height: 36px;
   padding: 6px 12px;
   border: 1px solid var(--arkhe-input-border, #64748b);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   color: var(--arkhe-ink, #0f172a);
   font-size: 13px;
@@ -986,7 +992,7 @@
 }
 
 .query-panel-loading[data-loading-state='loading'] {
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
 }
 
 @media (prefers-reduced-motion: reduce) {

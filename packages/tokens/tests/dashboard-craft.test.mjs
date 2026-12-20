@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -283,9 +284,10 @@ function collectCleanRealAppSnapshot(mod, contract, tokensCss) {
   const auditoriaCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/auditoria.css'), 'utf8');
   const billingCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/billing.css'), 'utf8');
   const intraUiTsx = readFileSync(join(repoRoot, 'apps/arkhe-intra/components/ui.tsx'), 'utf8');
+  const intraShellTsx = readFileSync(join(repoRoot, 'apps/arkhe-intra/components/shell.tsx'), 'utf8');
 
   const allCss = [tokensCss, chladniCss, preflightCss, auditoriaCss, billingCss].join('\n');
-  const allTemplates = [chladniHtml, preflightHtml, cockpitTs, c2paTs, solanaTs, intraUiTsx].join('\n');
+  const allTemplates = [chladniHtml, preflightHtml, cockpitTs, c2paTs, solanaTs, intraUiTsx, intraShellTsx].join('\n');
 
   const contrastPairs = [];
   for (const mode of ['dark', 'light']) {
@@ -614,4 +616,153 @@ test('gates SLOP-G0..G6 operam em modo fail-closed com códigos REJECTED_* deter
     () => mod.validateSlopAuditReport({ ...g5Res.report, verdict: 'UNKNOWN' }),
     /Veredito inválido/,
   );
+  assert.throws(
+    () => mod.validateSlopAuditReport({ ...g2Res.report, type_scale_ok: false, type_scale_failure_reason: '' }),
+    /type_scale_failure_reason/,
+  );
+});
+
+test('ratchet + baseline congelado (slop_baseline): (a) sem net-new passa, (b) novo hex hardcoded acima do baseline falha, (c) --strict falha se tell_score > 25', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+
+  assert.ok(mod.SLOP_BASELINE, 'SLOP_BASELINE deve ser exportado por @arkhe/tokens');
+  assert.equal(typeof mod.SLOP_BASELINE.commit, 'string');
+  assert.equal(typeof mod.SLOP_BASELINE.timestamp, 'string');
+  assert.deepEqual(Object.keys(mod.SLOP_BASELINE.counters).sort(), [
+    'distinct_uncontracted_hex',
+    'hardcoded',
+    'micro_text',
+    'off_scale_spacing',
+    'radius_scales_max',
+  ]);
+  assert.deepEqual(mod.SLOP_BASELINE.hard_gates_failed, []);
+  assert.ok(mod.SLOP_BASELINE.counters.radius_scales_max <= 3, 'Baseline congelado deve travar Shape Lock <= 3 escalas de raio');
+
+  const surfaceCssFiles = [
+    { name: 'apps/chladni-dashboard', css: readFileSync(join(repoRoot, 'apps/chladni-dashboard/public/dashboard.css'), 'utf8') },
+    { name: 'apps/preflight', css: readFileSync(join(repoRoot, 'apps/preflight/src/styles.css'), 'utf8') },
+    { name: 'apps/arkhe-intra/auditoria', css: readFileSync(join(repoRoot, 'apps/arkhe-intra/app/auditoria.css'), 'utf8') },
+    { name: 'apps/arkhe-intra/billing', css: readFileSync(join(repoRoot, 'apps/arkhe-intra/app/billing.css'), 'utf8') },
+  ];
+
+  // Shape Lock (<= 3 escalas sm/md/lg) e zero border-radius hardcoded em px/rem nos 4 CSS tocados
+  for (const cssVar of ['--radius-sm: 4px;', '--radius-md: 6px;', '--radius-lg: 8px;']) {
+    assert.ok(tokensCss.includes(cssVar), `tokens.css deve expor ${cssVar}`);
+  }
+  for (const entry of surfaceCssFiles) {
+    const hardcodedRadius = [...entry.css.matchAll(/border-radius\s*:\s*([^;{}]+);/gi)]
+      .map((m) => m[1].trim())
+      .filter((v) => v !== '0' && v !== '0px' && !v.includes('var(--radius-'));
+    assert.deepEqual(hardcodedRadius, [], `${entry.name} não deve manter border-radius hardcoded: ${hardcodedRadius.join(', ')}`);
+  }
+
+  const realCounters = mod.measureSurfaceSlopCounters(surfaceCssFiles);
+  assert.ok(realCounters.radius_scales_max <= 3, `radius_scales_max=${realCounters.radius_scales_max} deve ser <= 3`);
+
+  const cleanEval = mod.evaluateSlopGates(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+
+  // (a) Execução em modo ratchet sem net-new violations passa
+  const ratchetPass = mod.evaluateSlopRatchet(cleanEval, { counters: realCounters });
+  assert.equal(ratchetPass.mode, 'ratchet');
+  assert.equal(ratchetPass.passed, true, `Modo ratchet deve passar sem net-new violations: ${JSON.stringify(ratchetPass.reasons)}`);
+  assert.deepEqual(ratchetPass.netNewViolations, []);
+
+  // (b) Adição de hex hardcoded novo acima do baseline falha em modo ratchet
+  const regressedFiles = [
+    ...surfaceCssFiles.slice(0, -1),
+    { name: 'apps/arkhe-intra/billing', css: surfaceCssFiles[3].css + '\n.slop-test-regression { color: #fe01dc; }\n' },
+  ];
+  const regressedCounters = mod.measureSurfaceSlopCounters(regressedFiles);
+  const ratchetFail = mod.evaluateSlopRatchet(cleanEval, { counters: regressedCounters });
+  assert.equal(ratchetFail.passed, false, 'Adição de hex hardcoded novo acima do baseline deve falhar no modo ratchet');
+  assert.ok(
+    ratchetFail.netNewViolations.some((v) => v.counter === 'hardcoded' && v.delta === 1),
+    'Deve acusar net-new violation em hardcoded (+1)',
+  );
+  assert.ok(
+    ratchetFail.netNewViolations.some((v) => v.counter === 'distinct_uncontracted_hex' && v.delta === 1),
+    'Deve acusar net-new violation em distinct_uncontracted_hex (+1)',
+  );
+
+  // (c) Modo --strict falha se tell_score > 25 (mesmo sem net-new violations em ratchet)
+  const highScoreSnap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  highScoreSnap.tokens.hardcodedViolations = ['legacy-hex'];
+  highScoreSnap.typography.minBodyFontPx = 11;
+  highScoreSnap.typography.dimBodyMatches = ['text-zinc-500'];
+  highScoreSnap.color.defaultPaletteBrandMatches = ['indigo-600'];
+  const highScoreEval = mod.evaluateSlopGates(highScoreSnap);
+  assert.ok(highScoreEval.report.tell_score > 25, `tell_score esperado > 25, obtido ${highScoreEval.report.tell_score}`);
+
+  const ratchetLegacyOk = mod.evaluateSlopRatchet(highScoreEval, { counters: realCounters });
+  assert.equal(ratchetLegacyOk.passed, true, 'Modo ratchet deve tolerar score legado sem net-new violations nem regressão de hard gate');
+
+  const strictFail = mod.evaluateSlopRatchet(highScoreEval, { strict: true, counters: realCounters });
+  assert.equal(strictFail.mode, 'strict');
+  assert.equal(strictFail.passed, false, 'Modo --strict deve falhar quando tell_score > 25');
+  assert.ok(strictFail.reasons.some((r) => r.includes('tell_score')), 'Motivo do modo --strict deve citar tell_score');
+
+  // CLI slop:gate funciona em modo ratchet e --strict sobre a superfície real
+  const cliOut = execFileSync(process.execPath, [join(pkgRoot, 'scripts/build.mjs'), '--gate', '--strict'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.match(cliOut, /^tell_score_formula:$/m);
+  assert.match(cliOut, /"passed": true/);
+});
+
+test('type_scale_ok: false emite type_scale_failure_reason nomeado e tell_score_formula é exposto e validado no slop_audit_report.yaml (cap em 100)', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.typography.typeScaleSteps = 9;
+  snap.typography.typeScaleDivergences = [
+    {
+      component: 'apps/arkhe-intra/app/billing.css',
+      rule: 'SLOP-I6/typography.modularScalePx',
+      detail: '9 degraus tipográficos distintos fora da faixa contratada [4, 6]',
+    },
+  ];
+  const res = mod.evaluateSlopGates(snap);
+  assert.equal(res.report.type_scale_ok, false);
+  assert.match(res.report.type_scale_failure_reason, /apps\/arkhe-intra\/app\/billing\.css/);
+  assert.match(res.report.type_scale_failure_reason, /SLOP-I6/);
+
+  const yamlText = mod.serializeSlopAuditReportYaml(res.report);
+  assert.match(yamlText, /^type_scale_ok:\s*false$/m);
+  assert.match(yamlText, /^type_scale_failure_reason:\s*".*billing\.css.*"/m);
+  assert.match(yamlText, /^tell_score_formula:$/m);
+  assert.match(yamlText, /^  weights:$/m);
+  assert.match(yamlText, /^  computation:/m);
+  assert.match(yamlText, /^  total:\s*5$/m);
+  assert.match(yamlText, /^  tell_score:\s*5$/m);
+  assert.match(yamlText, /^  note:/m);
+
+  const roundTrip = mod.validateSlopAuditReport(yamlText);
+  assert.deepEqual(roundTrip, res.report);
+
+  // Cap em 100 quando soma bruta (total) excede 100
+  const capSnap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  capSnap.build.tokensCssPresent = false;
+  capSnap.tokens.hardcodedViolations = ['#111'];
+  capSnap.tokens.contractDrift = true;
+  capSnap.tokens.removedBaselineTokens = ['--craft-duration-fast'];
+  capSnap.typography.minBodyFontPx = 10;
+  capSnap.typography.dimBodyMatches = ['text-zinc-500'];
+  capSnap.typography.gradientHeadingMatches = ['bg-clip-text'];
+  capSnap.color.contrastPairs = [{ fg: '#555555', bg: '#555555', minRatio: 4.5 }];
+  capSnap.color.pureBlackGlowMatches = ['#000'];
+  capSnap.layout.nestedCardMatches = ['card>card'];
+  capSnap.motion.reducedMotionCollapsesTo0ms = false;
+  capSnap.a11y.interactiveDivMatches = ['<div onClick={x}>'];
+  capSnap.a11y.unlabeledInputs = ['<input>'];
+  const capRes = mod.evaluateSlopGates(capSnap);
+  assert.ok(capRes.report.tell_score_formula.total > 100, 'Soma bruta deve exceder 100');
+  assert.equal(capRes.report.tell_score_formula.tell_score, 100, 'tell_score deve sofrer cap em 100');
+  assert.equal(capRes.report.tell_score, 100);
+  const capYaml = mod.serializeSlopAuditReportYaml(capRes.report);
+  assert.deepEqual(mod.validateSlopAuditReport(capYaml), capRes.report);
 });
