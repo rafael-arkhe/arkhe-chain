@@ -169,6 +169,7 @@ fn build_boundary_state(
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(AcalMonitorService::new()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     })
 }
 

@@ -154,3 +154,83 @@ tests:
               description: "Service arkhe-runtime sustained arkhe_acal_metacognitive_noise > 0.70 for >5m."
               runbook_url: "ops/runbooks/slo-alerts.md#arkheacalmetacognitivenoisehigh"
 
+  - interval: 1m
+    input_series:
+      # Fail-closed OOD HOLD transition on arkhe-runtime (>= 1 increment in 5m)
+      - series: 'arkhe_acal_ood_hold_total{service="arkhe-runtime"}'
+        values: '0 1x9'
+      - series: 'arkhe_acal_ood_distance{service="arkhe-runtime"}'
+        values: '0.15 0.92x9'
+      # Runtime SLO envelope breaches across latency (degraded) and error rate (hold)
+      - series: 'arkhe_slo_envelope_breach_total{kind="latency_budget_exceeded",action="degraded"}'
+        values: '0 1x9'
+      - series: 'arkhe_slo_envelope_breach_total{kind="error_rate_budget_exceeded",action="hold"}'
+        values: '0 2x9'
+
+    promql_expr_test:
+      - expr: arkhe:acal_ood_distance:max5m{service="arkhe-runtime"}
+        eval_time: 3m
+        exp_samples:
+          - labels: 'arkhe:acal_ood_distance:max5m{service="arkhe-runtime"}'
+            value: 0.92
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheAcalOodHoldTriggered
+        exp_alerts:
+          - exp_labels:
+              service: arkhe-runtime
+              severity: critical
+              slo: acal-ood-regime
+              pager: oncall-sre
+            exp_annotations:
+              summary: "ACAL OOD regime shift triggered HOLD on arkhe-runtime"
+              description: "Service arkhe-runtime recorded >=1 fail-closed OOD HOLD transition in the last 5m (arkhe_acal_ood_hold_total). Inspect GET /v1/acal/snapshot and arkhe_acal_ood_distance."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheacaloodholdtriggered"
+
+      - eval_time: 3m
+        alertname: ArkheRuntimeSloEnvelopeBreach
+        exp_alerts:
+          - exp_labels:
+              kind: latency_budget_exceeded
+              action: degraded
+              severity: warning
+              slo: runtime-slo-envelope
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Runtime SLO envelope breach (latency_budget_exceeded / degraded)"
+              description: "Runtime emitted >=1 slo_envelope_breach event in the last 5m for kind=latency_budget_exceeded with action=degraded. Inspect arkhe_slo_envelope_breach_total and structured slo_envelope_breach logs."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheruntimesloenvelopebreach"
+          - exp_labels:
+              kind: error_rate_budget_exceeded
+              action: hold
+              severity: warning
+              slo: runtime-slo-envelope
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Runtime SLO envelope breach (error_rate_budget_exceeded / hold)"
+              description: "Runtime emitted >=1 slo_envelope_breach event in the last 5m for kind=error_rate_budget_exceeded with action=hold. Inspect arkhe_slo_envelope_breach_total and structured slo_envelope_breach logs."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheruntimesloenvelopebreach"
+
+  - interval: 1m
+    input_series:
+      # Stable/nominal counters with no new increments (zero and historical constant): must NOT fire
+      - series: 'arkhe_acal_ood_hold_total{service="arkhe-runtime"}'
+        values: '0x10'
+      - series: 'arkhe_acal_ood_hold_total{service="arkhe-provenance-mcp"}'
+        values: '5x10'
+      - series: 'arkhe_acal_ood_distance{service="arkhe-runtime"}'
+        values: '0.12x10'
+      - series: 'arkhe_slo_envelope_breach_total{kind="latency_budget_exceeded",action="degraded"}'
+        values: '0x10'
+      - series: 'arkhe_slo_envelope_breach_total{kind="error_rate_budget_exceeded",action="hold"}'
+        values: '3x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheAcalOodHoldTriggered
+        exp_alerts: []
+
+      - eval_time: 8m
+        alertname: ArkheRuntimeSloEnvelopeBreach
+        exp_alerts: []
