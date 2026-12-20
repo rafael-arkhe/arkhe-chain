@@ -88,6 +88,19 @@
   gap: 6px;
 }
 
+.auditoria-date-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auditoria-preset-btn.active {
+  background: #dbe1ff;
+  border-color: #003ea8;
+  color: #003ea8;
+}
+
 .auditoria-table-panel {
   padding: 0 !important;
   overflow: hidden;
