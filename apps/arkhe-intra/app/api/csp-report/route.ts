@@ -6,6 +6,8 @@ const LOW_VOLUME_THRESHOLD = 5;
 
 type Classification =
   | 'NOISE_EXTENSION'
+  | 'NOISE_OLD_BROWSER'
+  | 'NOISE_CRAWLER'
   | 'NOISE_LOW_VOLUME'
   | 'NOISE_INCOMPLETE'
   | 'LEGITIMATE_FIRST_PARTY'
@@ -28,19 +30,29 @@ function originOf(url: string): string {
   }
 }
 
-function classifyReport(report: Record<string, unknown>, selfOrigin: string): Classification {
+function classifyReport(
+  report: Record<string, unknown>,
+  userAgent: string,
+  selfOrigin: string,
+): Classification {
   const sourceFile = typeof report['source-file'] === 'string' ? report['source-file'] : '';
   const blockedUri = typeof report['blocked-uri'] === 'string' ? report['blocked-uri'] : '';
   const effectiveDirective =
     typeof report['effective-directive'] === 'string' ? report['effective-directive'] : '';
 
-  if (sourceFile.startsWith('chrome-extension://') || sourceFile.startsWith('moz-extension://')) {
+  if (/^(?:chrome|moz|safari|edge)-extension:\/\//i.test(sourceFile)) {
     return 'NOISE_EXTENSION';
   }
   if (effectiveDirective === 'require-trusted-types-for' && !blockedUri) {
     return 'NOISE_EXTENSION';
   }
-  if (blockedUri && blockedUri.startsWith(selfOrigin)) {
+  if (/MSIE|Trident|Version\/1[0-5]\./i.test(userAgent)) {
+    return 'NOISE_OLD_BROWSER';
+  }
+  if (/HeadlessChrome|bot|crawler|spider/i.test(userAgent)) {
+    return 'NOISE_CRAWLER';
+  }
+  if (blockedUri && (blockedUri.startsWith(selfOrigin) || blockedUri === 'self')) {
     return 'LEGITIMATE_FIRST_PARTY';
   }
   if (!effectiveDirective && !blockedUri) {
@@ -76,6 +88,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   const selfOrigin = request.nextUrl.origin;
+  const userAgent = request.headers.get('user-agent') || '';
   const now = Date.now();
 
   // Fire-and-forget processing; respond 204 immediately.
@@ -102,6 +115,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             'blocked-uri': blocked,
             'source-file': report['source-file'] ?? report.sourceFile,
           },
+          userAgent,
           selfOrigin,
         );
         recordSummary(key, classification, now);
