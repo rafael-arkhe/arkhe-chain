@@ -46,9 +46,10 @@ use arkhe_federation_proto::{
     EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt, FederationQuarantineService,
     FederationQuarantineServiceClient, FederationQuarantineServiceServer, FormalVerdict,
     FormalVerificationServiceClient, HubChannelConfig, HubClientRegistry, HubEndpointSpec,
-    LogicalClock, MtlsMaterials, NetworkQuarantineOrder, PersistentHubClientRegistry, PrepareVote,
-    ProposeRequest, ProposeVerdictRequest, QuarantineAck, WorkIntent as ProtoWorkIntent,
-    DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION, REQUIRED_LEAN_KERNEL_MODE,
+    LogicalClock, MtlsMaterials, NetworkQuarantineOrder, OodHoldState, PersistentHubClientRegistry,
+    PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
+    WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{
@@ -1791,6 +1792,11 @@ impl FederationCoordinator {
             acked_at_unix: now_unix,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if active {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::Nominal as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.config.runtime_signing_key);
         Ok(ack)
@@ -2643,6 +2649,7 @@ impl FederationCoordinator {
                 canonical_digest: Vec::new(),
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::OodHold as i32,
             };
             sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
             let snapshot = quarantine_order_to_snapshot(&order);
@@ -3438,6 +3445,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                 canonical_digest: Vec::new(),
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             let order_digest =
                 sign_quarantine_order(&mut order, &self.coordinator.config.runtime_signing_key);
@@ -3627,6 +3635,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                 acked_at_unix: now,
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             sign_quarantine_ack(&mut ack, &self.coordinator.config.runtime_signing_key);
             return Ok(Response::new(ack));
@@ -3641,6 +3650,11 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
             acked_at_unix: now,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if self.coordinator.active_quarantine(now).is_some() {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::Nominal as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.coordinator.config.runtime_signing_key);
         Ok(Response::new(ack))
