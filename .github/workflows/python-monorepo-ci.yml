@@ -135,6 +135,7 @@ jobs:
             --ignore=cognition/arkhe-runtime/tests/test_lifelong_stylus_gate.py \
             --ignore=cognition/arkhe-runtime/tests/test_lifelong_onchain.py \
             --ignore=cognition/arkhe-runtime/tests/test_ethercat_embodiment.py \
+            tests/e2e/test_model_registry_pin_promote.py \
             python/packages/causal-topological-blockchain/tests \
             python/packages/catedral-os/tests \
             python/packages/arkhe-rf/tests \
