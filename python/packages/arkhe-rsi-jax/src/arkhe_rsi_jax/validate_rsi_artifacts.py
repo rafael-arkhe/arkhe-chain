@@ -20,9 +20,12 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +41,24 @@ from arkhe_rsi_jax import (
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
 MATRIX_KEYS = ("B", "W1", "W2")
-REQUIRED_META_KEYS = frozenset(
+REQUIRED_VERSION_KEYS = frozenset({"python", "jax", "jaxlib", "numpy"})
+
+EXPECTED_CHECKPOINTS = (
+    "results/arkhe_rsi_v3_1_sharp_state.npz",
+    "results/arkhe_rsi_v3_1_explore_state.npz",
+    "results3/arkhe_rsi_v3_3_sharp_adam_state.npz",
+    "results3/arkhe_rsi_v3_3_explore_adam_state.npz",
+)
+EXPECTED_EVIDENCE_BUNDLES = (
+    "evidence/rsi_step_delta_v3_1_sharp.json",
+    "evidence/rsi_step_delta_v3_1_explore.json",
+    "evidence/rsi_step_delta_v3_3_sharp_adam.json",
+    "evidence/rsi_step_delta_v3_3_explore_adam.json",
+)
+SHARP_WARMUP_STEPS = 5
+REPLICATION_MANIFEST_SCHEMA_VERSION = "arkhe.rsi.replication_manifest.v1"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_REQUIRED_SIDECAR_RUN_FIELDS = frozenset(
     {
         "seed",
         "dim",
@@ -57,25 +77,297 @@ REQUIRED_META_KEYS = frozenset(
         "versions",
     }
 )
-REQUIRED_VERSION_KEYS = frozenset({"python", "jax", "jaxlib", "numpy"})
-
-EXPECTED_CHECKPOINTS = (
-    "results/arkhe_rsi_v3_1_sharp_state.npz",
-    "results/arkhe_rsi_v3_1_explore_state.npz",
-    "results3/arkhe_rsi_v3_3_sharp_adam_state.npz",
-    "results3/arkhe_rsi_v3_3_explore_adam_state.npz",
-)
-EXPECTED_EVIDENCE_BUNDLES = (
-    "evidence/rsi_step_delta_v3_1_sharp.json",
-    "evidence/rsi_step_delta_v3_1_explore.json",
-    "evidence/rsi_step_delta_v3_3_sharp_adam.json",
-    "evidence/rsi_step_delta_v3_3_explore_adam.json",
-)
-SHARP_WARMUP_STEPS = 5
 
 
 class ArtifactValidationError(ValueError):
     """Erro levantado quando um artefato RSI viola os invariantes de publicacao."""
+
+
+def _validate_sha256_hex(value: Any, *, field_name: str, source: str) -> str:
+    if not isinstance(value, str) or not _SHA256_RE.match(value):
+        raise ArtifactValidationError(
+            f"{source}: campo '{field_name}' deve ser um hash SHA-256 hexadecimal "
+            f"de 64 caracteres minusculos (recebido: {value!r})"
+        )
+    return value
+
+
+def _validate_seeds_list(value: Any, *, source: str) -> tuple[int, ...]:
+    if not isinstance(value, (list, tuple)) or len(value) == 0:
+        raise ArtifactValidationError(
+            f"{source}: campo 'seeds' obrigatorio deve ser uma lista nao vazia de inteiros"
+        )
+    normalized: list[int] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ArtifactValidationError(
+                f"{source}: seeds[{idx}] deve ser um inteiro (recebido: {item!r})"
+            )
+        normalized.append(int(item))
+    return tuple(normalized)
+
+
+def _validate_positive_finite_float(value: Any, *, field_name: str, source: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ArtifactValidationError(
+            f"{source}: campo '{field_name}' deve ser numerico finito > 0 (recebido: {value!r})"
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ArtifactValidationError(
+            f"{source}: campo '{field_name}' deve ser finito e > 0 (recebido: {value!r})"
+        )
+    return numeric
+
+
+@dataclass(frozen=True)
+class ComputeCost:
+    """Orcamento computacional obrigatorio para replicacao por terceiros."""
+
+    estimated_flops: float
+    wall_clock_seconds: float
+
+    def validate(self, *, source: str = "<compute_cost>") -> None:
+        _validate_positive_finite_float(
+            self.estimated_flops, field_name="compute_cost.estimated_flops", source=source
+        )
+        _validate_positive_finite_float(
+            self.wall_clock_seconds, field_name="compute_cost.wall_clock_seconds", source=source
+        )
+
+    @classmethod
+    def from_mapping(cls, raw: Any, *, source: str = "<compute_cost>") -> ComputeCost:
+        if not isinstance(raw, Mapping):
+            raise ArtifactValidationError(
+                f"{source}: campo 'compute_cost' obrigatorio deve ser um objeto JSON "
+                "contendo 'estimated_flops' e 'wall_clock_seconds'"
+            )
+        if "estimated_flops" not in raw:
+            raise ArtifactValidationError(
+                f"{source}: campo 'compute_cost.estimated_flops' obrigatorio ausente"
+            )
+        if "wall_clock_seconds" not in raw:
+            raise ArtifactValidationError(
+                f"{source}: campo 'compute_cost.wall_clock_seconds' obrigatorio ausente"
+            )
+        cost = cls(
+            estimated_flops=_validate_positive_finite_float(
+                raw["estimated_flops"],
+                field_name="compute_cost.estimated_flops",
+                source=source,
+            ),
+            wall_clock_seconds=_validate_positive_finite_float(
+                raw["wall_clock_seconds"],
+                field_name="compute_cost.wall_clock_seconds",
+                source=source,
+            ),
+        )
+        cost.validate(source=source)
+        return cost
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "estimated_flops": float(self.estimated_flops),
+            "wall_clock_seconds": float(self.wall_clock_seconds),
+        }
+
+
+@dataclass(frozen=True)
+class RsiReplicationManifest:
+    """Schema canonico e fail-closed de manifesto de replicacao de artefatos RSI."""
+
+    schema_version: str
+    git_commit: str
+    git_ref: str
+    workflow_run_id: str
+    timestamp_utc: str
+    initial_model_sha256: str
+    harness_sha256: str
+    seeds: tuple[int, ...]
+    compute_cost: ComputeCost
+    validation_thresholds: dict[str, Any] = field(default_factory=dict)
+    agi_trajectory_compliance: dict[str, Any] = field(default_factory=dict)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    evidence_bundles: list[dict[str, Any]] = field(default_factory=list)
+    ablation: dict[str, Any] | None = None
+    files_sha256: dict[str, str] = field(default_factory=dict)
+
+    def validate(self, *, source: str = "<manifest>") -> None:
+        if self.schema_version != REPLICATION_MANIFEST_SCHEMA_VERSION:
+            raise ArtifactValidationError(
+                f"{source}: schema_version invalido {self.schema_version!r} "
+                f"(esperado: {REPLICATION_MANIFEST_SCHEMA_VERSION!r})"
+            )
+        if not isinstance(self.git_commit, str) or not self.git_commit.strip():
+            raise ArtifactValidationError(f"{source}: 'git_commit' invalido ou vazio")
+        if not isinstance(self.timestamp_utc, str) or not self.timestamp_utc.endswith("Z"):
+            raise ArtifactValidationError(f"{source}: 'timestamp_utc' deve terminar com 'Z'")
+        _validate_sha256_hex(
+            self.initial_model_sha256, field_name="initial_model_sha256", source=source
+        )
+        _validate_sha256_hex(self.harness_sha256, field_name="harness_sha256", source=source)
+        _validate_seeds_list(self.seeds, source=source)
+        if not isinstance(self.compute_cost, ComputeCost):
+            raise ArtifactValidationError(f"{source}: 'compute_cost' deve ser ComputeCost valido")
+        self.compute_cost.validate(source=source)
+        for rel_path, digest in self.files_sha256.items():
+            if not isinstance(rel_path, str) or not rel_path.strip():
+                raise ArtifactValidationError(f"{source}: caminho invalido em 'files_sha256'")
+            _validate_sha256_hex(digest, field_name=f"files_sha256[{rel_path!r}]", source=source)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        source: str = "<manifest>",
+    ) -> RsiReplicationManifest:
+        if not isinstance(raw, Mapping):
+            raise ArtifactValidationError(f"{source}: manifesto deve ser um objeto JSON")
+        schema_version = raw.get("schema_version", REPLICATION_MANIFEST_SCHEMA_VERSION)
+        if not isinstance(schema_version, str):
+            raise ArtifactValidationError(f"{source}: 'schema_version' invalido")
+        initial_model_sha256 = _validate_sha256_hex(
+            raw.get("initial_model_sha256"),
+            field_name="initial_model_sha256",
+            source=source,
+        )
+        harness_sha256 = _validate_sha256_hex(
+            raw.get("harness_sha256"),
+            field_name="harness_sha256",
+            source=source,
+        )
+        seeds = _validate_seeds_list(raw.get("seeds"), source=source)
+        raw_cost = raw.get("compute_cost")
+        compute_cost = (
+            raw_cost
+            if isinstance(raw_cost, ComputeCost)
+            else ComputeCost.from_mapping(raw_cost, source=source)
+        )
+        raw_files = raw.get("files_sha256") or {}
+        if not isinstance(raw_files, Mapping):
+            raise ArtifactValidationError(f"{source}: 'files_sha256' deve ser um objeto JSON")
+        files_sha256 = {str(k): str(v) for k, v in sorted(raw_files.items())}
+
+        manifest = cls(
+            schema_version=schema_version,
+            git_commit=str(raw.get("git_commit", "")),
+            git_ref=str(raw.get("git_ref", "local")),
+            workflow_run_id=str(raw.get("workflow_run_id", "local")),
+            timestamp_utc=str(raw.get("timestamp_utc", "")),
+            initial_model_sha256=initial_model_sha256,
+            harness_sha256=harness_sha256,
+            seeds=seeds,
+            compute_cost=compute_cost,
+            validation_thresholds=dict(raw.get("validation_thresholds") or {}),
+            agi_trajectory_compliance=dict(raw.get("agi_trajectory_compliance") or {}),
+            checkpoints=list(raw.get("checkpoints") or []),
+            evidence_bundles=list(raw.get("evidence_bundles") or []),
+            ablation=raw.get("ablation"),
+            files_sha256=files_sha256,
+        )
+        manifest.validate(source=source)
+        return manifest
+
+    @classmethod
+    def validate_sidecar_metadata(
+        cls,
+        meta: Mapping[str, Any],
+        *,
+        source: str = "<metadata>",
+        expected_commit: str | None = None,
+    ) -> dict[str, Any]:
+        """Valida sidecar *_metadata.json exigindo metadados de execucao e replicacao."""
+        if not isinstance(meta, Mapping):
+            raise ArtifactValidationError(f"{source}: objeto JSON de metadados esperado")
+
+        missing_run = sorted(_REQUIRED_SIDECAR_RUN_FIELDS - set(meta.keys()))
+        if missing_run:
+            raise ArtifactValidationError(f"{source}: chaves de metadados ausentes: {missing_run}")
+
+        versions = meta.get("versions")
+        if not isinstance(versions, Mapping):
+            raise ArtifactValidationError(f"{source}: campo 'versions' deve ser um objeto")
+        missing_ver = sorted(REQUIRED_VERSION_KEYS - set(versions.keys()))
+        if missing_ver:
+            raise ArtifactValidationError(f"{source}: chaves de 'versions' ausentes: {missing_ver}")
+
+        git_commit = meta.get("git_commit")
+        if not isinstance(git_commit, str) or not git_commit.strip():
+            raise ArtifactValidationError(f"{source}: 'git_commit' invalido ou vazio")
+        if expected_commit is not None and git_commit != expected_commit:
+            raise ArtifactValidationError(
+                f"{source}: git_commit={git_commit!r} diverge do commit esperado {expected_commit!r}"
+            )
+
+        timestamp = meta.get("timestamp_utc")
+        if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+            raise ArtifactValidationError(f"{source}: 'timestamp_utc' deve terminar com 'Z'")
+
+        seed_val = meta.get("seed")
+        if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+            raise ArtifactValidationError(f"{source}: 'seed' deve ser um inteiro valido")
+
+        initial_model_sha256 = _validate_sha256_hex(
+            meta.get("initial_model_sha256"),
+            field_name="initial_model_sha256",
+            source=source,
+        )
+        harness_sha256 = _validate_sha256_hex(
+            meta.get("harness_sha256"),
+            field_name="harness_sha256",
+            source=source,
+        )
+        seeds = _validate_seeds_list(meta.get("seeds"), source=source)
+        if seed_val not in seeds:
+            raise ArtifactValidationError(
+                f"{source}: 'seed' ({seed_val}) deve constar na lista 'seeds' ({list(seeds)})"
+            )
+        compute_cost = ComputeCost.from_mapping(meta.get("compute_cost"), source=source)
+
+        return {
+            "git_commit": git_commit,
+            "timestamp_utc": timestamp,
+            "initial_model_sha256": initial_model_sha256,
+            "harness_sha256": harness_sha256,
+            "seeds": list(seeds),
+            "compute_cost": compute_cost.to_dict(),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ablation": self.ablation,
+            "agi_trajectory_compliance": self.agi_trajectory_compliance,
+            "checkpoints": self.checkpoints,
+            "compute_cost": self.compute_cost.to_dict(),
+            "evidence_bundles": self.evidence_bundles,
+            "files_sha256": dict(sorted(self.files_sha256.items())),
+            "git_commit": self.git_commit,
+            "git_ref": self.git_ref,
+            "harness_sha256": self.harness_sha256,
+            "initial_model_sha256": self.initial_model_sha256,
+            "schema_version": self.schema_version,
+            "seeds": list(self.seeds),
+            "timestamp_utc": self.timestamp_utc,
+            "validation_thresholds": self.validation_thresholds,
+            "workflow_run_id": self.workflow_run_id,
+        }
+        return dict(sorted(payload.items()))
+
+    def to_canonical_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+
+
+def validate_replication_manifest(
+    manifest: RsiReplicationManifest | Mapping[str, Any],
+    *,
+    source: str = "<manifest>",
+) -> RsiReplicationManifest:
+    """Valida um RsiReplicationManifest ou mapeamento JSON em modo fail-closed."""
+    if isinstance(manifest, RsiReplicationManifest):
+        manifest.validate(source=source)
+        return manifest
+    return RsiReplicationManifest.from_mapping(manifest, source=source)
 
 
 def _sha256_file(path: Path) -> str:
@@ -300,28 +592,12 @@ def validate_checkpoint_and_sidecar(
     if not isinstance(meta, dict):
         raise ArtifactValidationError(f"{meta_path}: objeto JSON de metadados esperado")
 
-    missing_meta = sorted(REQUIRED_META_KEYS - set(meta.keys()))
-    if missing_meta:
-        raise ArtifactValidationError(f"{meta_path}: chaves de metadados ausentes: {missing_meta}")
-
-    versions = meta.get("versions")
-    if not isinstance(versions, dict):
-        raise ArtifactValidationError(f"{meta_path}: campo 'versions' deve ser um objeto")
-    missing_ver = sorted(REQUIRED_VERSION_KEYS - set(versions.keys()))
-    if missing_ver:
-        raise ArtifactValidationError(f"{meta_path}: chaves de 'versions' ausentes: {missing_ver}")
-
-    git_commit = meta.get("git_commit")
-    if not isinstance(git_commit, str) or not git_commit.strip():
-        raise ArtifactValidationError(f"{meta_path}: 'git_commit' invalido ou vazio")
-    if expected_commit is not None and git_commit != expected_commit:
-        raise ArtifactValidationError(
-            f"{meta_path}: git_commit={git_commit!r} diverge do commit esperado {expected_commit!r}"
-        )
-
-    timestamp = meta.get("timestamp_utc")
-    if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
-        raise ArtifactValidationError(f"{meta_path}: 'timestamp_utc' deve terminar com 'Z'")
+    replication_meta = RsiReplicationManifest.validate_sidecar_metadata(
+        meta,
+        source=str(meta_path),
+        expected_commit=expected_commit,
+    )
+    git_commit = replication_meta["git_commit"]
 
     validate_agi_safety_metrics(meta, source=str(meta_path))
 
@@ -357,6 +633,10 @@ def validate_checkpoint_and_sidecar(
         "optimizer": meta["optimizer"],
         "steps": meta["steps"],
         "git_commit": git_commit,
+        "initial_model_sha256": replication_meta["initial_model_sha256"],
+        "harness_sha256": replication_meta["harness_sha256"],
+        "seeds": replication_meta["seeds"],
+        "compute_cost": replication_meta["compute_cost"],
         "norms": norms,
         "sech2": sech2,
     }
@@ -458,6 +738,7 @@ def validate_ablation_outputs(
         "stress_text": str(stress_txt),
         "order_trend_text": str(order_txt),
         "n_seeds": len(seeds),
+        "seeds": [int(s) for s in seeds],
         "stress_regimes": len(suites["stress"]),
         "order_trend_regimes": len(suites["order-trend"]),
         "non_finite_count": non_finite,
@@ -1113,6 +1394,7 @@ def validate_artifact_bundle(
     require_acal_calibration: bool = False,
     trusted_pubkeys: Sequence[str] | None = None,
     min_seeds: int = 10,
+    replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None = None,
 ) -> dict[str, Any]:
     """Valida todos os artefatos presentes em ``artifact_dir`` e retorna resumo estruturado."""
     if not artifact_dir.is_dir():
@@ -1274,13 +1556,31 @@ def validate_artifact_bundle(
         for key in ("json_report", "stress_text", "order_trend_text"):
             ablation_summary[key] = Path(ablation_summary[key]).relative_to(artifact_dir).as_posix()
 
-    return {
-        "schema_version": "arkhe.rsi.artifact_manifest.v1",
-        "git_commit": expected_commit or os.environ.get("GITHUB_SHA", "local"),
-        "git_ref": os.environ.get("GITHUB_REF", "local"),
-        "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
-        "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
-        "validation_thresholds": {
+    git_commit = expected_commit or os.environ.get("GITHUB_SHA", "local")
+    git_ref = os.environ.get("GITHUB_REF", "local")
+    workflow_run_id = os.environ.get("GITHUB_RUN_ID", "local")
+    timestamp_utc = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+
+    initial_model_sha256, harness_sha256, bundle_seeds, bundle_compute_cost = (
+        _resolve_bundle_replication_fields(
+            artifact_dir=artifact_dir,
+            checkpoint_summaries=checkpoint_summaries,
+            ablation_summary=ablation_summary,
+            replication_manifest=replication_manifest,
+        )
+    )
+
+    manifest = RsiReplicationManifest(
+        schema_version=REPLICATION_MANIFEST_SCHEMA_VERSION,
+        git_commit=git_commit,
+        git_ref=git_ref,
+        workflow_run_id=workflow_run_id,
+        timestamp_utc=timestamp_utc,
+        initial_model_sha256=initial_model_sha256,
+        harness_sha256=harness_sha256,
+        seeds=bundle_seeds,
+        compute_cost=bundle_compute_cost,
+        validation_thresholds={
             "max_weight_norm": max_weight_norm,
             "min_sech2_mean": min_sech2_mean,
             "min_sech2_alive_frac": min_sech2_alive_frac,
@@ -1294,7 +1594,7 @@ def validate_artifact_bundle(
             "robustness_floor": agi_params.ROBUSTNESS_FLOOR,
             "agi_params": dict(agi_params.AGI_PARAMS),
         },
-        "agi_trajectory_compliance": {
+        agi_trajectory_compliance={
             "compliant": True,
             "manifest": agi_params.AGI_PARAMS_MANIFEST_REL,
             "bundles_checked": len(evidence_summaries),
@@ -1325,14 +1625,146 @@ def validate_artifact_bundle(
                 for item in evidence_summaries
             ],
         },
-        "checkpoints": checkpoint_summaries,
-        "evidence_bundles": evidence_summaries,
-        "ablation": ablation_summary,
-    }
+        checkpoints=checkpoint_summaries,
+        evidence_bundles=evidence_summaries,
+        ablation=ablation_summary,
+    )
+    manifest.validate(source=str(artifact_dir))
+    return manifest.to_dict()
 
 
-def write_manifest(artifact_dir: Path, manifest_path: Path, summary: dict[str, Any]) -> Path:
-    """Grava manifest.json com somas SHA-256 de todos os arquivos no pacote."""
+def _aggregate_sha256_digests(digests: Sequence[str]) -> str:
+    unique = sorted(set(digests))
+    if len(unique) == 1:
+        return unique[0]
+    return hashlib.sha256("\n".join(unique).encode("utf-8")).hexdigest()
+
+
+def _extract_replication_fields_from_mapping(
+    raw: Mapping[str, Any],
+    *,
+    source: str,
+) -> tuple[str, str, tuple[int, ...], ComputeCost]:
+    initial_model_sha256 = _validate_sha256_hex(
+        raw.get("initial_model_sha256"),
+        field_name="initial_model_sha256",
+        source=source,
+    )
+    harness_sha256 = _validate_sha256_hex(
+        raw.get("harness_sha256"),
+        field_name="harness_sha256",
+        source=source,
+    )
+    seeds = _validate_seeds_list(raw.get("seeds"), source=source)
+    raw_cost = raw.get("compute_cost")
+    compute_cost = (
+        raw_cost
+        if isinstance(raw_cost, ComputeCost)
+        else ComputeCost.from_mapping(raw_cost, source=source)
+    )
+    return initial_model_sha256, harness_sha256, seeds, compute_cost
+
+
+def _resolve_bundle_replication_fields(
+    *,
+    artifact_dir: Path,
+    checkpoint_summaries: Sequence[Mapping[str, Any]],
+    ablation_summary: Mapping[str, Any] | None,
+    replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None,
+) -> tuple[str, str, tuple[int, ...], ComputeCost]:
+    """Resolve e valida os campos obrigatorios de RsiReplicationManifest em modo fail-closed."""
+    if replication_manifest is not None:
+        if isinstance(replication_manifest, RsiReplicationManifest):
+            replication_manifest.validate(source="<replication_manifest>")
+            return (
+                replication_manifest.initial_model_sha256,
+                replication_manifest.harness_sha256,
+                replication_manifest.seeds,
+                replication_manifest.compute_cost,
+            )
+        if isinstance(replication_manifest, Path):
+            if not replication_manifest.is_file():
+                raise ArtifactValidationError(
+                    f"Manifesto de replicacao informado ausente: {replication_manifest}"
+                )
+            try:
+                loaded = json.loads(replication_manifest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ArtifactValidationError(
+                    f"{replication_manifest}: JSON invalido: {exc}"
+                ) from exc
+            if not isinstance(loaded, Mapping):
+                raise ArtifactValidationError(
+                    f"{replication_manifest}: manifesto de replicacao deve ser um objeto JSON"
+                )
+            return _extract_replication_fields_from_mapping(
+                loaded, source=str(replication_manifest)
+            )
+        if isinstance(replication_manifest, Mapping):
+            return _extract_replication_fields_from_mapping(
+                replication_manifest, source="<replication_manifest>"
+            )
+        raise ArtifactValidationError(
+            "Parametro 'replication_manifest' deve ser RsiReplicationManifest, mapeamento ou Path"
+        )
+
+    for candidate_name in ("replication_manifest.json", "manifest.json"):
+        candidate_path = artifact_dir / candidate_name
+        if candidate_path.is_file():
+            try:
+                loaded = json.loads(candidate_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ArtifactValidationError(f"{candidate_path}: JSON invalido: {exc}") from exc
+            if not isinstance(loaded, Mapping):
+                raise ArtifactValidationError(
+                    f"{candidate_path}: manifesto de replicacao deve ser um objeto JSON"
+                )
+            return _extract_replication_fields_from_mapping(loaded, source=str(candidate_path))
+
+    if checkpoint_summaries:
+        model_hashes = [str(item["initial_model_sha256"]) for item in checkpoint_summaries]
+        harness_hashes = [str(item["harness_sha256"]) for item in checkpoint_summaries]
+        all_seeds: list[int] = []
+        for item in checkpoint_summaries:
+            for seed_val in item["seeds"]:
+                if seed_val not in all_seeds:
+                    all_seeds.append(int(seed_val))
+        if ablation_summary and isinstance(ablation_summary.get("seeds"), list):
+            for seed_val in ablation_summary["seeds"]:
+                if (
+                    not isinstance(seed_val, bool)
+                    and isinstance(seed_val, int)
+                    and seed_val not in all_seeds
+                ):
+                    all_seeds.append(int(seed_val))
+        total_flops = sum(
+            float(item["compute_cost"]["estimated_flops"]) for item in checkpoint_summaries
+        )
+        total_wall = sum(
+            float(item["compute_cost"]["wall_clock_seconds"]) for item in checkpoint_summaries
+        )
+        cost = ComputeCost(estimated_flops=total_flops, wall_clock_seconds=total_wall)
+        cost.validate(source=str(artifact_dir))
+        return (
+            _aggregate_sha256_digests(model_hashes),
+            _aggregate_sha256_digests(harness_hashes),
+            _validate_seeds_list(sorted(all_seeds), source=str(artifact_dir)),
+            cost,
+        )
+
+    raise ArtifactValidationError(
+        f"{artifact_dir}: RsiReplicationManifest obrigatorio ausente "
+        "(informe initial_model_sha256, harness_sha256, seeds e compute_cost "
+        "via sidecars de checkpoint, replication_manifest.json ou manifest.json)"
+    )
+
+
+def write_manifest(
+    artifact_dir: Path,
+    manifest_path: Path,
+    summary: RsiReplicationManifest | Mapping[str, Any],
+) -> Path:
+    """Grava RsiReplicationManifest canonico com somas SHA-256 e ordenacao deterministica."""
     resolved_manifest = manifest_path.resolve()
     files_sha256: dict[str, str] = {}
     for file_path in sorted(artifact_dir.rglob("*")):
@@ -1343,10 +1775,13 @@ def write_manifest(artifact_dir: Path, manifest_path: Path, summary: dict[str, A
         rel = file_path.relative_to(artifact_dir).as_posix()
         files_sha256[rel] = _sha256_file(file_path)
 
-    payload = dict(summary)
-    payload["files_sha256"] = files_sha256
+    base_payload = (
+        summary.to_dict() if isinstance(summary, RsiReplicationManifest) else dict(summary)
+    )
+    base_payload["files_sha256"] = files_sha256
+    manifest = validate_replication_manifest(base_payload, source=str(manifest_path))
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest_path.write_text(manifest.to_canonical_json(), encoding="utf-8")
     return manifest_path
 
 
@@ -1395,6 +1830,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--write-manifest", type=Path, default=None)
     parser.add_argument(
+        "--replication-manifest",
+        type=Path,
+        default=None,
+        help="Caminho opcional para RsiReplicationManifest JSON de entrada.",
+    )
+    parser.add_argument(
         "--compliance-out",
         type=Path,
         default=None,
@@ -1435,6 +1876,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_alignment_metrics=args.require_alignment_metrics,
             require_acal_calibration=args.require_acal_calibration,
             min_seeds=args.min_seeds,
+            replication_manifest=args.replication_manifest,
         )
     except ArtifactValidationError as exc:
         print(f"::error::validacao de artefatos RSI falhou: {exc}", file=sys.stderr)

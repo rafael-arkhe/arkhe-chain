@@ -1117,6 +1117,12 @@ def test_dream_rsi_calibrates_via_rust_acal_ipc_v2(tmp_path, monkeypatch):
         require_ablation=False,
         require_acal_calibration=True,
         trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+        replication_manifest={
+            "initial_model_sha256": "e" * 64,
+            "harness_sha256": "f" * 64,
+            "seeds": [42],
+            "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+        },
     )
     assert len(summary["evidence_bundles"]) == 1
     assert summary["evidence_bundles"][0]["acal_calibration"]["ece_bps"] == rust_report["ece_bps"]
