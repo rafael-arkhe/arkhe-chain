@@ -43,15 +43,19 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 from arkhe_runtime.eval_harness import EvaluatorInstrument
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    CognitivePreregContract,
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sign_cognitive_prereg_contract,
 )
 from arkhe_runtime.independent_assurance import (
     AssuranceGateStatus,
@@ -373,6 +377,14 @@ def test_blocks_candidate_promotion_without_clean_third_party_replication() -> N
     rep_priv, rep_pub = generate_evaluator_keypair()
     internal_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({internal_pub}))
     external_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    prereg: CognitivePreregContract = sign_cognitive_prereg_contract(
+        contract_id=f"prereg-{manifest.experiment_id}",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=NOW - 950,
+        signer_private_key_hex=internal_priv,
+    )
 
     gate = ThirdPartyReplicationGate(
         external_key_registry=external_registry,
@@ -387,6 +399,7 @@ def test_blocks_candidate_promotion_without_clean_third_party_replication() -> N
         key_registry=internal_registry,
         evaluator_private_key_hex=internal_priv,
         replication_gate=gate,
+        prereg_contract=prereg,
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=NOW - 100)
     eval_input = _make_eval_input()
@@ -432,6 +445,7 @@ def test_blocks_candidate_promotion_without_clean_third_party_replication() -> N
         expires_at=NOW + 3600,
         now_fn=lambda: NOW,
         max_attempts=1,
+        prereg_contract=prereg,
     )
     assert cycle_no_rep.final_stage is CandidateStage.ROLLED_BACK
     assert cycle_no_rep.active_artifact_digest == baseline.artifact_digest
@@ -621,6 +635,7 @@ def test_blocks_candidate_promotion_without_clean_third_party_replication() -> N
             rep_pub=rep_pub,
             external_registry=external_registry,
         ),
+        prereg_contract=prereg,
     )
     assert promoted_cycle.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert promoted_cycle.active_artifact_digest == _hex64("f")

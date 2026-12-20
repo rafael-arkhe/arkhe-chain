@@ -23,10 +23,12 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     ThirdPartyReplicationGate,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
-from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.experiment_contract import CognitivePreregContract, ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceEvidenceBundle,
+    AssuranceOutcomeClass,
+    AssuranceOutcomeObservation,
     BlindReplicationAttestation,
     ExternalCriteriaSpec,
     ExternalEvaluatorAttestation,
@@ -120,6 +122,7 @@ class EvaluatorInstrument:
             [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
         ]
         | None = None,
+        prereg_contract: CognitivePreregContract | None = None,
     ) -> CandidateCycleResult:
         """Executa o ciclo F3 de candidatos cognitivos sobre F1/F2 em modo fail-closed."""
         if manifest is None or not isinstance(manifest, ExperimentManifest):
@@ -135,6 +138,7 @@ class EvaluatorInstrument:
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
             replication_gate=replication_gate,
+            prereg_contract=prereg_contract,
         )
         return pipeline.run_bounded_cycle(
             candidate_provider=candidate_provider,
@@ -234,6 +238,7 @@ class EvaluatorInstrument:
         extra_evidence: Sequence[Any] = (),
         requested_global_agi_claim: bool = False,
         now: int | None = None,
+        outcome_observations: Sequence[AssuranceOutcomeObservation | AssuranceOutcomeClass] = (),
     ) -> ValidationGateDecision:
         """Executa o portão F6 (`AGIValidationGate`) em modo fail-closed sobre F1–F5."""
         if current_manifest is not None and not isinstance(current_manifest, ExperimentManifest):
@@ -257,4 +262,5 @@ class EvaluatorInstrument:
             extra_evidence=extra_evidence,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
+            outcome_observations=outcome_observations,
         )
