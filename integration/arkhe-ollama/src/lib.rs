@@ -1,4 +1,7 @@
-//! Local inference provider. Its output is untrusted data, never authorization.
+//! Local inference provider and sealed remote model-provider egress adapters.
+//! Model output is untrusted data, never authorization.
+pub mod providers;
+
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
