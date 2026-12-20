@@ -15,7 +15,8 @@ use crate::gate::{
 };
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
 use crate::reputation::{
-    AgentReputation, AgentReputationTracker, ReputationError, ValidatorPubkey,
+    AgentReputation, AgentReputationTracker, PeerTelemetrySample, ReputationError,
+    ReputationProofKind, ValidatorPubkey, VerifiedReputationProof,
 };
 use arkhe_ann_spec::{
     ConvergenceBounds, RsiEvidenceBundle, RsiVerificationPolicy, WindingAccumulatorState,
@@ -51,6 +52,8 @@ pub struct L4GovernancePipeline<S: ReplayProtectionStore = InMemoryReplayStore> 
     human_registry: HumanQuorumRegistry,
     rsi_policy: RsiVerificationPolicy,
     admitted_proposals: HashMap<Digest32, (SelfImprovementProposal, RsiEvidenceBundle)>,
+    applied_reputation_proofs: HashSet<Digest32>,
+    peer_telemetry: Vec<PeerTelemetrySample>,
 }
 
 impl L4GovernancePipeline<InMemoryReplayStore> {
@@ -112,6 +115,8 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             human_registry,
             rsi_policy,
             admitted_proposals: HashMap::new(),
+            applied_reputation_proofs: HashSet::new(),
+            peer_telemetry: Vec::new(),
         })
     }
 
@@ -178,8 +183,133 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self.bft.reputation_tracker()
     }
 
-    pub fn reputation_tracker_mut(&mut self) -> &mut AgentReputationTracker {
-        self.bft.reputation_tracker_mut()
+    /// Registra telemetria observacional de peer (não assinada) apenas para
+    /// observabilidade operacional.
+    ///
+    /// Este caminho é estritamente isolado de [`AgentReputationTracker`] e **jamais**
+    /// altera `reputation_bps` ou a elegibilidade anti-Sybil de validadores.
+    pub fn observe_peer_telemetry(&mut self, sample: PeerTelemetrySample) {
+        self.peer_telemetry.push(sample);
+    }
+
+    /// Retorna as amostras observacionais de telemetria registradas no pipeline.
+    pub fn peer_telemetry(&self) -> &[PeerTelemetrySample] {
+        &self.peer_telemetry
+    }
+
+    /// Aplica uma [`VerifiedReputationProof`] criptograficamente verificada para mutar
+    /// o estado anti-Sybil em [`AgentReputationTracker`].
+    ///
+    /// Valida vínculo de `chain_id` e `epoch`, bloqueia replay por `proof_digest`,
+    /// exige atestador autorizado (signatário humano registrado ou validador ativo,
+    /// não encarcerado e elegível na época atual) para declarações assinadas Ed25519
+    /// e aplica [`EquivocationProof`] completo para cortes por equivocação.
+    pub fn apply_verified_reputation_proof(
+        &mut self,
+        proof: &VerifiedReputationProof,
+    ) -> Result<&AgentReputation, L4PipelineError> {
+        proof.verify()?;
+
+        let expected_chain = self.bft.validator_set().chain_id();
+        if proof.chain_id() != expected_chain {
+            return Err(L4PipelineError::Reputation(
+                ReputationError::ProofChainMismatch {
+                    expected: expected_chain.to_string(),
+                    actual: proof.chain_id().to_string(),
+                },
+            ));
+        }
+
+        let current_epoch = self.bft.validator_set().epoch();
+        if proof.epoch() != current_epoch {
+            return Err(L4PipelineError::Reputation(
+                ReputationError::ProofEpochMismatch {
+                    expected: current_epoch,
+                    actual: proof.epoch(),
+                },
+            ));
+        }
+
+        let proof_digest = proof.proof_digest();
+        if self.applied_reputation_proofs.contains(&proof_digest) {
+            return Err(L4PipelineError::Reputation(
+                ReputationError::ReplayedReputationProof(proof_digest),
+            ));
+        }
+
+        match proof.kind() {
+            ReputationProofKind::InferenceSuccess { .. }
+            | ReputationProofKind::InferenceDispute { .. } => {
+                let attestor = proof.attestor_pubkey().ok_or(L4PipelineError::Reputation(
+                    ReputationError::UnauthorizedAttestor,
+                ))?;
+                if !self.is_authorized_reputation_attestor(attestor, current_epoch) {
+                    return Err(L4PipelineError::Reputation(
+                        ReputationError::UnauthorizedAttestor,
+                    ));
+                }
+                self.bft
+                    .reputation_tracker_mut()
+                    .apply_verified_proof(proof)?;
+            }
+            ReputationProofKind::EquivocationSlash => {
+                let eq_proof = proof
+                    .equivocation_proof()
+                    .ok_or_else(|| {
+                        L4PipelineError::Reputation(ReputationError::EquivocationProofRejected(
+                            "prova de equivocação ausente".into(),
+                        ))
+                    })?
+                    .clone();
+                if self
+                    .bft
+                    .reputation_tracker()
+                    .get(proof.validator_pubkey())
+                    .is_none()
+                {
+                    return Err(L4PipelineError::Reputation(
+                        ReputationError::ValidatorNotEnrolled,
+                    ));
+                }
+                self.bft.apply_equivocation_proof(eq_proof)?;
+            }
+        }
+
+        self.applied_reputation_proofs.insert(proof_digest);
+        self.bft
+            .reputation_tracker()
+            .get(proof.validator_pubkey())
+            .ok_or(L4PipelineError::Reputation(
+                ReputationError::ValidatorNotEnrolled,
+            ))
+    }
+
+    fn is_authorized_reputation_attestor(
+        &self,
+        attestor_pubkey: &ValidatorPubkey,
+        current_epoch: u64,
+    ) -> bool {
+        let is_human_signer = self
+            .human_registry
+            .signers()
+            .values()
+            .any(|pk| pk == attestor_pubkey);
+        if is_human_signer {
+            return true;
+        }
+        self.bft
+            .validator_set()
+            .validators()
+            .iter()
+            .any(|(voter_id, pk)| {
+                pk == attestor_pubkey
+                    && !self.bft.is_jailed(voter_id)
+                    && self.bft.reputation_tracker().is_eligible_at_epoch(
+                        pk,
+                        current_epoch,
+                        self.bft.min_reputation_bps(),
+                    )
+            })
     }
 
     pub fn min_reputation_bps(&self) -> u32 {
@@ -227,17 +357,21 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     }
 
     /// Inscreve explicitamente um validador caucionado no rastreador interno de reputação.
+    ///
+    /// Retorna referência somente leitura: qualquer mutação posterior de reputação exige
+    /// [`Self::apply_verified_reputation_proof`].
     pub fn enroll_validator(
         &mut self,
         validator_pubkey: ValidatorPubkey,
         bonded_stake: u64,
         enrolled_epoch: u64,
-    ) -> Result<&mut AgentReputation, L4PipelineError> {
-        Ok(self.bft.reputation_tracker_mut().enroll_validator(
+    ) -> Result<&AgentReputation, L4PipelineError> {
+        let record = self.bft.reputation_tracker_mut().enroll_validator(
             validator_pubkey,
             bonded_stake,
             enrolled_epoch,
-        )?)
+        )?;
+        Ok(&*record)
     }
 
     /// Verifica e admite uma proposta respaldada por [`RsiEvidenceBundle`] via `arkhe-ann-spec`.
@@ -703,6 +837,159 @@ mod tests {
                 prop.proposal_id
             )))
         );
+    }
+
+    #[test]
+    fn unsigned_peer_telemetry_cannot_modify_anti_sybil_reputation_or_eligibility() {
+        let (vset, keys) = make_validators("arkhe-pipeline-telemetry-isolation", 1, 4, 1);
+        let mut tracker = AgentReputationTracker::new();
+        // Validadores 0..3 já possuem reputação verificada; val_3 começa inscrito com 0 bps.
+        for (_, sk) in &keys[0..3] {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+
+        let trusted_privkey = [0x55u8; 32];
+        let (bundle, acc_hash) = crate::bft::tests::make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![bundle.nostr_event.pubkey.clone()]);
+        let human_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap();
+
+        let val3_id = keys[3].0.clone();
+        let val3_sk = &keys[3].1;
+        let val3_pk = val3_sk.verifying_key().to_bytes();
+
+        // Inscreve val_3 caucionado na época 0 (já passou do período probatório na época 1,
+        // mas inicia estritamente em 0 bps e portanto inelegível para votar BFT).
+        let enrolled = pipeline
+            .enroll_validator(val3_pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        assert_eq!(enrolled.reputation_bps(), 0);
+
+        let prop = SelfImprovementProposal::new(
+            "agent-telemetry-isolation".into(),
+            "proposal for anti-sybil reputation separation test".into(),
+            "bafk2-telemetry-isolation".into(),
+            acc_hash,
+            1_770_000_300,
+            crate::proposal::ProposalScope::Standard,
+        );
+        pipeline.admit_proposal(&prop, &bundle).unwrap();
+
+        // 1. Telemetria observacional não assinada com 1000 sucessos reportados NÃO altera
+        //    reputation_bps nem elegibilidade anti-Sybil em votação BFT.
+        pipeline.observe_peer_telemetry(PeerTelemetrySample {
+            peer_pubkey: val3_pk,
+            epoch: 1,
+            observed_latency_ms: 14,
+            reported_successes: 1_000,
+            reported_disputes: 0,
+            observed_at_unix: 1_770_000_301,
+        });
+        assert_eq!(pipeline.peer_telemetry().len(), 1);
+        assert_eq!(
+            pipeline
+                .reputation_tracker()
+                .get(&val3_pk)
+                .unwrap()
+                .reputation_bps(),
+            0
+        );
+        assert!(!pipeline.reputation_tracker().is_eligible_at_epoch(
+            &val3_pk,
+            1,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        ));
+
+        let vote_before_proof =
+            BftVote::new_signed(&vset, val3_id.clone(), prop.proposal_id, true, 1, val3_sk)
+                .unwrap();
+        assert!(matches!(
+            pipeline.cast_vote(vote_before_proof),
+            Err(L4PipelineError::Bft(
+                BftError::InsufficientReputation { .. }
+            ))
+        ));
+
+        // 2. Atestador não autorizado (chave desconhecida) não consegue elevar reputação.
+        let rogue_sk = SigningKey::from_bytes(&[0xEEu8; 32]);
+        let rogue_proof = VerifiedReputationProof::sign_and_verify(
+            vset.chain_id(),
+            vset.epoch(),
+            val3_pk,
+            ReputationProofKind::InferenceSuccess { count: 10 },
+            arkhe_core::hash_blake3(b"rogue-evidence"),
+            1,
+            &rogue_sk,
+        )
+        .unwrap();
+        assert_eq!(
+            pipeline.apply_verified_reputation_proof(&rogue_proof),
+            Err(L4PipelineError::Reputation(
+                ReputationError::UnauthorizedAttestor
+            ))
+        );
+        assert_eq!(
+            pipeline
+                .reputation_tracker()
+                .get(&val3_pk)
+                .unwrap()
+                .reputation_bps(),
+            0
+        );
+
+        // 3. Apenas prova criptograficamente verificada por atestador autorizado eleva
+        //    reputation_bps e libera a elegibilidade de voto BFT.
+        let valid_proof = VerifiedReputationProof::sign_and_verify(
+            vset.chain_id(),
+            vset.epoch(),
+            val3_pk,
+            ReputationProofKind::InferenceSuccess { count: 1 },
+            arkhe_core::hash_blake3(b"verified-inference-receipt-1"),
+            2,
+            &human_sk,
+        )
+        .unwrap();
+        let updated = pipeline
+            .apply_verified_reputation_proof(&valid_proof)
+            .unwrap();
+        assert_eq!(
+            updated.reputation_bps(),
+            crate::reputation::MAX_REPUTATION_BPS
+        );
+        assert!(pipeline.reputation_tracker().is_eligible_at_epoch(
+            &val3_pk,
+            1,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        ));
+
+        // Replay da mesma prova verificada deve falhar fechado.
+        assert_eq!(
+            pipeline.apply_verified_reputation_proof(&valid_proof),
+            Err(L4PipelineError::Reputation(
+                ReputationError::ReplayedReputationProof(valid_proof.proof_digest())
+            ))
+        );
+
+        // Com reputação atualizada exclusivamente por prova verificada, o voto BFT é aceito.
+        let vote_after_proof =
+            BftVote::new_signed(&vset, val3_id, prop.proposal_id, true, 1, val3_sk).unwrap();
+        pipeline.cast_vote(vote_after_proof).unwrap();
     }
 
     #[test]

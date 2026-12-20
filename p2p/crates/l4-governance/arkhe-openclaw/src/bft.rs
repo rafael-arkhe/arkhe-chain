@@ -1839,7 +1839,7 @@ impl BftConsensusSimulator {
         &self.reputation
     }
 
-    pub fn reputation_tracker_mut(&mut self) -> &mut AgentReputationTracker {
+    pub(crate) fn reputation_tracker_mut(&mut self) -> &mut AgentReputationTracker {
         &mut self.reputation
     }
 
