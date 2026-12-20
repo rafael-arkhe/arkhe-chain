@@ -5,8 +5,8 @@
 //! rotação de época com preservação de reputação e canonificação por quórum humano (I-07).
 
 use crate::bft::{
-    BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof,
-    QuorumCertificate, ValidatorSet,
+    BftApprovalReceipt, BftConsensusSimulator, BftError, BftOperationalEnvelope, BftRoundState,
+    BftVote, EquivocationProof, QuorumCertificate, ValidatorSet,
 };
 use crate::gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
@@ -134,6 +134,30 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self
     }
 
+    /// Configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
+    pub fn with_operational_envelope(mut self, envelope: BftOperationalEnvelope) -> Self {
+        self.bft.set_operational_envelope(envelope);
+        self
+    }
+
+    pub fn operational_envelope(&self) -> &BftOperationalEnvelope {
+        self.bft.operational_envelope()
+    }
+
+    pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
+        self.bft.set_operational_envelope(envelope);
+    }
+
+    pub fn record_round_latency(
+        &mut self,
+        proposal_id: Digest32,
+        round: u64,
+        observed_latency_ms: u64,
+    ) {
+        self.bft
+            .record_round_latency(proposal_id, round, observed_latency_ms);
+    }
+
     pub fn validator_set(&self) -> &ValidatorSet {
         self.bft.validator_set()
     }
@@ -242,6 +266,19 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self.bft.evaluate_proposal(proposal_id, round)
     }
 
+    /// Avalia o estado da rodada BFT sob um [`BftOperationalEnvelope`] explícito
+    /// e a latência observada `observed_latency_ms`.
+    pub fn evaluate_proposal_in_envelope(
+        &self,
+        proposal_id: &Digest32,
+        round: u64,
+        envelope: &BftOperationalEnvelope,
+        observed_latency_ms: u64,
+    ) -> BftRoundState {
+        self.bft
+            .evaluate_proposal_in_envelope(proposal_id, round, envelope, observed_latency_ms)
+    }
+
     /// Avalia o veredito de governança usando exclusivamente o estado BFT e o escopo
     /// vinculados internamente à proposta admitida.
     pub fn proposal_verdict(
@@ -255,7 +292,9 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             .ok_or(L4PipelineError::ProposalNotAdmitted(*proposal_id))?;
         let state = self.bft.evaluate_proposal(proposal_id, round);
         Ok(match state {
-            BftRoundState::InProgress | BftRoundState::Timeout => ProposalVerdict::Pending,
+            BftRoundState::InProgress | BftRoundState::Timeout | BftRoundState::Hold { .. } => {
+                ProposalVerdict::Pending
+            }
             BftRoundState::FinalizedReject => ProposalVerdict::Rejected,
             BftRoundState::FinalizedCommit => {
                 if proposal.scope.requires_human_quorum() {
@@ -311,6 +350,13 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         attestations: &[HumanQuorumAttestation],
         now_unix: u64,
     ) -> Result<(SignedGovernanceEnvelope, GovernanceExecutionPermit), L4PipelineError> {
+        if let BftRoundState::Hold { reason } = self.evaluate_proposal(proposal_id, round) {
+            return Err(L4PipelineError::Bft(BftError::RoundInHold {
+                proposal_id: *proposal_id,
+                round,
+                reason,
+            }));
+        }
         let (proposal, bundle) = self
             .admitted_proposals
             .get(proposal_id)
@@ -391,6 +437,16 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         ctx: &GovernanceVerificationContext<'_>,
         now_unix: u64,
     ) -> Result<GovernanceExecutionPermit, L4PipelineError> {
+        if let BftRoundState::Hold { reason } = self.evaluate_proposal(
+            &envelope.proposal.proposal_id,
+            envelope.quorum_certificate.round,
+        ) {
+            return Err(L4PipelineError::Bft(BftError::RoundInHold {
+                proposal_id: envelope.proposal.proposal_id,
+                round: envelope.quorum_certificate.round,
+                reason,
+            }));
+        }
         Ok(self.gate.consume_envelope_internal(
             envelope,
             self.bft.validator_set(),
@@ -639,5 +695,177 @@ mod tests {
                 prop.proposal_id
             )))
         );
+    }
+
+    #[test]
+    fn pipeline_enters_hold_and_blocks_permit_under_partition_subquorum() {
+        use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+
+        let now_unix = 1_770_000_600u64;
+        // n = 4, f = 1 -> 3f + 1 = 4, quorum = 3
+        let (vset, keys) = make_validators("arkhe-pipeline-hold-envelope", 1, 4, 1);
+        let mut tracker = AgentReputationTracker::new();
+        for (_, sk) in &keys {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+
+        let trusted_privkey = [0x52u8; 32];
+        let (bundle, acc_hash) = crate::bft::tests::make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![bundle.nostr_event.pubkey.clone()]);
+        let human_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        let gw_pqc = MlDsa65KeyPair::generate();
+        let gw_ed = SigningKey::from_bytes(&[0x53u8; 32]);
+        let gw_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+            gateway_id: "gw-hold-test".to_string(),
+            pqc_pubkey: gw_pqc.public.clone(),
+            ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+        });
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap()
+        .with_gateway_policy(gw_policy)
+        .with_operational_envelope(BftOperationalEnvelope {
+            max_round_latency_ms: 1_500,
+            min_active_validators: 4,
+            partition_detected: false,
+        });
+
+        let prop = SelfImprovementProposal::new(
+            "agent-hold-consumer".into(),
+            "proposal guarded by operational envelope".into(),
+            "bafk2-hold-consumer".into(),
+            acc_hash,
+            now_unix,
+            crate::proposal::ProposalScope::Standard,
+        );
+        pipeline.admit_proposal(&prop, &bundle).unwrap();
+
+        let admission_cert = RsiAdmissionCertificate::issue(
+            prop.proposal_id,
+            prop.eval_verdict_hash,
+            arkhe_core::hash_blake3(b"delta-hold-consumer"),
+            arkhe_core::hash_blake3(b"nostr-hold-consumer"),
+            crate::proposal::ProposalScope::Standard,
+            arkhe_core::hash_blake3(b"manifest-hold-consumer"),
+            now_unix - 5,
+            "gw-hold-test".to_string(),
+            &gw_pqc,
+            &gw_ed,
+        )
+        .unwrap();
+
+        // 3 de 4 validadores aprovam dentro do envelope -> QC selado e FinalizedCommit.
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            pipeline.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        let receipt_pqc = MlDsa65KeyPair::generate();
+        let receipt_ed = SigningKey::from_bytes(&[0x54u8; 32]);
+
+        // 1) Partição de rede detectada -> Hold determinístico e bloqueio fail-closed de permit e recibo.
+        let mut partitioned = pipeline.operational_envelope().clone();
+        partitioned.partition_detected = true;
+        pipeline.set_operational_envelope(partitioned);
+
+        assert!(matches!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+        assert!(matches!(
+            pipeline.authorize_execution(
+                &prop.proposal_id,
+                1,
+                std::slice::from_ref(&admission_cert),
+                &[],
+                now_unix,
+            ),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
+        assert!(matches!(
+            pipeline.issue_approval_receipt(&prop.proposal_id, 1, None, &receipt_pqc, &receipt_ed,),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
+
+        // 2) Partição sanada, mas latência observada acima do orçamento -> permanece em Hold e bloqueia permit/recibo.
+        let mut healthy = pipeline.operational_envelope().clone();
+        healthy.partition_detected = false;
+        pipeline.set_operational_envelope(healthy);
+        pipeline.record_round_latency(prop.proposal_id, 1, 1_501);
+
+        assert!(matches!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+        assert!(matches!(
+            pipeline.authorize_execution(
+                &prop.proposal_id,
+                1,
+                std::slice::from_ref(&admission_cert),
+                &[],
+                now_unix,
+            ),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
+        assert!(matches!(
+            pipeline.issue_approval_receipt(&prop.proposal_id, 1, None, &receipt_pqc, &receipt_ed,),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
+
+        // 3) Latência restaurada, mas equivocação reduz validadores ativos de 4 para 3 (< 3f + 1 = 4) -> Hold e bloqueio!
+        pipeline.record_round_latency(prop.proposal_id, 1, 200);
+        let eq_prop = arkhe_core::hash_blake3(b"equivocation-subquorum-hold");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[3].0.clone(), eq_prop, true, 2, &keys[3].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[3].0.clone(), eq_prop, false, 2, &keys[3].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        pipeline.apply_equivocation_proof(proof).unwrap();
+
+        assert!(matches!(
+            pipeline.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+        assert!(matches!(
+            pipeline.authorize_execution(
+                &prop.proposal_id,
+                1,
+                std::slice::from_ref(&admission_cert),
+                &[],
+                now_unix,
+            ),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
+        assert!(matches!(
+            pipeline.issue_approval_receipt(&prop.proposal_id, 1, None, &receipt_pqc, &receipt_ed,),
+            Err(L4PipelineError::Bft(BftError::RoundInHold { .. }))
+        ));
     }
 }
