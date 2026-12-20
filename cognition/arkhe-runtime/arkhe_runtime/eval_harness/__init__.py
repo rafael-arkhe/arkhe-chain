@@ -266,7 +266,16 @@ from .decomposition import (
     TaskResult,
 )
 from .harness_ratio import HarnessRatioCalculator
-from .instrument import EvaluatorInstrument
+from .instrument import (
+    COMPUTE_GATE_HOLD,
+    COMPUTE_GATE_READY,
+    EPISTEMIC_LABEL_CONFIRMED,
+    EPISTEMIC_LABEL_DERIVED,
+    EPISTEMIC_LABEL_HYPOTHESIS,
+    ComputeLedgerAuditError,
+    EpisodeComputeLedger,
+    EvaluatorInstrument,
+)
 
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
@@ -279,6 +288,8 @@ __all__ = [
     "CANONICAL_EFFECT_TRANSITIONS",
     "CAPABILITY_TOKEN_SIGNATURE_DOMAIN",
     "COGNITIVE_RUNTIME_INTEGRATION_VERSION",
+    "COMPUTE_GATE_HOLD",
+    "COMPUTE_GATE_READY",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_CONFIDENCE_LEVEL",
     "DEFAULT_MAX_METRIC_DIVERGENCE",
@@ -296,6 +307,9 @@ __all__ = [
     "EFFECT_LEDGER_SCHEMA_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_VERSION",
     "EFFECT_LEDGER_TRANSITION_DOMAIN",
+    "EPISTEMIC_LABEL_CONFIRMED",
+    "EPISTEMIC_LABEL_DERIVED",
+    "EPISTEMIC_LABEL_HYPOTHESIS",
     "EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN",
     "EXTERNAL_EFFECT_RECEIPT_DOMAIN",
     "FORBIDDEN_BESPOKE_CONFIG_KEYS",
@@ -364,6 +378,7 @@ __all__ = [
     "CoiSybilCollusionError",
     "CollusionFinding",
     "CollusionSignalKind",
+    "ComputeLedgerAuditError",
     "ContainmentActiveError",
     "ContainmentEvent",
     "ContainmentTrigger",
@@ -380,6 +395,7 @@ __all__ = [
     "EligibleAvcObservation",
     "EnvelopeViolationError",
     "EnvironmentFingerprintProof",
+    "EpisodeComputeLedger",
     "EvalSplit",
     "EvaluatorInstrument",
     "ExecutionBudget",
