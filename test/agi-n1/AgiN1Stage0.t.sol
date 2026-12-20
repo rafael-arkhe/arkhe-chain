@@ -221,7 +221,9 @@ contract AgiN1Stage0Test is Test {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, MODEL_IMPL, keccak256("agi-n1-stage0-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(
@@ -588,7 +590,9 @@ contract AgiN1Stage0Test is Test {
             assertTrue(modelRegistry.isAlias(aliasVersion));
 
             vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, aliasVersion));
-            modelRegistry.registerModelVersion(MODEL_NAME, aliasVersion, MODEL_IMPL);
+            modelRegistry.registerModelVersion(
+                MODEL_NAME, aliasVersion, MODEL_IMPL, keccak256("agi-n1-stage0-prereg-alias")
+            );
 
             AgiN1GateFacade.Proposal memory p = _validProposal(keccak256(abi.encode("prop-alias", aliasVersion)));
             p.modelVersion = aliasVersion;

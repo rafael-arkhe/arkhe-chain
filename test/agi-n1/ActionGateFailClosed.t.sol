@@ -233,7 +233,9 @@ contract ActionGateFailClosedTest is Test {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, MODEL_IMPL);
+        modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, MODEL_IMPL, keccak256("agi-n1-fail-closed-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         uint256 policyVersionNum = policyRegistry.registerPolicy(

@@ -120,7 +120,7 @@ jobs:
 
       - name: Authenticate to AWS EKS via OIDC
         if: ${{ steps.candidate.outputs.cloud == 'aws' }}
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v4
         with:
           role-to-assume: ${{ vars.ARKHE_STAGING_AWS_OIDC_ROLE_ARN }}
           aws-region: ${{ vars.ARKHE_STAGING_AWS_REGION }}

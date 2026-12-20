@@ -227,7 +227,9 @@ contract AgiN1GateFacadeTest is Test {
         verifier = new ECDSAVerifier();
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel("mock-agi-n1", bytes("ok"), keccak256("salt-agi-n1"));
-        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, address(mockModel));
+        modelId = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_VERSION, address(mockModel), keccak256("agi-n1-prereg-v1")
+        );
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
 
         policyRegistry = new AegisPolicyRegistry();
