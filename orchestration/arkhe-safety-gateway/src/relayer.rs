@@ -13,8 +13,8 @@ use arkhe_federation_proto::{
     connect_mtls_channel, sign_quarantine_ack, sign_quarantine_order,
     validate_request_peer_identity, verify_coherence_report, verify_quarantine_ack,
     CoherenceReport, FederationQuarantineService, FederationQuarantineServiceClient,
-    FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
-    DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
+    QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
@@ -436,6 +436,11 @@ impl FederationQuarantineService for GatewayQuarantineRelayService {
             acked_at_unix: now,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if active {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::Nominal as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.signing_key);
         Ok(tonic::Response::new(ack))
@@ -466,6 +471,11 @@ impl FederationQuarantineService for GatewayQuarantineRelayService {
             acked_at_unix: now,
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: if !acks.is_empty() {
+                OodHoldState::Quarantined as i32
+            } else {
+                OodHoldState::OodHold as i32
+            },
         };
         sign_quarantine_ack(&mut ack, &self.signing_key);
         Ok(tonic::Response::new(ack))
@@ -707,6 +717,7 @@ impl HeartbeatRelayer {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
         };
         sign_quarantine_order(&mut order, &mesh.signing_key);
 

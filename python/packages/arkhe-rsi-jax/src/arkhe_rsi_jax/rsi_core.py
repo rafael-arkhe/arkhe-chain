@@ -15,6 +15,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import blake3
@@ -1392,6 +1393,38 @@ def _get_git_commit(repo_dir=None):
     return rsi_provenance.get_git_commit(repo_dir)
 
 
+def compute_initial_state_sha256(state) -> str:
+    """Calcula SHA-256 deterministico do estado inicial RSIState."""
+    hasher = hashlib.sha256()
+    for key in ("B", "W1", "b1", "W2", "b2", "Lambda", "I", "J"):
+        arr = np.ascontiguousarray(np.asarray(getattr(state, key), dtype=np.float64))
+        hasher.update(key.encode("utf-8"))
+        hasher.update(str(arr.shape).encode("utf-8"))
+        hasher.update(arr.tobytes())
+    hasher.update(f"dim={int(state.dim)}".encode())
+    return hasher.hexdigest()
+
+
+def compute_harness_sha256(script_path: str | Path) -> str:
+    """Calcula SHA-256 do arquivo de codigo do harness de treino/avaliacao."""
+    path = Path(script_path).resolve()
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def estimate_training_flops(dim: int, n_samples: int, steps: int) -> float:
+    """Estima o orcamento de FLOPs do loop de treino RSI (sempre > 0)."""
+    d = max(1, int(dim))
+    n = max(1, int(n_samples))
+    s = max(1, int(steps))
+    # 3 camadas densas (B, W1, W2) em forward + backward + eigvalsh(dim x dim) por passo
+    per_step = float(6 * n * (3 * d * d) + 4 * d * d * d)
+    return float(s * per_step)
+
+
 def build_metadata(
     args,
     *,
@@ -1399,6 +1432,10 @@ def build_metadata(
     eig_jitter=0.0,
     train_key_mode="stochastic",
     git_commit=None,
+    initial_model_sha256=None,
+    harness_sha256=None,
+    seeds=None,
+    compute_cost=None,
 ):
     hyperparams = rsi_provenance.build_training_hyperparams(
         seed=int(args.seed),
@@ -1416,12 +1453,17 @@ def build_metadata(
         max_weight_norm=float(getattr(args, "max_weight_norm", DEFAULT_MAX_WEIGHT_NORM)),
         warmup_steps=int(getattr(args, "warmup_steps", DEFAULT_WARMUP_STEPS)),
     )
+    resolved_seeds = [int(args.seed)] if seeds is None else [int(s) for s in seeds]
     return rsi_provenance.build_training_metadata(
         script_version=script_version,
         hyperparams=hyperparams,
         git_commit=_get_git_commit() if git_commit is None else git_commit,
         jax_module=jax,
         numpy_module=np,
+        initial_model_sha256=initial_model_sha256,
+        harness_sha256=harness_sha256,
+        seeds=resolved_seeds,
+        compute_cost=compute_cost,
     )
 
 
