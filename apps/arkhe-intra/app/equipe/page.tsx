@@ -5,6 +5,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock3,
   Copy,
   Download,
@@ -16,10 +18,18 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import { api, buildInviteRegistrationLink, signLocally } from '@/lib/client';
+import {
+  api,
+  buildInviteRegistrationLink,
+  formatIssuedInvitesBulkCopy,
+  parseBulkInviteInput,
+  signLocally,
+  type BulkInviteRow,
+} from '@/lib/client';
 import { canAccessRoute, type User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
@@ -202,10 +212,14 @@ export default function EquipePage() {
   // Batch invite composer state
   const [showBatchForm, setShowBatchForm] = useState(false);
   const batchToggleRef = useRef<HTMLButtonElement>(null);
-  const [batchRows, setBatchRows] = useState<Array<{ email: string; role: 'author' | 'reviewer' }>>([
+  const [batchRows, setBatchRows] = useState<BulkInviteRow[]>([
     { email: '', role: 'author' },
     { email: '', role: 'reviewer' },
   ]);
+  const [showBulkImport, setShowBulkImport] = useState(false);
+  const [bulkInputText, setBulkInputText] = useState('');
+  const [bulkDefaultRole, setBulkDefaultRole] = useState<'author' | 'reviewer'>('author');
+  const [bulkImportStatus, setBulkImportStatus] = useState('');
   const [issuedInvites, setIssuedInvites] = useState<IssuedInvitation[]>([]);
   const [batchErrors, setBatchErrors] = useState<Array<{ email: string; role: string; error: string }>>([]);
   const [revealedTokens, setRevealedTokens] = useState<Record<string, boolean>>({});
@@ -368,6 +382,76 @@ export default function EquipePage() {
     }
   }
 
+  function applyBulkImport(rawText: string, defaultRole: 'author' | 'reviewer') {
+    const existingRows = batchRows
+      .map(row => ({ email: row.email.trim(), role: row.role }))
+      .filter(row => row.email.length > 0);
+    const existingEmails = new Set(existingRows.map(row => row.email.toLowerCase()));
+    const parsed = parseBulkInviteInput(rawText, defaultRole, 50);
+
+    const mergedRows: BulkInviteRow[] = [...existingRows];
+    let duplicateCount = parsed.duplicates;
+    let truncatedCount = parsed.truncated;
+    let addedCount = 0;
+
+    for (const row of parsed.rows) {
+      if (existingEmails.has(row.email)) {
+        duplicateCount += 1;
+        continue;
+      }
+      if (mergedRows.length >= 50) {
+        truncatedCount += 1;
+        continue;
+      }
+      existingEmails.add(row.email);
+      mergedRows.push(row);
+      addedCount += 1;
+    }
+
+    if (mergedRows.length > 0) {
+      setBatchRows(mergedRows);
+    }
+
+    const parts: string[] = [];
+    if (addedCount > 0) {
+      parts.push(
+        `${addedCount} ${addedCount === 1 ? 'e-mail adicionado' : 'e-mails adicionados'} à lista.`,
+      );
+    } else {
+      parts.push('Nenhum novo e-mail válido encontrado.');
+    }
+    if (duplicateCount > 0) {
+      parts.push(
+        `${duplicateCount} ${duplicateCount === 1 ? 'duplicado ignorado' : 'duplicados ignorados'}.`,
+      );
+    }
+    if (parsed.invalid.length > 0) {
+      parts.push(
+        `${parsed.invalid.length} ${parsed.invalid.length === 1 ? 'linha inválida ignorada' : 'linhas inválidas ignoradas'}.`,
+      );
+    }
+    if (truncatedCount > 0) {
+      parts.push(
+        `${truncatedCount} ${truncatedCount === 1 ? 'excedente ignorado' : 'excedentes ignorados'} (limite de 50 convites por lote).`,
+      );
+    }
+    setBulkImportStatus(parts.join(' '));
+    setBatchDrawerError('');
+  }
+
+  async function handleBulkCsvFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setBulkInputText(content);
+      applyBulkImport(content, bulkDefaultRole);
+    } catch {
+      setBatchDrawerError('Não foi possível ler o arquivo CSV selecionado.');
+    }
+  }
+
   function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % EQUIPE_TABS.length;
@@ -439,6 +523,7 @@ export default function EquipePage() {
           if (!open) {
             setBatchDrawerError('');
             setBatchDrawerSuccess('');
+            setBulkImportStatus('');
           }
         }}
         title="Convidar em lote"
@@ -449,6 +534,94 @@ export default function EquipePage() {
         success={batchDrawerSuccess}
         returnFocusTo={lastBatchTriggerRef}
       >
+        <div className="equipe-batch-import-wrap">
+          <button
+            type="button"
+            className="button secondary equipe-batch-import-toggle"
+            aria-expanded={showBulkImport}
+            aria-controls="equipe-batch-import-panel"
+            disabled={busy}
+            onClick={() => setShowBulkImport(open => !open)}
+          >
+            <Upload size={15} aria-hidden="true" />
+            <span>Colar lista ou importar CSV</span>
+            {showBulkImport ? (
+              <ChevronUp size={15} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={15} aria-hidden="true" />
+            )}
+          </button>
+
+          {showBulkImport ? (
+            <div id="equipe-batch-import-panel" className="equipe-batch-import">
+              <div className="equipe-batch-field">
+                <label htmlFor="batch-bulk-input">
+                  Lista de e-mails ou CSV (separados por vírgula, ponto e vírgula ou quebra de
+                  linha)
+                </label>
+                <textarea
+                  id="batch-bulk-input"
+                  rows={4}
+                  placeholder={'ana@empresa.com, bruno@empresa.com\ncarla@empresa.com;reviewer'}
+                  value={bulkInputText}
+                  disabled={busy}
+                  onChange={event => setBulkInputText(event.target.value)}
+                />
+              </div>
+
+              <div className="equipe-batch-import-controls">
+                <div className="equipe-batch-field">
+                  <label htmlFor="batch-bulk-default-role">Papel padrão</label>
+                  <select
+                    id="batch-bulk-default-role"
+                    value={bulkDefaultRole}
+                    disabled={busy}
+                    onChange={event =>
+                      setBulkDefaultRole(event.target.value as 'author' | 'reviewer')
+                    }
+                  >
+                    <option value="author">Autoria</option>
+                    <option value="reviewer">Revisão</option>
+                  </select>
+                </div>
+
+                <div className="equipe-batch-field">
+                  <label htmlFor="batch-bulk-csv">Importar arquivo .csv</label>
+                  <input
+                    id="batch-bulk-csv"
+                    type="file"
+                    accept=".csv,text/csv,.txt,text/plain"
+                    disabled={busy}
+                    onChange={event => void handleBulkCsvFileChange(event)}
+                  />
+                </div>
+              </div>
+
+              <div className="equipe-batch-import-actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy || !bulkInputText.trim()}
+                  onClick={() => applyBulkImport(bulkInputText, bulkDefaultRole)}
+                >
+                  Aplicar à lista
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <p
+            className={
+              bulkImportStatus ? 'equipe-batch-import-status' : 'sr-only'
+            }
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {bulkImportStatus}
+          </p>
+        </div>
+
         <form
           onSubmit={event => {
             event.preventDefault();
@@ -464,6 +637,9 @@ export default function EquipePage() {
               setIssuedInvites(result.issued);
               setBatchErrors(result.errors || []);
               setRevealedTokens({});
+              setShowBulkImport(false);
+              setBulkInputText('');
+              setBulkImportStatus('');
               setBatchRows([
                 { email: '', role: 'author' },
                 { email: '', role: 'reviewer' },
@@ -558,71 +734,94 @@ export default function EquipePage() {
         ) : null}
 
         {issuedInvites.length > 0 ? (
-          <ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">
-            {issuedInvites.map(item => {
-              const visible = Boolean(revealedTokens[item.id]);
-              const inviteLink = buildInviteRegistrationLink(
-                typeof window !== 'undefined' ? window.location.origin : '',
-                item.token,
-              );
-              return (
-                <li className="equipe-issued-item" key={item.id}>
-                  <div>
-                    <strong>{item.email}</strong>{' '}
-                    <span className={`equipe-role-badge role-${item.role}`}>
-                      {roleLabel(item.role)}
-                    </span>
-                    <div className="equipe-member-email">
-                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · compartilhe o
-                      link de convite ou o código para <strong>/registro</strong>
+          <div className="equipe-issued-section">
+            {issuedInvites.length >= 2 ? (
+              <div className="equipe-issued-header">
+                <span className="equipe-issued-count">
+                  {issuedInvites.length} convites emitidos
+                </span>
+                <CopyButton
+                  value={formatIssuedInvitesBulkCopy(
+                    typeof window !== 'undefined' ? window.location.origin : '',
+                    issuedInvites,
+                  )}
+                  label="Copiar todos os links"
+                  copiedLabel="Todos os links copiados"
+                  copiedAnnouncement={`${issuedInvites.length} links de convite copiados para a área de transferência.`}
+                  failedAnnouncement="Não foi possível copiar todos os links de convite."
+                  className="button secondary"
+                  onCopyError={() =>
+                    setBatchDrawerError('Não foi possível copiar para a área de transferência.')
+                  }
+                />
+              </div>
+            ) : null}
+            <ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">
+              {issuedInvites.map(item => {
+                const visible = Boolean(revealedTokens[item.id]);
+                const inviteLink = buildInviteRegistrationLink(
+                  typeof window !== 'undefined' ? window.location.origin : '',
+                  item.token,
+                );
+                return (
+                  <li className="equipe-issued-item" key={item.id}>
+                    <div>
+                      <strong>{item.email}</strong>{' '}
+                      <span className={`equipe-role-badge role-${item.role}`}>
+                        {roleLabel(item.role)}
+                      </span>
+                      <div className="equipe-member-email">
+                        Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · compartilhe o
+                        link de convite ou o código para <strong>/registro</strong>
+                      </div>
                     </div>
-                  </div>
-                  <div className="equipe-issued-code-wrap">
-                    <input
-                      type={visible ? 'text' : 'password'}
-                      readOnly
-                      aria-label={`Código de convite para ${item.email}`}
-                      value={item.token}
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="equipe-icon-btn"
-                      aria-label={visible ? 'Ocultar código' : 'Mostrar código'}
-                      aria-pressed={visible}
-                      onClick={() =>
-                        setRevealedTokens(prev => ({ ...prev, [item.id]: !prev[item.id] }))
-                      }
-                    >
-                      {visible ? <EyeOff size={16} /> : <Eye size={16} />}
-                    </button>
-                    <CopyButton
-                      value={item.token}
-                      label="Copiar código"
-                      copiedLabel="Copiado"
-                      copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
-                      failedAnnouncement="Não foi possível copiar o código de convite."
-                      className="button secondary"
-                      onCopyError={() =>
-                        setBatchDrawerError('Não foi possível copiar para a área de transferência.')
-                      }
-                    />
-                    <CopyButton
-                      value={inviteLink}
-                      label="Copiar link"
-                      copiedLabel="Link copiado"
-                      copiedAnnouncement={`Link de convite para ${item.email} copiado.`}
-                      failedAnnouncement="Não foi possível copiar o link de convite."
-                      className="button secondary"
-                      onCopyError={() =>
-                        setBatchDrawerError('Não foi possível copiar para a área de transferência.')
-                      }
-                    />
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+                    <div className="equipe-issued-code-wrap">
+                      <input
+                        type={visible ? 'text' : 'password'}
+                        readOnly
+                        aria-label={`Código de convite para ${item.email}`}
+                        value={item.token}
+                        autoComplete="off"
+                      />
+                      <button
+                        type="button"
+                        className="equipe-icon-btn"
+                        aria-label={visible ? 'Ocultar código' : 'Mostrar código'}
+                        aria-pressed={visible}
+                        onClick={() =>
+                          setRevealedTokens(prev => ({ ...prev, [item.id]: !prev[item.id] }))
+                        }
+                      >
+                        {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                      </button>
+                      <CopyButton
+                        value={item.token}
+                        label="Copiar código"
+                        copiedLabel="Copiado"
+                        copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
+                        failedAnnouncement="Não foi possível copiar o código de convite."
+                        className="button secondary"
+                        onCopyError={() =>
+                          setBatchDrawerError('Não foi possível copiar para a área de transferência.')
+                        }
+                      />
+                      <CopyButton
+                        value={inviteLink}
+                        label="Copiar link"
+                        copiedLabel="Link copiado"
+                        copiedAnnouncement={`Link de convite para ${item.email} copiado.`}
+                        failedAnnouncement="Não foi possível copiar o link de convite."
+                        className="button secondary"
+                        onCopyError={() =>
+                          setBatchDrawerError('Não foi possível copiar para a área de transferência.')
+                        }
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         ) : null}
       </SlideOverDialog>
 

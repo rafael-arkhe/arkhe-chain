@@ -124,10 +124,48 @@ def _make_signed(
         oidc_issuer="https://token.actions.githubusercontent.com",
         certificate_identity="https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload.get("commit_sha") or payload.get("target_commit_sha") or COMMIT_SHA,
+        workload_id=VALID_SHA256,
+        trusted_base_manifest_sha256=VALID_SHA256,
     )
 
 
 def _write_bundle_with_cosign(path: Path, bundle: dict) -> Path:
+    repl = bundle.get(ev.REPLICATION_BUNDLE_FIELD)
+    if isinstance(repl, dict):
+        repl_sig = repl.get("signature")
+        if (
+            isinstance(repl_sig, dict)
+            and repl_sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3"
+        ):
+            repl_cosign_name = f"{path.name}.replication.sigstore.json"
+            repl_sig["cosign_bundle_path"] = repl_cosign_name
+            repl_stmt = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {
+                        "name": f"{path.name}.replication",
+                        "digest": {"sha256": repl_sig["payload_sha256"]},
+                    }
+                ],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {},
+            }
+            repl_cosign = {
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                "dsseEnvelope": {
+                    "payloadType": "application/vnd.in-toto+json",
+                    "payload": base64.b64encode(json.dumps(repl_stmt).encode("utf-8")).decode(
+                        "ascii"
+                    ),
+                    "signatures": [],
+                },
+            }
+            (path.parent / repl_cosign_name).write_text(json.dumps(repl_cosign), encoding="utf-8")
+            sig = bundle.get("signature")
+            if isinstance(sig, dict):
+                sig["payload_sha256"] = ev.compute_canonical_payload_sha256(bundle)
     sig = bundle.get("signature")
     if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
         cosign_name = f"{path.name}.sigstore.json"
@@ -150,6 +188,25 @@ def _write_bundle_with_cosign(path: Path, bundle: dict) -> Path:
         (path.parent / cosign_name).write_text(json.dumps(cosign), encoding="utf-8")
     path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
     return path
+
+
+def _make_tcb_manifest(gate_id: str) -> dict:
+    return {
+        "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+        "gate_id": gate_id,
+        "source_hash": VALID_SHA256,
+        "binary_hash": VALID_SHA256,
+        "proof_hash": VALID_SHA256,
+        "compiler_version": "rustc 1.100.1",
+        "trusted_keys": [
+            {
+                "key_id": "acme-audit-key-01",
+                "algorithm": "cosign-oidc-ecdsa-p256",
+                "public_key_sha256": VALID_SHA256,
+            }
+        ],
+        "tau_classification": "DERIVADO",
+    }
 
 
 def _make_m4_bundle() -> dict:
@@ -176,6 +233,7 @@ def _make_m4_bundle() -> dict:
                 "signed_at_utc": "2026-12-13T08:00:00Z",
                 "signature_scheme": "cosign-oidc-bundle-v0.3",
             },
+            "trusted_base_manifest": _make_tcb_manifest(ev.GATE_ID_M4),
         },
         signer="cfo@acme.org",
     )
@@ -276,12 +334,15 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
                 prereg_manifest_ref={
                     "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
                     "manifest_sha256": VALID_SHA256,
                     "signed_at_utc": "2026-12-12T09:00:00Z",
                     "signature_scheme": "cosign-oidc-bundle-v0.3",
                 },
+                trusted_base_manifest=_make_tcb_manifest(ev.GATE_ID_M1),
             )
             tmp_bundle = _write_bundle_with_cosign(Path(td) / "m1-acme.json", bundle)
 
@@ -353,12 +414,15 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="auditor@acme.org",
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
                 prereg_manifest_ref={
                     "manifest_path": "docs/preregistration/m1-gate0-prereg.v1.json",
                     "manifest_sha256": VALID_SHA256,
                     "signed_at_utc": "2026-12-12T09:00:00Z",
                     "signature_scheme": "cosign-oidc-bundle-v0.3",
                 },
+                trusted_base_manifest=_make_tcb_manifest(ev.GATE_ID_M1),
             )
             _write_bundle_with_cosign(tmp / "m1.json", m1_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])
@@ -395,6 +459,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 ci_run_id="99887766",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "sf.json", sf_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "sf.json", root=repo)["ok"])
@@ -413,6 +479,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 cosign_attestation_verified=True,
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "win.json", win_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "win.json", root=repo)["ok"])
@@ -479,6 +547,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 oci_runtime="crun",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/podman-containment-verify.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "podman.json", good_pod)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "podman.json", root=repo)["ok"])
@@ -492,6 +562,8 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 target_host_id="github-hosted-ephemeral-staging-9988",
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/onprem-staging-rehearsal.yml@refs/tags/v0.2.0",
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
             )
             _write_bundle_with_cosign(tmp / "onprem-staging.json", staging_bundle)
             staging_res = intake.ingest_verified_bundle(tmp / "onprem-staging.json", root=repo)
@@ -576,6 +648,17 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "synthetic": False,
                     "ablation_report_sha256": VALID_SHA256,
                     "executed_at_utc": "2026-12-13T09:25:00Z",
+                    "independent_replication_bundle": _make_signed(
+                        {
+                            "replicator_org": "Independent Replication Lab",
+                            "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
+                            "no_coi_attestation": True,
+                            "replicated_artifact_sha256": VALID_SHA256,
+                            "reproduction_report_sha256": VALID_SHA256,
+                        },
+                        signer="replicator@independent-lab.org",
+                        cosign_bundle_path="acal.json.replication.sigstore.json",
+                    ),
                 },
                 signer="github-actions[bot]@users.noreply.github.com",
             )

@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_cargo_manifests as ccm  # noqa: E402
+
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 
@@ -37,9 +44,10 @@ def audit_workflow_manifests(workflow_path: Path, repo_root: Path = REPO_ROOT) -
         if workflow_path.is_relative_to(repo_root)
         else str(workflow_path)
     )
-    text = workflow_path.read_text(encoding="utf-8")
+    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    external_checkout_paths = ccm._extract_external_checkout_paths(lines)
 
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    for line_no, line in enumerate(lines, start=1):
         stripped = line.lstrip()
         if stripped.startswith("#"):
             continue
@@ -52,6 +60,8 @@ def audit_workflow_manifests(workflow_path: Path, repo_root: Path = REPO_ROOT) -
         for match in MANIFEST_PATH_RE.finditer(line):
             manifest_arg = match.group(1) or match.group(2) or match.group(3)
             if not manifest_arg or "$" in manifest_arg or "{{" in manifest_arg:
+                continue
+            if ccm._is_under_external_checkout(manifest_arg, external_checkout_paths):
                 continue
             target = repo_root / manifest_arg
             if not target.is_file():

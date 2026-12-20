@@ -62,6 +62,9 @@ struct Args {
     /// Optional heartbeat timestamp file updated on each healthy dispatch iteration for arkhe-health-agent.
     #[arg(long)]
     heartbeat_file: Option<PathBuf>,
+    /// Optional loopback address for Prometheus `/metrics` exposition (e.g. `127.0.0.1:9106`; env `ARKHE_BROKER_METRICS_BIND`).
+    #[arg(long)]
+    metrics_bind: Option<String>,
 }
 
 fn resolve_kms_signer(
@@ -141,7 +144,12 @@ fn touch_heartbeat(path: Option<&std::path::Path>) {
 #[tokio::main]
 async fn main() {
     let telemetry =
-        match arkhe_telemetry::init("arkhe-broker-daemon", "info,arkhe_broker_daemon=info").await {
+        match arkhe_telemetry::init_daemon_runtime(arkhe_telemetry::RuntimeBootstrapConfig::new(
+            "arkhe-broker-daemon",
+            "info,arkhe_broker_daemon=info",
+        ))
+        .await
+        {
             Ok(provider) => provider,
             Err(_err) => {
                 std::process::exit(1);
@@ -210,6 +218,23 @@ async fn run() -> Result<(), String> {
     let config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
 
+    let metrics_bind = arkhe_observability::resolve_loopback_metrics_bind(
+        args.metrics_bind.as_deref(),
+        Some("ARKHE_BROKER_METRICS_BIND"),
+        None,
+    );
+    let metrics_handle = arkhe_observability::bootstrap_daemon_metrics_sync(
+        "arkhe-broker-daemon",
+        metrics_bind.as_deref(),
+    )
+    .map_err(|e| format!("failed to start loopback /metrics server: {e}"))?;
+    if let Some(ref handle) = metrics_handle {
+        tracing::info!(
+            metrics_addr = %handle.local_addr(),
+            "arkhe-broker-daemon loopback /metrics listener started"
+        );
+    }
+
     // 1. Verify OS UID isolation, credential directory permissions, sealed
     //    BarrierQualification digest, host kernel isolation, and KMS signer handle.
     let uid = config.verify_process_isolation()?;
@@ -220,7 +245,8 @@ async fn run() -> Result<(), String> {
         );
     }
     config.verify_sealed_qualification()?;
-    let isolation_attestation = config.enforce_host_isolation()?;
+    let isolation_attestation =
+        config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Build configurable external provider adapter registry (fail-closed on unmapped actions).
@@ -395,6 +421,12 @@ async fn run() -> Result<(), String> {
                             ProcessOutcome::Uncertain { .. }
                         ));
                         arkhe_telemetry::record_rpc_duration("process_job", status, elapsed);
+                        arkhe_observability::record_rpc_request(
+                            "arkhe-broker-daemon",
+                            "process_job",
+                            status,
+                            elapsed,
+                        );
                         arkhe_telemetry::meter("arkhe-broker-daemon")
                             .u64_counter("broker.jobs.processed")
                             .with_description("Total broker jobs processed by status")
@@ -409,9 +441,12 @@ async fn run() -> Result<(), String> {
                     }
                     Err(err) => {
                         dispatch_lease.mark_unhealthy();
-                        arkhe_telemetry::record_rpc_duration(
+                        let status = arkhe_telemetry::rpc_status(false);
+                        arkhe_telemetry::record_rpc_duration("process_job", status, elapsed);
+                        arkhe_observability::record_rpc_request(
+                            "arkhe-broker-daemon",
                             "process_job",
-                            arkhe_telemetry::rpc_status(false),
+                            status,
                             elapsed,
                         );
                         arkhe_telemetry::meter("arkhe-broker-daemon")
@@ -438,6 +473,9 @@ async fn run() -> Result<(), String> {
             timed_out = ?report.timed_out,
             "arkhe-broker-daemon drain finished with warnings"
         );
+    }
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     Ok(())
 }
