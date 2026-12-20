@@ -85,6 +85,7 @@ PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
+UNPINNED_MODEL_PIN_ID = "unpinned"
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -390,6 +391,13 @@ def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
     return normalized
 
 
+def _is_unpinned_model_pin(pin_ref: str) -> bool:
+    normalized = pin_ref.strip().replace("\\", "/").lower()
+    if normalized == UNPINNED_MODEL_PIN_ID:
+        return True
+    return normalized == "unpinned.toml" or normalized.endswith("/unpinned.toml")
+
+
 def _normalize_prereg_metric_names(metric_names: Sequence[str] | set[str]) -> tuple[str, ...]:
     if isinstance(metric_names, (str, bytes)) or not isinstance(
         metric_names, (Sequence, set, frozenset)
@@ -658,13 +666,17 @@ class ModelIdentity:
     model_id: str
     model_digest: str
     version: str = "unspecified"
+    pin_id: str | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        canonical: dict[str, Any] = {
             "model_digest": _require_hex(self.model_digest, 64, "model_digest"),
             "model_id": _require_non_empty_str(self.model_id, "model_id"),
             "version": _require_non_empty_str(self.version, "model_version"),
         }
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -1215,9 +1227,31 @@ class ShardVerificationReport:
     documents_scanned: int = 0
     contaminated_eval_items: int = 0
     total_eval_items: int = 0
+    total_tokens: int = 0
+    eval_suites_checked: tuple[str, ...] = ()
+    ngram_size: int | None = None
+    contaminated_shards: tuple[str, ...] = ()
+    hash_mismatches: tuple[str, ...] = ()
+    missing_shards: tuple[str, ...] = ()
+    pin_id: str | None = None
+    pin_path: str | None = None
+    passed: bool | None = None
+    reasons: tuple[str, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        contamination_pct = _require_finite_number(
+            self.eval_contamination_rate_pct,
+            "eval_contamination_rate_pct",
+            min_value=0.0,
+        )
+        if contamination_pct > 100.0:
+            raise ExperimentContractError(
+                "eval_contamination_rate_pct deve estar no intervalo [0, 100]: "
+                f"{self.eval_contamination_rate_pct!r}",
+                reason="invalid_eval_contamination_rate_pct",
+                invariant="F0-I03",
+            )
+        canonical: dict[str, Any] = {
             "contaminated_eval_items": _require_strict_non_neg_int(
                 self.contaminated_eval_items, "contaminated_eval_items"
             ),
@@ -1228,14 +1262,7 @@ class ShardVerificationReport:
             "duplicate_pairs_detected": _require_strict_non_neg_int(
                 self.duplicate_pairs_detected, "duplicate_pairs_detected"
             ),
-            "eval_contamination_rate_pct": round(
-                _require_finite_number(
-                    self.eval_contamination_rate_pct,
-                    "eval_contamination_rate_pct",
-                    min_value=0.0,
-                ),
-                6,
-            ),
+            "eval_contamination_rate_pct": round(contamination_pct, 6),
             "shard_digests": {
                 str(shard_id): str(digest).strip().lower()
                 for shard_id, digest in sorted(self.shard_digests.items())
@@ -1252,6 +1279,49 @@ class ShardVerificationReport:
                 for shard_id in self.verified_shards
             ),
         }
+        if self.total_tokens:
+            canonical["total_tokens"] = _require_strict_non_neg_int(
+                self.total_tokens, "total_tokens"
+            )
+        if self.eval_suites_checked:
+            canonical["eval_suites_checked"] = sorted(
+                _require_non_empty_str(suite, "eval_suite_checked")
+                for suite in self.eval_suites_checked
+            )
+        if self.ngram_size is not None:
+            canonical["ngram_size"] = _require_strict_pos_int(
+                self.ngram_size, "ngram_size", min_value=3
+            )
+        if self.contaminated_shards:
+            canonical["contaminated_shards"] = sorted(
+                _require_non_empty_str(shard, "contaminated_shard")
+                for shard in self.contaminated_shards
+            )
+        if self.hash_mismatches:
+            canonical["hash_mismatches"] = sorted(
+                _require_non_empty_str(shard, "hash_mismatch") for shard in self.hash_mismatches
+            )
+        if self.missing_shards:
+            canonical["missing_shards"] = sorted(
+                _require_non_empty_str(shard, "missing_shard") for shard in self.missing_shards
+            )
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
+        if self.pin_path is not None:
+            canonical["pin_path"] = _require_non_empty_str(self.pin_path, "pin_path")
+        if self.passed is not None:
+            if not isinstance(self.passed, bool):
+                raise ExperimentContractError(
+                    f"passed deve ser booleano explícito: {self.passed!r}",
+                    reason="invalid_passed",
+                    invariant="F0-I03",
+                )
+            canonical["passed"] = self.passed
+        if self.reasons:
+            canonical["reasons"] = sorted(
+                _require_non_empty_str(reason, "reason") for reason in self.reasons
+            )
+        return canonical
 
     def compute_digest(self) -> str:
         return hashlib.sha256(
@@ -1536,6 +1606,7 @@ class ExperimentManifest:
     pretraining_data_contract: PretrainingDataTokenizerContract | None = None
     is_pretraining: bool = False
     pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
+    pin_id: str | None = None
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
 
@@ -1554,13 +1625,38 @@ class ExperimentManifest:
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
         _require_strict_non_neg_int(self.created_at, "created_at")
-        self.model.to_canonical_dict()
+        model_canonical = self.model.to_canonical_dict()
         self.code.to_canonical_dict()
         self.prompt_config.to_canonical_dict()
         self.dataset.to_canonical_dict()
         self.environment.to_canonical_dict()
         self.criteria.to_canonical_dict()
         assert_independent_evaluator(self.executor, self.evaluator)
+        manifest_pin_id = (
+            _require_non_empty_str(self.pin_id, "pin_id") if self.pin_id is not None else None
+        )
+        model_pin_id = model_canonical.get("pin_id")
+        if (
+            manifest_pin_id is not None
+            and model_pin_id is not None
+            and manifest_pin_id != model_pin_id
+        ):
+            raise ExperimentContractError(
+                f"pin_id do manifesto ({manifest_pin_id!r}) diverge de model.pin_id "
+                f"({model_pin_id!r}).",
+                reason="model_pin_id_mismatch",
+                invariant="F0-I03",
+            )
+        effective_pin_id = manifest_pin_id if manifest_pin_id is not None else model_pin_id
+        if (self.is_pretraining or self.pretraining_data_contract is not None) and (
+            effective_pin_id is not None and _is_unpinned_model_pin(effective_pin_id)
+        ):
+            raise ExperimentContractError(
+                "Manifesto de pré-treino não pode referenciar pin_id='unpinned' "
+                "ou models/pins/unpinned.toml.",
+                reason="unpinned_model_pin_rejected",
+                invariant="F0-I03",
+            )
         if self.is_pretraining and self.pretraining_data_contract is None:
             raise ExperimentContractError(
                 "Experimento de pré-treino exige PretrainingDataTokenizerContract explícito.",
@@ -1641,6 +1737,8 @@ class ExperimentManifest:
             canonical["pretraining_arch_contract"] = (
                 self.pretraining_arch_contract.to_canonical_dict()
             )
+        if self.pin_id is not None:
+            canonical["pin_id"] = _require_non_empty_str(self.pin_id, "pin_id")
         if self.cognitive_prereg_contract is not None:
             canonical["cognitive_prereg_contract"] = (
                 self.cognitive_prereg_contract.to_canonical_dict()
@@ -2768,6 +2866,7 @@ __all__ = [
     "REQUIRED_TOKENIZER_DOMAINS",
     "REQUIRED_TOKENIZER_KIND",
     "SHARD_VERIFICATION_REPORT_DOMAIN",
+    "UNPINNED_MODEL_PIN_ID",
     "AcceptanceCriteria",
     "ActorIdentity",
     "AdversarialPreregProbe",
