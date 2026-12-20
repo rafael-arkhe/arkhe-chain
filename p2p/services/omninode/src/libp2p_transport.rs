@@ -333,14 +333,15 @@ where
                         let tx = reply_tx.clone();
                         if worker_pool
                             .try_spawn(async move {
-                                let data = match storage.get_by_cid_str(&request.cid) {
+                                let cid = request.cid;
+                                let data = match storage.get_by_cid_str_async(cid.clone()).await {
                                     Ok(bytes) => bytes,
                                     Err(err) => {
                                         tracing::error!(
                                             service = "omninode",
-                                            cid = %request.cid,
+                                            cid = %cid,
                                             error = %err,
-                                            "Erro ao ler chunk no armazenamento (lock envenenado)"
+                                            "Erro ao ler chunk no armazenamento assíncrono"
                                         );
                                         None
                                     }
