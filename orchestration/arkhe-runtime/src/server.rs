@@ -499,6 +499,7 @@ pub enum LiveDispatchMode {
 /// and never in `arkhe-runtime` under `AsyncDaemon` mode).
 pub struct LiveDispatchPipeline {
     pub mode: LiveDispatchMode,
+    pub outbox_reconciliation: Option<Arc<dyn PostCrashReconciliationSource>>,
 }
 
 impl LiveDispatchPipeline {
@@ -511,6 +512,7 @@ impl LiveDispatchPipeline {
                 tenant_id: tenant_id.into(),
                 queue,
             },
+            outbox_reconciliation: None,
         }
     }
 
@@ -527,6 +529,7 @@ impl LiveDispatchPipeline {
                 journal,
                 executor,
             },
+            outbox_reconciliation: None,
         }
     }
 
@@ -536,7 +539,19 @@ impl LiveDispatchPipeline {
     ) -> Self {
         Self {
             mode: LiveDispatchMode::LegacySync { journal, executor },
+            outbox_reconciliation: None,
         }
+    }
+
+    /// Acopla uma fonte de reconciliação pós-crash do outbox durável
+    /// (por exemplo, [`crate::exec_dispatch::OutboxReconciliationSource`]) para que
+    /// entradas `RECONCILIATION_REQUIRED` bloqueiem a barreira `/readyz`.
+    pub fn with_outbox_reconciliation(
+        mut self,
+        source: Arc<dyn PostCrashReconciliationSource>,
+    ) -> Self {
+        self.outbox_reconciliation = Some(source);
+        self
     }
 
     pub fn async_queue(&self) -> Option<(&str, &Arc<dyn BrokerDispatchEnqueue>)> {
@@ -611,23 +626,28 @@ impl LiveDispatchPipeline {
 #[async_trait::async_trait]
 impl PostCrashReconciliationSource for LiveDispatchPipeline {
     async fn pending_reconciliation_count(&self) -> Result<usize, String> {
-        match &self.mode {
+        let base = match &self.mode {
             LiveDispatchMode::AsyncDaemon { queue, .. } => {
-                queue.pending_reconciliation_count().await
+                queue.pending_reconciliation_count().await?
             }
             LiveDispatchMode::LegacySync { journal, .. } => {
                 journal
                     .count_pending_reconciliation_dispatches_async()
-                    .await
+                    .await?
             }
             LiveDispatchMode::DualRollout { queue, journal, .. } => {
                 let queued = queue.pending_reconciliation_count().await?;
                 let persisted = journal
                     .count_pending_reconciliation_dispatches_async()
                     .await?;
-                Ok(queued.saturating_add(persisted))
+                queued.saturating_add(persisted)
             }
-        }
+        };
+        let outbox_pending = match &self.outbox_reconciliation {
+            Some(source) => source.pending_reconciliation_count().await?,
+            None => 0,
+        };
+        Ok(base.saturating_add(outbox_pending))
     }
 }
 
