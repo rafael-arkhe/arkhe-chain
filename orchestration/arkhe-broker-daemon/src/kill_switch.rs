@@ -387,10 +387,14 @@ async fn handle_peer(
     }
 
     if !allowed_operator_uids.contains(&uid) {
-        arkhe_telemetry::record_rpc_duration(
+        let elapsed = start.elapsed();
+        let status = arkhe_telemetry::rpc_status(false);
+        arkhe_telemetry::record_rpc_duration("kill_switch_auth", status, elapsed);
+        arkhe_observability::record_rpc_request(
+            "arkhe-broker-daemon",
             "kill_switch_auth",
-            arkhe_telemetry::rpc_status(false),
-            start.elapsed(),
+            status,
+            elapsed,
         );
         let resp = KillSwitchResponse {
             ok: false,
@@ -414,10 +418,14 @@ async fn handle_peer(
     if matches!(parsed, Ok(KillSwitchCommand::Health)) {
         let report = health_registry.readiness().await;
         let health_resp = arkhe_health::ipc::HealthIpcResponse::from_report(report);
-        arkhe_telemetry::record_rpc_duration(
+        let elapsed = start.elapsed();
+        let status = arkhe_telemetry::rpc_status(health_resp.ready);
+        arkhe_telemetry::record_rpc_duration("kill_switch_health", status, elapsed);
+        arkhe_observability::record_rpc_request(
+            "arkhe-broker-daemon",
             "kill_switch_health",
-            arkhe_telemetry::rpc_status(health_resp.ready),
-            start.elapsed(),
+            status,
+            elapsed,
         );
         let mut out = serde_json::to_vec(&health_resp).map_err(|e| e.to_string())?;
         out.push(b'\n');
@@ -507,11 +515,10 @@ async fn handle_peer(
         },
     };
 
-    arkhe_telemetry::record_rpc_duration(
-        rpc_method,
-        arkhe_telemetry::rpc_status(response.ok),
-        start.elapsed(),
-    );
+    let elapsed = start.elapsed();
+    let status = arkhe_telemetry::rpc_status(response.ok);
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
+    arkhe_observability::record_rpc_request("arkhe-broker-daemon", rpc_method, status, elapsed);
 
     let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
     out.push(b'\n');

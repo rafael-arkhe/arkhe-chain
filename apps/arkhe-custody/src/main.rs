@@ -139,12 +139,17 @@ fn parse_tsa_trust_anchors_der(raw: &str) -> Result<Vec<Vec<u8>>, String> {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "arkhe_custody=info".into()),
-        )
-        .init();
+    let telemetry = match arkhe_telemetry::init_http_runtime(
+        arkhe_telemetry::RuntimeBootstrapConfig::new("arkhe-custody", "info,arkhe_custody=info"),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("falha ao inicializar telemetria de arkhe-custody: {err}");
+            std::process::exit(1);
+        }
+    };
 
     // Refuse raw private key environment variables (Bitcoin signing MUST use isolated PSBT/HSM).
     if let Err(err) = validate_bitcoin_custody_env(|k| std::env::var(k).ok()) {
@@ -369,6 +374,7 @@ async fn main() {
     }
     pool_for_shutdown.close().await;
     info!("arkhe-custody PostgreSQL pool closed cleanly");
+    telemetry.shutdown().await;
 }
 
 #[cfg(test)]
