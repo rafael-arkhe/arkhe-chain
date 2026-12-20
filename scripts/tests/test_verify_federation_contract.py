@@ -1,9 +1,11 @@
-"""Testes de contrato para sincronismo cross-repo de pins em scripts/verify_federation_contract.py."""
+"""Testes consumidores fail-closed para `scripts/verify_federation_contract.py` (pins cross-repo e `enum OodHoldState`)."""
 
 from __future__ import annotations
 
 import io
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,15 +13,29 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import verify_federation_contract as contract  # noqa: E402
 
+PROTO_REL = Path("integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto")
+LIB_RS_REL = Path("integration/arkhe-federation-proto/src/lib.rs")
+COMPOSE_REL = Path("deploy/federation/docker-compose.yml")
+
+_OOD_HOLD_MESSAGES = {
+    "message CoherenceReport": "message CoherenceReport { OodHoldState ood_hold_state = 14; }",
+    "message NetworkQuarantineOrder": "message NetworkQuarantineOrder { OodHoldState ood_hold_state = 14; }",
+    "message QuarantineAck": "message QuarantineAck { OodHoldState ood_hold_state = 9; }",
+}
+
 CANONICAL_PROTO_FIXTURE = "\n".join(
     [
-        *contract.REQUIRED_MESSAGES,
+        "enum OodHoldState {",
+        *(f"  {name} = {tag};" for name, tag in contract.REQUIRED_OOD_HOLD_STATE_VARIANTS.items()),
+        "}",
+        *(_OOD_HOLD_MESSAGES.get(msg, msg) for msg in contract.REQUIRED_MESSAGES),
         *contract.REQUIRED_ACAL_ATTESTATION_FIELDS,
         "AcalEpistemicAttestation acal_attestation = 10;",
         "AcalEpistemicAttestation acal_attestation = 11;",
@@ -46,15 +62,38 @@ def _git(repo_dir: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def _prepare_federation_fixture(tmp_root: Path) -> tuple[Path, Path]:
+    """Cria um workspace temporário com um `arkhe` mínimo válido e cópia do contrato de `arkhe-chain`."""
+    arkhe_dir = tmp_root / "arkhe"
+    chain_dir = tmp_root / "arkhe-chain"
+
+    services_cargo = arkhe_dir / "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml"
+    services_cargo.parent.mkdir(parents=True, exist_ok=True)
+    services_cargo.write_text(
+        '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+        "[dependencies]\n"
+        f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+        f'rev = "{contract.DEFAULT_MIN_CANONICAL_PROTO_SHA}" }}\n',
+        encoding="utf-8",
+    )
+
+    for rel in (PROTO_REL, LIB_RS_REL, COMPOSE_REL):
+        src = REPO_ROOT / rel
+        dst = chain_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    return arkhe_dir, chain_dir
+
+
 def _init_chain_fixture(
     chain_dir: Path,
     *,
     with_git_history: bool = False,
 ) -> dict[str, str]:
     """Cria uma árvore mínima de `arkhe-chain` com proto canônico e docker-compose."""
-    proto_rel = "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
-    _write_file(chain_dir, proto_rel, CANONICAL_PROTO_FIXTURE + "\n")
-    _write_file(chain_dir, "deploy/federation/docker-compose.yml", "services: {}\n")
+    _write_file(chain_dir, str(PROTO_REL), CANONICAL_PROTO_FIXTURE + "\n")
+    _write_file(chain_dir, str(COMPOSE_REL), "services: {}\n")
 
     if not with_git_history:
         return {"canonical": contract.DEFAULT_MIN_CANONICAL_PROTO_SHA}
@@ -139,6 +178,100 @@ def _run_main(argv: list[str]) -> tuple[int, str, str]:
     return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
+def test_ood_hold_state_enum_consistent_across_federation() -> None:
+    """Valida consistência canônica de `enum OodHoldState` e rejeição fail-closed em omissão ou divergência."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        arkhe_dir, chain_dir = _prepare_federation_fixture(tmp_root)
+        proto_path = chain_dir / PROTO_REL
+        lib_rs_path = chain_dir / LIB_RS_REL
+        original_proto = proto_path.read_text(encoding="utf-8")
+        original_lib_rs = lib_rs_path.read_text(encoding="utf-8")
+
+        # 1. Contrato canônico real do repositório deve passar e reportar variantes e mensagens de OodHoldState.
+        code, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code == 0, (
+            f"esperava sucesso no contrato canônico, obtido code={code}, stderr={stderr}"
+        )
+        payload = json.loads(stdout)
+        assert payload["status"] == "ok"
+        assert payload["ood_hold_state_variants"] == 4, (
+            f"esperava 4 variantes canônicas de OodHoldState, obtido: {payload}"
+        )
+        assert payload["ood_hold_state_messages"] == 3, (
+            f"esperava 3 mensagens de federação com OodHoldState, obtido: {payload}"
+        )
+
+        # 2. Omitir `enum OodHoldState` deve falhar em modo fail-closed.
+        proto_without_enum = re.sub(
+            r"enum\s+OodHoldState\s*\{[^}]*\}",
+            "",
+            original_proto,
+            count=1,
+            flags=re.DOTALL,
+        )
+        assert proto_without_enum != original_proto
+        proto_path.write_text(proto_without_enum, encoding="utf-8")
+        code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code != 0, "omitir enum OodHoldState deve falhar em modo fail-closed"
+        assert "OodHoldState" in stderr, f"erro deve citar OodHoldState, obtido: {stderr}"
+
+        # 3. Divergência de variante ou tag numérico em `enum OodHoldState` deve falhar em modo fail-closed.
+        divergent_tag_proto = original_proto.replace(
+            "OOD_HOLD_STATE_OOD_HOLD = 2;",
+            "OOD_HOLD_STATE_OOD_HOLD = 9;",
+        )
+        assert divergent_tag_proto != original_proto
+        proto_path.write_text(divergent_tag_proto, encoding="utf-8")
+        code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code != 0, "tag divergente em OodHoldState deve falhar em modo fail-closed"
+        assert "OodHoldState" in stderr, f"erro deve citar OodHoldState, obtido: {stderr}"
+
+        extra_variant_proto = original_proto.replace(
+            "OOD_HOLD_STATE_QUARANTINED = 3;",
+            "OOD_HOLD_STATE_QUARANTINED = 3;\n  OOD_HOLD_STATE_DRIFT = 4;",
+        )
+        proto_path.write_text(extra_variant_proto, encoding="utf-8")
+        code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code != 0, (
+            "variante extra divergente em OodHoldState deve falhar em modo fail-closed"
+        )
+        assert "OodHoldState" in stderr, f"erro deve citar OodHoldState, obtido: {stderr}"
+
+        # 4. Omitir `OodHoldState ood_hold_state` em qualquer mensagem federada obrigatória deve falhar.
+        for field_decl in (
+            "OodHoldState ood_hold_state = 14;",
+            "OodHoldState ood_hold_state = 9;",
+        ):
+            missing_field_proto = original_proto.replace(field_decl, "", 1)
+            assert missing_field_proto != original_proto
+            proto_path.write_text(missing_field_proto, encoding="utf-8")
+            code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+            assert code != 0, f"omitir '{field_decl}' deve falhar em modo fail-closed"
+            assert "ood_hold_state" in stderr, f"erro deve citar ood_hold_state, obtido: {stderr}"
+
+        # 5. Regressão para string livre de status de hold/saúde deve falhar em modo fail-closed.
+        free_string_proto = original_proto.replace(
+            "OodHoldState ood_hold_state = 9;",
+            "string ood_hold_state = 9;",
+        )
+        proto_path.write_text(free_string_proto, encoding="utf-8")
+        code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code != 0, "string livre ood_hold_state deve falhar em modo fail-closed"
+        assert "ood_hold_state" in stderr, f"erro deve citar ood_hold_state, obtido: {stderr}"
+
+        # 6. Remover re-exportação de `OodHoldState` em `arkhe-federation-proto/src/lib.rs` deve falhar.
+        proto_path.write_text(original_proto, encoding="utf-8")
+        lib_without_export = original_lib_rs.replace("OodHoldState, ", "")
+        assert lib_without_export != original_lib_rs
+        lib_rs_path.write_text(lib_without_export, encoding="utf-8")
+        code, _, stderr = _run_main([str(arkhe_dir), str(chain_dir)])
+        assert code != 0, (
+            "remover re-exportação Rust de OodHoldState deve falhar em modo fail-closed"
+        )
+        assert "OodHoldState" in stderr, f"erro deve citar OodHoldState, obtido: {stderr}"
+
+
 def test_rejects_divergent_federation_proto_pin_across_consumers() -> None:
     """Rejeita divergência de pin `arkhe-federation-proto` entre `arkhe` e `quadratic-agi`."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -161,6 +294,9 @@ def test_rejects_divergent_federation_proto_pin_across_consumers() -> None:
 
 
 class VerifyFederationContractTest(unittest.TestCase):
+    def test_ood_hold_state_enum_consistent_across_federation(self) -> None:
+        test_ood_hold_state_enum_consistent_across_federation()
+
     def test_rejects_divergent_federation_proto_pin_across_consumers(self) -> None:
         test_rejects_divergent_federation_proto_pin_across_consumers()
 
