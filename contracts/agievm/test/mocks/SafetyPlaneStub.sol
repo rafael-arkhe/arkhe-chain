@@ -14,6 +14,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     error ZeroAddress();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
+    error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
@@ -31,6 +32,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
     mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
     mapping(address => bool) public authorizedAttendants;
+    AtomicPolicyEpoch private _currentPolicyEpoch;
 
     constructor() {
         deployer = msg.sender;
@@ -133,6 +135,40 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
 
     /// @inheritdoc IGuardianHierarchy
     function rotateWarden(uint8, address) external override onlyDeployer {}
+
+    /// @inheritdoc ISafetyPlane
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyDeployer {
+        uint64 currentEpochId = _currentPolicyEpoch.epochId;
+        if (nextEpoch.epochId <= currentEpochId) {
+            revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
+        }
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? uint64(block.timestamp) : nextEpoch.activatedAt;
+        _currentPolicyEpoch = AtomicPolicyEpoch({
+            epochId: nextEpoch.epochId,
+            policyId: nextEpoch.policyId,
+            policyVersion: nextEpoch.policyVersion,
+            requireRegisteredClaim: nextEpoch.requireRegisteredClaim,
+            requireActionScope: nextEpoch.requireActionScope,
+            policyBundleHash: nextEpoch.policyBundleHash,
+            activatedAt: effectiveActivatedAt
+        });
+        emit AtomicPolicyEpochCommitted(
+            nextEpoch.epochId,
+            nextEpoch.policyId,
+            nextEpoch.policyVersion,
+            nextEpoch.requireRegisteredClaim,
+            nextEpoch.requireActionScope,
+            nextEpoch.policyBundleHash,
+            effectiveActivatedAt
+        );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _currentPolicyEpoch;
+    }
 
     /// @notice Ativa ou desativa veto global para testes do Stage 0.
     function setVetoAll(bool veto) external onlyDeployer {

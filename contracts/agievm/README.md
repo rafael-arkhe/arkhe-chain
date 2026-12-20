@@ -126,7 +126,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 | `ModelRegistry` | `ModelRegistry.json` | `cba7677a756cc3281998be8baf1f3fd80b36cafe26c71a3b25e5104bf798d05a` | `772b6ccbb9b7b304eef5b9501206c0fdc7100cc70109de0a389dd18675bd95e7` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7` | `a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
-| `SafetyPlane` | `SafetyPlane.json` | `b9c1c4052213c43f9e7af3410adc174b99eef70ce75b3cdd39f32a67c7d12b9a` | `8e732ffa7c76a7715c8bd270908389147eecd45be2b32ff115d498190cd93de8` |
+| `SafetyPlane` | `SafetyPlane.json` | `6915b2f341db54cbdbf98d73edc44f084b2cae65386e8ce0841e8b02b2adfe4c` | `9bd1fbabfcbc0281d1393aee1263bb9b92d82ddd129706f078f898812c0b0cb0` |
 | `SeamS6AxiomaticCore` | `SeamS6AxiomaticCore.json` | `52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48` | `7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120` |
 | `SeamS7AuthorityVerifier` | `SeamS7AuthorityVerifier.json` | `897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455` | `d0ce0ad5dc8a32a1b003d70d337b2ec6e9629cc5e56d6b8d27d8bf1acb29ae52` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |

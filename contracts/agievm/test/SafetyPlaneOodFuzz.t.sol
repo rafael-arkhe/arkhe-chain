@@ -76,15 +76,23 @@ contract SafetyPlaneOodFuzzTest is Test {
         verifier = new ECDSAVerifier();
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: true,
+                requireActionScope: true,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         safetyPlane.configureWardenTriumvirate(vm.addr(WARDEN1_PK), vm.addr(WARDEN2_PK), vm.addr(WARDEN3_PK));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(60, 10);
         safetyPlane.setModelWindowBudget(MODEL_ID, 5);
         safetyPlane.setDefaultMaxGas(MODEL_MAX_GAS);
         safetyPlane.setModelMaxGas(MODEL_ID, MODEL_MAX_GAS);
-        safetyPlane.setRequireRegisteredClaim(true);
-        safetyPlane.setRequireActionScope(true);
         safetyPlane.registerConsentScope(CONSENT_SCOPE, true, uint64(block.timestamp + 86_400), ACTION_TYPE);
 
         modelRegistry = new ModelRegistry();
@@ -265,8 +273,17 @@ contract SafetyPlaneOodFuzzTest is Test {
     /// @notice Verifica remoção dos ramos de aprovação por omissão nas funções diretas do `SafetyPlane`.
     function testOmissionBranchesAreRejectedFailClosed() public {
         // 1. proposalHash ou modelId zerados nunca aprovam mesmo com requireRegisteredClaim = false.
-        safetyPlane.setRequireRegisteredClaim(false);
-        safetyPlane.setRequireActionScope(false);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         (bool zeroPropAllowed, bytes32 zeroPropReason) = safetyPlane.isActionAllowed(bytes32(0), MODEL_ID);
         assertFalse(zeroPropAllowed, "proposalHash == 0 deve falhar fechado");
         assertEq(zeroPropReason, ReasonCodes.REJECTED_POLICY_VIOLATION);
@@ -282,7 +299,17 @@ contract SafetyPlaneOodFuzzTest is Test {
         assertEq(zeroSignerReason, ReasonCodes.REJECTED_POLICY_VIOLATION);
 
         // 3. actionScope == bytes32(0) falha fechado em isActionAllowed com escopo e quando requireActionScope == true.
-        safetyPlane.setRequireActionScope(true);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 3,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: true,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         (bool zeroScopeAllowed, bytes32 zeroScopeReason) =
             safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID, bytes32(0));
         assertFalse(zeroScopeAllowed, "actionScope == 0 deve falhar fechado");
@@ -293,7 +320,17 @@ contract SafetyPlaneOodFuzzTest is Test {
         assertEq(omittedScopeReason, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
 
         // 4. actionType == bytes32(0) nao pode contornar policy.purposeHash em evaluateCompliance.
-        safetyPlane.setRequireActionScope(false);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 4,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         ISafetyPlane.ComplianceContext memory comp = _nominalStrictContext().compliance;
         (bool compAllowed, bytes32 compReason, bytes32 compVeto) =
             safetyPlane.evaluateCompliance(PROPOSAL_HASH, MODEL_ID, bytes32(0), SAFE_PAYLOAD, comp);
