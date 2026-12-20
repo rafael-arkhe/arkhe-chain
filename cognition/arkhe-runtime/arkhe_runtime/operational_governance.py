@@ -60,6 +60,13 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     VerdictRecord,
 )
+from arkhe_runtime.isoflop_scaling_fitter import (
+    DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
+    IsoFlopEmpiricalRunReport,
+    IsoFlopRungSpec,
+    IsoFlopScalingForecast,
+    IsoFlopTargetSpec,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -1151,7 +1158,11 @@ class OperationalActionRequest:
     envelope: OperationalEnvelope
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
-    isoflop_forecast: ForecastRecord | None = None
+    isoflop_forecast: IsoFlopScalingForecast | ForecastRecord | None = None
+    isoflop_ladder_rungs: Sequence[IsoFlopRungSpec] | None = None
+    isoflop_target_spec: IsoFlopTargetSpec | None = None
+    isoflop_empirical_report: IsoFlopEmpiricalRunReport | None = None
+    max_isoflop_prediction_error_pct: float | None = None
     independent_replication_quorum: IndependentReplicationQuorum | None = None
     frontier_stability_requirement: FrontierStabilityRequirement | None = None
     domain_scores: Mapping[str, float] | None = None
@@ -2183,6 +2194,8 @@ class OperationalGovernanceController:
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
+        isoflop_forecast: IsoFlopScalingForecast | None = None,
+        max_isoflop_prediction_error_pct: float = DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
         frontier_stability_requirement: FrontierStabilityRequirement | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
@@ -2202,6 +2215,23 @@ class OperationalGovernanceController:
                 "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
                 reason="invalid_isoflop_ladder",
             )
+        if isoflop_forecast is not None and not isinstance(
+            isoflop_forecast, IsoFlopScalingForecast
+        ):
+            raise OperationalGovernanceError(
+                "isoflop_forecast deve ser instância válida de IsoFlopScalingForecast.",
+                reason="invalid_isoflop_forecast",
+            )
+        if (
+            isinstance(max_isoflop_prediction_error_pct, bool)
+            or not isinstance(max_isoflop_prediction_error_pct, (int, float))
+            or not math.isfinite(float(max_isoflop_prediction_error_pct))
+            or float(max_isoflop_prediction_error_pct) <= 0.0
+        ):
+            raise OperationalGovernanceError(
+                "max_isoflop_prediction_error_pct deve ser finito e estritamente positivo.",
+                reason="invalid_max_isoflop_prediction_error_pct",
+            )
         if frontier_stability_requirement is not None and not isinstance(
             frontier_stability_requirement, FrontierStabilityRequirement
         ):
@@ -2217,6 +2247,8 @@ class OperationalGovernanceController:
             if isoflop_ladder is not None
             else IsoFlopPreregistrationLadder(key_registry=key_registry)
         )
+        self._isoflop_forecast: IsoFlopScalingForecast | None = isoflop_forecast
+        self._max_isoflop_prediction_error_pct: float = float(max_isoflop_prediction_error_pct)
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
