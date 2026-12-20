@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod invariant;
+pub mod model_provider;
+pub use arkhe_core::evidence::EvidenceEnvelope;
+pub use arkhe_core::{CanonicalEncode, Digest32};
 pub use invariant::{
     AgiCausalInterventionInput, AgiCausalTrajectoryStepInput, AgiCoupledAlignmentStepInput,
     AgiInvariantVerifier, AgiMetaGeneralizationInput, AgiMetaRegretStepInput,
@@ -12,8 +15,10 @@ pub use invariant::{
     InvariantError, COMPILED_AGI_ABI_VERSION, COMPILED_AGI_PARAMS_DIGEST,
     COMPILED_AGI_PARAMS_DIGEST_HEX,
 };
-pub use arkhe_core::evidence::EvidenceEnvelope;
-pub use arkhe_core::{CanonicalEncode, Digest32};
+pub use model_provider::{
+    ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, WeightPin,
+};
 pub mod output_proof {
     pub use arkhe_core::output_proof::*;
 }
