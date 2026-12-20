@@ -13,10 +13,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import export_ledger_bundle as exporter  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
+ALT_COMMIT_SHA = "1111111111111111111111111111111111111111"
 VALID_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+VALID_WORKLOAD_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+ALT_WORKLOAD_ID = "f0e1d2c3b4a5968778695a4b3c2d1e0f0123456789abcdef0123456789abcdef"
+VALID_TRUSTED_BASE_MANIFEST_SHA256 = (
+    "b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef012"
+)
+ALT_TRUSTED_BASE_MANIFEST_SHA256 = (
+    "c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef01234"
+)
 VALID_ATTESTATION_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 TEST_ED25519_SEED = bytes(range(1, 33))
 
@@ -134,15 +144,26 @@ def _sign_bundle(
     scheme: str = "cosign-oidc-bundle-v0.3",
     cosign_bundle_path: str | None = "bundle.json.sigstore.json",
     ed25519_seed: bytes = TEST_ED25519_SEED,
+    git_commit: str | None = None,
+    workload_id: str = VALID_WORKLOAD_ID,
+    trusted_base_manifest_sha256: str = VALID_TRUSTED_BASE_MANIFEST_SHA256,
 ) -> dict:
     bundle = dict(payload)
     digest = ev.compute_canonical_payload_sha256(bundle)
+    resolved_commit = (
+        git_commit
+        if git_commit is not None
+        else bundle.get("commit_sha") or bundle.get("target_commit_sha") or COMMIT_SHA
+    )
     sig: dict = {
         "schema": ev.SIGNATURE_SCHEMA,
         "signature_scheme": scheme,
         "payload_sha256": digest,
         "signer_identity": signer_identity,
         "signed_at_utc": "2026-12-12T12:00:00Z",
+        "git_commit": resolved_commit,
+        "workload_id": workload_id,
+        "trusted_base_manifest_sha256": trusted_base_manifest_sha256,
     }
     if scheme == "cosign-oidc-bundle-v0.3":
         sig["oidc_issuer"] = "https://token.actions.githubusercontent.com"
@@ -1187,6 +1208,246 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 },
             )
         )
+
+    def test_signature_envelope_schema_requires_commit_workload_and_trusted_base(self) -> None:
+        schema_path = ROOT / "schemas" / "release-evidence" / "signature-envelope.v1.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        for field in ev.REQUIRED_ENVELOPE_PROVENANCE_FIELDS:
+            self.assertIn(field, schema["required"])
+            self.assertIn(field, schema["properties"])
+        self.assertEqual(schema["properties"]["git_commit"]["pattern"], "^[0-9a-f]{40}$")
+        self.assertEqual(schema["properties"]["workload_id"]["pattern"], "^[0-9a-f]{64}$")
+        self.assertEqual(
+            schema["properties"]["trusted_base_manifest_sha256"]["pattern"], "^[0-9a-f]{64}$"
+        )
+
+    def test_export_ledger_bundle_binds_git_commit_workload_id_and_trusted_base_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sf_val = root / "validation.json"
+            sf_val.write_text(
+                json.dumps(
+                    {
+                        "sandbox_org_id": "00D000000000062EAA",
+                        "check_only": True,
+                        "assessment": {
+                            "is_sandbox": True,
+                            "salesforce_compilation_verified": True,
+                            "passed": True,
+                            "synthetic": False,
+                            "test_level": "RunLocalTests",
+                            "apex_coverage_percent": 90.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sums = root / "SHA256SUMS.json"
+            sums.write_text('{"files": []}\n', encoding="utf-8")
+            pod_rep = root / "podman-report.json"
+            pod_rep.write_text(
+                json.dumps(
+                    {
+                        "engine": "podman",
+                        "rootless": True,
+                        "runtime_verified": True,
+                        "synthetic": False,
+                        "vectors": [{"id": f"v-{i}", "status": "PASS"} for i in range(22)],
+                        "seccomp": {"actual_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256},
+                        "teardown": {"clean": True},
+                        "target_sandbox_ood_evidence": {
+                            "sandbox_backend": "podman-rootless",
+                            "ood_fault_scenarios_passed": 6,
+                            "autonomous_recovery_verified": True,
+                            "fallback_disabled": True,
+                            "evidence_sha256": VALID_SHA256,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            sf_bundle = exporter.export_salesforce_bundle(
+                validation_json_path=sf_val,
+                commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                ci_run_id="99887766",
+                signer_identity="github-actions@arkhe-chain",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                cosign_bundle_path="sf.json.sigstore.json",
+                executed_at_utc="2026-12-13T09:00:00Z",
+            )
+            win_bundle = exporter.export_windows_bundle(
+                sha256sums_path=sums,
+                release_tag="intra-v0.2.0",
+                version="0.2.0",
+                channel="stable",
+                signing_provider="azure-trusted-signing",
+                commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                ci_run_id="99887767",
+                signer_identity="github-actions@arkhe-chain",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/intra-v0.2.0",
+                cosign_bundle_path="win.json.sigstore.json",
+                executed_at_utc="2026-12-13T09:05:00Z",
+            )
+            pod_bundle = exporter.export_podman_bundle(
+                report_json_path=pod_rep,
+                commit_sha=COMMIT_SHA,
+                workload_id=VALID_WORKLOAD_ID,
+                trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                host_os_arch="Ubuntu 24.04 x86_64",
+                signer_identity="ops@acme.org",
+                oidc_issuer="https://token.actions.githubusercontent.com",
+                certificate_identity="https://github.com/acme/qual/.github/workflows/podman.yml@refs/heads/main",
+                cosign_bundle_path="pod.json.sigstore.json",
+                executed_at_utc="2026-12-13T09:10:00Z",
+            )
+
+            # 1. All exported bundles bind git_commit, workload_id, and trusted_base_manifest_sha256
+            for label, exported in (
+                ("salesforce", sf_bundle),
+                ("windows", win_bundle),
+                ("podman", pod_bundle),
+            ):
+                sig = exported["signature"]
+                self.assertEqual(sig["git_commit"], COMMIT_SHA, msg=label)
+                self.assertEqual(sig["workload_id"], VALID_WORKLOAD_ID, msg=label)
+                self.assertEqual(
+                    sig["trusted_base_manifest_sha256"],
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                    msg=label,
+                )
+                ok_res = ev.verify_evidence_bundle(
+                    exported,
+                    expected_git_commit=COMMIT_SHA,
+                    expected_workload_id=VALID_WORKLOAD_ID,
+                    expected_trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                )
+                self.assertTrue(ok_res["ok"], msg=f"{label}: {ok_res['errors']}")
+
+            # 2. Omitting git_commit, workload_id, or trusted_base_manifest_sha256 fails closed
+            for missing_field, expected_code in (
+                ("git_commit", ev.EVIDENCE_GIT_COMMIT_INVALID),
+                ("workload_id", ev.EVIDENCE_WORKLOAD_ID_INVALID),
+                ("trusted_base_manifest_sha256", ev.EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID),
+            ):
+                mutated = json.loads(json.dumps(sf_bundle))
+                del mutated["signature"][missing_field]
+                res_missing = ev.verify_evidence_bundle(mutated)
+                self.assertFalse(res_missing["ok"], msg=missing_field)
+                self.assertIn(expected_code, res_missing["error_codes"], msg=missing_field)
+
+            # 3. All-zero digests fail closed
+            zero_commit = json.loads(json.dumps(sf_bundle))
+            zero_commit["signature"]["git_commit"] = ev.ZERO_SHA1
+            res_zero_commit = ev.verify_evidence_bundle(zero_commit)
+            self.assertFalse(res_zero_commit["ok"])
+            self.assertIn(ev.EVIDENCE_GIT_COMMIT_INVALID, res_zero_commit["error_codes"])
+
+            zero_workload = json.loads(json.dumps(sf_bundle))
+            zero_workload["signature"]["workload_id"] = ev.ZERO_SHA256
+            res_zero_workload = ev.verify_evidence_bundle(zero_workload)
+            self.assertFalse(res_zero_workload["ok"])
+            self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero_workload["error_codes"])
+            self.assertIn(ev.EVIDENCE_WORKLOAD_ID_INVALID, res_zero_workload["error_codes"])
+
+            zero_manifest = json.loads(json.dumps(sf_bundle))
+            zero_manifest["signature"]["trusted_base_manifest_sha256"] = ev.ZERO_SHA256
+            res_zero_manifest = ev.verify_evidence_bundle(zero_manifest)
+            self.assertFalse(res_zero_manifest["ok"])
+            self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero_manifest["error_codes"])
+            self.assertIn(
+                ev.EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID, res_zero_manifest["error_codes"]
+            )
+
+            # 4. Divergent git_commit (vs payload commit_sha or expected_git_commit) fails closed
+            divergent_commit = json.loads(json.dumps(sf_bundle))
+            divergent_commit["signature"]["git_commit"] = ALT_COMMIT_SHA
+            res_div_commit = ev.verify_evidence_bundle(divergent_commit)
+            self.assertFalse(res_div_commit["ok"])
+            self.assertIn(ev.EVIDENCE_GIT_COMMIT_MISMATCH, res_div_commit["error_codes"])
+
+            res_exp_commit = ev.verify_evidence_bundle(
+                sf_bundle, expected_git_commit=ALT_COMMIT_SHA
+            )
+            self.assertFalse(res_exp_commit["ok"])
+            self.assertIn(ev.EVIDENCE_GIT_COMMIT_MISMATCH, res_exp_commit["error_codes"])
+
+            # 5. Divergent workload_id or trusted_base_manifest_sha256 fails closed
+            res_exp_workload = ev.verify_evidence_bundle(
+                sf_bundle, expected_workload_id=ALT_WORKLOAD_ID
+            )
+            self.assertFalse(res_exp_workload["ok"])
+            self.assertIn(ev.EVIDENCE_WORKLOAD_ID_MISMATCH, res_exp_workload["error_codes"])
+
+            res_exp_manifest = ev.verify_evidence_bundle(
+                sf_bundle,
+                expected_trusted_base_manifest_sha256=ALT_TRUSTED_BASE_MANIFEST_SHA256,
+            )
+            self.assertFalse(res_exp_manifest["ok"])
+            self.assertIn(
+                ev.EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH, res_exp_manifest["error_codes"]
+            )
+
+            # 6. Exporter rejects invalid or zero provenance fail-closed
+            with self.assertRaises(ValueError):
+                exporter.export_salesforce_bundle(
+                    validation_json_path=sf_val,
+                    commit_sha="not-a-sha1",
+                    workload_id=VALID_WORKLOAD_ID,
+                    trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                    ci_run_id="99887766",
+                    signer_identity="github-actions@arkhe-chain",
+                    oidc_issuer="https://token.actions.githubusercontent.com",
+                    certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    cosign_bundle_path="sf.json.sigstore.json",
+                )
+            with self.assertRaises(ValueError):
+                exporter.export_salesforce_bundle(
+                    validation_json_path=sf_val,
+                    commit_sha=COMMIT_SHA,
+                    workload_id=ev.ZERO_SHA256,
+                    trusted_base_manifest_sha256=VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                    ci_run_id="99887766",
+                    signer_identity="github-actions@arkhe-chain",
+                    oidc_issuer="https://token.actions.githubusercontent.com",
+                    certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    cosign_bundle_path="sf.json.sigstore.json",
+                )
+
+            bad_out = root / "should-not-exist.json"
+            rc_bad = exporter.main(
+                [
+                    "salesforce",
+                    "--validation-json",
+                    str(sf_val),
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--workload-id",
+                    "bad-workload-digest",
+                    "--trusted-base-manifest-sha256",
+                    VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                    "--ci-run-id",
+                    "99887766",
+                    "--signer-identity",
+                    "github-actions@arkhe-chain",
+                    "--certificate-identity",
+                    "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/heads/main",
+                    "--cosign-bundle-path",
+                    "sf.json.sigstore.json",
+                    "--out",
+                    str(bad_out),
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(bad_out.exists())
 
     def test_release_evidence_rejects_orphan_slo_alert_without_runbook(self) -> None:
         # 1. Repositório real deve passar na validação de paridade alerta-runbook sem erros.

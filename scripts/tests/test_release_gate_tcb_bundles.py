@@ -40,6 +40,8 @@ BINARY_SHA256 = "222222222222222222222222222222222222222222222222222222222222222
 PROOF_SHA256 = "3333333333333333333333333333333333333333333333333333333333333333"
 PREREG_SHA256 = "4444444444444444444444444444444444444444444444444444444444444444"
 ARCHIVE_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+WORKLOAD_ID_SHA256 = "5555555555555555555555555555555555555555555555555555555555555555"
+TRUSTED_BASE_MANIFEST_SHA256 = "6666666666666666666666666666666666666666666666666666666666666666"
 ZERO_SHA256 = "0" * 64
 TEST_ED25519_SEED = bytes(range(11, 43))
 
@@ -186,6 +188,9 @@ def _make_valid_m4_bundle(
         public_key_id=public_key_id if signature_scheme == "ed25519-detached-v1" else None,
         epistemic_label=epistemic_label,
         acal_epistemic_attestation=acal_epistemic_attestation,
+        git_commit=COMMIT_SHA,
+        workload_id=WORKLOAD_ID_SHA256,
+        trusted_base_manifest_sha256=TRUSTED_BASE_MANIFEST_SHA256,
     )
     pubkey_hex = ""
     if signature_scheme == "ed25519-detached-v1":
@@ -380,6 +385,9 @@ class ReleaseGateConsumerIntegrationTests(unittest.TestCase):
                 signed_at_utc="2026-12-15T14:35:00Z",
                 public_key_id="acme-kms-key-01",
                 signature_hex=m1_sig,
+                git_commit=COMMIT_SHA,
+                workload_id=WORKLOAD_ID_SHA256,
+                trusted_base_manifest_sha256=TRUSTED_BASE_MANIFEST_SHA256,
             )
             m1_path, m1_keys = _write_bundle_for_cli(
                 tmp_dir,

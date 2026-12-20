@@ -85,9 +85,13 @@ def attach_signature_metadata(
     cosign_bundle_path: str | None = None,
     public_key_id: str | None = None,
     signature_hex: str | None = None,
+    git_commit: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Attach canonical signature envelope metadata (digest computed over canonical payload)."""
     bundle = {k: v for k, v in payload.items() if k != "signature"}
+    resolved_commit = git_commit or bundle.get("commit_sha") or bundle.get("target_commit_sha")
     sig: dict[str, Any] = {
         "schema": ev.SIGNATURE_SCHEMA,
         "signature_scheme": signature_scheme,
@@ -95,6 +99,12 @@ def attach_signature_metadata(
         "signer_identity": signer_identity,
         "signed_at_utc": signed_at_utc or _utc_now_iso(),
     }
+    if resolved_commit is not None:
+        sig["git_commit"] = resolved_commit
+    if workload_id is not None:
+        sig["workload_id"] = workload_id
+    if trusted_base_manifest_sha256 is not None:
+        sig["trusted_base_manifest_sha256"] = trusted_base_manifest_sha256
     if signature_scheme == "cosign-oidc-bundle-v0.3":
         if oidc_issuer:
             sig["oidc_issuer"] = oidc_issuer
@@ -125,6 +135,8 @@ def build_m1_bundle_from_report(
     signature_hex: str | None = None,
     signed_at_utc: str | None = None,
     packages_cognitive_modules: bool = False,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
     prereg_manifest_ref: dict[str, Any] | None = None,
     trusted_base_manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -183,6 +195,9 @@ def build_m1_bundle_from_report(
         cosign_bundle_path=cosign_bundle_path,
         public_key_id=public_key_id,
         signature_hex=signature_hex,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
     return bundle, report_check
 
@@ -210,6 +225,9 @@ def build_m4_bundle(
     packages_cognitive_modules: bool = False,
     acal_epistemic_attestation: dict[str, Any] | None = None,
     epistemic_label: str | None = None,
+    git_commit: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-m4-payment/v1 bundle with explicit TCB manifest and prereg ref."""
     payload: dict[str, Any] = {
@@ -246,6 +264,9 @@ def build_m4_bundle(
         cosign_bundle_path=cosign_bundle_path,
         public_key_id=public_key_id,
         signature_hex=signature_hex,
+        git_commit=git_commit,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -259,6 +280,8 @@ def build_salesforce_bundle_from_validation(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-salesforce-sandbox/v1 bundle from validate-sandbox.py output."""
     raw = json.loads(validation_json.read_text(encoding="utf-8"))
@@ -290,6 +313,9 @@ def build_salesforce_bundle_from_validation(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -309,6 +335,8 @@ def build_windows_bundle(
     cosign_bundle_path: str | None = None,
     executed_at_utc: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-windows-release/v1 bundle from verified Windows release outputs."""
     payload: dict[str, Any] = {
@@ -334,6 +362,9 @@ def build_windows_bundle(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -351,6 +382,8 @@ def build_podman_bundle_from_report(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-podman-containment/v1 bundle from runtime_containment.py verify report."""
     raw = json.loads(report_json.read_text(encoding="utf-8"))
@@ -407,6 +440,9 @@ def build_podman_bundle_from_report(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -420,6 +456,8 @@ def build_onprem_staging_bundle(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an ephemeral_staging on-prem rehearsal bundle (NEVER closes customer_production)."""
     rehearsals = json.loads(rehearsals_json.read_text(encoding="utf-8"))
@@ -444,6 +482,9 @@ def build_onprem_staging_bundle(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["target_commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
