@@ -4237,6 +4237,16 @@ def verify_pretraining_promotion_eligibility(
     if weights_hex is None:
         reasons.append("invalid_or_missing_weights_sha256")
 
+    shard_report_digest = _normalize_sha256_hex(bundle.shard_report_digest)
+    if shard_report_digest is None:
+        reasons.append("missing_or_invalid_shard_report_digest")
+
+    mup_evidence_digest: str | None = None
+    if bundle.mup_evidence_digest is not None:
+        mup_evidence_digest = _normalize_sha256_hex(bundle.mup_evidence_digest)
+        if mup_evidence_digest is None:
+            reasons.append("invalid_mup_evidence_digest")
+
     if (
         isinstance(bundle.external_replication_count, bool)
         or not isinstance(bundle.external_replication_count, int)
@@ -4292,12 +4302,98 @@ def verify_pretraining_promotion_eligibility(
             reasons.append("invalid_f1_manifest")
         else:
             try:
-                f1_manifest.validate()
-            except ExperimentContractError:
+                f1_manifest.validate(require_measured_mup_evidence=True)
+                if f1_manifest.pretraining_arch_contract is not None:
+                    f1_manifest.pretraining_arch_contract.validate(
+                        require_measured_mup_evidence=True
+                    )
+            except ExperimentContractError as exc:
                 reasons.append("invalid_f1_manifest")
+                if exc.reason:
+                    reasons.append(exc.reason)
             else:
                 if f1_hash != f1_manifest.artifact_digest():
                     reasons.append("f1_experiment_hash_mismatch")
+                if (
+                    mup_evidence_digest is not None
+                    and f1_manifest.pretraining_arch_contract is not None
+                ):
+                    manifest_mup_digest = _normalize_sha256_hex(
+                        f1_manifest.pretraining_arch_contract.mup_coordinate_check.evidence_digest
+                    )
+                    if manifest_mup_digest is None or not hmac.compare_digest(
+                        mup_evidence_digest, manifest_mup_digest
+                    ):
+                        reasons.append("mup_evidence_digest_mismatch")
+
+    # Verificação cruzada do relatório offline de shards (ShardVerificationReport).
+    if shard_verification_report is not None:
+        if not isinstance(shard_verification_report, ShardVerificationReport):
+            reasons.append("invalid_shard_verification_report")
+        else:
+            report_digest = _normalize_sha256_hex(shard_verification_report.report_digest)
+            if report_digest is None:
+                reasons.append("invalid_shard_verification_report")
+            else:
+                try:
+                    recomputed_shard_digest = shard_verification_report.compute_digest()
+                except ExperimentContractError:
+                    reasons.append("invalid_shard_verification_report")
+                else:
+                    if not hmac.compare_digest(report_digest, recomputed_shard_digest):
+                        reasons.append("shard_report_digest_tampered")
+                    if shard_report_digest is not None and not hmac.compare_digest(
+                        shard_report_digest, report_digest
+                    ):
+                        reasons.append("shard_report_digest_mismatch")
+            if not shard_verification_report.verified_shards:
+                reasons.append("shard_report_missing_verified_shards")
+            if shard_verification_report.passed is False:
+                reasons.append("shard_report_not_passed")
+            if (
+                shard_verification_report.hash_mismatches
+                or shard_verification_report.missing_shards
+            ):
+                reasons.append("shard_report_integrity_failure")
+            rate_pct = shard_verification_report.eval_contamination_rate_pct
+            contaminated_items = shard_verification_report.contaminated_eval_items
+            if (
+                isinstance(rate_pct, bool)
+                or not isinstance(rate_pct, (int, float))
+                or not math.isfinite(float(rate_pct))
+                or float(rate_pct) < 0.0
+                or isinstance(contaminated_items, bool)
+                or not isinstance(contaminated_items, int)
+                or contaminated_items < 0
+            ):
+                reasons.append("invalid_shard_verification_report")
+            elif (
+                float(rate_pct) > 0.0
+                or contaminated_items > 0
+                or bool(shard_verification_report.contaminated_shards)
+            ):
+                reasons.append("shard_report_contaminated")
+            if (
+                f1_manifest is not None
+                and isinstance(f1_manifest, ExperimentManifest)
+                and f1_manifest.pretraining_data_contract is not None
+                and shard_verification_report.contract_digest
+            ):
+                report_contract_digest = _normalize_sha256_hex(
+                    shard_verification_report.contract_digest
+                )
+                try:
+                    expected_contract_digest = (
+                        f1_manifest.pretraining_data_contract.canonical_digest()
+                    )
+                except ExperimentContractError:
+                    expected_contract_digest = None
+                if (
+                    report_contract_digest is None
+                    or expected_contract_digest is None
+                    or not hmac.compare_digest(report_contract_digest, expected_contract_digest)
+                ):
+                    reasons.append("shard_report_contract_digest_mismatch")
 
     # Verificação cruzada F4 (ForecastRecord / AvcConditionalForecast).
     if f4_forecast is not None:

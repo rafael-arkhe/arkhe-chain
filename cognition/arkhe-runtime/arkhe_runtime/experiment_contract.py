@@ -1677,7 +1677,12 @@ class ExperimentManifest:
                 validate_arch_optimizer_contract,
             )
 
-            validate_arch_optimizer_contract(self.pretraining_arch_contract)
+            validate_arch_optimizer_contract(
+                self.pretraining_arch_contract,
+                require_measured_mup_evidence=(
+                    self.is_pretraining and require_measured_mup_evidence
+                ),
+            )
         if self.cognitive_prereg_contract is not None:
             verify_cognitive_prereg_contract(
                 self.cognitive_prereg_contract,

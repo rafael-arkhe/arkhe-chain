@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import lru_cache
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -60,6 +61,7 @@ from arkhe_runtime.experiment_contract import (
     validate_pretraining_data_contract,
     verify_cognitive_prereg_contract,
 )
+from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
     CoordinateCheckEvidence,
@@ -702,6 +704,15 @@ def _build_pretraining_contract(
     )
 
 
+@lru_cache(maxsize=1)
+def _measured_local_first_mup_spec() -> MuPCoordinateCheckSpec:
+    return run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+
+
 def _build_valid_local_first_pretraining_contract() -> PretrainingArchitectureOptimizerContract:
     return PretrainingArchitectureOptimizerContract(
         architecture=ArchitectureSpec(
@@ -715,15 +726,7 @@ def _build_valid_local_first_pretraining_contract() -> PretrainingArchitectureOp
             mup_enabled=True,
             router_z_loss_coeff=0.0,
         ),
-        mup_coordinate_check=MuPCoordinateCheckSpec(
-            mup_enabled=True,
-            coordinate_check_passed=True,
-            transfer_ladder_scales_m=(50, 200, 500),
-            transfer_ladder_widths=(512, 1024, 2048),
-            optimal_lr_drift=0.04,
-            max_optimal_lr_drift=0.15,
-            hyperparams_exported=True,
-        ),
+        mup_coordinate_check=_measured_local_first_mup_spec(),
         optimizer_partition=OptimizerPartitionSpec(
             lr_schedule="WSD",
             warmup_steps=2_000,
@@ -1131,6 +1134,9 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
             valid_local.mup_coordinate_check,
             optimal_lr_drift=0.35,
             max_optimal_lr_drift=0.15,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
         ),
     )
     with pytest.raises(PretrainingArchContractError) as exc_drift:
@@ -1206,10 +1212,19 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     assert exc_adamw.value.reason == "incomplete_adamw_param_coverage"
 
     # 5. evidence_digest e measured_widths no MuPCoordinateCheckSpec: aceitos quando válidos e rejeitados fail-closed se inválidos
-    evidenced_contract = replace(
+    self_declared_local = replace(
         valid_local,
         mup_coordinate_check=replace(
             valid_local.mup_coordinate_check,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
+        ),
+    )
+    evidenced_contract = replace(
+        self_declared_local,
+        mup_coordinate_check=replace(
+            self_declared_local.mup_coordinate_check,
             evidence_digest="a" * 64,
             measured_widths=(64, 128, 256),
         ),
@@ -1218,7 +1233,7 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     evidenced_manifest.validate()
     assert (
         evidenced_manifest.experiment_hash()
-        != replace(base_manifest, pretraining_arch_contract=valid_local).experiment_hash()
+        != replace(base_manifest, pretraining_arch_contract=self_declared_local).experiment_hash()
     )
 
     for bad_digest in ("", "abc123", "A" * 64, "z" * 64):
@@ -1254,6 +1269,26 @@ def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None
     with pytest.raises(PretrainingArchContractError) as exc_unordered_widths:
         replace(base_manifest, pretraining_arch_contract=unordered_widths).validate()
     assert exc_unordered_widths.value.reason == "unordered_measured_widths"
+
+    # 6. Com is_pretraining=True, ExperimentManifest.validate() exige evidência medida de μP por padrão
+    pretraining_manifest = replace(
+        base_manifest,
+        is_pretraining=True,
+        pretraining_data_contract=_build_pretraining_contract(),
+        pretraining_arch_contract=valid_local,
+    )
+    pretraining_manifest.validate()
+
+    unmeasured_pretraining_manifest = replace(
+        pretraining_manifest,
+        pretraining_arch_contract=self_declared_local,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_unmeasured:
+        unmeasured_pretraining_manifest.validate()
+    assert exc_unmeasured.value.reason == "missing_measured_mup_evidence_digest"
+
+    # Opt-out explícito continua suportado quando solicitado conscientemente
+    unmeasured_pretraining_manifest.validate(require_measured_mup_evidence=False)
 
 
 def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection() -> None:
@@ -1316,8 +1351,17 @@ def test_coordinate_check_evidence_from_measured_evidence_and_tamper_rejection()
     assert exc_drift.value.reason == "mup_evidence_drift_mismatch"
 
     # 4. Evidência autodeclarada sem evidence_digest falha quando require_measured_mup_evidence=True
+    self_declared_contract = replace(
+        base_contract,
+        mup_coordinate_check=replace(
+            base_contract.mup_coordinate_check,
+            evidence=None,
+            evidence_digest=None,
+            measured_widths=(),
+        ),
+    )
     with pytest.raises(PretrainingArchContractError) as exc_missing:
-        base_contract.validate(require_measured_mup_evidence=True)
+        self_declared_contract.validate(require_measured_mup_evidence=True)
     assert exc_missing.value.reason == "missing_measured_mup_evidence_digest"
 
 
