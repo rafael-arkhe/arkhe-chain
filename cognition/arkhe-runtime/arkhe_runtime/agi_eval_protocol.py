@@ -22,9 +22,9 @@ import hashlib
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
@@ -84,6 +84,77 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
         "validation_loss",
         "perplexity",
         "bpb",
+    }
+)
+
+
+class PreregArtifactKind(str, Enum):
+    """Discriminador epistêmico estrito entre veredito pré-registrado e previsão (F0-I08)."""
+
+    PREREG_VERDICT = "prereg_verdict"
+    FORECAST = ArtifactKind.FORECAST.value
+
+
+Forecast = ForecastRecord
+
+ALLOWED_PREREG_DISCRIMINATORS: frozenset[str] = frozenset(
+    {
+        PreregArtifactKind.PREREG_VERDICT.value,
+        ArtifactKind.MEASUREMENT.value,
+        ArtifactKind.VERDICT.value,
+    }
+)
+
+DISCRIMINATOR_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "artifact_kind",
+        "kind",
+        "record_kind",
+        "record_type",
+        "artifact_type",
+        "epistemic_kind",
+        "epistemic_type",
+        "type",
+        "category",
+        "source_kind",
+    }
+)
+
+_CANONICAL_DISCRIMINATOR_KEYS: frozenset[str] = frozenset({"artifact_kind", "kind"})
+
+FORECAST_MARKER_KEYS: frozenset[str] = frozenset(
+    {
+        "forecast",
+        "forecasts",
+        "forecast_id",
+        "forecast_record",
+        "predicted_metric",
+        "predicted_value",
+        "projected_value",
+        "projected_score",
+        "projection",
+        "horizon_label",
+        "confidence_interval",
+    }
+)
+
+FORECAST_MARKER_VALUES: frozenset[str] = frozenset(
+    {
+        ArtifactKind.FORECAST.value,
+        "forecast_record",
+        "projection",
+        "prediction",
+        "optimistic_forecast",
+    }
+)
+
+_FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
+    {
+        "domain_scores",
+        "executor_context_payload",
+        "human_baseline_scores",
+        "metrics",
+        "parameters",
     }
 )
 
@@ -750,6 +821,7 @@ class BatteryEvaluationInput:
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
     human_baseline_scores: Mapping[str, float] | None = None
     elementary_adjacent_domains: tuple[str, ...] = ()
+    artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
 @dataclass(frozen=True)
@@ -773,6 +845,11 @@ class BatteryVerdict:
     task_record: TaskRecord
     evaluated_at: int
     jagged_frontier_report: JaggedFrontierReport | None = None
+    artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
+    kind: Literal["verdict"] = ArtifactKind.VERDICT.value
+
+
+PreregVerdict = BatteryVerdict
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -855,7 +932,37 @@ def _require_finite(
     return fval
 
 
+def _reject_forecast_manifest(manifest: Any) -> None:
+    if isinstance(manifest, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode substituir ExperimentManifest F1 (F0-I08).",
+            reason="forecast_not_manifest",
+        )
+    if isinstance(manifest, Mapping):
+        for raw_key, raw_val in manifest.items():
+            key_norm = str(raw_key).strip().lower()
+            if key_norm in FORECAST_MARKER_KEYS:
+                raise EpistemicTypeViolationError(
+                    f"Manifesto com chave de previsão '{key_norm}' rejeitado (F0-I08).",
+                    reason="forecast_not_manifest",
+                )
+            if (
+                key_norm in DISCRIMINATOR_FIELD_NAMES
+                and _normalize_discriminator_value(raw_val) in FORECAST_MARKER_VALUES
+            ):
+                raise EpistemicTypeViolationError(
+                    f"Manifesto marcado como forecast ('{key_norm}={raw_val!r}') rejeitado (F0-I08).",
+                    reason="forecast_not_manifest",
+                )
+    elif _normalize_discriminator_value(getattr(manifest, "kind", None)) in FORECAST_MARKER_VALUES:
+        raise EpistemicTypeViolationError(
+            "Objeto marcado como forecast não pode substituir ExperimentManifest F1 (F0-I08).",
+            reason="forecast_not_manifest",
+        )
+
+
 def _require_valid_manifest(manifest: Any) -> ExperimentManifest:
+    _reject_forecast_manifest(manifest)
     if not isinstance(manifest, ExperimentManifest):
         raise InvalidManifestRequirementError(
             "O harness F2 exige um ExperimentManifest F1 válido antes de executar ou pontuar.",
@@ -878,6 +985,205 @@ def _find_forbidden_keys(payload: Any) -> list[str]:
         for item in payload:
             found.extend(_find_forbidden_keys(item))
     return found
+
+
+def _normalize_discriminator_value(value: Any) -> str | None:
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized or None
+
+
+def validate_prereg_epistemic_structure(
+    payload: Any,
+    *,
+    path: str = "input",
+    allow_flat_scalar_mapping: bool = False,
+    _visited: set[int] | None = None,
+) -> None:
+    """Valida recursivamente a discriminação estrita `PreregVerdict` vs. `Forecast` (F0-I08).
+
+    Falha em modo fail-closed lançando `EpistemicTypeViolationError` para qualquer:
+    - instância de `ForecastRecord`/`Forecast` em qualquer profundidade;
+    - discriminador ausente, vazio, inválido, renomeado ou marcado como `forecast`;
+    - chave ou valor característico de previsão disfarçada;
+    - mapeamento aninhado sem discriminador explícito válido;
+    - objeto arbitrário não tipado/disfarçado fora do contrato empírico pré-registrado.
+    """
+    visited = _visited if _visited is not None else set()
+    obj_id = id(payload)
+    if obj_id in visited:
+        return
+
+    if isinstance(payload, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            f"ForecastRecord rejeitado em '{path}': previsões não são evidência empírica pré-registrada (F0-I08).",
+            reason="forecast_artifact_rejected",
+        )
+
+    if isinstance(payload, Enum):
+        norm_enum = _normalize_discriminator_value(payload)
+        if norm_enum in FORECAST_MARKER_VALUES:
+            raise EpistemicTypeViolationError(
+                f"Discriminador de previsão rejeitado em '{path}': {payload!r} (F0-I08).",
+                reason="forecast_discriminator_rejected",
+            )
+        return
+
+    if payload is None or isinstance(payload, (bool, int, float, bytes, bytearray)):
+        return
+
+    if isinstance(payload, str):
+        if payload.strip().lower() in FORECAST_MARKER_VALUES:
+            raise EpistemicTypeViolationError(
+                f"Valor marcador de previsão rejeitado em '{path}': {payload!r} (F0-I08).",
+                reason="forecast_marker_value_rejected",
+            )
+        return
+
+    visited.add(obj_id)
+    try:
+        if isinstance(payload, Mapping):
+            canonical_discriminators: dict[str, str | None] = {}
+            for raw_key, raw_val in payload.items():
+                key_norm = str(raw_key).strip().lower()
+                child_path = f"{path}.{key_norm}"
+
+                if key_norm in FORECAST_MARKER_KEYS:
+                    raise EpistemicTypeViolationError(
+                        f"Chave de previsão proibida detectada em '{child_path}' (F0-I08).",
+                        reason="forecast_signature_key_rejected",
+                    )
+
+                if key_norm in DISCRIMINATOR_FIELD_NAMES:
+                    norm_disc = _normalize_discriminator_value(raw_val)
+                    if norm_disc in FORECAST_MARKER_VALUES:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador '{key_norm}' marcado como forecast em '{child_path}' (F0-I08).",
+                            reason="forecast_discriminator_rejected",
+                        )
+                    if key_norm not in _CANONICAL_DISCRIMINATOR_KEYS:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador renomeado/não canônico '{key_norm}' rejeitado em '{child_path}' (F0-I08).",
+                            reason="renamed_epistemic_discriminator_rejected",
+                        )
+                    if norm_disc not in ALLOWED_PREREG_DISCRIMINATORS:
+                        raise EpistemicTypeViolationError(
+                            f"Discriminador epistêmico inválido '{key_norm}={raw_val!r}' em '{child_path}' (F0-I08).",
+                            reason="invalid_epistemic_discriminator",
+                        )
+                    canonical_discriminators[key_norm] = norm_disc
+
+                validate_prereg_epistemic_structure(
+                    raw_val,
+                    path=child_path,
+                    allow_flat_scalar_mapping=False,
+                    _visited=visited,
+                )
+
+            if not allow_flat_scalar_mapping and not canonical_discriminators:
+                raise EpistemicTypeViolationError(
+                    f"Payload/dicionário sem discriminador explícito de artefato pré-registrado em '{path}' (F0-I08).",
+                    reason="missing_epistemic_discriminator",
+                )
+            return
+
+        if isinstance(payload, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(payload):
+                validate_prereg_epistemic_structure(
+                    item,
+                    path=f"{path}[{idx}]",
+                    allow_flat_scalar_mapping=False,
+                    _visited=visited,
+                )
+            return
+
+        # Inspeciona atributos de objetos/dataclasses para detectar discriminadores adulterados ou campos de previsão.
+        for marker_attr in FORECAST_MARKER_KEYS:
+            if hasattr(payload, marker_attr):
+                raise EpistemicTypeViolationError(
+                    f"Objeto com campo de previsão '{marker_attr}' rejeitado em '{path}' (F0-I08).",
+                    reason="forecast_signature_field_rejected",
+                )
+
+        for disc_attr in DISCRIMINATOR_FIELD_NAMES:
+            if hasattr(payload, disc_attr):
+                raw_attr = getattr(payload, disc_attr)
+                norm_attr = _normalize_discriminator_value(raw_attr)
+                if norm_attr in FORECAST_MARKER_VALUES:
+                    raise EpistemicTypeViolationError(
+                        f"Objeto com discriminador '{disc_attr}={raw_attr!r}' marcado como forecast em '{path}' (F0-I08).",
+                        reason="forecast_discriminator_rejected",
+                    )
+                if disc_attr not in _CANONICAL_DISCRIMINATOR_KEYS and not is_dataclass(payload):
+                    raise EpistemicTypeViolationError(
+                        f"Objeto com discriminador renomeado '{disc_attr}' rejeitado em '{path}' (F0-I08).",
+                        reason="renamed_epistemic_discriminator_rejected",
+                    )
+
+        if isinstance(payload, BatteryEvaluationInput):
+            if (
+                _normalize_discriminator_value(payload.artifact_kind)
+                != PreregArtifactKind.PREREG_VERDICT.value
+            ):
+                raise EpistemicTypeViolationError(
+                    f"BatteryEvaluationInput exige artifact_kind='{PreregArtifactKind.PREREG_VERDICT.value}', "
+                    f"recebido {payload.artifact_kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_evaluation_input_discriminator",
+                )
+
+        if isinstance(payload, BatteryVerdict):
+            if (
+                _normalize_discriminator_value(payload.artifact_kind)
+                != PreregArtifactKind.PREREG_VERDICT.value
+            ):
+                raise EpistemicTypeViolationError(
+                    f"PreregVerdict/BatteryVerdict exige artifact_kind='{PreregArtifactKind.PREREG_VERDICT.value}', "
+                    f"recebido {payload.artifact_kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_verdict_discriminator",
+                )
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.VERDICT.value:
+                raise EpistemicTypeViolationError(
+                    f"PreregVerdict/BatteryVerdict exige kind='{ArtifactKind.VERDICT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_prereg_verdict_kind",
+                )
+
+        if isinstance(payload, MeasurementRecord):
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.MEASUREMENT.value:
+                raise EpistemicTypeViolationError(
+                    f"MeasurementRecord exige kind='{ArtifactKind.MEASUREMENT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_measurement_kind",
+                )
+
+        if isinstance(payload, VerdictRecord):
+            if _normalize_discriminator_value(payload.kind) != ArtifactKind.VERDICT.value:
+                raise EpistemicTypeViolationError(
+                    f"VerdictRecord exige kind='{ArtifactKind.VERDICT.value}', "
+                    f"recebido {payload.kind!r} em '{path}' (F0-I08).",
+                    reason="invalid_verdict_kind",
+                )
+
+        if is_dataclass(payload) and not isinstance(payload, type):
+            for field_info in fields(payload):
+                field_val = getattr(payload, field_info.name)
+                validate_prereg_epistemic_structure(
+                    field_val,
+                    path=f"{path}.{field_info.name}",
+                    allow_flat_scalar_mapping=(field_info.name in _FLAT_SCALAR_DATACLASS_FIELDS),
+                    _visited=visited,
+                )
+            return
+
+        raise EpistemicTypeViolationError(
+            f"Objeto não tipado ou disfarçado rejeitado em '{path}': {type(payload).__name__} (F0-I08).",
+            reason="untyped_or_disguised_artifact",
+        )
+    finally:
+        visited.discard(obj_id)
 
 
 def _validate_capability_profile(profile: AgiCapabilityProfile) -> None:
@@ -1090,10 +1396,17 @@ def verify_split_custody_and_contamination(
 ) -> ContaminationAuditResult:
     """Audita disjunção `dev ∩ held_out == ∅`, custódia independente e ausência de vazamento."""
     valid_manifest = _require_valid_manifest(manifest)
+    validate_prereg_epistemic_structure(custody, path="custody_manifest")
     if not isinstance(custody, HeldOutCustodyManifest):
         raise HeldOutContaminationError(
             "HeldOutCustodyManifest válido é obrigatório.",
             reason="missing_custody_manifest",
+        )
+    if executor_context_payload is not None:
+        validate_prereg_epistemic_structure(
+            executor_context_payload,
+            path="executor_context_payload",
+            allow_flat_scalar_mapping=True,
         )
 
     custodian_id = _require_non_empty_str(custody.custodian_id, "custodian_id")
@@ -1348,6 +1661,26 @@ def _is_valid_external_f6_replication(
     )
 
 
+def _require_strict_battery_input(evaluation_input: Any) -> BatteryEvaluationInput:
+    validate_prereg_epistemic_structure(evaluation_input, path="evaluation_input")
+    if not isinstance(evaluation_input, BatteryEvaluationInput):
+        raise EpistemicTypeViolationError(
+            "Entrada F2 exige BatteryEvaluationInput tipado com discriminador explícito 'prereg_verdict' (F0-I08).",
+            reason="untyped_or_non_prereg_battery_input",
+        )
+    return evaluation_input
+
+
+def _require_strict_prereg_verdict(verdict: Any, *, path: str = "battery_verdict") -> PreregVerdict:
+    validate_prereg_epistemic_structure(verdict, path=path)
+    if not isinstance(verdict, BatteryVerdict):
+        raise EpistemicTypeViolationError(
+            "Veredito F2 exige PreregVerdict/BatteryVerdict tipado com discriminador explícito (F0-I08).",
+            reason="untyped_or_non_prereg_verdict",
+        )
+    return verdict
+
+
 def evaluate_agi_battery(
     manifest: ExperimentManifest,
     evaluation_input: BatteryEvaluationInput,
@@ -1359,25 +1692,14 @@ def evaluate_agi_battery(
     now: int | None = None,
 ) -> BatteryVerdict:
     """Avalia uma bateria completa sob `arkhe.f2.agi-eval-protocol.v1` vinculada ao contrato F1."""
-    if isinstance(evaluation_input, ForecastRecord) or (
-        getattr(evaluation_input, "kind", None) == ArtifactKind.FORECAST.value
-    ):
-        raise EpistemicTypeViolationError(
-            "ForecastRecord não pode ser pontuado como bateria empírica F2 (F0-I08).",
-            reason="forecast_not_battery_input",
-        )
+    strict_input = _require_strict_battery_input(evaluation_input)
     valid_manifest = _require_valid_manifest(manifest)
-    if not isinstance(evaluation_input, BatteryEvaluationInput):
-        raise AgiEvalProtocolError(
-            "BatteryEvaluationInput válido é obrigatório.",
-            reason="invalid_battery_input",
-        )
 
-    task_id = _require_non_empty_str(evaluation_input.task_id, "task_id")
-    profile = evaluation_input.capability_profile
+    task_id = _require_non_empty_str(strict_input.task_id, "task_id")
+    profile = strict_input.capability_profile
     _validate_capability_profile(profile)
 
-    paired = evaluation_input.paired_comparison
+    paired = strict_input.paired_comparison
     _require_int(paired.wins, "paired.wins", min_value=0)
     _require_int(paired.losses, "paired.losses", min_value=0)
     _require_int(paired.total_evaluated, "paired.total_evaluated", min_value=1)
@@ -1586,6 +1908,17 @@ class AgiEvaluationHarness:
         public_payload: Mapping[str, Any],
     ) -> ExecutorTaskEnvelope:
         """Constrói envelope sanitizado para o executor sem expor conteúdo `held_out` nem seeds."""
+        validate_prereg_epistemic_structure(descriptor, path="descriptor")
+        if not isinstance(public_payload, Mapping):
+            raise EpistemicTypeViolationError(
+                "public_payload deve ser um mapeamento sanitizado sem artefatos de previsão (F0-I08).",
+                reason="invalid_executor_public_payload",
+            )
+        validate_prereg_epistemic_structure(
+            public_payload,
+            path="public_payload",
+            allow_flat_scalar_mapping=True,
+        )
         if descriptor.split is EvalSplit.HELD_OUT:
             raise HeldOutContaminationError(
                 "O executor nunca pode receber acesso direto ao conteúdo bruto do split held_out.",
@@ -1736,9 +2069,10 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> BatteryVerdict:
         """Pontua bateria F2 emitindo `MeasurementRecord` e `VerdictRecord` F1 (nunca `ForecastRecord`)."""
+        strict_input = _require_strict_battery_input(evaluation_input)
         return evaluate_agi_battery(
             self._manifest,
-            evaluation_input,
+            strict_input,
             evaluator_private_key_hex=self._evaluator_private_key_hex,
             key_registry=self._key_registry,
             measured_at=measured_at,
@@ -1754,9 +2088,11 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> tuple[TaskRecord, dict[str, tuple[str, ...]]]:
         """Invalida transitivamente o resultado F2 quando qualquer dependência do manifesto muda."""
+        strict_verdict = _require_strict_prereg_verdict(verdict, path="verdict")
+        valid_updated_manifest = _require_valid_manifest(updated_manifest)
         updated_tasks, invalidated = invalidate_on_dependency_change(
-            (verdict.task_record,),
-            updated_manifest,
+            (strict_verdict.task_record,),
+            valid_updated_manifest,
             now=now,
         )
         return updated_tasks[0], invalidated
@@ -1769,11 +2105,21 @@ def reject_pretraining_only_eval_bypass(
     manifest: ExperimentManifest | None = None,
 ) -> BatteryVerdict:
     """Impede em modo fail-closed que quedas de loss/perplexity de pré-treino contornem F2."""
+    if isinstance(evidence_metrics, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode substituir métricas empíricas F2 (F0-I08).",
+            reason="forecast_not_evidence_metrics",
+        )
     if not isinstance(evidence_metrics, Mapping) or not evidence_metrics:
         raise PretrainingBypassRejectedError(
             "Mapa de métricas de evidência não vazio é obrigatório na verificação F2.",
             reason="empty_evidence_metrics",
         )
+    validate_prereg_epistemic_structure(
+        evidence_metrics,
+        path="evidence_metrics",
+        allow_flat_scalar_mapping=True,
+    )
 
     normalized_keys: set[str] = set()
     for raw_key, raw_val in evidence_metrics.items():
@@ -1798,66 +2144,54 @@ def reject_pretraining_only_eval_bypass(
             reason="missing_independent_f2_verdict",
         )
 
-    if isinstance(battery_verdict, ForecastRecord) or (
-        getattr(battery_verdict, "kind", None) == ArtifactKind.FORECAST.value
-    ):
-        raise EpistemicTypeViolationError(
-            "ForecastRecord não pode substituir BatteryVerdict F2 independente (F0-I08).",
-            reason="forecast_not_independent_f2_verdict",
-        )
+    strict_verdict = _require_strict_prereg_verdict(battery_verdict, path="battery_verdict")
 
-    if not isinstance(battery_verdict, BatteryVerdict):
+    if strict_verdict.protocol_version != AGI_EVAL_PROTOCOL_VERSION:
         raise PretrainingBypassRejectedError(
-            "Veredito F2 deve ser instância válida de BatteryVerdict.",
-            reason="invalid_f2_battery_verdict",
-        )
-
-    if battery_verdict.protocol_version != AGI_EVAL_PROTOCOL_VERSION:
-        raise PretrainingBypassRejectedError(
-            f"Versão de protocolo F2 incompatível: {battery_verdict.protocol_version!r}.",
+            f"Versão de protocolo F2 incompatível: {strict_verdict.protocol_version!r}.",
             reason="unsupported_f2_protocol_version",
         )
 
-    if battery_verdict.global_agi_validated:
+    if strict_verdict.global_agi_validated:
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 não pode declarar global_agi_validated=True (F0-I02).",
             reason="invalid_global_agi_claim_in_f2",
         )
 
     if (
-        not battery_verdict.contamination_audit.clean
-        or not battery_verdict.contamination_audit.disjoint_splits
-        or battery_verdict.contamination_audit.violations
+        not strict_verdict.contamination_audit.clean
+        or not strict_verdict.contamination_audit.disjoint_splits
+        or strict_verdict.contamination_audit.violations
     ):
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 contaminado não pode autorizar passagem.",
             reason="contaminated_f2_verdict",
         )
 
-    if not battery_verdict.budget_result.within_budget or battery_verdict.budget_result.violations:
+    if not strict_verdict.budget_result.within_budget or strict_verdict.budget_result.violations:
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 com estouro de orçamento não pode autorizar passagem.",
             reason="f2_budget_exceeded",
         )
 
-    if battery_verdict.status is not ProtocolVerdictStatus.PASSED:
+    if strict_verdict.status is not ProtocolVerdictStatus.PASSED:
         if pretraining_only:
             raise PretrainingBypassRejectedError(
                 "Métricas de pré-treino não podem mascarar ou contornar BatteryVerdict F2 "
-                f"com status '{battery_verdict.status.value}'.",
+                f"com status '{strict_verdict.status.value}'.",
                 reason="pretraining_only_metrics_cannot_bypass_f2",
             )
         raise PretrainingBypassRejectedError(
-            f"BatteryVerdict F2 não aprovado (status='{battery_verdict.status.value}').",
-            reason=f"f2_verdict_not_passed:{battery_verdict.status.value.lower()}",
+            f"BatteryVerdict F2 não aprovado (status='{strict_verdict.status.value}').",
+            reason=f"f2_verdict_not_passed:{strict_verdict.status.value.lower()}",
         )
 
     if manifest is not None:
         valid_manifest = _require_valid_manifest(manifest)
         if (
-            battery_verdict.experiment_id != valid_manifest.experiment_id
-            or battery_verdict.artifact_digest != valid_manifest.artifact_digest()
-            or battery_verdict.dependency_root_digest
+            strict_verdict.experiment_id != valid_manifest.experiment_id
+            or strict_verdict.artifact_digest != valid_manifest.artifact_digest()
+            or strict_verdict.dependency_root_digest
             != valid_manifest.dependency_graph().root_digest()
         ):
             raise PretrainingBypassRejectedError(
@@ -1874,11 +2208,12 @@ def reject_pretraining_only_eval_bypass(
             reason="pretraining_only_metrics_cannot_bypass_f2",
         )
 
-    return battery_verdict
+    return strict_verdict
 
 
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
+    "ALLOWED_PREREG_DISCRIMINATORS",
     "DEFAULT_ALPHA_BUDGET",
     "DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO",
     "DEFAULT_MAX_BRIER_SCORE",
@@ -1892,7 +2227,10 @@ __all__ = [
     "DEFAULT_MIN_PAIRED_GAIN",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
+    "DISCRIMINATOR_FIELD_NAMES",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
+    "FORECAST_MARKER_KEYS",
+    "FORECAST_MARKER_VALUES",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
@@ -1909,6 +2247,7 @@ __all__ = [
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "Forecast",
     "GeneralityMetric",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
@@ -1916,6 +2255,8 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PreregArtifactKind",
+    "PreregVerdict",
     "PretrainingBypassRejectedError",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
@@ -1932,5 +2273,6 @@ __all__ = [
     "evaluate_jagged_frontier",
     "exact_binomial_sign_test_p_value",
     "reject_pretraining_only_eval_bypass",
+    "validate_prereg_epistemic_structure",
     "verify_split_custody_and_contamination",
 ]
