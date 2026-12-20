@@ -165,6 +165,8 @@ PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
     }
 )
 
+UNMEASURED_TOKENIZER_FERTILITY_REASON = "unmeasured_tokenizer_fertility"
+
 
 ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
     TaskState.OPEN: frozenset({TaskState.IN_PROGRESS, TaskState.BLOCKED}),
@@ -2561,7 +2563,12 @@ class ExperimentManifest:
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
-    def validate(self, *, require_measured_mup_evidence: bool = True) -> None:
+    def validate(
+        self,
+        *,
+        require_measured_mup_evidence: bool = True,
+        require_measured_tokenizer_fertility: bool = False,
+    ) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
                 f"schema_version não suportada: {self.schema_version!r}",
@@ -2579,6 +2586,13 @@ class ExperimentManifest:
                 "require_measured_mup_evidence deve ser booleano explícito: "
                 f"{require_measured_mup_evidence!r}",
                 reason="invalid_require_measured_mup_evidence",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_measured_tokenizer_fertility, bool):
+            raise ExperimentContractError(
+                "require_measured_tokenizer_fertility deve ser booleano explícito: "
+                f"{require_measured_tokenizer_fertility!r}",
+                reason="invalid_require_measured_tokenizer_fertility",
                 invariant="F0-I03",
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
@@ -3896,6 +3910,7 @@ __all__ = [
     "TokenizerFertilityBenchmarkReport",
     "TokenizerFertilityEntry",
     "TokenizerFertilityReport",
+    "UNMEASURED_TOKENIZER_FERTILITY_REASON",
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
