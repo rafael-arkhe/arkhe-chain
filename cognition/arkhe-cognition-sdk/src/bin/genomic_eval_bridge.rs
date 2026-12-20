@@ -12,10 +12,10 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use arkhe_cognition_sdk::{
-    evaluate_genomic_bridge_json, GenomicEvalBridgeErrorCode, GenomicEvalBridgeResponse,
-    GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT, GENOMIC_EVAL_BRIDGE_EXIT_IO_ERROR,
-    GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES, GENOMIC_EVAL_HOLDS_KEYS, GENOMIC_EVAL_RELEASES_EFFECT,
-    GENOMIC_EVAL_WRITES_EVIDENCE,
+    evaluate_genomic_bridge_json_with_policy, GenomicEvalBridgeErrorCode,
+    GenomicEvalBridgeResponse, GenomicEvalPolicy, GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+    GENOMIC_EVAL_BRIDGE_EXIT_IO_ERROR, GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES,
+    GENOMIC_EVAL_HOLDS_KEYS, GENOMIC_EVAL_RELEASES_EFFECT, GENOMIC_EVAL_WRITES_EVIDENCE,
 };
 
 const _: () = {
@@ -57,6 +57,9 @@ fn main() -> ExitCode {
         return emit_response(&response);
     }
 
-    let response = evaluate_genomic_bridge_json(&input);
+    // Política padrão estritamente fail-closed (`automation_approved = false`):
+    // a bridge CLI nunca aceita overrides de política ou digest via stdin não confiável.
+    let host_policy = GenomicEvalPolicy::default();
+    let response = evaluate_genomic_bridge_json_with_policy(&input, &host_policy);
     emit_response(&response)
 }

@@ -270,6 +270,17 @@ pub fn evaluate_genomic_bridge_json_with_policy(
         }
     }
 
+    if raw_value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("policy"))
+    {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::UntrustedPolicyOverride,
+            "override de política via stdin não confiável é proibido; configure a política pelo host",
+        );
+    }
+
     let parsed: GenomicEvalBridgeInput = match serde_json::from_value(raw_value) {
         Ok(v) => v,
         Err(err) => {
@@ -439,7 +450,7 @@ impl GenomicEvalPolicy {
 
 impl Default for GenomicEvalPolicy {
     fn default() -> Self {
-        Self {
+        let mut policy = Self {
             review_policy_digest: Digest32::ZERO,
             automation_approved: false,
             min_sequence_len: 8,
@@ -449,7 +460,9 @@ impl Default for GenomicEvalPolicy {
             max_cpg_oe_bps: 20_000,
             min_confidence_bps: 8_000,
             min_distinct_adjudicators: 2,
-        }
+        };
+        policy.review_policy_digest = policy.digest();
+        policy
     }
 }
 
@@ -817,7 +830,7 @@ pub fn evaluate_genomic_candidate(
         metrics,
         verdict,
         reasons,
-        review_policy_digest: policy.review_policy_digest,
+        review_policy_digest: policy.digest(),
     }
 }
 
