@@ -141,6 +141,7 @@ from arkhe_runtime.independent_assurance import (
 )
 from arkhe_runtime.operational_governance import (
     ALLOWED_VERIFIED_EVIDENCE_SOURCES,
+    AUTHORITY_PROMOTION_ACTIONS,
     CANONICAL_EFFECT_STATES,
     CANONICAL_EFFECT_TRANSITIONS,
     CAPABILITY_TOKEN_SIGNATURE_DOMAIN,
@@ -172,6 +173,7 @@ from arkhe_runtime.operational_governance import (
     FrontierStabilityReport,
     FrontierStabilityRequirement,
     FrontierStabilityViolationError,
+    IndependentReplicationQuorum,
     MonitoringSignal,
     OperationalActionRequest,
     OperationalEnvelope,
@@ -187,6 +189,7 @@ from arkhe_runtime.operational_governance import (
     assert_no_global_agi_declaration,
     canonical_effect_ledger_schema_digest,
     canonical_effect_ledger_schema_json,
+    compute_key_fingerprint,
     issue_capability_token,
     reject_metric_authority_escalation,
     sign_external_effect_receipt,
@@ -196,6 +199,7 @@ from arkhe_runtime.operational_governance import (
     verify_capability_token,
     verify_external_effect_receipt,
     verify_frontier_stability,
+    verify_independent_replication_quorum,
 )
 from arkhe_runtime.viability_observatory import (
     AVC_OBSERVATORY_VERSION,
@@ -268,6 +272,7 @@ __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_VERIFIED_EVIDENCE_SOURCES",
     "ASSURANCE_BUNDLE_HASH_DOMAIN",
+    "AUTHORITY_PROMOTION_ACTIONS",
     "AVC_OBSERVATORY_VERSION",
     "BLIND_REPLICATION_SIGNATURE_DOMAIN",
     "CANONICAL_EFFECT_STATES",
@@ -400,6 +405,7 @@ __all__ = [
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
     "IndependentAssuranceError",
+    "IndependentReplicationQuorum",
     "IneligibleObservationError",
     "InvalidManifestRequirementError",
     "IsoFlopLadderPoint",
@@ -475,6 +481,7 @@ __all__ = [
     "classify_assurance_outcome",
     "compare_bundle_against_replications",
     "compute_calibration_metrics",
+    "compute_key_fingerprint",
     "detect_regime_shift",
     "export_frontier_stability_certificate",
     "enforce_execution_budget",
@@ -511,6 +518,7 @@ __all__ = [
     "verify_external_evaluator_attestation",
     "verify_frontier_stability",
     "verify_frozen_baseline",
+    "verify_independent_replication_quorum",
     "verify_pretraining_promotion_eligibility",
     "verify_split_custody_and_contamination",
 ]
