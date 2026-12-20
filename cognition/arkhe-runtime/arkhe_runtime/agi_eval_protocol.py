@@ -271,7 +271,7 @@ PTBR_JAGGED_FRONTIER_ALERTS: Mapping[str, str] = MappingProxyType(
         ),
         "epistemic_disclaimer": (
             "Aviso epistêmico: o desempenho em bateria limitada F2 não demonstra AGI global "
-            "nem consciência fenomenal."
+            "nem substitui indicador funcional auditável (GWT+HOT/AST/τ)."
         ),
     }
 )
