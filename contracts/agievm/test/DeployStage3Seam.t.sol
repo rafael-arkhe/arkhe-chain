@@ -9,6 +9,7 @@ import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
+import {ActionGateMultiStepHelper} from "./helpers/ActionGateMultiStepHelper.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Verificador Ed25519 determinístico mínimo usado apenas nos testes de costura do `DeployStage3`.
@@ -139,23 +140,21 @@ contract DeployStage3SeamTest is Test {
         );
         vm.stopPrank();
 
-        ActionGate.ActionRequestV2 memory req;
-        req.proposalHash = keccak256("deploy-stage3-seam-proposal");
-        req.modelId = deployStage3.DEFAULT_MODEL_ID();
-        req.nonce = 1;
-        req.prompt = bytes("verificar deploy stage3 completo");
-        req.pubkey = abi.encodePacked(signer);
-        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req.capabilityFlags = d.gate.CAP_HTN_STEP();
-        req.actionScope = deployStage3.DEFAULT_POLICY_SCOPE();
-        req.planId = keccak256("plan-deploy-stage3-seam");
-        req.stepIndex = 1;
-        req.parentReceiptHash = bytes32(0);
-        req.policyEpoch = d.safetyPlane.currentPolicyEpoch().epochId;
-
-        bytes32 digest = d.gate.computeRequestV2MessageHash(req);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, digest);
-        req.signature = abi.encodePacked(r, s, v);
+        ActionGate.ActionRequestV2 memory req = ActionGateMultiStepHelper.buildSignedStep(
+            d.gate,
+            ActionGateMultiStepHelper.StepParams({
+                proposalHash: keccak256("deploy-stage3-seam-proposal"),
+                modelId: deployStage3.DEFAULT_MODEL_ID(),
+                nonce: 1,
+                prompt: bytes("verificar deploy stage3 completo"),
+                signerPk: ANVIL_DEFAULT_PK,
+                actionScope: deployStage3.DEFAULT_POLICY_SCOPE(),
+                capabilityFlags: d.gate.CAP_HTN_STEP(),
+                planId: keccak256("plan-deploy-stage3-seam"),
+                stepIndex: 1,
+                parentReceiptHash: bytes32(0)
+            })
+        );
 
         ActionGate.GateResult memory res = d.gate.executeRequestV2(req);
         assertTrue(res.approved, "executeRequestV2 deve aprovar no stack DeployStage3");

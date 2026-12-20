@@ -7,7 +7,7 @@ import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
-import {IHTNStepVerifier} from "./IHTNStepVerifier.sol";
+import {IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
@@ -36,6 +36,7 @@ contract ActionGate {
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
     error NonProductionOpenACVerifier();
+    error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
 
     enum ActionType {
         CHAT,
@@ -185,6 +186,13 @@ contract ActionGate {
     );
     event DefaultActionScopeUpdated(bytes32 indexed previousScope, bytes32 indexed newScope);
     event HtnStepVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event PlanHorizonHalted(
+        bytes32 indexed planId,
+        uint256 indexed stepIndex,
+        bytes32 indexed reasonCode,
+        bytes32 proposalHash,
+        bytes32 modelId
+    );
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
     uint256 public constant CAP_TYPED_ACTION = 1 << 1;
@@ -259,6 +267,9 @@ contract ActionGate {
     address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
     IBitLlmReceiptValidator public bitLlmReceiptValidator;
+    mapping(bytes32 => bool) public planHalted;
+    mapping(bytes32 => bytes32) public planHaltReason;
+    mapping(bytes32 => uint256) public planHaltedAtStep;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -922,6 +933,18 @@ contract ActionGate {
                     return _shortCircuitGFail(typedSkillReason, req.proposalHash);
                 }
             }
+            if (req.planId != bytes32(0)) {
+                if (planHalted[req.planId]) {
+                    return _shortCircuitGFail(ReasonCodes.REJECTED_PLAN_HALTED, req.proposalHash);
+                }
+                if (address(htnStepVerifier) != address(0)) {
+                    (bool oodAllowed, bytes32 oodReason) = _verifyOodHorizon(req);
+                    if (!oodAllowed) {
+                        _haltPlanHorizon(req.planId, req.stepIndex, oodReason, req.proposalHash, req.modelId);
+                        return _shortCircuitGFail(oodReason, req.proposalHash);
+                    }
+                }
+            }
             if ((req.capabilityFlags & CAP_HTN_STEP) != 0) {
                 (bool htnAllowed, bytes32 htnReason) = _verifyHtnStep(req.planId, req.stepIndex, req.parentReceiptHash);
                 if (!htnAllowed) {
@@ -1558,6 +1581,52 @@ contract ActionGate {
             return (true, ReasonCodes.APPROVED);
         } catch {
             return (false, ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        }
+    }
+
+    /// @dev Avalia o contexto OOD de um passo multi-passo em modo estritamente fail-closed antes de `chat()`.
+    function _verifyOodHorizon(ActionRequestV2 memory req) internal view returns (bool allowed, bytes32 reasonCode) {
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_HTN_VERIFIER_UNSET);
+        }
+        bytes32 effectiveScope = req.actionScope != bytes32(0) ? req.actionScope : defaultActionScope;
+        IHTNStepVerifier.OodStepContext memory ctx = IHTNStepVerifier.OodStepContext({
+            planId: req.planId,
+            stepIndex: req.stepIndex,
+            parentReceiptHash: req.parentReceiptHash,
+            proposalHash: req.proposalHash,
+            modelId: req.modelId,
+            actionScope: effectiveScope,
+            capabilityFlags: req.capabilityFlags
+        });
+        try IHTNOodStepVerifier(verifierAddr).verifyOodStep(ctx) returns (bool inDistribution, bytes32 reason) {
+            if (!inDistribution) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_OOD_HORIZON_VIOLATION);
+        }
+    }
+
+    /// @dev Interrompe permanentemente o horizonte do `planId` em modo fail-closed após violação OOD.
+    function _haltPlanHorizon(
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 reasonCode,
+        bytes32 proposalHash,
+        bytes32 modelId
+    ) private {
+        if (!planHalted[planId]) {
+            planHalted[planId] = true;
+            planHaltReason[planId] = reasonCode;
+            planHaltedAtStep[planId] = stepIndex;
+            emit PlanHorizonHalted(planId, stepIndex, reasonCode, proposalHash, modelId);
+        }
+        address verifierAddr = address(htnStepVerifier);
+        if (verifierAddr != address(0) && verifierAddr.code.length > 0) {
+            try IHTNOodStepVerifier(verifierAddr).haltPlan(planId, stepIndex, reasonCode, proposalHash) {} catch {}
         }
     }
 
