@@ -414,8 +414,12 @@ impl SafetyPlaneEngine {
     /// Quando configurado via [`Self::with_lease_revocation_signer`], lê o lease atual do
     /// barramento, marca `local_estop_revoked = true` e `global_estop = true`, registra
     /// `revocation_reason`, limpa `signatures`, re-assina com Ed25519 e grava atomicamente via
-    /// [`SharedMemoryLeaseBus::write_lease`]. Sem chave configurada (ou em caso de falha na
-    /// leitura/gravação), cai no fallback fail-closed [`SharedMemoryLeaseBus::invalidate_local`].
+    /// [`SharedMemoryLeaseBus::write_lease`], preservando o erro semântico
+    /// [`SafetyLeaseError::LocalEStopRevoked`]. Sem chave configurada (ou em caso de falha na
+    /// leitura/gravação), cai no fallback fail-closed [`SharedMemoryLeaseBus::invalidate_local`],
+    /// forçando os peers co-localizados a rejeitarem o registro com
+    /// [`SafetyLeaseError::InvalidSignature`] (já que `verify_lease_at` valida assinaturas
+    /// Ed25519 antes de inspecionar `local_estop_revoked`).
     fn invalidate_local_lease(&self, reason: &str) {
         let Some(bus) = &self.lease_bus else {
             return;
