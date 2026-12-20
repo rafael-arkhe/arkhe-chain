@@ -735,6 +735,7 @@ pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> Quarantin
         canonical_digest_hex: hex::encode(&order.canonical_digest),
         signer_public_key_hex: hex::encode(&order.signer_public_key),
         signature_hex: hex::encode(&order.signature),
+        ood_hold_state: order.ood_hold_state,
     }
 }
 
@@ -764,6 +765,7 @@ pub fn quarantine_order_from_snapshot(
         canonical_digest,
         signer_public_key,
         signature,
+        ood_hold_state: snapshot.ood_hold_state,
     })
 }
 
@@ -971,7 +973,10 @@ impl WalQuarantineLedgerStore {
         Ok(entries)
     }
 
-    fn append_record_fsync(&self, record: &QuarantineWalRecord) -> Result<(), QuarantineLedgerError> {
+    fn append_record_fsync(
+        &self,
+        record: &QuarantineWalRecord,
+    ) -> Result<(), QuarantineLedgerError> {
         let mut line = serde_json::to_string(record).map_err(|e| {
             QuarantineLedgerError::Persistence(format!(
                 "falha ao serializar registro WAL de quarentena: {e}"
@@ -1497,7 +1502,10 @@ impl FederationCoordinator {
     /// [`QuarantineLedgerStore`] (including any fail-closed `ReconciliationRequired` entry).
     #[must_use]
     pub fn active_quarantine(&self, now_unix: i64) -> Option<NetworkQuarantineOrder> {
-        let entry = self.quarantine_ledger.latest_active_entry(now_unix).ok()??;
+        let entry = self
+            .quarantine_ledger
+            .latest_active_entry(now_unix)
+            .ok()??;
         quarantine_order_from_snapshot(&entry.order).ok()
     }
 
@@ -3420,10 +3428,15 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     let min_err = guard.values().copied().min().unwrap_or(0);
                     let max_err = guard.values().copied().max().unwrap_or(0);
                     let spread = max_err.saturating_sub(min_err);
-                    if spread > self.coordinator.max_cross_instance_calibration_divergence_e6 {
+                    if spread
+                        > self
+                            .coordinator
+                            .max_cross_instance_calibration_divergence_e6
+                    {
                         quarantine_triggers.push(format!(
                             "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
-                            self.coordinator.max_cross_instance_calibration_divergence_e6
+                            self.coordinator
+                                .max_cross_instance_calibration_divergence_e6
                         ));
                     }
                 }

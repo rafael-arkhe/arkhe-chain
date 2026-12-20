@@ -382,6 +382,8 @@ pub struct QuarantineOrderSnapshot {
     pub canonical_digest_hex: String,
     pub signer_public_key_hex: String,
     pub signature_hex: String,
+    #[serde(default)]
+    pub ood_hold_state: i32,
 }
 
 /// Entrada transacional de quarentena L10 vinculada à máquina de estados [`EffectLedgerState`].

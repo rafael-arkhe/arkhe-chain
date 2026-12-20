@@ -18,7 +18,7 @@ use arkhe_core::{
 };
 use arkhe_federation_proto::{
     sign_coherence_report, sign_work_intent, CoherenceReport, FederationQuarantineServiceClient,
-    MtlsMaterials, WorkIntent, PROTOCOL_VERSION,
+    MtlsMaterials, OodHoldState, WorkIntent, PROTOCOL_VERSION,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
@@ -391,6 +391,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         signer_public_key: Vec::new(),
         signature: Vec::new(),
         acal_attestation: None,
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report, &gateway_key);
 
@@ -600,6 +601,7 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
         canonical_digest_hex: "aa".repeat(32),
         signer_public_key_hex: "bb".repeat(32),
         signature_hex: "cc".repeat(64),
+        ood_hold_state: OodHoldState::Quarantined as i32,
     };
 
     let prepared = store
