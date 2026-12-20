@@ -7,6 +7,7 @@ import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
 import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
@@ -86,7 +87,17 @@ contract AgiN1Stage1To3Test is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(safetySigner, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-stage3-policy"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelV1Id, true);
         safetyPlane.setStrictConsentRegistry(true);
 

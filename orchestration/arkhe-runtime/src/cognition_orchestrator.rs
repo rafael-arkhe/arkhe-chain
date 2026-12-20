@@ -2863,6 +2863,7 @@ mod tests {
                 monitored_evaluations: 1,
                 last_report: None,
                 last_route_observation: None,
+                regime_shift: None,
                 last_derived_noise_level: Some(0.9),
                 last_tau_label: Some(self.tau_label.clone()),
                 schema_active: true,
