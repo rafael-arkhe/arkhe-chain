@@ -36,3 +36,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 arkhe-broker-daemon = { path = ".", features = ["test-utils"] }
+arkhe-probes = { path = "../../probes/arkhe-probes" }

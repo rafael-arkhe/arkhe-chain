@@ -1340,6 +1340,7 @@ dependencies = [
 name = "arkhe-barrier"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -1360,6 +1361,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-probes",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",
@@ -2586,6 +2588,10 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "arkhe-state",
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2716,6 +2722,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-learning",
+ "arkhe-lease-distributor",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-onchain-client",
