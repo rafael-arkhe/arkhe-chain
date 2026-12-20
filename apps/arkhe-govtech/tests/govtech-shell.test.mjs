@@ -154,3 +154,41 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
     'govtech-operations copy feedback must expose aria-live="polite"',
   );
 });
+
+test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{([^}]+)\};/);
+  assert.ok(changeTabMatch, 'govtech-app must define changeTab');
+  const changeTabBody = changeTabMatch[1];
+  assert.match(changeTabBody, /setError\(\s*['"]['"]\s*\)/, 'changeTab must clear stale error banner');
+  assert.match(changeTabBody, /setSuccess\(\s*['"]['"]\s*\)/, 'changeTab must clear stale success banner');
+
+  const fileInputMatch = appSrc.match(
+    /<input\s+type="file"[^>]*onChange=\{\s*async\s+(?:\(\s*)?e(?:\s*\))?\s*=>\s*\{([\s\S]*?)\}\s*\}\s*\/>/,
+  );
+  assert.ok(fileInputMatch, 'govtech-app verify tab must render a file input with async onChange handler');
+  const onChangeBody = fileInputMatch[1];
+
+  const fileReadIndex = onChangeBody.search(/e\.target\.files|f\.text\(\)/);
+  assert.notEqual(fileReadIndex, -1, 'file input onChange must read the selected file');
+
+  const beforeRead = onChangeBody.slice(0, fileReadIndex);
+  assert.match(
+    beforeRead,
+    /setError\(\s*['"]['"]\s*\)/,
+    'file input onChange must clear stale error banner before reading the file',
+  );
+  assert.match(
+    beforeRead,
+    /setSuccess\(\s*['"]['"]\s*\)/,
+    'file input onChange must clear stale success banner before reading the file',
+  );
+
+  assert.match(
+    onChangeBody,
+    /finally\s*\{[^}]*e\.target\.value\s*=\s*['"]['"]\s*;?[^}]*\}/,
+    'file input onChange must reset e.target.value = "" in a finally block',
+  );
+});
+
