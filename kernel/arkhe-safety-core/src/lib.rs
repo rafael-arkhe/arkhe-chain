@@ -29,6 +29,9 @@ pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 /// Machine-readable rejection code for non-finite actuator commands.
 pub const REJECTED_NON_FINITE_COMMAND: &str = "REJECTED_NON_FINITE_COMMAND";
 
+/// Código legível por máquina para índice de junta fora da faixa válida de 33 DOF (`0..33`).
+pub const REJECTED_INVALID_JOINT_INDEX: &str = "REJECTED_INVALID_JOINT_INDEX";
+
 /// Machine-readable rejection code when hardware E-stop overrides actuation (`CG-5`).
 pub const REJECTED_HARDWARE_ESTOP: &str = "REJECTED_HARDWARE_ESTOP";
 
@@ -188,6 +191,8 @@ pub enum HardwareEStopState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafetyCommand {
     Actuate {
+        /// Índice da junta alvo no barramento humanoide de 33 DOF (`0..DOF_COUNT`).
+        joint_index: u8,
         torque_nm: f64,
         velocity_radps: f64,
         position_rad: f64,
@@ -206,6 +211,7 @@ pub enum SafetyRejection {
     RejectedAuthorityViolation = 1,
     NonFiniteCommand = 2,
     HardwareEStopActive = 3,
+    InvalidJointIndex = 4,
 }
 
 /// Deterministic decision returned by the [`SafetyPlane`].
@@ -417,6 +423,7 @@ impl SafetyPlane {
                 SafetyDecision::HeartbeatAck { stage: self.stage }
             }
             SafetyCommand::Actuate {
+                joint_index: _,
                 torque_nm,
                 velocity_radps,
                 position_rad,

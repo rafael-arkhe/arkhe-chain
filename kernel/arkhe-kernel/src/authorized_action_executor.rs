@@ -49,10 +49,11 @@ use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
     compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
     compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
-    x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
-    ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt, JointActuationCommand,
-    McuCommandError, McuEstablishedSession, McuSessionKeys, ProceedToken,
-    DOF_COUNT as MCU_DOF_COUNT,
+    x25519_public_key_from_secret, x25519_shared_secret, ActuatorTopology, BrakeState,
+    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, DualChannelAdmitReceipt,
+    DualChannelTorqueSample, EtherCatMailboxReceipt, JointActuationCommand, McuCommandError,
+    McuEstablishedSession, McuSessionKeys, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+    UPPER_DOF_COUNT as MCU_UPPER_DOF_COUNT,
 };
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -153,6 +154,8 @@ pub struct SafeActuatorCommand {
     pub applied_position_rad: f64,
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
+    /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
+    pub dual_channel_receipt_hash: Option<[u8; 32]>,
     pub payload: Vec<u8>,
 }
 
@@ -285,6 +288,42 @@ pub enum McuTransportError {
     McuRejected(McuCommandError),
 }
 
+/// Entrada física dual-channel (`ADR-001`) exigida pela MCU antes de emitir `ADMIT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualChannelCycleInput {
+    pub brake_state: BrakeState,
+    pub torque_samples: [DualChannelTorqueSample; MCU_DOF_COUNT],
+    pub sample_now_us: u64,
+}
+
+impl DualChannelCycleInput {
+    /// Constrói telemetria nominal de 33 DOF (`0..18` QDD, `18..33` SEA) com freio liberado no instante `sample_now_us`.
+    pub fn nominal_at(sample_now_us: u64) -> Self {
+        let torque_samples = std::array::from_fn(|idx| {
+            let joint_index = idx as u8;
+            if idx < MCU_UPPER_DOF_COUNT {
+                DualChannelTorqueSample::new_qdd(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
+            } else {
+                DualChannelTorqueSample::new_sea(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
+            }
+        });
+        Self {
+            brake_state: BrakeState::Released,
+            torque_samples,
+            sample_now_us,
+        }
+    }
+
+    /// Retorna a topologia esperada ADR-001 para o índice de junta informado.
+    pub const fn expected_topology_for_joint(joint_index: u8) -> ActuatorTopology {
+        if (joint_index as usize) < MCU_UPPER_DOF_COUNT {
+            ActuatorTopology::Qdd
+        } else {
+            ActuatorTopology::Sea
+        }
+    }
+}
+
 /// Abstração de transporte determinístico entre `McuSafetyPlaneClient` e `arkhe-safety-mcu`.
 pub trait McuTransport: Send + Sync {
     fn health_check(&self) -> Result<(), McuTransportError>;
@@ -310,7 +349,8 @@ pub trait McuTransport: Send + Sync {
     ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         Ok(None)
     }
-    /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
+    /// Executa ciclo rápido de 33 DOF sob sessão autenticada com verificação dual-channel `ADR-001` (`Ok(None)` usa fallback completo).
+    #[allow(clippy::too_many_arguments)]
     fn execute_fast_actuation_cycle(
         &self,
         _session_id: u64,
@@ -318,17 +358,33 @@ pub trait McuTransport: Send + Sync {
         _intent_digest: [u8; 32],
         _request_mac: &[u8; 32],
         _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        _dual_channel: &DualChannelCycleInput,
         _now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         Ok(None)
     }
+    /// Executa ciclo completo de 33 DOF exigindo verificação dual-channel `ADR-001` e retornando `DualChannelAdmitReceipt`.
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        dual_channel: &DualChannelCycleInput,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    >;
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -2682,6 +2738,8 @@ pub struct ExecutionReceipt {
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
     pub safety_evaluated_before_token: bool,
+    /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
+    pub dual_channel_receipt_hash: Option<[u8; 32]>,
     pub actuator_response: Vec<u8>,
 }
 

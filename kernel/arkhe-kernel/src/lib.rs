@@ -2897,6 +2897,8 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
+#[cfg(feature = "sqlite-broker")]
+pub mod rt_frame_shm;
 pub mod safety_client;
 pub mod safety_lease;
 #[cfg(feature = "sqlite-activation")]

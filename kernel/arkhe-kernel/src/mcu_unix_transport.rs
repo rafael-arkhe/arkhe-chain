@@ -7,13 +7,17 @@
 //! - carregamento obrigatório e fail-closed de chaves Ed25519 (`load_required_signing_key`,
 //!   `load_required_verifying_key`).
 
-use crate::authorized_action_executor::{McuSafetyPlaneClient, McuTransport, McuTransportError};
+use crate::authorized_action_executor::{
+    DualChannelCycleInput, McuSafetyPlaneClient, McuTransport, McuTransportError,
+};
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, McuEstablishedSession, ProceedToken,
-    SafetyMcuController, DOF_COUNT as MCU_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
-    REJECTED_HARDWARE_ESTOP, REJECTED_WATCHDOG_DE_ENERGIZED,
+    ActuatorTopology, BrakeState, CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand,
+    CycleOutcome, DualChannelAdmitReceipt, DualChannelTorqueSample, EtherCatMailboxReceipt,
+    HardwareEStopState, JointActuationCommand, McuCommandError, McuEstablishedSession,
+    ProceedToken, SafetyLayerDecision, SafetyLayerViolation, SafetyMcuController,
+    TorqueChannelKind, TorqueChannelReading, DOF_COUNT as MCU_DOF_COUNT,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP, REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 use arkhe_safety_transport::{
     load_required_signing_key, load_required_verifying_key, PeerUidPolicy, TransportError,
@@ -269,12 +273,77 @@ fn stage_from_u8(raw: u8) -> Result<WatchdogStage, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireTorqueChannelReading {
+    kind: u8,
+    torque_nm: f64,
+    raw_adc_counts: i32,
+    valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireDualChannelTorqueSample {
+    joint_index: u8,
+    topology: u8,
+    primary: WireTorqueChannelReading,
+    secondary: WireTorqueChannelReading,
+    sampled_at_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireDualChannelCycleInput {
+    brake_state: u8,
+    torque_samples: Vec<WireDualChannelTorqueSample>,
+    sample_now_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireDualChannelAdmitReceipt {
+    receipt_hash: [u8; 32],
+    verified_joints: usize,
+    max_divergence_nm: f64,
+    max_sample_age_us: u64,
+    verified_at_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum WireSafetyLayerViolation {
+    BrakeOrEStopBlocked {
+        estop: u8,
+        brake: u8,
+    },
+    PrimaryChannelInvalid {
+        joint_index: u8,
+        kind: u8,
+    },
+    SecondaryChannelInvalid {
+        joint_index: u8,
+        kind: u8,
+    },
+    CrossCheckDivergence {
+        joint_index: u8,
+        divergence_nm: f64,
+        tolerance_nm: f64,
+    },
+    TorqueLimitExceeded {
+        joint_index: u8,
+        measured_nm: f64,
+        max_torque_nm: f64,
+    },
+    ToctouStaleSample {
+        joint_index: u8,
+        age_us: u64,
+        max_age_us: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireMcuError {
     AuthorityViolation,
     HardwareEStopActive,
     WatchdogDeEnergized,
     InvalidProceedToken,
     NonFiniteCommand,
+    DualChannelTorqueRejected(WireSafetyLayerViolation),
     BusError(String),
 }
 
@@ -340,6 +409,7 @@ enum McuRpcRequest {
     ExecuteActuationCycle {
         frame: WireCanFdIntentFrame,
         requested: Vec<WireJointCommand>,
+        dual_channel: WireDualChannelCycleInput,
         now_ns: i64,
     },
     ExecuteFastActuationCycle {
@@ -348,6 +418,7 @@ enum McuRpcRequest {
         intent_digest: [u8; 32],
         request_mac: [u8; 32],
         requested: Vec<WireJointCommand>,
+        dual_channel: WireDualChannelCycleInput,
         now_ns: i64,
     },
 }
@@ -368,6 +439,7 @@ enum McuRpcResponse {
     ActuationCycle {
         outcome: WireCycleOutcome,
         clamped: Vec<WireClampedJoint>,
+        admit_receipt: WireDualChannelAdmitReceipt,
     },
     Err(WireMcuError),
 }

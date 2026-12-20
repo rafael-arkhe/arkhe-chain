@@ -624,6 +624,24 @@ impl<
         Ok((outcome, admit_receipt))
     }
 
+    /// Executa a verificação fail-closed de canal duplo (`SafetyLayer::verify_dual_channel`, ADR-001)
+    /// para todas as 33 juntas antes de emitir `ADMIT` e rodar o ciclo rápido sob sessão autenticada.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_dual_channel_and_execute_33dof_fast_cycle(
+        &mut self,
+        _brake_state: BrakeState,
+        _torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        _sample_now_us: u64,
+        _session_id: u64,
+        _seq: u64,
+        _intent_digest: [u8; 32],
+        _request_mac: &[u8; 32],
+        _requested_joints: &[JointActuationCommand; DOF_COUNT],
+        _clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<(CycleOutcome, DualChannelAdmitReceipt), McuCommandError> {
+        todo!("implementação no Commit 2")
+    }
+
     /// Execute one 1 kHz pre-PWM safety cycle across all 33 DOFs (`CG-1`, `CG-2`, `CG-4`, `CG-5`).
     ///
     /// Order enforced on the MCU:
