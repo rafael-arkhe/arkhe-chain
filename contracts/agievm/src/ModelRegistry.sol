@@ -115,6 +115,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => string) private _pinnedVersionByNameHash;
     mapping(bytes32 => string[]) private _versionHistoryByNameHash;
     mapping(bytes32 => bytes32) private _modelWeightsHashes;
+    mapping(bytes32 => bytes32) private _modelPreregHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
 
@@ -352,6 +353,11 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
+    function modelPreregHash(bytes32 modelId) external view override returns (bytes32) {
+        return _modelPreregHashes[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
     function modelAssuranceBundleHash(bytes32 modelId) external view override returns (bytes32) {
         return _modelAssuranceBundleHashes[modelId];
     }
@@ -521,7 +527,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do `gateAdapter`.
     function setModel(bytes32 modelId, address model) external {
         if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
-        _registerAppendOnly(modelId, model, bytes32(0), true);
+        _registerAppendOnly(modelId, model, bytes32(0), bytes32(0), false, true);
     }
 
     /// @notice Registra um modelo inicial no bootstrap vinculado imutavelmente a um `proofSchemeId` ativo.
@@ -530,25 +536,28 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
-        _registerAppendOnly(modelId, model, proofSchemeId, true);
+        _registerAppendOnly(modelId, model, proofSchemeId, bytes32(0), false, true);
     }
 
-    /// @notice Registra uma nova versão de modelo de forma append-only e avança `activeModelId`.
-    function registerModel(bytes32 modelId, address model) external onlyGateAdapter {
-        _registerAppendOnly(modelId, model, bytes32(0), true);
+    /// @inheritdoc IModelVersionPromotionTarget
+    function registerModel(bytes32 modelId, address model, bytes32 preregHash) external override onlyGateAdapter {
+        _registerAppendOnly(modelId, model, bytes32(0), preregHash, true, true);
     }
 
-    /// @notice Registra uma nova versão de modelo append-only vinculada a um `proofSchemeId` ativo.
-    function registerModelWithScheme(bytes32 modelId, address model, bytes32 proofSchemeId) external onlyGateAdapter {
+    /// @notice Registra uma nova versão de modelo append-only vinculada a um `proofSchemeId` ativo e `preregHash` imutável.
+    function registerModelWithScheme(bytes32 modelId, address model, bytes32 proofSchemeId, bytes32 preregHash)
+        external
+        onlyGateAdapter
+    {
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
-        _registerAppendOnly(modelId, model, proofSchemeId, true);
+        _registerAppendOnly(modelId, model, proofSchemeId, preregHash, true, true);
     }
 
-    /// @notice Alias de compatibilidade para `registerModel(bytes32,address)`.
-    function registerVersion(bytes32 modelId, address model) external onlyGateAdapter {
-        _registerAppendOnly(modelId, model, bytes32(0), true);
+    /// @notice Alias de compatibilidade para `registerModel(bytes32,address,bytes32)`.
+    function registerVersion(bytes32 modelId, address model, bytes32 preregHash) external onlyGateAdapter {
+        _registerAppendOnly(modelId, model, bytes32(0), preregHash, true, true);
     }
 
     /// @notice Registra e promove atomicamente uma versão exata `(modelName, modelVersion)` sob autoridade do `gateAdapter`.
@@ -637,21 +646,26 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
     }
 
-    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap (antes do `gateAdapter`) sem promovê-la.
-    function registerModelVersion(string calldata modelName, string calldata modelVersion, address modelAddress)
-        external
-        returns (bytes32 modelId)
-    {
+    /// @inheritdoc IModelVersionPromotionTarget
+    function registerModelVersion(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bytes32 preregHash
+    ) external override returns (bytes32 modelId) {
         if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
         if (modelAddress == address(0)) revert ZeroModelAddress();
+        if (preregHash == bytes32(0)) revert InvalidPreregCommitment();
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
+            _registerAppendOnly(modelId, modelAddress, bytes32(0), preregHash, true, false);
         } else if (_models[modelId] != modelAddress) {
             revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
+        } else {
+            _bindModelPreregHash(modelId, preregHash);
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -665,31 +679,36 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
     }
 
-    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap vinculada imutavelmente a um `proofSchemeId` ativo, sem promovê-la.
+    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap vinculada imutavelmente a um `proofSchemeId` ativo e `preregHash`, sem promovê-la.
     function registerModelVersionWithScheme(
         string calldata modelName,
         string calldata modelVersion,
         address modelAddress,
-        bytes32 proofSchemeId
+        bytes32 proofSchemeId,
+        bytes32 preregHash
     ) external returns (bytes32 modelId) {
         if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
         if (modelAddress == address(0)) revert ZeroModelAddress();
+        if (preregHash == bytes32(0)) revert InvalidPreregCommitment();
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, proofSchemeId, false);
+            _registerAppendOnly(modelId, modelAddress, proofSchemeId, preregHash, true, false);
         } else if (_models[modelId] != modelAddress) {
             revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
-        } else if (_modelProofSchemes[modelId] == bytes32(0)) {
-            _modelProofSchemes[modelId] = proofSchemeId;
-            emit ModelProofSchemeBound(modelId, proofSchemeId);
-        } else if (_modelProofSchemes[modelId] != proofSchemeId) {
-            revert ModelProofSchemeAlreadyBound(modelId);
+        } else {
+            _bindModelPreregHash(modelId, preregHash);
+            if (_modelProofSchemes[modelId] == bytes32(0)) {
+                _modelProofSchemes[modelId] = proofSchemeId;
+                emit ModelProofSchemeBound(modelId, proofSchemeId);
+            } else if (_modelProofSchemes[modelId] != proofSchemeId) {
+                revert ModelProofSchemeAlreadyBound(modelId);
+            }
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -767,7 +786,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
+            _registerAppendOnly(modelId, modelAddress, bytes32(0), bytes32(0), false, false);
         } else if (_models[modelId] != modelAddress) {
             revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
         }
@@ -815,13 +834,37 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ModelAssuranceBundleHashBound(modelId, weightsHash, assuranceBundleHash);
     }
 
-    function _registerAppendOnly(bytes32 modelId, address model, bytes32 proofSchemeId, bool activate) private {
+    function _bindModelPreregHash(bytes32 modelId, bytes32 preregHash) private {
+        if (preregHash == bytes32(0)) revert InvalidPreregCommitment();
+        bytes32 existing = _modelPreregHashes[modelId];
+        if (existing != bytes32(0)) {
+            if (existing != preregHash) {
+                revert ModelPreregCommitmentAlreadyBound(modelId);
+            }
+            return;
+        }
+        _modelPreregHashes[modelId] = preregHash;
+        emit ModelPreregCommitmentBound(modelId, preregHash);
+    }
+
+    function _registerAppendOnly(
+        bytes32 modelId,
+        address model,
+        bytes32 proofSchemeId,
+        bytes32 preregHash,
+        bool requirePrereg,
+        bool activate
+    ) private {
         if (modelId == bytes32(0)) revert InvalidModelId();
         if (model == address(0)) revert ZeroModelAddress();
+        if (requirePrereg && preregHash == bytes32(0)) revert InvalidPreregCommitment();
         if (_models[modelId] != address(0)) revert ModelAlreadyRegistered(modelId);
 
         _models[modelId] = model;
         _modelHistory.push(modelId);
+        if (preregHash != bytes32(0)) {
+            _bindModelPreregHash(modelId, preregHash);
+        }
         if (proofSchemeId != bytes32(0)) {
             _modelProofSchemes[modelId] = proofSchemeId;
             emit ModelProofSchemeBound(modelId, proofSchemeId);
