@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use ark_bn254::Fr;
-use ark_ff::PrimeField;
+use ark_ff::{BigInteger, PrimeField, Zero};
 use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
@@ -16,11 +16,14 @@ use crate::bn254::{
     Groth16ProofHex, ESTIMATED_JUNO_V30_BN254_GAS,
 };
 use crate::error::{
-    ContractError, CODE_REJECTED_DEPRECATED_PROOF_SCHEME, CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    ContractError, CODE_REJECTED_DEPRECATED_PROOF_SCHEME, CODE_REJECTED_SELF_REPLICATION,
+    CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME,
 };
 use crate::msg::{
     ConfigResponse, ExecuteMsg, InstantiateMsg, ProofSchemeResponse, QueryMsg, TeeAttestationMsg,
-    VerifiedDigestResponse, VerifyGroth16Response, VerifyProofEnvelopeResponse,
+    VerifiedDigestResponse, VerifyGroth16Response, VerifyProofEnvelopeResponse, PUBLIC_INPUTS_LEN,
+    PUBLIC_INPUT_DIGEST_IDX, PUBLIC_INPUT_PUBLISHER_ID_HASH_IDX,
+    PUBLIC_INPUT_REPLICATOR_ID_HASH_IDX, PUBLIC_INPUT_WORKLOAD_ID_IDX,
 };
 use crate::state::{
     Config, G1PointHex, G2PointHex, ProofSchemeRecord, ProofSchemeStatus, TeePolicy,
@@ -86,6 +89,62 @@ fn normalize_hex(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed)
         .to_ascii_lowercase()
+}
+
+/// Serializa um escalar `Fr` canônico em 64 caracteres hexadecimais minúsculos (sem prefixo `0x`).
+fn fr_to_canonical_hex_no_prefix(fr: Fr) -> String {
+    let bytes = fr.into_bigint().to_bytes_be();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in &bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Valida os sinais públicos de identidade da replicação independente (`public_inputs[2]` e `public_inputs[3]`):
+/// - `publisher_id_hash` (`[2]`) deve ser escalar `Fr` canônico não-nulo;
+/// - `replicator_id_hash` (`[3]`) deve ser escalar `Fr` canônico não-nulo;
+/// - `publisher_id_hash != replicator_id_hash` (em `Fr`), rejeitando fail-closed qualquer auto-atestação
+///   com `ContractError::SelfReplicationForbidden` (`REJECTED_SELF_REPLICATION`).
+fn validate_replication_identity_signals(
+    public_inputs: &[String; PUBLIC_INPUTS_LEN],
+) -> Result<(String, String), ContractError> {
+    let publisher_fr =
+        parse_fr(&public_inputs[PUBLIC_INPUT_PUBLISHER_ID_HASH_IDX]).map_err(|reason| {
+            ContractError::InvalidZkProof {
+                reason: format!("public_inputs[2] (publisher_id_hash) inválido: {reason}"),
+            }
+        })?;
+    if publisher_fr.is_zero() {
+        return Err(ContractError::InvalidZkProof {
+            reason: "public_inputs[2] (publisher_id_hash) não pode ser nulo".to_string(),
+        });
+    }
+
+    let replicator_fr =
+        parse_fr(&public_inputs[PUBLIC_INPUT_REPLICATOR_ID_HASH_IDX]).map_err(|reason| {
+            ContractError::InvalidZkProof {
+                reason: format!("public_inputs[3] (replicator_id_hash) inválido: {reason}"),
+            }
+        })?;
+    if replicator_fr.is_zero() {
+        return Err(ContractError::InvalidZkProof {
+            reason: "public_inputs[3] (replicator_id_hash) não pode ser nulo".to_string(),
+        });
+    }
+
+    if publisher_fr == replicator_fr {
+        return Err(ContractError::SelfReplicationForbidden {
+            reason: "publisher_id_hash e replicator_id_hash devem ser estritamente distintos em provas de replicação independente"
+                .to_string(),
+        });
+    }
+
+    Ok((
+        fr_to_canonical_hex_no_prefix(publisher_fr),
+        fr_to_canonical_hex_no_prefix(replicator_fr),
+    ))
 }
 
 /// Calcula o hash SHA-256 canônico assinado pelos operadores WAVS/SGX,
@@ -470,7 +529,7 @@ fn execute_verify_dual_factor(
     digest: String,
     workload_id: String,
     proof: Groth16ProofHex,
-    public_inputs: [String; 2],
+    public_inputs: [String; PUBLIC_INPUTS_LEN],
     tee_attestation: Option<TeeAttestationMsg>,
 ) -> Result<Response, ContractError> {
     let cfg = CONFIG.load(deps.storage)?;
@@ -501,33 +560,38 @@ fn execute_verify_dual_factor(
     // 3. Nunca permite BN254 sozinho: exige atestação TEE WAVS/SGX obrigatória.
     let att = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-    // 4. Decodifica digest e workload_id não nulo, vinculando public_inputs[0] a digest (mod Fr)
-    //    e public_inputs[1] a workload_id (mod Fr) antes da verificação Groth16.
+    // 4. Decodifica digest e workload_id não nulo, vinculando public_inputs[0] a digest (mod Fr),
+    //    public_inputs[1] a workload_id (mod Fr), e impondo publisher_id_hash != replicator_id_hash
+    //    (ambos não-nulos) em public_inputs[2..4] antes da verificação Groth16.
     let digest_bytes = decode_hex_32(&digest).map_err(|reason| ContractError::InvalidZkProof {
         reason: format!("digest inválido: {reason}"),
     })?;
     let workload_id_bytes = decode_non_zero_workload_id(&workload_id)?;
     let expected_digest_fr = Fr::from_be_bytes_mod_order(&digest_bytes);
     let expected_workload_fr = Fr::from_be_bytes_mod_order(&workload_id_bytes);
-    let input0_fr =
-        parse_fr(&public_inputs[0]).map_err(|reason| ContractError::InvalidZkProof {
+    let input0_fr = parse_fr(&public_inputs[PUBLIC_INPUT_DIGEST_IDX]).map_err(|reason| {
+        ContractError::InvalidZkProof {
             reason: format!("public_inputs[0] inválido: {reason}"),
-        })?;
+        }
+    })?;
     if input0_fr != expected_digest_fr {
         return Err(ContractError::InvalidZkProof {
             reason: "public_inputs[0] não corresponde ao digest (mod Fr)".to_string(),
         });
     }
-    let input1_fr =
-        parse_fr(&public_inputs[1]).map_err(|reason| ContractError::InvalidZkProof {
+    let input1_fr = parse_fr(&public_inputs[PUBLIC_INPUT_WORKLOAD_ID_IDX]).map_err(|reason| {
+        ContractError::InvalidZkProof {
             reason: format!("public_inputs[1] inválido: {reason}"),
-        })?;
+        }
+    })?;
     if input1_fr != expected_workload_fr {
         return Err(ContractError::WorkloadIdMismatch {
             reason: "public_inputs[1] da prova BN254 não corresponde ao workload_id (mod Fr)"
                 .to_string(),
         });
     }
+    let (norm_publisher_id_hash, norm_replicator_id_hash) =
+        validate_replication_identity_signals(&public_inputs)?;
 
     // 5. Verifica prova Groth16 BN254 real.
     let vk = VERIFYING_KEY
@@ -559,6 +623,8 @@ fn execute_verify_dual_factor(
         &VerifiedDigestRecord {
             scheme_id: scheme_id.clone(),
             workload_id: norm_workload_id.clone(),
+            publisher_id_hash: norm_publisher_id_hash.clone(),
+            replicator_id_hash: norm_replicator_id_hash.clone(),
         },
     )?;
 
@@ -567,6 +633,8 @@ fn execute_verify_dual_factor(
         .add_attribute("scheme_id", scheme_id)
         .add_attribute("digest", norm_digest)
         .add_attribute("workload_id", norm_workload_id)
+        .add_attribute("publisher_id_hash", norm_publisher_id_hash)
+        .add_attribute("replicator_id_hash", norm_replicator_id_hash)
         .add_attribute(
             "estimated_juno_gas",
             ESTIMATED_JUNO_V30_BN254_GAS.to_string(),
@@ -645,9 +713,15 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             public_inputs,
         } => {
             let cfg = CONFIG.load(deps.storage)?;
-            let valid = match VERIFYING_KEY.may_load(deps.storage)? {
-                Some(vk) => verify_groth16(&vk, proof.as_ref(), &public_inputs).unwrap_or(false),
-                None => false,
+            let valid = if validate_replication_identity_signals(&public_inputs).is_ok() {
+                match VERIFYING_KEY.may_load(deps.storage)? {
+                    Some(vk) => {
+                        verify_groth16(&vk, proof.as_ref(), &public_inputs).unwrap_or(false)
+                    }
+                    None => false,
+                }
+            } else {
+                false
             };
             to_json_binary(&VerifyGroth16Response {
                 valid,
@@ -690,10 +764,23 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
                     reason_code: "REJECTED_VERIFYING_KEY_NOT_CONFIGURED".to_string(),
                 });
             };
-            if public_inputs_hex.len() != 2 {
+            let Ok(inputs): Result<[String; PUBLIC_INPUTS_LEN], _> = public_inputs_hex.try_into()
+            else {
                 return to_json_binary(&VerifyProofEnvelopeResponse {
                     valid: false,
                     reason_code: "REJECTED_INVALID_PROOF".to_string(),
+                });
+            };
+            if let Err(err) = validate_replication_identity_signals(&inputs) {
+                let reason_code = match err {
+                    ContractError::SelfReplicationForbidden { .. } => {
+                        CODE_REJECTED_SELF_REPLICATION.to_string()
+                    }
+                    _ => "REJECTED_INVALID_PROOF".to_string(),
+                };
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code,
                 });
             }
             let Some(proof) = decode_groth16_envelope(&proof_envelope) else {
@@ -702,7 +789,6 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
                     reason_code: "REJECTED_INVALID_PROOF".to_string(),
                 });
             };
-            let inputs = [public_inputs_hex[0].clone(), public_inputs_hex[1].clone()];
             let valid = verify_groth16(&vk, &proof, &inputs).unwrap_or(false);
             let reason_code = if valid {
                 "APPROVED".to_string()
@@ -716,7 +802,9 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&VerifiedDigestResponse {
                 verified: record.is_some(),
                 scheme_id: record.as_ref().map(|r| r.scheme_id.clone()),
-                workload_id: record.map(|r| r.workload_id),
+                workload_id: record.as_ref().map(|r| r.workload_id.clone()),
+                publisher_id_hash: record.as_ref().map(|r| r.publisher_id_hash.clone()),
+                replicator_id_hash: record.map(|r| r.replicator_id_hash),
             })
         }
     }
@@ -758,11 +846,19 @@ mod tests {
     }
 
     /// Gera um par determinístico e matematicamente válido (VK, prova Groth16 BN254)
-    /// satisfazendo `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`.
+    /// satisfazendo `e(-A, B) * e(alpha, beta) * e(vk_x, gamma) * e(C, delta) == 1`
+    /// para o layout canônico de 4 sinais públicos
+    /// (`[0]=digest, [1]=workload_id, [2]=publisher_id_hash, [3]=replicator_id_hash`).
     fn deterministic_groth16_fixture(
         in0: Fr,
         in1: Fr,
-    ) -> (VerifyingKeyHex, Groth16ProofHex, [String; 2]) {
+        in2: Fr,
+        in3: Fr,
+    ) -> (
+        VerifyingKeyHex,
+        Groth16ProofHex,
+        [String; PUBLIC_INPUTS_LEN],
+    ) {
         let g1 = G1Affine::generator();
         let g2 = G2Affine::generator();
 
@@ -774,6 +870,8 @@ mod tests {
         let c0 = Fr::from(19u64);
         let c1 = Fr::from(23u64);
         let c2 = Fr::from(29u64);
+        let c3 = Fr::from(31u64);
+        let c4 = Fr::from(43u64);
 
         let alpha1 = (g1 * tau_alpha).into_affine();
         let beta2 = (g2 * tau_beta).into_affine();
@@ -782,18 +880,26 @@ mod tests {
         let ic0 = (g1 * c0).into_affine();
         let ic1 = (g1 * c1).into_affine();
         let ic2 = (g1 * c2).into_affine();
+        let ic3 = (g1 * c3).into_affine();
+        let ic4 = (g1 * c4).into_affine();
 
         let vk = VerifyingKeyHex {
             alpha1: g1_to_hex(alpha1),
             beta2: g2_to_hex(beta2),
             gamma2: g2_to_hex(gamma2),
             delta2: g2_to_hex(delta2),
-            ic: [g1_to_hex(ic0), g1_to_hex(ic1), g1_to_hex(ic2)],
+            ic: [
+                g1_to_hex(ic0),
+                g1_to_hex(ic1),
+                g1_to_hex(ic2),
+                g1_to_hex(ic3),
+                g1_to_hex(ic4),
+            ],
         };
 
         let a_scalar = Fr::from(37u64);
         let b_scalar = Fr::from(41u64);
-        let vk_x_scalar = c0 + c1 * in0 + c2 * in1;
+        let vk_x_scalar = c0 + c1 * in0 + c2 * in1 + c3 * in2 + c4 * in3;
         let c_scalar = (a_scalar * b_scalar - tau_alpha * tau_beta - vk_x_scalar * tau_gamma)
             * tau_delta.inverse().unwrap();
 
@@ -803,7 +909,16 @@ mod tests {
             c: g1_to_hex((g1 * c_scalar).into_affine()),
         };
 
-        (vk, proof, [fr_to_hex(in0), fr_to_hex(in1)])
+        (
+            vk,
+            proof,
+            [
+                fr_to_hex(in0),
+                fr_to_hex(in1),
+                fr_to_hex(in2),
+                fr_to_hex(in3),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -886,7 +1001,9 @@ mod tests {
         let workload_id_hex = format!("0x{}", hex::encode(workload_id));
         let in0 = Fr::from_be_bytes_mod_order(&digest);
         let in1 = Fr::from_be_bytes_mod_order(&workload_id);
-        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
+        let in2 = Fr::from(0x101u64);
+        let in3 = Fr::from(0x202u64);
+        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1, in2, in3);
 
         // Configura a chave de verificação BN254 sob governança.
         app.execute_contract(
@@ -1082,7 +1199,7 @@ mod tests {
 
         // Caso negativo 4b: prova BN254 matematicamente válida mas com public_inputs[0] não vinculado ao digest (mod Fr).
         let (_, unbound_proof, unbound_inputs) =
-            deterministic_groth16_fixture(Fr::from(0x1234_5678_9abc_def0u64), in1);
+            deterministic_groth16_fixture(Fr::from(0x1234_5678_9abc_def0u64), in1, in2, in3);
         let err_unbound_digest = app
             .execute_contract(
                 relayer.clone(),
@@ -1575,8 +1692,12 @@ mod tests {
             )
             .unwrap();
 
-        let (vk, proof, public_inputs) =
-            deterministic_groth16_fixture(Fr::from(100u64), Fr::from(200u64));
+        let (vk, proof, public_inputs) = deterministic_groth16_fixture(
+            Fr::from(100u64),
+            Fr::from(200u64),
+            Fr::from(300u64),
+            Fr::from(400u64),
+        );
         let proof_envelope = to_json_binary(&proof).unwrap();
 
         // Sem VK configurada, falha fechado.
@@ -1647,7 +1768,12 @@ mod tests {
                 &QueryMsg::VerifyProofEnvelope {
                     proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
                     proof_envelope: proof_envelope.clone(),
-                    public_inputs_hex: vec![public_inputs[0].clone(), fr_to_hex(Fr::from(201u64))],
+                    public_inputs_hex: vec![
+                        public_inputs[0].clone(),
+                        fr_to_hex(Fr::from(201u64)),
+                        public_inputs[2].clone(),
+                        public_inputs[3].clone(),
+                    ],
                 },
             )
             .unwrap();
@@ -1903,7 +2029,9 @@ mod tests {
         let workload_id_hex = format!("0x{}", hex::encode(workload_id));
         let in0 = Fr::from_be_bytes_mod_order(&digest);
         let in1 = Fr::from_be_bytes_mod_order(&workload_id);
-        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
+        let in2 = Fr::from(0x303u64);
+        let in3 = Fr::from(0x404u64);
+        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1, in2, in3);
         execute(
             deps.as_mut(),
             env.clone(),
@@ -2055,5 +2183,277 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_rejects_proof_when_replicator_matches_model_publisher() {
+        let mut app = App::default();
+        app.update_block(|b| {
+            b.chain_id = "juno-1".to_string();
+            b.time = Timestamp::from_seconds(1_797_156_960);
+        });
+
+        let code = ContractWrapper::new(execute, instantiate, query);
+        let code_id = app.store_code(Box::new(code));
+
+        let gov = app.api().addr_make("governance");
+        let relayer = app.api().addr_make("relayer");
+
+        let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let sk2 = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
+        let pk2_hex = hex::encode(sk2.verifying_key().to_sec1_point(true).as_bytes());
+        let pinned_measurement = "aa".repeat(64);
+        let fetched_at = 1_797_156_900u64;
+
+        let contract_addr = app
+            .instantiate_contract(
+                code_id,
+                gov.clone(),
+                &InstantiateMsg {
+                    governance: Some(gov.to_string()),
+                    max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
+                    tee_policy: TeePolicy {
+                        quorum_threshold: 2,
+                        max_collateral_age_secs: 3600,
+                        pinned_measurements: vec![pinned_measurement.clone()],
+                        wavs_signers: vec![pk1_hex, pk2_hex],
+                        allowed_tcb_statuses: vec!["UpToDate".to_string()],
+                    },
+                },
+                &[],
+                "bn254-forbid-self-replication",
+                None,
+            )
+            .unwrap();
+
+        let digest = [0x42u8; 32];
+        let digest_hex = format!("0x{}", hex::encode(digest));
+        let workload_id = [0x77u8; 32];
+        let workload_id_hex = format!("0x{}", hex::encode(workload_id));
+        let in0 = Fr::from_be_bytes_mod_order(&digest);
+        let in1 = Fr::from_be_bytes_mod_order(&workload_id);
+        let publisher_fr = Fr::from(0xabcd_ef01_2345_6789u64);
+        let distinct_replicator_fr = Fr::from(0x9876_5432_10fe_dcbau64);
+
+        // Prova matematicamente válida onde replicator_id_hash == publisher_id_hash (auto-atestação).
+        let (vk, self_rep_proof, self_rep_inputs) =
+            deterministic_groth16_fixture(in0, in1, publisher_fr, publisher_fr);
+
+        app.execute_contract(
+            gov,
+            contract_addr.clone(),
+            &ExecuteMsg::SetVerifyingKey { vk },
+            &[],
+        )
+        .unwrap();
+
+        let report_data = derive_tee_report_data(&digest, &workload_id);
+        let valid_tee = TeeAttestationMsg {
+            digest: digest_hex.clone(),
+            workload_id: workload_id_hex.clone(),
+            report_data: Binary::from(report_data.to_vec()),
+            enclave_measurement: pinned_measurement.clone(),
+            collateral_fetched_at: fetched_at,
+            tcb_status: "UpToDate".to_string(),
+            signatures: vec![
+                sign_wavs(
+                    &sk1,
+                    "juno-1",
+                    contract_addr.as_str(),
+                    &digest,
+                    &workload_id,
+                    &report_data,
+                    &pinned_measurement,
+                    fetched_at,
+                    "UpToDate",
+                ),
+                sign_wavs(
+                    &sk2,
+                    "juno-1",
+                    contract_addr.as_str(),
+                    &digest,
+                    &workload_id,
+                    &report_data,
+                    &pinned_measurement,
+                    fetched_at,
+                    "UpToDate",
+                ),
+            ],
+        };
+
+        // 1. VerifyDualFactor rejeita fail-closed quando replicator_id_hash == publisher_id_hash.
+        let err_self_rep = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
+                    proof: self_rep_proof.clone(),
+                    public_inputs: self_rep_inputs.clone(),
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            err_self_rep
+                .root_cause()
+                .to_string()
+                .contains(CODE_REJECTED_SELF_REPLICATION),
+            "esperado {CODE_REJECTED_SELF_REPLICATION}, obtido: {err_self_rep:#}"
+        );
+
+        // 2. Variante de formatação hex (sem prefixo 0x / sem zeros à esquerda / maiúsculas)
+        //    para o mesmo escalar Fr também é bloqueada com REJECTED_SELF_REPLICATION.
+        let mut alt_format_inputs = self_rep_inputs.clone();
+        alt_format_inputs[3] = "ABCDEF0123456789".to_string();
+        let err_alt_format = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
+                    proof: self_rep_proof.clone(),
+                    public_inputs: alt_format_inputs,
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            err_alt_format
+                .root_cause()
+                .to_string()
+                .contains(CODE_REJECTED_SELF_REPLICATION),
+            "esperado {CODE_REJECTED_SELF_REPLICATION}, obtido: {err_alt_format:#}"
+        );
+
+        // 3. Query VerifyGroth16 rejeita auto-atestação.
+        let q_groth16: VerifyGroth16Response = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyGroth16 {
+                    proof: Box::new(self_rep_proof.clone()),
+                    public_inputs: self_rep_inputs.clone(),
+                },
+            )
+            .unwrap();
+        assert!(!q_groth16.valid);
+
+        // 4. Query VerifyProofEnvelope rejeita auto-atestação com REJECTED_SELF_REPLICATION
+        //    e rejeita layout legado de 2 sinais públicos sem replicator_id_hash.
+        let q_envelope: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    proof_envelope: to_json_binary(&self_rep_proof).unwrap(),
+                    public_inputs_hex: self_rep_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(!q_envelope.valid);
+        assert_eq!(q_envelope.reason_code, CODE_REJECTED_SELF_REPLICATION);
+
+        let q_legacy_two_inputs: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    proof_envelope: to_json_binary(&self_rep_proof).unwrap(),
+                    public_inputs_hex: vec![self_rep_inputs[0].clone(), self_rep_inputs[1].clone()],
+                },
+            )
+            .unwrap();
+        assert!(!q_legacy_two_inputs.valid);
+        assert_eq!(q_legacy_two_inputs.reason_code, "REJECTED_INVALID_PROOF");
+
+        // 5. publisher_id_hash ou replicator_id_hash nulo (0) é rejeitado fail-closed.
+        let (_, zero_pub_proof, zero_pub_inputs) =
+            deterministic_groth16_fixture(in0, in1, Fr::from(0u64), distinct_replicator_fr);
+        let err_zero_pub = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
+                    proof: zero_pub_proof,
+                    public_inputs: zero_pub_inputs,
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_zero_pub
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_ZK_PROOF"));
+
+        let (_, zero_rep_proof, zero_rep_inputs) =
+            deterministic_groth16_fixture(in0, in1, publisher_fr, Fr::from(0u64));
+        let err_zero_rep = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    workload_id: workload_id_hex.clone(),
+                    proof: zero_rep_proof,
+                    public_inputs: zero_rep_inputs,
+                    tee_attestation: Some(valid_tee.clone()),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_zero_rep
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_ZK_PROOF"));
+
+        // 6. Controle positivo: replicator_id_hash != publisher_id_hash (ambos não-nulos) é aprovado.
+        let (_, distinct_proof, distinct_inputs) =
+            deterministic_groth16_fixture(in0, in1, publisher_fr, distinct_replicator_fr);
+        app.execute_contract(
+            relayer,
+            contract_addr.clone(),
+            &ExecuteMsg::VerifyDualFactor {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                digest: digest_hex.clone(),
+                workload_id: workload_id_hex,
+                proof: distinct_proof,
+                public_inputs: distinct_inputs,
+                tee_attestation: Some(valid_tee),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let verified: VerifiedDigestResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr,
+                &QueryMsg::VerifiedDigest { digest: digest_hex },
+            )
+            .unwrap();
+        assert!(verified.verified);
+        assert_eq!(
+            verified.publisher_id_hash.as_deref(),
+            Some(fr_to_canonical_hex_no_prefix(publisher_fr).as_str())
+        );
+        assert_eq!(
+            verified.replicator_id_hash.as_deref(),
+            Some(fr_to_canonical_hex_no_prefix(distinct_replicator_fr).as_str())
+        );
     }
 }

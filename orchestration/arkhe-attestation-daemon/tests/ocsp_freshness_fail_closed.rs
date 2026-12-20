@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIpcCommand,
-    AttestationIpcErrorCode, AttestationLedger, AttestationRequest, IsolatedAttestationService,
-    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState, VerifierError,
-    DEFAULT_WINDOW_SECS,
+    AttestationIpcErrorCode, AttestationLedger, AttestationRequest, AuthorIdentity,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    ThirdPartyAttestationHeader, VerifierError, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -121,6 +121,21 @@ fn build_request_with_ocsp(
         now_epoch: Some(now_epoch),
         ocsp_freshness_envelope,
     }
+}
+
+fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttestationHeader {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_010),
+    )
+    .expect("assinar declaração de COI válida")
 }
 
 async fn wait_for_socket(socket_path: &Path) {
@@ -356,11 +371,13 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
 
     // Consumidor envia requisição sem envelope OCSP/C2PA -> falha fechada sem recibo.
     let missing_req = build_request_with_ocsp(b"ipc-ocsp-missing", 1_000, 1_010, None);
+    let missing_header = build_valid_third_party_header(&missing_req);
     let missing_policy_digest = missing_req.policy.policy_digest;
     let missing_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(missing_req),
+            third_party_header: Some(missing_header),
             policy_version_digest: missing_policy_digest,
         },
     )
@@ -395,11 +412,13 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
             revocation_status: OcspRevocationStatus::Good,
         }),
     );
+    let expired_header = build_valid_third_party_header(&expired_req);
     let expired_policy_digest = expired_req.policy.policy_digest;
     let expired_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(expired_req),
+            third_party_header: Some(expired_header),
             policy_version_digest: expired_policy_digest,
         },
     )
@@ -425,11 +444,13 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
             revocation_status: OcspRevocationStatus::Good,
         }),
     );
+    let fresh_header = build_valid_third_party_header(&fresh_req);
     let fresh_policy_digest = fresh_req.policy.policy_digest;
     let fresh_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(fresh_req),
+            third_party_header: Some(fresh_header),
             policy_version_digest: fresh_policy_digest,
         },
     )

@@ -15,6 +15,7 @@ use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_mmr::Mmr;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -32,6 +33,230 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 /// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Domínio canônico de assinatura Ed25519 para declarações de ausência de conflito de interesse (COI).
+pub const COI_DECLARATION_DOMAIN: &[u8] = b"AKG:ATTESTATION:COI-DECLARATION:v1\0";
+
+/// Identidade criptográfica tipada do autor original da execução ou evidência atestada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorIdentity {
+    /// Identificador lógico do autor (não vazio).
+    pub author_id: String,
+    /// Chave pública Ed25519 do autor codificada em hexadecimal (32 bytes = 64 caracteres).
+    pub author_pubkey_hex: String,
+}
+
+/// Identidade criptográfica tipada do replicador independente de terceiros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndependentReplicatorIdentity {
+    /// Identificador lógico do replicador independente (não vazio).
+    pub replicator_id: String,
+    /// Chave pública Ed25519 do replicador codificada em hexadecimal (32 bytes = 64 caracteres).
+    pub replicator_pubkey_hex: String,
+}
+
+/// Declaração assinada de ausência de conflito de interesse (COI) emitida pelo replicador independente.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCoiDeclaration {
+    /// Texto explícito (não vazio) declarando ausência de conflito de interesse.
+    pub statement: String,
+    /// Carimbo temporal Unix (segundos) da assinatura da declaração de COI.
+    pub declared_at_epoch: i64,
+    /// Assinatura Ed25519 (64 bytes em hexadecimal) produzida pela chave do replicador independente.
+    pub signature_hex: String,
+}
+
+/// Cabeçalho obrigatório de atestação de terceiros na fronteira IPC.
+///
+/// Separa criptograficamente [`AuthorIdentity`] e [`IndependentReplicatorIdentity`]
+/// e exige [`SignedCoiDeclaration`] válida antes de persistir ou emitir qualquer recibo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThirdPartyAttestationHeader {
+    pub author: AuthorIdentity,
+    pub replicator: IndependentReplicatorIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coi_declaration: Option<SignedCoiDeclaration>,
+}
+
+fn decode_ed25519_verifying_key(hex_str: &str, role: &str) -> Result<VerifyingKey, String> {
+    let trimmed = hex_str.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|err| format!("FAIL_CLOSED: chave pública Ed25519 inválida para {role}: {err}"))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        format!("FAIL_CLOSED: chave pública Ed25519 para {role} deve ter exatamente 32 bytes")
+    })?;
+    let vk = VerifyingKey::from_bytes(&arr)
+        .map_err(|err| format!("FAIL_CLOSED: ponto Ed25519 inválido para {role}: {err}"))?;
+    if vk.is_weak() {
+        return Err(format!(
+            "FAIL_CLOSED: chave pública Ed25519 de ordem fraca rejeitada para {role}"
+        ));
+    }
+    Ok(vk)
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+impl AuthorIdentity {
+    /// Constrói uma identidade tipada de autor a partir de sua chave pública Ed25519.
+    #[must_use]
+    pub fn from_verifying_key(author_id: impl Into<String>, key: &VerifyingKey) -> Self {
+        Self {
+            author_id: author_id.into(),
+            author_pubkey_hex: hex::encode(key.to_bytes()),
+        }
+    }
+
+    /// Decodifica e valida a chave pública Ed25519 do autor em modo fail-closed.
+    pub fn verifying_key(&self) -> Result<VerifyingKey, String> {
+        if self.author_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: author_id ausente no ThirdPartyAttestationHeader".into());
+        }
+        decode_ed25519_verifying_key(&self.author_pubkey_hex, "autor")
+    }
+}
+
+impl IndependentReplicatorIdentity {
+    /// Constrói uma identidade tipada de replicador independente a partir de sua chave pública Ed25519.
+    #[must_use]
+    pub fn from_verifying_key(replicator_id: impl Into<String>, key: &VerifyingKey) -> Self {
+        Self {
+            replicator_id: replicator_id.into(),
+            replicator_pubkey_hex: hex::encode(key.to_bytes()),
+        }
+    }
+
+    /// Decodifica e valida a chave pública Ed25519 do replicador independente em modo fail-closed.
+    pub fn verifying_key(&self) -> Result<VerifyingKey, String> {
+        if self.replicator_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: replicator_id ausente no ThirdPartyAttestationHeader".into());
+        }
+        decode_ed25519_verifying_key(&self.replicator_pubkey_hex, "replicador independente")
+    }
+}
+
+impl ThirdPartyAttestationHeader {
+    /// Calcula o resumo canônico com separação de domínio assinado na declaração de ausência de COI.
+    pub fn coi_signing_digest(
+        author: &AuthorIdentity,
+        replicator: &IndependentReplicatorIdentity,
+        operation_id: Digest32,
+        statement: &str,
+        declared_at_epoch: i64,
+    ) -> Result<Digest32, String> {
+        let author_vk = author.verifying_key()?;
+        let replicator_vk = replicator.verifying_key()?;
+        let mut preimage = Vec::new();
+        push_len_prefixed(&mut preimage, author.author_id.trim());
+        preimage.extend_from_slice(&author_vk.to_bytes());
+        push_len_prefixed(&mut preimage, replicator.replicator_id.trim());
+        preimage.extend_from_slice(&replicator_vk.to_bytes());
+        preimage.extend_from_slice(&operation_id.0);
+        push_len_prefixed(&mut preimage, statement.trim());
+        preimage.extend_from_slice(&declared_at_epoch.to_le_bytes());
+        Ok(Digest32::blake3(COI_DECLARATION_DOMAIN, &preimage))
+    }
+
+    /// Constrói e assina um [`ThirdPartyAttestationHeader`] com declaração de ausência de COI
+    /// usando a chave privada Ed25519 do replicador independente.
+    pub fn sign_coi(
+        author: AuthorIdentity,
+        replicator_id: impl Into<String>,
+        replicator_signing_key: &SigningKey,
+        operation_id: Digest32,
+        statement: impl Into<String>,
+        declared_at_epoch: i64,
+    ) -> Result<Self, String> {
+        let replicator = IndependentReplicatorIdentity::from_verifying_key(
+            replicator_id,
+            &replicator_signing_key.verifying_key(),
+        );
+        let statement = statement.into();
+        let digest = Self::coi_signing_digest(
+            &author,
+            &replicator,
+            operation_id,
+            &statement,
+            declared_at_epoch,
+        )?;
+        let signature = replicator_signing_key.sign(&digest.0);
+        Ok(Self {
+            author,
+            replicator,
+            coi_declaration: Some(SignedCoiDeclaration {
+                statement,
+                declared_at_epoch,
+                signature_hex: hex::encode(signature.to_bytes()),
+            }),
+        })
+    }
+
+    /// Valida em modo estritamente fail-closed a separação criptográfica entre autor e replicador
+    /// (`author_pubkey != replicator_pubkey`) e a assinatura Ed25519 da declaração de ausência de COI.
+    pub fn validate_for_operation(&self, operation_id: Digest32) -> Result<(), String> {
+        let author_vk = self.author.verifying_key()?;
+        let replicator_vk = self.replicator.verifying_key()?;
+
+        if author_vk.to_bytes() == replicator_vk.to_bytes() {
+            return Err(
+                "FAIL_CLOSED: conflito de interesse (COI) rejeitado — chave pública do autor coincide com a do replicador independente"
+                    .into(),
+            );
+        }
+
+        let decl = self.coi_declaration.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: declaração assinada de ausência de COI ausente no ThirdPartyAttestationHeader"
+                .to_string()
+        })?;
+
+        if decl.statement.trim().is_empty() {
+            return Err(
+                "FAIL_CLOSED: texto da declaração assinada de ausência de COI está vazio".into(),
+            );
+        }
+
+        if decl.declared_at_epoch <= 0 {
+            return Err(
+                "FAIL_CLOSED: carimbo temporal inválido na declaração assinada de ausência de COI"
+                    .into(),
+            );
+        }
+
+        let sig_bytes = hex::decode(decl.signature_hex.trim()).map_err(|err| {
+            format!("FAIL_CLOSED: assinatura Ed25519 da declaração de COI malformada: {err}")
+        })?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            "FAIL_CLOSED: assinatura Ed25519 da declaração de COI deve ter exatamente 64 bytes"
+                .to_string()
+        })?;
+        let signature = Signature::from_bytes(&sig_arr);
+
+        let digest = Self::coi_signing_digest(
+            &self.author,
+            &self.replicator,
+            operation_id,
+            &decl.statement,
+            decl.declared_at_epoch,
+        )?;
+
+        replicator_vk
+            .verify_strict(&digest.0, &signature)
+            .map_err(|err| {
+                format!(
+                    "FAIL_CLOSED: assinatura Ed25519 da declaração de ausência de COI inválida: {err}"
+                )
+            })
+    }
+}
+
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
@@ -45,6 +270,8 @@ pub enum AttestationIpcCommand {
     GetPublicKey,
     Attest {
         request: Box<AttestationRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
         /// Resumo criptográfico obrigatório (SHA-256/BLAKE3) da versão exata da
         /// regra/objetivo vigente no instante da inferência.
         policy_version_digest: Digest32,
@@ -63,6 +290,8 @@ enum AttestationIpcCommandWire {
     GetPublicKey {},
     Attest {
         request: Box<AttestationRequest>,
+        #[serde(default)]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
         policy_version_digest: Digest32,
     },
 }
@@ -74,9 +303,11 @@ impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
             AttestationIpcCommandWire::GetPublicKey {} => Self::GetPublicKey,
             AttestationIpcCommandWire::Attest {
                 request,
+                third_party_header,
                 policy_version_digest,
             } => Self::Attest {
                 request,
+                third_party_header,
                 policy_version_digest,
             },
         }
@@ -93,6 +324,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    ConflictOfInterestRejected,
     AttestationRejected,
     SerializationError,
 }
@@ -667,6 +899,7 @@ async fn handle_connection(
             },
             Ok(AttestationIpcCommand::Attest {
                 request,
+                third_party_header,
                 policy_version_digest,
             }) => match validate_policy_version_digest(
                 policy_provider.as_ref(),
@@ -677,46 +910,66 @@ async fn handle_connection(
                     AttestationIpcErrorCode::PolicyVersionMismatch,
                     reason,
                 ),
-                Ok(active_digest) => match service.attest(&request) {
-                    Ok(attestation) if attestation.payload.policy_digest != active_digest => {
+                Ok(active_digest) => {
+                    let operation_id = request.intent.operation_id();
+                    let header_validation = match third_party_header.as_ref() {
+                        Some(header) => header.validate_for_operation(operation_id),
+                        None => Err(
+                            "FAIL_CLOSED: cabeçalho ThirdPartyAttestationHeader obrigatório ausente na fronteira IPC"
+                                .into(),
+                        ),
+                    };
+                    if let Err(err) = header_validation {
                         AttestationIpcResponse::fail_closed(
-                            AttestationIpcErrorCode::PolicyVersionMismatch,
-                            format!(
-                                "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
-                                active_digest.to_hex(),
-                                attestation.payload.policy_digest.to_hex()
-                            ),
+                            AttestationIpcErrorCode::ConflictOfInterestRejected,
+                            err,
                         )
-                    }
-                    Ok(attestation) => match persistence
-                        .persist_durable_attestation(&attestation, active_digest)
-                    {
-                        Ok(proof) => AttestationIpcResponse {
-                            ok: true,
-                            verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                            policy_version_digest: Some(active_digest),
-                            attestation: Some(attestation),
-                            persistence_proof: Some(proof),
-                            health: None,
-                            error_code: None,
-                            error: None,
-                        },
-                        Err(err) => {
-                            AttestationIpcResponse::fail_closed(err.error_code(), err.to_string())
+                    } else {
+                        match service.attest(&request) {
+                            Ok(attestation) if attestation.payload.policy_digest != active_digest => {
+                                AttestationIpcResponse::fail_closed(
+                                    AttestationIpcErrorCode::PolicyVersionMismatch,
+                                    format!(
+                                        "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
+                                        active_digest.to_hex(),
+                                        attestation.payload.policy_digest.to_hex()
+                                    ),
+                                )
+                            }
+                            Ok(attestation) => match persistence
+                                .persist_durable_attestation(&attestation, active_digest)
+                            {
+                                Ok(proof) => AttestationIpcResponse {
+                                    ok: true,
+                                    verifying_key_hex: Some(hex::encode(
+                                        service.verifying_key().to_bytes(),
+                                    )),
+                                    policy_version_digest: Some(active_digest),
+                                    attestation: Some(attestation),
+                                    persistence_proof: Some(proof),
+                                    health: None,
+                                    error_code: None,
+                                    error: None,
+                                },
+                                Err(err) => AttestationIpcResponse::fail_closed(
+                                    err.error_code(),
+                                    err.to_string(),
+                                ),
+                            },
+                            Err(
+                                err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
+                                | VerifierError::Ledger(LedgerError::LockPoisoned)),
+                            ) => AttestationIpcResponse::fail_closed(
+                                AttestationIpcErrorCode::LedgerPersistenceIo,
+                                err.to_string(),
+                            ),
+                            Err(err) => AttestationIpcResponse::fail_closed(
+                                AttestationIpcErrorCode::AttestationRejected,
+                                err.to_string(),
+                            ),
                         }
-                    },
-                    Err(
-                        err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
-                        | VerifierError::Ledger(LedgerError::LockPoisoned)),
-                    ) => AttestationIpcResponse::fail_closed(
-                        AttestationIpcErrorCode::LedgerPersistenceIo,
-                        err.to_string(),
-                    ),
-                    Err(err) => AttestationIpcResponse::fail_closed(
-                        AttestationIpcErrorCode::AttestationRejected,
-                        err.to_string(),
-                    ),
-                },
+                    }
+                }
             },
             Err(err) => AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::InvalidCommand,

@@ -9,8 +9,8 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationRequest,
-    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
-    DEFAULT_WINDOW_SECS,
+    AuthorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
+    PersistedFormalState, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -124,6 +124,21 @@ fn build_valid_request(
             revocation_status: OcspRevocationStatus::Good,
         }),
     }
+}
+
+fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttestationHeader {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_015),
+    )
+    .expect("assinar declaração de COI válida")
 }
 
 async fn wait_for_socket(socket_path: &Path) {
@@ -295,10 +310,12 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
     assert!(ok_pubkey.ok);
     assert!(ok_pubkey.verifying_key_hex.is_some());
 
+    let third_party_header = build_valid_third_party_header(&valid_req);
     let ok_attest = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(valid_req),
+            third_party_header: Some(third_party_header),
             policy_version_digest,
         },
     )

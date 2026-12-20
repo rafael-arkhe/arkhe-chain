@@ -23,6 +23,7 @@
     "synthetic",
     "verification_report_sha256",
     "executed_at_utc",
+    "target_sandbox_ood_evidence",
     "signature"
   ],
   "properties": {
@@ -86,6 +87,41 @@
     "executed_at_utc": {
       "type": "string",
       "format": "date-time"
+    },
+    "target_sandbox_ood_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sandbox_backend",
+        "ood_fault_scenarios_passed",
+        "autonomous_recovery_verified",
+        "fallback_disabled",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "sandbox_backend": {
+          "type": "string",
+          "enum": [
+            "landlock-lsm",
+            "firecracker-microvm",
+            "podman-rootless"
+          ]
+        },
+        "ood_fault_scenarios_passed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "autonomous_recovery_verified": {
+          "const": true
+        },
+        "fallback_disabled": {
+          "const": true
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
     },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"
