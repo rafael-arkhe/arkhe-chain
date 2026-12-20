@@ -1304,6 +1304,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-mmr",
+ "arkhe-safety-daemon",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-wormgraph",
