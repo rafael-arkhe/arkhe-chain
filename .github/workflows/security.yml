@@ -52,7 +52,7 @@ jobs:
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit, cargo-deny
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # cargo-audit, cargo-deny
         with:
           tool: cargo-audit,cargo-deny@0.20.2
       - name: Install pinned cargo-sbom (v0.10.0) with SHA-256 verification
