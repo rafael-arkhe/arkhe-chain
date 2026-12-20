@@ -13,9 +13,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use arkhe_cognition_sdk::model_provider::{ModelProviderError, WeightPin};
+use arkhe_cognition_sdk::model_provider::{
+    ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, WeightPin,
+};
+use arkhe_core::Digest32;
 use reqwest::{Client, Url};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 /// Limite máximo de corpo de resposta HTTP (1 MiB) para proteção contra respostas anômalas.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
@@ -425,5 +430,782 @@ impl RemoteProviderConfig {
         let base = self.base_url.trim_end_matches('/');
         let path = suffix.trim_start_matches('/');
         format!("{base}/{path}")
+    }
+}
+
+/// Estrutura JSON esperada na saída textual do modelo para projeção em [`ComparableProposal`].
+#[derive(Debug, Clone, Deserialize)]
+struct StructuredProposalOutput {
+    supports_proposal: bool,
+    action_class: String,
+    #[serde(default)]
+    confidence_bps: Option<u16>,
+    #[serde(default)]
+    proposal_digest_hex: Option<String>,
+}
+
+fn format_user_message(request: &ModelRequest) -> String {
+    match request
+        .payload_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(payload) => format!("{}\n\nPayload JSON:\n{}", request.prompt, payload),
+        None => request.prompt.clone(),
+    }
+}
+
+fn effective_max_tokens(config: &RemoteProviderConfig, request: &ModelRequest) -> u32 {
+    request
+        .max_output_tokens
+        .unwrap_or(config.default_max_output_tokens)
+        .clamp(1, 65_536)
+}
+
+fn strip_optional_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        let after_newline = after_lang
+            .strip_prefix("\r\n")
+            .or_else(|| after_lang.strip_prefix('\n'))
+            .unwrap_or(after_lang);
+        if let Some(inner) = after_newline.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn parse_digest_hex(hex_str: &str) -> Result<Digest32, ModelProviderError> {
+    let trimmed = hex_str.trim();
+    let raw = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ModelProviderError::InvalidOutput(
+            "proposal_digest_hex inválido (esperados 64 dígitos hexadecimais)".into(),
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| {
+            ModelProviderError::InvalidOutput("proposal_digest_hex não UTF-8".into())
+        })?;
+        bytes[idx] = u8::from_str_radix(pair, 16).map_err(|_| {
+            ModelProviderError::InvalidOutput("proposal_digest_hex malformado".into())
+        })?;
+    }
+    Ok(Digest32(bytes))
+}
+
+fn build_proposal(
+    config: &RemoteProviderConfig,
+    request: &ModelRequest,
+    response_model_id: Option<&str>,
+    finish_reason: FinishReason,
+    raw_text: String,
+) -> Result<ModelProposal, ModelProviderError> {
+    let provider = config.kind.provider_name();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(ModelProviderError::InvalidOutput(format!(
+            "{provider}: resposta textual vazia"
+        )));
+    }
+
+    let json_slice = strip_optional_json_fence(trimmed);
+    let parsed: StructuredProposalOutput = serde_json::from_str(json_slice).map_err(|_| {
+        ModelProviderError::InvalidOutput(format!(
+            "{provider}: saída não corresponde ao schema JSON estruturado de proposta"
+        ))
+    })?;
+
+    if parsed.action_class.trim().is_empty() {
+        return Err(ModelProviderError::InvalidOutput(format!(
+            "{provider}: action_class vazio na proposta"
+        )));
+    }
+    if parsed.confidence_bps.is_some_and(|bps| bps > 10_000) {
+        return Err(ModelProviderError::InvalidOutput(format!(
+            "{provider}: confidence_bps fora do intervalo 0..=10000"
+        )));
+    }
+
+    let proposal_digest = match parsed.proposal_digest_hex.as_deref() {
+        Some(hex_str) => parse_digest_hex(hex_str)?,
+        None => request.request_digest,
+    };
+
+    let model_id = response_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&config.model_id)
+        .to_string();
+
+    Ok(ModelProposal {
+        model_family: config.model_family.clone(),
+        model_id,
+        weight_pin: config.weight_pin(),
+        finish_reason,
+        comparable: ComparableProposal {
+            proposal_digest,
+            supports_proposal: parsed.supports_proposal,
+            action_class: parsed.action_class,
+        },
+        confidence_bps: parsed.confidence_bps,
+        unattested_remote_inference: true,
+        output_payload: raw_text,
+        worker_record: None,
+    })
+}
+
+fn map_transport_error(
+    provider: &str,
+    err: HttpTransportError,
+    secret: &SecretKey,
+) -> ModelProviderError {
+    match err {
+        HttpTransportError::Timeout => {
+            ModelProviderError::Unavailable(format!("{provider}: requisição HTTP expirou"))
+        }
+        HttpTransportError::ResponseTooLarge => ModelProviderError::InvalidOutput(format!(
+            "{provider}: corpo da resposta excede {MAX_RESPONSE_BODY_BYTES} bytes"
+        )),
+        HttpTransportError::Transport(msg) => ModelProviderError::Unavailable(format!(
+            "{provider}: falha de transporte HTTP ({})",
+            secret.redact_in(&msg)
+        )),
+    }
+}
+
+fn map_http_status_error(provider: &str, status: u16) -> ModelProviderError {
+    match status {
+        401 | 403 => ModelProviderError::Rejected(format!(
+            "{provider}: autenticação ou permissão rejeitada (HTTP {status})"
+        )),
+        400 | 404 | 422 => ModelProviderError::InvalidRequest(format!(
+            "{provider}: requisição rejeitada pela API (HTTP {status})"
+        )),
+        429 | 500..=599 => ModelProviderError::Unavailable(format!(
+            "{provider}: provedor indisponível ou limite excedido (HTTP {status})"
+        )),
+        _ => {
+            ModelProviderError::Unavailable(format!("{provider}: erro HTTP inesperado ({status})"))
+        }
+    }
+}
+
+fn parse_json_response(
+    provider: &str,
+    response: HttpResponse,
+) -> Result<Value, ModelProviderError> {
+    if !(200..300).contains(&response.status) {
+        return Err(map_http_status_error(provider, response.status));
+    }
+    serde_json::from_slice(&response.body).map_err(|_| {
+        ModelProviderError::InvalidOutput(format!("{provider}: corpo JSON inválido na resposta"))
+    })
+}
+
+/// Mapeia o campo `finish_reason` da API OpenAI-compatible para [`FinishReason`].
+pub fn map_openai_finish_reason(label: Option<&str>) -> FinishReason {
+    match label {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "stop" => FinishReason::Stop,
+            "length" => FinishReason::Length,
+            "content_filter" => FinishReason::Filtered,
+            other => FinishReason::from_provider_label(other),
+        },
+        None => FinishReason::Other,
+    }
+}
+
+/// Mapeia o campo `stop_reason` da Anthropic Messages API para [`FinishReason`].
+pub fn map_anthropic_finish_reason(label: Option<&str>) -> FinishReason {
+    match label {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "end_turn" | "stop_sequence" => FinishReason::Stop,
+            "max_tokens" => FinishReason::Length,
+            "refusal" => FinishReason::Filtered,
+            other => FinishReason::from_provider_label(other),
+        },
+        None => FinishReason::Other,
+    }
+}
+
+/// Mapeia o campo `finishReason` da Google Gemini API para [`FinishReason`].
+pub fn map_gemini_finish_reason(label: Option<&str>) -> FinishReason {
+    match label {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "stop" => FinishReason::Stop,
+            "max_tokens" => FinishReason::Length,
+            "safety" | "recitation" | "blocklist" | "prohibited_content" | "spii"
+            | "image_safety" => FinishReason::Filtered,
+            other => FinishReason::from_provider_label(other),
+        },
+        None => FinishReason::Other,
+    }
+}
+
+/// Base reutilizável OpenAI-compatible (`/chat/completions`) compartilhada por
+/// **OpenAI**, **DeepSeek**, **Qwen / DashScope** e **xAI / Grok**.
+pub struct OpenAiCompatibleAdapter<T: HttpTransport = ReqwestHttpTransport> {
+    config: RemoteProviderConfig,
+    transport: T,
+}
+
+impl OpenAiCompatibleAdapter<ReqwestHttpTransport> {
+    /// Cria um adapter OpenAI-compatible usando [`ReqwestHttpTransport`].
+    pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        Self::with_transport(config, transport)
+    }
+
+    /// Construtor dedicado para **OpenAI** (`model_family = "openai"`).
+    pub fn openai(
+        api_key: SecretKey,
+        model_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+    ) -> Result<Self, ModelProviderError> {
+        Self::new(RemoteProviderConfig::new(
+            RemoteProviderKind::OpenAi,
+            api_key,
+            model_id,
+            snapshot_id,
+        )?)
+    }
+
+    /// Construtor dedicado para **DeepSeek** (`model_family = "deepseek"`).
+    pub fn deepseek(
+        api_key: SecretKey,
+        model_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+    ) -> Result<Self, ModelProviderError> {
+        Self::new(RemoteProviderConfig::new(
+            RemoteProviderKind::DeepSeek,
+            api_key,
+            model_id,
+            snapshot_id,
+        )?)
+    }
+
+    /// Construtor dedicado para **Qwen / DashScope** (`model_family = "qwen"`).
+    pub fn qwen(
+        api_key: SecretKey,
+        model_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+    ) -> Result<Self, ModelProviderError> {
+        Self::new(RemoteProviderConfig::new(
+            RemoteProviderKind::Qwen,
+            api_key,
+            model_id,
+            snapshot_id,
+        )?)
+    }
+
+    /// Construtor dedicado para **xAI / Grok** (`model_family = "xai-grok"`).
+    pub fn xai(
+        api_key: SecretKey,
+        model_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+    ) -> Result<Self, ModelProviderError> {
+        Self::new(RemoteProviderConfig::new(
+            RemoteProviderKind::Xai,
+            api_key,
+            model_id,
+            snapshot_id,
+        )?)
+    }
+}
+
+impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
+    /// Cria um adapter OpenAI-compatible com transporte injetável (para testes determinísticos).
+    pub fn with_transport(
+        config: RemoteProviderConfig,
+        transport: T,
+    ) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        if !config.kind.is_openai_compatible() {
+            return Err(ModelProviderError::InvalidRequest(format!(
+                "provedor {} não utiliza protocolo OpenAI-compatible",
+                config.kind.provider_name()
+            )));
+        }
+        Ok(Self { config, transport })
+    }
+
+    /// Retorna a configuração sanitizada do adapter.
+    pub fn config(&self) -> &RemoteProviderConfig {
+        &self.config
+    }
+}
+
+impl<T: HttpTransport> ModelProvider for OpenAiCompatibleAdapter<T> {
+    fn model_family(&self) -> &str {
+        &self.config.model_family
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        self.config.weight_pin()
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        Box::pin(async move {
+            let provider = self.config.kind.provider_name();
+            let mut messages = Vec::with_capacity(2);
+            if let Some(sys) = request
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                messages.push(json!({ "role": "system", "content": sys }));
+            }
+            messages.push(json!({ "role": "user", "content": format_user_message(request) }));
+
+            let body = json!({
+                "model": self.config.model_id,
+                "messages": messages,
+                "temperature": 0,
+                "max_tokens": effective_max_tokens(&self.config, request),
+                "stream": false
+            });
+
+            let mut headers = Vec::with_capacity(2 + self.config.extra_headers.len());
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.config.api_key.expose()),
+            ));
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            headers.extend(self.config.extra_headers.iter().cloned());
+
+            let http_req = HttpRequest {
+                url: self.config.endpoint_url("chat/completions"),
+                headers,
+                body,
+            };
+
+            let http_resp = self
+                .transport
+                .post_json(http_req)
+                .await
+                .map_err(|err| map_transport_error(provider, err, &self.config.api_key))?;
+            let payload = parse_json_response(provider, http_resp)?;
+
+            let choice = payload
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| {
+                    ModelProviderError::InvalidOutput(format!("{provider}: resposta sem choices"))
+                })?;
+
+            let message = choice.get("message").ok_or_else(|| {
+                ModelProviderError::InvalidOutput(format!("{provider}: choice sem objeto message"))
+            })?;
+
+            if message
+                .get("tool_calls")
+                .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+            {
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{provider}: tool_calls não permitidos em inferência de consenso"
+                )));
+            }
+
+            let content = message
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ModelProviderError::InvalidOutput(format!(
+                        "{provider}: message.content ausente ou não textual"
+                    ))
+                })?
+                .to_string();
+
+            let finish_reason =
+                map_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str));
+            let response_model = payload.get("model").and_then(Value::as_str);
+
+            build_proposal(
+                &self.config,
+                request,
+                response_model,
+                finish_reason,
+                content,
+            )
+        })
+    }
+}
+
+/// Adapter nativo para a **Google Gemini API** (`POST /models/{model}:generateContent`).
+pub struct GoogleGeminiAdapter<T: HttpTransport = ReqwestHttpTransport> {
+    config: RemoteProviderConfig,
+    transport: T,
+}
+
+impl GoogleGeminiAdapter<ReqwestHttpTransport> {
+    /// Cria um adapter Google Gemini usando [`ReqwestHttpTransport`].
+    pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        Self::with_transport(config, transport)
+    }
+}
+
+impl<T: HttpTransport> GoogleGeminiAdapter<T> {
+    /// Cria um adapter Google Gemini com transporte injetável.
+    pub fn with_transport(
+        config: RemoteProviderConfig,
+        transport: T,
+    ) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        if config.kind != RemoteProviderKind::Google {
+            return Err(ModelProviderError::InvalidRequest(
+                "GoogleGeminiAdapter exige RemoteProviderKind::Google".into(),
+            ));
+        }
+        Ok(Self { config, transport })
+    }
+
+    /// Retorna a configuração sanitizada do adapter.
+    pub fn config(&self) -> &RemoteProviderConfig {
+        &self.config
+    }
+}
+
+impl<T: HttpTransport> ModelProvider for GoogleGeminiAdapter<T> {
+    fn model_family(&self) -> &str {
+        &self.config.model_family
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        self.config.weight_pin()
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        Box::pin(async move {
+            let provider = self.config.kind.provider_name();
+            let mut body = json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": format_user_message(request) }]
+                }],
+                "generationConfig": {
+                    "temperature": 0,
+                    "maxOutputTokens": effective_max_tokens(&self.config, request),
+                    "responseMimeType": "application/json"
+                }
+            });
+            if let Some(sys) = request
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body["systemInstruction"] = json!({
+                    "parts": [{ "text": sys }]
+                });
+            }
+
+            let mut headers = Vec::with_capacity(2 + self.config.extra_headers.len());
+            headers.push((
+                "x-goog-api-key".to_string(),
+                self.config.api_key.expose().to_string(),
+            ));
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            headers.extend(self.config.extra_headers.iter().cloned());
+
+            let http_req = HttpRequest {
+                url: self
+                    .config
+                    .endpoint_url(&format!("models/{}:generateContent", self.config.model_id)),
+                headers,
+                body,
+            };
+
+            let http_resp = self
+                .transport
+                .post_json(http_req)
+                .await
+                .map_err(|err| map_transport_error(provider, err, &self.config.api_key))?;
+            let payload = parse_json_response(provider, http_resp)?;
+
+            let candidates = payload.get("candidates").and_then(Value::as_array);
+            let Some(candidate) = candidates.and_then(|arr| arr.first()) else {
+                if payload
+                    .get("promptFeedback")
+                    .and_then(|pf| pf.get("blockReason"))
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    return Err(ModelProviderError::Rejected(format!(
+                        "{provider}: prompt bloqueado por filtro de segurança"
+                    )));
+                }
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{provider}: resposta sem candidates"
+                )));
+            };
+
+            let parts = candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ModelProviderError::InvalidOutput(format!(
+                        "{provider}: candidate sem content.parts"
+                    ))
+                })?;
+
+            let mut combined = String::new();
+            for part in parts {
+                if part.get("functionCall").is_some() {
+                    return Err(ModelProviderError::InvalidOutput(format!(
+                        "{provider}: functionCall não permitido em inferência de consenso"
+                    )));
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                }
+            }
+
+            let finish_reason =
+                map_gemini_finish_reason(candidate.get("finishReason").and_then(Value::as_str));
+            let response_model = payload.get("modelVersion").and_then(Value::as_str);
+
+            build_proposal(
+                &self.config,
+                request,
+                response_model,
+                finish_reason,
+                combined,
+            )
+        })
+    }
+}
+
+/// Adapter nativo para a **Anthropic Messages API** (`POST /messages`).
+pub struct AnthropicAdapter<T: HttpTransport = ReqwestHttpTransport> {
+    config: RemoteProviderConfig,
+    transport: T,
+}
+
+impl AnthropicAdapter<ReqwestHttpTransport> {
+    /// Cria um adapter Anthropic usando [`ReqwestHttpTransport`].
+    pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        Self::with_transport(config, transport)
+    }
+}
+
+impl<T: HttpTransport> AnthropicAdapter<T> {
+    /// Cria um adapter Anthropic com transporte injetável.
+    pub fn with_transport(
+        config: RemoteProviderConfig,
+        transport: T,
+    ) -> Result<Self, ModelProviderError> {
+        config.validate()?;
+        if config.kind != RemoteProviderKind::Anthropic {
+            return Err(ModelProviderError::InvalidRequest(
+                "AnthropicAdapter exige RemoteProviderKind::Anthropic".into(),
+            ));
+        }
+        Ok(Self { config, transport })
+    }
+
+    /// Retorna a configuração sanitizada do adapter.
+    pub fn config(&self) -> &RemoteProviderConfig {
+        &self.config
+    }
+}
+
+impl<T: HttpTransport> ModelProvider for AnthropicAdapter<T> {
+    fn model_family(&self) -> &str {
+        &self.config.model_family
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        self.config.weight_pin()
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        Box::pin(async move {
+            let provider = self.config.kind.provider_name();
+            let mut body = json!({
+                "model": self.config.model_id,
+                "max_tokens": effective_max_tokens(&self.config, request),
+                "temperature": 0,
+                "messages": [{
+                    "role": "user",
+                    "content": format_user_message(request)
+                }]
+            });
+            if let Some(sys) = request
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body["system"] = json!(sys);
+            }
+
+            let has_custom_version = self
+                .config
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"));
+            let mut headers = Vec::with_capacity(3 + self.config.extra_headers.len());
+            headers.push((
+                "x-api-key".to_string(),
+                self.config.api_key.expose().to_string(),
+            ));
+            if !has_custom_version {
+                headers.push((
+                    "anthropic-version".to_string(),
+                    DEFAULT_ANTHROPIC_VERSION.to_string(),
+                ));
+            }
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            headers.extend(self.config.extra_headers.iter().cloned());
+
+            let http_req = HttpRequest {
+                url: self.config.endpoint_url("messages"),
+                headers,
+                body,
+            };
+
+            let http_resp = self
+                .transport
+                .post_json(http_req)
+                .await
+                .map_err(|err| map_transport_error(provider, err, &self.config.api_key))?;
+            let payload = parse_json_response(provider, http_resp)?;
+
+            let blocks = payload
+                .get("content")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ModelProviderError::InvalidOutput(format!(
+                        "{provider}: resposta sem array content"
+                    ))
+                })?;
+
+            let mut combined = String::new();
+            for block in blocks {
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "tool_use" {
+                    return Err(ModelProviderError::InvalidOutput(format!(
+                        "{provider}: tool_use não permitido em inferência de consenso"
+                    )));
+                }
+                if kind == "text" {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        combined.push_str(text);
+                    }
+                }
+            }
+
+            let finish_reason =
+                map_anthropic_finish_reason(payload.get("stop_reason").and_then(Value::as_str));
+            let response_model = payload.get("model").and_then(Value::as_str);
+
+            build_proposal(
+                &self.config,
+                request,
+                response_model,
+                finish_reason,
+                combined,
+            )
+        })
+    }
+}
+
+/// Enum unificado que despacha para o adapter nativo ou OpenAI-compatible conforme [`RemoteProviderKind`].
+pub enum RemoteModelAdapter<T: HttpTransport = ReqwestHttpTransport> {
+    OpenAiCompatible(OpenAiCompatibleAdapter<T>),
+    Google(GoogleGeminiAdapter<T>),
+    Anthropic(AnthropicAdapter<T>),
+}
+
+impl RemoteModelAdapter<ReqwestHttpTransport> {
+    /// Constrói o adapter apropriado a partir de [`RemoteProviderConfig`] usando `reqwest`.
+    pub fn from_config(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
+        match config.kind {
+            RemoteProviderKind::Google => Ok(Self::Google(GoogleGeminiAdapter::new(config)?)),
+            RemoteProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicAdapter::new(config)?)),
+            RemoteProviderKind::OpenAi
+            | RemoteProviderKind::DeepSeek
+            | RemoteProviderKind::Qwen
+            | RemoteProviderKind::Xai => Ok(Self::OpenAiCompatible(OpenAiCompatibleAdapter::new(
+                config,
+            )?)),
+        }
+    }
+}
+
+impl<T: HttpTransport> RemoteModelAdapter<T> {
+    /// Constrói o adapter apropriado com transporte injetável.
+    pub fn from_config_with_transport(
+        config: RemoteProviderConfig,
+        transport: T,
+    ) -> Result<Self, ModelProviderError> {
+        match config.kind {
+            RemoteProviderKind::Google => Ok(Self::Google(GoogleGeminiAdapter::with_transport(
+                config, transport,
+            )?)),
+            RemoteProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicAdapter::with_transport(
+                config, transport,
+            )?)),
+            RemoteProviderKind::OpenAi
+            | RemoteProviderKind::DeepSeek
+            | RemoteProviderKind::Qwen
+            | RemoteProviderKind::Xai => Ok(Self::OpenAiCompatible(
+                OpenAiCompatibleAdapter::with_transport(config, transport)?,
+            )),
+        }
+    }
+}
+
+impl<T: HttpTransport> ModelProvider for RemoteModelAdapter<T> {
+    fn model_family(&self) -> &str {
+        match self {
+            Self::OpenAiCompatible(a) => a.model_family(),
+            Self::Google(a) => a.model_family(),
+            Self::Anthropic(a) => a.model_family(),
+        }
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        match self {
+            Self::OpenAiCompatible(a) => a.weight_pin(),
+            Self::Google(a) => a.weight_pin(),
+            Self::Anthropic(a) => a.weight_pin(),
+        }
+    }
+
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        match self {
+            Self::OpenAiCompatible(a) => a.propose(request),
+            Self::Google(a) => a.propose(request),
+            Self::Anthropic(a) => a.propose(request),
+        }
     }
 }
