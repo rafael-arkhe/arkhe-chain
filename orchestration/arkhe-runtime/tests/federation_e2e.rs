@@ -24,9 +24,9 @@ use arkhe_federation_proto::{
     AnchorReceiptResponse, CognitionService, CognitionServiceServer, CognitiveProposal,
     CommitVerdictRequest, CommitVerdictResponse, EvidenceAnchorService,
     EvidenceAnchorServiceServer, FormalVerdict, FormalVerificationService,
-    FormalVerificationServiceServer, LogicalClock, MtlsMaterials, PrepareVote, ProposeRequest,
-    ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, VectorClockEntry,
-    VerifyProposalRequest, VerifyProposalResponse, WorkIntent, PROTOCOL_VERSION,
+    FormalVerificationServiceServer, LogicalClock, MtlsMaterials, OodHoldState, PrepareVote,
+    ProposeRequest, ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse,
+    VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse, WorkIntent, PROTOCOL_VERSION,
     REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
@@ -1936,6 +1936,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         canonical_digest: vec![],
         signer_public_key: vec![],
         signature: vec![],
+        ood_hold_state: OodHoldState::Quarantined as i32,
     };
     sign_quarantine_order(&mut forged_order, &untrusted_key);
     assert!(q_client.propagate_quarantine(forged_order).await.is_err());
@@ -1956,6 +1957,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         canonical_digest: vec![],
         signer_public_key: vec![],
         signature: vec![],
+        ood_hold_state: OodHoldState::Quarantined as i32,
     };
     sign_quarantine_order(&mut valid_order, &gateway_key);
     let ack = q_client
@@ -2820,6 +2822,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         signer_public_key: Vec::new(),
         signature: Vec::new(),
         acal_attestation: None,
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report, &gateway_key);
 
@@ -2897,6 +2900,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         canonical_digest: vec![],
         signer_public_key: vec![],
         signature: vec![],
+        ood_hold_state: OodHoldState::Quarantined as i32,
     };
     sign_quarantine_order(&mut order_after_restart, &gateway_key);
     coord_a_restarted
@@ -4160,6 +4164,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             calibration_error_e6: 10_000,
             attestation_digest: Vec::new(),
         }),
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report_lesion, &gateway_key);
     let ack_lesion = client_lesion
@@ -4202,6 +4207,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             calibration_error_e6: 5_000,
             attestation_digest: Vec::new(),
         }),
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report_tau, &gateway_key);
     let ack_tau = client_tau
@@ -4240,6 +4246,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             calibration_error_e6: 10_000,
             attestation_digest: Vec::new(),
         }),
+        ood_hold_state: OodHoldState::Nominal as i32,
     };
     sign_coherence_report(&mut report_a, &gateway_key);
     let ack_a = client_div
@@ -4269,6 +4276,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
             calibration_error_e6: 130_000,
             attestation_digest: Vec::new(),
         }),
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report_b, &gateway_key);
     let ack_b = client_div
