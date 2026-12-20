@@ -63,6 +63,7 @@ from arkhe_runtime.independent_assurance import (
     build_assurance_evidence_bundle,
     sign_blind_replication_attestation,
     sign_external_evaluator_attestation,
+    sign_temporal_prereg_proof,
     verify_blind_replication_attestation,
 )
 from arkhe_runtime.operational_governance import (
@@ -476,6 +477,26 @@ def _make_base_f6_fixture():
         expected_result_digest=_hex64("5"),
     )
 
+    ext1_priv, ext1_pub = generate_evaluator_keypair()
+    ext2_priv, ext2_pub = generate_evaluator_keypair()
+    rep1_priv, rep1_pub = generate_evaluator_keypair()
+    rep2_priv, rep2_pub = generate_evaluator_keypair()
+    witness_priv, witness_pub = generate_evaluator_keypair()
+
+    external_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub, rep2_pub, witness_pub]
+    )
+
+    temporal_prereg_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-proof-f6-coi-001",
+        manifest_digest=manifest.artifact_digest(),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-coi",
+        witness_pubkey_hex=witness_pub,
+        witness_private_key_hex=witness_priv,
+    )
+
     bundle = build_assurance_evidence_bundle(
         bundle_id="bundle-f6-coi-001",
         manifest=manifest,
@@ -491,15 +512,7 @@ def _make_base_f6_fixture():
         expires_at=NOW + 3600,
         now=NOW,
         operational_envelope=envelope,
-    )
-
-    ext1_priv, ext1_pub = generate_evaluator_keypair()
-    ext2_priv, ext2_pub = generate_evaluator_keypair()
-    rep1_priv, rep1_pub = generate_evaluator_keypair()
-    rep2_priv, rep2_pub = generate_evaluator_keypair()
-
-    external_registry = EvaluatorKeyRegistry(
-        trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub, rep2_pub]
+        temporal_prereg_proof=temporal_prereg_proof,
     )
 
     ext1 = ExternalEvaluatorIdentity(

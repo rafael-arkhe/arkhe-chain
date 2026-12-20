@@ -18,8 +18,6 @@ use arkhe_zkvm_prover::{
 };
 #[cfg(feature = "local-prover")]
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
 #[cfg(feature = "local-prover")]
 use std::collections::BTreeMap;
 
@@ -134,7 +132,8 @@ fn build_bft_quorum_input() -> BftQuorumInput {
 }
 
 fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInput {
-    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
+    let (pk, sk) =
+        arkhe_pqc_core::generate_ml_dsa_65_keypair().expect("ML-DSA-65 keygen must succeed");
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root-prover-test");
@@ -142,7 +141,13 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
     let proof_digest = hash_blake3(b"afir-receipt-body");
 
     let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
-    let sig = sk.try_sign(&payload, context).unwrap().to_vec();
+    let sig = if context.is_empty() {
+        sk.sign_deterministic_legacy_empty_context(&payload)
+            .unwrap()
+            .to_vec()
+    } else {
+        sk.sign(&payload, context).unwrap().to_vec()
+    };
 
     InferenceClaimInput {
         chain_id,
@@ -152,7 +157,7 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.into_bytes().to_vec(),
+        prover_pubkey: pk.to_bytes().to_vec(),
         signature_or_evidence: sig,
         tdx_collateral: None,
         zkml_input: None,

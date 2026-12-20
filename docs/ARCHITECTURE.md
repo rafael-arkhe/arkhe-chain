@@ -80,7 +80,7 @@ lê essa lista e não os trata como baseline de produto.
 | `probes/arkhe-probes` | mede a barreira, a preempção e a retoma |
 | `models/pins` e `models/client.toml` | cliente sem snapshot, sem chaves, sem evidência e sem efeito |
 | `formal/` | `admit`, `resume` e `decide` por escrever; `proof/detinfer` com `SpecSafety` aceite pelo `tlapm`, ponte modelo↔hardware não aceite |
-| `eval/` | tarefa por congelar; `verifiers/refuse.py` imprime `not scored` |
+| `eval/` | `eval/tasks/` congelado via `tasks_manifest.json` (SHA-256 fail-closed); `verifiers/refuse.py` pontua recusa e calibração epistêmica de forma determinística |
 
 Estado de retoma, evidência e `kernel/arkhe-chain` permanecem distintos.
 Consenso não é durabilidade. As arestas do fluxo estão em `edges`. A única
@@ -90,7 +90,7 @@ aresta que solta efeito é `barrier → world`, com estado `unwired`. O
 verificação autorize, que evidência chame cognição ou consenso, e que retoma
 ou o consenso de produção sejam o gate. O consenso pode referir o gate só em
 dependência de teste. O cliente em `models/pins` não assina. A tarefa em
-`eval/tasks` permanece por congelar. `formal/proof/NONE` passou a registar um
+`eval/tasks` está congelado por `eval/tasks/tasks_manifest.json` (vinculado a `eval/verifiers/FROZEN`). `formal/proof/NONE` passou a registar um
 teorema aceite: `DetInferProof.SpecSafety`, 133 obrigações descarregadas pelo
 `tlapm`, não-limitado. O que o arquivo continua a negar é a ponte
 modelo↔hardware — `HashInjective` é um `ASSUME`, a pureza de `Infer` é uma

@@ -2,6 +2,25 @@ import type { AuditEvent } from './types';
 
 export type AuditActionTone = 'warn' | 'success' | 'info' | 'neutral';
 
+export type AuditOrder = 'asc' | 'desc';
+
+export type AuditDatePreset = '24h' | '7d' | '30d';
+
+export type AuditQueryState = {
+  q: string;
+  actor: string;
+  action: string;
+  from: string;
+  to: string;
+  order: AuditOrder;
+  page: number;
+};
+
+export type AuditDateRange = {
+  from: string;
+  to: string;
+};
+
 export type AuditFilters = {
   search?: string;
   actor?: string;
@@ -33,6 +52,14 @@ export type PaginatedResult<T> = {
 
 export const AUDIT_ACTION_NAMES: Readonly<Record<string, string>>;
 export const AUDIT_PAGE_SIZE_OPTIONS: readonly number[];
+export const DEFAULT_AUDIT_QUERY_STATE: Readonly<AuditQueryState>;
+export const AUDIT_DATE_PRESETS: ReadonlyArray<Readonly<{ id: AuditDatePreset; label: string }>>;
+
+export function parseAuditQueryParams(
+  searchParams?: URLSearchParams | string | { get(name: string): string | null } | null,
+): AuditQueryState;
+export function buildAuditQueryParams(state?: Partial<AuditQueryState> | null): URLSearchParams;
+export function resolveAuditDatePreset(preset: AuditDatePreset, now?: Date | string | number): AuditDateRange;
 
 export function getAuditActionLabel(action: string | null | undefined): string;
 export function getAuditActionTone(action: string | null | undefined): AuditActionTone;

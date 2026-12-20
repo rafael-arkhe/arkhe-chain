@@ -75,8 +75,11 @@ impl From<PersistenceStageError> for EvidentialError {
 #[derive(Debug)]
 pub enum PersistenceCommand {
     AnchorAndAppend {
-        request: AnchorAndAppendRequest,
+        request: Box<AnchorAndAppendRequest>,
         reply: oneshot::Sender<Result<AnchorAndAppendOutcome, PersistenceStageError>>,
+    },
+    ProbeStorageHealth {
+        reply: oneshot::Sender<Result<(), EvidentialError>>,
     },
 }
 
@@ -196,9 +199,16 @@ impl AsyncPersistenceHandle {
                                     anchor.as_ref(),
                                     signer.as_ref(),
                                     &normalized_anchor_pk,
-                                    request,
+                                    *request,
                                 )
                                 .await;
+                                let _ = reply.send(outcome);
+                            }
+                            PersistenceCommand::ProbeStorageHealth { reply } => {
+                                let outcome = match wal.probe_health() {
+                                    Ok(tip) => anchor.probe_health(&tip).await,
+                                    Err(err) => Err(err),
+                                };
                                 let _ = reply.send(outcome);
                             }
                         }
@@ -279,7 +289,7 @@ impl AsyncPersistenceHandle {
     ) -> Result<AnchorAndAppendOutcome, PersistenceStageError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let cmd = PersistenceCommand::AnchorAndAppend {
-            request,
+            request: Box::new(request),
             reply: reply_tx,
         };
 
@@ -299,6 +309,27 @@ impl AsyncPersistenceHandle {
         reply_rx.await.map_err(|_| {
             PersistenceStageError::Unavailable(
                 "actor de persistência encerrou antes de responder via oneshot".into(),
+            )
+        })?
+    }
+
+    /// Executa sonda de saúde não bloqueante no actor dedicado para verificar a acessibilidade
+    /// do SQLite WAL e o estado do ledger de ancoragem.
+    pub async fn probe_storage_health(&self) -> Result<(), EvidentialError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .try_send(PersistenceCommand::ProbeStorageHealth { reply: reply_tx })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => EvidentialError::PersistenceOverloaded {
+                    capacity: self.queue_capacity,
+                },
+                mpsc::error::TrySendError::Closed(_) => EvidentialError::PersistenceUnavailable(
+                    "canal de comandos do actor de persistência encerrado".into(),
+                ),
+            })?;
+        reply_rx.await.map_err(|_| {
+            EvidentialError::PersistenceUnavailable(
+                "actor de persistência encerrou antes de responder sonda de saúde".into(),
             )
         })?
     }
