@@ -13,6 +13,10 @@ pub const CODE_REJECTED_UNAUTHORIZED_AXELAR_SOURCE: &str = "REJECTED_UNAUTHORIZE
 pub const CODE_REJECTED_INVALID_TRUST_DECLARATION: &str = "REJECTED_INVALID_TRUST_DECLARATION";
 /// Código canônico de rejeição para evidência funcional ACAL ou disciplina epistêmica `τ` inválida.
 pub const CODE_REJECTED_UNVERIFIED_EVIDENCE: &str = "REJECTED_UNVERIFIED_EVIDENCE";
+/// Código canônico de rejeição para recibo de avaliação ACAL sem pré-registro válido anterior ao timestamp.
+pub const CODE_REJECTED_MISSING_PREREG_COMMITMENT: &str = "REJECTED_MISSING_PREREG_COMMITMENT";
+/// Código canônico de rejeição para tentativa de sobrescrever pré-registro imutável existente.
+pub const CODE_REJECTED_DUPLICATE_PREREG_COMMITMENT: &str = "REJECTED_DUPLICATE_PREREG_COMMITMENT";
 
 /// Erros determinísticos do contrato `ReceiptAnchor`.
 #[derive(Error, Debug, PartialEq)]
@@ -110,4 +114,16 @@ pub enum ContractError {
     /// Rejeita evidência funcional ACAL ausente/inválida, violação de disciplina `τ` ou alegação fenomenal.
     #[error("REJECTED_UNVERIFIED_EVIDENCE: evidência funcional ACAL ou disciplina τ inválida ({reason})")]
     UnverifiedEvidence { reason: String },
+
+    /// Rejeita recibo de avaliação/benchmark ACAL sem compromisso `CommitPrereg` prévio e anterior ao `timestamp`.
+    #[error("REJECTED_MISSING_PREREG_COMMITMENT: pré-registro '{prereg_id}' ausente ou inválido ({reason})")]
+    MissingPreregCommitment { prereg_id: String, reason: String },
+
+    /// Rejeita sobrescrita de compromisso de pré-registro já persistido (imutabilidade WORM).
+    #[error("REJECTED_DUPLICATE_PREREG_COMMITMENT: prereg_id '{prereg_id}' já foi comprometido")]
+    DuplicatePreregCommitment { prereg_id: String },
+
+    /// Rejeita parâmetros inválidos na criação de compromisso `CommitPrereg`.
+    #[error("REJECTED_INVALID_PREREG_COMMITMENT: pré-registro inválido ({reason})")]
+    InvalidPreregCommitment { reason: String },
 }

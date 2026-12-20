@@ -292,12 +292,16 @@ impl<R: PolicyResolver> Runtime<R> {
         client: &attestation_client::AttestationClient,
         evidence: &E,
         request: arkhe_attestation_daemon::AttestationRequest,
+        third_party_header: arkhe_attestation_daemon::ThirdPartyAttestationHeader,
         now: i64,
     ) -> AuthorizationDecision {
         let intent = request.intent.clone();
         let worker = request.worker.clone();
         let policy = request.policy.clone();
-        let attestation = match client.request_attestation(request).await {
+        let attestation = match client
+            .request_attestation(request, third_party_header)
+            .await
+        {
             Ok(att) => att,
             Err(err) => {
                 return AuthorizationDecision::Reject {
@@ -802,6 +806,8 @@ pub enum GovernedPipelineError {
     MissingWorkerOrTelemetry,
     #[error("cognition bridge unavailable")]
     CognitionBridgeUnavailable,
+    #[error("cognition bridge transport failed (fail-closed): {0}")]
+    CognitionBridgeTransportFailed(String),
     #[error("ACAL IPC telemetry invalid: {0}")]
     AcalSchemaInvalid(#[from] arkhe_cognition_bridge::AcalSchemaError),
     #[error("host telemetry attestation rejected: {0}")]
@@ -830,4 +836,15 @@ pub enum GovernedPipelineError {
     DispatchExternalUncertain(String),
     #[error("dispatch receipt commit failed: {0}")]
     DispatchReceiptCommitFailed(String),
+}
+
+impl From<cognition_bridge::CognitionBridgeTransportError> for GovernedPipelineError {
+    fn from(err: cognition_bridge::CognitionBridgeTransportError) -> Self {
+        match err {
+            cognition_bridge::CognitionBridgeTransportError::ProtocolViolation(schema_err) => {
+                Self::AcalSchemaInvalid(schema_err)
+            }
+            other => Self::CognitionBridgeTransportFailed(other.to_string()),
+        }
+    }
 }

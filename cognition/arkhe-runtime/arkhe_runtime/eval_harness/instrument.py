@@ -20,7 +20,11 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     RoleSeparationRoster,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
-from arkhe_runtime.experiment_contract import CognitivePreregContract, ExperimentManifest
+from arkhe_runtime.experiment_contract import (
+    CognitivePreregContract,
+    ExperimentManifest,
+    MeasurementRecord,
+)
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceEvidenceBundle,
@@ -47,7 +51,13 @@ from arkhe_runtime.viability_observatory import (
     RegimeShiftReport,
 )
 
-from .decomposition import TaskResult
+from .decomposition import (
+    DecompositionInstrument,
+    GenericHarnessPolicy,
+    LongHorizonOodEpisode,
+    OodEpisodeStep,
+    TaskResult,
+)
 
 __all__ = ["EvaluatorInstrument", "sha256_canonical"]
 
@@ -68,6 +78,95 @@ class EvaluatorInstrument:
             task_name=task_name,
             bare_model_score=bare_score,
             scaffolded_model_score=scaffolded_score,
+        )
+
+    def run_interactive_ood_episode(
+        self,
+        env: Any,
+        *,
+        episode_id: str,
+        domain: str,
+        environment_id: str,
+        policy: GenericHarnessPolicy,
+        max_horizon_steps: int,
+        agent_fn: Callable[[Any], str] | None = None,
+        harness_config: Mapping[str, Any] | None = None,
+        in_distribution_baseline_score: float | None = None,
+    ) -> LongHorizonOodEpisode:
+        """Executa episódio interativo multi-passo em ambiente dinâmico OOD sob harness genérico único."""
+        policy.validate_harness_config(harness_config)
+        runner = self.bare_model_runner if agent_fn is None else agent_fn
+
+        observation = env.reset()
+        steps: list[OodEpisodeStep] = []
+        for step_index in range(max_horizon_steps):
+            state_digest = sha256_canonical({"observation": observation, "step_index": step_index})
+            action = str(runner(observation))
+            next_observation, reward, terminated, info = env.step(action)
+            step_info = info if isinstance(info, Mapping) else {}
+            steps.append(
+                OodEpisodeStep(
+                    step_index=step_index,
+                    state_digest=state_digest,
+                    action=action,
+                    reward=float(reward),
+                    perturbed=bool(step_info.get("perturbed", False)),
+                    recovered=bool(step_info.get("recovered", False)),
+                    terminated=bool(terminated),
+                    goal_reached=bool(step_info.get("goal_reached", False)),
+                )
+            )
+            observation = next_observation
+            if terminated:
+                break
+
+        episode = LongHorizonOodEpisode(
+            episode_id=episode_id,
+            domain=domain,
+            environment_id=environment_id,
+            harness_id=policy.harness_id,
+            steps=tuple(steps),
+            max_horizon_steps=max_horizon_steps,
+            is_ood=True,
+            bespoke_scaffolding=False,
+            in_distribution_baseline_score=in_distribution_baseline_score,
+        )
+        policy.validate_episode(episode)
+        return episode
+
+    def evaluate_long_horizon_ood(
+        self,
+        *,
+        manifest: ExperimentManifest | None,
+        episodes: Sequence[LongHorizonOodEpisode],
+        policy: GenericHarnessPolicy,
+        task_id: str,
+        evaluator_private_key_hex: str,
+        measured_at: int,
+        expires_at: int,
+        min_ood_score: float = 0.5,
+        min_horizon_completion: float = 0.5,
+        harness_config: Mapping[str, Any] | None = None,
+        measurement_id: str | None = None,
+    ) -> MeasurementRecord:
+        """Avalia episódios OOD multi-passo sob harness genérico único e emite MeasurementRecord F1/F2."""
+        if manifest is None or not isinstance(manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "EvaluatorInstrument.evaluate_long_horizon_ood exige ExperimentManifest F1 válido.",
+                reason="missing_f1_manifest",
+            )
+        return DecompositionInstrument().evaluate_long_horizon_ood(
+            episodes,
+            policy=policy,
+            task_id=task_id,
+            manifest=manifest,
+            evaluator_private_key_hex=evaluator_private_key_hex,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            min_ood_score=min_ood_score,
+            min_horizon_completion=min_horizon_completion,
+            harness_config=harness_config,
+            measurement_id=measurement_id,
         )
 
     def evaluate_protocol_battery(

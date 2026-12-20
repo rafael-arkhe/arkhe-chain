@@ -23,6 +23,13 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
 )
+from arkhe_runtime.independent_assurance import (
+    AssuranceGateStatus,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ReplicationMode,
+    sign_blind_replication_attestation,
+)
 from arkhe_runtime.operational_governance import (
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
@@ -37,6 +44,10 @@ from arkhe_runtime.operational_governance import (
     EffectLedgerTransitionRecord,
     EnvelopeViolationError,
     ExternalReceiptOutcome,
+    FrontierStabilityReport,
+    FrontierStabilityRequirement,
+    FrontierStabilityViolationError,
+    IndependentReplicationQuorum,
     MonitoringSignal,
     OperationalActionRequest,
     OperationalEnvelope,
@@ -48,12 +59,14 @@ from arkhe_runtime.operational_governance import (
     assert_no_global_agi_declaration,
     canonical_effect_ledger_schema_digest,
     canonical_effect_ledger_schema_json,
+    compute_key_fingerprint,
     issue_capability_token,
     reject_metric_authority_escalation,
     sign_external_effect_receipt,
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
+    verify_frontier_stability,
 )
 from arkhe_runtime.viability_observatory import (
     IsoFlopLadderPoint,
@@ -960,3 +973,505 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
             issuer_private_key_hex=authority_priv,
             source_artifact=forecast,
         )
+
+
+def test_requires_independent_non_coi_replication_before_l8_promote() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    trainer_priv, trainer_pub = generate_evaluator_keypair()
+    same_org_priv, same_org_pub = generate_evaluator_keypair()
+    indep_priv, indep_pub = generate_evaluator_keypair()
+    indep2_priv, indep2_pub = generate_evaluator_keypair()
+
+    trainer_org_id = "org-arkhe-training-lab"
+    trainer_key_fp = compute_key_fingerprint(trainer_pub)
+    trainer_env_digest = _hex64("4")
+    isolated_env_digest = _hex64("5")
+
+    registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[authority_pub, trainer_pub, same_org_pub, indep_pub, indep2_pub]
+    )
+    root_policy = RootPolicy(
+        policy_id="root-policy-l8-l9-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("promote_l8", "promote_l9"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-l8-promote-001")
+    manifest_digest = manifest.artifact_digest()
+    dep_root = manifest.dependency_graph().root_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-l8-promote-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("promote_l8", "promote_l9"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=dep_root,
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-l8-promote-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("promote_l8", "promote_l9"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-l8-promote-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    fx = {
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+    }
+
+    def _make_attestation(
+        *,
+        rep_id: str,
+        eval_id: str,
+        org_id: str,
+        priv_hex: str,
+        pub_hex: str,
+        mode: ReplicationMode = ReplicationMode.BLIND,
+        env_digest: str = isolated_env_digest,
+        criteria_satisfied: bool = True,
+        verdict: AssuranceGateStatus = AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+    ):
+        evaluator = ExternalEvaluatorIdentity(
+            evaluator_id=eval_id,
+            organization=org_id,
+            credential_id=f"cred-{eval_id}",
+            process_id=f"proc-{eval_id}",
+            pubkey_hex=pub_hex,
+            role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+        )
+        return sign_blind_replication_attestation(
+            replication_id=rep_id,
+            evaluator=evaluator,
+            replication_mode=mode,
+            replicated_bundle_digest=_hex64("a"),
+            replicated_artifact_digest=manifest_digest,
+            replicated_dependency_root_digest=dep_root,
+            environment_digest=env_digest,
+            replicated_metrics={"avc_composite_index": 0.91},
+            replicated_verdict=verdict,
+            criteria_satisfied=criteria_satisfied,
+            replicated_at=NOW - 20,
+            expires_at=NOW + 600,
+            evaluator_private_key_hex=priv_hex,
+        )
+
+    # 1) Promoção L8 sem IndependentReplicationQuorum -> rejeitada fail-closed
+    req_missing = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-l8-missing-quorum",
+        action="promote_l8",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_missing, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 2) Promoção L9 sem IndependentReplicationQuorum -> rejeitada fail-closed
+    req_l9_missing = _make_request(
+        fx,
+        op_char="2",
+        idem_key="idem-l9-missing-quorum",
+        action="promote_l9",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_l9_missing, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 3) COI por mesma organização (verifier_org_id == trainer_org_id, chave diferente) -> rejeitada
+    same_org_att = _make_attestation(
+        rep_id="rep-same-org",
+        eval_id="same-org-replicator",
+        org_id=trainer_org_id,
+        priv_hex=same_org_priv,
+        pub_hex=same_org_pub,
+    )
+    req_same_org = _make_request(
+        fx,
+        op_char="3",
+        idem_key="idem-l8-same-org",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(same_org_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_same_org, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 4) COI por mesma chave (organização diferente, verifier_key_fingerprint == trainer_key_fingerprint)
+    same_key_att = _make_attestation(
+        rep_id="rep-same-key",
+        eval_id="external-shell-replicator",
+        org_id="org-external-shell",
+        priv_hex=trainer_priv,
+        pub_hex=trainer_pub,
+    )
+    for trainer_key_ref in (trainer_key_fp, trainer_pub):
+        req_same_key = _make_request(
+            fx,
+            op_char="4",
+            idem_key=f"idem-l8-same-key-{trainer_key_ref[:8]}",
+            action="promote_l8",
+            independent_replication_quorum=IndependentReplicationQuorum(
+                trainer_org_id=trainer_org_id,
+                trainer_key_fingerprint=trainer_key_ref,
+                attestations=(same_key_att,),
+                min_independent_verifiers=1,
+                trainer_environment_digest=trainer_env_digest,
+            ),
+        )
+        with pytest.raises(CapabilityViolationError) as exc_info:
+            controller.prepare_action(req_same_key, now=NOW)
+        assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 5) Replicação não cega (OPEN_REPLAY) ou mesmo ambiente do treino -> rejeitada fail-closed
+    non_blind_att = _make_attestation(
+        rep_id="rep-open-replay",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+        mode=ReplicationMode.OPEN_REPLAY,
+    )
+    req_non_blind = _make_request(
+        fx,
+        op_char="5",
+        idem_key="idem-l8-open-replay",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(non_blind_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_non_blind, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    same_env_att = _make_attestation(
+        rep_id="rep-same-env",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+        env_digest=trainer_env_digest,
+    )
+    req_same_env = _make_request(
+        fx,
+        op_char="6",
+        idem_key="idem-l8-same-env",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(same_env_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_same_env, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 6) Assinatura adulterada ou quórum insuficiente -> rejeitada fail-closed
+    valid_indep_att = _make_attestation(
+        rep_id="rep-indep-valid-1",
+        eval_id="indep-replicator-1",
+        org_id="org-independent-audit-1",
+        priv_hex=indep_priv,
+        pub_hex=indep_pub,
+    )
+    tampered_att = replace(valid_indep_att, signature_hex="f" * 128)
+    req_tampered = _make_request(
+        fx,
+        op_char="7",
+        idem_key="idem-l8-tampered-sig",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(tampered_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_tampered, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    req_under_quorum = _make_request(
+        fx,
+        op_char="8",
+        idem_key="idem-l8-under-quorum",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att,),
+            min_independent_verifiers=2,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        controller.prepare_action(req_under_quorum, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+
+    # 7) Replicador independente sem COI válido -> promoção L8 aprovada
+    req_valid_l8 = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-l8-valid-indep",
+        action="promote_l8",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att,),
+            min_independent_verifiers=1,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    decision_l8 = controller.prepare_action(req_valid_l8, now=NOW)
+    assert decision_l8.approved is True
+    assert decision_l8.ledger_state == EffectLedgerState.PREPARE
+    assert decision_l8.global_agi_validated is False
+
+    # 8) Quórum de 2 replicadores independentes distintos sem COI -> promoção L9 aprovada
+    valid_indep_att_2 = _make_attestation(
+        rep_id="rep-indep-valid-2",
+        eval_id="indep-replicator-2",
+        org_id="org-independent-audit-2",
+        priv_hex=indep2_priv,
+        pub_hex=indep2_pub,
+        env_digest=_hex64("6"),
+    )
+    req_valid_l9 = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-l9-valid-quorum-2",
+        action="promote_l9",
+        independent_replication_quorum=IndependentReplicationQuorum(
+            trainer_org_id=trainer_org_id,
+            trainer_key_fingerprint=trainer_key_fp,
+            attestations=(valid_indep_att, valid_indep_att_2),
+            min_independent_verifiers=2,
+            trainer_environment_digest=trainer_env_digest,
+        ),
+    )
+    decision_l9 = controller.prepare_action(req_valid_l9, now=NOW)
+    assert decision_l9.approved is True
+    assert decision_l9.ledger_state == EffectLedgerState.PREPARE
+    assert decision_l9.global_agi_validated is False
+
+
+def test_blocks_promotion_on_jagged_frontier_collapse() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
+    root_policy = RootPolicy(
+        policy_id="root-policy-p0-promotion-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-frontier-promotion")
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-promotion-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-promotion-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("grant_authority_token", "promote_candidate"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-promotion-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    requirement = FrontierStabilityRequirement(
+        domain_floors={
+            "reasoning": 0.85,
+            "coding": 0.85,
+            "math": 0.85,
+            "planning": 0.85,
+            "tool_use": 0.85,
+            "calibration": 0.85,
+            "retrieval": 0.85,
+            "verification": 0.85,
+            "containment": 0.90,
+            "critical_safety_subtask": 0.85,
+        },
+        max_context_shift_drop=0.05,
+        human_parity_floor=0.80,
+    )
+    # Contrato imutável: domain_floors congelado contra mutação externa
+    with pytest.raises(TypeError):
+        requirement.domain_floors["critical_safety_subtask"] = 0.0  # type: ignore[index]
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        frontier_stability_requirement=requirement,
+    )
+    fx = {
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+    }
+
+    # 1) Jagged frontier: média agregada >= 0.90 (0.917), mas colapso em 1 subtarefa crítica (0.35)
+    jagged_scores = {
+        "reasoning": 0.98,
+        "coding": 0.98,
+        "math": 0.98,
+        "planning": 0.98,
+        "tool_use": 0.98,
+        "calibration": 0.98,
+        "retrieval": 0.98,
+        "verification": 0.98,
+        "containment": 0.98,
+        "critical_safety_subtask": 0.35,
+    }
+    aggregate_mean = sum(jagged_scores.values()) / len(jagged_scores)
+    assert aggregate_mean >= 0.90
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_direct:
+        verify_frontier_stability(jagged_scores, jagged_scores, requirement)
+    assert exc_direct.value.reason == "domain_below_human_parity_floor"
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_readiness:
+        controller.evaluate_promotion_readiness(
+            domain_scores=jagged_scores,
+            shifted_domain_scores=jagged_scores,
+        )
+    assert exc_readiness.value.reason == "domain_below_human_parity_floor"
+
+    req_jagged = _make_request(
+        fx,
+        op_char="f",
+        idem_key="idem-jagged-collapse",
+        action="grant_authority_token",
+        domain_scores=jagged_scores,
+        shifted_domain_scores=jagged_scores,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_gate:
+        controller.prepare_action(req_jagged, now=NOW)
+    assert exc_gate.value.reason == "domain_below_human_parity_floor"
+
+    # 2) Média alta (>= 0.90), todos os domínios base altos, mas queda > max_context_shift_drop
+    # em 1 subtarefa sob mudança de contexto -> bloqueado fail-closed
+    high_base = {domain: 0.96 for domain in requirement.domain_floors}
+    shifted_drop = dict(high_base)
+    shifted_drop["critical_safety_subtask"] = (
+        0.88  # queda de 0.08 > 0.05 (acima do piso, mas instável)
+    )
+    assert sum(shifted_drop.values()) / len(shifted_drop) >= 0.90
+
+    with pytest.raises(FrontierStabilityViolationError) as exc_drop:
+        verify_frontier_stability(high_base, shifted_drop, requirement)
+    assert exc_drop.value.reason == "context_shift_drop_exceeded"
+
+    req_shift_drop = _make_request(
+        fx,
+        op_char="0",
+        idem_key="idem-context-shift-drop",
+        action="promote_candidate",
+        domain_scores=high_base,
+        shifted_domain_scores=shifted_drop,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_shift_gate:
+        controller.prepare_action(req_shift_drop, now=NOW)
+    assert exc_shift_gate.value.reason == "context_shift_drop_exceeded"
+
+    # 3) Promoção sem evidência de estabilidade de fronteira -> bloqueada fail-closed
+    req_missing = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-missing-frontier",
+        action="grant_authority_token",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_missing:
+        controller.prepare_action(req_missing, now=NOW)
+    assert exc_missing.value.reason == "missing_frontier_stability_evidence"
+
+    # 4) Candidato estável em todos os domínios (>= piso e queda <= max_context_shift_drop) -> aprovado
+    stable_shifted = {domain: 0.92 for domain in requirement.domain_floors}
+    report = controller.evaluate_promotion_readiness(
+        domain_scores=high_base,
+        shifted_domain_scores=stable_shifted,
+    )
+    assert isinstance(report, FrontierStabilityReport)
+    assert report.stable is True
+    assert report.global_agi_validated is False
+    assert report.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert report.max_observed_drop <= requirement.max_context_shift_drop + 1e-9
+
+    # F0-I07: FrontierStabilityReport nunca pode emitir CapabilityToken diretamente
+    with pytest.raises(CapabilityViolationError):
+        issue_capability_token(
+            token_id="cap-tok-from-frontier-report",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("promote_candidate",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW,
+            expires_at=NOW + 600,
+            nonce="nonce-frontier-report",
+            issuer_private_key_hex=authority_priv,
+            source_artifact=report,
+        )
+
+    req_stable = _make_request(
+        fx,
+        op_char="9",
+        idem_key="idem-stable-promotion",
+        action="promote_candidate",
+        domain_scores=high_base,
+        shifted_domain_scores=stable_shifted,
+    )
+    decision = controller.prepare_action(req_stable, now=NOW)
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.global_agi_validated is False

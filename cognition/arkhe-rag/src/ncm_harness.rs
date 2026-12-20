@@ -2,12 +2,13 @@
 //!
 //! Cycle: generate → verify level digest → verify citations → anchor.
 //!
-//! The generator is a trait (`NcmGenerator`); tests use a static-checkpoint
-//! mock, production wraps the real NCM checkpoint. The verifier is the
-//! `CitationVerifier` already in `arkhe-rag` (AKG-CITE-0001). The anchor is
-//! a trait (`ProofAnchor`); production wraps the WormGraph. No `llguidance`,
-//! no `xgrammar`, no NCM checkpoint download — this is the execution layer
-//! before the structure layer exists.
+//! The generator uses the unified [`ModelProvider`] trait from
+//! `arkhe-cognition-sdk`; tests use a static-checkpoint mock, production wraps
+//! the real NCM checkpoint. The verifier is the `CitationVerifier` already in
+//! `arkhe-rag` (AKG-CITE-0001). The anchor is a trait (`ProofAnchor`);
+//! production wraps the WormGraph. No `llguidance`, no `xgrammar`, no NCM
+//! checkpoint download — this is the execution layer before the structure layer
+//! exists.
 //!
 //! Every digest is BLAKE3 with domain separation (`Digest32`), as everywhere
 //! else in the workspace. The `policy_digest` is decoupled: it arrives as a
@@ -19,8 +20,10 @@
 //! its declared one is refused before any citation check, and nothing is
 //! anchored unless every level passed.
 
+use std::task::{Context, Poll, Waker};
+
 use crate::citation::{CitationError, CitationVerifier, Claim, Evidence};
-use arkhe_cognition_sdk::Digest32;
+use arkhe_cognition_sdk::{Digest32, FinishReason, ModelFuture, ModelProvider, ModelRequest};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NcmError {
@@ -36,21 +39,30 @@ pub struct ClaimData {
     pub evidence_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NcmLevel {
     pub level: u8,
     pub claims: Vec<ClaimData>,
     pub content_digest: Digest32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NcmOutput {
     pub levels: Vec<NcmLevel>,
 }
 
-pub trait NcmGenerator: Send + Sync {
-    fn generate(&self, prompt: &str) -> Result<NcmOutput, NcmError>;
-    fn model_digest(&self) -> Digest32;
+fn poll_ready_sync<T>(
+    mut fut: ModelFuture<'_, Result<T, arkhe_cognition_sdk::ModelProviderError>>,
+) -> Result<T, NcmError> {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(val)) => Ok(val),
+        Poll::Ready(Err(err)) => Err(NcmError::GeneratorFailed(err.to_string())),
+        Poll::Pending => Err(NcmError::GeneratorFailed(
+            "async model provider yielded Pending in synchronous NcmHarness".into(),
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +93,7 @@ pub struct NcmHarness<G, V, A> {
 
 impl<G, V, A> NcmHarness<G, V, A>
 where
-    G: NcmGenerator,
+    G: ModelProvider,
     V: CitationVerifier,
     A: ProofAnchor,
 {
@@ -99,8 +111,33 @@ where
         prompt: &str,
         evidence: &[Evidence<'_>],
     ) -> Result<VerifiedNcmOutput, NcmError> {
-        // 1. Generate.
-        let output = self.generator.generate(prompt)?;
+        // 1. Generate via unified ModelProvider (fail-closed on truncation or remote snapshot).
+        let request = ModelRequest {
+            request_digest: Digest32::blake3(b"AKG:NCM:PROMPT:v1\0", prompt.as_bytes()),
+            prompt: prompt.to_string(),
+            system_prompt: None,
+            payload_json: None,
+            max_output_tokens: None,
+        };
+        let proposal = poll_ready_sync(self.generator.propose(&request))?;
+        if proposal.finish_reason != FinishReason::Stop {
+            return Err(NcmError::GeneratorFailed(format!(
+                "incomplete generation finish_reason={:?}",
+                proposal.finish_reason
+            )));
+        }
+        let model_digest = proposal
+            .weight_pin
+            .local_digest()
+            .or_else(|| self.generator.weight_pin().local_digest())
+            .ok_or_else(|| {
+                NcmError::GeneratorFailed(
+                    "unattested remote snapshot rejected: local model digest required".into(),
+                )
+            })?;
+        let output: NcmOutput = serde_json::from_str(&proposal.output_payload).map_err(|e| {
+            NcmError::GeneratorFailed(format!("invalid NCM output payload JSON: {e}"))
+        })?;
 
         // 2. Per level: digest first, then citation verification.
         let mut verified = Vec::with_capacity(output.levels.len());
@@ -132,7 +169,7 @@ where
 
         Ok(VerifiedNcmOutput {
             levels: verified,
-            model_digest: self.generator.model_digest(),
+            model_digest,
             policy_digest: self.policy_digest,
             record_hash,
             anchor_proof,

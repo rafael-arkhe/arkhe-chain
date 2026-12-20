@@ -16,11 +16,15 @@ use serde::{Deserialize, Serialize};
 pub mod budget_pco;
 pub mod eval_learning;
 pub mod planner;
+pub mod resource_envelope;
 pub mod verified_plan;
 
 pub use planner::{
     CounterfactualCheckReport, CounterfactualIntervention, Planner, PlanningError, PlanningTask,
     TopologicalDagPlanner,
+};
+pub use resource_envelope::{
+    ResourceEnvelopeError, WorkerResourceEnvelope, RESOURCE_ENVELOPE_EXCEEDED_CODE,
 };
 pub use verified_plan::WorkloadProvenanceManifest;
 

@@ -686,7 +686,35 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             "[reserved_solidity_contracts.ActionGate]\n"
             'owner_repo = "rafael-arkhe/arkhe-chain"\n'
             'canonical_subtree = "contracts/agievm"\n'
-            'canonical_path = "contracts/agievm/src/ActionGate.sol"\n',
+            'canonical_path = "contracts/agievm/src/ActionGate.sol"\n\n'
+            "[tcb_graph]\n"
+            "schema_version = 1\n\n"
+            "[tcb_graph.workspaces.arkhe-chain-root]\n"
+            'repo = "rafael-arkhe/arkhe-chain"\n'
+            'manifest_path = "Cargo.toml"\n'
+            'role = "canonical-workspace"\n'
+            'license_boundary = "Apache-2.0 OR MIT"\n'
+            "isolated = false\n"
+            'ci_workflows = [".github/workflows/ci.yml"]\n\n'
+            "[tcb_graph.workspaces.arkhe-root]\n"
+            'repo = "rafael-arkhe/arkhe"\n'
+            'manifest_path = "Cargo.toml"\n'
+            'role = "canonical-workspace"\n'
+            'license_boundary = "MIT OR Apache-2.0"\n'
+            "isolated = false\n"
+            'ci_workflows = [".github/workflows/ci.yml"]\n\n'
+            "[tcb_graph.verifiers.arkhe-core-verifier]\n"
+            'repo = "rafael-arkhe/arkhe-chain"\n'
+            'workspace = "arkhe-chain-root"\n'
+            'crate = "arkhe-core"\n'
+            'canonical_path = "kernel/arkhe-core"\n'
+            'trust_tier = "core-tcb"\n\n'
+            "[tcb_graph.verifiers.arkhe-mmr-verifier]\n"
+            'repo = "rafael-arkhe/arkhe"\n'
+            'workspace = "arkhe-root"\n'
+            'crate = "arkhe-mmr"\n'
+            'canonical_path = "safe-core-monorepo/crates/arkhe-mmr"\n'
+            'trust_tier = "core-tcb"\n',
             encoding="utf-8",
         )
         return registry_path
@@ -817,12 +845,12 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertNotIn("arkhe-network", deprecated)
         self.assertNotIn("arkhe-storage", deprecated)
         self.assertNotIn("arkhe-evidence-client", deprecated)
+        self.assertNotIn("arkhe-evidence-service", deprecated)
         self.assertIn("arkhe-observability", registry.get("reserved_crates", {}))
 
-        # Todos os 2 crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
+        # Todos os crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
         wave2_crates = [
             "arkhe-l10n",
-            "arkhe-evidence-service",
             "arkhe-tee",
         ]
         for crate_name in wave2_crates:
@@ -843,6 +871,179 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("sunset_date", str(ctx.exception))
+
+    def test_tcb_graph_validates_all_workspaces_and_provers_across_ecosystem(self) -> None:
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        # 1. Zero exceções mortas de workspace de rafael-arkhe/arkhe e entrada morta removida.
+        arkhe_exceptions = registry["workspaces"]["rafael-arkhe/arkhe"].get("exceptions", [])
+        self.assertEqual(arkhe_exceptions, [], msg=arkhe_exceptions)
+        self.assertNotIn("arkhe-evidence-service", registry.get("deprecated_duplicates", {}))
+
+        # 2. prover/Cargo.toml registrado como workspace isolado LGPL-3.0-only coberto por CI e nó TCB.
+        chain_exceptions = {
+            exc["path"]: exc
+            for exc in registry["workspaces"]["rafael-arkhe/arkhe-chain"]["exceptions"]
+        }
+        self.assertIn("prover", chain_exceptions)
+        self.assertEqual(chain_exceptions["prover"].get("license_boundary"), "LGPL-3.0-only")
+
+        tcb = registry["tcb_graph"]
+        prover_ws = tcb["workspaces"]["arkhe-chain-prover"]
+        self.assertEqual(prover_ws["manifest_path"], "prover/Cargo.toml")
+        self.assertTrue(prover_ws["isolated"])
+        self.assertEqual(prover_ws["license_boundary"], "LGPL-3.0-only")
+        self.assertTrue(prover_ws["ci_workflows"])
+
+        expected_repos = {
+            "rafael-arkhe/arkhe-chain",
+            "rafael-arkhe/arkhe",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/quadratic-agi",
+        }
+        self.assertEqual(
+            {entry["repo"] for entry in tcb["workspaces"].values()},
+            expected_repos,
+        )
+        self.assertEqual(
+            {entry["repo"] for entry in tcb["verifiers"].values()},
+            expected_repos,
+        )
+        self.assertIn("arkhe-spdx-prover", tcb["provers"])
+        self.assertIn("arkhe-zkvm-prover", tcb["provers"])
+
+        # 3. Validação real do grafo TCB em rafael-arkhe/arkhe-chain passa sem erros.
+        real_chain_errors = check_architecture_registry.validate_tcb_graph(
+            ROOT, "rafael-arkhe/arkhe-chain", registry
+        )
+        self.assertEqual(real_chain_errors, [], msg=real_chain_errors)
+
+        # 4. Cenários fail-closed (falham se a validação do grafo TCB for removida).
+        with tempfile.TemporaryDirectory() as tmp:
+            eco_dir = Path(tmp)
+            registry_path = self._write_synthetic_ecosystem(eco_dir)
+            chain_dir = eco_dir / "arkhe-chain"
+
+            # 4a. Workspace Cargo extra não registrado no grafo TCB deve falhar fechado.
+            extra_ws = chain_dir / "rogue-prover"
+            extra_ws.mkdir(parents=True)
+            (extra_ws / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = []\n',
+                encoding="utf-8",
+            )
+            synth_reg = check_architecture_registry.load_registry(registry_path)
+            rogue_errors = check_architecture_registry.validate_tcb_graph(
+                chain_dir, "rafael-arkhe/arkhe-chain", synth_reg
+            )
+            self.assertTrue(
+                any(
+                    "rogue-prover/Cargo.toml" in err and "grafo TCB" in err for err in rogue_errors
+                ),
+                msg=rogue_errors,
+            )
+
+            # 4b. Prover isolado vazando para o workspace raiz deve falhar fechado.
+            (extra_ws / "Cargo.toml").unlink()
+            (chain_dir / "prover").mkdir(parents=True)
+            (chain_dir / "prover/Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["../crates/demo-prover"]\n',
+                encoding="utf-8",
+            )
+            (chain_dir / "crates/demo-prover").mkdir(parents=True)
+            (chain_dir / "crates/demo-prover/Cargo.toml").write_text(
+                '[package]\nname = "demo-prover"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (chain_dir / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core", "crates/demo-prover"]\n',
+                encoding="utf-8",
+            )
+            (chain_dir / ".github/workflows/ci.yml").write_text(
+                "name: CI\nrun: cargo test --manifest-path prover/Cargo.toml -p demo-prover\n",
+                encoding="utf-8",
+            )
+            reg_with_prover_text = (
+                registry_path.read_text(encoding="utf-8").replace(
+                    '[workspaces."rafael-arkhe/arkhe-chain"]\n'
+                    'root = "."\n'
+                    'ci_workflows = [".github/workflows/ci.yml"]\n'
+                    "exceptions = []\n",
+                    '[workspaces."rafael-arkhe/arkhe-chain"]\n'
+                    'root = "."\n'
+                    'ci_workflows = [".github/workflows/ci.yml"]\n\n'
+                    '[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]\n'
+                    'path = "prover"\n'
+                    'reason = "Prover LGPL-3.0-only isolado"\n'
+                    'ci_workflow = ".github/workflows/ci.yml"\n',
+                    1,
+                )
+                + "\n[tcb_graph.workspaces.arkhe-chain-prover]\n"
+                + 'repo = "rafael-arkhe/arkhe-chain"\n'
+                + 'manifest_path = "prover/Cargo.toml"\n'
+                + 'role = "isolated-prover-workspace"\n'
+                + 'license_boundary = "LGPL-3.0-only"\n'
+                + "isolated = true\n"
+                + 'ci_workflows = [".github/workflows/ci.yml"]\n'
+                + "\n[tcb_graph.provers.demo-prover]\n"
+                + 'repo = "rafael-arkhe/arkhe-chain"\n'
+                + 'workspace = "arkhe-chain-prover"\n'
+                + 'crate = "demo-prover"\n'
+                + 'canonical_path = "crates/demo-prover"\n'
+                + 'license_boundary = "LGPL-3.0-only"\n'
+                + 'ci_workflow = ".github/workflows/ci.yml"\n'
+                + 'verifiers = ["arkhe-core-verifier"]\n'
+            )
+            prover_reg_path = eco_dir / "prover-registry.toml"
+            prover_reg_path.write_text(reg_with_prover_text, encoding="utf-8")
+            prover_reg = check_architecture_registry.load_registry(prover_reg_path)
+            leak_errors = check_architecture_registry.validate_tcb_graph(
+                chain_dir, "rafael-arkhe/arkhe-chain", prover_reg
+            )
+            self.assertTrue(
+                any("não pode pertencer ao workspace raiz" in err for err in leak_errors),
+                msg=leak_errors,
+            )
+
+            # Ao isolar corretamente o prover em [workspace].exclude, o grafo TCB passa.
+            (chain_dir / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core"]\n'
+                'exclude = ["crates/demo-prover"]\n',
+                encoding="utf-8",
+            )
+            clean_errors = check_architecture_registry.validate_tcb_graph(
+                chain_dir, "rafael-arkhe/arkhe-chain", prover_reg
+            )
+            self.assertEqual(clean_errors, [], msg=clean_errors)
+
+            # 4c. Ausência de [tcb_graph] no registro deve falhar fechado em validate_ecosystem.
+            no_tcb_path = eco_dir / "no-tcb-registry.toml"
+            no_tcb_text = registry_path.read_text(encoding="utf-8").split("[tcb_graph]")[0]
+            no_tcb_path.write_text(no_tcb_text, encoding="utf-8")
+            eco_no_tcb_errors = check_architecture_registry.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-chain": chain_dir,
+                    "rafael-arkhe/arkhe": eco_dir / "arkhe",
+                },
+                no_tcb_path,
+            )
+            self.assertTrue(
+                any("Seção [tcb_graph] ausente" in err for err in eco_no_tcb_errors),
+                msg=eco_no_tcb_errors,
+            )
+
+            # 4d. Aresta para verificador inexistente deve falhar fechado em load_registry.
+            bad_edge_path = eco_dir / "bad-edge-registry.toml"
+            bad_edge_path.write_text(
+                reg_with_prover_text.replace(
+                    'verifiers = ["arkhe-core-verifier"]',
+                    'verifiers = ["verificador-inexistente"]',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as edge_ctx:
+                check_architecture_registry.load_registry(bad_edge_path)
+            self.assertIn("verificador desconhecido", str(edge_ctx.exception))
 
     def test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier(self) -> None:
         """Garante falha fechada em CI para crates *-mcp não registrados ou *-verify duplicados."""
@@ -965,12 +1166,170 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("canonical_mcp_servers", str(ctx.exception))
 
+    def test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha(self) -> None:
+        """Garante que os workflows satélites pinam reusable-architecture-guard.yml >= min_guard_workflow_rev."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        min_rev = registry.get("registry", {}).get("min_guard_workflow_rev", "")
+        self.assertRegex(min_rev, r"^[0-9a-f]{40}$")
+
+        # 1. min_guard_workflow_rev deve ser alcançável a partir do HEAD de arkhe-chain.
+        ancestry_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", min_rev, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            ancestry_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} não é ancestral do HEAD de arkhe-chain",
+        )
+
+        # 2. Se os clones irmãos dos 4 satélites estiverem presentes no workspace, validar todos eles.
+        satellites = ("arkhe", "arkhe-os", "arkhe-solana", "quadratic-agi")
+        for sat_name in satellites:
+            sat_root = ROOT.parent / sat_name
+            if not sat_root.is_dir():
+                continue
+            sat_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_root,
+                f"rafael-arkhe/{sat_name}",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertEqual(
+                sat_errors,
+                [],
+                msg=f"Satélite rafael-arkhe/{sat_name} falhou na validação do workflow guardião: {sat_errors}",
+            )
+
+        # 3. Fixture válido com reusable-architecture-guard.yml@<min_rev> e registry_ref explícito passa.
+        with tempfile.TemporaryDirectory() as tmp:
+            sat_dir = Path(tmp)
+            wf_dir = sat_dir / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            wf_file = wf_dir / "architecture-registry-guard.yml"
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-solana\n"
+                f"      registry_ref: {min_rev}\n",
+                encoding="utf-8",
+            )
+            ok_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertEqual(ok_errors, [], msg=ok_errors)
+
+            # 4. Reverter o SHA para b1d7d51d... (abaixo do mínimo canônico) deve falhar fechado.
+            stale_sha = "b1d7d51de9bcbfb78c8c147ba1cbb10534ece65b"
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-solana\n"
+                f"      registry_ref: {stale_sha}\n",
+                encoding="utf-8",
+            )
+            stale_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("abaixo do mínimo canônico" in err for err in stale_errors),
+                msg=stale_errors,
+            )
+
+            # 5. Caminho divergente architecture-registry-guard.yml deve falhar fechado.
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/architecture-registry-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe\n"
+                f"      registry_ref: {min_rev}\n",
+                encoding="utf-8",
+            )
+            div_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("caminho divergente" in err for err in div_errors),
+                msg=div_errors,
+            )
+
+            # 6. Ausência de registry_ref explícito deve falhar fechado.
+            wf_file.write_text(
+                "name: Guarda do Registro Arquitetural Canônico\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  canonical-registry-guard:\n"
+                f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                "    with:\n"
+                "      repo: rafael-arkhe/arkhe-os\n",
+                encoding="utf-8",
+            )
+            missing_ref_errors = check_architecture_registry.validate_satellite_guard_workflow(
+                sat_dir,
+                "rafael-arkhe/arkhe-os",
+                registry,
+                canonical_repo_root=ROOT,
+                require_exists=True,
+            )
+            self.assertTrue(
+                any("inputs.registry_ref explícito" in err for err in missing_ref_errors),
+                msg=missing_ref_errors,
+            )
+
+        # 7. Schema deve rejeitar min_guard_workflow_rev inválido em modo fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "bad-guard-rev.toml"
+            bad_reg.write_text(
+                REGISTRY_PATH.read_text(encoding="utf-8").replace(
+                    f'min_guard_workflow_rev = "{min_rev}"',
+                    'min_guard_workflow_rev = "main"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                check_architecture_registry.load_registry(bad_reg)
+            self.assertIn("min_guard_workflow_rev", str(ctx.exception))
+
 
 def test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
     CheckArchitectureRegistryTests(
         "test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier"
     ).test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier()
+
+
+def test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha"
+    ).test_satellite_architecture_guard_workflows_pin_canonical_reusable_sha()
 
 
 if __name__ == "__main__":
