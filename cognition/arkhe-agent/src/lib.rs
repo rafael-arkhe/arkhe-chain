@@ -18,7 +18,10 @@ pub mod eval_learning;
 pub mod planner;
 pub mod verified_plan;
 
-pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+pub use planner::{
+    CounterfactualCheckReport, CounterfactualIntervention, Planner, PlanningError, PlanningTask,
+    TopologicalDagPlanner,
+};
 
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
@@ -54,25 +57,47 @@ pub struct ComputeBudgetLimits {
     pub max_peak_rss_kib: Option<u64>,
 }
 
+fn default_seed_compute_accounting_schema_version() -> String {
+    SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION.to_owned()
+}
+
+const fn default_compute_budget_status() -> ComputeBudgetStatus {
+    ComputeBudgetStatus::WithinBudget
+}
+
 /// Contabilização versionada de custo computacional por seed executada.
 ///
 /// Mantém-se estritamente isolada dos digests criptográficos funcionais
 /// (`output_digest`, `worker_record_digest`, `suite_digest`) para preservar
 /// reprodutibilidade criptográfica independentemente da telemetria de host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeedComputeAccounting {
     /// Versão do contrato JSON (`seed-compute-accounting/v1`).
+    #[serde(default = "default_seed_compute_accounting_schema_version")]
     pub schema_version: String,
-    /// Semente determinística executada.
+    /// Identificador determinístico da seed executada.
     pub seed: u64,
-    /// Tempo de relógio (wall-clock) decorrido na seed em milissegundos.
-    pub wall_time_ms: u64,
-    /// Tempo de CPU (user + system) consumido pelo processo durante a seed em milissegundos.
-    pub cpu_time_ms: u64,
-    /// Pico de memória residente do processo (`VmHWM`) em KiB observado ao final da seed.
+    /// Tempo de relógio de parede (wall-clock) da execução da seed, em milissegundos.
+    pub wall_time_ms: f64,
+    /// Tempo total de CPU (usuário + sistema) consumido durante a seed, em milissegundos.
+    pub cpu_time_ms: f64,
+    /// Pico de memória residente (RSS high-water mark / `VmHWM`) em KiB.
     pub peak_rss_kib: u64,
     /// Estado do orçamento computacional avaliado para a seed.
+    #[serde(default = "default_compute_budget_status")]
     pub budget_status: ComputeBudgetStatus,
+}
+
+impl SeedComputeAccounting {
+    /// Retorna `true` quando todos os campos medidos externamente são finitos e estritamente positivos.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.wall_time_ms.is_finite()
+            && self.wall_time_ms > 0.0
+            && self.cpu_time_ms.is_finite()
+            && self.cpu_time_ms > 0.0
+            && self.peak_rss_kib > 0
+    }
 }
 
 /// Coletor único (100% safe Rust) para contabilização de custo computacional
@@ -173,8 +198,8 @@ impl ComputeCostRecorder {
         let entry = SeedComputeAccounting {
             schema_version: SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION.to_owned(),
             seed,
-            wall_time_ms,
-            cpu_time_ms,
+            wall_time_ms: wall_time_ms as f64,
+            cpu_time_ms: cpu_time_ms as f64,
             peak_rss_kib,
             budget_status,
         };
@@ -352,6 +377,37 @@ pub struct AcalBenchmarkCase {
     pub tau_status: TauEpistemicStatus,
 }
 
+/// Resumo consolidado da contabilidade externa de recursos entre todas as seeds medidas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputeAccountingSummary {
+    /// Quantidade total de seeds executadas e contabilizadas em subprocessos isolados.
+    pub measured_seeds: usize,
+    /// Soma do tempo de relógio de parede (wall-clock) de todas as seeds, em milissegundos.
+    pub total_wall_time_ms: f64,
+    /// Soma do tempo de CPU (usuário + sistema) de todas as seeds, em milissegundos.
+    pub total_cpu_time_ms: f64,
+    /// Maior pico de memória residente (RSS high-water mark) observado entre as seeds, em KiB.
+    pub max_peak_rss_kib: u64,
+}
+
+impl ComputeAccountingSummary {
+    /// Consolida um conjunto não vazio de registros válidos de `SeedComputeAccounting`.
+    pub fn from_records(records: &[SeedComputeAccounting]) -> Option<Self> {
+        if records.is_empty() || !records.iter().all(SeedComputeAccounting::is_valid) {
+            return None;
+        }
+        let total_wall_time_ms = records.iter().map(|r| r.wall_time_ms).sum();
+        let total_cpu_time_ms = records.iter().map(|r| r.cpu_time_ms).sum();
+        let max_peak_rss_kib = records.iter().map(|r| r.peak_rss_kib).max().unwrap_or(0);
+        Some(Self {
+            measured_seeds: records.len(),
+            total_wall_time_ms,
+            total_cpu_time_ms,
+            max_peak_rss_kib,
+        })
+    }
+}
+
 /// Relatório versionado de saída produzido para cada caso do domínio `acal_ablation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AcalCaseReport {
@@ -405,6 +461,10 @@ pub struct AcalCaseReport {
     /// Comparação cabeça-a-cabeça entre `coupled` e o baseline sem automonitoramento sob mesmo orçamento.
     #[serde(default)]
     pub baseline_comparison: Option<AcalBaselineComparison>,
+    /// Contabilidade externa de recursos (tempo de parede, CPU e pico de RSS) por seed
+    /// coletada quando o caso é executado em subprocessos isolados (`--single-seed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seed_compute_accounting: Vec<SeedComputeAccounting>,
     /// Indica se o caso esperava rejeição fail-closed.
     pub expect_fail_closed: bool,
     /// Indica se o modo fail-closed foi efetivamente acionado.
@@ -731,7 +791,7 @@ mod compute_accounting_tests {
         assert_eq!(val, 499_500);
         assert_eq!(entry.schema_version, SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION);
         assert_eq!(entry.seed, 7);
-        assert!(entry.wall_time_ms > 0);
+        assert!(entry.wall_time_ms > 0.0);
         #[cfg(target_os = "linux")]
         {
             assert!(entry.peak_rss_kib > 0);
