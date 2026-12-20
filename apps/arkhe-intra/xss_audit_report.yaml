@@ -1,0 +1,49 @@
+xss_audit:
+  commit: "68da70ef3"
+  gate_version: "0.5"
+  gate_mode: "ratchet"
+  framework:
+    nextjs_version: "15.5.28"
+    cve_2026_44581_clear: true
+  files_scanned: 111
+  sinks_mapped: 0
+  sinks_unknown: 0
+  trust_types:
+    enforced_header: false
+    report_only: true
+    isolated_worlds_without_tt: 0
+  sanitizer:
+    engine: "none"
+  csp:
+    header_present_in_next_config: true
+    policies_count: 2
+    strict_dynamic: false
+    script_src_attr: "none"
+    trusted_types_eval: false
+    shared_nonce_script_style: false
+    object_src_none: true
+    form_action_restricted: true
+    base_uri_restricted: true
+    unsafe_inline_with_nonce: false
+    regex_csp_rewrites: 0
+  counts:
+    event_attr_injection: 0
+    unsafe_dom_sinks: 0
+    passthrough_policies: 0
+    escape_hatches: 0
+    dangerous_schemes: 0
+  probes:
+    - context: "HTML_BODY"
+      canary: "71025223"
+      result: "ENCODED"
+      mode: "encoder_contract_self_test"
+    - context: "HTML_ATTRIBUTE"
+      canary: "71025223"
+      result: "ENCODED"
+      mode: "encoder_contract_self_test"
+    - context: "LIVE_SSR_ROUTES"
+      canary: "71025223"
+      result: "ABSENT"
+      mode: "not_run_no_live_server"
+  violations: 1
+  verdict: "FAIL_REPORT_ONLY"
