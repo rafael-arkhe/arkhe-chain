@@ -43,7 +43,6 @@ test-utils = ["arkhe-ethercat-types?/sim-test-only"]
 
 [dev-dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 base64 = "0.22"
 sha2.workspace = true
@@ -52,6 +51,9 @@ ed25519-dalek.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

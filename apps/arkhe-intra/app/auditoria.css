@@ -513,7 +513,7 @@
 }
 
 .revision-diff-toggle:focus-visible {
-  outline: 3px solid var(--arkhe-focus-ring, #7c3aed);
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
 }
 
@@ -753,7 +753,7 @@
 .comparator-select-field select:focus-visible,
 .comparator-layout-tabs button:focus-visible,
 .comparator-changed-only input:focus-visible {
-  outline: 3px solid #7c3aed;
+  outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
 }
 
