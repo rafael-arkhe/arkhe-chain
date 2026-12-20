@@ -1,6 +1,6 @@
 xss_audit:
-  commit: "60ae6ecec"
-  gate_version: "0.7"
+  commit: "b7aadf54d"
+  gate_version: "1.0"
   gate_mode: "ratchet"
   framework:
     nextjs_version: "15.5.28"
@@ -18,11 +18,11 @@ xss_audit:
     policies_named: ["nextjs","nextjs#bundler","app-html"]
     allow_duplicates: false
   isolated_worlds:
-    mechanism_present: true # verified_playwright_e2e
+    mechanism_present: false # no_playwright_artifact
     without_tt: 0
   promotion_sources:
     static_gate: true
-    e2e_playwright: true
+    e2e_playwright: false
     telemetry_7d: false
     telemetry_window_days: 0
     violations_legitimate: null
@@ -40,6 +40,8 @@ xss_audit:
     object_src_none: true
     form_action_restricted: true
     base_uri_restricted: true
+    frame_ancestors_restricted: true
+    x_content_type_options_nosniff: true
     unsafe_inline_with_nonce: false
     cache_control_no_store: false
     vary_cookie_or_auth: false
@@ -52,6 +54,8 @@ xss_audit:
     passthrough_policies: 0
     escape_hatches: 0
     dangerous_schemes: 0
+    exfil_gadgets: 0
+    dompurify_config_violations: 0
   probes:
     - context: "HTML_BODY"
       canary: "71025223"
@@ -66,4 +70,4 @@ xss_audit:
       result: "ABSENT"
       mode: "not_run_no_live_server"
   violations: 0
-  verdict: "PASS"
+  verdict: "PASS_STATIC_ONLY"
