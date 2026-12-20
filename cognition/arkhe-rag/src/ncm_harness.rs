@@ -51,6 +51,10 @@ pub struct NcmOutput {
 pub trait NcmGenerator: Send + Sync {
     fn generate(&self, prompt: &str) -> Result<NcmOutput, NcmError>;
     fn model_digest(&self) -> Digest32;
+    /// Explicit weight/snapshot identity compatible with `arkhe_cognition_sdk::model`.
+    fn weight_pin(&self) -> arkhe_cognition_sdk::model::WeightPin {
+        arkhe_cognition_sdk::model::WeightPin::LocalDigest(self.model_digest())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

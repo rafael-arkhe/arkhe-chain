@@ -174,6 +174,15 @@ pub trait LlmAnalyzer: Send + Sync {
     fn classification_evidence(&self) -> Option<arkhe_core::worker::ClassificationBinding> {
         None
     }
+    /// Canonical weight/snapshot pin for consensus aggregation.
+    /// Defaults to `None` so unpinned legacy adapters fail closed during consensus.
+    fn weight_pin(&self) -> Option<arkhe_cognition_sdk::model::WeightPin> {
+        None
+    }
+    /// Model family key used for anti-echo deduplication across providers.
+    fn model_family(&self) -> &str {
+        "unknown"
+    }
     /// Record must bind report.digest() as input and params.digest() as output.
     /// Admission must validate provenance and successful execution independently.
     async fn analyze(

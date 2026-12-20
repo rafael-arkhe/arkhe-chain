@@ -5,6 +5,7 @@
 
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
+pub mod model;
 pub mod output_proof {
     pub use arkhe_core::output_proof::*;
 }

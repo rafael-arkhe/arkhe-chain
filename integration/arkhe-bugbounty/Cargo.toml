@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arkhe-ollama = { path = "../arkhe-ollama" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
