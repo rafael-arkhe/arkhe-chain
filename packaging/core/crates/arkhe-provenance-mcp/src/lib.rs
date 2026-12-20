@@ -27,7 +27,7 @@ pub use meter_worker::{
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
 use arkhe_core::evidence::EvidenceCommitter;
-use arkhe_core::Digest32;
+use arkhe_core::{Digest32, WorkloadIdentity};
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
 };
@@ -373,6 +373,15 @@ pub async fn judge_and_record_with_rosters_localized(
     let (mut verdict, tenant_suite_policy) =
         judge_base_with_rosters_localized(request, rosters, locale);
 
+    if verdict
+        .components
+        .get("workload_identity")
+        .map(String::as_str)
+        == Some("FAIL")
+    {
+        return (verdict, false);
+    }
+
     if request.receipt_envelope.is_some() || request.receipt_envelope_mmr_proof.is_some() {
         match resolve_and_validate_receipt_envelope_bindings(request, rosters) {
             Ok((envelope, public_key, resolved_tenant)) => {
@@ -426,10 +435,18 @@ pub async fn judge_and_record_with_rosters_localized(
     }
 
     let payload_digest = Digest32(canonical_receipt_payload_digest(&request.receipt));
-    let subject_digest = Digest32::blake3(
-        b"AKG:PROVENANCE:SUBJECT:v1\0",
-        verdict.receipt_id.as_bytes(),
-    );
+    let subject_digest = match request.workload_identity.as_ref() {
+        Some(wi) => {
+            let mut bound = Vec::with_capacity(verdict.receipt_id.len() + 32);
+            bound.extend_from_slice(verdict.receipt_id.as_bytes());
+            bound.extend_from_slice(&wi.commitment_digest().0);
+            Digest32::blake3(b"AKG:PROVENANCE:SUBJECT:WORKLOAD:v1\0", &bound)
+        }
+        None => Digest32::blake3(
+            b"AKG:PROVENANCE:SUBJECT:v1\0",
+            verdict.receipt_id.as_bytes(),
+        ),
+    };
     let evidence_envelope = WormGraph::build_canonical_envelope(
         verdict.kind.clone(),
         subject_digest,
@@ -564,6 +581,9 @@ pub struct VerifyRequest {
     /// à raiz de `anchor_checkpoint`.
     #[serde(default)]
     pub receipt_envelope_mmr_proof: Option<AkgMmrV2InclusionProof>,
+    /// Identidade criptográfica canônica do workload emissor (`arkhe_core::WorkloadIdentity`).
+    #[serde(default)]
+    pub workload_identity: Option<WorkloadIdentity>,
 }
 
 /// PostgreSQL connection pool configuration with safe production defaults,
@@ -751,7 +771,8 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
                                 "anchor_checkpoint": { "type": "object" },
                                 "anchor_inclusion": { "type": "object" },
                                 "receipt_envelope": { "type": "string" },
-                                "receipt_envelope_mmr_proof": { "type": "object" }
+                                "receipt_envelope_mmr_proof": { "type": "object" },
+                                "workload_identity": { "type": "object" }
                             }
                         }
                     },
@@ -1039,6 +1060,34 @@ fn judge_base_with_rosters_localized<'a>(
         anchor_checkpoint: request.anchor_checkpoint.as_ref(),
         anchor_inclusion: request.anchor_inclusion.as_ref(),
     });
+
+    if let Some(ref wi) = request.workload_identity {
+        if let Err(err) = wi.validate() {
+            verdict
+                .components
+                .insert("workload_identity".into(), "FAIL".into());
+            verdict.overall = "FAIL".into();
+            verdict.notes.push(err.to_string());
+            return (verdict, None);
+        }
+        if let (Some(req_model), Some(wi_model)) =
+            (request.model_sha256.as_deref(), wi.model_digest)
+        {
+            if !req_model.trim().eq_ignore_ascii_case(&wi_model.to_hex()) {
+                verdict
+                    .components
+                    .insert("workload_identity".into(), "FAIL".into());
+                verdict.overall = "FAIL".into();
+                verdict.notes.push(
+                    "FAIL_CLOSED: model_digest de WorkloadIdentity diverge de model_sha256".into(),
+                );
+                return (verdict, None);
+            }
+        }
+        verdict
+            .components
+            .insert("workload_identity".into(), "PASS".into());
+    }
 
     // Enforce tenant-roster isolation when multi-tenant rosters or explicit tenant are supplied (P-05).
     let receipt_tenant = request.receipt.body.get("tenant").and_then(Value::as_str);
@@ -2198,11 +2247,92 @@ mod tests {
             anchor_inclusion: None,
             receipt_envelope: None,
             receipt_envelope_mmr_proof: None,
+            workload_identity: None,
         };
         let verdict = judge(&request);
         assert_eq!(verdict.overall, "PASS");
         assert_eq!(verdict.persistence, "NOT_PERFORMED");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn workload_identity_binds_wormgraph_and_rejects_invalid_fail_closed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-mcp-wi-{stamp}"));
+        emit_gate0(&dir).unwrap();
+        let receipt: Receipt = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Trust = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let valid_wi = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mcp/sa/verifier",
+            Digest32::blake3(b"MCP:BIN", b"verifier-v1"),
+            None,
+            arkhe_core::WorkloadAttestationKind::AfirMlDsa65,
+            Digest32::blake3(b"MCP:QUOTE", b"afir-quote-v1"),
+        )
+        .expect("valid workload identity");
+
+        let make_req = |wi: Option<WorkloadIdentity>| VerifyRequest {
+            receipt: receipt.clone(),
+            trust: trust.clone(),
+            expect_purpose: Some(GATE0_PURPOSE.to_string()),
+            tenant: None,
+            subject_sha256: Some(sha256_hex(GATE0_SUBJECT)),
+            policy_sha256: Some(sha256_hex(&policy_bytes())),
+            admission_id: None,
+            commit_id: None,
+            artifact_sha256: None,
+            model_sha256: None,
+            data_sha256: None,
+            pipeline_sha256: None,
+            plan_sha256: None,
+            output_sha256: None,
+            action_id: None,
+            invariant: None,
+            expect_invariant: None,
+            expect_invariant_version: None,
+            anchor_checkpoint: None,
+            anchor_inclusion: None,
+            receipt_envelope: None,
+            receipt_envelope_mmr_proof: None,
+            workload_identity: wi,
+        };
+
+        let wormgraph = WormGraph::new();
+        let invalid_wi = WorkloadIdentity {
+            workload_id: String::new(),
+            binary_digest: Digest32::blake3(b"MCP:BIN", b"verifier-v1"),
+            model_digest: None,
+            attestation_kind: arkhe_core::WorkloadAttestationKind::Tee,
+            attestation_quote_digest: Digest32::ZERO,
+        };
+        let (bad_verdict, bad_recorded) = judge_and_record_with_rosters_localized(
+            &make_req(Some(invalid_wi)),
+            None,
+            arkhe_l10n::Locale::PtBr,
+            &wormgraph,
+        )
+        .await;
+        assert_eq!(bad_verdict.overall, "FAIL");
+        assert_eq!(bad_verdict.components["workload_identity"], "FAIL");
+        assert!(!bad_recorded);
+        assert_eq!(wormgraph.mmr_len().await, 0);
+
+        let (ok_verdict, ok_recorded) = judge_and_record_with_rosters_localized(
+            &make_req(Some(valid_wi)),
+            None,
+            arkhe_l10n::Locale::PtBr,
+            &wormgraph,
+        )
+        .await;
+        assert_eq!(ok_verdict.overall, "PASS");
+        assert_eq!(ok_verdict.components["workload_identity"], "PASS");
+        assert!(ok_recorded);
+        assert_eq!(wormgraph.mmr_len().await, 1);
     }
 
     /// The discharge over the same entry point the HTTP route and the MCP tool
@@ -2247,6 +2377,7 @@ mod tests {
             anchor_inclusion: None,
             receipt_envelope: None,
             receipt_envelope_mmr_proof: None,
+            workload_identity: None,
         };
 
         let bare = judge(&request(None, None));
@@ -2612,6 +2743,7 @@ mod tests {
                 anchor_inclusion: None,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
+                workload_identity: None,
             };
 
         // Cross-tenant attempt: tenant A receipt against tenant B roster -> signer: FAIL.
@@ -2696,6 +2828,7 @@ mod tests {
             anchor_inclusion: None,
             receipt_envelope: None,
             receipt_envelope_mmr_proof: None,
+            workload_identity: None,
         };
 
         let ok = judge(&make_req(Some(arkhe_flow::GATE0_INVARIANT_VERSION)));

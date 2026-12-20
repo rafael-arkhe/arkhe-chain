@@ -304,6 +304,8 @@ def export_podman_bundle(
         "executed_at_utc": executed_at_utc or raw.get("executed_at_utc") or _utc_now(),
         "verification_report_sha256": sha256_file(report_json_path),
     }
+    if ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY in raw:
+        payload[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY] = raw[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY]
     envelope = SignedLedgerEnvelope(
         signer_identity=signer_identity,
         oidc_issuer=oidc_issuer,

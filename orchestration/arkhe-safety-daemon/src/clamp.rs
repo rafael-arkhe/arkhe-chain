@@ -30,6 +30,7 @@ impl JointLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActuatorCommand {
     pub joint_id: String,
     pub torque_nm: f64,

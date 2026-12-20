@@ -156,6 +156,13 @@ def _write_checkpoint_with_meta(
         "script_version": "RSI-v3.3",
         "git_commit": "a" * 40,
         "timestamp_utc": "2026-12-13T00:00:00Z",
+        "initial_model_sha256": "5" * 64,
+        "harness_sha256": "6" * 64,
+        "seeds": [42],
+        "compute_cost": {
+            "estimated_flops": 2.4e7,
+            "wall_clock_seconds": 1.1,
+        },
         "versions": {
             "python": "3.12.0",
             "jax": "0.12.0",
