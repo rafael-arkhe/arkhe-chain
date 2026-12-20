@@ -728,3 +728,170 @@ async fn test_e2e_omninode_rejects_peer_below_stake_and_reputation_threshold() {
     let _ = shutdown_tx.send(());
     server_handle.await.expect("join").expect("clean shutdown");
 }
+
+#[test]
+fn rejects_untrusted_bundle_keys_and_forged_afir_receipt_signature() {
+    use arkhe_mobile_verify::TrustedVerifyKeys;
+    use arkhe_spice::verify_tdx_quote_offline;
+
+    let dev = TestDeviceIdentity::new_mock("pixel-9-pro-trust-root");
+    let dev_hash = dev.compute_device_attestation_hash();
+    let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+
+    let input_d = arkhe_core::hash_blake3(b"prompt_confiavel_e2e");
+    let output_d = arkhe_core::hash_blake3(b"resposta_confiavel_e2e");
+    let inference_root = arkhe_core::hash_blake3(b"inference_root_confiavel_e2e");
+
+    let receipt = afir_signer
+        .issue_receipt(
+            "sess-fail-closed-e2e",
+            1,
+            E2E_NOW,
+            [0x5A; 16],
+            "bafk2-blake3-llama3",
+            input_d,
+            output_d,
+            inference_root,
+        )
+        .expect("recibo AFiR válido");
+
+    let wer = MobileWER {
+        version: MOBILE_WER_VERSION,
+        device_attestation_hash: dev_hash,
+        app_id: dev.app_measurement,
+        action: MobileAction::InferenceExecution {
+            model_name: "llama3-8b".into(),
+            token_count: 64,
+        },
+        input_digest: input_d,
+        output_digest: output_d,
+        policy_digest: arkhe_core::hash_blake3(b"strict_policy"),
+        performed_at: E2E_NOW,
+        evidence_refs: vec![inference_root],
+    };
+
+    let mut mmr = LocalMmr::new();
+    let idx = mmr.append_leaf(wer.compute_hash().expect("hash WER"));
+    let mmr_proof = mmr.generate_inclusion_proof(idx).expect("prova MMR");
+    let checkpoint = SealedCheckpoint::create_and_seal(
+        1,
+        &mmr,
+        E2E_NOW,
+        &dev.strongbox_pqc_key,
+        &dev.tee_ed25519_key,
+    );
+
+    let bundle = OfflineVerificationBundle {
+        wer,
+        mmr_proof,
+        sealed_checkpoint: checkpoint,
+        afir_receipt: Some(receipt),
+        titan_m2_attestation_blob: dev.titan_m2_attestation_blob.clone(),
+        first_wer_nonce: dev.first_wer_nonce,
+        app_measurement: dev.app_measurement,
+        tee_quote: None,
+        dcap_collateral: None,
+        zkml_proof: None,
+    };
+
+    let trusted_keys = TrustedVerifyKeys::strict(
+        vec![dev.strongbox_pqc_key.public.clone()],
+        vec![dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![afir_signer.public_key().clone()],
+    )
+    .with_titan_m2_policy(dev.titan_m2_policy())
+    .with_verification_time(E2E_NOW);
+
+    // Controle positivo: bundle honesto passa sob TrustedVerifyKeys correspondente.
+    let valid_report = OfflineBundleVerifier::verify_bundle(&bundle, &trusted_keys);
+    assert!(valid_report.overall_valid);
+    assert!(valid_report.checkpoint_signature_valid);
+    assert!(valid_report.afir_provenance_valid);
+
+    // 1. Bundle assinado por chaves fora do trust root externo deve ser rejeitado.
+    let other_dev = TestDeviceIdentity::new_mock("rogue-device");
+    let other_afir = MlDsa65KeyPair::generate();
+    let foreign_trust_root = TrustedVerifyKeys::strict(
+        vec![other_dev.strongbox_pqc_key.public.clone()],
+        vec![other_dev.tee_ed25519_key.verifying_key().to_bytes()],
+        vec![other_afir.public],
+    )
+    .with_titan_m2_policy(dev.titan_m2_policy())
+    .with_verification_time(E2E_NOW);
+    let untrusted_report = OfflineBundleVerifier::verify_bundle(&bundle, &foreign_trust_root);
+    assert!(!untrusted_report.overall_valid);
+    assert!(!untrusted_report.checkpoint_signature_valid);
+    assert!(!untrusted_report.afir_provenance_valid);
+
+    // 2. Recibo AFiR com assinatura ML-DSA-65 adulterada (bit-flip) deve ser rejeitado.
+    let mut forged_sig_bundle = bundle.clone();
+    forged_sig_bundle
+        .afir_receipt
+        .as_mut()
+        .expect("recibo presente")
+        .signature
+        .sig_bytes[0] ^= 0xFF;
+    let forged_sig_report = OfflineBundleVerifier::verify_bundle(&forged_sig_bundle, &trusted_keys);
+    assert!(!forged_sig_report.overall_valid);
+    assert!(!forged_sig_report.afir_provenance_valid);
+
+    // 3. Recibo AFiR autoassinado por chave fora de trusted_afir_keys deve ser rejeitado.
+    let attacker_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+    let attacker_receipt = attacker_signer
+        .issue_receipt(
+            "sess-fail-closed-e2e",
+            1,
+            E2E_NOW,
+            [0x6B; 16],
+            "bafk2-blake3-llama3",
+            input_d,
+            output_d,
+            inference_root,
+        )
+        .expect("recibo do atacante");
+    let mut attacker_afir_bundle = bundle;
+    attacker_afir_bundle.afir_receipt = Some(attacker_receipt);
+    let attacker_afir_report =
+        OfflineBundleVerifier::verify_bundle(&attacker_afir_bundle, &trusted_keys);
+    assert!(!attacker_afir_report.overall_valid);
+    assert!(!attacker_afir_report.afir_provenance_valid);
+
+    // 4. arkhe-spice rejeita cotação TEE não vazia forjada e prova ZKML não vazia sem backend (fail-closed).
+    let mr_td = [0xAA; 48];
+    let rtmrs = [[0x01; 48], [0x02; 48], [0x03; 48], [0x04; 48]];
+    let forged_quote = TeeQuote {
+        vendor: INTEL_TDX_VENDOR.to_string(),
+        enclave_measurement: Digest32::ZERO,
+        report_data: inference_root,
+        raw_quote: synthetic_tdx_v4_quote(
+            mr_td,
+            rtmrs,
+            derive_tdx_report_data(inference_root.as_bytes()),
+        ),
+    };
+    let allowlist = TdxMeasurementAllowlist::new(vec![AllowedTdxMeasurement::exact(
+        Digest48::from(mr_td),
+        rtmrs.map(Digest48::from),
+    )]);
+    assert!(verify_tdx_quote_offline(
+        &forged_quote,
+        &synthetic_collateral(),
+        &inference_root,
+        &allowlist,
+        &TcbPolicy::strict(),
+        E2E_NOW,
+    )
+    .is_err());
+
+    let forged_zkml = ZkmlProof {
+        proof_system: "Halo2-IPA".to_string(),
+        model_commitment: arkhe_core::hash_blake3(b"model-weights"),
+        proof_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    assert_eq!(
+        ZkmlVerifier::default().verify(&forged_zkml, &input_d, &output_d),
+        Err(ZkmlError::UnimplementedProofSystem {
+            proof_system: "Halo2-IPA".to_string(),
+        })
+    );
+}

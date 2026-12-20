@@ -12,7 +12,7 @@ import {
   Scale,
   ScanLine,
   ShieldCheck,
-  Sparkles,
+  Cpu,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -263,7 +263,7 @@ export default function Home() {
                   '/verificar',
                 ],
                 [
-                  Sparkles,
+                  Cpu,
                   'Inteligência local',
                   'Converse com o modelo Ollama instalado no seu ambiente.',
                   '/assistente',

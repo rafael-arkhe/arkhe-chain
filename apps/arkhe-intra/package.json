@@ -11,7 +11,9 @@
     "test": "tsc --noEmit && node ../../scripts/ensure_verifier_wasm.mjs && node --test tests/*.test.mjs",
     "test:e2e": "node ../../scripts/ensure_verifier_wasm.mjs && playwright test",
     "setup": "node scripts/setup.mjs",
-    "test:http": "node scripts/http-smoke.mjs"
+    "test:http": "node scripts/http-smoke.mjs",
+    "xss:gate": "node scripts/xss-gate.mjs",
+    "xss:audit": "node scripts/xss-gate.mjs --report-only"
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "workspace:*",

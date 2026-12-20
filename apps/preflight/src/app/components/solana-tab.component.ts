@@ -387,12 +387,13 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
           <div class="flex items-center">
             <div
               data-testid="solana-phase-summary"
-              class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-slate-950/80 border border-slate-800 font-mono text-xs text-slate-200">
+              [attr.data-loading-state]="inspectionStore.isInspecting() ? 'loading' : 'ready'"
+              [attr.aria-busy]="inspectionStore.isInspecting() ? 'true' : null"
+              class="craft-status-indicator px-3.5 py-1.5 rounded-full bg-slate-950 border border-slate-600 font-mono text-xs text-slate-200">
               <span
                 class="w-2 h-2 rounded-full"
                 [class.bg-slate-400]="inspectionStore.phase() === 'idle'"
                 [class.bg-cyan-400]="inspectionStore.isInspecting()"
-                [class.animate-pulse]="inspectionStore.isInspecting()"
                 [class.bg-rose-400]="hasRuleFailure()"
                 [class.bg-emerald-400]="inspectionStore.phase() === 'resolved' && !hasRuleFailure()"></span>
               <span>{{ inspectionStore.phaseSummary() }}</span>

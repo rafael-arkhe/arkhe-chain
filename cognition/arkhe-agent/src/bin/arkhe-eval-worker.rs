@@ -12,8 +12,9 @@ use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDA
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
     tau_status_label, AcalBaselineComparison, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget,
-    AcalProtocolKind, ComputeAccountingSummary, Plan, Planner, PlanningTask, SeedComputeAccounting,
-    TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
+    AcalProtocolKind, ComputeAccountingSummary, ComputeBudgetStatus, ComputeCostRecorder, Plan,
+    Planner, PlanningTask, SeedComputeAccounting, TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
+    SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION,
 };
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -508,6 +509,7 @@ struct CaseResult {
     brier_score_ppm: Option<u32>,
     ece_bps: Option<u16>,
     calibration_status: Option<String>,
+    seed_compute_accounting: Vec<SeedComputeAccounting>,
 }
 
 /// Classificação estrutural do payload de uma tarefa genérica de avaliação,
@@ -687,12 +689,14 @@ fn execute_suite_with<E: TaskExecutor>(
 #[derive(Debug, Clone, Copy)]
 struct DefaultEvalTaskExecutor {
     seed_mode: SeedExecutionMode,
+    emit_compute_accounting: bool,
 }
 
 impl Default for DefaultEvalTaskExecutor {
     fn default() -> Self {
         Self {
             seed_mode: SeedExecutionMode::InProcess,
+            emit_compute_accounting: false,
         }
     }
 }
@@ -953,6 +957,7 @@ impl DefaultEvalTaskExecutor {
                             brier_score_ppm: None,
                             ece_bps: None,
                             calibration_status: None,
+                            seed_compute_accounting: Vec::new(),
                         })
                     }
                     Err(err) => {
@@ -975,6 +980,7 @@ impl DefaultEvalTaskExecutor {
                             brier_score_ppm: None,
                             ece_bps: None,
                             calibration_status: None,
+                            seed_compute_accounting: Vec::new(),
                         })
                     }
                 }
@@ -1043,6 +1049,7 @@ impl DefaultEvalTaskExecutor {
                         brier_score_ppm: None,
                         ece_bps: None,
                         calibration_status: None,
+                        seed_compute_accounting: Vec::new(),
                     });
                 }
 
@@ -1100,6 +1107,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::DagPlanning => {
@@ -1137,6 +1145,7 @@ impl DefaultEvalTaskExecutor {
                             brier_score_ppm: None,
                             ece_bps: None,
                             calibration_status: None,
+                            seed_compute_accounting: Vec::new(),
                         })
                     }
                     Err(err) => {
@@ -1159,6 +1168,7 @@ impl DefaultEvalTaskExecutor {
                             brier_score_ppm: None,
                             ece_bps: None,
                             calibration_status: None,
+                            seed_compute_accounting: Vec::new(),
                         })
                     }
                 }
@@ -1285,6 +1295,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: assessment.brier_score_ppm,
                     ece_bps: assessment.expected_calibration_error_bps,
                     calibration_status: Some(status_str.into()),
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::PerceptionEncoding => {
@@ -1330,6 +1341,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::ShadowRsi => {
@@ -1533,6 +1545,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::AffineLearning => {
@@ -1557,6 +1570,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::ArithmeticExpression => {
@@ -1581,12 +1595,29 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: None,
                     ece_bps: None,
                     calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::AcalAblation => {
                 let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
                     .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
-                let report = evaluate_acal_ablation_case_with_mode(&acal_case, self.seed_mode);
+                let record_in_process =
+                    self.emit_compute_accounting && self.seed_mode == SeedExecutionMode::InProcess;
+                let mut report = evaluate_acal_ablation_case_with_mode(
+                    &acal_case,
+                    self.seed_mode,
+                    record_in_process,
+                );
+                // Em modo in-process (--benchmark / --compute-accounting), movemos a telemetria
+                // para o campo de topo do registro JSONL para manter `details` byte-a-byte idêntico ao `--suite`.
+                // Em modo subprocesso isolado (--isolated-seeds), mantemos `details.seed_compute_accounting`.
+                let seed_compute_accounting = if self.seed_mode == SeedExecutionMode::InProcess {
+                    std::mem::take(&mut report.seed_compute_accounting)
+                } else {
+                    Vec::new()
+                };
+                // Os digests criptográficos são calculados exclusivamente sobre `AcalCaseReport` sem telemetria,
+                // mantendo-se estritamente isolados de `seed_compute_accounting` (telemetria de host).
                 let mut deterministic_report = report.clone();
                 deterministic_report.seed_compute_accounting.clear();
                 let report_bytes =
@@ -1619,6 +1650,7 @@ impl DefaultEvalTaskExecutor {
                     brier_score_ppm: report.brier_score_ppm,
                     ece_bps: report.ece_bps,
                     calibration_status,
+                    seed_compute_accounting,
                 })
             }
             GenericTaskKind::VerifyAffineCandidate
@@ -1631,9 +1663,16 @@ impl DefaultEvalTaskExecutor {
     }
 }
 
-fn evaluate_suite_case(case: &Value, seed_mode: SeedExecutionMode) -> Result<CaseResult, String> {
+fn evaluate_suite_case(
+    case: &Value,
+    seed_mode: SeedExecutionMode,
+    emit_compute_accounting: bool,
+) -> Result<CaseResult, String> {
     let envelope = EvalTaskEnvelope::from_suite_case(case)?;
-    let executor = DefaultEvalTaskExecutor { seed_mode };
+    let executor = DefaultEvalTaskExecutor {
+        seed_mode,
+        emit_compute_accounting,
+    };
     execute_suite_with(&executor, &envelope)?
         .suite_result
         .ok_or_else(|| format!("missing suite result for {}", envelope.case_id))
@@ -2893,10 +2932,12 @@ fn read_procfs_accounting(
     };
 
     let accounting = SeedComputeAccounting {
+        schema_version: SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION.to_owned(),
         seed,
         wall_time_ms,
         cpu_time_ms,
         peak_rss_kib,
+        budget_status: ComputeBudgetStatus::WithinBudget,
     };
     if !accounting.is_valid() {
         return Err(format!("invalid SeedComputeAccounting for seed {seed}"));
@@ -2992,14 +3033,26 @@ fn run_acal_seed_measured(
 fn execute_acal_seeds(
     acal: &AcalBenchmarkCase,
     mode: SeedExecutionMode,
+    record_in_process_accounting: bool,
 ) -> Result<(Vec<AcalSeedOutcome>, Vec<SeedComputeAccounting>), String> {
     let mut outcomes = Vec::with_capacity(acal.seed_count);
     let mut accounting = Vec::new();
 
     match mode {
         SeedExecutionMode::InProcess => {
-            for seed_idx in 0..acal.seed_count {
-                outcomes.push(evaluate_acal_single_seed(acal, seed_idx)?);
+            if record_in_process_accounting {
+                let mut recorder = ComputeCostRecorder::new();
+                for seed_idx in 0..acal.seed_count {
+                    let seed = acal_seed_for_index(acal, seed_idx);
+                    let (outcome_res, _) =
+                        recorder.record_seed(seed, || evaluate_acal_single_seed(acal, seed_idx));
+                    outcomes.push(outcome_res?);
+                }
+                accounting = recorder.into_records();
+            } else {
+                for seed_idx in 0..acal.seed_count {
+                    outcomes.push(evaluate_acal_single_seed(acal, seed_idx)?);
+                }
             }
         }
         SeedExecutionMode::IsolatedSubprocess => {
@@ -3020,12 +3073,13 @@ fn execute_acal_seeds(
 
 #[cfg(test)]
 fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
-    evaluate_acal_ablation_case_with_mode(acal, SeedExecutionMode::InProcess)
+    evaluate_acal_ablation_case_with_mode(acal, SeedExecutionMode::InProcess, false)
 }
 
 fn evaluate_acal_ablation_case_with_mode(
     acal: &AcalBenchmarkCase,
     mode: SeedExecutionMode,
+    record_in_process_accounting: bool,
 ) -> AcalCaseReport {
     let criteria_tau = match acal.protocol {
         AcalProtocolKind::GwtHot => TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
@@ -3074,10 +3128,11 @@ fn evaluate_acal_ablation_case_with_mode(
                     }
                 };
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let coupled_ok = outcomes
                 .iter()
                 .all(|o| matches!(o, AcalSeedOutcome::GwtHotCoupled { ok: true }));
@@ -3141,10 +3196,11 @@ fn evaluate_acal_ablation_case_with_mode(
                     }
                 };
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let mut coupled_samples = Vec::with_capacity(config.seed_count);
             let mut lesioned_samples = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3228,10 +3284,11 @@ fn evaluate_acal_ablation_case_with_mode(
             config.seed_count = acal.seed_count;
             config.initial_seed = acal.initial_seed;
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let mut coupled_conf = Vec::with_capacity(config.seed_count);
             let mut lesioned_conf = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3313,10 +3370,11 @@ fn evaluate_acal_ablation_case_with_mode(
                 );
             }
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3417,10 +3475,11 @@ fn evaluate_acal_ablation_case_with_mode(
                 );
             }
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3533,17 +3592,18 @@ fn evaluate_acal_ablation_case_with_mode(
             config.seed_count = acal.seed_count;
             config.initial_seed = acal.initial_seed;
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => {
-                    let attach_baseline = e.contains("applied=false, active_now=false");
-                    let mut report = build_acal_fail_closed_report(acal, criteria_tau, e);
-                    if attach_baseline {
-                        report.baseline_comparison = Some(cal.baseline_comparison);
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let attach_baseline = e.contains("applied=false, active_now=false");
+                        let mut report = build_acal_fail_closed_report(acal, criteria_tau, e);
+                        if attach_baseline {
+                            report.baseline_comparison = Some(cal.baseline_comparison);
+                        }
+                        return report;
                     }
-                    return report;
-                }
-            };
+                };
             let mut noop_coupled = Vec::with_capacity(config.seed_count);
             let mut noop_lesioned = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3613,10 +3673,11 @@ fn evaluate_acal_ablation_case_with_mode(
             config.initial_seed = acal.initial_seed;
             config.steps_per_seed = acal.steps_per_seed.unwrap_or(CANONICAL_EPISODE_STEPS);
 
-            let (outcomes, seed_compute_accounting) = match execute_acal_seeds(acal, mode) {
-                Ok(res) => res,
-                Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
-            };
+            let (outcomes, seed_compute_accounting) =
+                match execute_acal_seeds(acal, mode, record_in_process_accounting) {
+                    Ok(res) => res,
+                    Err(e) => return build_acal_fail_closed_report(acal, criteria_tau, e),
+                };
             let mut coupled = Vec::with_capacity(config.seed_count);
             let mut lesioned = Vec::with_capacity(config.seed_count);
             for outcome in outcomes {
@@ -3730,6 +3791,7 @@ fn run_suite(
     dataset_path: &Path,
     output_path: Option<&Path>,
     seed_mode: SeedExecutionMode,
+    emit_compute_accounting: bool,
     envelope: WorkerResourceEnvelope,
 ) -> Result<(), WorkerSuiteError> {
     envelope.validate().map_err(WorkerSuiteError::Envelope)?;
@@ -3771,7 +3833,8 @@ fn run_suite(
             .map_err(WorkerSuiteError::Envelope)?;
 
         let case_start = Instant::now();
-        let res = evaluate_suite_case(&case, seed_mode).map_err(WorkerSuiteError::Runtime)?;
+        let res = evaluate_suite_case(&case, seed_mode, emit_compute_accounting)
+            .map_err(WorkerSuiteError::Runtime)?;
 
         envelope
             .check_case_duration(case_start.elapsed(), &res.case_id)
@@ -3852,22 +3915,29 @@ fn run_suite(
         preimage.extend_from_slice(&r.output_digest.0);
         preimage.extend_from_slice(&r.worker_record_digest.0);
 
-        lines.push(
-            json!({
-                "record_type": "case",
-                "suite_version": r.suite_version,
-                "case_id": r.case_id,
-                "domain": r.domain,
-                "engine_id": r.engine_id,
-                "capability_tier": r.capability_tier,
-                "passed": r.passed,
-                "score_bps": r.score_bps,
-                "output_digest": r.output_digest.to_hex(),
-                "worker_record_digest": r.worker_record_digest.to_hex(),
-                "details": r.details,
-            })
-            .to_string(),
-        );
+        let mut record_json = json!({
+            "record_type": "case",
+            "suite_version": r.suite_version,
+            "case_id": r.case_id,
+            "domain": r.domain,
+            "engine_id": r.engine_id,
+            "capability_tier": r.capability_tier,
+            "passed": r.passed,
+            "score_bps": r.score_bps,
+            "output_digest": r.output_digest.to_hex(),
+            "worker_record_digest": r.worker_record_digest.to_hex(),
+            "details": r.details,
+        });
+        if emit_compute_accounting && !r.seed_compute_accounting.is_empty() {
+            if let Some(obj) = record_json.as_object_mut() {
+                obj.insert(
+                    "seed_compute_accounting".to_owned(),
+                    serde_json::to_value(&r.seed_compute_accounting)
+                        .map_err(|e| WorkerSuiteError::Runtime(e.to_string()))?,
+                );
+            }
+        }
+        lines.push(record_json.to_string());
     }
 
     let total_cases = results.len() as u32;
@@ -4013,6 +4083,7 @@ fn run_interactive(envelope: WorkerResourceEnvelope) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerCliConfig {
     suite_mode: bool,
+    emit_compute_accounting: bool,
     isolated_seeds: bool,
     single_seed_mode: bool,
     seed_index: Option<usize>,
@@ -4027,6 +4098,7 @@ fn parse_cli_args(
     args: &[String],
 ) -> Result<WorkerCliConfig, Result<ResourceEnvelopeError, String>> {
     let mut suite_mode = false;
+    let mut emit_compute_accounting = false;
     let mut isolated_seeds = false;
     let mut single_seed_mode = false;
     let mut seed_index: Option<usize> = None;
@@ -4058,8 +4130,17 @@ fn parse_cli_args(
         }
 
         match arg {
-            "--suite" | "--benchmark" => {
+            "--suite" => {
                 suite_mode = true;
+                i += 1;
+            }
+            "--benchmark" => {
+                suite_mode = true;
+                emit_compute_accounting = true;
+                i += 1;
+            }
+            "--compute-accounting" => {
+                emit_compute_accounting = true;
                 i += 1;
             }
             "--isolated-seeds" => {
@@ -4149,6 +4230,7 @@ fn parse_cli_args(
     envelope.validate().map_err(Ok)?;
     Ok(WorkerCliConfig {
         suite_mode,
+        emit_compute_accounting,
         isolated_seeds,
         single_seed_mode,
         seed_index,
@@ -4214,6 +4296,7 @@ fn main() {
         &dataset_path,
         cli.output.as_deref(),
         seed_mode,
+        cli.emit_compute_accounting,
         cli.envelope,
     ) {
         match err {

@@ -10,18 +10,26 @@ pub mod preempt;
 
 pub use host_isolation::{
     build_jailer_args, enforce_firecracker_with_kvm_path, enforce_host_isolation,
-    parse_sealed_digest_hex, probe_kvm_device, validate_landlock_abi,
-    validate_landlock_abi_for_policy, verify_file_sha256, verify_sealed_qualification_digest,
-    FirecrackerPolicy, HostIsolationAttestation, HostIsolationPolicy, LandlockPolicy,
+    enforce_host_isolation_for_mode, parse_sealed_digest_hex, probe_kvm_device,
+    reject_permissive_fallback_env, reject_permissive_fallback_env_with,
+    validate_host_isolation_for_mode, validate_landlock_abi, validate_landlock_abi_for_policy,
+    verify_file_sha256, verify_sealed_qualification_digest, FirecrackerPolicy,
+    HostIsolationAttestation, HostIsolationPolicy, LandlockPolicy, SandboxRuntimeMode,
     DEFAULT_KVM_DEVICE_PATH, FIRECRACKER_CGROUP_CPU_MAX, FIRECRACKER_CGROUP_PIDS_MAX,
-    FIRECRACKER_CGROUP_SWAP_MAX, LANDLOCK_ACCESS_NET_BIND_TCP, LANDLOCK_ACCESS_NET_CONNECT_TCP,
-    LANDLOCK_ACCESS_NET_TCP_ALL, MIN_LANDLOCK_ABI_VERSION, MIN_LANDLOCK_NET_ABI_VERSION,
+    FIRECRACKER_CGROUP_SWAP_MAX, FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS,
+    LANDLOCK_ACCESS_NET_BIND_TCP, LANDLOCK_ACCESS_NET_CONNECT_TCP, LANDLOCK_ACCESS_NET_TCP_ALL,
+    MIN_LANDLOCK_ABI_VERSION, MIN_LANDLOCK_NET_ABI_VERSION,
 };
 
+use arkhe_core::{
+    worker::{CognitiveOperation, WorkerExecutionRecord},
+    Digest32,
+};
 use container::ContainerIsolationSpec;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Maximum validity window (24 hours) for a signed qualification document,
 /// matching `docs/PREVIEW-EXECUTION.md`.
@@ -85,6 +93,373 @@ pub enum Channel {
     Filesystem,
     LocalIpc,
     SharedMemory,
+}
+
+/// Token criptográfico de capacidade assinado em Ed25519 exigido para atravessar a barreira `barrier -> world`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityToken {
+    pub token_id: String,
+    pub operation_id: String,
+    pub actor: String,
+    pub capability_scope: String,
+    pub channel: Channel,
+    pub policy_digest: [u8; 32],
+    pub issued_at: i64,
+    pub expires_at: i64,
+    /// Chave pública Ed25519 do emissor em hexadecimal minúsculo (64 caracteres).
+    pub issuer_pubkey_hex: String,
+    /// Assinatura Ed25519 em hexadecimal minúsculo (128 caracteres).
+    pub signature_hex: String,
+}
+
+/// Ação autorizada portando explicitamente seu [`CapabilityToken`] validável (proibindo autoridade ambiente).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizedAction {
+    pub operation_id: String,
+    pub actor: String,
+    pub capability_scope: String,
+    pub channel: Channel,
+    pub input_digest: [u8; 32],
+    pub payload: Vec<u8>,
+    pub capability_token: CapabilityToken,
+}
+
+/// Resultado bruto devolvido por um executor externo mediado após validação na barreira.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediatedEffectOutput {
+    pub output_digest: [u8; 32],
+    pub evidence_refs: Vec<[u8; 32]>,
+    pub detail: Option<String>,
+}
+
+/// Registro canônico [`WorkerExecutionRecord`] assinado em Ed25519 pela barreira após execução mediada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedWorkerExecutionRecord {
+    pub worker: WorkerExecutionRecord,
+    pub grant: MediatedGrant,
+    pub action_digest: [u8; 32],
+    pub capability_token_digest: [u8; 32],
+    pub completed_at_unix: i64,
+    /// Chave pública Ed25519 da barreira em hexadecimal minúsculo (64 caracteres).
+    pub barrier_public_key_hex: String,
+    /// Assinatura Ed25519 em hexadecimal minúsculo (128 caracteres).
+    pub signature_hex: String,
+}
+
+/// Erros fail-closed da barreira de efeitos [`EffectBarrier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BarrierError {
+    /// Ação bloqueada pela barreira (sem mediação, política negada, qualificação inválida ou expirada).
+    Held(HoldReason),
+    /// Token de capacidade inválido, adulterado ou incompatível com a ação autorizada.
+    CapabilityInvalid(String),
+    /// Token de capacidade expirado ou ainda não vigente.
+    CapabilityExpired,
+    /// Falha do executor externo mediado após admissão.
+    ExecutionFailed(String),
+}
+
+impl fmt::Display for BarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(reason) => write!(f, "efeito retido pela barreira: {reason:?}"),
+            Self::CapabilityInvalid(msg) => write!(f, "token de capacidade inválido: {msg}"),
+            Self::CapabilityExpired => write!(f, "token de capacidade expirado ou não vigente"),
+            Self::ExecutionFailed(msg) => write!(f, "falha na execução mediada: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BarrierError {}
+
+/// Executor de efeitos externos que só pode ser acionado com um [`MediatedGrant`] emitido pela barreira.
+pub trait MediatedWorldExecutor: Send + Sync {
+    /// Executa o efeito externo sob mediação explícita da barreira.
+    fn apply_mediated(
+        &self,
+        action: &AuthorizedAction,
+        grant: &MediatedGrant,
+    ) -> Result<MediatedEffectOutput, String>;
+}
+
+/// Contrato puro da barreira de efeitos `barrier -> world`.
+///
+/// Recebe exclusivamente uma [`AuthorizedAction`] portando [`CapabilityToken`] validável
+/// (fail-closed, sem caminho não mediado) e emite um [`SignedWorkerExecutionRecord`] após
+/// a execução mediada.
+pub trait EffectBarrier: Send + Sync {
+    /// Valida capacidade, política, isolamento e qualificação, executa o efeito mediado e
+    /// emite o [`SignedWorkerExecutionRecord`] assinado pela barreira.
+    fn execute_mediated(
+        &self,
+        action: &AuthorizedAction,
+        now: i64,
+        executor: &dyn MediatedWorldExecutor,
+    ) -> Result<SignedWorkerExecutionRecord, BarrierError>;
+}
+
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json(v)))
+                .collect();
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(canonicalize_json).collect())
+        }
+        other => other,
+    }
+}
+
+fn verify_ed25519_hex_signature(
+    expected_pubkey: &[u8; 32],
+    message: &[u8],
+    signature_hex: &str,
+) -> Result<(), &'static str> {
+    let key = VerifyingKey::from_bytes(expected_pubkey).map_err(|_| "chave pública inválida")?;
+    if key.is_weak() || signature_hex.len() != 128 {
+        return Err("chave fraca ou comprimento de assinatura inválido");
+    }
+    let raw_sig = hex::decode(signature_hex).map_err(|_| "assinatura hexadecimal inválida")?;
+    let sig = Signature::from_slice(&raw_sig).map_err(|_| "assinatura Ed25519 malformada")?;
+    key.verify_strict(message, &sig)
+        .map_err(|_| "falha na verificação estrita da assinatura Ed25519")
+}
+
+impl CapabilityToken {
+    /// Bytes canônicos cobertos pela assinatura Ed25519 do token de capacidade.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut unsigned = serde_json::to_value(self).expect("token de capacidade serializável");
+        unsigned.as_object_mut().unwrap().remove("signature_hex");
+        let canonical = canonicalize_json(unsigned);
+        let mut bytes = b"AKG:BARRIER:CAPABILITY_TOKEN:v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(&canonical).expect("json canônico"));
+        bytes
+    }
+
+    /// Digest BLAKE3 determinístico do token de capacidade.
+    pub fn digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.signing_bytes()).as_bytes()
+    }
+
+    /// Assina o token de capacidade com a chave Ed25519 da autoridade emissora.
+    pub fn sign(&mut self, signer: &SigningKey) {
+        self.issuer_pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+        let sig = signer.sign(&self.signing_bytes());
+        self.signature_hex = hex::encode(sig.to_bytes());
+    }
+
+    /// Valida em modo fail-closed a janela temporal, vínculo com a ação, política e assinatura Ed25519.
+    pub fn verify(
+        &self,
+        action: &AuthorizedAction,
+        expected_issuer: &[u8; 32],
+        expected_policy_digest: [u8; 32],
+        now: i64,
+    ) -> Result<(), BarrierError> {
+        if self.issued_at < 0 || self.issued_at > now || self.expires_at <= now {
+            return Err(BarrierError::CapabilityExpired);
+        }
+        if self.token_id.trim().is_empty()
+            || self.operation_id != action.operation_id
+            || self.actor != action.actor
+            || self.capability_scope != action.capability_scope
+            || self.channel != action.channel
+            || self.policy_digest == [0u8; 32]
+            || self.policy_digest != expected_policy_digest
+            || self.issuer_pubkey_hex != hex::encode(expected_issuer)
+        {
+            return Err(BarrierError::CapabilityInvalid(
+                "campos ou política do token divergem da ação autorizada".into(),
+            ));
+        }
+        verify_ed25519_hex_signature(expected_issuer, &self.signing_bytes(), &self.signature_hex)
+            .map_err(|msg| BarrierError::CapabilityInvalid(msg.into()))
+    }
+}
+
+impl AuthorizedAction {
+    /// Digest BLAKE3 canônico da ação autorizada (incluindo o digest do token de capacidade).
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"AKG:BARRIER:AUTHORIZED_ACTION:v1\0");
+        hasher.update(self.operation_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.actor.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.capability_scope.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&serde_json::to_vec(&self.channel).expect("canal serializável"));
+        hasher.update(&self.input_digest);
+        hasher.update(&self.capability_token.digest());
+        *hasher.finalize().as_bytes()
+    }
+}
+
+impl SignedWorkerExecutionRecord {
+    /// Bytes canônicos cobertos pela assinatura Ed25519 da barreira.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut unsigned = serde_json::to_value(self).expect("registro assinado serializável");
+        unsigned.as_object_mut().unwrap().remove("signature_hex");
+        let canonical = canonicalize_json(unsigned);
+        let mut bytes = b"AKG:BARRIER:SIGNED_WER:v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(&canonical).expect("json canônico"));
+        bytes
+    }
+
+    /// Verifica estritamente a assinatura Ed25519 emitida pela barreira.
+    pub fn verify(&self, expected_barrier_key: &[u8; 32]) -> Result<(), BarrierError> {
+        if self.barrier_public_key_hex != hex::encode(expected_barrier_key) {
+            return Err(BarrierError::CapabilityInvalid(
+                "chave pública da barreira divergente no registro assinado".into(),
+            ));
+        }
+        verify_ed25519_hex_signature(
+            expected_barrier_key,
+            &self.signing_bytes(),
+            &self.signature_hex,
+        )
+        .map_err(|msg| BarrierError::CapabilityInvalid(msg.into()))
+    }
+}
+
+/// Implementação real fail-closed de [`EffectBarrier`] conectando `barrier -> world`.
+pub struct QualifiedEffectBarrier {
+    binding: ChannelPolicyBinding,
+    qualification: BarrierQualification,
+    qualification_key: [u8; 32],
+    observed_engine: [u8; 32],
+    observed_binary: [u8; 32],
+    capability_issuer_key: [u8; 32],
+    barrier_signing_key: SigningKey,
+    module_version: String,
+}
+
+impl QualifiedEffectBarrier {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        binding: ChannelPolicyBinding,
+        qualification: BarrierQualification,
+        qualification_key: [u8; 32],
+        observed_engine: [u8; 32],
+        observed_binary: [u8; 32],
+        capability_issuer_key: [u8; 32],
+        barrier_signing_key: SigningKey,
+        module_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            binding,
+            qualification,
+            qualification_key,
+            observed_engine,
+            observed_binary,
+            capability_issuer_key,
+            barrier_signing_key,
+            module_version: module_version.into(),
+        }
+    }
+
+    /// Chave pública Ed25519 da barreira usada para assinar [`SignedWorkerExecutionRecord`].
+    pub fn verifying_key_bytes(&self) -> [u8; 32] {
+        self.barrier_signing_key.verifying_key().to_bytes()
+    }
+}
+
+impl EffectBarrier for QualifiedEffectBarrier {
+    fn execute_mediated(
+        &self,
+        action: &AuthorizedAction,
+        now: i64,
+        executor: &dyn MediatedWorldExecutor,
+    ) -> Result<SignedWorkerExecutionRecord, BarrierError> {
+        if action.operation_id.trim().is_empty()
+            || action.actor.trim().is_empty()
+            || action.capability_scope.trim().is_empty()
+        {
+            return Err(BarrierError::CapabilityInvalid(
+                "ação autorizada com campos obrigatórios vazios".into(),
+            ));
+        }
+
+        let observed_input_digest = *blake3::hash(&action.payload).as_bytes();
+        if action.input_digest != observed_input_digest {
+            return Err(BarrierError::CapabilityInvalid(
+                "input_digest da ação diverge do payload recebido".into(),
+            ));
+        }
+
+        // 1. Validação fail-closed do token de capacidade.
+        action.capability_token.verify(
+            action,
+            &self.capability_issuer_key,
+            self.binding.policy_digest,
+            now,
+        )?;
+
+        // 2. Admissão mediada da barreira (política, isolamento rootless e qualificação Ed25519).
+        let grant = match admit_mediated(
+            action.operation_id.as_bytes(),
+            action.channel,
+            Some(&self.binding),
+            Some(&self.qualification),
+            &self.qualification_key,
+            self.observed_engine,
+            self.observed_binary,
+            now,
+        ) {
+            Release::Mediated(grant) => *grant,
+            Release::Held(reason) => return Err(BarrierError::Held(reason)),
+        };
+
+        // 3. Execução mediada no alvo externo (único ponto de saída barrier -> world).
+        let output = executor
+            .apply_mediated(action, &grant)
+            .map_err(BarrierError::ExecutionFailed)?;
+
+        // 4. Emissão do WorkerExecutionRecord canônico assinado pela barreira.
+        let token_digest = action.capability_token.digest();
+        let mut evidence_refs = vec![
+            Digest32(grant.effect_digest),
+            Digest32(grant.policy_digest),
+            Digest32(grant.qualification_digest),
+            Digest32(token_digest),
+        ];
+        evidence_refs.extend(output.evidence_refs.into_iter().map(Digest32));
+
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Execute),
+            module_id: "arkhe-barrier".to_string(),
+            module_version: self.module_version.clone(),
+            input_digest: Digest32(action.input_digest),
+            output_digest: Digest32(output.output_digest),
+            evidence_refs,
+            confidence_bps: Some(10_000),
+            uncertainty_note: output.detail,
+            execution_id: action.operation_id.clone(),
+            formal_invariant_proof: None,
+        };
+
+        let mut signed = SignedWorkerExecutionRecord {
+            worker,
+            grant,
+            action_digest: action.digest(),
+            capability_token_digest: token_digest,
+            completed_at_unix: now,
+            barrier_public_key_hex: hex::encode(self.verifying_key_bytes()),
+            signature_hex: String::new(),
+        };
+        let sig = self.barrier_signing_key.sign(&signed.signing_bytes());
+        signed.signature_hex = hex::encode(sig.to_bytes());
+        Ok(signed)
+    }
 }
 
 /// Independently signed sandbox qualification document modeled on
@@ -343,8 +718,95 @@ mod tests {
     }
 
     #[test]
-    fn preemption_is_not_implemented() {
-        assert_eq!(preempt::preempt(), preempt::Preemption::NotImplemented);
+    fn qualified_effect_barrier_mediates_authorized_action_and_rejects_invalid_token() {
+        struct EchoExecutor;
+        impl MediatedWorldExecutor for EchoExecutor {
+            fn apply_mediated(
+                &self,
+                action: &AuthorizedAction,
+                _grant: &MediatedGrant,
+            ) -> Result<MediatedEffectOutput, String> {
+                Ok(MediatedEffectOutput {
+                    output_digest: *blake3::hash(&action.payload).as_bytes(),
+                    evidence_refs: vec![[42u8; 32]],
+                    detail: Some("efeito mediado concluído".into()),
+                })
+            }
+        }
+
+        let qual_signer = SigningKey::from_bytes(&[11u8; 32]);
+        let cap_signer = SigningKey::from_bytes(&[22u8; 32]);
+        let barrier_signer = SigningKey::from_bytes(&[33u8; 32]);
+        let engine = [2u8; 32];
+        let binary = [3u8; 32];
+        let spec = fully_mediated_spec();
+        let qual = signed_qualification(&qual_signer, &spec, engine, binary, 1000, 2000);
+        let binding = ChannelPolicyBinding {
+            policy_digest: [9u8; 32],
+            image: test_image(),
+            allowed_channels: vec![Channel::Filesystem],
+            isolation: spec,
+        };
+        let barrier = QualifiedEffectBarrier::new(
+            binding.clone(),
+            qual,
+            qual_signer.verifying_key().to_bytes(),
+            engine,
+            binary,
+            cap_signer.verifying_key().to_bytes(),
+            barrier_signer,
+            "0.1.0",
+        );
+
+        let payload = b"estado-externo-v1".to_vec();
+        let mut token = CapabilityToken {
+            token_id: "cap-001".into(),
+            operation_id: "op-barrier-1".into(),
+            actor: "operador-autorizado".into(),
+            capability_scope: "fs:write:/tmp/alvo".into(),
+            channel: Channel::Filesystem,
+            policy_digest: binding.policy_digest,
+            issued_at: 1000,
+            expires_at: 2000,
+            issuer_pubkey_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        token.sign(&cap_signer);
+
+        let action = AuthorizedAction {
+            operation_id: "op-barrier-1".into(),
+            actor: "operador-autorizado".into(),
+            capability_scope: "fs:write:/tmp/alvo".into(),
+            channel: Channel::Filesystem,
+            input_digest: *blake3::hash(&payload).as_bytes(),
+            payload,
+            capability_token: token,
+        };
+
+        let record = barrier
+            .execute_mediated(&action, 1500, &EchoExecutor)
+            .expect("execução mediada válida deve emitir WorkerExecutionRecord assinado");
+        assert_eq!(record.worker.module_id, "arkhe-barrier");
+        assert_eq!(record.worker.execution_id, "op-barrier-1");
+        record
+            .verify(&barrier.verifying_key_bytes())
+            .expect("assinatura Ed25519 da barreira deve verificar");
+
+        // Token expirado falha fechado
+        assert_eq!(
+            barrier
+                .execute_mediated(&action, 2500, &EchoExecutor)
+                .unwrap_err(),
+            BarrierError::CapabilityExpired
+        );
+
+        // Token forjado falha fechado
+        let mut forged = action.clone();
+        forged.capability_token.signature_hex = "00".repeat(64);
+        assert!(matches!(
+            barrier.execute_mediated(&forged, 1500, &EchoExecutor),
+            Err(BarrierError::CapabilityInvalid(_))
+        ));
     }
 
     #[test]

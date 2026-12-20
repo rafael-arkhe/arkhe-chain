@@ -11,6 +11,7 @@ on:
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-l10n/**"
       - "kernel/arkhe-safety-core/**"
+      - "orchestration/arkhe-runtime-client/**"
       - "orchestration/arkhe-telemetry/**"
       - "p2p/crates/common/arkhe-tee/**"
       - "probes/arkhe-observability/**"

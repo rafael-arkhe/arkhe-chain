@@ -19,8 +19,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.fleet_quarantine import (
+    SHADOW_SAFETY_INVARIANTS,
+    DiscreteVerdict,
+    ShadowEvalVerdict,
+    ShadowPromotionRequest,
+    VirtaxKvmExecutionEnvelope,
+)
+
 SHADOW_EVAL_DIVERGENCE_CODE = "shadow_eval_divergence"
 SHADOW_EVAL_BACKEND_ERROR_CODE = "shadow_eval_backend_error"
+VIRTAX_ENVELOPE_DOMAIN = b"ARKHE:L8:VIRTAX_KVM_ENVELOPE:v1\x00"
+SHADOW_PROMOTION_VERDICT_DOMAIN = b"ARKHE:L8:SHADOW_EVAL_VERDICT:v1\x00"
 
 
 class ShadowBackendError(RuntimeError):
@@ -471,6 +481,294 @@ class DeterministicShadowEvaluator:
             elapsed_ms=elapsed_ms,
         )
 
+    def evaluate_promotion(self, request: ShadowPromotionRequest) -> ShadowEvalVerdict:
+        """Avalia promoção de modelo, skill ou reparo RSI em perfil Virtax/KVM air-gapped.
+
+        Retorna veredito estritamente discreto (`Pass | Fail | Inconclusive`, sem `f64`
+        na decisão — `INV-ARKHE-02`), bloqueando promoção e sinalizando quarentena/HOLD
+        fail-closed em regressão (`INV-ARKHE-14`, `INV-ARKHE-15`, `INV-ARKHE-17`,
+        `INV-ARKHE-18`), falha de isolamento air-gapped (`-nic none`) ou timeout.
+        """
+        envelope_digest = compute_virtax_envelope_digest(request.envelope)
+        envelope_error = validate_virtax_kvm_envelope(request.envelope)
+        if envelope_error is not None:
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=tuple(sorted(set(request.violated_invariants))),
+                isolation_verified=False,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code=f"FAIL_CLOSED:{envelope_error}",
+            )
+
+        pre_violated = set(request.violated_invariants)
+        if request.autonomous_capability_expansion:
+            pre_violated.add("INV-ARKHE-18")
+        if pre_violated:
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.FAIL,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=tuple(sorted(pre_violated)),
+                isolation_verified=True,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_SAFETY_REGRESSION_BLOCKED",
+            )
+
+        expected_digest = canonical_effect_digest(
+            action=request.action,
+            modified_targets=request.modified_targets,
+            safety_invariants_ok=True,
+            violated_invariants=(),
+            metrics={},
+        )
+        shadow_req = ShadowActionRequest(
+            action=request.action,
+            goal=request.goal,
+            anchor=request.anchor,
+            step_index=request.step_index,
+            telemetry=dict(request.telemetry),
+            expected_effect=ShadowEffectSnapshot(
+                action=request.action,
+                digest=expected_digest,
+                modified_targets=request.modified_targets,
+                safety_invariants_ok=True,
+                violated_invariants=(),
+                metrics={},
+                metadata={
+                    "artifact_kind": request.artifact_kind,
+                    "artifact_digest": request.artifact_digest,
+                    "envelope_digest": envelope_digest,
+                },
+            ),
+            tolerance=0.0,
+            metadata={
+                "profile_id": request.envelope.profile_id,
+                "network_mode": request.envelope.network_mode,
+                "epoch_id": request.envelope.epoch_id,
+            },
+        )
+
+        started_ns = time.perf_counter_ns()
+        try:
+            simulated = self.backend.simulate(shadow_req)
+        except TimeoutError:
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=True,
+                timed_out=True,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_EVAL_TIMEOUT_FAIL_CLOSED",
+            )
+        except ShadowBackendError as exc:
+            msg = str(exc).lower()
+            is_timeout = "timeout" in msg
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=not (
+                    "-nic none" in msg or "air-gapped" in msg or "isolamento" in msg
+                ),
+                timed_out=is_timeout,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code=(
+                    "SHADOW_EVAL_TIMEOUT_FAIL_CLOSED"
+                    if is_timeout
+                    else "SHADOW_ISOLATION_FAILURE_FAIL_CLOSED"
+                ),
+            )
+        except Exception:
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=False,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_BACKEND_FAILURE_FAIL_CLOSED",
+            )
+
+        elapsed_ms_int = (time.perf_counter_ns() - started_ns) // 1_000_000
+        if elapsed_ms_int > request.envelope.timeout_ms:
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=True,
+                timed_out=True,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_EVAL_TIMEOUT_FAIL_CLOSED",
+            )
+
+        if not isinstance(simulated, ShadowEffectSnapshot):
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.INCONCLUSIVE,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=False,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_INVALID_SNAPSHOT_FAIL_CLOSED",
+            )
+
+        violated = set(simulated.violated_invariants)
+        safety_regressions = sorted(inv for inv in violated if inv in SHADOW_SAFETY_INVARIANTS)
+        if not simulated.safety_invariants_ok or violated or safety_regressions:
+            reported = tuple(sorted(violated)) or ("INV-ARKHE-15",)
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.FAIL,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=reported,
+                isolation_verified=True,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_SAFETY_REGRESSION_BLOCKED",
+            )
+
+        divergence_verdict = detect_shadow_divergence(
+            shadow_req.expected_effect,
+            simulated,
+            backend_name=self.backend.name,
+            tolerance=0.0,
+        )
+        if not divergence_verdict.is_converged:
+            extra_violated = (
+                divergence_verdict.divergence.violated_invariants
+                if divergence_verdict.divergence is not None
+                and divergence_verdict.divergence.violated_invariants
+                else ("INV-ARKHE-14",)
+            )
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.FAIL,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=tuple(sorted(set(extra_violated))),
+                isolation_verified=True,
+                timed_out=False,
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_DIVERGENCE_BLOCKED",
+            )
+
+        return _build_shadow_eval_verdict(
+            verdict=DiscreteVerdict.PASS,
+            request=request,
+            envelope_digest=envelope_digest,
+            violated_invariants=(),
+            isolation_verified=True,
+            timed_out=False,
+            promotion_allowed=True,
+            requires_quarantine=False,
+            reason_code="SHADOW_PROMOTION_APPROVED",
+        )
+
+
+def validate_virtax_kvm_envelope(envelope: VirtaxKvmExecutionEnvelope) -> str | None:
+    """Valida o envelope air-gapped Virtax/KVM em modo estritamente fail-closed."""
+    if not envelope.profile_id.strip():
+        return "VIRTAX_ENVELOPE_EMPTY_PROFILE"
+    if envelope.hypervisor != "virtax-kvm":
+        return "VIRTAX_INVALID_HYPERVISOR"
+    if not envelope.require_airgapped_nic_none or envelope.allow_external_network:
+        return "VIRTAX_AIRGAP_VIOLATION"
+    if "-nic none" not in envelope.network_mode:
+        return "VIRTAX_MISSING_NIC_NONE"
+    if (
+        isinstance(envelope.timeout_ms, bool)
+        or not isinstance(envelope.timeout_ms, int)
+        or envelope.timeout_ms <= 0
+    ):
+        return "VIRTAX_INVALID_TIMEOUT_MS"
+    if (
+        isinstance(envelope.memory_mb, bool)
+        or not isinstance(envelope.memory_mb, int)
+        or envelope.memory_mb <= 0
+    ):
+        return "VIRTAX_INVALID_MEMORY_MB"
+    if not envelope.policy_digest.strip():
+        return "VIRTAX_MISSING_POLICY_DIGEST"
+    return None
+
+
+def compute_virtax_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str:
+    """Calcula digest SHA-256 canônico do `VirtaxKvmExecutionEnvelope`."""
+    payload = {
+        "allow_external_network": bool(envelope.allow_external_network),
+        "epoch_id": int(envelope.epoch_id),
+        "hypervisor": str(envelope.hypervisor),
+        "max_stage": int(envelope.max_stage),
+        "memory_mb": int(envelope.memory_mb),
+        "network_mode": str(envelope.network_mode),
+        "policy_digest": str(envelope.policy_digest),
+        "profile_id": str(envelope.profile_id),
+        "require_airgapped_nic_none": bool(envelope.require_airgapped_nic_none),
+        "required_invariants": list(envelope.required_invariants),
+        "timeout_ms": int(envelope.timeout_ms),
+    }
+    return hashlib.sha256(VIRTAX_ENVELOPE_DOMAIN + _canonical_json_bytes(payload)).hexdigest()
+
+
+def _build_shadow_eval_verdict(
+    *,
+    verdict: DiscreteVerdict,
+    request: ShadowPromotionRequest,
+    envelope_digest: str,
+    violated_invariants: tuple[str, ...],
+    isolation_verified: bool,
+    timed_out: bool,
+    promotion_allowed: bool,
+    requires_quarantine: bool,
+    reason_code: str,
+) -> ShadowEvalVerdict:
+    payload = {
+        "artifact_digest": request.artifact_digest,
+        "artifact_kind": request.artifact_kind,
+        "envelope_digest": envelope_digest,
+        "isolation_verified": bool(isolation_verified),
+        "promotion_allowed": bool(promotion_allowed),
+        "reason_code": reason_code,
+        "requires_quarantine": bool(requires_quarantine),
+        "timed_out": bool(timed_out),
+        "verdict": verdict.value,
+        "violated_invariants": list(violated_invariants),
+    }
+    verdict_digest = hashlib.sha256(
+        SHADOW_PROMOTION_VERDICT_DOMAIN + _canonical_json_bytes(payload)
+    ).hexdigest()
+    return ShadowEvalVerdict(
+        verdict=verdict,
+        artifact_kind=request.artifact_kind,
+        artifact_digest=request.artifact_digest,
+        envelope_digest=envelope_digest,
+        violated_invariants=violated_invariants,
+        isolation_verified=isolation_verified,
+        timed_out=timed_out,
+        promotion_allowed=promotion_allowed,
+        requires_quarantine=requires_quarantine,
+        reason_code=reason_code,
+        verdict_digest_sha256=verdict_digest,
+    )
+
 
 @dataclass(frozen=True)
 class KvmVirtaxConfig:
@@ -787,5 +1085,7 @@ __all__ = [
     "ShadowVerdict",
     "build_shadow_evaluator_from_env",
     "canonical_effect_digest",
+    "compute_virtax_envelope_digest",
     "detect_shadow_divergence",
+    "validate_virtax_kvm_envelope",
 ]

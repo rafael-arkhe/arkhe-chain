@@ -6,6 +6,29 @@
   :root {
     --font-sans: var(--arkhe-font-sans);
     --font-mono: var(--arkhe-font-mono);
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+    --craft-duration-instant: 0ms;
+    --craft-duration-fast: 120ms;
+    --craft-duration-base: 180ms;
+    --craft-duration-deliberate: 240ms;
+    --craft-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --craft-ease-decelerate: cubic-bezier(0, 0, 0.2, 1);
+    --craft-ease-tactile: cubic-bezier(0.22, 1, 0.36, 1);
+    --craft-chart-surface: #0b1220;
+    --craft-chart-border: #5b7390;
+    --craft-chart-gridline: #5c738f;
+    --craft-chart-axis: #94a3b8;
+    --craft-chart-primary: #38bdf8;
+    --craft-chart-secondary: #c084fc;
+    --craft-chart-success: #34d399;
+    --craft-chart-warning: #fbbf24;
+    --craft-chart-danger: #f87171;
+    --craft-skeleton-base: #162235;
+    --craft-skeleton-highlight: #243652;
+    --craft-skeleton-border: #5b7390;
+    --craft-skeleton-duration: 1400ms;
   }
 
   body {
@@ -27,7 +50,7 @@
   }
   ::-webkit-scrollbar-thumb {
     background: var(--control);
-    border-radius: 3px;
+    border-radius: var(--radius-sm);
   }
   ::-webkit-scrollbar-thumb:hover {
     background: var(--control-strong);
@@ -53,26 +76,75 @@ mat-icon.mat-icon svg {
   font-family: var(--font-mono);
 }
 
-.terminal-glow {
-  box-shadow: 0 0 25px -5px rgba(6, 182, 212, 0.15);
+.craft-tabular {
+  font-variant-numeric: tabular-nums;
 }
 
-.glass-panel {
-  background: rgba(15, 23, 42, 0.75);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.craft-surface {
+  background-color: #0f172a;
+  border: 1px solid var(--craft-chart-border);
+  transition: border-color var(--craft-duration-base) var(--craft-ease-standard);
 }
 
-.glass-panel-elevated {
-  background: rgba(30, 41, 59, 0.7);
-  backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+.craft-surface-elevated {
+  background-color: #131e33;
+  border: 1px solid var(--craft-chart-border);
 }
 
-.ambient-grid {
-  background-image:
-    radial-gradient(circle at 15% 15%, rgba(76, 215, 246, 0.06) 0%, transparent 40%),
-    radial-gradient(circle at 85% 80%, rgba(78, 222, 163, 0.04) 0%, transparent 45%);
+.craft-loading-panel {
+  background-color: #0b1220;
+  border: 1px solid var(--craft-skeleton-border);
+}
+
+.craft-skeleton {
+  display: block;
+  min-height: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--craft-skeleton-border);
+  background: linear-gradient(
+    90deg,
+    var(--craft-skeleton-base) 25%,
+    var(--craft-skeleton-highlight) 50%,
+    var(--craft-skeleton-base) 75%
+  );
+  background-size: 200% 100%;
+  animation: preflightSkeletonSweep var(--craft-skeleton-duration) var(--craft-ease-standard) infinite;
+}
+
+.craft-status-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--craft-duration-fast) var(--craft-ease-tactile),
+    background-color var(--craft-duration-fast) var(--craft-ease-tactile);
+}
+
+@keyframes preflightSkeletonSweep {
+  from {
+    opacity: 0.65;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Angular Material tabs theme overrides for Preflight (dark navy + cyan) */
@@ -102,7 +174,7 @@ mat-icon.mat-icon svg {
 .preflight-tabs .mat-mdc-tab-header {
   background: rgba(2, 6, 23, 0.45);
   border-bottom: 1px solid rgba(30, 41, 59, 0.8);
-  border-radius: 0.75rem 0.75rem 0 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   padding-inline: 0.5rem;
 }
 
@@ -188,6 +260,37 @@ mat-icon.mat-icon svg {
   background-color: #22d3ee;
 }
 
+/* WCAG 2.2 SC 2.5.8 minimum target size (24x24px) */
+.preflight-target-min {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+/* Epistemic tau state palette — WCAG 2.2 AA (SC 1.4.3 >= 4.5:1 text, SC 1.4.11 >= 3:1 border on #0d1322) */
+.preflight-tau-verified {
+  background-color: #062c22;
+  color: #a7f3d0;
+  border-color: #10b981;
+}
+
+.preflight-tau-hold {
+  background-color: #350d16;
+  color: #fecdd3;
+  border-color: #f43f5e;
+}
+
+.preflight-tau-indeterminate {
+  background-color: #332105;
+  color: #fde68a;
+  border-color: #f59e0b;
+}
+
+.preflight-tau-not-demonstrated {
+  background-color: #1e293b;
+  color: #e2e8f0;
+  border-color: #94a3b8;
+}
+
 /* Print-only verification report container */
 #arkhe-print-report-root {
   display: none;
@@ -253,7 +356,7 @@ mat-icon.mat-icon svg {
     background: #fef2f2;
     border: 1px solid #fca5a5;
     padding: 6px 8px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     margin: 6px 0;
   }
 
@@ -262,7 +365,7 @@ mat-icon.mat-icon svg {
     font-weight: 700;
     font-size: 12px;
     padding: 4px 10px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     border: 1px solid #0f172a;
     white-space: nowrap;
   }
@@ -311,7 +414,7 @@ mat-icon.mat-icon svg {
 
   .arkhe-print-report .print-metric-card {
     border: 1px solid #cbd5e1;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     padding: 8px;
     break-inside: avoid;
   }
