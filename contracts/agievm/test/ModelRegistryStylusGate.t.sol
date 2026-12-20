@@ -158,7 +158,7 @@ contract EvmHubCoordinatorMock {
         if (approved) {
             cumulativeDeltaNormFp += recomputedDeltaNormFp;
             ledgerCount += 1;
-            registry.registerModel(idsAndPredecessor[1], targetModelAddress);
+            registry.registerModel(idsAndPredecessor[1], targetModelAddress, modelHashAfter);
         }
     }
 }
@@ -213,14 +213,16 @@ contract ModelRegistryStylusGateTest {
 
     /// 1. Bloqueia chamadas diretas a registerModel/setModel por endereços que não sejam o hub vinculado.
     function test_blocks_direct_calls_from_non_gate_addresses() public {
+        bytes32 preregHash = keccak256("prereg-stylus-gate-v1");
+
         // Endereço arbitrário (ou o próprio coprocessador stateless) não pode chamar registerModel.
         vm.prank(address(coprocessor));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModel(MODEL_ID_V2, address(modelV2));
+        registry.registerModel(MODEL_ID_V2, address(modelV2), preregHash);
 
         // Mesmo o deployer original não pode chamar registerModel, setModel, registerModelVersion nem registerModelVersionWithScheme após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModel(MODEL_ID_V2, address(modelV2));
+        registry.registerModel(MODEL_ID_V2, address(modelV2), preregHash);
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_ID_V2, address(modelV2));
@@ -228,18 +230,18 @@ contract ModelRegistryStylusGateTest {
         bytes32 schemeId = registry.PROOF_SCHEME_BN254_GROTH16_TEE_V1();
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2), preregHash);
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
-
-        vm.prank(address(coprocessor));
-        vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId, preregHash);
 
         vm.prank(address(coprocessor));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
-        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2), preregHash);
+
+        vm.prank(address(coprocessor));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId, preregHash);
 
         // Vinculação do gate é única e não pode ser reescrita.
         vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);
@@ -309,7 +311,7 @@ contract ModelRegistryStylusGateTest {
     function test_append_only_rejects_duplicate_model_id_even_from_stylus_gate() public {
         vm.prank(address(hubCoordinator));
         vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelAlreadyRegistered.selector, MODEL_ID_V1));
-        registry.registerModel(MODEL_ID_V1, address(modelV2));
+        registry.registerModel(MODEL_ID_V1, address(modelV2), keccak256("prereg-stylus-dup"));
 
         assert(registry.resolve(MODEL_ID_V1) == address(modelV1));
     }

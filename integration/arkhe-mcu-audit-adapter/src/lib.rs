@@ -11,7 +11,9 @@
 //!   `arkhe-kernel` e uma [`InclusionProof`] `AKG-MMR-v2` de tamanho O(log N).
 
 use arkhe_safety_core::{SignedContainmentEventFrame, CONTAINMENT_EVENT_FRAME_BYTES};
-use arkhe_wormgraph::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
+use arkhe_wormgraph::akg_mmr::{
+    verify_inclusion_proof, Digest32, InclusionProof, MmrWormGraph, WorkloadIdentity,
+};
 use ed25519_dalek::VerifyingKey;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -96,10 +98,18 @@ impl McuAuditStore {
         }
 
         let payload = encode_wormgraph_payload(&envelope);
+        let workload_id = WorkloadIdentity::new(
+            Digest32::blake3(b"AKG:MCU:AUDIT:WORKLOAD:v1", mcu_verifying_key.as_bytes()),
+            option_env!("ARKHE_COMMIT_SHA")
+                .filter(|sha| !sha.trim().is_empty())
+                .unwrap_or("7402f315e0000000000000000000000000000000"),
+        );
         let leaf_index = self.graph.len();
-        let record_hash = self
-            .graph
-            .append(payload, envelope.signed_frame.frame.mcu_uptime_ms);
+        let record_hash = self.graph.append(
+            workload_id,
+            payload,
+            envelope.signed_frame.frame.mcu_uptime_ms,
+        )?;
         let mmr_root = self.graph.root();
         let inclusion_proof = self
             .graph
