@@ -54,7 +54,17 @@ contract SafetyPlaneVetoHashContractTest is Test {
         );
         ECDSAVerifier ecdsaVerifier = new ECDSAVerifier();
         prodPlane = new SafetyPlane(policyRegistry);
-        prodPlane.setActivePolicy(POLICY_ID, 1);
+        prodPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         prodPlane.setModelAllowed(MODEL_ID, true);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
         prodPlane.setSignatureVerifier(ecdsaVerifier);

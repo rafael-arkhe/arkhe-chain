@@ -82,7 +82,17 @@ contract SafetyPlaneDeployContractTest is Test {
         );
         prodPlane = new SafetyPlane(policyRegistry);
         prodPlane.setSignatureVerifier(verifier);
-        prodPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: POLICY_HASH,
+                activatedAt: 0
+            })
+        );
         prodPlane.setModelAllowed(MODEL_ID, true);
         prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
