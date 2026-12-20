@@ -36,6 +36,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
     event ActivePolicyUpdated(bytes32 indexed policyId, uint256 indexed version);
+    event PolicyEpochAdvanced(uint64 indexed previousEpoch, uint64 indexed newEpoch);
     event CircuitBreakerUpdated(bool tripped, address indexed guardian);
     event ModelPausedUpdated(bytes32 indexed modelId, bool paused, address indexed guardian);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed, address indexed guardian);
@@ -126,6 +127,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
 
     bytes32 public activePolicyId;
     uint256 public activePolicyVersion;
+    uint64 private _policyEpoch;
     bool public requireRegisteredClaim;
     bool public requireActionScope;
 
@@ -301,6 +303,18 @@ contract SafetyPlane is ISafetyPlaneV2 {
         emit SignatureVerifierUpdated(address(verifier));
     }
 
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (uint64) {
+        return _policyEpoch;
+    }
+
+    function _advancePolicyEpoch() internal {
+        uint64 previous = _policyEpoch;
+        uint64 next = previous + 1;
+        _policyEpoch = next;
+        emit PolicyEpochAdvanced(previous, next);
+    }
+
     /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
     function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
         (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
@@ -309,18 +323,21 @@ contract SafetyPlane is ISafetyPlaneV2 {
         }
         activePolicyId = policyId;
         activePolicyVersion = version;
+        _advancePolicyEpoch();
         emit ActivePolicyUpdated(policyId, version);
     }
 
     /// @notice Ativa ou desativa o gancho opcional de verificação de alegação tipada AEGIS em `policyRegistry`.
     function setRequireRegisteredClaim(bool required) external onlyAdmin {
         requireRegisteredClaim = required;
+        _advancePolicyEpoch();
         emit RequireRegisteredClaimUpdated(required);
     }
 
     /// @notice Ativa ou desativa a exigência estrita de `actionScope != bytes32(0)` quando a política ativa define escopo.
     function setRequireActionScope(bool required) external onlyAdmin {
         requireActionScope = required;
+        _advancePolicyEpoch();
         emit RequireActionScopeUpdated(required);
     }
 

@@ -85,6 +85,10 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function currentPolicyEpoch() external pure override returns (uint64) {
+        revert("safety-plane-unavailable");
+    }
+
     function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("safety-plane-unavailable");
     }

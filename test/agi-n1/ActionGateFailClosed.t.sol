@@ -18,6 +18,10 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
+    function currentPolicyEpoch() external pure override returns (uint64) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
     function getGuardianAi(GuardianRole) external pure override returns (address) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }

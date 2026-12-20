@@ -205,7 +205,8 @@ contract Stage3VerifiersTest {
     function test_eip1271_valid_wallet_approves_and_emits_s3_receipt() public {
         MockEip1271Wallet wallet = new MockEip1271Wallet();
         bytes memory sig = bytes("dao-multisig-proof-01");
-        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 digest =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         wallet.configure(digest, sig);
 
         bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
@@ -236,7 +237,14 @@ contract Stage3VerifiersTest {
         );
 
         ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            abi.encodePacked(address(wallet)),
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
 
         assert(res.approved);
@@ -261,7 +269,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             hex"01",
             abi.encodePacked(address(wrongWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rWrong.approved);
         assert(rWrong.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -274,7 +283,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             hex"01",
             abi.encodePacked(address(revertingWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rRev.approved);
         assert(rRev.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -287,7 +297,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             hex"01",
             abi.encodePacked(address(writingWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rWrite.approved);
         assert(rWrite.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -301,21 +312,30 @@ contract Stage3VerifiersTest {
             PROMPT,
             hex"01",
             abi.encodePacked(address(griefWallet)),
-            ReasonCodes.SCHEME_EIP1271
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rGas.approved);
         assert(rGas.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // 5. EOA (sem bytecode) rejeitado para EIP-1271
         ActionGate.GateResult memory rEoa = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"01", abi.encodePacked(ecdsaSigner), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            hex"01",
+            abi.encodePacked(ecdsaSigner),
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rEoa.approved);
         assert(rEoa.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
 
     function test_p256_stylus_approves_valid_low_s_and_emits_s3_receipt() public {
-        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 digest =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         stylusVerifier.approveCall(digest, P256_R, P256_S_LOW, P256_QX, P256_QY);
 
         bytes memory sig = abi.encodePacked(P256_R, P256_S_LOW);
@@ -348,8 +368,16 @@ contract Stage3VerifiersTest {
             ReasonCodes.SCHEME_P256_SECP256R1
         );
 
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
 
         assert(res.approved);
         assert(res.reasonCode == ReasonCodes.APPROVED);
@@ -358,7 +386,8 @@ contract Stage3VerifiersTest {
     }
 
     function test_p256_rejects_high_s_invalid_points_and_reverting_stylus() public {
-        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 digest =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         bytes32 highS = bytes32(P256_N - uint256(P256_S_LOW));
         bytes memory validPubkey = abi.encodePacked(P256_QX, P256_QY);
 
@@ -375,7 +404,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(P256_R, highS),
             validPubkey,
-            ReasonCodes.SCHEME_P256_SECP256R1
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rHighS.approved);
         assert(rHighS.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -388,7 +418,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(P256_R, P256_S_LOW),
             abi.encodePacked(bytes32(0), bytes32(0)),
-            ReasonCodes.SCHEME_P256_SECP256R1
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rInf.approved);
         assert(rInf.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -401,7 +432,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(P256_R, P256_S_LOW),
             abi.encodePacked(bytes32(P256_P), P256_QY),
-            ReasonCodes.SCHEME_P256_SECP256R1
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rNonCanon.approved);
         assert(rNonCanon.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -415,7 +447,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(P256_R, P256_S_LOW),
             validPubkey,
-            ReasonCodes.SCHEME_P256_SECP256R1
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(!rTrap.approved);
         assert(rTrap.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -427,12 +460,21 @@ contract Stage3VerifiersTest {
 
         // Habilita RIP-7212, mas sem código em 0x0100 -> deve cair no fallback Stylus.
         gate.setRip7212Enabled(true);
-        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 digest1 =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         stylusVerifier.approveCall(digest1, P256_R, P256_S_LOW, P256_QX, P256_QY);
 
         vm.expectCall(address(stylusVerifier), abi.encodeWithSelector(IP256StylusVerifier.verify.selector), 1);
-        ActionGate.GateResult memory rFallback =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
+        ActionGate.GateResult memory rFallback = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assert(rFallback.approved);
 
         // Agora instala o pré-compilado mock em 0x0100 -> caminho rápido aprova sem nova chamada ao Stylus
@@ -440,8 +482,16 @@ contract Stage3VerifiersTest {
         MockRip7212Precompile precompileImpl = new MockRip7212Precompile();
         vm.etch(RIP7212_ADDR, address(precompileImpl).code);
 
-        ActionGate.GateResult memory rFast =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
+        ActionGate.GateResult memory rFast = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            2,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assert(rFast.approved);
     }
 
@@ -450,7 +500,8 @@ contract Stage3VerifiersTest {
             keccak256("ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)");
 
         // 1. ECDSA
-        bytes32 ecdsaDigest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 ecdsaDigest =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, ecdsaDigest);
         vm.recordLogs();
         ActionGate.GateResult memory rEcdsa = gate.executeAction(
@@ -460,7 +511,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(r, s, v),
             abi.encodePacked(ecdsaSigner),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(rEcdsa.approved);
         VmStage3.Log[] memory logs1 = vm.getRecordedLogs();
@@ -473,10 +525,19 @@ contract Stage3VerifiersTest {
         // 2. EIP-1271
         MockEip1271Wallet wallet = new MockEip1271Wallet();
         bytes memory wSig = bytes("multisig-s3-parity");
-        wallet.configure(gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT), wSig);
+        wallet.configure(
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch()), wSig
+        );
         vm.recordLogs();
         ActionGate.GateResult memory r1271 = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, wSig, abi.encodePacked(address(wallet)), ReasonCodes.SCHEME_EIP1271
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            wSig,
+            abi.encodePacked(address(wallet)),
+            ReasonCodes.SCHEME_EIP1271,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(r1271.approved);
         VmStage3.Log[] memory logs2 = vm.getRecordedLogs();
@@ -486,7 +547,8 @@ contract Stage3VerifiersTest {
         assert(rec2.topics[1] == r1271.receiptHash);
 
         // 3. P-256 Stylus
-        bytes32 p256Digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 p256Digest =
+            gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         stylusVerifier.approveCall(p256Digest, P256_R, P256_S_LOW, P256_QX, P256_QY);
         vm.recordLogs();
         ActionGate.GateResult memory rP256 = gate.executeAction(
@@ -496,7 +558,8 @@ contract Stage3VerifiersTest {
             PROMPT,
             abi.encodePacked(P256_R, P256_S_LOW),
             abi.encodePacked(P256_QX, P256_QY),
-            ReasonCodes.SCHEME_P256_SECP256R1
+            ReasonCodes.SCHEME_P256_SECP256R1,
+            gate.safetyPlane().currentPolicyEpoch()
         );
         assert(rP256.approved);
         VmStage3.Log[] memory logs3 = vm.getRecordedLogs();

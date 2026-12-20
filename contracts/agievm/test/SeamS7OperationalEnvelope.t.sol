@@ -72,7 +72,7 @@ contract SeamS7OperationalEnvelopeTest is Test {
         view
         returns (bytes32 msgHash, bytes memory sig)
     {
-        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
+        msgHash = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT, gate.safetyPlane().currentPolicyEpoch());
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, msgHash);
         sig = abi.encodePacked(r, s, v);
     }
@@ -147,8 +147,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         assertEq(enforcedDigest, authorityDigest);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        ActionGate.GateResult memory res =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertTrue(res.approved, "ActionGate deve aprovar token dentro do envelope");
         assertEq(res.reasonCode, ReasonCodes.APPROVED);
         assertEq(gate.receiptSeamS7Digest(res.receiptHash), authorityDigest);
@@ -193,8 +201,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
 
         // Mesmo reapresentando no ActionGate com o modelId original, o token permanece revogado em G_FAIL.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory res =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(res.approved, "ActionGate deve rejeitar token revogado por violacao de modelo");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_MODEL_MISMATCH());
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL);
@@ -234,8 +250,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         assertTrue(seamS7.revokedDigests(authorityDigest), "digest deve ser marcado como revogado");
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory res =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(res.approved, "ActionGate deve rejeitar token revogado por violacao de chainId");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_CHAIN_MISMATCH());
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL);
@@ -298,8 +322,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
 
         // Enquanto em HOLD, ActionGate deve rejeitar em G_FAIL sem chamar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        ActionGate.GateResult memory resHeld =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resHeld = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(resHeld.approved, "ActionGate deve bloquear token em HOLD");
         assertEq(resHeld.reasonCode, seamS7.REASON_ENVELOPE_LATENCY_EXCEEDED());
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL);
@@ -313,8 +345,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         vm.prank(governance);
         seamS7.releaseAuthorityHold(proposalHash, modelId, msgHash, signerKey);
 
-        ActionGate.GateResult memory resRecovered =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resRecovered = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertTrue(resRecovered.approved, "ActionGate deve aprovar apos liberacao de HOLD pela governanca");
         assertEq(resRecovered.reasonCode, ReasonCodes.APPROVED);
         assertEq(gate.receiptSeamS7Digest(resRecovered.receiptHash), authorityDigest);
@@ -349,8 +389,16 @@ contract SeamS7OperationalEnvelopeTest is Test {
         seamS7.releaseAuthorityHold(proposalHash, modelId, msgHash, signerKey);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory res =
-            gate.executeAction(proposalHash, modelId, 1, PROMPT, sig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            proposalHash,
+            modelId,
+            1,
+            PROMPT,
+            sig,
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(res.approved, "ActionGate deve bloquear token revogado por hardware incompativel");
         assertEq(res.reasonCode, seamS7.REASON_ENVELOPE_HARDWARE_MISMATCH());
         assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL);

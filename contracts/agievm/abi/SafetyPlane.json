@@ -521,6 +521,19 @@
     },
     {
       "inputs": [],
+      "name": "currentPolicyEpoch",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "defaultMaxGas",
       "outputs": [
         {
@@ -2288,6 +2301,25 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "uint64",
+          "name": "previousEpoch",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "newEpoch",
+          "type": "uint64"
+        }
+      ],
+      "name": "PolicyEpochAdvanced",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -2815,7 +2847,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
+  "abi_sha256": "5d221b8aacccd3d1ea3cbb07e9cde9e3cfbf8982b0c053dbcebffcc55a9e6911",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

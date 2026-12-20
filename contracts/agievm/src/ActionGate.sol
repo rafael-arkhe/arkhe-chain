@@ -622,7 +622,8 @@ contract ActionGate {
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
-        bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+        bytes32 htnDigest =
+            keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash, req.policyEpoch));
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -865,6 +866,14 @@ contract ActionGate {
             (bool allowed, bytes32 safetyReason) = _evaluateSafetyPlane(req, signerKey, isV2);
             if (!allowed) {
                 return _shortCircuitGFail(safetyReason, req.proposalHash);
+            }
+        }
+
+        // 1a. Validação obrigatória fail-closed da época de política do SafetyPlane (antes de assinatura e chat())
+        {
+            (bool epochOk, bytes32 epochReason) = _verifyPolicyEpoch(req.policyEpoch);
+            if (!epochOk) {
+                return _shortCircuitGFail(epochReason, req.proposalHash);
             }
         }
 
@@ -1474,6 +1483,17 @@ contract ActionGate {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    function _verifyPolicyEpoch(uint64 expectedPolicyEpoch) internal view returns (bool ok, bytes32 reasonCode) {
+        try safetyPlane.currentPolicyEpoch() returns (uint64 activeEpoch) {
+            if (expectedPolicyEpoch != activeEpoch) {
+                return (false, ReasonCodes.REJECTED_STALE_POLICY_EPOCH);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_STALE_POLICY_EPOCH);
+        }
     }
 
     function _evaluateSafetyPlane(ActionRequestV2 memory req, bytes32 signerKey, bool isV2)

@@ -151,6 +151,7 @@ contract DeployStage3SeamTest is Test {
         req.planId = keccak256("plan-deploy-stage3-seam");
         req.stepIndex = 1;
         req.parentReceiptHash = bytes32(0);
+        req.policyEpoch = d.safetyPlane.currentPolicyEpoch();
 
         bytes32 digest = d.gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(ANVIL_DEFAULT_PK, digest);

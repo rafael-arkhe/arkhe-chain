@@ -52,7 +52,8 @@ contract ModelRegistryVersionLockTest is Test {
         view
         returns (bytes memory sig, bytes memory pubkey)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest =
+            gate.computeMessageHash(proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch());
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
         pubkey = abi.encodePacked(signer);
@@ -237,8 +238,16 @@ contract ModelRegistryVersionLockTest is Test {
 
         // Chamada no ActionGate sem prova duplo fator / TEE deve falhar com REJECTED_MISSING_TEE_ATTESTATION.
         (bytes memory sig1, bytes memory pubkey) = _signAction(PROPOSAL_HASH, teeModelId, 1, PROMPT);
-        ActionGate.GateResult memory resNoTee =
-            gate.executeAction(PROPOSAL_HASH, teeModelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resNoTee = gate.executeAction(
+            PROPOSAL_HASH,
+            teeModelId,
+            1,
+            PROMPT,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(resNoTee.approved);
         assertEq(resNoTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
 
@@ -254,8 +263,16 @@ contract ModelRegistryVersionLockTest is Test {
             "arkhe-zk", "1.1.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
 
-        ActionGate.GateResult memory resDeprecated =
-            gate.executeAction(PROPOSAL_HASH, teeModelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory resDeprecated = gate.executeAction(
+            PROPOSAL_HASH,
+            teeModelId,
+            1,
+            PROMPT,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch()
+        );
         assertFalse(resDeprecated.approved);
         assertEq(resDeprecated.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
     }

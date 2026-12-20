@@ -24,6 +24,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     bool public constant IS_STAGE0_STUB = true;
 
     address public immutable deployer;
+    uint64 private _policyEpoch;
     bool public vetoAll;
     mapping(bytes32 => bool) public vetoedProposal;
     mapping(bytes32 => bool) public vetoedModel;
@@ -133,6 +134,22 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
 
     /// @inheritdoc IGuardianHierarchy
     function rotateWarden(uint8, address) external override onlyDeployer {}
+
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (uint64) {
+        return _policyEpoch;
+    }
+
+    /// @notice Define a época de política simulada no stub para testes do Stage 0.
+    function setPolicyEpoch(uint64 newEpoch) external onlyDeployer {
+        _policyEpoch = newEpoch;
+    }
+
+    /// @notice Avança em +1 a época de política simulada no stub para testes de mudança de regra.
+    function advancePolicyEpoch() external onlyDeployer returns (uint64) {
+        _policyEpoch += 1;
+        return _policyEpoch;
+    }
 
     /// @notice Ativa ou desativa veto global para testes do Stage 0.
     function setVetoAll(bool veto) external onlyDeployer {
