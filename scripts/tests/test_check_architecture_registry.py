@@ -1045,6 +1045,134 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_edge_path)
             self.assertIn("verificador desconhecido", str(edge_ctx.exception))
 
+    def test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier(self) -> None:
+        """Garante falha fechada em CI para crates *-mcp não registrados ou *-verify duplicados."""
+        # 1. Confirmar que o workflow reutilizável aciona check_architecture_registry.py.
+        reusable_wf = (ROOT / ".github/workflows/reusable-architecture-guard.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("scripts/check_architecture_registry.py", reusable_wf)
+
+        # 2. Confirmar que o schema em architecture-registry.toml declara ambas as listas canônicas.
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        self.assertIn("arkhe-provenance-mcp", registry.get("canonical_mcp_servers", {}))
+        self.assertIn("arkhe-verify-core", registry.get("canonical_verifiers", {}))
+
+        def _seed_valid_arkhe_chain(repo_root: Path) -> None:
+            self._create_minimal_arkhe_chain(repo_root)
+            for section in ("reserved_crates", "domain_crates"):
+                for crate_name, spec in registry.get(section, {}).items():
+                    if spec.get("owner_repo") != "rafael-arkhe/arkhe-chain":
+                        continue
+                    crate_dir = repo_root / spec["canonical_path"]
+                    crate_dir.mkdir(parents=True, exist_ok=True)
+                    (crate_dir / "Cargo.toml").write_text(
+                        f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\n',
+                        encoding="utf-8",
+                    )
+
+        def _run_guard(
+            repo_root: Path, repo_name: str = "rafael-arkhe/arkhe-chain"
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--repo-root",
+                    str(repo_root),
+                    "--repo",
+                    repo_name,
+                    "--registry",
+                    str(REGISTRY_PATH),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # 3. Baseline válido com servidor MCP e verificador canônicos nos caminhos corretos deve passar.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_valid_arkhe_chain(root)
+            mcp_dir = root / "packaging/core/crates/arkhe-provenance-mcp"
+            mcp_dir.mkdir(parents=True, exist_ok=True)
+            (mcp_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-provenance-mcp"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            proc_ok = _run_guard(root)
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stdout + proc_ok.stderr)
+
+            # 4. Novo crate *-mcp fora da lista canônica deve falhar fechado (exit code 1).
+            rogue_mcp = root / "crates/shadow-mcp"
+            rogue_mcp.mkdir(parents=True)
+            (rogue_mcp / "Cargo.toml").write_text(
+                '[package]\nname = "shadow-mcp"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            proc_mcp = _run_guard(root)
+            self.assertEqual(proc_mcp.returncode, 1, msg=proc_mcp.stdout + proc_mcp.stderr)
+            self.assertIn("Servidor MCP não registrado 'shadow-mcp'", proc_mcp.stderr)
+
+        # 5. Novo crate *-verify fora da lista canônica deve falhar fechado (exit code 1).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_valid_arkhe_chain(root)
+            rogue_verify = root / "crates/rogue-verify"
+            rogue_verify.mkdir(parents=True)
+            (rogue_verify / "Cargo.toml").write_text(
+                '[package]\nname = "rogue-verify"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            proc_verify = _run_guard(root)
+            self.assertEqual(proc_verify.returncode, 1, msg=proc_verify.stdout + proc_verify.stderr)
+            self.assertIn(
+                "Verificador não registrado ou duplicado 'rogue-verify'", proc_verify.stderr
+            )
+
+        # 6. Verificador canônico duplicado fora do caminho canônico deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_valid_arkhe_chain(root)
+            dup_verify = root / "crates/arkhe-verify-cli"
+            dup_verify.mkdir(parents=True)
+            (dup_verify / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-verify-cli"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            proc_dup = _run_guard(root)
+            self.assertEqual(proc_dup.returncode, 1, msg=proc_dup.stdout + proc_dup.stderr)
+            self.assertIn(
+                "Verificador canônico 'arkhe-verify-cli' fora do caminho canônico",
+                proc_dup.stderr,
+            )
+
+        # 7. Schema deve falhar fechado se canonical_path contiver traversal em canonical_mcp_servers.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "bad-mcp-registry.toml"
+            bad_reg.write_text(
+                REGISTRY_PATH.read_text(encoding="utf-8").replace(
+                    "[canonical_mcp_servers.arkhe-provenance-mcp]\n"
+                    'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                    'canonical_path = "packaging/core/crates/arkhe-provenance-mcp"',
+                    "[canonical_mcp_servers.arkhe-provenance-mcp]\n"
+                    'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                    'canonical_path = "../escape-mcp"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                check_architecture_registry.load_registry(bad_reg)
+            self.assertIn("canonical_mcp_servers", str(ctx.exception))
+
+
+def test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier"
+    ).test_fails_closed_on_unregistered_mcp_server_or_duplicate_verifier()
+
 
 if __name__ == "__main__":
     unittest.main()
