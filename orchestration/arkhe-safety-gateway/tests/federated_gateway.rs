@@ -1195,8 +1195,8 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
 async fn federated_quarantine_broadcast_bounds_latency_under_stalled_peer() {
     use arkhe_federation_proto::{
         sign_quarantine_ack, verify_quarantine_order, CoherenceReport, FederationQuarantineService,
-        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
-        PROTOCOL_VERSION,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
+        QuarantineAck, PROTOCOL_VERSION,
     };
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -1250,6 +1250,7 @@ async fn federated_quarantine_broadcast_bounds_latency_under_stalled_peer() {
                 acked_at_unix: 1_735_000_900,
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             let signing_key = if self.corrupt_ack.load(Ordering::SeqCst) {
                 &self.rogue_key
@@ -1520,8 +1521,8 @@ async fn federated_quarantine_broadcast_bounds_latency_under_stalled_peer() {
 async fn federated_quarantine_broadcast_enforces_max_concurrent_peers_cap() {
     use arkhe_federation_proto::{
         sign_quarantine_ack, verify_quarantine_order, CoherenceReport, FederationQuarantineService,
-        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
-        PROTOCOL_VERSION,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
+        QuarantineAck, PROTOCOL_VERSION,
     };
     use arkhe_safety_gateway::relayer::{
         QuarantineMeshConfig, QuarantinePeerEndpoint, UnconfiguredSafetyPlaneClient,
@@ -1590,6 +1591,7 @@ async fn federated_quarantine_broadcast_enforces_max_concurrent_peers_cap() {
                 acked_at_unix: 1_735_000_900,
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             sign_quarantine_ack(&mut ack, &self.peer_key);
             Ok(Response::new(ack))
