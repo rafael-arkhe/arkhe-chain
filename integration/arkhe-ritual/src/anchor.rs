@@ -385,6 +385,50 @@ pub async fn sign_and_attest_checkpoint<G: RitualAnchorGateway>(
     Ok(checkpoint)
 }
 
+/// Resultado comitado da folha de recibo e do binding MMR prontos para atestação externa.
+#[derive(Debug, Clone)]
+pub struct CommittedReceiptBinding {
+    pub binding: CheckpointBinding,
+    pub position: u64,
+    pub record: Hash,
+    pub proof: InclusionProof,
+    pub receipt: Envelope,
+    pub authorization: Envelope,
+}
+
+/// Persiste a folha de recibo no log SQL, calcula o binding e a prova MMR
+/// e encerra a transação `FOR UPDATE` antes de qualquer chamada externa ao gateway.
+pub async fn commit_receipt_leaf_and_binding(
+    _pool: &PgPool,
+    _tenant: Uuid,
+    _effect: Hash,
+    _audit_key: &VerifyingKey,
+) -> Result<CommittedReceiptBinding> {
+    Err(Error::Rejected(
+        "commit_receipt_leaf_and_binding aguardando implementação",
+    ))
+}
+
+/// Assina e atesta um [`CommittedReceiptBinding`] já comitado junto ao
+/// `arkhe-anchor-gateway`, devolvendo o [`InclusionPackage`] completo.
+pub async fn attest_committed_checkpoint<G: RitualAnchorGateway>(
+    committed: CommittedReceiptBinding,
+    log_id: Hash,
+    checkpoint_key: &SigningKey,
+    gateway: &G,
+) -> Result<InclusionPackage> {
+    let checkpoint =
+        sign_and_attest_checkpoint(&committed.binding, log_id, checkpoint_key, gateway).await?;
+    Ok(InclusionPackage {
+        checkpoint,
+        position: committed.position,
+        record: committed.record,
+        proof: committed.proof,
+        receipt: committed.receipt,
+        authorization: committed.authorization,
+    })
+}
+
 /// Experimental SQL-backed append log, with serialization shared with admission.
 /// Host must protect DB permissions; checkpoint time and witness cosignatures are
 /// sourced from `arkhe-anchor-gateway` (RFC 3161 CMS + Ed25519 witness quorum).
