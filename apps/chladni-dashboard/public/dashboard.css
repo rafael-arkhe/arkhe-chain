@@ -75,6 +75,9 @@
   --border-skip: #38bdf8;
 
   /* Anti-AI-slop craft tokens (motion, data-viz WCAG 1.4.11 >= 3:1, structured loading) */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
   --craft-duration-instant: 0ms;
   --craft-duration-fast: 120ms;
   --craft-duration-base: 180ms;
@@ -112,7 +115,7 @@ body {
   background: var(--surface-skip);
   color: var(--fg-skip);
   border: 2px solid var(--border-skip);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   padding: 8px 14px;
   font-size: 0.85em;
   font-weight: bold;
@@ -169,7 +172,7 @@ header p {
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   padding: 16px;
   position: relative;
   transition: border-color var(--craft-duration-base) var(--craft-ease-standard);
@@ -206,7 +209,7 @@ header p {
 .chladni-canvas {
   width: 100%;
   height: 200px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   margin-top: 10px;
   display: block;
   cursor: crosshair;
@@ -237,7 +240,7 @@ header p {
 .chain-badge {
   display: inline-block;
   padding: 2px 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 0.7em;
   margin-left: 8px;
 }
@@ -246,7 +249,7 @@ header p {
 #event-log {
   background: var(--bg-deep);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   padding: 12px;
   max-height: 220px;
   overflow-y: auto;
@@ -262,7 +265,7 @@ header p {
   display: inline-block;
   width: 8px;
   height: 8px;
-  border-radius: 50%;
+  border-radius: var(--radius-lg);
   margin-right: 6px;
   border: 1px solid transparent;
 }
@@ -274,7 +277,7 @@ header p {
   color: var(--fg-btn);
   border: 1px solid var(--border-btn);
   padding: 8px 14px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   font-family: monospace;
   font-size: 0.8em;
@@ -300,7 +303,7 @@ header p {
   color: var(--text-faint);
   background: var(--bg-deep);
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-hi);
   vertical-align: middle;
 }
@@ -323,14 +326,14 @@ header p {
 .bar-bg {
   background: var(--craft-chart-surface);
   border: 1px solid var(--craft-chart-border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   height: 8px;
   overflow: hidden;
   margin-top: 6px;
 }
 .bar-fill {
   height: 100%;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   transition: width var(--craft-duration-base) var(--craft-ease-standard), background-color var(--craft-duration-base) var(--craft-ease-standard);
 }
 .sparkline {
@@ -340,7 +343,7 @@ header p {
   display: block;
   background: var(--craft-chart-surface);
   border: 1px solid var(--craft-chart-border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 .sparkline path {
   fill: none;
@@ -368,7 +371,7 @@ header p {
   border: 1px solid var(--border-hi);
   border-left: 3px solid var(--accent);
   padding: 10px 16px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 0.8em;
   color: var(--text);
   max-width: 320px;
@@ -413,13 +416,13 @@ header p {
   padding: 10px;
   background: var(--bg-deep);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   margin-top: 8px;
 }
 .fail-closed-indicator .dot {
   width: 12px;
   height: 12px;
-  border-radius: 50%;
+  border-radius: var(--radius-lg);
   background: var(--success);
   flex-shrink: 0;
 }
@@ -434,7 +437,7 @@ header p {
   display: block;
   background: var(--craft-chart-surface);
   border: 1px solid var(--craft-chart-border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 .section-header {
   color: var(--accent);
@@ -451,7 +454,7 @@ header p {
   margin-top: 10px;
   padding: 8px;
   background: var(--bg-deep);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 0.75em;
   max-height: 180px;
   overflow-y: auto;
@@ -466,7 +469,7 @@ header p {
   background: var(--border);
   border: 1px solid var(--border-hi);
   color: var(--accent);
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 #copyResponse:hover { background: var(--border-hi); }
@@ -489,7 +492,7 @@ header p {
   border: 1px solid var(--border-header-ctrl);
   color: var(--fg-header-ctrl);
   padding: 6px 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   cursor: pointer;
   font-family: inherit;
   font-size: 0.78em;
@@ -620,7 +623,7 @@ button:focus-visible, summary:focus-visible, #chladniCanvas:focus-visible, .chla
   background: var(--surface-btn);
   color: var(--fg-btn);
   border: 1px solid var(--border-btn);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   padding: 4px 10px;
   min-width: 24px;
   min-height: 24px;
@@ -641,7 +644,7 @@ button:focus-visible, summary:focus-visible, #chladniCanvas:focus-visible, .chla
   margin-top: 8px;
   background: var(--bg-deep);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 0.74em;
 }
 .chladni-substrates summary {
@@ -668,7 +671,7 @@ button:focus-visible, summary:focus-visible, #chladniCanvas:focus-visible, .chla
   background: rgba(5, 5, 16, 0.92);
   border: 1px solid var(--accent);
   color: var(--accent);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   padding: 3px 8px;
   font-size: 0.7em;
   white-space: nowrap;
@@ -679,7 +682,7 @@ button:focus-visible, summary:focus-visible, #chladniCanvas:focus-visible, .chla
 #identityHwBadge {
   display: inline-block;
   padding: 3px 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 0.7em;
   letter-spacing: 0.5px;
   border: 1px solid var(--text-dim);
@@ -708,7 +711,7 @@ button:focus-visible, summary:focus-visible, #chladniCanvas:focus-visible, .chla
 .craft-skeleton {
   display: block;
   min-height: 14px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--craft-skeleton-border);
   background: var(--craft-skeleton-base);
   animation: craftSkeletonSweep var(--craft-skeleton-duration) var(--craft-ease-standard) infinite alternate;
@@ -763,7 +766,7 @@ body.light #identityHwBadge {background:var(--bg-deep);color:#334155;border-colo
   background: var(--bg-deep);
   color: var(--text);
   border: 1px solid var(--border-hi);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   padding: 6px 8px;
   font-family: monospace;
   font-size: 0.78em;
@@ -797,7 +800,7 @@ body.light #identityHwBadge {background:var(--bg-deep);color:#334155;border-colo
   justify-content: center;
   min-width: 20px;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   background: var(--warning);
   color: #050510;
   font-weight: bold;
@@ -853,7 +856,7 @@ body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}
 .goal-shift-summary {
   margin-top: 6px;
   padding: 4px 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border-left: 3px solid var(--gold);
   background: var(--bg-deep);
   color: var(--text);
@@ -872,7 +875,7 @@ body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}
   gap: 8px 14px;
   padding: 12px 16px;
   margin-bottom: 16px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--danger);
   border-left: 4px solid var(--danger);
   background: #241016;
@@ -905,7 +908,7 @@ body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}
   display: inline-block;
   margin-top: 6px;
   padding: 2px 6px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   font-size: 0.68em;
   font-weight: bold;
   letter-spacing: 0.5px;
@@ -967,7 +970,7 @@ body.light .card[data-stale="true"]::after {
 .replication-run-box {
   background: var(--bg-deep);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   padding: 10px;
   font-size: 0.78em;
 }
@@ -986,7 +989,7 @@ body.light .card[data-stale="true"]::after {
 .replication-cost-summary {
   background: var(--bg-deep);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   padding: 8px 10px;
   font-size: 0.78em;
   color: var(--text);
@@ -1039,7 +1042,7 @@ body.light .card[data-stale="true"]::after {
   display: inline-flex;
   align-items: center;
   padding: 3px 9px;
-  border-radius: 999px;
+  border-radius: var(--radius-lg);
   font-size: 0.72em;
   font-weight: bold;
   letter-spacing: 0.3px;
