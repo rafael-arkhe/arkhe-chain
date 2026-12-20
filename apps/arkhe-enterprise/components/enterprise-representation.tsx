@@ -2,7 +2,77 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, signLocally } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
+import { formatAttachmentSummary } from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
+
+type AttachmentFieldProps = {
+  id: string;
+  label: string;
+  accept?: string;
+  multiple?: boolean;
+  disabled: boolean;
+  files: File[];
+  inputRef: (node: HTMLInputElement | null) => void;
+  onSelect: (files: File[]) => void;
+  onRemove: (index: number) => void;
+};
+
+function AttachmentField({
+  id,
+  label,
+  accept,
+  multiple = false,
+  disabled,
+  files,
+  inputRef,
+  onSelect,
+  onRemove,
+}: AttachmentFieldProps) {
+  return (
+    <div className="ent-upload-field">
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        multiple={multiple}
+        disabled={disabled}
+        onChange={event => {
+          const selected = event.target.files ? Array.from(event.target.files) : [];
+          if (selected.length > 0) {
+            onSelect(selected);
+          }
+          event.target.value = '';
+        }}
+      />
+      {files.length > 0 ? (
+        <ul className="ent-upload-list" aria-label={`Arquivos anexados em ${label}`}>
+          {files.map((file, index) => {
+            const summary = formatAttachmentSummary(file);
+            return (
+              <li key={`${summary.name}-${summary.sizeBytes}-${index}`} className="ent-upload-item">
+                <span className="ent-upload-meta">
+                  <strong>{summary.name}</strong>
+                  <span>{summary.formattedSize}</span>
+                </span>
+                <button
+                  type="button"
+                  className="ent-upload-remove"
+                  disabled={disabled}
+                  aria-label={`Remover ${summary.name} de ${label}`}
+                  onClick={() => onRemove(index)}
+                >
+                  Remover
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
 
 export function RepresentationDeclaration({
   preview,
@@ -23,6 +93,18 @@ export function RepresentationDeclaration({
   const [error, setError] = useState('');
   const [recorded, setRecorded] = useState(false);
   const recordedStatusRef = useRef<HTMLParagraphElement | null>(null);
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  function resetFileInputs(fieldKey?: string) {
+    if (fieldKey) {
+      const input = fileInputRefs.current[fieldKey];
+      if (input) input.value = '';
+      return;
+    }
+    for (const input of Object.values(fileInputRefs.current)) {
+      if (input) input.value = '';
+    }
+  }
 
   useEffect(() => {
     if (recorded) {
@@ -111,7 +193,9 @@ export function RepresentationDeclaration({
       setCertificateFile(null);
       setIntermediateFiles([]);
       setFiles({});
+      resetFileInputs();
     } catch (failure) {
+      resetFileInputs();
       setError((failure as Error).message);
     } finally {
       setBusy(false);
@@ -174,48 +258,75 @@ export function RepresentationDeclaration({
             </select>
           </label>
           {required.map(docKind => (
-            <label key={docKind}>
-              {names[docKind]}
-              <input
-                type="file"
-                disabled={busy}
-                onChange={event => {
-                  const file = event.target.files?.[0];
-                  if (file) setFiles(values => ({ ...values, [docKind]: file }));
-                }}
-              />
-            </label>
+            <AttachmentField
+              key={docKind}
+              id={`ent-doc-${docKind}`}
+              label={names[docKind]}
+              disabled={busy}
+              files={files[docKind] ? [files[docKind]] : []}
+              inputRef={node => {
+                fileInputRefs.current[docKind] = node;
+              }}
+              onSelect={selected => {
+                const file = selected[0];
+                if (file) setFiles(values => ({ ...values, [docKind]: file }));
+              }}
+              onRemove={() => {
+                setFiles(values => {
+                  const next = { ...values };
+                  delete next[docKind];
+                  return next;
+                });
+                resetFileInputs(docKind);
+              }}
+            />
           ))}
-          <label>
-            Certificado ICP-Brasil (.pem)
-            <input
-              type="file"
-              accept=".pem,.crt,.cer"
-              disabled={busy}
-              onChange={event => setCertificateFile(event.target.files?.[0] || null)}
-            />
-          </label>
-          <label>
-            Certificados intermediários ICP-Brasil (.pem, opcional)
-            <input
-              type="file"
-              accept=".pem,.crt,.cer"
-              multiple
-              disabled={busy}
-              onChange={event =>
-                setIntermediateFiles(event.target.files ? Array.from(event.target.files) : [])
-              }
-            />
-          </label>
-          <label>
-            Chave Ed25519 da sua conta (.pem)
-            <input
-              type="file"
-              accept=".pem"
-              disabled={busy}
-              onChange={event => setKey(event.target.files?.[0] || null)}
-            />
-          </label>
+          <AttachmentField
+            id="ent-cert-icp"
+            label="Certificado ICP-Brasil (.pem)"
+            accept=".pem,.crt,.cer"
+            disabled={busy}
+            files={certificateFile ? [certificateFile] : []}
+            inputRef={node => {
+              fileInputRefs.current.certificate = node;
+            }}
+            onSelect={selected => setCertificateFile(selected[0] || null)}
+            onRemove={() => {
+              setCertificateFile(null);
+              resetFileInputs('certificate');
+            }}
+          />
+          <AttachmentField
+            id="ent-cert-intermediates"
+            label="Certificados intermediários ICP-Brasil (.pem, opcional)"
+            accept=".pem,.crt,.cer"
+            multiple
+            disabled={busy}
+            files={intermediateFiles}
+            inputRef={node => {
+              fileInputRefs.current.intermediates = node;
+            }}
+            onSelect={selected => setIntermediateFiles(selected)}
+            onRemove={index => {
+              setIntermediateFiles(values => values.filter((_, itemIndex) => itemIndex !== index));
+              resetFileInputs('intermediates');
+            }}
+          />
+          <AttachmentField
+            id="ent-account-key"
+            label="Chave Ed25519 da sua conta (.pem)"
+            accept=".pem"
+            disabled={busy}
+            files={key ? [key] : []}
+            inputRef={node => {
+              fileInputRefs.current.key = node;
+            }}
+            onSelect={selected => setKey(selected[0] || null)}
+            onRemove={() => {
+              setKey(null);
+              resetFileInputs('key');
+            }}
+          />
           <label className="ent-check">
             <input
               type="checkbox"
