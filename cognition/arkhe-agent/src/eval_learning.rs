@@ -1,6 +1,7 @@
 //! Aprendiz afim de referência e contrato de commit atômico de checkpoints de
 //! convergência RSI utilizados pelo adaptador de avaliação em `arkhe-agent`.
 
+use crate::verified_plan::WorkloadProvenanceManifest;
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,6 +77,8 @@ pub struct RsiConvergenceCheckpoint {
     pub brier_score_ppm: u32,
     /// Digest BLAKE3 do checkpoint ativo imediatamente anterior, quando existir.
     pub parent_digest: Option<Digest32>,
+    /// Manifesto obrigatório de proveniência da carga de trabalho e base confiável.
+    pub workload_provenance: WorkloadProvenanceManifest,
     /// Digest BLAKE3 canônico sobre os campos do checkpoint.
     pub payload_digest: Digest32,
 }
@@ -91,10 +94,12 @@ struct CanonicalCheckpointPayload<'a> {
     convergence_score_bps: u16,
     brier_score_ppm: u32,
     parent_digest: Option<Digest32>,
+    workload_provenance: &'a WorkloadProvenanceManifest,
 }
 
 impl RsiConvergenceCheckpoint {
-    /// Constrói e valida um novo checkpoint de convergência RSI com digest BLAKE3 canônico.
+    /// Constrói e valida um novo checkpoint de convergência RSI com digest BLAKE3 canônico
+    /// vinculado ao manifesto de proveniência do binário `arkhe-agent` compilado.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         checkpoint_id: impl Into<String>,
@@ -106,6 +111,33 @@ impl RsiConvergenceCheckpoint {
         brier_score_ppm: u32,
         parent_digest: Option<Digest32>,
     ) -> Result<Self, CheckpointCommitError> {
+        Self::new_with_provenance(
+            checkpoint_id,
+            epoch,
+            seed,
+            slope,
+            intercept,
+            convergence_score_bps,
+            brier_score_ppm,
+            parent_digest,
+            WorkloadProvenanceManifest::current_default(),
+        )
+    }
+
+    /// Constrói e valida um novo checkpoint de convergência RSI com manifesto
+    /// explícito de proveniência de carga de trabalho (validação fail-closed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_provenance(
+        checkpoint_id: impl Into<String>,
+        epoch: u64,
+        seed: u64,
+        slope: i64,
+        intercept: i64,
+        convergence_score_bps: u16,
+        brier_score_ppm: u32,
+        parent_digest: Option<Digest32>,
+        workload_provenance: WorkloadProvenanceManifest,
+    ) -> Result<Self, CheckpointCommitError> {
         let mut checkpoint = Self {
             schema_version: RSI_CHECKPOINT_SCHEMA_VERSION.to_owned(),
             checkpoint_id: checkpoint_id.into(),
@@ -116,6 +148,7 @@ impl RsiConvergenceCheckpoint {
             convergence_score_bps,
             brier_score_ppm,
             parent_digest,
+            workload_provenance,
             payload_digest: Digest32::ZERO,
         };
         checkpoint.validate_fields()?;
@@ -135,6 +168,7 @@ impl RsiConvergenceCheckpoint {
             convergence_score_bps: self.convergence_score_bps,
             brier_score_ppm: self.brier_score_ppm,
             parent_digest: self.parent_digest,
+            workload_provenance: &self.workload_provenance,
         };
         let bytes = serde_json::to_vec(&canonical).map_err(|e| {
             CheckpointCommitError::InvalidCheckpoint(format!(
@@ -198,6 +232,11 @@ impl RsiConvergenceCheckpoint {
                 "parent_digest não pode ser Digest32::ZERO".into(),
             ));
         }
+        self.workload_provenance.verify().map_err(|err| {
+            CheckpointCommitError::InvalidCheckpoint(format!(
+                "manifesto de proveniência de carga de trabalho inválido: {err}"
+            ))
+        })?;
         Ok(())
     }
 }

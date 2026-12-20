@@ -1495,6 +1495,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-verify-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2184,13 +2185,24 @@ dependencies = [
  "subtle",
  "tokio",
  "tower 0.5.3",
+ "tracing",
 ]
 
 [[package]]
 name = "arkhe-ollama"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
+ "arkhe-core",
+ "arkhe-gate",
+ "arkhe-governance",
+ "arkhe-kernel",
+ "arkhe-safety-protocol",
+ "async-trait",
  "axum 0.8.9",
+ "ed25519-dalek",
+ "hex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2825,6 +2837,7 @@ dependencies = [
  "ciborium",
  "clap",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "libc",
  "metrics",
@@ -2841,7 +2854,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=b045f0b578a99c81bc2a41c76fe783a1ddc5bc76#b045f0b578a99c81bc2a41c76fe783a1ddc5bc76"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=949bb637baf63a2fc12280e78b7ef317a9c591e9#949bb637baf63a2fc12280e78b7ef317a9c591e9"
 dependencies = [
  "ed25519-dalek",
  "hex",

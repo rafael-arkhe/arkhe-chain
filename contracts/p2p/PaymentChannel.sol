@@ -29,6 +29,8 @@ contract PaymentChannel {
     }
 
     struct SettlementPublicValues {
+        bytes32 workloadId;
+        uint64 abiVersion;
         uint256 chainId;
         address verifyingContract;
         bytes32 channelId;
@@ -36,6 +38,12 @@ contract PaymentChannel {
         uint256 cumulativeAmount;
         uint64 nonce;
     }
+
+    /// @dev Versão canônica da ABI do cabeçalho de journal emitido por `arkhe-zkvm-guest`.
+    uint64 public constant ZKVM_JOURNAL_ABI_VERSION = 1;
+    /// @dev `BLAKE3("ARKHE:ZKVM:WORKLOAD:SETTLEMENT:v1")` comprometido no prefixo do journal.
+    bytes32 public constant SETTLEMENT_WORKLOAD_ID =
+        0x0408daefc79c8e6b440565e8ce00b4100d0ffa9580a97d85aeeadedb97dee31b;
 
     /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
@@ -64,6 +72,8 @@ contract PaymentChannel {
     error UnauthorizedParticipant();
     error InvalidChainId();
     error InvalidVerifyingContract();
+    error WorkloadIdMismatch();
+    error UnsupportedAbiVersion();
     error ChannelIdMismatch();
     error SenderPubkeyHashMismatch();
     error AmountExceedsDeposit();
@@ -145,6 +155,8 @@ contract PaymentChannel {
 
         SettlementPublicValues memory pv = abi.decode(publicValues, (SettlementPublicValues));
 
+        if (pv.workloadId != SETTLEMENT_WORKLOAD_ID) revert WorkloadIdMismatch();
+        if (pv.abiVersion != ZKVM_JOURNAL_ABI_VERSION) revert UnsupportedAbiVersion();
         if (pv.chainId != block.chainid) revert InvalidChainId();
         if (pv.verifyingContract != address(this)) revert InvalidVerifyingContract();
         if (pv.channelId != channelId) revert ChannelIdMismatch();

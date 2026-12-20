@@ -1257,14 +1257,16 @@ class CognitiveCandidatePipeline:
                 reason="missing_f1_manifest",
             )
         manifest.validate()
-        if require_pretraining_arch_contract and manifest.pretraining_arch_contract is None:
-            from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
+        if require_pretraining_arch_contract:
+            if manifest.pretraining_arch_contract is None:
+                from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
 
-            raise PretrainingArchContractError(
-                "CognitiveCandidatePipeline exige PretrainingArchitectureOptimizerContract "
-                "validado no ExperimentManifest F1.",
-                reason="missing_pretraining_arch_contract",
-            )
+                raise PretrainingArchContractError(
+                    "CognitiveCandidatePipeline exige PretrainingArchitectureOptimizerContract "
+                    "validado no ExperimentManifest F1.",
+                    reason="missing_pretraining_arch_contract",
+                )
+            manifest.pretraining_arch_contract.validate(require_measured_mup_evidence=True)
         if isinstance(live_shift_scenarios, (str, bytes)) or not isinstance(
             live_shift_scenarios, Sequence
         ):
@@ -1296,7 +1298,6 @@ class CognitiveCandidatePipeline:
                 "um LiveContextShiftScenario válido (episódios estáticos não bastam).",
                 reason="missing_live_context_shift_scenarios",
             )
-
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
@@ -1657,15 +1658,16 @@ class CognitiveCandidatePipeline:
                     reason="invalid_current_manifest",
                 )
             target_manifest.validate()
-            if (
-                self._require_pretraining_arch_contract
-                and target_manifest.pretraining_arch_contract is None
-            ):
-                from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
+            if self._require_pretraining_arch_contract:
+                if target_manifest.pretraining_arch_contract is None:
+                    from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
 
-                raise PretrainingArchContractError(
-                    "current_manifest exige PretrainingArchitectureOptimizerContract validado.",
-                    reason="missing_pretraining_arch_contract",
+                    raise PretrainingArchContractError(
+                        "current_manifest exige PretrainingArchitectureOptimizerContract validado.",
+                        reason="missing_pretraining_arch_contract",
+                    )
+                target_manifest.pretraining_arch_contract.validate(
+                    require_measured_mup_evidence=True
                 )
             if current_manifest is not None:
                 if current_manifest.cognitive_prereg_contract is None:
