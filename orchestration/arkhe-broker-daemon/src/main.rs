@@ -220,7 +220,8 @@ async fn run() -> Result<(), String> {
         );
     }
     config.verify_sealed_qualification()?;
-    let isolation_attestation = config.enforce_host_isolation()?;
+    let isolation_attestation =
+        config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Build configurable external provider adapter registry (fail-closed on unmapped actions).

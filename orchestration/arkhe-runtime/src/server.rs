@@ -2949,7 +2949,9 @@ async fn federated_work(
                 | FederationError::EvidenceCommitFailed(_)
                 | FederationError::AuditSinkFailed(_)
                 | FederationError::ExecutionFailed(_)
-                | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
+                | FederationError::ReceiptVerificationFailed(_)
+                | FederationError::SeamS7PublicationFailed { .. }
+                | FederationError::SeamS7RevocationFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             };
             HttpApiError::new(
                 status,
@@ -3005,8 +3007,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     );
     let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
     if let Some(pipeline) = state.dispatch.as_ref() {
-        reconciliation_sources
-            .push(Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>);
+        reconciliation_sources.push(Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>);
     }
     if let Some(federation) = state.federation.as_ref() {
         reconciliation_sources
