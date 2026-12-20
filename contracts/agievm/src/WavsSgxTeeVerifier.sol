@@ -224,34 +224,40 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     }
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 usando o pré-compilado nativo `sha256`:
-    ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`.
-    function computeReportDataDigest(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
-        public
-        pure
-        returns (bytes32)
-    {
+    ///         `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest || workload_id)`.
+    function computeReportDataDigest(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        bytes32 workloadId
+    ) public pure returns (bytes32) {
         return sha256(
-            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, _canonicalSchemeTag(proofSchemeId), actionDigest, proofDigest)
+            abi.encodePacked(
+                CO_ATTESTATION_DOMAIN_V2, _canonicalSchemeTag(proofSchemeId), actionDigest, proofDigest, workloadId
+            )
         );
     }
 
     /// @notice Calcula os primeiros 32 bytes do `report_data` V2 diretamente a partir de uma tag textual.
-    function computeReportDataDigestByTag(string calldata schemeTag, bytes32 actionDigest, bytes32 proofDigest)
-        public
-        pure
-        returns (bytes32)
-    {
-        return sha256(abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest));
+    function computeReportDataDigestByTag(
+        string calldata schemeTag,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        bytes32 workloadId
+    ) public pure returns (bytes32) {
+        return sha256(
+            abi.encodePacked(CO_ATTESTATION_DOMAIN_V2, bytes(schemeTag), actionDigest, proofDigest, workloadId)
+        );
     }
 
     /// @notice Retorna o `report_data` completo de 64 bytes (`digest[0..32] || 0x00 * 32`),
-    ///         idêntico byte-a-byte a `arkhe_tee::co_attestation::derive_co_attestation_report_data`.
-    function computeReportData(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest)
+    ///         vinculando explicitamente `proofSchemeId`, `actionDigest`, `proofDigest` e `workloadId`.
+    function computeReportData(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest, bytes32 workloadId)
         public
         pure
         returns (bytes memory)
     {
-        bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 digest = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
         return abi.encodePacked(digest, bytes32(0));
     }
 
@@ -357,13 +363,17 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         bytes32 proofSchemeId,
         bytes32 actionDigest,
         bytes32 proofDigest,
+        bytes32 workloadId,
         bytes calldata teeAttestation
     ) external view override returns (bool valid, bytes32 reasonCode) {
         if (teeAttestation.length == 0) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
+        if (workloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
 
-        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest, workloadId);
 
         if (_isCoAttestationPayload(teeAttestation)) {
             TeeCoAttestationPayload memory payload = abi.decode(teeAttestation, (TeeCoAttestationPayload));
@@ -407,8 +417,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
             firstWord := calldataload(teeAttestation.offset)
         }
         if (firstWord == 0x20) {
-            bool ok = _verifyQuorumPayload(expectedReportData, teeAttestation);
-            return ok ? (true, ReasonCodes.APPROVED) : (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return _verifyQuorumPayloadWithReason(expectedReportData, teeAttestation);
         }
 
         // Formato legado de 4 campos não carrega citação DCAP: falha fechado sempre que `requireDcapQuote == true`.
@@ -423,7 +432,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         if (legacyReportDataDigest != expectedReportData) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
         if (legacyIssuedAt == 0 || legacyIssuedAt > block.timestamp) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
@@ -457,7 +466,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         if (reportDataDigest != expectedReportData) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
         if (issuedAt == 0 || issuedAt > block.timestamp) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
@@ -492,25 +501,34 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     }
 
     function _verifyQuorumPayload(bytes32 expectedDigest, bytes calldata attestation) internal view returns (bool) {
+        (bool ok,) = _verifyQuorumPayloadWithReason(expectedDigest, attestation);
+        return ok;
+    }
+
+    function _verifyQuorumPayloadWithReason(bytes32 expectedDigest, bytes calldata attestation)
+        internal
+        view
+        returns (bool, bytes32)
+    {
         TeeAttestationPayload memory payload = abi.decode(attestation, (TeeAttestationPayload));
 
         if (payload.digest != expectedDigest) {
-            return false;
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
         if (!_isValidReportData(expectedDigest, payload.reportData)) {
-            return false;
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         if (!pinnedMeasurements[measurementKey(payload.mrEnclave, payload.mrSigner)]) {
-            return false;
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         if (
             payload.collateralFetchedAt == 0 || payload.collateralFetchedAt > block.timestamp
                 || (block.timestamp - payload.collateralFetchedAt) > maxCollateralAge
         ) {
-            return false;
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         if (!allowedTcbStatuses[payload.tcbStatusHash]) {
-            return false;
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
         {
             bytes32 reportDataHead;
@@ -521,12 +539,12 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
             if (!_verifyDcapQuote(
                     payload.rawDcapQuote, reportDataHead, payload.mrEnclave, payload.mrSigner, payload.tcbStatusHash
                 )) {
-                return false;
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
             }
         }
         uint256 sigCount = payload.signatures.length;
         if (sigCount < quorumThreshold) {
-            return false;
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
         bytes32 signingDigest = computeSigningDigest(
@@ -544,22 +562,25 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
         for (uint256 i = 0; i < sigCount; i++) {
             bytes memory sig = payload.signatures[i];
             if (sig.length != 65) {
-                return false;
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
             }
             address recovered = _recoverPackedSignature(signingDigest, sig, 0);
             if (recovered == address(0) || (!authorizedAttestors[recovered] && !wavsSigners[recovered])) {
-                return false;
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
             }
             for (uint256 j = 0; j < validSigners; j++) {
                 if (seen[j] == recovered) {
-                    return false;
+                    return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
                 }
             }
             seen[validSigners] = recovered;
             validSigners++;
         }
 
-        return validSigners >= quorumThreshold;
+        if (validSigners >= quorumThreshold) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
     }
 
     /// @dev Helper interno compartilhado entre `verifyTeeAttestation()` e `verifyAttestation()` para impor

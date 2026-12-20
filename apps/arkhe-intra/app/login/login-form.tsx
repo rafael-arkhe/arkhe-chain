@@ -25,11 +25,11 @@ function resolvePostLoginDestination(
   }
   try {
     const parsed = new URL(rawNext);
-    const trusted = new Set([
-      new URL(surfaces.core).origin,
-      new URL(surfaces.enterprise).origin,
-      new URL(surfaces.govtech).origin,
-    ]);
+    const trusted = new Set(
+      [surfaces.core, surfaces.enterprise, surfaces.govtech]
+        .filter((url): url is string => Boolean(url))
+        .map((url) => new URL(url).origin),
+    );
     if (trusted.has(parsed.origin)) {
       return { external: parsed.origin !== window.location.origin, href: parsed.toString() };
     }

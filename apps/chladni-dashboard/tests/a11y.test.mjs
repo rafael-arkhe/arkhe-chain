@@ -273,6 +273,15 @@ test('all dark and light semantic theme token pairs meet or exceed WCAG 2.2 AA 4
     }
   }
 
+  // WCAG 2.2 SC 1.4.11: non-text contrast for light-theme button border against #ffffff (>= 3:1)
+  const lightBtnMatch = css.match(/body\.light\s+\.btn\s*\{[^}]*border-color\s*:\s*(#[0-9a-fA-F]{6})/);
+  assert.ok(lightBtnMatch, 'Missing hex border-color on body.light .btn');
+  const lightBtnBorderRatio = contrastRatio(lightBtnMatch[1], '#ffffff');
+  assert.ok(
+    lightBtnBorderRatio >= 3.0,
+    `body.light .btn border-color (${lightBtnMatch[1]}) on #ffffff contrast ${lightBtnBorderRatio.toFixed(2)}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)`
+  );
+
   // Ensure reduced-motion and focus-visible rules remain intact
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   assert.match(css, /button:focus-visible/);

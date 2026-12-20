@@ -634,13 +634,14 @@ jobs:
       - name: Run deterministic offline adversarial harness
         run: |
           set -euo pipefail
+          HARNESS_DIR="$PWD/.adversarial-harness-tools"
           cargo build --locked \
-            --manifest-path .adversarial-harness-tools/Cargo.toml \
+            --manifest-path "$HARNESS_DIR/Cargo.toml" \
             -p arkhe-prompt-detector \
             --bin adversarial_probe
-          export ARKHE_ADVERSARIAL_PROBE_BIN="$PWD/.adversarial-harness-tools/target/debug/adversarial_probe"
+          export ARKHE_ADVERSARIAL_PROBE_BIN="$HARNESS_DIR/target/debug/adversarial_probe"
           mkdir -p adversarial-evidence
-          python3 .adversarial-harness-tools/tools/adversarial_harness/run_harness.py \
+          python3 "$HARNESS_DIR/tools/adversarial_harness/run_harness.py" \
             --repo arkhe-chain \
             --repo-root . \
             --seed 20261212 \

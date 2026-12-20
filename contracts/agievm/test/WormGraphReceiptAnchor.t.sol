@@ -94,7 +94,9 @@ contract WormGraphReceiptAnchorTest {
         internal
         returns (bytes memory sig)
     {
-        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        bytes32 digest = gate.computeMessageHash(
+            proposalHash, modelId, nonce, prompt, gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -157,8 +159,16 @@ contract WormGraphReceiptAnchorTest {
         vm.expectEmit(true, true, true, true, address(anchor));
         emit ReceiptAnchored(expectedReceipt1, bytes32(0), MODEL_ID, expectedAns1.seed, 1, expectedMmr1);
 
-        ActionGate.GateResult memory res1 =
-            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res1 = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res1.approved);
         assert(anchor.sequence() == 1);
         assert(anchor.latestReceiptHash() == expectedReceipt1);
@@ -184,8 +194,16 @@ contract WormGraphReceiptAnchorTest {
         vm.expectEmit(true, true, true, true, address(anchor));
         emit ReceiptAnchored(expectedReceipt2, expectedReceipt1, MODEL_ID, expectedAns2.seed, 2, expectedMmr2);
 
-        ActionGate.GateResult memory res2 =
-            gate.executeAction(PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res2 = gate.executeAction(
+            PROPOSAL_2,
+            MODEL_ID,
+            2,
+            PROMPT_2,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res2.approved);
         assert(anchor.sequence() == 2);
         assert(anchor.latestReceiptHash() == expectedReceipt2);
@@ -208,8 +226,16 @@ contract WormGraphReceiptAnchorTest {
         );
         bytes32 expectedMmr3 = keccak256(abi.encodePacked(expectedMmr2, expectedReceipt3));
 
-        ActionGate.GateResult memory res3 =
-            gate.executeAction(PROPOSAL_3, MODEL_ID, 3, PROMPT_3, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res3 = gate.executeAction(
+            PROPOSAL_3,
+            MODEL_ID,
+            3,
+            PROMPT_3,
+            sig3,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res3.approved);
         assert(anchor.sequence() == 3);
         assert(anchor.latestReceiptHash() == expectedReceipt3);
@@ -239,8 +265,16 @@ contract WormGraphReceiptAnchorTest {
         vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_SAFETY_PLANE);
@@ -258,8 +292,16 @@ contract WormGraphReceiptAnchorTest {
         vm.expectCall(address(anchor), abi.encodeWithSelector(WormGraphReceiptAnchor.anchorReceipt.selector), 0);
         vm.recordLogs();
 
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, badSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            badSig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -432,13 +474,29 @@ contract WormGraphReceiptAnchorTest {
 
         // Executa dois ciclos aprovados via ActionGate para ancorar recibos e validar replay determinístico.
         bytes memory sig1 = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
-        ActionGate.GateResult memory res1 =
-            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res1 = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res1.approved);
 
         bytes memory sig2 = _signAction(SIGNER_PK, PROPOSAL_2, MODEL_ID, 2, PROMPT_2);
-        ActionGate.GateResult memory res2 =
-            gate.executeAction(PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res2 = gate.executeAction(
+            PROPOSAL_2,
+            MODEL_ID,
+            2,
+            PROMPT_2,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res2.approved);
 
         bytes32 coupledMmrRoot = anchor.mmrRoot();
@@ -560,14 +618,30 @@ contract WormGraphReceiptAnchorTest {
 
         // Ancora recibo 1 via ActionGate.
         bytes memory sig1 = _signAction(SIGNER_PK, PROPOSAL_1, MODEL_ID, 1, PROMPT_1);
-        ActionGate.GateResult memory res1 =
-            gate.executeAction(PROPOSAL_1, MODEL_ID, 1, PROMPT_1, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res1 = gate.executeAction(
+            PROPOSAL_1,
+            MODEL_ID,
+            1,
+            PROMPT_1,
+            sig1,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res1.approved);
 
         // Ancora recibo 2 via ActionGate.
         bytes memory sig2 = _signAction(SIGNER_PK, PROPOSAL_2, MODEL_ID, 2, PROMPT_2);
-        ActionGate.GateResult memory res2 =
-            gate.executeAction(PROPOSAL_2, MODEL_ID, 2, PROMPT_2, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res2 = gate.executeAction(
+            PROPOSAL_2,
+            MODEL_ID,
+            2,
+            PROMPT_2,
+            sig2,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res2.approved);
 
         IWormGraphReceiptAnchor iAnchor = anchor;
@@ -639,8 +713,16 @@ contract WormGraphReceiptAnchorTest {
 
         // Continuidade append-only: um terceiro recibo novo encadeia corretamente sobre o recibo 2.
         bytes memory sig3 = _signAction(SIGNER_PK, PROPOSAL_3, MODEL_ID, 3, PROMPT_3);
-        ActionGate.GateResult memory res3 =
-            gate.executeAction(PROPOSAL_3, MODEL_ID, 3, PROMPT_3, sig3, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory res3 = gate.executeAction(
+            PROPOSAL_3,
+            MODEL_ID,
+            3,
+            PROMPT_3,
+            sig3,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            gate.safetyPlane().currentPolicyEpoch().epochId
+        );
         assert(res3.approved);
 
         IWormGraphReceiptAnchor.AnchoredReceipt memory stored3 = anchor.getReceipt(3);
