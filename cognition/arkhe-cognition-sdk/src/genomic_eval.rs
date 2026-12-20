@@ -202,13 +202,239 @@ impl GenomicEvalBridgeResponse {
     }
 }
 
+impl GenomicSequenceInput {
+    fn into_ascii_bytes(self) -> Result<Vec<u8>, GenomicEvalBridgeError> {
+        match self {
+            Self::Ascii(text) => {
+                if !text.is_ascii() {
+                    return Err(GenomicEvalBridgeError {
+                        code: GenomicEvalBridgeErrorCode::NonAsciiSequence,
+                        message: "sequência genômica contém bytes não-ASCII".into(),
+                    });
+                }
+                Ok(text.into_bytes())
+            }
+            Self::Bytes(bytes) => {
+                if !bytes.iter().all(u8::is_ascii) {
+                    return Err(GenomicEvalBridgeError {
+                        code: GenomicEvalBridgeErrorCode::NonAsciiSequence,
+                        message: "sequência genômica contém bytes não-ASCII".into(),
+                    });
+                }
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+impl GenomicEvalBridgePolicy {
+    fn into_policy(self) -> Result<GenomicEvalPolicy, GenomicEvalBridgeError> {
+        let mut policy = GenomicEvalPolicy::default();
+        if let Some(hex_digest) = self.review_policy_digest_hex {
+            policy.review_policy_digest =
+                Digest32::from_hex(hex_digest.trim()).map_err(|err| GenomicEvalBridgeError {
+                    code: GenomicEvalBridgeErrorCode::InvalidPolicyDigest,
+                    message: format!("review_policy_digest_hex inválido: {err}"),
+                })?;
+        }
+        if let Some(v) = self.automation_approved {
+            policy.automation_approved = v;
+        }
+        if let Some(v) = self.min_sequence_len {
+            policy.min_sequence_len = v;
+        }
+        if let Some(v) = self.max_tandem_repeats {
+            policy.max_tandem_repeats = v;
+        }
+        if let Some(v) = self.min_kmer_overlap_bps {
+            policy.min_kmer_overlap_bps = v;
+        }
+        if let Some(v) = self.min_cpg_oe_bps {
+            policy.min_cpg_oe_bps = v;
+        }
+        if let Some(v) = self.max_cpg_oe_bps {
+            policy.max_cpg_oe_bps = v;
+        }
+        if let Some(v) = self.min_confidence_bps {
+            policy.min_confidence_bps = v;
+        }
+        if let Some(v) = self.min_distinct_adjudicators {
+            policy.min_distinct_adjudicators = v;
+        }
+        Ok(policy)
+    }
+}
+
+fn json_contains_raw_float(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(n) => n.is_f64(),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_raw_float),
+        serde_json::Value::Object(map) => map.values().any(json_contains_raw_float),
+        _ => false,
+    }
+}
+
 /// Processa um payload JSON em bytes da Bridge/CLI de forma pura, determinística e *fail-closed*.
-pub fn evaluate_genomic_bridge_json(_input: &[u8]) -> GenomicEvalBridgeResponse {
-    GenomicEvalBridgeResponse::failure(
-        GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
-        GenomicEvalBridgeErrorCode::NotImplemented,
-        "implementação da Bridge/CLI ainda não conectada",
-    )
+pub fn evaluate_genomic_bridge_json(input: &[u8]) -> GenomicEvalBridgeResponse {
+    if input.len() > GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE,
+            GenomicEvalBridgeErrorCode::InputTooLarge,
+            format!(
+                "payload de entrada excede o limite máximo de {GENOMIC_EVAL_BRIDGE_MAX_INPUT_BYTES} bytes"
+            ),
+        );
+    }
+
+    if input.iter().all(u8::is_ascii_whitespace) {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::EmptyInput,
+            "entrada stdin vazia",
+        );
+    }
+
+    let raw_value: serde_json::Value = match serde_json::from_slice(input) {
+        Ok(v) => v,
+        Err(err) => {
+            return GenomicEvalBridgeResponse::failure(
+                GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                GenomicEvalBridgeErrorCode::InvalidJson,
+                format!("JSON de entrada malformado: {err}"),
+            );
+        }
+    };
+
+    if json_contains_raw_float(&raw_value) {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::RawFloatRejected,
+            "ponto flutuante bruto não é permitido no contrato JSON da bridge",
+        );
+    }
+
+    if let Some(version) = raw_value
+        .as_object()
+        .and_then(|obj| obj.get("schema_version"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if version != GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION {
+            return GenomicEvalBridgeResponse::failure(
+                GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                GenomicEvalBridgeErrorCode::IncompatibleSchemaVersion,
+                format!(
+                    "schema_version incompatível: esperado '{GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION}', recebido '{version}'"
+                ),
+            );
+        }
+    }
+
+    let parsed: GenomicEvalBridgeInput = match serde_json::from_value(raw_value) {
+        Ok(v) => v,
+        Err(err) => {
+            return GenomicEvalBridgeResponse::failure(
+                GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                GenomicEvalBridgeErrorCode::InvalidJson,
+                format!("envelope JSON inválido: {err}"),
+            );
+        }
+    };
+
+    if parsed.schema_version != GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::IncompatibleSchemaVersion,
+            format!(
+                "schema_version incompatível: esperado '{GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION}', recebido '{}'",
+                parsed.schema_version
+            ),
+        );
+    }
+
+    let sequence = match parsed.sequence.into_ascii_bytes() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return GenomicEvalBridgeResponse::failure(
+                GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                err.code,
+                err.message,
+            );
+        }
+    };
+
+    let reference_sequence = match parsed.reference_sequence.into_ascii_bytes() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return GenomicEvalBridgeResponse::failure(
+                GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                err.code,
+                err.message,
+            );
+        }
+    };
+
+    let policy = match parsed.policy {
+        Some(policy_cfg) => match policy_cfg.into_policy() {
+            Ok(p) => p,
+            Err(err) => {
+                return GenomicEvalBridgeResponse::failure(
+                    GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+                    err.code,
+                    err.message,
+                );
+            }
+        },
+        None => GenomicEvalPolicy::default(),
+    };
+
+    let mut adjudicator_votes: Vec<AdjudicatorVote> = parsed
+        .adjudicator_votes
+        .into_iter()
+        .map(|vote| AdjudicatorVote {
+            adjudicator_family: vote.adjudicator_family,
+            approves: vote.approves,
+            confidence_bps: vote.confidence_bps,
+        })
+        .collect();
+
+    if let Some(screen_judge) = parsed.screen_judge {
+        adjudicator_votes.push(AdjudicatorVote {
+            adjudicator_family: screen_judge
+                .runner_family
+                .unwrap_or_else(|| "screen_judge".into()),
+            approves: screen_judge.approves,
+            confidence_bps: screen_judge.confidence_bps,
+        });
+    }
+
+    if let Some(guards4) = parsed.guards4 {
+        adjudicator_votes.push(AdjudicatorVote {
+            adjudicator_family: guards4.runner_family.unwrap_or_else(|| "guards4".into()),
+            approves: guards4.approves,
+            confidence_bps: guards4.confidence_bps,
+        });
+    }
+
+    let request = GenomicEvalRequest {
+        candidate_id: parsed.candidate_id,
+        sequence,
+        reference_sequence,
+        kmer_size: parsed.kmer_size,
+        tandem_unit_k: parsed.tandem_unit_k,
+        adjudicator_votes,
+    };
+
+    let report = evaluate_genomic_candidate(&request, &policy);
+    let review_decision = report.to_review_decision();
+
+    GenomicEvalBridgeResponse {
+        schema_version: GENOMIC_EVAL_BRIDGE_SCHEMA_VERSION.into(),
+        ok: true,
+        exit_code: GENOMIC_EVAL_BRIDGE_EXIT_OK,
+        report: Some(report),
+        review_decision: Some(review_decision),
+        error: None,
+    }
 }
 
 /// Voto estruturado de um adjudicador independente sobre um candidato genômico.
