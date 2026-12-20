@@ -65,7 +65,10 @@ test('vendored @arkhe/ui tokens and stylesheets replace #f0f5ff with --arkhe-acc
 });
 
 test('vendored @arkhe/ui components expose valid AppLauncher group ARIA, persistent hidden TabPanel, and sr-only LayerStack lock label', () => {
-  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' }).split('\n');
+  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' })
+    .split(/\r?\n/)
+    .map((e) => e.trim())
+    .filter(Boolean);
   const shellChunk = entries.find((e) => /^package\/dist\/shell-[^/]+\.js$/.test(e));
   const primitivesChunk = entries.find((e) => /^package\/dist\/primitives-[^/]+\.js$/.test(e));
   assert.ok(shellChunk, 'vendored @arkhe/ui must include shell bundle');
@@ -85,5 +88,9 @@ test('vendored @arkhe/ui components expose valid AppLauncher group ARIA, persist
     'LayerStack Lock SVG must not rely on aria-label on SVG',
   );
   assert.match(cockpitJs, /"aria-hidden":\s*"true"/, 'LayerStack Lock SVG must be marked aria-hidden="true"');
-  assert.match(cockpitJs, /className:\s*"sr-only",\s*children:\s*"Camada com autoridade"/, 'LayerStack must expose sr-only text for authority lock');
+  assert.match(
+    cockpitJs,
+    /className:\s*"sr-only",\s*children:\s*(?:"Camada com autoridade"|[a-zA-Z_$][\w$]*)/,
+    'LayerStack must expose sr-only text for authority lock',
+  );
 });

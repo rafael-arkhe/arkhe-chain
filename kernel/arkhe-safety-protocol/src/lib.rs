@@ -62,6 +62,118 @@ pub enum ProtocolError {
     },
     #[error("atualização de heartbeat on-chain inválida: {0}")]
     InvalidHeartbeatUpdate(String),
+    #[error("regressão de relógio monotônico detectada: anterior={previous_ns} ns > atual={current_ns} ns")]
+    ClockFault { previous_ns: u64, current_ns: u64 },
+}
+
+/// Carimbo de tempo estritamente monotônico em nanossegundos (`CLOCK_MONOTONIC` / `Instant`).
+///
+/// Substitui inteiros brutos (`u64`/`i64`) em janelas temporais de watchdog e não
+/// implementa conversões a partir de `std::time::SystemTime` (sujeito a saltos NTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MonotonicTimestampNs(u64);
+
+impl MonotonicTimestampNs {
+    /// Constrói um timestamp monotônico explícito em nanossegundos.
+    #[must_use]
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    /// Constrói um timestamp monotônico explícito a partir de milissegundos.
+    #[must_use]
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(millis.saturating_mul(1_000_000))
+    }
+
+    /// Retorna o valor interno em nanossegundos monotônicos.
+    #[must_use]
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    /// Deriva um timestamp monotônico a partir de um [`std::time::Instant`] relativo à `origin`.
+    ///
+    /// Falha fechado com [`ProtocolError::ClockFault`] caso `instant` seja anterior a `origin`.
+    pub fn from_instant_since(
+        origin: std::time::Instant,
+        instant: std::time::Instant,
+    ) -> Result<Self, ProtocolError> {
+        match instant.checked_duration_since(origin) {
+            Some(elapsed) => Ok(Self(elapsed.as_nanos().min(u64::MAX as u128) as u64)),
+            None => {
+                let regression_ns = origin
+                    .saturating_duration_since(instant)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                Err(ProtocolError::ClockFault {
+                    previous_ns: regression_ns.max(1),
+                    current_ns: 0,
+                })
+            }
+        }
+    }
+
+    /// Calcula o intervalo monotônico decorrido em nanossegundos até `current`.
+    pub fn checked_elapsed_ns(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ns(self, current)
+    }
+
+    /// Calcula o intervalo monotônico decorrido em milissegundos até `current`.
+    pub fn checked_elapsed_ms(self, current: Self) -> Result<u64, ProtocolError> {
+        checked_elapsed_ms(self, current)
+    }
+}
+
+/// Calcula o delta monotônico em nanossegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+///
+/// # Exemplos (`compile_fail`)
+///
+/// Passar `std::time::SystemTime` (sujeito a saltos NTP) falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+/// use std::time::SystemTime;
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let wall_clock = SystemTime::now();
+/// let _ = checked_elapsed_ns(previous, wall_clock);
+/// ```
+///
+/// Passar um `u64` bruto sem o newtype [`MonotonicTimestampNs`] falha em tempo de compilação:
+///
+/// ```compile_fail
+/// use arkhe_safety_protocol::{checked_elapsed_ns, MonotonicTimestampNs};
+///
+/// let previous = MonotonicTimestampNs::from_nanos(1_000_000);
+/// let _ = checked_elapsed_ns(previous, 2_000_000u64);
+/// ```
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ns(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    current
+        .as_nanos()
+        .checked_sub(previous.as_nanos())
+        .ok_or(ProtocolError::ClockFault {
+            previous_ns: previous.as_nanos(),
+            current_ns: current.as_nanos(),
+        })
+}
+
+/// Calcula o delta monotônico em milissegundos entre `previous` e `current`.
+///
+/// Falha fechado com [`ProtocolError::ClockFault`] caso `current < previous`.
+#[must_use = "resultado de delta monotônico não deve ser descartado silenciosamente"]
+pub fn checked_elapsed_ms(
+    previous: MonotonicTimestampNs,
+    current: MonotonicTimestampNs,
+) -> Result<u64, ProtocolError> {
+    checked_elapsed_ns(previous, current).map(|elapsed_ns| elapsed_ns / 1_000_000)
 }
 
 /// Estado qualitativo de 4 estágios do E-stop (`CG-5`).
@@ -81,6 +193,15 @@ impl SafetyEStopState {
     }
 }
 
+/// Limiar de supervisão de tick do watchdog monotônico (`10 ms`, `CG-4`).
+pub const WATCHDOG_TICK_WARNING_NS: u64 = 10_000_000;
+
+/// Limiar de escalonamento para parada ativa do watchdog monotônico (`500 ms`, `CG-4`).
+pub const WATCHDOG_ACTIVE_STOP_NS: u64 = 500_000_000;
+
+/// Limiar de desenergização certificada do watchdog monotônico (`2 s`, `CG-4`).
+pub const WATCHDOG_DE_ENERGIZED_NS: u64 = 2_000_000_000;
+
 /// Nível do watchdog hierárquico monotônico (`CG-4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -90,6 +211,29 @@ pub enum SafetyWatchdogLevel {
     ActiveStopEscalated,
     CertifiedDeEnergized,
     ClockFault,
+}
+
+impl SafetyWatchdogLevel {
+    /// Avalia uma janela temporal monotônica entre `previous` e `current`.
+    ///
+    /// Falha fechado com [`SafetyWatchdogLevel::ClockFault`] em qualquer regressão
+    /// temporal (`current < previous`), impedindo que saltos negativos mascarem timeouts.
+    #[must_use = "avaliação de janela do watchdog não deve ser descartada silenciosamente"]
+    pub fn evaluate_window(previous: MonotonicTimestampNs, current: MonotonicTimestampNs) -> Self {
+        match checked_elapsed_ns(previous, current) {
+            Err(_) => Self::ClockFault,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_DE_ENERGIZED_NS => Self::CertifiedDeEnergized,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_ACTIVE_STOP_NS => Self::ActiveStopEscalated,
+            Ok(elapsed_ns) if elapsed_ns >= WATCHDOG_TICK_WARNING_NS => Self::TickWarning,
+            Ok(_) => Self::Healthy,
+        }
+    }
+
+    /// Retorna `true` quando o nível indica falha de monotonicidade do relógio.
+    #[must_use]
+    pub const fn is_clock_fault(self) -> bool {
+        matches!(self, Self::ClockFault)
+    }
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).

@@ -163,6 +163,11 @@ impl EvidentialDaemonEngine {
         self.persistence.wal_full_scan_count()
     }
 
+    /// Sonda a acessibilidade do SQLite WAL e o estado do ledger de ancoragem.
+    pub async fn probe_storage_health(&self) -> Result<(), EvidentialError> {
+        self.persistence.probe_storage_health().await
+    }
+
     async fn snapshot_meta(&self) -> (String, usize, u64) {
         let root = self.graph.mmr_root().await.to_hex();
         let mmr_len = self.graph.mmr_len().await;
@@ -761,5 +766,190 @@ impl EvidentialDaemonClient {
 
     pub async fn health(&self) -> Result<EvidentialIpcResponse, EvidentialError> {
         self.send_command(&EvidentialIpcCommand::Health).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anchor::FileLedgerEvidenceAnchor;
+    use crate::crypto::MlDsa65DaemonSigner;
+    use arkhe_health::{
+        axum::spawn_loopback_admin_server, AsyncHealthCheck, ComponentStatus, HealthRegistry,
+        SyncHealthCheck,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_get_readyz(addr: std::net::SocketAddr) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn evidential_daemon_readyz_checks_socket_and_wal_health() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal_path = tmp.path().join("evidential.wal.sqlite");
+        let anchor_path = tmp.path().join("anchor.ledger.ndjson");
+        let socket_path = tmp.path().join("evidential.sock");
+
+        let daemon_signer =
+            Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode([0x11u8; 32])).unwrap());
+        let daemon_pk_hex = daemon_signer.public_key_hex();
+        let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode([0x22u8; 32])).unwrap();
+        let anchor_pk_hex = anchor_signer.public_key_hex();
+        let anchor = Arc::new(FileLedgerEvidenceAnchor::new(
+            "test-anchor-readyz",
+            &anchor_path,
+            anchor_signer,
+        ));
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(tmp.path()).unwrap().uid();
+        let peer_policy = EvidentialPeerPolicy::new(vec![uid], None).unwrap();
+
+        let engine = Arc::new(
+            EvidentialDaemonEngine::open(
+                &wal_path,
+                peer_policy,
+                daemon_signer,
+                anchor,
+                anchor_pk_hex,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let engine_probe = Arc::clone(&engine);
+        let registry = Arc::new(
+            HealthRegistry::new("arkhe-evidential-daemon")
+                .with_check(SyncHealthCheck::new("evidential_socket", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                }))
+                .with_check(AsyncHealthCheck::new("evidential_storage", move || {
+                    let engine = Arc::clone(&engine_probe);
+                    async move {
+                        ComponentStatus::from_ready(engine.probe_storage_health().await.is_ok())
+                    }
+                })),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (admin_addr, admin_handle) = spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            shutdown_rx.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Antes do bind do socket Unix, /readyz deve retornar HTTP 503.
+        let (pre_status, pre_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            pre_status, 503,
+            "deve iniciar 503 antes do bind: {pre_body}"
+        );
+        let pre_json: serde_json::Value = serde_json::from_str(&pre_body).unwrap();
+        assert_eq!(pre_json["ready"], false);
+        assert_eq!(pre_json["components"]["evidential_socket"], "unavailable");
+        assert_eq!(pre_json["components"]["evidential_storage"], "ready");
+
+        // 2. Após bind do socket Unix e ativação de `ready`, /readyz deve retornar HTTP 200.
+        let server_handle = serve_unix_socket(
+            &socket_path,
+            Arc::clone(&engine),
+            shutdown_rx.clone(),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        ready.store(true, Ordering::SeqCst);
+
+        let (ok_status, ok_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(ok_status, 200, "deve retornar 200 após bind: {ok_body}");
+        let ok_json: serde_json::Value = serde_json::from_str(&ok_body).unwrap();
+        assert_eq!(ok_json["ready"], true);
+        assert_eq!(ok_json["components"]["evidential_socket"], "ready");
+        assert_eq!(ok_json["components"]["evidential_storage"], "ready");
+
+        // 3. Persiste uma evidência real (criando WAL + ledger de âncora) e confirma HTTP 200.
+        let client = EvidentialDaemonClient::new(&socket_path, &daemon_pk_hex).unwrap();
+        let envelope = WormGraph::build_canonical_envelope(
+            "arkhe-evidential-daemon:readyz-test",
+            Digest32::blake3(b"arkhe:readyz:subject\0", b"s1"),
+            Digest32::blake3(b"arkhe:readyz:payload\0", b"p1"),
+            None,
+            vec![],
+        );
+        let append_resp = client.append_evidence(envelope).await.unwrap();
+        assert!(append_resp.ok, "append_evidence deve suceder");
+
+        let (post_append_status, _) = http_get_readyz(admin_addr).await;
+        assert_eq!(post_append_status, 200);
+
+        // 4. Remove o ledger de âncora -> probe_storage_health deve falhar fechado (HTTP 503)
+        // sem vazar caminhos nem erros SQL no payload JSON.
+        let anchor_backup = std::fs::read(&anchor_path).unwrap();
+        std::fs::remove_file(&anchor_path).unwrap();
+        let (anchor_err_status, anchor_err_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            anchor_err_status, 503,
+            "deve retornar 503 quando o ledger de âncora está ausente: {anchor_err_body}"
+        );
+        let anchor_err_json: serde_json::Value = serde_json::from_str(&anchor_err_body).unwrap();
+        assert_eq!(
+            anchor_err_json["components"]["evidential_storage"],
+            "unavailable"
+        );
+        assert!(
+            !anchor_err_body.contains(&anchor_path.display().to_string()),
+            "payload /readyz não deve vazar caminhos de arquivo"
+        );
+
+        // Restaura ledger de âncora -> HTTP 200.
+        std::fs::write(&anchor_path, &anchor_backup).unwrap();
+        let (restored_status, _) = http_get_readyz(admin_addr).await;
+        assert_eq!(restored_status, 200);
+
+        // 5. Remove o arquivo SQLite WAL -> probe_storage_health deve falhar fechado (HTTP 503).
+        std::fs::remove_file(&wal_path).unwrap();
+        let (wal_err_status, wal_err_body) = http_get_readyz(admin_addr).await;
+        assert_eq!(
+            wal_err_status, 503,
+            "deve retornar 503 quando o arquivo SQLite WAL está ausente: {wal_err_body}"
+        );
+        let wal_err_json: serde_json::Value = serde_json::from_str(&wal_err_body).unwrap();
+        assert_eq!(
+            wal_err_json["components"]["evidential_storage"],
+            "unavailable"
+        );
+        assert!(
+            !wal_err_body.contains(&wal_path.display().to_string()),
+            "payload /readyz não deve vazar caminhos do WAL"
+        );
+
+        ready.store(false, Ordering::SeqCst);
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
     }
 }

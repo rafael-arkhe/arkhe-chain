@@ -40,6 +40,144 @@ export const AUDIT_ACTION_NAMES = Object.freeze({
 
 export const AUDIT_PAGE_SIZE_OPTIONS = Object.freeze([25, 50, 100]);
 
+export const DEFAULT_AUDIT_QUERY_STATE = Object.freeze({
+  q: '',
+  actor: '',
+  action: '',
+  from: '',
+  to: '',
+  order: 'desc',
+  page: 1,
+});
+
+export const AUDIT_DATE_PRESETS = Object.freeze([
+  Object.freeze({ id: '24h', label: 'Últimas 24h' }),
+  Object.freeze({ id: '7d', label: '7 dias' }),
+  Object.freeze({ id: '30d', label: '30 dias' }),
+]);
+
+const AUDIT_DATE_PRESET_DAYS = Object.freeze({
+  '24h': 1,
+  '7d': 7,
+  '30d': 30,
+});
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function sanitizeIsoDate(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  const match = ISO_DATE_RE.exec(trimmed);
+  if (!match) return '';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+function sanitizeAuditOrder(raw) {
+  if (typeof raw !== 'string') return 'desc';
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'asc' ? 'asc' : 'desc';
+}
+
+function sanitizeAuditPage(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 100000 ? raw : 1;
+  }
+  if (typeof raw !== 'string') return 1;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return 1;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 100000 ? value : 1;
+}
+
+function readSearchParam(params, key) {
+  if (!params) return '';
+  const raw = params.get(key);
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+export function parseAuditQueryParams(searchParams) {
+  if (!searchParams) {
+    return { ...DEFAULT_AUDIT_QUERY_STATE };
+  }
+  let params = null;
+  if (typeof searchParams === 'string') {
+    params = new URLSearchParams(searchParams);
+  } else if (typeof searchParams.get === 'function') {
+    params = searchParams;
+  } else {
+    return { ...DEFAULT_AUDIT_QUERY_STATE };
+  }
+
+  return {
+    q: readSearchParam(params, 'q'),
+    actor: readSearchParam(params, 'actor'),
+    action: readSearchParam(params, 'action'),
+    from: sanitizeIsoDate(params.get('from')),
+    to: sanitizeIsoDate(params.get('to')),
+    order: sanitizeAuditOrder(params.get('order')),
+    page: sanitizeAuditPage(params.get('page')),
+  };
+}
+
+export function buildAuditQueryParams(state = {}) {
+  const params = new URLSearchParams();
+  if (!state || typeof state !== 'object') return params;
+
+  const q = typeof state.q === 'string' ? state.q.trim() : '';
+  const actor = typeof state.actor === 'string' ? state.actor.trim() : '';
+  const action = typeof state.action === 'string' ? state.action.trim() : '';
+  const from = sanitizeIsoDate(state.from);
+  const to = sanitizeIsoDate(state.to);
+  const order = sanitizeAuditOrder(state.order);
+  const page = sanitizeAuditPage(state.page);
+
+  if (q) params.set('q', q);
+  if (actor) params.set('actor', actor);
+  if (action) params.set('action', action);
+  if (from) params.set('from', from);
+  if (to) params.set('to', to);
+  if (order !== DEFAULT_AUDIT_QUERY_STATE.order) params.set('order', order);
+  if (page !== DEFAULT_AUDIT_QUERY_STATE.page) params.set('page', String(page));
+
+  return params;
+}
+
+function formatUtcIsoDate(date) {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function resolveAuditDatePreset(preset, now = new Date()) {
+  const days = AUDIT_DATE_PRESET_DAYS[preset];
+  if (!days) {
+    throw new RangeError(`Preset de período inválido: ${String(preset)}`);
+  }
+  const base = now instanceof Date ? new Date(now.getTime()) : new Date(now);
+  if (Number.isNaN(base.getTime())) {
+    throw new RangeError('Data de referência inválida para cálculo do preset.');
+  }
+  const toDate = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate()));
+  const fromDate = new Date(toDate.getTime());
+  fromDate.setUTCDate(fromDate.getUTCDate() - days);
+  return {
+    from: formatUtcIsoDate(fromDate),
+    to: formatUtcIsoDate(toDate),
+  };
+}
+
 export function getAuditActionLabel(action) {
   if (!action) return '—';
   return AUDIT_ACTION_NAMES[action] || action;

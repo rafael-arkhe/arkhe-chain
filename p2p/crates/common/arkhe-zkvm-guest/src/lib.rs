@@ -1,6 +1,5 @@
+use arkhe_pqc_core::MlDsa65PublicKey;
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -379,12 +378,7 @@ pub fn verify_mldsa65_settlement_batch(
         return Err(GuestError::InvalidSenderPubkey);
     }
 
-    let pk_bytes: [u8; MLDSA65_PK_LEN] = input
-        .sender_pubkey
-        .as_slice()
-        .try_into()
-        .map_err(|_| GuestError::InvalidSenderPubkey)?;
-    let ml_dsa_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+    let ml_dsa_pk = MlDsa65PublicKey::from_bytes(&input.sender_pubkey)
         .map_err(|_| GuestError::InvalidSenderPubkey)?;
 
     let mut prev_nonce = 0u64;
@@ -420,19 +414,11 @@ pub fn verify_mldsa65_settlement_batch(
             return Err(GuestError::InvalidSettlementDigest);
         }
 
-        if voucher.signature.len() != MLDSA65_SIG_LEN {
-            return Err(GuestError::InvalidMlDsa65Signature {
-                nonce: voucher.nonce,
-            });
-        }
-        let sig_bytes: [u8; MLDSA65_SIG_LEN] =
-            voucher.signature.as_slice().try_into().map_err(|_| {
-                GuestError::InvalidMlDsa65Signature {
-                    nonce: voucher.nonce,
-                }
-            })?;
-
-        if !ml_dsa_pk.verify(&canonical, &sig_bytes, SETTLEMENT_FIPS204_CONTEXT) {
+        if voucher.signature.len() != MLDSA65_SIG_LEN
+            || ml_dsa_pk
+                .verify(&canonical, &voucher.signature, SETTLEMENT_FIPS204_CONTEXT)
+                .is_err()
+        {
             return Err(GuestError::InvalidMlDsa65Signature {
                 nonce: voucher.nonce,
             });
@@ -914,18 +900,7 @@ pub fn verify_inference_claim(
                     "tamanho inválido de chave ou assinatura ML-DSA-65 para AFiR".into(),
                 ));
             }
-            let pk_bytes: [u8; MLDSA65_PK_LEN] =
-                input.prover_pubkey.as_slice().try_into().map_err(|_| {
-                    GuestError::InvalidInferenceClaim("chave ML-DSA-65 inválida".into())
-                })?;
-            let sig_bytes: [u8; MLDSA65_SIG_LEN] = input
-                .signature_or_evidence
-                .as_slice()
-                .try_into()
-                .map_err(|_| {
-                    GuestError::InvalidInferenceClaim("assinatura ML-DSA-65 inválida".into())
-                })?;
-            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).map_err(|_| {
+            let pk = MlDsa65PublicKey::from_bytes(&input.prover_pubkey).map_err(|_| {
                 GuestError::InvalidInferenceClaim("chave pública ML-DSA-65 malformada".into())
             })?;
             let payload = afir_claim_payload(
@@ -935,7 +910,14 @@ pub fn verify_inference_claim(
                 &input.model_weights_cid_hash,
                 &input.proof_digest,
             );
-            if !pk.verify(&payload, &sig_bytes, AFIR_INFERENCE_FIPS204_CONTEXT) {
+            if pk
+                .verify(
+                    &payload,
+                    &input.signature_or_evidence,
+                    AFIR_INFERENCE_FIPS204_CONTEXT,
+                )
+                .is_err()
+            {
                 return Err(GuestError::InvalidInferenceClaim(
                     "assinatura ML-DSA-65 do recibo AFiR falhou".into(),
                 ));

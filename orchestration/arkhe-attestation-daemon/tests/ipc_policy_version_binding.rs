@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_policy_and_shutdown, ActivePolicyVersionProvider,
-    AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger,
-    AttestationRequest, AuthorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope,
-    OcspRevocationStatus, PersistedFormalState, RealtimePolicyVersionProvider,
-    ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
+    AttestationIdentity, AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse,
+    AttestationLedger, AttestationRequest, AuthorIdentity, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    RealtimePolicyVersionProvider, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -111,6 +111,7 @@ fn build_request(
     };
     AttestationRequest {
         scope: "default".into(),
+        identity: AttestationIdentity::Internal,
         intent,
         worker,
         policy,

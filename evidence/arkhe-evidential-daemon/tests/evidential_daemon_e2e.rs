@@ -16,10 +16,9 @@ use arkhe_evidential_daemon::{
     },
     EvidentialDaemonClient, EvidentialDaemonEngine, FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
 };
+use arkhe_pqc_core::keygen_ml_dsa_65_from_seed;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -47,8 +46,8 @@ fn current_uid() -> u32 {
 }
 
 fn ml_dsa_65_pk_hex_for_seed(seed: [u8; 32]) -> String {
-    let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
-    hex::encode(pk.into_bytes())
+    let (pk, _sk) = keygen_ml_dsa_65_from_seed(&seed);
+    hex::encode(pk.to_bytes())
 }
 
 fn sample_envelope(tag: &[u8], payload: &[u8], parents: Vec<Digest32>) -> EvidenceEnvelope {

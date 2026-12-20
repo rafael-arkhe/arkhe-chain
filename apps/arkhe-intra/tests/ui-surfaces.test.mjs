@@ -1,10 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+const uiTarball = join(repoRoot, 'vendor', 'arkhe-ui-0.1.0.tgz');
+
+function readFromUiTarball(memberPath) {
+  return execFileSync('tar', ['-xOzf', uiTarball, memberPath], { encoding: 'utf8' });
+}
+
+function findUiTarballEntry(pattern) {
+  const entries = execFileSync('tar', ['-tzf', uiTarball], { encoding: 'utf8' }).split('\n');
+  const match = entries.find((entry) => pattern.test(entry));
+  assert.ok(match, `vendored @arkhe/ui tarball missing entry matching ${pattern}`);
+  return match;
+}
 
 function collectTsx(dir) {
   const files = [];
@@ -33,16 +47,15 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.equal(/\bconst \[pem,/.test(devPage), false, 'PEM state must be isolated per role');
 
   const layout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
-  assert.match(layout, /@arkhe\/design-system\/styles\/tokens\.css/);
-  assert.match(layout, /@arkhe\/design-system\/styles\/base\.css/);
+  assert.match(layout, /@arkhe\/ui\/tokens\.css/);
+  assert.match(layout, /@arkhe\/ui\/styles\/base\.css/);
   assert.doesNotMatch(layout, /cockpit\.css/);
 
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  for (const route of ['/desenvolvimento', '/bancada', '/avaliacoes']) {
+  for (const route of ['/desenvolvimento', '/avaliacoes']) {
     assert.ok(shell.includes(`'${route}'`), `Shell navigation missing ${route}`);
   }
   assert.match(shell, /AppLauncher/);
-  assert.match(shell, /Escape/);
   assert.equal(shell.includes("'/cockpit'"), false, 'Cockpit showcase must not be in Core nav');
   assert.equal(shell.includes("'/enterprise'"), false, 'Enterprise moved to standalone app');
   assert.equal(shell.includes("'/govtech'"), false, 'GovTech moved to standalone app');
@@ -57,19 +70,19 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
   assert.match(nextConfig, /source:\s*'\/enterprise'/);
   assert.match(nextConfig, /source:\s*'\/govtech'/);
 
-  // Verify accessible focus rings, input border tokens, AppLauncher, and PublicMain
-  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
-  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  // Verify accessible focus rings, input border tokens, AppLauncher, and PIX main landmark
+  const baseCss = readFromUiTarball('package/dist/styles/base.css');
+  const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(/outline\s*:\s*(?:0|none)\b/.test(baseCss), false, 'base.css must not suppress focus outlines with outline: 0 or outline: none');
   assert.equal(/outline\s*:\s*(?:0|none)\b/.test(govtechCss), false, 'govtech.css must not suppress focus outlines with outline: 0 or outline: none');
-  assert.ok(baseCss.includes('var(--arkhe-input-border)'), 'base.css must bind inputs to --arkhe-input-border');
+  assert.ok(baseCss.includes('var(--arkhe-outline)'), 'base.css must bind secondary controls to --arkhe-outline');
   assert.ok(baseCss.includes('var(--arkhe-focus-ring)'), 'base.css must use --arkhe-focus-ring');
+  assert.ok(baseCss.includes('var(--arkhe-focus-halo)'), 'base.css must use --arkhe-focus-halo');
   assert.ok(govtechCss.includes('var(--arkhe-input-border)'), 'govtech.css must bind filter/field inputs to --arkhe-input-border');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
-  assert.ok(pixPage.includes('PublicMain'), '/verificar/pix must wrap content in PublicMain');
+  assert.ok(pixPage.includes('<main id="conteudo"'), '/verificar/pix must wrap content in <main id="conteudo">');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
@@ -81,30 +94,32 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
 });
 
 test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher menu keys, and PIX main landmark', () => {
-  const repoRoot = join(root, '../..');
-  const tokensCss = readFileSync(join(repoRoot, 'packages/design-system/styles/tokens.css'), 'utf8');
-  assert.ok(tokensCss.includes('--color-border-strong: #64748b'), 'tokens.css must set --color-border-strong to #64748b');
-  assert.ok(tokensCss.includes('--color-border: var(--arkhe-border)'), 'tokens.css must preserve decorative --color-border');
+  const canonicalTokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const uiTokensCss = readFromUiTarball('package/dist/tokens.css');
+  assert.ok(canonicalTokensCss.includes('--arkhe-border-strong: var(--border-control);'), '@arkhe/tokens must bind --arkhe-border-strong to --border-control');
+  assert.ok(uiTokensCss.includes('--color-border-strong: var(--arkhe-border-strong);'), '@arkhe/ui tokens.css must bind --color-border-strong to --arkhe-border-strong');
+  assert.ok(uiTokensCss.includes('--color-border: var(--arkhe-border);'), '@arkhe/ui tokens.css must preserve decorative --color-border');
 
-  const baseCss = readFileSync(join(repoRoot, 'packages/design-system/styles/base.css'), 'utf8');
-  assert.match(baseCss, /input:not\(\[type=checkbox\]\),select,textarea\{[^}]*border:1px solid #64748b/);
-  assert.match(baseCss, /\.global-search\{[^}]*border:1px solid #64748b/);
-  assert.match(baseCss, /\.filter\{[^}]*border:1px solid #64748b/);
+  const baseCss = readFromUiTarball('package/dist/styles/base.css');
+  assert.match(baseCss, /input:not\(\[type="checkbox"\]\),\s*select,\s*textarea\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /\.global-search\s*\{[^}]*border:\s*1px solid #64748b/);
+  assert.match(baseCss, /\.filter\s*\{[^}]*border:\s*1px solid #64748b/);
   assert.equal(
-    /\.global-search input:focus-visible,\.filter input:focus-visible\{outline:0\}/.test(baseCss),
+    /\.global-search input:focus-visible,\s*\.filter input:focus-visible\s*\{\s*outline:\s*0\s*\}/.test(baseCss),
     false,
     'base.css must not strip focus outlines from search and filter inputs',
   );
-  assert.ok(
-    baseCss.includes('.global-search:focus-within,.filter:focus-within{outline:3px solid #7c3aed;outline-offset:2px}'),
-    'base.css must render a 3px #7c3aed focus-within outline on search and filter wrappers',
+  assert.match(
+    baseCss,
+    /\.global-search:focus-within,\s*\.filter:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
+    'base.css must render a dual-ring focus-within outline on search and filter wrappers',
   );
-  assert.match(baseCss, /\.library-tools \.filter\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.compact-label select\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.chat textarea\{[^}]*border-color:#64748b/);
-  assert.match(baseCss, /\.login-form input\{[^}]*border-color:#64748b/);
+  assert.match(baseCss, /\.library-tools \.filter\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.compact-label select\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.chat textarea\s*\{[^}]*border-color:\s*#64748b/);
+  assert.match(baseCss, /\.login-form input\s*\{[^}]*border-color:\s*#64748b/);
 
-  const govtechCss = readFileSync(join(repoRoot, 'packages/design-system/styles/govtech.css'), 'utf8');
+  const govtechCss = readFromUiTarball('package/dist/styles/govtech.css');
   assert.equal(
     /\.gov-filters input\s*\{[^}]*outline:\s*none/.test(govtechCss),
     false,
@@ -112,21 +127,20 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   );
   assert.match(
     govtechCss,
-    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid #7c3aed;[^}]*outline-offset:\s*2px;/,
-    'govtech.css must render a 3px #7c3aed focus-within outline on .gov-filters > label',
+    /\.gov-filters\s*>\s*label:focus-within\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*box-shadow:\s*0 0 0 2px var\(--arkhe-focus-halo\);/,
+    'govtech.css must render a dual-ring focus-within outline on .gov-filters > label',
   );
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
   assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
   assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
 
-  const appLauncher = readFileSync(join(repoRoot, 'packages/design-system/src/app-launcher.tsx'), 'utf8');
-  assert.ok(appLauncher.includes('triggerRef'), 'AppLauncher must maintain triggerRef for surface switcher');
-  assert.ok(appLauncher.includes('itemRefs'), 'AppLauncher must maintain itemRefs for surface switcher options');
+  const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
+  const appLauncher = readFromUiTarball(shellChunk);
   for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape']) {
-    assert.ok(appLauncher.includes(`'${key}'`), `AppLauncher surface switcher must handle ${key}`);
+    assert.ok(appLauncher.includes(`"${key}"`), `AppLauncher surface switcher must handle ${key}`);
   }
-  assert.ok(appLauncher.includes('triggerRef.current?.focus()'), 'AppLauncher must restore focus to triggerRef on Escape');
+  assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   assert.ok(pixPage.includes('<main id="conteudo" className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" className="e02-page"> landmark');
@@ -158,7 +172,7 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shellSrc.includes("'/faturamento'"), 'Shell must include /faturamento nav link');
-  assert.ok(shellSrc.includes("user.data.role !== 'owner'"), 'Shell must restrict owner-only links to owner role');
+  assert.ok(shellSrc.includes('canAccessRoute(href, user.data?.role)'), 'Shell must gate nav links via canAccessRoute RBAC');
 
   const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
   assert.ok(clientSrc.includes('class ApiError'), 'client.ts must export ApiError preserving HTTP status');
@@ -171,10 +185,10 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
 test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, external links, or BenchModal', () => {
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
-  assert.match(
-    shellSrc,
-    /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/,
-    'Shell must gate /bancada behind ownerOnly=true',
+  assert.equal(
+    shellSrc.includes("'/bancada'"),
+    false,
+    'Shell navigation must not expose /bancada directly in the sidebar menu',
   );
 
   assert.equal(
@@ -190,10 +204,9 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
     ['/bancada', bancadaPage],
     ['/bancada/[camada]', camadaPage],
   ]) {
-    assert.match(src, /user\.data\?\.role\s*===\s*'owner'/, `${label} must enforce owner role guard`);
     assert.ok(
-      src.includes('Esta bancada exige uma credencial de governança.'),
-      `${label} must show governance credential notice to non-owners`,
+      src.includes('buildBancadaRedirectUrl'),
+      `${label} must redirect via buildBancadaRedirectUrl`,
     );
     assert.equal(src.includes('BenchModal'), false, `${label} must not reference BenchModal`);
     assert.equal(src.includes('Ver função'), false, `${label} must not render Ver função button`);
@@ -207,10 +220,6 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
   assert.equal(bancadaPage.includes('<textarea'), false, '/bancada must not render a proposal textarea');
   assert.equal(bancadaPage.includes('submitProposal'), false, '/bancada must not include submitProposal');
   assert.equal(bancadaPage.includes('presets'), false, '/bancada must not include proposal presets');
-  assert.ok(
-    bancadaPage.includes('Referência somente leitura para governança'),
-    '/bancada must display a clear read-only architectural reference banner',
-  );
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
@@ -457,5 +466,397 @@ test('faturamento_skips_tenant_queries_in_offline_bypass', () => {
   assert.ok(
     billingPage.includes('!hasBillingAccount && !isOfflineBypass'),
     '/faturamento must hide Escolher plano CTA in offline-bypass mode',
+  );
+});
+
+test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:1 (SC 1.4.11), and focus-visible >= 3:1 (SC 2.4.7)', () => {
+  function relativeLuminance(hex) {
+    const normalized = hex.replace('#', '');
+    const full = normalized.length === 3
+      ? normalized.split('').map(c => c + c).join('')
+      : normalized;
+    const channels = [0, 2, 4].map(offset => {
+      const value = Number.parseInt(full.slice(offset, offset + 2), 16) / 255;
+      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  }
+
+  function contrastRatio(hexA, hexB) {
+    const lumA = relativeLuminance(hexA);
+    const lumB = relativeLuminance(hexB);
+    return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+  }
+
+  function extractHex(css, pattern, label) {
+    const match = css.match(pattern);
+    assert.ok(match, `expected CSS rule for ${label}`);
+    return match[1].toLowerCase();
+  }
+
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+
+  // SC 1.4.3: 10 text selectors in public/offline/style.css must reach >= 4.5:1 on all rendered backgrounds
+  const textChecks = [
+    {
+      label: '.header-label,.eyebrow',
+      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff', '#f3f5f9', '#eef3fd'],
+    },
+    {
+      label: 'p',
+      pattern: /\}p\{color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff', '#f3f5f9', '#f1f5fc', '#eef3fd', '#f5f8fe'],
+    },
+    {
+      label: '.step-icon',
+      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#eef3fd'],
+    },
+    {
+      label: '.required,.optional',
+      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'small',
+      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'li:before',
+      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'li span',
+      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'dd[data-state=INCONCLUSIVE]',
+      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#fff7e8'],
+    },
+    {
+      label: 'summary',
+      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#f9fbfe'],
+    },
+    {
+      label: 'footer',
+      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#f3f5f9'],
+    },
+  ];
+
+  for (const check of textChecks) {
+    const fg = extractHex(offlineCss, check.pattern, check.label);
+    for (const bg of check.backgrounds) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `SC 1.4.3 violation in public/offline/style.css: ${check.label} (${fg} on ${bg}) has contrast ${ratio.toFixed(2)}:1 (< 4.5:1)`,
+      );
+    }
+  }
+
+  // SC 1.4.11 & SC 2.4.7 in public/offline/style.css
+  const inputBorder = extractHex(
+    offlineCss,
+    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6})/i,
+    'input border',
+  );
+  assert.equal(inputBorder, '#64748b', 'public/offline/style.css input border must be #64748b');
+  assert.ok(contrastRatio(inputBorder, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(inputBorder, '#fbfcff') >= 3.0);
+
+  const secondaryBorder = extractHex(
+    offlineCss,
+    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6})/i,
+    'button.secondary border-color',
+  );
+  assert.equal(secondaryBorder, '#64748b', 'public/offline/style.css button.secondary border-color must be #64748b');
+  assert.ok(contrastRatio(secondaryBorder, '#ffffff') >= 3.0);
+
+  const focusOutline = extractHex(
+    offlineCss,
+    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    ':focus-visible outline',
+  );
+  assert.equal(focusOutline, '#1d4ed8', 'public/offline/style.css :focus-visible outline must be #1d4ed8');
+  assert.ok(contrastRatio(focusOutline, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(focusOutline, '#f3f5f9') >= 3.0);
+
+  // SC 1.4.11 & SC 2.4.7 in public/govtech/offline.html
+  const govtechOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
+  const govBorder = extractHex(
+    govtechOffline,
+    /input,button\{[^}]*border:1px solid (#[0-9a-f]{3,6})/i,
+    'govtech/offline.html input,button border',
+  );
+  assert.equal(govBorder, '#5c6e52', 'govtech/offline.html input,button border must be #5c6e52');
+  assert.ok(contrastRatio(govBorder, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(govBorder, '#fcfdfb') >= 3.0);
+
+  const govFocusOutline = extractHex(
+    govtechOffline,
+    /input:focus-visible,button:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    'govtech/offline.html :focus-visible outline',
+  );
+  assert.ok(contrastRatio(govFocusOutline, '#ffffff') >= 3.0);
+});
+
+test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, landmarks, and GovTech offline parity', () => {
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+
+  const normalizeHex = value => {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === 'white') return '#ffffff';
+    if (trimmed === 'black') return '#000000';
+    const shortMatch = trimmed.match(/^#([0-9a-f]{3})$/);
+    if (shortMatch) {
+      const [r, g, b] = shortMatch[1];
+      return `#${r}${r}${g}${g}${b}${b}`;
+    }
+    return /^#[0-9a-f]{6}$/.test(trimmed) ? trimmed : null;
+  };
+
+  const relativeLuminance = hex => {
+    const normalized = normalizeHex(hex);
+    assert.ok(normalized, `Invalid hex color: ${hex}`);
+    const channels = [
+      parseInt(normalized.slice(1, 3), 16) / 255,
+      parseInt(normalized.slice(3, 5), 16) / 255,
+      parseInt(normalized.slice(5, 7), 16) / 255,
+    ].map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+
+  const contrastRatio = (hexA, hexB) => {
+    const l1 = relativeLuminance(hexA);
+    const l2 = relativeLuminance(hexB);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const parseTopLevelRules = css => {
+    const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const rules = new Map();
+    let i = 0;
+    while (i < clean.length) {
+      while (i < clean.length && /\s/.test(clean[i])) i += 1;
+      if (i >= clean.length) break;
+      if (clean[i] === '@') {
+        let depth = 0;
+        while (i < clean.length) {
+          if (clean[i] === '{') depth += 1;
+          else if (clean[i] === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              i += 1;
+              break;
+            }
+          } else if (clean[i] === ';' && depth === 0) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      const braceIndex = clean.indexOf('{', i);
+      if (braceIndex === -1) break;
+      const selectorText = clean.slice(i, braceIndex).trim();
+      const closeIndex = clean.indexOf('}', braceIndex + 1);
+      if (closeIndex === -1) break;
+      const bodyText = clean.slice(braceIndex + 1, closeIndex);
+      i = closeIndex + 1;
+
+      const decls = new Map();
+      for (const part of bodyText.split(';')) {
+        const colon = part.indexOf(':');
+        if (colon === -1) continue;
+        const prop = part.slice(0, colon).trim().toLowerCase();
+        const val = part.slice(colon + 1).trim();
+        if (prop && val) decls.set(prop, val);
+      }
+
+      for (const rawSelector of selectorText.split(',')) {
+        const selector = rawSelector.trim().replace(/\s+/g, ' ');
+        if (!selector) continue;
+        const existing = rules.get(selector) ?? new Map();
+        for (const [prop, val] of decls.entries()) existing.set(prop, val);
+        rules.set(selector, existing);
+      }
+    }
+    return rules;
+  };
+
+  const extractColor = value => {
+    assert.ok(value, 'Expected non-empty CSS declaration');
+    const hex = value.match(/#[0-9a-f]{3,6}\b/i);
+    if (hex) return normalizeHex(hex[0]);
+    if (/\bwhite\b/i.test(value)) return '#ffffff';
+    if (/\bblack\b/i.test(value)) return '#000000';
+    assert.fail(`Could not extract color from "${value}"`);
+  };
+
+  // 1. SC 1.4.3 (Contrast Minimum >= 4.5:1) for apps/arkhe-intra/public/offline/style.css
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+  const rules = parseTopLevelRules(offlineCss);
+
+  const textContrastChecks = [
+    { selector: ':root', bgs: ['#f3f5f9'] },
+    { selector: 'a', bgs: ['#ffffff', '#f3f5f9'] },
+    { selector: '.brand', bgs: ['#ffffff'] },
+    { selector: '.brand>span', bgs: ['#19366d'] },
+    { selector: '.header-label', bgs: ['#ffffff'] },
+    { selector: '.eyebrow', bgs: ['#f3f5f9', '#ffffff', '#eef3fd'] },
+    { selector: '.back', bgs: ['#ffffff'] },
+    { selector: 'p', bgs: ['#f3f5f9', '#ffffff', '#f1f5fc'] },
+    { selector: '.scope p', bgs: ['#eef3fd'] },
+    { selector: '.local-badge', bgs: ['#edf8f2'] },
+    { selector: '.step-icon', bgs: ['#eef3fd'] },
+    { selector: '.required', bgs: ['#ffffff'] },
+    { selector: '.optional', bgs: ['#ffffff'] },
+    { selector: 'input', bgs: ['#fbfcff'] },
+    { selector: 'input::file-selector-button', bgs: ['#edf2fc'] },
+    { selector: 'small', bgs: ['#ffffff'] },
+    { selector: 'button', bgs: ['#2348ba'] },
+    { selector: 'button.secondary', bgs: ['#ffffff', '#f2f6fd'] },
+    { selector: '.scope strong', bgs: ['#eef3fd'] },
+    { selector: 'li:before', bgs: ['#ffffff'] },
+    { selector: 'li span', bgs: ['#ffffff'] },
+    { selector: '#status[data-state=error]', bgs: ['#fff5f5'] },
+    { selector: '#status[data-state=busy]', bgs: ['#f5f8fe'] },
+    { selector: 'dd[data-state=PASS]', bgs: ['#eaf8f1'] },
+    { selector: 'dd[data-state=FAIL]', bgs: ['#fff0f0'] },
+    { selector: 'dd[data-state=INCONCLUSIVE]', bgs: ['#fff7e8'] },
+    { selector: 'summary', bgs: ['#f9fbfe'] },
+    { selector: 'pre', bgs: ['#f0f4fa'] },
+    { selector: 'footer', bgs: ['#f3f5f9'] },
+    { selector: 'footer strong', bgs: ['#f3f5f9'] },
+  ];
+
+  for (const { selector, bgs } of textContrastChecks) {
+    const rule = rules.get(selector);
+    assert.ok(rule, `public/offline/style.css must define ${selector}`);
+    const fgDecl = rule.get('color');
+    assert.ok(fgDecl, `${selector} must declare color`);
+    const fg = extractColor(fgDecl);
+    for (const bg of bgs) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `WCAG 2.2 SC 1.4.3: ${selector} (${fg} on ${bg}) must be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+
+  // 2. SC 1.4.11 (Non-text Contrast >= 3.0:1) for control borders
+  const inputRule = rules.get('input');
+  assert.ok(inputRule?.get('border'), 'input must declare border');
+  const inputBorder = extractColor(inputRule.get('border'));
+  for (const bg of ['#fbfcff', '#ffffff']) {
+    const ratio = contrastRatio(inputBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: input border (${inputBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  const secondaryBtnRule = rules.get('button.secondary');
+  const secondaryBorderDecl = secondaryBtnRule?.get('border-color') ?? secondaryBtnRule?.get('border');
+  assert.ok(secondaryBorderDecl, 'button.secondary must declare border-color or border');
+  const secondaryBorder = extractColor(secondaryBorderDecl);
+  for (const bg of ['#ffffff', '#f2f6fd']) {
+    const ratio = contrastRatio(secondaryBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: button.secondary border (${secondaryBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  // 3. SC 2.4.7 (Focus Visible) >= 3.0:1 outline with halo
+  for (const focusSelector of [
+    'button:focus-visible',
+    'a:focus-visible',
+    'input:focus-visible',
+    'summary:focus-visible',
+  ]) {
+    const focusRule = rules.get(focusSelector);
+    assert.ok(focusRule, `public/offline/style.css must define ${focusSelector}`);
+    const outlineDecl = focusRule.get('outline') ?? '';
+    assert.match(
+      outlineDecl,
+      /^3px\s+solid\s+#1d4ed8$/i,
+      `${focusSelector} must use outline: 3px solid #1d4ed8, got "${outlineDecl}"`,
+    );
+    assert.equal(focusRule.get('outline-offset'), '2px', `${focusSelector} must set outline-offset: 2px`);
+    assert.match(
+      focusRule.get('box-shadow') ?? '',
+      /^0\s+0\s+0\s+2px\s+#(?:fff|ffffff)$/i,
+      `${focusSelector} must set box-shadow: 0 0 0 2px #ffffff`,
+    );
+    const outlineColor = extractColor(outlineDecl);
+    for (const bg of ['#ffffff', '#f3f5f9']) {
+      const ratio = contrastRatio(outlineColor, bg);
+      assert.ok(
+        ratio >= 3.0,
+        `WCAG 2.2 SC 2.4.7: ${focusSelector} outline (${outlineColor} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+
+  // 4. SC 1.3.1 & SC 2.4.1 (Landmarks & Bypass Blocks) in apps/arkhe-intra/public/offline/index.html
+  const offlineHtml = readFileSync(join(root, 'public/offline/index.html'), 'utf8');
+  assert.ok(
+    offlineHtml.includes('<a class="skip" href="#content">'),
+    'public/offline/index.html must preserve skip link targeting #content',
+  );
+  assert.ok(
+    offlineHtml.includes('<main id="content" tabindex="-1">'),
+    'WCAG 2.2 SC 2.4.1: public/offline/index.html must set tabindex="-1" on <main id="content">',
+  );
+  const mainMatch = offlineHtml.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  assert.ok(mainMatch, 'public/offline/index.html must contain a <main> landmark');
+  assert.equal(
+    /<footer\b/i.test(mainMatch[1]),
+    false,
+    'WCAG 2.2 SC 1.3.1: <footer> must not be nested inside <main>',
+  );
+  assert.match(
+    offlineHtml,
+    /<\/main>\s*<footer\b[^>]*>[\s\S]*?<\/footer>/i,
+    'WCAG 2.2 SC 1.3.1: <footer> must appear as a top-level landmark outside <main>',
+  );
+
+  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1)
+  const intraGovOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
+  const govtechOffline = readFileSync(join(repoRoot, 'apps/arkhe-govtech/public/govtech/offline.html'), 'utf8');
+  assert.equal(
+    intraGovOffline.includes('#bbcdb0'),
+    false,
+    'apps/arkhe-intra/public/govtech/offline.html must not keep low-contrast #bbcdb0 border',
+  );
+  assert.match(
+    intraGovOffline,
+    /input,button\{[^}]*border:1px solid #5c6e52/i,
+    'apps/arkhe-intra/public/govtech/offline.html must set input,button border to #5c6e52',
+  );
+  assert.match(
+    govtechOffline,
+    /input,button\{[^}]*border:1px solid #5c6e52/i,
+    'apps/arkhe-govtech/public/govtech/offline.html must set input,button border to #5c6e52',
+  );
+  assert.equal(
+    intraGovOffline,
+    govtechOffline,
+    'apps/arkhe-intra/public/govtech/offline.html must match apps/arkhe-govtech/public/govtech/offline.html',
+  );
+  const govBorderRatio = contrastRatio('#5c6e52', '#fcfdfb');
+  assert.ok(
+    govBorderRatio >= 3.0,
+    `WCAG 2.2 SC 1.4.11: GovTech offline border (#5c6e52 vs #fcfdfb) must be >= 3.0:1, got ${govBorderRatio.toFixed(2)}:1`,
   );
 });

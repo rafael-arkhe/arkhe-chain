@@ -53,7 +53,10 @@ TARGET_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:(\d{1,5})$")
 # Active runtime service crates in arkhe-chain: (relative_dir, is_http_service)
 RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("apps/arkhe-ask", True),
+    ("apps/arkhe-custody", True),
+    ("integration/arkhe-anchor-gateway", True),
     ("orchestration/arkhe-runtime", True),
+    ("orchestration/arkhe-attestation-daemon", False),
     ("orchestration/arkhe-broker-daemon", False),
     ("orchestration/arkhe-safety-daemon", False),
     ("verification/crates/arkhe-license-issuer", True),
@@ -217,6 +220,9 @@ def check_runtime_service_deps(root: pathlib.Path = ROOT) -> list[str]:
 
         data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
         deps = data.get("dependencies", {})
+
+        if "arkhe-observability" not in deps:
+            errors.append(f"{rel_dir}: missing `arkhe-observability` dependency")
 
         if "arkhe-telemetry" not in deps:
             errors.append(f"{rel_dir}: missing `arkhe-telemetry` dependency")
