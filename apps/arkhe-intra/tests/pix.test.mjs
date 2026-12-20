@@ -316,7 +316,7 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
   );
 
   // 4. Ergonomia da entrada da chave pública e estado disabled do botão local
-  const keyInputMatch = source.match(/<input\s+id="pix-key"[^>]*>/);
+  const keyInputMatch = source.match(/<input\s+id="pix-key"[^\n]*\/>/);
   assert.ok(keyInputMatch, 'PixVerifier deve conter <input id="pix-key">');
   assert.equal(
     /maxLength=\{64\}/.test(keyInputMatch[0]),
@@ -325,7 +325,7 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
   );
   assert.match(
     source,
-    /<button[^>]*disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[^>]*>Verificar localmente<\/button>/,
+    /<button[^>]*disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[^\n]*>Verificar localmente<\/button>/,
     'Botão Verificar localmente deve ficar desabilitado quando !receipt || !normalizeHexPublicKey(key)',
   );
 });
