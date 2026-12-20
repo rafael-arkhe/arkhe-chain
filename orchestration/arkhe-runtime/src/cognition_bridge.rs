@@ -9,17 +9,17 @@
 //!   into [`arkhe_metacognition::MetacognitiveGate`] via [`MetacognitiveAcalAdapter`],
 //!   without granting execution authority outside `ContainmentGate`.
 
+use std::time::Duration;
+
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::AcalTelemetryIpc;
 use arkhe_cognition_bridge::{
-    AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, CognitiveProposal,
-    PythonCognitionBridge, TelemetryInput,
+    AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, BridgeError,
+    CognitiveProposal, PythonCognitionBridge, TelemetryInput,
 };
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_sdk::Digest32 as CognitionDigest32;
-#[cfg(feature = "cognition-full")]
-use arkhe_core::Digest32;
-use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord};
+use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::AuthorizationDecision;
 #[cfg(feature = "cognition-full")]
@@ -30,9 +30,101 @@ use arkhe_metacognition::{
     LiveAcalTelemetryAdapter, LiveTelemetrySignal, MetacognitiveGate, NoiseThresholdBaselineReport,
     ProcessSelfReport, SelfModelScope, TauEpistemicStatus, MIN_BASELINE_SEEDS,
 };
+use thiserror::Error;
 
 use crate::acal_monitor::AcalMonitorService;
 use crate::Runtime;
+
+/// Erro tipado de transporte e protocolo na fronteira fail-closed entre
+/// `arkhe-runtime` e `arkhe-cognition-bridge`.
+///
+/// Falhas de serialização, timeout de parede ou violações `acal-ipc/v2` nunca
+/// devem ser mascaradas por fallback silencioso nem promovidas a `CONFIRMADO`.
+#[derive(Debug, Error)]
+pub enum CognitionBridgeTransportError {
+    /// Falha de serialização ou desserialização JSON/IPC (ex.: payload truncado,
+    /// resposta vazia ou campos obrigatórios ausentes/não-finitos).
+    #[error("falha de serialização IPC da ponte cognitiva (fail-closed): {0}")]
+    Serialization(String),
+    /// Processo worker ou sidecar excedeu o timeout de parede (`wall_timeout`) configurado.
+    #[error("timeout de transporte na ponte cognitiva após {0:?} (fail-closed)")]
+    Timeout(Duration),
+    /// Violação do contrato de esquema `acal-ipc/v2` ou disciplina epistêmica `τ`.
+    #[error("violação de protocolo acal-ipc/v2 (fail-closed): {0}")]
+    ProtocolViolation(#[from] AcalSchemaError),
+    /// Transporte indisponível (falha de spawn, saída anômala, socket sidecar,
+    /// circuit breaker aberto ou falha de tarefa bloqueante).
+    #[error("transporte da ponte cognitiva indisponível (fail-closed): {0}")]
+    Unavailable(String),
+}
+
+impl CognitionBridgeTransportError {
+    /// Retorna a referência ao [`AcalSchemaError`] interno quando a falha for uma
+    /// violação de protocolo `acal-ipc/v2`.
+    pub fn as_acal_schema_error(&self) -> Option<&AcalSchemaError> {
+        match self {
+            Self::ProtocolViolation(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Indica se o erro decorreu de timeout de transporte.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    /// Indica se o erro decorreu de falha de serialização/desserialização IPC.
+    pub fn is_serialization(&self) -> bool {
+        matches!(self, Self::Serialization(_))
+    }
+}
+
+impl From<BridgeError> for CognitionBridgeTransportError {
+    fn from(err: BridgeError) -> Self {
+        match err {
+            BridgeError::InvalidResponse(msg) => Self::Serialization(msg),
+            BridgeError::Timeout(duration) => Self::Timeout(duration),
+            BridgeError::AcalSchema(schema_err) => Self::ProtocolViolation(schema_err),
+            BridgeError::SpawnFailed(msg)
+            | BridgeError::WorkerFailed(msg)
+            | BridgeError::SidecarTransport(msg) => Self::Unavailable(msg),
+            BridgeError::CircuitOpen { remaining } => Self::Unavailable(format!(
+                "circuit breaker do sidecar aberto (cooldown restante: {remaining:?})"
+            )),
+            BridgeError::DigestMismatch { expected, observed } => {
+                Self::ProtocolViolation(AcalSchemaError::MalformedField(format!(
+                    "divergência de digest pós-restauração: esperado {expected:?}, observado {observed:?}"
+                )))
+            }
+        }
+    }
+}
+
+/// Contrato de transporte fail-closed para solicitação de propostas cognitivas
+/// entre `arkhe-runtime` e `arkhe-cognition-bridge`.
+///
+/// Implementações devem propagar erros reais de serialização, timeout e violação
+/// de protocolo sem conceder autorização nem degradar silenciosamente.
+pub trait CognitionBridgeTransport: Send + Sync {
+    fn propose_fail_closed(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), CognitionBridgeTransportError>;
+}
+
+impl CognitionBridgeTransport for PythonCognitionBridge {
+    fn propose_fail_closed(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), CognitionBridgeTransportError> {
+        self.propose_with_lesion(intent, telemetry, acal_lesion)
+            .map_err(CognitionBridgeTransportError::from)
+    }
+}
 
 /// Adaptador Rust que conecta a telemetria ACAL recebida da ponte IPC ao
 /// [`MetacognitiveGate`] canônico, executando `BroadcastToMetacognition` e
@@ -570,25 +662,100 @@ pub fn observe_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
     }
 }
 
+fn build_fail_closed_rejected_proposal(
+    intent: &WorkIntent,
+    telemetry: &TelemetryInput,
+    reason: &str,
+) -> (CognitiveProposal, WorkerExecutionRecord) {
+    let repr = format!(
+        "FAIL_CLOSED|REJECTED|{:.6}|{reason}|{}",
+        telemetry.cpu_usage,
+        intent.digest().to_hex()
+    );
+    let proposal_digest =
+        Digest32::blake3(b"AKG:COGNITION_BRIDGE:FAIL_CLOSED:v1\0", repr.as_bytes());
+    let proposal = CognitiveProposal {
+        anchor: "FAIL_CLOSED".into(),
+        action: "REJECTED_FAIL_CLOSED".into(),
+        saturation: 1.0,
+        goal: "FAIL_CLOSED".into(),
+        prediction_error: 1.0,
+        horizon: 0,
+        fallback_used: false,
+        fallback_reason: Some(reason.to_string()),
+        env_keys_seen: Vec::new(),
+        acal_telemetry: None,
+        proposal_digest,
+    };
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-cognition-bridge".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest: intent.digest(),
+        output_digest: proposal.proposal_digest,
+        evidence_refs: Vec::new(),
+        confidence_bps: None,
+        uncertainty_note: Some(format!(
+            "ponte cognitiva rejeitada em modo fail-closed: {reason}"
+        )),
+        execution_id: format!(
+            "cognition-bridge-fail-closed:{}",
+            proposal.proposal_digest.to_hex()
+        ),
+        formal_invariant_proof: None,
+    };
+    (proposal, record)
+}
+
+fn fail_closed_rejected_evaluation(
+    intent: &WorkIntent,
+    telemetry: &TelemetryInput,
+    err: &CognitionBridgeTransportError,
+) -> CognitiveEvaluation {
+    let reason = err.to_string();
+    let (proposal, record) = build_fail_closed_rejected_proposal(intent, telemetry, &reason);
+    #[cfg(feature = "cognition-full")]
+    let acal_monitoring = {
+        let mut adapter = MetacognitiveAcalAdapter::default();
+        observe_proposal_with_acal(adapter.gate_mut(), intent, &proposal, telemetry, 0, None)
+    };
+    CognitiveEvaluation {
+        proposal,
+        record,
+        decision: AuthorizationDecision::Reject {
+            reason: format!("cognition bridge rejected (fail-closed): {reason}"),
+        },
+        acal_evaluation: None,
+        #[cfg(feature = "cognition-full")]
+        acal_monitoring,
+    }
+}
+
 impl<R: PolicyResolver> Runtime<R> {
-    /// Requests a bounded cognitive proposal from the isolated Rust-Python bridge,
-    /// forwards live proposal and telemetry signals into an explicit
-    /// [`LiveAcalTelemetryAdapter`] for observational ACAL monitoring, mirrors
-    /// any bridged ACAL IPC payload, and validates the resulting
-    /// `WorkerExecutionRecord` solely through `ContainmentGate`.
+    /// Solicita uma proposta cognitiva isolada via [`CognitionBridgeTransport`] em modo
+    /// fail-closed, encaminha sinais observacionais para [`LiveAcalTelemetryAdapter`] e
+    /// valida o `WorkerExecutionRecord` exclusivamente pelo `ContainmentGate`.
     #[cfg(feature = "cognition-full")]
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_cognitive_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
+    pub fn evaluate_cognitive_proposal_with_acal<A, T>(
         &self,
-        bridge: &PythonCognitionBridge,
+        bridge: &T,
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
         adapter: &mut A,
         step_index: u64,
         previous_focus: Option<Digest32>,
-    ) -> CognitiveEvaluation {
-        let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
+    ) -> CognitiveEvaluation
+    where
+        A: LiveAcalTelemetryAdapter,
+        T: CognitionBridgeTransport + ?Sized,
+    {
+        let (proposal, record) = match bridge.propose_fail_closed(intent, telemetry, None) {
+            Ok(result) => result,
+            Err(err) => return fail_closed_rejected_evaluation(intent, telemetry, &err),
+        };
         let acal_result = ingest_proposal_acal_fail_closed(&proposal);
         let acal_monitoring = observe_proposal_with_acal(
             adapter,
@@ -598,7 +765,7 @@ impl<R: PolicyResolver> Runtime<R> {
             step_index,
             previous_focus,
         );
-        // ContainmentGate::authorize remains the sole execution authority;
+        // ContainmentGate::authorize permanece como única autoridade de execução;
         // erros de esquema ACAL falham fechado sem promover autorização.
         let (acal_evaluation, decision) = match acal_result {
             Ok(report) => (report, self.gate.authorize(intent, Some(&record), policy)),
@@ -620,16 +787,20 @@ impl<R: PolicyResolver> Runtime<R> {
 
     /// Executa a avaliação cognitiva síncrona preservando continuidade observacional
     /// (`step_index`, `previous_focus` e `MetacognitiveGate`) no [`AcalMonitorService`]
-    /// em modo fail-closed, mantendo `ContainmentGate` como único portão de autorização.
-    pub fn evaluate_cognitive_proposal_with_monitor(
+    /// em modo estritamente fail-closed, propagando [`CognitionBridgeTransportError`]
+    /// sem fallback silencioso e mantendo `ContainmentGate` como único portão de autorização.
+    pub fn evaluate_cognitive_proposal_with_monitor<T>(
         &self,
-        bridge: &PythonCognitionBridge,
+        bridge: &T,
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
         monitor: &AcalMonitorService,
-    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
-        let (proposal, record) = bridge.propose_or_fallback_checked(intent, telemetry, None)?;
+    ) -> Result<CognitiveEvaluation, CognitionBridgeTransportError>
+    where
+        T: CognitionBridgeTransport + ?Sized,
+    {
+        let (proposal, record) = bridge.propose_fail_closed(intent, telemetry, None)?;
         #[cfg(feature = "cognition-full")]
         let (acal_evaluation, acal_monitoring) =
             monitor.observe_proposal(intent, &proposal, telemetry)?;
@@ -646,63 +817,44 @@ impl<R: PolicyResolver> Runtime<R> {
         })
     }
 
-    /// Requests a bounded cognitive proposal from the isolated Rust-Python bridge
-    /// and validates the resulting `WorkerExecutionRecord` through `ContainmentGate`.
-    pub fn evaluate_cognitive_proposal(
+    /// Solicita uma proposta cognitiva isolada em modo fail-closed e valida o
+    /// `WorkerExecutionRecord` resultante através de `ContainmentGate`.
+    pub fn evaluate_cognitive_proposal<T>(
         &self,
-        bridge: &PythonCognitionBridge,
+        bridge: &T,
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
-    ) -> CognitiveEvaluation {
+    ) -> CognitiveEvaluation
+    where
+        T: CognitionBridgeTransport + ?Sized,
+    {
         let monitor = AcalMonitorService::new();
         match self
             .evaluate_cognitive_proposal_with_monitor(bridge, intent, telemetry, policy, &monitor)
         {
             Ok(eval) => eval,
-            Err(err) => {
-                let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-                #[cfg(feature = "cognition-full")]
-                let acal_monitoring = {
-                    let mut adapter = MetacognitiveAcalAdapter::default();
-                    observe_proposal_with_acal(
-                        adapter.gate_mut(),
-                        intent,
-                        &proposal,
-                        telemetry,
-                        0,
-                        None,
-                    )
-                };
-                CognitiveEvaluation {
-                    proposal,
-                    record,
-                    decision: AuthorizationDecision::Reject {
-                        reason: format!("acal schema rejected (fail-closed): {err}"),
-                    },
-                    acal_evaluation: None,
-                    #[cfg(feature = "cognition-full")]
-                    acal_monitoring,
-                }
-            }
+            Err(err) => fail_closed_rejected_evaluation(intent, telemetry, &err),
         }
     }
 
-    /// Requests a bounded cognitive proposal with an optional read-only ACAL lesion
-    /// mode, ingests bridged ACAL telemetry into a caller-supplied [`AcalBridgeAdapter`]
-    /// in fail-closed mode, and enforces `ContainmentGate` as the sole execution gate.
+    /// Solicita uma proposta cognitiva com modo opcional de lesão ACAL somente leitura,
+    /// ingere telemetria ACAL em um [`AcalBridgeAdapter`] em modo fail-closed e impõe
+    /// `ContainmentGate` como único portão de execução.
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_cognitive_proposal_with_bridged_acal(
+    pub fn evaluate_cognitive_proposal_with_bridged_acal<T>(
         &self,
-        bridge: &PythonCognitionBridge,
+        bridge: &T,
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
         acal_lesion: Option<AcalLesionMode>,
         acal_adapter: &mut dyn AcalBridgeAdapter,
-    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
-        let (proposal, record) =
-            bridge.propose_or_fallback_checked(intent, telemetry, acal_lesion)?;
+    ) -> Result<CognitiveEvaluation, CognitionBridgeTransportError>
+    where
+        T: CognitionBridgeTransport + ?Sized,
+    {
+        let (proposal, record) = bridge.propose_fail_closed(intent, telemetry, acal_lesion)?;
         let acal_evaluation = match proposal.acal_telemetry.as_ref() {
             Some(acal) => Some(acal_adapter.ingest_acal_telemetry(acal)?),
             None => None,
@@ -726,32 +878,29 @@ impl<R: PolicyResolver> Runtime<R> {
 
     /// Executa a avaliação cognitiva assíncrona via `spawn_blocking` conectada a um
     /// [`AcalMonitorService`] compartilhado, preservando `step_index` e `previous_focus`
-    /// entre requisições HTTP consecutivas em modo fail-closed.
-    pub async fn evaluate_cognitive_proposal_async_with_monitor(
+    /// entre requisições HTTP consecutivas em modo estritamente fail-closed.
+    pub async fn evaluate_cognitive_proposal_async_with_monitor<T>(
         &self,
-        bridge: PythonCognitionBridge,
+        bridge: T,
         intent: WorkIntent,
         telemetry: TelemetryInput,
         policy: PolicyBinding,
         monitor: &AcalMonitorService,
-    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
+    ) -> Result<CognitiveEvaluation, CognitionBridgeTransportError>
+    where
+        T: CognitionBridgeTransport + 'static,
+    {
         let intent_for_worker = intent.clone();
         let telemetry_for_worker = telemetry.clone();
         let (proposal, record) = tokio::task::spawn_blocking(move || {
-            bridge.propose_or_fallback_checked(&intent_for_worker, &telemetry_for_worker, None)
+            bridge.propose_fail_closed(&intent_for_worker, &telemetry_for_worker, None)
         })
         .await
-        .unwrap_or_else(|join_err| {
-            let fallback_bridge_cfg = arkhe_cognition_bridge::BridgeConfig {
-                python_bin: std::path::PathBuf::from(format!(
-                    "/join-error/{}",
-                    join_err.to_string().replace(' ', "_")
-                )),
-                ..Default::default()
-            };
-            Ok(PythonCognitionBridge::new(fallback_bridge_cfg)
-                .propose_or_fallback(&intent, &telemetry))
-        })?;
+        .map_err(|join_err| {
+            CognitionBridgeTransportError::Unavailable(format!(
+                "falha na tarefa bloqueante da ponte cognitiva: {join_err}"
+            ))
+        })??;
         #[cfg(feature = "cognition-full")]
         let (acal_evaluation, acal_monitoring) =
             monitor.observe_proposal(&intent, &proposal, &telemetry)?;
@@ -768,52 +917,31 @@ impl<R: PolicyResolver> Runtime<R> {
         })
     }
 
-    /// Non-blocking tokio wrapper that runs the bounded Python IPC worker on
-    /// `spawn_blocking` so Python execution or GIL contention cannot stall async tasks.
-    pub async fn evaluate_cognitive_proposal_async(
+    /// Wrapper assíncrono não bloqueante que executa a ponte cognitiva em `spawn_blocking`
+    /// e falha fechado em qualquer erro de serialização, timeout ou violação `acal-ipc/v2`.
+    pub async fn evaluate_cognitive_proposal_async<T>(
         &self,
-        bridge: PythonCognitionBridge,
+        bridge: T,
         intent: WorkIntent,
         telemetry: TelemetryInput,
         policy: PolicyBinding,
-    ) -> CognitiveEvaluation {
+    ) -> CognitiveEvaluation
+    where
+        T: CognitionBridgeTransport + 'static,
+    {
         let monitor = AcalMonitorService::new();
         match self
             .evaluate_cognitive_proposal_async_with_monitor(
-                bridge.clone(),
+                bridge,
                 intent.clone(),
                 telemetry.clone(),
-                policy.clone(),
+                policy,
                 &monitor,
             )
             .await
         {
             Ok(eval) => eval,
-            Err(err) => {
-                let (proposal, record) = bridge.propose_or_fallback(&intent, &telemetry);
-                #[cfg(feature = "cognition-full")]
-                let acal_monitoring = {
-                    let mut adapter = MetacognitiveAcalAdapter::default();
-                    observe_proposal_with_acal(
-                        adapter.gate_mut(),
-                        &intent,
-                        &proposal,
-                        &telemetry,
-                        0,
-                        None,
-                    )
-                };
-                CognitiveEvaluation {
-                    proposal,
-                    record,
-                    decision: AuthorizationDecision::Reject {
-                        reason: format!("acal schema rejected (fail-closed): {err}"),
-                    },
-                    acal_evaluation: None,
-                    #[cfg(feature = "cognition-full")]
-                    acal_monitoring,
-                }
-            }
+            Err(err) => fail_closed_rejected_evaluation(&intent, &telemetry, &err),
         }
     }
 }

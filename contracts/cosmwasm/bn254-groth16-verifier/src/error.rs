@@ -11,6 +11,8 @@ pub const CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME: &str = "REJECTED_UNSUPPORTED_P
 pub const CODE_REJECTED_MISSING_WORKLOAD_ID: &str = "REJECTED_MISSING_WORKLOAD_ID";
 /// Código canônico de rejeição quando o `workload_id` diverge entre a prova BN254 e a atestação TEE.
 pub const CODE_REJECTED_WORKLOAD_ID_MISMATCH: &str = "REJECTED_WORKLOAD_ID_MISMATCH";
+/// Código canônico de rejeição quando `replicator_id_hash` coincide com `publisher_id_hash` (auto-atestação proibida).
+pub const CODE_REJECTED_SELF_REPLICATION: &str = "REJECTED_SELF_REPLICATION";
 
 /// Códigos de erro fail-closed do verificador CosmWasm BN254 + TEE.
 #[derive(Error, Debug, PartialEq)]
@@ -40,6 +42,11 @@ pub enum ContractError {
         "REJECTED_WORKLOAD_ID_MISMATCH: divergência de workload_id entre prova BN254 e atestação TEE: {reason}"
     )]
     WorkloadIdMismatch { reason: String },
+
+    #[error(
+        "REJECTED_SELF_REPLICATION: auto-atestação proibida: replicator_id_hash coincide com publisher_id_hash: {reason}"
+    )]
+    SelfReplicationForbidden { reason: String },
 
     /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
     /// estritamente antes da chamada `deps.api.secp256k1_verify`.

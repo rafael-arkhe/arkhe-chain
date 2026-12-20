@@ -70,7 +70,9 @@ async fn post_run_report(
             allow_static_dev_token: auth_config.allow_static_dev_token,
             static_token: &auth_config.static_token,
             static_actor: &auth_config.static_actor,
-            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+            jti_replay_cache: &auth_config.jti_replay_cache,
+            fencing_epoch_guard: &auth_config.fencing_epoch_guard,
+            require_fencing_epoch: true,
         },
         locale,
     )?;
@@ -166,7 +168,7 @@ fn is_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_auth::JtiReplayCache;
+    use crate::http_auth::{FencingEpochGuard, JtiReplayCache};
     use axum::{
         body::{to_bytes, Body},
         http::Request,
@@ -229,6 +231,7 @@ mod tests {
             allow_static_dev_token: false,
             delegation_key: Some(delegation_key),
             jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         });
         let app = router_with_auth(
             Arc::new(RunEndpoint {
@@ -268,6 +271,7 @@ mod tests {
             allow_static_dev_token: false,
             delegation_key: Some(delegation_key.clone()),
             jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         });
         let app = router_with_auth(
             Arc::new(RunEndpoint {
@@ -293,6 +297,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {read_only}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )
@@ -321,6 +326,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )
@@ -345,6 +351,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )
@@ -367,6 +374,7 @@ mod tests {
             allow_static_dev_token: false,
             delegation_key: None,
             jti_replay_cache: Arc::new(JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
         });
         let app = router_with_auth(
             Arc::new(RunEndpoint {

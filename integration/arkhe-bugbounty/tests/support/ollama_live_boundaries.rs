@@ -62,17 +62,36 @@ impl HackenProofMcpClient for FixtureClient {
 /// Reuse ONE actual inference result for deterministic transport/gate/journal checks.
 /// This cache is a test fixture, not a production analyzer or repeated inference claim.
 pub(super) struct CapturedAnalysis(pub(super) WorkerExecutionRecord);
-#[async_trait]
-impl LlmAnalyzer for CapturedAnalysis {
-    async fn analyze(
-        &self,
-        r: &ReportDetails,
-        p: TriageParams,
-    ) -> Result<WorkerExecutionRecord, String> {
-        if self.0.input_digest != r.digest() || self.0.output_digest != p.digest() {
-            return Err("captured analysis binding mismatch".into());
-        }
-        Ok(self.0.clone())
+impl ModelProvider for CapturedAnalysis {
+    fn model_family(&self) -> &str {
+        "captured-analysis"
+    }
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(self.0.digest())
+    }
+    fn propose<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let result = parse_triage_model_request(request).and_then(|payload| {
+            if self.0.input_digest != payload.report.digest()
+                || self.0.output_digest != payload.params.digest()
+            {
+                return Err(ModelProviderError::Rejected(
+                    "captured analysis binding mismatch".into(),
+                ));
+            }
+            Ok(triage_proposal_from_record(
+                self.model_family(),
+                &self.0.module_version,
+                self.weight_pin(),
+                payload.params,
+                self.0.classification,
+                true,
+                self.0.clone(),
+            ))
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 fn fixture_executor(

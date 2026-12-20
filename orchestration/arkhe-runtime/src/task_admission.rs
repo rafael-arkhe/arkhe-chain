@@ -132,6 +132,7 @@ pub struct TaskRouterConfig {
     pub allow_static_dev_token: bool,
     pub delegation_key: Option<Vec<u8>>,
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<crate::http_auth::FencingEpochGuard>,
 }
 
 impl Default for TaskRouterConfig {
@@ -145,6 +146,7 @@ impl Default for TaskRouterConfig {
             allow_static_dev_token: true,
             delegation_key: None,
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(crate::http_auth::FencingEpochGuard::default()),
         }
     }
 }
@@ -170,6 +172,7 @@ where
         allow_static_dev_token: config.allow_static_dev_token,
         delegation_key: config.delegation_key,
         jti_replay_cache: config.jti_replay_cache,
+        fencing_epoch_guard: config.fencing_epoch_guard,
     });
     Router::new()
         .route("/v1/tasks", post(propose))

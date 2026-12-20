@@ -1,0 +1,8 @@
+[package]
+name = "m1a-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tipos canônicos, IDs, máquina de estados e taxonomia de erros fail-closed do núcleo M1-A (Fases 0-1)."
+
+[dependencies]

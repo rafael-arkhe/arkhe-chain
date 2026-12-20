@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -36,6 +39,8 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 from arkhe_runtime.eval_harness import EvaluatorInstrument
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -51,7 +56,10 @@ from arkhe_runtime.experiment_contract import (
     PretrainingDataTokenizerContract,
     PromptConfigIdentity,
     ShardManifestEntry,
+    ShardVerificationReport,
+    sign_cognitive_prereg_contract,
     validate_pretraining_data_contract,
+    verify_pretraining_shards_on_disk,
 )
 from arkhe_runtime.independent_assurance import (
     INDEPENDENT_ASSURANCE_VERSION,
@@ -346,6 +354,14 @@ def _make_full_assurance_fixture():
         expires_at=NOW + 3600,
         now_fn=lambda: NOW,
         max_attempts=1,
+        prereg_contract=sign_cognitive_prereg_contract(
+            contract_id=f"prereg-{manifest.experiment_id}",
+            experiment_id=manifest.experiment_id,
+            metric_names=DEFAULT_F2_PREREG_METRICS,
+            thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+            registered_at=NOW - 900,
+            signer_private_key_hex=internal_eval_priv,
+        ),
     )
 
     obs_verdicts = []
@@ -955,3 +971,241 @@ def test_pretraining_manifest_blocks_contaminated_eval_overlap():
     report = ContaminationGuardCheck().check_submission(leaked_submission)
     assert report.clean is False
     assert ContaminationSignalKind.NGRAM_OVERLAP.value in report.reasons
+
+
+def test_disk_shard_verifier_blocks_sha256_tampering_and_v2_suite_leakage(tmp_path: Path):
+    """Verifica fail-closed em disco: SHA-256 streaming, MinHash/LSH, vazamento v2 e consumidor F6."""
+    fx = _make_full_assurance_fixture()
+    manifest = fx["manifest"]
+    bundle = fx["bundle"]
+    instrument = fx["instrument"]
+    criteria = ExternalCriteriaSpec(
+        criteria_id="f6-disk-shard-verifier-criteria",
+        min_independent_evaluators=2,
+        min_blind_replications=1,
+        max_metric_divergence=0.02,
+    )
+
+    def _sha256_file(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def _build_contract(
+        shard_files: dict[str, Path],
+        *,
+        max_overlap_ratio: float = 0.0,
+    ) -> PretrainingDataTokenizerContract:
+        entries = tuple(
+            ShardManifestEntry(
+                shard_id=shard_id,
+                sha256=_sha256_file(path),
+                token_count=10_000,
+            )
+            for shard_id, path in sorted(shard_files.items())
+        )
+        return PretrainingDataTokenizerContract(
+            model_scale_billions=7.0,
+            shards=entries,
+            minhash_lsh=MinHashLshConfig(
+                num_perm=64,
+                lsh_threshold=0.8,
+                ngram_size=5,
+                num_bands=8,
+                seed=42,
+            ),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=("f2-cognition-bench-v1", "f6-cognition-bench-v2"),
+                ngram_size=5,
+                blocked_ngrams_index_sha256=_hex64("3"),
+                max_overlap_ratio=max_overlap_ratio,
+            ),
+            tokenizer=FrozenBpeTokenizerSpec(
+                kind="byte_level_bpe",
+                vocab_size=65_536,
+                frozen_sha256=_hex64("4"),
+                supported_domains=("pt-BR", "code"),
+                pt_br_fertility=1.42,
+                max_pt_br_fertility=1.8,
+            ),
+        )
+
+    # 1. Shards limpos em JSONL e TXT: eval_contamination_rate_pct == 0.0, report_digest determinístico
+    #    e detecção determinística de par duplicado via MinHash/LSH.
+    clean_jsonl = tmp_path / "shard_ptbr_001.jsonl"
+    clean_jsonl.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "text": (
+                            "implementacao de compilador incremental em rust com "
+                            "verificacao estatica de tipos e memoria segura"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "text": (
+                            "analise estatistica de series temporais climaticas "
+                            "no nordeste brasileiro com calibracao sazonal"
+                        )
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    clean_txt = tmp_path / "shard_code_002.txt"
+    clean_txt.write_text(
+        "\n".join(
+            [
+                (
+                    "implementacao de compilador incremental em rust com "
+                    "verificacao estatica de tipos e memoria segura"
+                ),
+                (
+                    "arquitetura de banco de dados distribuido com replicacao "
+                    "por consenso deterministico em disco local"
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clean_paths = {"shard-001": clean_jsonl, "shard-002": clean_txt}
+    clean_contract = _build_contract(clean_paths)
+
+    report_1 = verify_pretraining_shards_on_disk(clean_contract, clean_paths)
+    report_2 = verify_pretraining_shards_on_disk(clean_contract, clean_paths)
+    assert isinstance(report_1, ShardVerificationReport)
+    assert report_1.verified_shards == ("shard-001", "shard-002")
+    assert report_1.eval_contamination_rate_pct == 0.0
+    assert report_1.duplicate_pairs_detected >= 1
+    assert len(report_1.report_digest) == 64
+    assert report_1.report_digest == report_2.report_digest
+    assert report_1.report_digest == report_1.compute_digest()
+
+    # 2. Mutação de 1 byte em disco dispara ExperimentContractError(reason="shard_sha256_mismatch")
+    tampered_bytes = bytearray(clean_txt.read_bytes())
+    tampered_bytes[0] = ord("X") if tampered_bytes[0] != ord("X") else ord("Y")
+    clean_txt.write_bytes(bytes(tampered_bytes))
+    with pytest.raises(ExperimentContractError) as exc_tampered:
+        verify_pretraining_shards_on_disk(clean_contract, clean_paths)
+    assert exc_tampered.value.reason == "shard_sha256_mismatch"
+
+    # Restaura arquivo limpo
+    clean_txt.write_text(
+        "\n".join(
+            [
+                (
+                    "implementacao de compilador incremental em rust com "
+                    "verificacao estatica de tipos e memoria segura"
+                ),
+                (
+                    "arquitetura de banco de dados distribuido com replicacao "
+                    "por consenso deterministico em disco local"
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Injeção de 1 item real de cognition/benchmarks/v2/suite.jsonl dispara
+    #    ExperimentContractError(reason="pretraining_eval_contamination_detected")
+    #    e reporta eval_contamination_rate_pct > 0.
+    v2_suite_path = Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "suite.jsonl"
+    v2_first_item = next(
+        line.strip()
+        for line in v2_suite_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    )
+    leaked_jsonl = tmp_path / "shard_leaked_v2.jsonl"
+    leaked_jsonl.write_text(
+        clean_jsonl.read_text(encoding="utf-8") + v2_first_item + "\n",
+        encoding="utf-8",
+    )
+    leaked_paths = {"shard-001": leaked_jsonl, "shard-002": clean_txt}
+    leaked_contract = _build_contract(leaked_paths)
+
+    with pytest.raises(ExperimentContractError) as exc_leaked:
+        verify_pretraining_shards_on_disk(leaked_contract, leaked_paths)
+    assert exc_leaked.value.reason == "pretraining_eval_contamination_detected"
+    assert exc_leaked.value.eval_contamination_rate_pct is not None
+    assert exc_leaked.value.eval_contamination_rate_pct > 0.0
+    assert exc_leaked.value.report is not None
+    assert exc_leaked.value.report.eval_contamination_rate_pct > 0.0
+    assert exc_leaked.value.report.contaminated_eval_items >= 1
+
+    # 4. Integração real no consumidor F6 (`ContaminationGuardCheck` + `AGIValidationGate`)
+    guard = ContaminationGuardCheck()
+    clean_sub_without_report = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+    )
+    clean_sub_with_report = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+        shard_verification_report=report_1,
+        expected_shard_report_digest=report_1.report_digest,
+    )
+    guard_report_without = guard.check_submission(clean_sub_without_report)
+    guard_report_with = guard.check_submission(clean_sub_with_report)
+    assert guard_report_with.clean is True
+    assert guard_report_with.shard_report_digest == report_1.report_digest
+    assert guard_report_with.report_digest != guard_report_without.report_digest
+
+    # Gate F6 aprova no escopo de protocolo quando recebe ShardVerificationReport limpo
+    clean_gate_decision = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-disk-shard-clean",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[report_1],
+        now=NOW,
+    )
+    assert clean_gate_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert clean_gate_decision.protocol_assurance_passed is True
+
+    # Relatório com report_digest adulterado falha fechado em ContaminationGuardCheck e AGIValidationGate
+    forged_digest = ("0" if report_1.report_digest[0] != "0" else "1") + report_1.report_digest[1:]
+    forged_report = replace(report_1, report_digest=forged_digest)
+    forged_decision = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-disk-shard-forged",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[forged_report],
+        now=NOW,
+    )
+    assert forged_decision.status == AssuranceGateStatus.FAILED
+    assert forged_decision.protocol_assurance_passed is False
+    assert "contamination_detected:shard_verification_failure" in forged_decision.reasons
+
+    # Relatório contaminado (obtido do erro do verificador) também falha fechado no consumidor F6
+    leaked_decision = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-disk-shard-leaked",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[exc_leaked.value.report],
+        now=NOW,
+    )
+    assert leaked_decision.status == AssuranceGateStatus.FAILED
+    assert leaked_decision.protocol_assurance_passed is False
+    assert "contamination_detected:ngram_overlap" in leaked_decision.reasons
