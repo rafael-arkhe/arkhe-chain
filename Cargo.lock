@@ -1495,6 +1495,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-verify-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2184,6 +2185,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tower 0.5.3",
+ "tracing",
 ]
 
 [[package]]
@@ -2835,6 +2837,7 @@ dependencies = [
  "ciborium",
  "clap",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "libc",
  "metrics",

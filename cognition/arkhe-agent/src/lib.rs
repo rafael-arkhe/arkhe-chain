@@ -16,12 +16,17 @@ use serde::{Deserialize, Serialize};
 pub mod budget_pco;
 pub mod eval_learning;
 pub mod planner;
+pub mod resource_envelope;
 pub mod verified_plan;
 
 pub use planner::{
     CounterfactualCheckReport, CounterfactualIntervention, Planner, PlanningError, PlanningTask,
     TopologicalDagPlanner,
 };
+pub use resource_envelope::{
+    ResourceEnvelopeError, WorkerResourceEnvelope, RESOURCE_ENVELOPE_EXCEEDED_CODE,
+};
+pub use verified_plan::WorkloadProvenanceManifest;
 
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
@@ -486,6 +491,7 @@ pub struct PlanStep {
 pub struct Plan {
     pub steps: Vec<PlanStep>,
     pub plan_digest: Digest32,
+    pub workload_provenance: WorkloadProvenanceManifest,
 }
 
 /// Resultado observável da execução de primeira ordem ("fazer") em um passo
@@ -661,6 +667,7 @@ pub(crate) fn build_plan_record(
 ) -> (Plan, WorkerExecutionRecord) {
     let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
     let input_digest = intent.digest();
+    let workload_provenance = WorkloadProvenanceManifest::current_default();
     let repr = steps
         .iter()
         .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
@@ -677,7 +684,11 @@ pub(crate) fn build_plan_record(
         },
     )
     .ok();
-    let plan = Plan { steps, plan_digest };
+    let plan = Plan {
+        steps,
+        plan_digest,
+        workload_provenance,
+    };
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,
@@ -701,6 +712,7 @@ pub fn plan_with_verifier<V: arkhe_cognition_sdk::invariant::AgiInvariantVerifie
     verifier: &V,
 ) -> Result<(Plan, WorkerExecutionRecord), arkhe_cognition_sdk::invariant::InvariantError> {
     let input_digest = intent.digest();
+    let workload_provenance = WorkloadProvenanceManifest::current_default();
     let repr = steps
         .iter()
         .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
@@ -713,7 +725,11 @@ pub fn plan_with_verifier<V: arkhe_cognition_sdk::invariant::AgiInvariantVerifie
         utility_e6: 800_000,
         capability_e6,
     })?;
-    let plan = Plan { steps, plan_digest };
+    let plan = Plan {
+        steps,
+        plan_digest,
+        workload_provenance,
+    };
     let record = WorkerExecutionRecord {
         classification: None,
         operation: None,

@@ -3,6 +3,7 @@ use cosmwasm_std::Addr;
 use cw_storage_plus::Item;
 
 use crate::error::ContractError;
+pub use crate::msg::LivenessEnvelopeConfig;
 
 /// Salto máximo nominal de altura entre ticks consecutivos antes de acionar `HOLD` fail-closed.
 pub const DEFAULT_MAX_BLOCK_GAP: u64 = 100;
@@ -15,6 +16,7 @@ pub const DEFAULT_MAX_TIME_GAP_SECS: u64 = 600;
 pub struct Config {
     pub admin: Addr,
     pub max_endblocker_gas: u64,
+    pub liveness_envelope: LivenessEnvelopeConfig,
 }
 
 /// Guarda `O(1)` de recuperação pós-partição assimétrica OOD e deduplicação de liquidação.
@@ -86,12 +88,6 @@ impl PartitionRecoveryGuard {
                     last: ref_height,
                 });
             }
-            if current_time_secs < ref_time_secs {
-                return Err(ContractError::NonMonotonicBlockTime {
-                    provided: current_time_secs,
-                    last: ref_time_secs,
-                });
-            }
 
             let block_gap = current_height.saturating_sub(ref_height);
             let time_gap_secs = current_time_secs.saturating_sub(ref_time_secs);
@@ -140,6 +136,12 @@ pub struct HeartbeatState {
     pub unjail_count: u64,
     pub last_unjail_height: u64,
     pub last_unjail_time: u64,
+    /// Timestamp (segundos) em que o contrato entrou em estado de jail/violação de TTL até recuperação.
+    pub jailed_since: Option<u64>,
+    /// Indica que `SudoMsg::Unjail` foi recebido e aguarda um novo `ClockEndBlock` válido.
+    pub unjail_recovery_pending: bool,
+    /// Última deriva temporal OOD (em segundos) observada nos batimentos.
+    pub last_ood_drift_secs: u64,
     #[serde(default)]
     pub partition_guard: PartitionRecoveryGuard,
 }
