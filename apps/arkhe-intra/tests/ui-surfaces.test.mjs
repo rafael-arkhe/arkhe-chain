@@ -459,3 +459,141 @@ test('faturamento_skips_tenant_queries_in_offline_bypass', () => {
     '/faturamento must hide Escolher plano CTA in offline-bypass mode',
   );
 });
+
+test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:1 (SC 1.4.11), and focus-visible >= 3:1 (SC 2.4.7)', () => {
+  function relativeLuminance(hex) {
+    const normalized = hex.replace('#', '');
+    const full = normalized.length === 3
+      ? normalized.split('').map(c => c + c).join('')
+      : normalized;
+    const channels = [0, 2, 4].map(offset => {
+      const value = Number.parseInt(full.slice(offset, offset + 2), 16) / 255;
+      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  }
+
+  function contrastRatio(hexA, hexB) {
+    const lumA = relativeLuminance(hexA);
+    const lumB = relativeLuminance(hexB);
+    return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
+  }
+
+  function extractHex(css, pattern, label) {
+    const match = css.match(pattern);
+    assert.ok(match, `expected CSS rule for ${label}`);
+    return match[1].toLowerCase();
+  }
+
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+
+  // SC 1.4.3: 10 text selectors in public/offline/style.css must reach >= 4.5:1 on all rendered backgrounds
+  const textChecks = [
+    {
+      label: '.header-label,.eyebrow',
+      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff', '#f3f5f9', '#eef3fd'],
+    },
+    {
+      label: 'p',
+      pattern: /\}p\{color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff', '#f3f5f9', '#f1f5fc', '#eef3fd', '#f5f8fe'],
+    },
+    {
+      label: '.step-icon',
+      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#eef3fd'],
+    },
+    {
+      label: '.required,.optional',
+      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'small',
+      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'li:before',
+      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'li span',
+      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#ffffff'],
+    },
+    {
+      label: 'dd[data-state=INCONCLUSIVE]',
+      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#fff7e8'],
+    },
+    {
+      label: 'summary',
+      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#f9fbfe'],
+    },
+    {
+      label: 'footer',
+      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      backgrounds: ['#f3f5f9'],
+    },
+  ];
+
+  for (const check of textChecks) {
+    const fg = extractHex(offlineCss, check.pattern, check.label);
+    for (const bg of check.backgrounds) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `SC 1.4.3 violation in public/offline/style.css: ${check.label} (${fg} on ${bg}) has contrast ${ratio.toFixed(2)}:1 (< 4.5:1)`,
+      );
+    }
+  }
+
+  // SC 1.4.11 & SC 2.4.7 in public/offline/style.css
+  const inputBorder = extractHex(
+    offlineCss,
+    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6})/i,
+    'input border',
+  );
+  assert.equal(inputBorder, '#64748b', 'public/offline/style.css input border must be #64748b');
+  assert.ok(contrastRatio(inputBorder, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(inputBorder, '#fbfcff') >= 3.0);
+
+  const secondaryBorder = extractHex(
+    offlineCss,
+    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6})/i,
+    'button.secondary border-color',
+  );
+  assert.equal(secondaryBorder, '#64748b', 'public/offline/style.css button.secondary border-color must be #64748b');
+  assert.ok(contrastRatio(secondaryBorder, '#ffffff') >= 3.0);
+
+  const focusOutline = extractHex(
+    offlineCss,
+    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    ':focus-visible outline',
+  );
+  assert.equal(focusOutline, '#1d4ed8', 'public/offline/style.css :focus-visible outline must be #1d4ed8');
+  assert.ok(contrastRatio(focusOutline, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(focusOutline, '#f3f5f9') >= 3.0);
+
+  // SC 1.4.11 & SC 2.4.7 in public/govtech/offline.html
+  const govtechOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
+  const govBorder = extractHex(
+    govtechOffline,
+    /input,button\{[^}]*border:1px solid (#[0-9a-f]{3,6})/i,
+    'govtech/offline.html input,button border',
+  );
+  assert.equal(govBorder, '#5c6e52', 'public/govtech/offline.html input,button border must be #5c6e52');
+  assert.ok(contrastRatio(govBorder, '#ffffff') >= 3.0);
+  assert.ok(contrastRatio(govBorder, '#fcfdfb') >= 3.0);
+
+  const govFocusOutline = extractHex(
+    govtechOffline,
+    /input:focus-visible,button:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    'govtech/offline.html :focus-visible outline',
+  );
+  assert.ok(contrastRatio(govFocusOutline, '#ffffff') >= 3.0);
+});
