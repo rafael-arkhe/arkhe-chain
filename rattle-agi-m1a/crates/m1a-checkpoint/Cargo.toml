@@ -1,0 +1,12 @@
+[package]
+name = "m1a-checkpoint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface de criação e verificação de checkpoints vinculados à âncora (ARC-09, Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }
+m1a-projection = { workspace = true }
+m1a-store = { workspace = true }
