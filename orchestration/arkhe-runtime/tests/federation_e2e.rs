@@ -4051,6 +4051,7 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
                 previous_focus: None,
                 monitored_evaluations: 1,
                 last_report: None,
+                regime_shift: None,
                 last_derived_noise_level: Some(0.01),
                 last_tau_label: Some("CONFIRMADO".into()),
                 schema_active: true,
