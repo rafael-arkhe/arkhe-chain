@@ -31,10 +31,10 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -67,7 +67,13 @@ pub enum CapabilityCheckResult {
     Deny { reason: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Limite máximo de bytes aceitos em uma única linha NDJSON na fronteira Unix IPC.
+pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
+
+/// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
+pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum SafetyIpcCommand {
     Heartbeat {
@@ -121,6 +127,147 @@ pub enum SafetyIpcCommand {
     },
     Status,
     Health,
+}
+
+/// Representação wire estrita de [`SafetyIpcCommand`] com `deny_unknown_fields`.
+///
+/// Usa variantes struct vazias para `Status {}` e `Health {}` para contornar a
+/// limitação do `serde` em variantes unitárias de enums com tag interna
+/// (`#[serde(tag = "command")]`), preservando a API pública de [`SafetyIpcCommand`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum SafetyIpcCommandWire {
+    Heartbeat {
+        seq: u64,
+        #[serde(default)]
+        onchain_update: Option<SignedHeartbeatUpdate>,
+    },
+    PreDispatch {
+        intent_digest: String,
+        action: String,
+        principal: String,
+        #[serde(default)]
+        policy_digest: Option<String>,
+        #[serde(default)]
+        semantic_payload: Option<serde_json::Value>,
+    },
+    PostExecution {
+        intent_digest: String,
+        authorization_ref: String,
+        outcome: String,
+    },
+    ActuatorCommand {
+        payload: ActuatorCommand,
+    },
+    #[serde(alias = "trigger_estop")]
+    TriggerEStop {
+        reason: String,
+    },
+    DisableSafety {
+        reason: String,
+    },
+    ModifyLimits {
+        #[serde(default)]
+        joint_id: Option<String>,
+        max_torque_nm: f64,
+    },
+    OperatorReset {
+        reason: String,
+    },
+    CheckCapability {
+        principal: String,
+        action: String,
+        scope: String,
+        now: u64,
+    },
+    SyncExternalHeartbeat {
+        juno_height: u64,
+        juno_timestamp: u64,
+        ttl_secs: u64,
+        proof_hash: String,
+    },
+    Status {},
+    Health {},
+}
+
+impl From<SafetyIpcCommandWire> for SafetyIpcCommand {
+    fn from(wire: SafetyIpcCommandWire) -> Self {
+        match wire {
+            SafetyIpcCommandWire::Heartbeat {
+                seq,
+                onchain_update,
+            } => Self::Heartbeat {
+                seq,
+                onchain_update,
+            },
+            SafetyIpcCommandWire::PreDispatch {
+                intent_digest,
+                action,
+                principal,
+                policy_digest,
+                semantic_payload,
+            } => Self::PreDispatch {
+                intent_digest,
+                action,
+                principal,
+                policy_digest,
+                semantic_payload,
+            },
+            SafetyIpcCommandWire::PostExecution {
+                intent_digest,
+                authorization_ref,
+                outcome,
+            } => Self::PostExecution {
+                intent_digest,
+                authorization_ref,
+                outcome,
+            },
+            SafetyIpcCommandWire::ActuatorCommand { payload } => Self::ActuatorCommand { payload },
+            SafetyIpcCommandWire::TriggerEStop { reason } => Self::TriggerEStop { reason },
+            SafetyIpcCommandWire::DisableSafety { reason } => Self::DisableSafety { reason },
+            SafetyIpcCommandWire::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            } => Self::ModifyLimits {
+                joint_id,
+                max_torque_nm,
+            },
+            SafetyIpcCommandWire::OperatorReset { reason } => Self::OperatorReset { reason },
+            SafetyIpcCommandWire::CheckCapability {
+                principal,
+                action,
+                scope,
+                now,
+            } => Self::CheckCapability {
+                principal,
+                action,
+                scope,
+                now,
+            },
+            SafetyIpcCommandWire::SyncExternalHeartbeat {
+                juno_height,
+                juno_timestamp,
+                ttl_secs,
+                proof_hash,
+            } => Self::SyncExternalHeartbeat {
+                juno_height,
+                juno_timestamp,
+                ttl_secs,
+                proof_hash,
+            },
+            SafetyIpcCommandWire::Status {} => Self::Status,
+            SafetyIpcCommandWire::Health {} => Self::Health,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SafetyIpcCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        SafetyIpcCommandWire::deserialize(deserializer).map(Into::into)
+    }
 }
 
 fn default_true() -> bool {
@@ -261,8 +408,7 @@ impl SafetyPlaneEngine {
         Ok(Self {
             instance_id: std::env::var("ARKHE_INSTANCE_ID")
                 .unwrap_or_else(|_| "arkhe-safety-daemon".into()),
-            region_id: std::env::var("ARKHE_REGION_ID")
-                .unwrap_or_else(|_| "region-local".into()),
+            region_id: std::env::var("ARKHE_REGION_ID").unwrap_or_else(|_| "region-local".into()),
             uid_policy,
             heartbeat_bridge_uids: Vec::new(),
             heartbeat_bridge_verifying_key: None,
@@ -2132,19 +2278,94 @@ pub async fn serve_unix_socket(
     Ok(handle)
 }
 
+fn fail_closed_ipc_response(
+    engine: &SafetyPlaneEngine,
+    uid: u32,
+    code: &str,
+    error: String,
+) -> SafetyIpcResponse {
+    let state = engine.handle_ipc_unavailable();
+    SafetyIpcResponse {
+        ok: false,
+        allowed: false,
+        code: code.into(),
+        safety_state: state,
+        watchdog_level: engine.watchdog_level(),
+        watchdog_stage: Some(engine.watchdog_stage().as_str().to_string()),
+        hardware_estop_active: engine.hardware_driver().is_hardware_estop_asserted(),
+        sto_latched: engine.hardware_driver().is_sto_latched(),
+        quick_stop_latched: engine.hardware_driver().is_quick_stop_latched(),
+        audit_healthy: false,
+        clamps_active: true,
+        onchain_heartbeat_fresh: false,
+        onchain_heartbeat_ttl_remaining_ms: None,
+        pinned_cpu: None,
+        peer_uid: Some(uid),
+        audit_events: engine.audit_log().len(),
+        external_heartbeat_fresh: false,
+        external_heartbeat_ttl_remaining_secs: None,
+        command_evaluation: None,
+        active_stop_telemetry: engine.last_active_stop_telemetry(),
+        capability_decision: None,
+        receipt: None,
+        error: Some(error),
+    }
+}
+
+async fn write_ipc_response(
+    writer_half: &mut tokio::net::unix::WriteHalf<'_>,
+    response: &SafetyIpcResponse,
+) -> Result<(), String> {
+    let mut out = serde_json::to_vec(response).map_err(|e| e.to_string())?;
+    out.push(b'\n');
+    writer_half.write_all(&out).await.map_err(|e| e.to_string())
+}
+
 async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Result<(), String> {
     let cred = read_peer_credentials(&stream).map_err(|e| e.to_string())?;
     let uid = cred.uid;
     let pid = cred.pid;
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half);
+    let mut reader = BufReader::new(reader_half.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
     let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if read_bytes == 0 {
+    let read_bytes =
+        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                let response = fail_closed_ipc_response(
+                    engine,
+                    uid,
+                    "FAIL_CLOSED_INVALID_COMMAND",
+                    format!("ipc_read_error: {e}"),
+                );
+                let _ = write_ipc_response(&mut writer_half, &response).await;
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                let response = fail_closed_ipc_response(
+                    engine,
+                    uid,
+                    "FAIL_CLOSED_IPC_READ_TIMEOUT",
+                    format!(
+                        "ipc_read_timeout_exceeded: {}ms",
+                        SAFETY_IPC_READ_TIMEOUT.as_millis()
+                    ),
+                );
+                let _ = write_ipc_response(&mut writer_half, &response).await;
+                return Ok(());
+            }
+        };
+
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        let response = fail_closed_ipc_response(
+            engine,
+            uid,
+            "FAIL_CLOSED_PAYLOAD_TOO_LARGE",
+            format!("ipc_payload_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"),
+        );
+        let _ = write_ipc_response(&mut writer_half, &response).await;
         return Ok(());
     }
 
@@ -2169,44 +2390,15 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
     }
     let response = match parsed {
         Ok(cmd) => engine.handle_command(uid, pid, cmd),
-        Err(e) => {
-            // Corrupted IPC payload fails closed.
-            let state = engine.handle_ipc_unavailable();
-            SafetyIpcResponse {
-                ok: false,
-                allowed: false,
-                code: "FAIL_CLOSED_INVALID_COMMAND".into(),
-                safety_state: state,
-                watchdog_level: engine.watchdog_level(),
-                watchdog_stage: Some(engine.watchdog_stage().as_str().to_string()),
-                hardware_estop_active: engine.hardware_driver().is_hardware_estop_asserted(),
-                sto_latched: engine.hardware_driver().is_sto_latched(),
-                quick_stop_latched: engine.hardware_driver().is_quick_stop_latched(),
-                audit_healthy: false,
-                clamps_active: true,
-                onchain_heartbeat_fresh: false,
-                onchain_heartbeat_ttl_remaining_ms: None,
-                pinned_cpu: None,
-                peer_uid: Some(uid),
-                audit_events: engine.audit_log().len(),
-                external_heartbeat_fresh: false,
-                external_heartbeat_ttl_remaining_secs: None,
-                command_evaluation: None,
-                active_stop_telemetry: engine.last_active_stop_telemetry(),
-                capability_decision: None,
-                receipt: None,
-                error: Some(format!("invalid_safety_command: {e}")),
-            }
-        }
+        Err(e) => fail_closed_ipc_response(
+            engine,
+            uid,
+            "FAIL_CLOSED_INVALID_COMMAND",
+            format!("invalid_safety_command: {e}"),
+        ),
     };
 
-    let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-    out.push(b'\n');
-    writer_half
-        .write_all(&out)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    write_ipc_response(&mut writer_half, &response).await
 }
 
 /// Client helper to send a command to `arkhe-safety-daemon` over its Unix domain socket.
