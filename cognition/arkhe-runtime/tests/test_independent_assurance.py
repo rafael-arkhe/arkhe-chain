@@ -70,15 +70,22 @@ from arkhe_runtime.experiment_contract import (
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    ContaminationFilterSpec,
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
     ForecastRecord,
+    FrozenBpeTokenizerSpec,
+    MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
+    PretrainingDataTokenizerContract,
     PromptConfigIdentity,
+    ShardManifestEntry,
+    ShardVerificationReport,
     sign_cognitive_prereg_contract,
 )
+from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.operational_governance import (
     AuthorityStatus,
     EffectLedgerState,
@@ -89,6 +96,14 @@ from arkhe_runtime.operational_governance import (
     RootPolicy,
     issue_capability_token,
     sign_external_effect_receipt,
+)
+from arkhe_runtime.pretraining_arch_contract import (
+    ArchitectureSpec,
+    MuPCoordinateCheckSpec,
+    NumericPrecisionSpec,
+    OptimizerPartitionSpec,
+    PretrainingArchitectureOptimizerContract,
+    ScaleTier,
 )
 from arkhe_runtime.viability_observatory import (
     AvcObservationInput,
@@ -1174,6 +1189,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         weights_sha256=weights_sha256,
         external_replication_count=0,
         evidence_metrics={"cross_entropy_loss": 0.0001, "ood_score": 0.82},
+        shard_report_digest=_hex64("9"),
         global_agi_validated=True,
     )
     dec_no_rep = gate.evaluate(
@@ -1235,25 +1251,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
 
 
 def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard_report():
-    """Fronteira fail-closed F1 -> F6 rejeita μP sintético/não medido, digest divergente e shard contaminado."""
-    from arkhe_runtime.experiment_contract import (
-        ContaminationFilterSpec,
-        FrozenBpeTokenizerSpec,
-        MinHashLshConfig,
-        PretrainingDataTokenizerContract,
-        ShardManifestEntry,
-        ShardVerificationReport,
-    )
-    from arkhe_runtime.pretraining_arch_contract import (
-        ArchitectureSpec,
-        CoordinateCheckEvidence,
-        MuPCoordinateCheckSpec,
-        NumericPrecisionSpec,
-        OptimizerPartitionSpec,
-        PretrainingArchitectureOptimizerContract,
-        ScaleTier,
-    )
-
+    """Fronteira fail-closed F1 -> F6 rejeita μP sintético/não medido, digest divergente/adulterado e shard contaminado."""
     fx = _make_full_f1_to_f5_fixture()
     atts, reps = _sign_convergent_external_set(fx)
     f6_decision = fx["instrument"].evaluate_independent_assurance(
@@ -1345,23 +1343,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         numeric_precision=prec_spec,
     )
 
-    measured_evidence = CoordinateCheckEvidence(
+    measured_mup_spec = run_mup_coordinate_check(
         parameterization="mup",
-        widths=(64, 128, 256),
-        lr_grid=(0.01, 0.02, 0.04),
-        optimal_lrs_by_width=((64, 0.02), (128, 0.02), (256, 0.02)),
-        act_norm_rms_by_width=((64, 0.52), (128, 0.53), (256, 0.54)),
-        optimal_lr_drift=0.0,
-        max_act_norm_ratio=1.038462,
-        coordinate_check_passed=True,
-        seed=42,
-        steps_per_trial=8,
-        z_loss_coeff=1e-4,
-        muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
-        adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d"),
-    )
-    measured_mup_spec = MuPCoordinateCheckSpec.from_measured_evidence(
-        measured_evidence,
         transfer_ladder_scales_m=(50, 200, 500),
         hyperparams_exported=True,
     )
@@ -1397,6 +1380,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         contamination_rate_pct: float,
         contaminated_shards: tuple[str, ...] = (),
         contaminated_eval_items: int = 0,
+        tamper_digest: bool = False,
     ) -> ShardVerificationReport:
         draft = ShardVerificationReport(
             verified_shards=("shard-ptbr-0001", "shard-code-0002"),
@@ -1414,7 +1398,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             contaminated_shards=contaminated_shards,
             passed=passed,
         )
-        return replace(draft, report_digest=draft.compute_digest())
+        digest = _hex64("f") if tamper_digest else draft.compute_digest()
+        return replace(draft, report_digest=digest)
 
     clean_shard_report = _build_shard_report(passed=True, contamination_rate_pct=0.0)
     contaminated_shard_report = _build_shard_report(
@@ -1422,6 +1407,11 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         contamination_rate_pct=0.5,
         contaminated_shards=("shard-ptbr-0001",),
         contaminated_eval_items=1,
+    )
+    tampered_shard_report = _build_shard_report(
+        passed=True,
+        contamination_rate_pct=0.0,
+        tamper_digest=True,
     )
 
     f4_isoflop_forecast = ForecastRecord(
@@ -1492,7 +1482,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
 
     # 2. MuPCoordinateCheckSpec sintético (sem evidence_digest medido) -> rejeitado fail-closed
     synthetic_mup_bundle = _make_bundle(
-        f1_hash=manifest_synthetic_mup.artifact_digest(),
+        f1_hash=manifest_measured_mup.artifact_digest(),
         shard_report_digest=clean_shard_report.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
     )
@@ -1509,6 +1499,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert dec_synthetic.eligible is False
     assert dec_synthetic.global_agi_validated is False
     assert "unmeasured_mup_coordinate_check" in dec_synthetic.reasons
+    assert "invalid_f1_manifest" in dec_synthetic.reasons
+    assert "missing_measured_mup_evidence_digest" in dec_synthetic.reasons
     with pytest.raises(PretrainingPromotionError) as exc_synthetic:
         gate.enforce(
             synthetic_mup_bundle,
@@ -1637,6 +1629,25 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             now=NOW,
         )
     assert "shard_report_digest_mismatch" in exc_shard_mismatch.value.reasons
+
+    # 5b. ShardVerificationReport com digest adulterado -> rejeitado fail-closed
+    tampered_shard_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=tampered_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+    )
+    dec_tampered = gate.evaluate(
+        tampered_shard_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_measured_mup,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        shard_verification_report=tampered_shard_report,
+        now=NOW,
+    )
+    assert dec_tampered.eligible is False
+    assert "shard_report_digest_tampered" in dec_tampered.reasons
 
     # 6. Controle positivo: μP medido + ShardVerificationReport limpo + digests consistentes
     #    libera no escopo de protocolo mantendo global_agi_validated estritamente False.
