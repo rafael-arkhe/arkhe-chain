@@ -769,9 +769,6 @@ pub struct Ap2RoleVerifier {
     challenge_ttl_secs: i64,
     /// Persistent or in-memory single-use `kb+jwt` challenge nonce store.
     nonce_store: Arc<dyn Ap2NonceStore>,
-    /// Optional direct handle to the in-memory store for synchronous test helpers.
-    #[allow(dead_code)]
-    in_memory_store: Option<Arc<InMemoryAp2NonceStore>>,
 }
 
 impl Ap2RoleVerifier {
@@ -827,7 +824,6 @@ impl Ap2RoleVerifier {
             trusted_checkout_keys,
             challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
             nonce_store,
-            in_memory_store: None,
         })
     }
 

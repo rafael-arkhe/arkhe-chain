@@ -212,10 +212,15 @@ function contrastRatio(hexA, hexB) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-const tokensCss = readFileFromTgz(
+const canonicalTokensCss = readFileSync(
+  join(repoRoot, 'packages/tokens/dist/tokens.css'),
+  'utf8',
+);
+const uiTokensCss = readFileFromTgz(
   join(repoRoot, 'vendor/arkhe-ui-0.1.0.tgz'),
   'package/dist/tokens.css',
 );
+const tokensCss = `${canonicalTokensCss}\n${uiTokensCss}`;
 const lightTokens = loadThemeTokens(tokensCss, '[data-theme="light"]');
 const darkTokens = loadThemeTokens(tokensCss, '[data-theme="dark"]');
 
@@ -230,11 +235,11 @@ const developmentRules = parseTopLevelRules(
 );
 
 test('vendored @arkhe/ui tokens.css exposes expected light-theme semantic contrast tokens', () => {
-  assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#434655');
-  assert.equal(resolveColor('var(--arkhe-surface-low)', lightTokens), '#f2f4f7');
-  assert.equal(resolveColor('var(--arkhe-text-muted)', lightTokens), '#5c647a');
-  assert.equal(resolveColor('var(--arkhe-surface-container)', lightTokens), '#eceef1');
-  assert.equal(resolveColor('var(--arkhe-input-border)', lightTokens), '#64748b');
+  assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#3f3f46');
+  assert.equal(resolveColor('var(--arkhe-surface-low)', lightTokens), '#f4f4f5');
+  assert.equal(resolveColor('var(--arkhe-text-muted)', lightTokens), '#52525b');
+  assert.equal(resolveColor('var(--arkhe-surface-container)', lightTokens), '#f4f4f5');
+  assert.equal(resolveColor('var(--arkhe-input-border)', lightTokens), '#71717a');
   assert.equal(resolveColor('var(--arkhe-on-primary)', lightTokens), '#ffffff');
 });
 

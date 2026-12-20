@@ -18,7 +18,7 @@ arkhe-telemetry = { workspace = true }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 clap.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign"] }
 hex.workspace = true
 rand.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
