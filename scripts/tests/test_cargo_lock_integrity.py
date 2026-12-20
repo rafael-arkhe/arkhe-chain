@@ -657,6 +657,47 @@ class WorkflowManifestPathGuardTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("missing/crate/Cargo.toml", errors[0])
 
+    def test_accepts_external_checkout_manifest_path_only_in_same_job(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "external.yml").write_text(
+                """
+name: external
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout external tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rafael-arkhe/arkhe
+          ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
+          path: .adversarial-harness-tools
+      - name: Build external tool
+        run: |
+          cargo build --locked --manifest-path .adversarial-harness-tools/Cargo.toml
+          cargo build --locked --manifest-path .adversarial-harness-tools/../missing/Cargo.toml
+  other_job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: .same-repo-only
+      - run: |
+          cargo build --locked --manifest-path .adversarial-harness-tools/Cargo.toml
+          cargo build --locked --manifest-path .same-repo-only/Cargo.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 3, f"Expected 3 fail-closed errors, got: {errors}")
+            joined = "\n".join(errors)
+            self.assertIn(".adversarial-harness-tools/../missing/Cargo.toml", joined)
+            self.assertIn(".same-repo-only/Cargo.toml", joined)
+            self.assertEqual(joined.count(".adversarial-harness-tools/Cargo.toml"), 1)
+
     def test_rejects_missing_filter_dir_in_workflow(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
