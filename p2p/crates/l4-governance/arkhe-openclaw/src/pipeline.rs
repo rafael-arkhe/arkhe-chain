@@ -148,6 +148,14 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self.bft.set_operational_envelope(envelope);
     }
 
+    /// Valida e substitui o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
+    pub fn try_set_operational_envelope(
+        &mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<(), L4PipelineError> {
+        Ok(self.bft.try_set_operational_envelope(envelope)?)
+    }
+
     pub fn record_round_latency(
         &mut self,
         proposal_id: Digest32,

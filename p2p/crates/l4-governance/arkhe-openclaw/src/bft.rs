@@ -184,6 +184,8 @@ pub enum BftError {
         round: u64,
         reason: String,
     },
+    #[error("Envelope operacional BFT inválido: {0}")]
+    InvalidOperationalEnvelope(String),
 }
 
 fn map_consensus_core_error(err: ConsensusCoreError) -> BftError {
@@ -1261,6 +1263,31 @@ impl BftOperationalEnvelope {
         }
     }
 
+    /// Valida as invariantes estruturais e de segurança bizantina do envelope operacional
+    /// em relação ao [`ValidatorSet`] informado.
+    pub fn validate(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        if self.max_round_latency_ms == 0 {
+            return Err(BftError::InvalidOperationalEnvelope(
+                "max_round_latency_ms deve ser maior que zero".into(),
+            ));
+        }
+
+        let min_byzantine = validator_set
+            .byzantine_nodes()
+            .checked_mul(3)
+            .and_then(|b3| b3.checked_add(1))
+            .unwrap_or(usize::MAX);
+        let required_floor = min_byzantine.max(validator_set.quorum());
+        if self.min_active_validators < required_floor {
+            return Err(BftError::InvalidOperationalEnvelope(format!(
+                "min_active_validators ({}) não pode ser inferior ao piso seguro max(3f+1, quorum) ({required_floor})",
+                self.min_active_validators
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Avalia se o estado operacional atual viola o envelope e exige entrada
     /// determinística em [`BftRoundState::Hold`].
     pub fn check_hold(
@@ -1500,6 +1527,18 @@ impl BftConsensusSimulator {
     /// Substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada e emissão de recibos.
     pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
         self.operational_envelope = envelope;
+    }
+
+    /// Valida e substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada,
+    /// votação e emissão de recibos, falhando fechado com [`BftError::InvalidOperationalEnvelope`]
+    /// caso alguma invariante do envelope seja violada.
+    pub fn try_set_operational_envelope(
+        &mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<(), BftError> {
+        envelope.validate(&self.validator_set)?;
+        self.operational_envelope = envelope;
+        Ok(())
     }
 
     /// Registra a latência observada (em milissegundos) para `(proposal_id, round)`.
