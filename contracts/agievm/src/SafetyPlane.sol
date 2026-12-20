@@ -17,7 +17,6 @@ contract SafetyPlane is ISafetyPlaneV3 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
-    error PolicyEpochNotFound(uint256 epochId);
     error SignatureVerifierNotSet();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
@@ -33,6 +32,10 @@ contract SafetyPlane is ISafetyPlaneV3 {
     error InvalidProposalHash();
     error QuorumNotReached(bytes32 actionHash, uint8 currentApprovals, uint8 requiredApprovals);
     error AlreadyApproved(bytes32 actionHash, address warden);
+    error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
+    error InvalidPolicyBundleHash();
+    error FuturePolicyEpochActivation(uint64 providedActivatedAt, uint64 currentTimestamp);
+    error PolicyEpochNotFound(uint256 epochId);
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
@@ -125,6 +128,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
     uint256 public override activeEpochId;
     uint256 public nextEpochId = 1;
     mapping(uint256 => AtomicPolicyEpoch) private _policyEpochs;
+    mapping(uint256 => bool) private _stagedEpochs;
+    mapping(bytes32 => uint64) public proposalHoldEpochId;
+    mapping(bytes32 => uint64) public signedVetoEpochId;
 
     bool public circuitBreakerTripped;
     mapping(bytes32 => bool) public pausedModel;
@@ -298,52 +304,136 @@ contract SafetyPlane is ISafetyPlaneV3 {
         emit SignatureVerifierUpdated(address(verifier));
     }
 
+    /// @inheritdoc ISafetyPlane
+    /// @notice Efetiva em transação única a próxima época atômica de política (`AtomicPolicyEpoch`).
+    /// @dev Valida monotonicidade estrita de `epochId`, compromisso não nulo de `policyBundleHash`,
+    ///      timestamp de ativação não futuro e vigência em `policyRegistry.isPolicyVersionActive`.
+    ///      Preserva intactos todos os vetos e holds ativos entre épocas.
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyAdmin {
+        uint64 currentEpochId = _policyEpochs[activeEpochId].epochId;
+        if (nextEpoch.epochId <= currentEpochId) {
+            revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
+        }
+        if (nextEpoch.policyBundleHash == bytes32(0)) {
+            revert InvalidPolicyBundleHash();
+        }
+        (bool active, bytes32 reasonCode) =
+            policyRegistry.isPolicyVersionActive(nextEpoch.policyId, nextEpoch.policyVersion);
+        if (!active) {
+            revert PolicyNotActive(reasonCode);
+        }
+
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        if (nextEpoch.activatedAt > nowTs) {
+            revert FuturePolicyEpochActivation(nextEpoch.activatedAt, nowTs);
+        }
+        uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? nowTs : nextEpoch.activatedAt;
+
+        uint256 nextEpochIdU256 = uint256(nextEpoch.epochId);
+        _policyEpochs[nextEpochIdU256] = AtomicPolicyEpoch({
+            epochId: nextEpoch.epochId,
+            policyId: nextEpoch.policyId,
+            policyVersion: nextEpoch.policyVersion,
+            requireRegisteredClaim: nextEpoch.requireRegisteredClaim,
+            requireActionScope: nextEpoch.requireActionScope,
+            policyBundleHash: nextEpoch.policyBundleHash,
+            activatedAt: effectiveActivatedAt
+        });
+        _stagedEpochs[nextEpochIdU256] = true;
+        activeEpochId = nextEpochIdU256;
+        if (nextEpochId <= nextEpochIdU256) {
+            nextEpochId = nextEpochIdU256 + 1;
+        }
+
+        emit AtomicPolicyEpochCommitted(
+            nextEpoch.epochId,
+            nextEpoch.policyId,
+            nextEpoch.policyVersion,
+            nextEpoch.requireRegisteredClaim,
+            nextEpoch.requireActionScope,
+            nextEpoch.policyBundleHash,
+            effectiveActivatedAt
+        );
+    }
+
     /// @inheritdoc ISafetyPlaneV3
-    /// @notice Grava um bundle imutável `AtomicPolicyEpoch` candidato sem alterar o epoch ativo.
+    /// @notice Grava um candidato imutável `AtomicPolicyEpoch` em staging sem alterar `activeEpochId`.
     function stagePolicyEpoch(
         bytes32 policyId,
         uint256 policyVersion,
         bool requireRegisteredClaim_,
         bool requireActionScope_
     ) external override onlyAdmin returns (uint256 epochId) {
+        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
+        if (!active) {
+            revert PolicyNotActive(reasonCode);
+        }
+
         epochId = nextEpochId;
         nextEpochId = epochId + 1;
+
+        // Conversão segura para uint64 (contador monotônico e timestamp Unix).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 epochId64 = uint64(epochId);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        bytes32 bundleHash = keccak256(
+            abi.encode(
+                "ARKHE_ATOMIC_POLICY_EPOCH_V3",
+                epochId64,
+                policyId,
+                policyVersion,
+                requireRegisteredClaim_,
+                requireActionScope_
+            )
+        );
+
         _policyEpochs[epochId] = AtomicPolicyEpoch({
+            epochId: epochId64,
             policyId: policyId,
             policyVersion: policyVersion,
             requireRegisteredClaim: requireRegisteredClaim_,
             requireActionScope: requireActionScope_,
-            exists: true,
-            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
-            // forge-lint: disable-next-line(unsafe-typecast)
-            stagedAt: uint64(block.timestamp)
+            policyBundleHash: bundleHash,
+            activatedAt: nowTs
         });
+        _stagedEpochs[epochId] = true;
+
         emit PolicyEpochStaged(epochId, policyId, policyVersion, requireRegisteredClaim_, requireActionScope_);
     }
 
     /// @inheritdoc ISafetyPlaneV3
     /// @notice Promove atomicamente um `epochId` staged para `activeEpochId` em uma única escrita de storage.
-    /// @dev Reverte com `PolicyNotActive` se `policyRegistry.isPolicyVersionActive` falhar e nunca altera
-    ///      vetos assinados, vetos de proposta, estados `HOLD`, disjuntor global ou modelos pausados.
     function activatePolicyEpoch(uint256 epochId) external override onlyAdmin {
-        AtomicPolicyEpoch memory epoch = _policyEpochs[epochId];
-        if (!epoch.exists) {
+        if (!_stagedEpochs[epochId]) {
             revert PolicyEpochNotFound(epochId);
         }
-        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(epoch.policyId, epoch.policyVersion);
+
+        AtomicPolicyEpoch memory candidate = _policyEpochs[epochId];
+        (bool active, bytes32 reasonCode) =
+            policyRegistry.isPolicyVersionActive(candidate.policyId, candidate.policyVersion);
         if (!active) {
             revert PolicyNotActive(reasonCode);
         }
+
         uint256 previousEpochId = activeEpochId;
         activeEpochId = epochId;
+
         emit PolicyEpochActivated(
             previousEpochId,
             epochId,
-            epoch.policyId,
-            epoch.policyVersion,
-            epoch.requireRegisteredClaim,
-            epoch.requireActionScope
+            candidate.policyId,
+            candidate.policyVersion,
+            candidate.requireRegisteredClaim,
+            candidate.requireActionScope
         );
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _policyEpochs[activeEpochId];
     }
 
     /// @inheritdoc ISafetyPlaneV3
@@ -356,23 +446,23 @@ contract SafetyPlane is ISafetyPlaneV3 {
         return _policyEpochs[activeEpochId];
     }
 
-    /// @notice Retorna o `policyId` do bundle `AtomicPolicyEpoch` atualmente ativo.
-    function activePolicyId() public view returns (bytes32) {
+    /// @notice Retorna o identificador da política ativa na época atômica corrente.
+    function activePolicyId() external view returns (bytes32) {
         return _policyEpochs[activeEpochId].policyId;
     }
 
-    /// @notice Retorna a versão de política do bundle `AtomicPolicyEpoch` atualmente ativo.
-    function activePolicyVersion() public view returns (uint256) {
+    /// @notice Retorna a versão da política ativa na época atômica corrente.
+    function activePolicyVersion() external view returns (uint256) {
         return _policyEpochs[activeEpochId].policyVersion;
     }
 
-    /// @notice Retorna se o bundle `AtomicPolicyEpoch` atualmente ativo exige alegação registrada.
-    function requireRegisteredClaim() public view returns (bool) {
+    /// @notice Retorna se a época atômica corrente exige alegação tipada registrada em `policyRegistry`.
+    function requireRegisteredClaim() external view returns (bool) {
         return _policyEpochs[activeEpochId].requireRegisteredClaim;
     }
 
-    /// @notice Retorna se o bundle `AtomicPolicyEpoch` atualmente ativo exige `actionScope` estrito.
-    function requireActionScope() public view returns (bool) {
+    /// @notice Retorna se a época atômica corrente exige `actionScope` explícito na avaliação.
+    function requireActionScope() external view returns (bool) {
         return _policyEpochs[activeEpochId].requireActionScope;
     }
 
@@ -397,9 +487,11 @@ contract SafetyPlane is ISafetyPlaneV3 {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_HOLD : reasonCode;
         _proposalHoldState[proposalHash] = ProposalHoldState.HELD;
         proposalHoldReason[proposalHash] = effectiveReason;
+        proposalHoldEpochId[proposalHash] = epoch.epochId;
         emit ProposalHoldPlaced(proposalHash, msg.sender, getGuardianRole(msg.sender), effectiveReason);
     }
 
@@ -546,11 +638,13 @@ contract SafetyPlane is ISafetyPlaneV3 {
             revert InvalidVetoSignature();
         }
 
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         bool wasHeld = _proposalHoldState[proposalHash] == ProposalHoldState.HELD;
         vetoHash = digest;
         permanentSafetyVeto[proposalHash] = true;
         vetoedProposal[proposalHash] = true;
         _proposalHoldState[proposalHash] = ProposalHoldState.ESCALATED_VETO;
+        signedVetoEpochId[proposalHash] = epoch.epochId;
         _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
             active: true,
             vetoHash: vetoHash,
@@ -695,7 +789,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, bytes32(0), false);
+        return _isActionAllowed(proposalHash, modelId, bytes32(0), false, _policyEpochs[activeEpochId]);
     }
 
     /// @inheritdoc ISafetyPlane
@@ -706,15 +800,17 @@ contract SafetyPlane is ISafetyPlaneV3 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, actionScope, true);
+        return _isActionAllowed(proposalHash, modelId, actionScope, true, _policyEpochs[activeEpochId]);
     }
 
-    function _isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope, bool enforceScope)
-        internal
-        view
-        returns (bool allowed, bytes32 reasonCode)
-    {
-        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a qualquer liberação
+    function _isActionAllowed(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 actionScope,
+        bool enforceScope,
+        AtomicPolicyEpoch memory epoch
+    ) internal view returns (bool allowed, bytes32 reasonCode) {
+        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a qualquer liberação ou troca de época
         if (permanentSafetyVeto[proposalHash]) {
             return (false, ReasonCodes.SAFETY_VETO);
         }
@@ -740,7 +836,6 @@ contract SafetyPlane is ISafetyPlaneV3 {
         }
 
         // 4. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
-        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         bytes32 policyId = epoch.policyId;
         uint256 policyVersion = epoch.policyVersion;
         (bool policyActive, bytes32 policyReason) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
@@ -812,9 +907,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
         internal
         returns (bool allowed, bytes32 reasonCode)
     {
-        (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope);
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+        (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope, epoch);
         if (!allowed) {
-            AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
             emit SafetyVetoRecorded(proposalHash, modelId, epoch.policyId, epoch.policyVersion, reasonCode);
             return (false, reasonCode);
         }
@@ -833,11 +928,11 @@ contract SafetyPlane is ISafetyPlaneV3 {
             revert Unauthorized();
         }
 
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         uint256 budget = _effectiveBudget(modelId);
         if (windowDuration > 0 && budget > 0) {
             uint256 windowId = block.timestamp / windowDuration;
             if (windowActionCount[modelId][windowId] >= budget) {
-                AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
                 emit SafetyVetoRecorded(
                     proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
                 );

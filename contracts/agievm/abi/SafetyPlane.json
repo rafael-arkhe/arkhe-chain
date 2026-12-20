@@ -390,6 +390,56 @@
     {
       "inputs": [
         {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "nextEpoch",
+          "type": "tuple"
+        }
+      ],
+      "name": "commitAtomicPolicyEpoch",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
@@ -543,6 +593,56 @@
         }
       ],
       "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "currentPolicyEpoch",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -763,6 +863,11 @@
         {
           "components": [
             {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
               "internalType": "bytes32",
               "name": "policyId",
               "type": "bytes32"
@@ -783,13 +888,13 @@
               "type": "bool"
             },
             {
-              "internalType": "bool",
-              "name": "exists",
-              "type": "bool"
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
             },
             {
               "internalType": "uint64",
-              "name": "stagedAt",
+              "name": "activatedAt",
               "type": "uint64"
             }
           ],
@@ -917,6 +1022,11 @@
         {
           "components": [
             {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
               "internalType": "bytes32",
               "name": "policyId",
               "type": "bytes32"
@@ -937,13 +1047,13 @@
               "type": "bool"
             },
             {
-              "internalType": "bool",
-              "name": "exists",
-              "type": "bool"
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
             },
             {
               "internalType": "uint64",
-              "name": "stagedAt",
+              "name": "activatedAt",
               "type": "uint64"
             }
           ],
@@ -1519,6 +1629,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "proposalHoldEpochId",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
       "name": "proposalHoldReason",
       "outputs": [
         {
@@ -1942,6 +2071,25 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "signedVetoEpochId",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "policyId",
           "type": "bytes32"
         },
@@ -2086,6 +2234,55 @@
       ],
       "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "epochId",
+          "type": "uint64"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireRegisteredClaim",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireActionScope",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "policyBundleHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "activatedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "AtomicPolicyEpochCommitted",
+      "type": "event"
     },
     {
       "anonymous": false,
@@ -2840,6 +3037,22 @@
     {
       "inputs": [
         {
+          "internalType": "uint64",
+          "name": "providedActivatedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "currentTimestamp",
+          "type": "uint64"
+        }
+      ],
+      "name": "FuturePolicyEpochActivation",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "role",
           "type": "uint8"
@@ -2851,6 +3064,11 @@
     {
       "inputs": [],
       "name": "InvalidHeartbeat",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidPolicyBundleHash",
       "type": "error"
     },
     {
@@ -2877,6 +3095,22 @@
         }
       ],
       "name": "InvalidWardenIndex",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint64",
+          "name": "providedEpochId",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "currentEpochId",
+          "type": "uint64"
+        }
+      ],
+      "name": "NonMonotonicPolicyEpoch",
       "type": "error"
     },
     {
@@ -2986,7 +3220,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "9843f0d644773faf788e005d45853dff3f47572a3cd7438ec3b374c84fdc8ac9",
+  "abi_sha256": "442f95ad3fee12bc152e41ad871667a544dfd90c9de576318a6390e2ba9c13a0",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

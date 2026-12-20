@@ -9,6 +9,7 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -68,7 +69,17 @@ contract ActionGateTrustDecayTest is Test {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, 1, false, false));
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: 1,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-hash"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
@@ -231,7 +242,17 @@ contract ActionGateTrustDecayTest is Test {
             uint64(block.timestamp + 30 days),
             keccak256("policy-doc-2")
         );
-        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, 2, false, false));
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 2,
+                policyId: POLICY_ID,
+                policyVersion: 2,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-2"),
+                activatedAt: 0
+            })
+        );
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
         ActionGate.GateResult memory rUnlisted = gate.executeAction(

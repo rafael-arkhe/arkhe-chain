@@ -88,6 +88,14 @@ contract RevertingSafetyPlaneStage0 is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
+    function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function currentPolicyEpoch() external pure override returns (AtomicPolicyEpoch memory) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
     function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
@@ -210,7 +218,17 @@ contract AgiN1Stage0Test is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(safetySigner, address(0x2002), address(0x2003));
-        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, policyVersionNum, false, false));
+        safetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersionNum,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("agi-n1-stage0-policy-meta"),
+                activatedAt: 0
+            })
+        );
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(CONSENT_SCOPE, true, uint64(block.timestamp + 1 days), bytes32(0));
 
