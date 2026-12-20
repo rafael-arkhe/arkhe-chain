@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_evidential_ipc_command_pinned, EvidentialError, EvidentialIpcCommand,
-    EvidentialSigningKey, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
+    EvidentialSigningKey, WorkloadIdentity, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
 };
 use arkhe_core::Digest32;
 use arkhe_wormgraph::WormGraph;
@@ -91,6 +91,13 @@ fn current_uid(dir: &Path) -> u32 {
 
 fn current_pid() -> i32 {
     i32::try_from(std::process::id()).expect("pid cabe em i32")
+}
+
+fn sample_workload_id(tag: &[u8]) -> WorkloadIdentity {
+    WorkloadIdentity::new(
+        Digest32::blake3(b"EV:WORKLOAD", tag),
+        "7402f315e0000000000000000000000000000000",
+    )
 }
 
 async fn wait_for_socket(socket: &Path) {
@@ -277,6 +284,7 @@ async fn pinned_mldsa65_key_enforcement_and_tamper_rejection_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env1.clone(),
+            workload_id: sample_workload_id(b"pqc-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -303,7 +311,10 @@ async fn pinned_mldsa65_key_enforcement_and_tamper_rejection_out_of_process() {
     );
     let wrong_pin_err = send_evidential_ipc_command_pinned(
         &ev_sock,
-        &EvidentialIpcCommand::Append { envelope: env2 },
+        &EvidentialIpcCommand::Append {
+            envelope: env2,
+            workload_id: sample_workload_id(b"pqc-2"),
+        },
         &[wrong_key.public_key_bytes()],
     )
     .await
@@ -393,6 +404,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: rolled_back_env.clone(),
+            workload_id: sample_workload_id(b"rollback-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -464,6 +476,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: rolled_back_env.clone(),
+            workload_id: sample_workload_id(b"rollback-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -484,6 +497,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: child_env.clone(),
+            workload_id: sample_workload_id(b"child-2"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -575,6 +589,7 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env1.clone(),
+            workload_id: sample_workload_id(b"reconcile-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -639,6 +654,7 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env2.clone(),
+            workload_id: sample_workload_id(b"reconcile-2"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -648,4 +664,197 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
     assert_eq!(r2.receipt.expect("recibo").leaf_index, 1);
 
     daemon2.stop();
+}
+
+#[tokio::test]
+async fn rejects_evidential_receipt_without_bound_workload_identity() {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn send_raw_ipc_json(socket: &Path, raw_json: &str) -> EvidentialIpcResponse {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .expect("conectar ao socket evidencial");
+        stream
+            .write_all(raw_json.as_bytes())
+            .await
+            .expect("enviar JSON bruto");
+        stream.write_all(b"\n").await.expect("enviar newline");
+        stream.shutdown().await.expect("encerrar escrita");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("ler resposta");
+        serde_json::from_str(line.trim()).expect("desserializar EvidentialIpcResponse")
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+
+    let att_sock = tmp.path().join("att-wid.sock");
+    let att_db = tmp.path().join("att-wid.sqlite");
+    let att_key = tmp.path().join("att-wid.key");
+    let ev_sock = tmp.path().join("ev-wid.sock");
+    let ev_db = tmp.path().join("ev-wid.sqlite");
+    let ev_key = tmp.path().join("ev-wid.mldsa65");
+    let ev_anchor = tmp.path().join("ev-wid.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let pk_resp =
+        send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::GetPublicKey, &[])
+            .await
+            .expect("GetPublicKey");
+    let pinned_pk = hex::decode(pk_resp.mldsa65_public_key_hex.expect("pk")).expect("hex");
+
+    let env = WormGraph::build_canonical_envelope(
+        "WorkloadBindingEvent",
+        Digest32::blake3(b"EV:SUBJ", b"wid-1"),
+        Digest32::blake3(b"EV:PAY", b"wid-payload"),
+        None,
+        vec![],
+    );
+
+    // 1. Pedido IPC sem campo `workload_id` -> rejeitado fail-closed antes da emissão.
+    let missing_wid_json = serde_json::json!({
+        "command": "append",
+        "envelope": env,
+    })
+    .to_string();
+    let missing_resp = send_raw_ipc_json(&ev_sock, &missing_wid_json).await;
+    assert!(
+        !missing_resp.ok && missing_resp.receipt.is_none(),
+        "append sem workload_id deve falhar fechado"
+    );
+
+    // 2. Pedido IPC com metadados livres/opcionais de origem em vez de `workload_id` -> rejeitado fail-closed.
+    let free_meta_json = serde_json::json!({
+        "command": "append",
+        "envelope": env,
+        "origin": "telemetry-free-text",
+        "workload_id": sample_workload_id(b"wid-1"),
+    })
+    .to_string();
+    let free_meta_resp = send_raw_ipc_json(&ev_sock, &free_meta_json).await;
+    assert!(
+        !free_meta_resp.ok && free_meta_resp.receipt.is_none(),
+        "metadados livres de origem não podem ser aceitos no comando IPC evidencial"
+    );
+
+    // 3. `workload_digest` zero ou `commit_sha` inválido -> rejeitado fail-closed antes da emissão.
+    let zero_digest_resp = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env.clone(),
+            workload_id: WorkloadIdentity::new(
+                Digest32::ZERO,
+                "7402f315e0000000000000000000000000000000",
+            ),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("resposta JSON fail-closed para workload_digest zero");
+    assert!(!zero_digest_resp.ok && zero_digest_resp.receipt.is_none());
+
+    let bad_sha_resp = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env.clone(),
+            workload_id: WorkloadIdentity::new(
+                Digest32::blake3(b"EV:WORKLOAD", b"valid-digest"),
+                "not-a-valid-sha",
+            ),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("resposta JSON fail-closed para commit_sha inválido");
+    assert!(!bad_sha_resp.ok && bad_sha_resp.receipt.is_none());
+
+    // Nenhuma das tentativas rejeitadas pode ter persistido registros no WAL SQLite.
+    let ev_conn = Connection::open(&ev_db).expect("abrir evidential WAL");
+    let row_count: i64 = ev_conn
+        .query_row("SELECT COUNT(*) FROM evidential_records", [], |r| r.get(0))
+        .expect("contar evidential_records");
+    assert_eq!(
+        row_count, 0,
+        "rejeições de workload_id não podem gravar registros no WAL"
+    );
+    drop(ev_conn);
+
+    // 4. Emissão válida com `WorkloadIdentity` vinculada -> recibo verifica offline.
+    let bound_wid = sample_workload_id(b"wid-1");
+    let ok_resp = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env.clone(),
+            workload_id: bound_wid.clone(),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("append com WorkloadIdentity válida deve passar");
+    assert!(ok_resp.ok);
+    let receipt = ok_resp.receipt.expect("recibo assinado");
+    assert_eq!(receipt.workload_id, bound_wid);
+    assert!(receipt
+        .verify_with_pinned_keys_and_workload(std::slice::from_ref(&pinned_pk), &bound_wid)
+        .is_ok());
+
+    // 5. Reenvio idempotente do mesmo envelope com `workload_id` divergente -> falha fechado.
+    let divergent_wid = sample_workload_id(b"wid-other");
+    let mismatch_resp = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env,
+            workload_id: divergent_wid.clone(),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("resposta JSON fail-closed para workload_id divergente");
+    assert!(!mismatch_resp.ok && mismatch_resp.receipt.is_none());
+
+    // 6. Verificação offline rejeita adulteração de `workload_digest`, `commit_sha`, digest zero e divergência.
+    let mut tampered_digest = receipt.clone();
+    tampered_digest.workload_id.workload_digest.0[0] ^= 0xFF;
+    assert!(matches!(
+        tampered_digest.verify_with_pinned_keys(std::slice::from_ref(&pinned_pk)),
+        Err(EvidentialError::InvalidSignature(_))
+    ));
+
+    let mut tampered_sha = receipt.clone();
+    tampered_sha.workload_id.commit_sha = "32cd050020000000000000000000000000000000".into();
+    assert!(matches!(
+        tampered_sha.verify_with_pinned_keys(std::slice::from_ref(&pinned_pk)),
+        Err(EvidentialError::InvalidSignature(_))
+    ));
+
+    let mut zeroed_wid = receipt.clone();
+    zeroed_wid.workload_id.workload_digest = Digest32::ZERO;
+    assert!(matches!(
+        zeroed_wid.verify_with_pinned_keys(std::slice::from_ref(&pinned_pk)),
+        Err(EvidentialError::InvalidWorkloadIdentity(_))
+    ));
+
+    assert!(matches!(
+        receipt
+            .verify_with_pinned_keys_and_workload(std::slice::from_ref(&pinned_pk), &divergent_wid),
+        Err(EvidentialError::WorkloadIdentityMismatch)
+    ));
+
+    daemon.stop();
 }
