@@ -1,0 +1,451 @@
+"""Testes E2E da Frente 2 da Onda 3: pré-treino `10M → 1B` e ciclo `pin / promote / resolve`.
+
+Valida em modo estritamente fail-closed (`INV-ARKHE-09`):
+(a) Execução reproduzível do pipeline `10M → 100M → 1B` (GQA + QK-Norm + RoPE + QAT 1.58-bit)
+    gerando `ModelArtifactManifest` assinado em Ed25519 com digests verificáveis;
+(b) Ciclo completo `pin` → `PretrainingPromotionGate` → `promote` → `resolve` no
+    `PretrainingModelRegistry` com verificação de `weights_sha256`;
+(c) Bloqueio fail-closed quando assinatura estiver ausente/forjada/revogada, quando
+    `weights_sha256` for adulterado, quando o `PretrainingPromotionGate` reprovar, quando o
+    modelo não estiver pinado ou quando um alias mutável (`latest`, `main`) for usado.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.independent_assurance import (
+    AssuranceGateStatus,
+    PretrainingPromotionBundle,
+    PretrainingPromotionGate,
+)
+from arkhe_runtime.model_artifact_manifest import (
+    MODEL_ARTIFACT_INVARIANT,
+    ModelArtifactManifestError,
+    ModelRegistryLifecycleAdapter,
+    ModelRegistryLifecycleError,
+    verify_model_artifact_manifest,
+)
+from arkhe_runtime.pretraining_pipeline import (
+    CANONICAL_SCALE_LADDER,
+    PretrainingModelRegistry,
+    run_pretraining_ladder_10m_to_1b,
+)
+
+FIXED_NOW = 1_780_000_000
+DATASET_MANIFEST_BLAKE3 = "a" * 64
+SHARD_REPORT_DIGEST = "b" * 64
+F1_EXPERIMENT_HASH = "c" * 64
+F2_INDEPENDENT_EVAL_DIGEST = "d" * 64
+
+
+def _flip_first_byte(data: bytes) -> bytes:
+    assert len(data) > 0
+    return bytes([data[0] ^ 0xFF]) + data[1:]
+
+
+def _flip_hex_char(hex_str: str) -> str:
+    replacement = "0" if hex_str[0] != "0" else "1"
+    return replacement + hex_str[1:]
+
+
+def _make_valid_promotion_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
+    return PretrainingPromotionBundle(
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        isoflop_forecast_id="isoflop-w3-1b-001",
+        f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.84, "retention_score": 0.97, "ece": 0.03},
+        global_agi_validated=False,
+    )
+
+
+def test_pretraining_ladder_10m_to_1b_reproducible_signed_manifest() -> None:
+    """Valida execução reproduzível `10M → 100M → 1B` (GQA + QK-Norm + RoPE + QAT 1.58-bit)."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+
+    run_1 = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-pretrain",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-01",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    run_2 = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-pretrain",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-01",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+
+    assert tuple(stage.scale_tier for stage in run_1.stages) == CANONICAL_SCALE_LADDER
+    assert run_1.mup_spec.coordinate_check_passed is True
+    assert run_1.mup_spec.evidence_digest is not None
+
+    for stage_1, stage_2 in zip(run_1.stages, run_2.stages):
+        assert stage_1.scale_tier == stage_2.scale_tier
+        assert stage_1.weights_sha256 == stage_2.weights_sha256
+        assert stage_1.weights_bytes == stage_2.weights_bytes
+        assert (
+            stage_1.manifest.compute_manifest_digest() == stage_2.manifest.compute_manifest_digest()
+        )
+        assert (
+            stage_1.manifest.qat_profile.export_digest == stage_2.manifest.qat_profile.export_digest
+        )
+        assert stage_1.manifest.mup_coordinate_digest == run_1.mup_spec.evidence_digest
+        assert stage_1.manifest.dataset_manifest_blake3 == DATASET_MANIFEST_BLAKE3
+        assert stage_1.manifest.shard_report_digest == SHARD_REPORT_DIGEST
+
+        arch = stage_1.manifest.architecture
+        assert arch.attention_type == "GQA"
+        assert arch.n_kv_heads < arch.n_heads
+        assert arch.qk_norm is True
+        assert arch.rope_enabled is True
+        assert arch.mup_enabled is True
+
+        qat = stage_1.manifest.qat_profile
+        assert qat.scheme == "1.58-bit/BitLLM"
+        assert qat.quantization_levels == (-1, 0, 1)
+        assert qat.absmean_scaling is True
+        assert qat.quantized_layer_count == 6
+        assert qat.quantized_params > 0
+
+        verified_digest = verify_model_artifact_manifest(
+            stage_1.manifest,
+            key_registry=key_registry,
+            expected_weights_sha256=stage_1.weights_sha256,
+            weights_bytes=stage_1.weights_bytes,
+            require_signature=True,
+        )
+        assert verified_digest == stage_1.manifest.compute_manifest_digest()
+
+    artifact_1b = run_1.target_1b_artifact
+    assert artifact_1b.scale_tier == "1B"
+    assert artifact_1b.manifest.architecture.total_params == 1_000_000_000
+    assert artifact_1b.final_loss < artifact_1b.initial_loss
+
+
+def test_model_registry_pin_promote_resolve_happy_path() -> None:
+    """Valida o fluxo ponta a ponta `pin` → `PretrainingPromotionGate` → `promote` → `resolve`."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+    assert isinstance(registry, ModelRegistryLifecycleAdapter)
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-registry",
+        model_version="2.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-02",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+
+    pin_record = registry.pin(
+        artifact_1b.manifest,
+        actor_id="governance-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 10,
+    )
+    assert pin_record.model_id == model_id
+    assert pin_record.scale_tier == "1B"
+    assert pin_record.weights_sha256 == artifact_1b.weights_sha256
+    assert pin_record.manifest_digest == artifact_1b.manifest.compute_manifest_digest()
+
+    # Antes de promote, resolve deve falhar fechado (INV-ARKHE-09)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unpromoted:
+        registry.resolve(model_id)
+    assert exc_unpromoted.value.reason == "model_not_promoted"
+    assert exc_unpromoted.value.invariant == MODEL_ARTIFACT_INVARIANT
+
+    bundle = _make_valid_promotion_bundle(artifact_1b.weights_sha256)
+    promo_record = registry.promote(
+        model_id,
+        promotion_bundle=bundle,
+        actor_id="governance-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        expected_manifest=artifact_1b.manifest,
+        now=FIXED_NOW + 20,
+    )
+    assert promo_record.model_id == model_id
+    assert promo_record.weights_sha256 == artifact_1b.weights_sha256
+    assert promo_record.global_agi_validated is False
+    assert registry.active_model_id == model_id
+
+    resolved_by_id = registry.resolve(
+        model_id,
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        weights_bytes=artifact_1b.weights_bytes,
+    )
+    assert resolved_by_id.verified is True
+    assert resolved_by_id.manifest == artifact_1b.manifest
+    assert resolved_by_id.weights_sha256 == artifact_1b.weights_sha256
+    assert (
+        resolved_by_id.promotion_record.promotion_decision_digest
+        == promo_record.promotion_decision_digest
+    )
+
+    resolved_active = registry.resolve()
+    assert resolved_active.verified is True
+    assert resolved_active.manifest.model_id == model_id
+
+
+def test_fail_closed_promote_rejects_unsigned_forged_or_revoked_manifest() -> None:
+    """Bloqueia fail-closed (`INV-ARKHE-09`) manifesto sem assinatura, forjado ou com chave revogada."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    untrusted_priv, _untrusted_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-sig",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-03",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    # 1. Manifesto sem assinatura -> pin bloqueado fail-closed
+    unsigned_manifest = replace(artifact_1b.manifest, provenance=None)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unsigned:
+        registry.pin(
+            unsigned_manifest,
+            actor_id="pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_unsigned.value.reason == "missing_manifest_signature"
+    assert exc_unsigned.value.invariant == MODEL_ARTIFACT_INVARIANT
+
+    # 2. Assinatura Ed25519 forjada (1 nibble invertido) -> pin bloqueado fail-closed
+    assert artifact_1b.manifest.provenance is not None
+    forged_prov = replace(
+        artifact_1b.manifest.provenance,
+        signature_hex=_flip_hex_char(artifact_1b.manifest.provenance.signature_hex),
+    )
+    forged_manifest = replace(artifact_1b.manifest, provenance=forged_prov)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_forged:
+        registry.pin(
+            forged_manifest,
+            actor_id="pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_forged.value.reason == "invalid_manifest_signature"
+
+    # 3. Chave fora do EvaluatorKeyRegistry -> bloqueado fail-closed
+    untrusted_ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-untrusted",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=untrusted_priv,
+        signer_id="rogue-builder",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_untrusted:
+        verify_model_artifact_manifest(
+            untrusted_ladder.target_1b_artifact.manifest,
+            key_registry=key_registry,
+            weights_bytes=untrusted_ladder.target_1b_artifact.weights_bytes,
+        )
+    assert exc_untrusted.value.reason == "untrusted_or_revoked_signer_key"
+
+    # 4. Chave revogada após pin -> promote bloqueado fail-closed
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW,
+    )
+    key_registry.revoke_key(pub_hex)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_revoked:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 5,
+        )
+    assert exc_revoked.value.reason == "untrusted_or_revoked_signer_key"
+    assert registry.active_model_id is None
+
+
+def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> None:
+    """Bloqueia fail-closed (`INV-ARKHE-09`) qualquer corrupção de 1 byte nos pesos em pin/promote/resolve."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-hash",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-04",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    corrupted_bytes = _flip_first_byte(artifact_1b.weights_bytes)
+
+    # 1. pin com bytes adulterados -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin:
+        registry.pin(
+            artifact_1b.manifest,
+            actor_id="pinner-01",
+            weights_bytes=corrupted_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_pin.value.reason == "weights_sha256_integrity_mismatch"
+
+    # Pin íntegro
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW,
+    )
+
+    # 2. promote com bytes adulterados -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_promote:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            actor_id="promoter-01",
+            weights_bytes=corrupted_bytes,
+            now=FIXED_NOW + 10,
+        )
+    assert exc_promote.value.reason == "weights_sha256_integrity_mismatch"
+
+    # Promote íntegro
+    registry.promote(
+        artifact_1b.manifest.model_id,
+        promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+        actor_id="promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 15,
+    )
+
+    # 3. resolve com bytes adulterados ou expected_weights_sha256 divergente -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_resolve_bytes:
+        registry.resolve(
+            artifact_1b.manifest.model_id,
+            weights_bytes=corrupted_bytes,
+        )
+    assert exc_resolve_bytes.value.reason == "weights_sha256_integrity_mismatch"
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_resolve_hash:
+        registry.resolve(
+            artifact_1b.manifest.model_id,
+            expected_weights_sha256=_flip_hex_char(artifact_1b.weights_sha256),
+        )
+    assert exc_resolve_hash.value.reason == "weights_sha256_mismatch"
+
+
+def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> None:
+    """Bloqueia fail-closed quando `PretrainingPromotionGate` reprova, modelo não pinado ou alias mutável."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-gate",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-05",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+
+    # 1. promote sem pin prévio -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unpinned:
+        registry.promote(
+            model_id,
+            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_unpinned.value.reason == "model_not_pinned"
+
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW,
+    )
+
+    # 2. Bundle apenas com métricas de pré-treino e sem F2/F6 -> bloqueado pelo PretrainingPromotionGate
+    pretrain_only_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        isoflop_forecast_id="isoflop-w3-1b-002",
+        f2_independent_eval_digest="",
+        f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
+        weights_sha256=artifact_1b.weights_sha256,
+        external_replication_count=0,
+        evidence_metrics={"cross_entropy_loss": 1.05, "perplexity": 2.86},
+        global_agi_validated=False,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
+        registry.promote(
+            model_id,
+            promotion_bundle=pretrain_only_bundle,
+            actor_id="promoter-01",
+            now=FIXED_NOW + 10,
+        )
+    assert "pretraining_only_metrics_rejected" in exc_gate_ce.value.reasons
+
+    # 3. Bundle com weights_sha256 divergente do manifesto pinado -> bloqueado
+    mismatched_bundle = _make_valid_promotion_bundle(_flip_hex_char(artifact_1b.weights_sha256))
+    with pytest.raises(ModelRegistryLifecycleError) as exc_gate_hash:
+        registry.promote(
+            model_id,
+            promotion_bundle=mismatched_bundle,
+            actor_id="promoter-01",
+            now=FIXED_NOW + 20,
+        )
+    assert "weights_sha256_mismatch" in exc_gate_hash.value.reasons
+
+    # 4. Após falhas de promoção, modelo continua não promovido e resolve falha fechado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_still_unpromoted:
+        registry.resolve(model_id)
+    assert exc_still_unpromoted.value.reason == "model_not_promoted"
+
+    # 5. Aliases mutáveis são rejeitados em resolve e promote
+    for alias in ("latest", "main", "prod", "stable"):
+        with pytest.raises(ModelRegistryLifecycleError) as exc_alias:
+            registry.resolve(alias)
+        assert exc_alias.value.reason == "mutable_alias_forbidden"
