@@ -235,9 +235,28 @@ impl DualLatencyEnvelope {
     #[inline]
     pub const fn validate_sample(
         &self,
-        _sample: LatencyTelemetrySample,
+        sample: LatencyTelemetrySample,
     ) -> Result<(), EnvelopeBreachKind> {
-        Err(EnvelopeBreachKind::InvalidEnvelopeConfig)
+        if self.max_control_loop_ns == 0
+            || self.max_perception_age_ns == 0
+            || self.min_perception_window_ns > self.max_perception_age_ns
+        {
+            return Err(EnvelopeBreachKind::InvalidEnvelopeConfig);
+        }
+        if sample.monotonic_now_ns < sample.last_control_tick_ns
+            || sample.monotonic_now_ns < sample.last_perception_ns
+        {
+            return Err(EnvelopeBreachKind::MonotonicClockRegression);
+        }
+        let control_elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+        if control_elapsed_ns > self.max_control_loop_ns {
+            return Err(EnvelopeBreachKind::ControlLoopJitterExceeded);
+        }
+        let perception_age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+        if perception_age_ns > self.max_perception_age_ns {
+            return Err(EnvelopeBreachKind::StalePerception);
+        }
+        Ok(())
     }
 }
 
@@ -3950,19 +3969,55 @@ impl<
     /// sinalizando transição imediata para `HOLD`/parada segura.
     pub fn execute_within_envelope(
         &self,
-        _proposal: &ActionProposal,
-        _token: &AuthorizationToken,
-        _observed_state_hash: Digest32,
-        _now_ns: i64,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
         sample: LatencyTelemetrySample,
     ) -> ExecutionDecision {
-        let _ = self.dual_latency_envelope.validate_sample(sample);
-        self.envelope_hold_active.store(true, Ordering::Release);
-        self.envelope_breach_count.fetch_add(1, Ordering::AcqRel);
-        ExecutionDecision::Blocked {
-            code: BlockedCode::BlockedEnvelopeBreach,
-            reason: "HOLD: guarda dual-latency aguardando implementação fail-closed".into(),
+        // Guarda canônica O(1) fail-closed sem alocações no caminho nominal:
+        // bloqueia atuação e sinaliza HOLD/parada segura ANTES de SafetyPlane, token, nonce e despacho.
+        if let Err(breach) = self.dual_latency_envelope.validate_sample(sample) {
+            self.envelope_hold_active.store(true, Ordering::Release);
+            self.envelope_breach_count.fetch_add(1, Ordering::AcqRel);
+            let reason = match breach {
+                EnvelopeBreachKind::InvalidEnvelopeConfig => {
+                    "HOLD: configuração inválida do envelope dual-latency (rejeição fail-closed)"
+                        .to_owned()
+                }
+                EnvelopeBreachKind::MonotonicClockRegression => format!(
+                    "HOLD: regressão de relógio monotônico na telemetria de latência \
+                     (now={}ns, control={}ns, perception={}ns)",
+                    sample.monotonic_now_ns, sample.last_control_tick_ns, sample.last_perception_ns
+                ),
+                EnvelopeBreachKind::ControlLoopJitterExceeded => {
+                    let elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+                    format!(
+                        "HOLD: jitter do loop de controle excedeu envelope de 1 kHz \
+                         (observado={}ns > limite={}ns)",
+                        elapsed_ns, self.dual_latency_envelope.max_control_loop_ns
+                    )
+                }
+                EnvelopeBreachKind::StalePerception => {
+                    let age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+                    format!(
+                        "HOLD: percepção assíncrona obsoleta fora do envelope \
+                         (idade={}ns > limite={}ns; janela_nominal={}..={}ns)",
+                        age_ns,
+                        self.dual_latency_envelope.max_perception_age_ns,
+                        self.dual_latency_envelope.min_perception_window_ns,
+                        self.dual_latency_envelope.max_perception_age_ns
+                    )
+                }
+            };
+            return ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedEnvelopeBreach,
+                reason,
+            };
         }
+
+        self.envelope_hold_active.store(false, Ordering::Release);
+        self.execute(proposal, token, observed_state_hash, now_ns)
     }
 
     /// Executa o pipeline normativo `safety (MCU) -> token -> nonce (journal mmap) -> dispatch` com gate fail-closed.
