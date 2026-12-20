@@ -14,13 +14,65 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
 RELEASE_GATES_SCHEMA = "arkhe-release-gates/v1"
 GATE0_REPORT_SCHEMA_V2 = "arkhe-gate0-report-check/v2"
 GATE0_V2_SCHEMA_REL = "schemas/release-evidence/gate0-report-check.v2.schema.json"
+
+TRUSTED_BASE_MANIFEST_SCHEMA = "arkhe-trusted-base-manifest/v1"
+TRUSTED_BASE_MANIFEST_SCHEMA_REL = "schemas/release-evidence/trusted-base-manifest.v1.schema.json"
+TRUSTED_BASE_MANIFEST_KEY = "trusted_base_manifest"
+TRUSTED_BASE_MANIFEST_REQUIRED_KEYS: tuple[str, ...] = (
+    "schema",
+    "gate_id",
+    "source_hash",
+    "binary_hash",
+    "proof_hash",
+    "compiler_version",
+    "trusted_keys",
+    "tau_classification",
+)
+TRUSTED_BASE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    TRUSTED_BASE_MANIFEST_REQUIRED_KEYS + ("axioms_manifest_hash",)
+)
+TRUSTED_KEY_ALLOWED_ALGORITHMS: tuple[str, ...] = (
+    "ed25519",
+    "cosign-oidc-ecdsa-p256",
+    "ml-dsa-65",
+    "slh-dsa",
+)
+TRUSTED_KEY_REQUIRED_FIELDS: tuple[str, ...] = ("key_id", "algorithm", "public_key_sha256")
+
+GATE_ID_M1 = "M1/Gate 0"
+GATE_ID_M4 = "M4/Gate 1"
+RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
+    "M1": GATE_ID_M1,
+    "M4": GATE_ID_M4,
+}
+ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (GATE_ID_M1, GATE_ID_M4)
+
+TAU_CLASSIFICATIONS: tuple[str, ...] = (
+    "CONFIRMADO",
+    "DERIVADO",
+    "REPORTADO",
+    "HIPÓTESE",
+    "NÃO ENCONTRADO",
+)
+TAU_RELEASE_BLOCKED: tuple[str, ...] = ("HIPÓTESE", "NÃO ENCONTRADO")
+
+EVIDENCE_TCB_MANIFEST_MISSING = "EVIDENCE_TCB_MANIFEST_MISSING"
+EVIDENCE_TCB_SCHEMA_INVALID = "EVIDENCE_TCB_SCHEMA_INVALID"
+EVIDENCE_TCB_GATE_ID_MISMATCH = "EVIDENCE_TCB_GATE_ID_MISMATCH"
+EVIDENCE_TCB_FIELD_INVALID = "EVIDENCE_TCB_FIELD_INVALID"
+EVIDENCE_TCB_ZERO_HASH_FORBIDDEN = "EVIDENCE_TCB_ZERO_HASH_FORBIDDEN"
+EVIDENCE_TCB_TRUSTED_KEYS_INVALID = "EVIDENCE_TCB_TRUSTED_KEYS_INVALID"
+EVIDENCE_TCB_SIGNER_KEY_UNTRUSTED = "EVIDENCE_TCB_SIGNER_KEY_UNTRUSTED"
+EVIDENCE_TCB_TAU_INVALID = "EVIDENCE_TCB_TAU_INVALID"
+EVIDENCE_TCB_TAU_BLOCKED = "EVIDENCE_TCB_TAU_BLOCKED"
+EVIDENCE_TCB_TAU_MISMATCH = "EVIDENCE_TCB_TAU_MISMATCH"
 
 CANONICAL_GATE0_VERIFIER_REL = "packaging/core/scripts/verify_gate0_report.py"
 GATE0_TEMPLATE_REL = "docs/evidence/2026-11-25-gate0-handoff/GATE0-REPORT-TEMPLATE.md"
@@ -102,6 +154,80 @@ FORBIDDEN_EXTERNAL_TOKENS = (
     "tbd",
     "n/a",
 )
+
+
+class TrustedKeyRef(NamedTuple):
+    """Referência imutável a uma chave pública confiada declarada no manifesto TCB."""
+
+    key_id: str
+    algorithm: str
+    public_key_sha256: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "key_id": self.key_id,
+            "algorithm": self.algorithm,
+            "public_key_sha256": self.public_key_sha256,
+        }
+
+
+class TrustedBaseManifest(NamedTuple):
+    """Contrato imutável do manifesto de base confiável (TCB) para bundles M1/Gate 0 e M4/Gate 1."""
+
+    schema: str
+    gate_id: str
+    source_hash: str
+    binary_hash: str
+    proof_hash: str
+    compiler_version: str
+    trusted_keys: tuple[TrustedKeyRef, ...]
+    tau_classification: str
+    axioms_manifest_hash: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema,
+            "gate_id": self.gate_id,
+            "source_hash": self.source_hash,
+            "binary_hash": self.binary_hash,
+            "proof_hash": self.proof_hash,
+            "compiler_version": self.compiler_version,
+            "trusted_keys": [key.to_dict() for key in self.trusted_keys],
+            "tau_classification": self.tau_classification,
+        }
+        if self.axioms_manifest_hash is not None:
+            payload["axioms_manifest_hash"] = self.axioms_manifest_hash
+        return payload
+
+
+class ReleaseGateBundleContract(NamedTuple):
+    """Contrato puro de um bundle de evidência de portão de release (`evidence/release-ledger/`)."""
+
+    gate: str
+    gate_id: str
+    schema: str
+    tau_classification: str
+    trusted_base_manifest: TrustedBaseManifest
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gate": self.gate,
+            "gate_id": self.gate_id,
+            "schema": self.schema,
+            "tau_classification": self.tau_classification,
+            "trusted_base_manifest": self.trusted_base_manifest.to_dict(),
+        }
+
+
+def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/trusted-base-manifest.v1.schema.json`."""
+    schema_path = root / TRUSTED_BASE_MANIFEST_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Trusted base manifest schema not found: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Trusted base manifest schema must be a JSON object: {schema_path}")
+    return data
 
 
 def load_gate0_v2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:

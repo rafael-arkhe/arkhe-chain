@@ -40,6 +40,7 @@ pub mod evm_governance_hub;
 pub mod exec_dispatch;
 pub mod federation;
 pub mod federation_pool;
+pub mod fleet_quarantine;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]

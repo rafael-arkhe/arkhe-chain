@@ -4,7 +4,6 @@ use arkhe_provenance_mcp::{
     RECEIPT_ENVELOPE_VERSION_V1,
 };
 use arkhe_verify_core::mmr::{verify_inclusion_proof, InclusionProof};
-use fips204::traits::{KeyGen, SerDes, Signer};
 use serde_json::Value;
 
 const VECTORS_JSON: &str = include_str!("../../../../../tests/vectors/akg_unified_v1.json");
@@ -45,7 +44,7 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         "golden AKG-MMR-v2 proof must verify"
     );
 
-    let (pk65, sk65) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x65u8; 32]);
+    let (pk65, sk65) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
     let mut envelope = ReceiptEnvelope::new_ml_dsa_65(
         Fips204Context::ReceiptEnvelopeV1,
         leaf,
@@ -58,13 +57,13 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
     );
     let digest = envelope.canonical_digest();
     envelope.signature = sk65
-        .try_sign_with_seed(&[0u8; 32], &digest, envelope.context.as_bytes())
+        .sign_deterministic(&digest, envelope.context.as_bytes())
         .expect("sign ml-dsa-65")
         .to_vec();
 
     let state = AppState::default();
     let committed =
-        verify_and_record_envelope(&envelope, &pk65.into_bytes(), None, None, &state.wormgraph)
+        verify_and_record_envelope(&envelope, &pk65.to_bytes(), None, None, &state.wormgraph)
             .await
             .expect("valid canonical ReceiptEnvelope must pass and persist in WormGraph");
     assert!(state

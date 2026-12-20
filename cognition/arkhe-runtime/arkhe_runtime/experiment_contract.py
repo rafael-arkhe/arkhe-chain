@@ -13,14 +13,16 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -42,6 +44,11 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION = "arkhe.f1.humanoid-envelope-prereg.v1"
+HUMANOID_CONTROL_LOOP_MAX_MS: float = 1.0
+HUMANOID_PERCEPTION_MIN_MS: float = 14.0
+HUMANOID_PERCEPTION_MAX_MS: float = 25.0
+HUMANOID_AAE_P99_MAX_US: float = 100.0
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
 PREREG_SIGNATURE_DOMAIN = b"ARKHE:F1:PREREG:v1\x00"
 SHARD_VERIFICATION_REPORT_DOMAIN = b"ARKHE:F1:SHARD_VERIFICATION_REPORT:v1\x00"
@@ -84,6 +91,13 @@ REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
 PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
+DEFAULT_PTBR_FERTILITY_CORPUS_PATH: Path = (
+    Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+)
+DEFAULT_PTBR_FERTILITY_CORPUS_SHA256: str = (
+    "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9"
+)
+REQUIRED_FERTILITY_CORPUS_DOMAINS: frozenset[str] = frozenset({"pt-br", "code", "digits"})
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 UNPINNED_MODEL_PIN_ID = "unpinned"
 
@@ -952,6 +966,63 @@ class ContaminationFilterSpec:
 
 
 @dataclass(frozen=True)
+class TokenizerFertilityReport:
+    """Relatório determinístico de fertilidade BPE em texto técnico pt-BR, código e dígitos."""
+
+    corpus_sha256: str
+    pt_br_fertility: float
+    code_fertility: float
+    single_digit_split_rate: float
+    vocab_size: int
+    report_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        corpus_sha256 = _require_hex(self.corpus_sha256, 64, "corpus_sha256")
+        pt_br_fertility = _require_finite_number(
+            self.pt_br_fertility, "pt_br_fertility", strictly_positive=True
+        )
+        code_fertility = _require_finite_number(
+            self.code_fertility, "code_fertility", strictly_positive=True
+        )
+        single_digit_split_rate = _require_finite_number(
+            self.single_digit_split_rate, "single_digit_split_rate", min_value=0.0
+        )
+        if single_digit_split_rate > 1.0:
+            raise ExperimentContractError(
+                "single_digit_split_rate deve estar no intervalo [0, 1]: "
+                f"{self.single_digit_split_rate!r}",
+                reason="invalid_single_digit_split_rate",
+                invariant="F0-I03",
+            )
+        vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
+        return {
+            "code_fertility": round(code_fertility, 6),
+            "corpus_sha256": corpus_sha256,
+            "pt_br_fertility": round(pt_br_fertility, 6),
+            "single_digit_split_rate": round(single_digit_split_rate, 6),
+            "vocab_size": vocab_size,
+        }
+
+    def expected_report_digest(self) -> str:
+        return sha256_canonical(self.canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        report_digest = _require_hex(self.report_digest, 64, "report_digest")
+        expected = sha256_canonical(payload)
+        if report_digest != expected:
+            raise ExperimentContractError(
+                "report_digest do TokenizerFertilityReport diverge do conteúdo canônico medido.",
+                reason="fertility_report_digest_mismatch",
+                invariant="F0-I03",
+            )
+        return {
+            **payload,
+            "report_digest": report_digest,
+        }
+
+
+@dataclass(frozen=True)
 class FrozenBpeTokenizerSpec:
     """Especificação imutável de tokenizer BPE byte-level congelado e fertilidade pt-BR."""
 
@@ -961,6 +1032,62 @@ class FrozenBpeTokenizerSpec:
     supported_domains: tuple[str, ...]
     pt_br_fertility: float
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+    corpus_sha256: str | None = None
+    code_fertility: float | None = None
+    single_digit_split_rate: float | None = None
+    fertility_report_digest: str | None = None
+    require_single_digit_split: bool = False
+    measured_from_report: bool = False
+
+    @classmethod
+    def from_measured_report(
+        cls,
+        report: TokenizerFertilityReport,
+        *,
+        frozen_sha256: str,
+        supported_domains: Sequence[str] = ("pt-BR", "code"),
+        kind: str = REQUIRED_TOKENIZER_KIND,
+        max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY,
+        require_single_digit_split: bool = True,
+    ) -> FrozenBpeTokenizerSpec:
+        """Constrói `FrozenBpeTokenizerSpec` exclusivamente a partir de relatório medido."""
+        if not isinstance(report, TokenizerFertilityReport):
+            raise ExperimentContractError(
+                "report deve ser instância válida de TokenizerFertilityReport.",
+                reason="invalid_tokenizer_fertility_report",
+                invariant="F0-I03",
+            )
+        if isinstance(supported_domains, (str, bytes)) or not isinstance(
+            supported_domains, Sequence
+        ):
+            raise ExperimentContractError(
+                "supported_domains deve ser sequência não vazia de domínios suportados.",
+                reason="invalid_supported_domains",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
+        report_dict = report.to_canonical_dict()
+        spec = cls(
+            kind=kind,
+            vocab_size=report_dict["vocab_size"],
+            frozen_sha256=frozen_sha256,
+            supported_domains=tuple(supported_domains),
+            pt_br_fertility=report_dict["pt_br_fertility"],
+            max_pt_br_fertility=max_pt_br_fertility,
+            corpus_sha256=report_dict["corpus_sha256"],
+            code_fertility=report_dict["code_fertility"],
+            single_digit_split_rate=report_dict["single_digit_split_rate"],
+            fertility_report_digest=report_dict["report_digest"],
+            require_single_digit_split=require_single_digit_split,
+            measured_from_report=True,
+        )
+        spec.to_canonical_dict()
+        return spec
 
     def to_canonical_dict(self) -> dict[str, Any]:
         kind = _require_non_empty_str(self.kind, "tokenizer_kind")
@@ -1007,7 +1134,20 @@ class FrozenBpeTokenizerSpec:
                 reason="pt_br_fertility_exceeded",
                 invariant="F0-I03",
             )
-        return {
+        if not isinstance(self.require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.measured_from_report, bool):
+            raise ExperimentContractError(
+                "measured_from_report deve ser booleano explícito.",
+                reason="invalid_measured_from_report",
+                invariant="F0-I03",
+            )
+
+        canonical: dict[str, Any] = {
             "frozen_sha256": frozen_sha256,
             "kind": kind,
             "max_pt_br_fertility": round(max_fertility, 6),
@@ -1015,6 +1155,104 @@ class FrozenBpeTokenizerSpec:
             "supported_domains": normalized_domains,
             "vocab_size": vocab_size,
         }
+
+        has_measured_metadata = (
+            self.measured_from_report
+            or self.corpus_sha256 is not None
+            or self.code_fertility is not None
+            or self.single_digit_split_rate is not None
+            or self.fertility_report_digest is not None
+            or self.require_single_digit_split
+        )
+        if has_measured_metadata:
+            if self.measured_from_report and self.corpus_sha256 is None:
+                raise ExperimentContractError(
+                    "FrozenBpeTokenizerSpec gerado via from_measured_report() exige corpus_sha256.",
+                    reason="missing_fertility_corpus_sha256",
+                    invariant="F0-I03",
+                )
+            corpus_sha256 = (
+                _require_hex(self.corpus_sha256, 64, "corpus_sha256")
+                if self.corpus_sha256 is not None
+                else None
+            )
+            code_fertility = (
+                round(
+                    _require_finite_number(
+                        self.code_fertility, "code_fertility", strictly_positive=True
+                    ),
+                    6,
+                )
+                if self.code_fertility is not None
+                else None
+            )
+            single_digit_split_rate: float | None = None
+            if self.single_digit_split_rate is not None:
+                rate = _require_finite_number(
+                    self.single_digit_split_rate, "single_digit_split_rate", min_value=0.0
+                )
+                if rate > 1.0:
+                    raise ExperimentContractError(
+                        "single_digit_split_rate deve estar no intervalo [0, 1]: "
+                        f"{self.single_digit_split_rate!r}",
+                        reason="invalid_single_digit_split_rate",
+                        invariant="F0-I03",
+                    )
+                single_digit_split_rate = round(rate, 6)
+
+            if self.require_single_digit_split:
+                if single_digit_split_rate is None:
+                    raise ExperimentContractError(
+                        "Política de dígito individual exige single_digit_split_rate medido.",
+                        reason="missing_single_digit_split_rate",
+                        invariant="F0-I03",
+                    )
+                if single_digit_split_rate < 1.0:
+                    raise ExperimentContractError(
+                        "Tokenizer agrupa múltiplos dígitos quando a política exige dígito "
+                        f"individual (single_digit_split_rate={single_digit_split_rate:.6f} < 1.0).",
+                        reason="multi_digit_grouping_rejected",
+                        invariant="F0-I03",
+                    )
+
+            if self.measured_from_report or self.fertility_report_digest is not None:
+                if (
+                    corpus_sha256 is None
+                    or code_fertility is None
+                    or single_digit_split_rate is None
+                    or self.fertility_report_digest is None
+                ):
+                    raise ExperimentContractError(
+                        "Relatório medido incompleto em FrozenBpeTokenizerSpec; "
+                        "corpus_sha256, code_fertility, single_digit_split_rate e "
+                        "fertility_report_digest são obrigatórios.",
+                        reason="incomplete_measured_fertility_report",
+                        invariant="F0-I03",
+                    )
+                verified_report = TokenizerFertilityReport(
+                    corpus_sha256=corpus_sha256,
+                    pt_br_fertility=fertility,
+                    code_fertility=code_fertility,
+                    single_digit_split_rate=single_digit_split_rate,
+                    vocab_size=vocab_size,
+                    report_digest=self.fertility_report_digest,
+                ).to_canonical_dict()
+                canonical["corpus_sha256"] = verified_report["corpus_sha256"]
+                canonical["code_fertility"] = verified_report["code_fertility"]
+                canonical["single_digit_split_rate"] = verified_report["single_digit_split_rate"]
+                canonical["fertility_report_digest"] = verified_report["report_digest"]
+                canonical["require_single_digit_split"] = self.require_single_digit_split
+            else:
+                if corpus_sha256 is not None:
+                    canonical["corpus_sha256"] = corpus_sha256
+                if code_fertility is not None:
+                    canonical["code_fertility"] = code_fertility
+                if single_digit_split_rate is not None:
+                    canonical["single_digit_split_rate"] = single_digit_split_rate
+                if self.require_single_digit_split:
+                    canonical["require_single_digit_split"] = True
+
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -1096,6 +1334,12 @@ class PretrainingDataTokenizerContract:
         minhash_dict = self.minhash_lsh.to_canonical_dict()
         contamination_dict = self.contamination_filter.to_canonical_dict()
         tokenizer_dict = self.tokenizer.to_canonical_dict()
+        if self.tokenizer.measured_from_report and "corpus_sha256" not in tokenizer_dict:
+            raise ExperimentContractError(
+                "PretrainingDataTokenizerContract exige corpus_sha256 para tokenizer medido.",
+                reason="missing_fertility_corpus_sha256",
+                invariant="F0-I03",
+            )
 
         min_vocab, max_vocab = (
             PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
@@ -1121,6 +1365,202 @@ class PretrainingDataTokenizerContract:
 
     def canonical_digest(self) -> str:
         return sha256_canonical(self.to_canonical_dict())
+
+
+def _validate_encoded_tokens(tokens: Any, context: str) -> Sequence[int | str]:
+    if isinstance(tokens, (str, bytes)) or not isinstance(tokens, Sequence) or not tokens:
+        raise ExperimentContractError(
+            f"encode_fn retornou sequência de tokens inválida ou vazia para {context}.",
+            reason="invalid_encoded_tokens",
+            invariant="F0-I03",
+        )
+    for token in tokens:
+        if isinstance(token, bool) or not isinstance(token, (int, str)):
+            raise ExperimentContractError(
+                f"Token inválido retornado por encode_fn em {context}: {token!r}",
+                reason="invalid_encoded_tokens",
+                invariant="F0-I03",
+            )
+    return tokens
+
+
+def _is_single_digit_split(digits_seq: str, tokens: Sequence[int | str]) -> bool:
+    if len(tokens) < len(digits_seq):
+        return False
+    return all(sum(ch.isdigit() for ch in tok) <= 1 for tok in tokens if isinstance(tok, str))
+
+
+def _resolve_tokenizer_vocab_size(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    explicit_vocab_size: int | None,
+    observed_tokens: set[int | str],
+    max_int_token: int,
+) -> int:
+    if explicit_vocab_size is not None:
+        return _require_strict_pos_int(explicit_vocab_size, "vocab_size", min_value=1)
+    attr_vocab = getattr(encode_fn, "vocab_size", None)
+    if attr_vocab is None:
+        bound_self = getattr(encode_fn, "__self__", None)
+        attr_vocab = getattr(bound_self, "vocab_size", None)
+    if attr_vocab is not None:
+        return _require_strict_pos_int(attr_vocab, "vocab_size", min_value=1)
+    inferred = max(max_int_token + 1, len(observed_tokens), 1)
+    return int(inferred)
+
+
+def measure_bpe_tokenizer_fertility(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    corpus_path: str | Path = DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+    expected_corpus_sha256: str = DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+    *,
+    vocab_size: int | None = None,
+) -> TokenizerFertilityReport:
+    """Mede deterministicamente fertilidade pt-BR, código e divisão por dígito sobre corpus congelado."""
+    if not callable(encode_fn):
+        raise ExperimentContractError(
+            "encode_fn deve ser um chamável que recebe str e retorna sequência de tokens.",
+            reason="invalid_encode_fn",
+            invariant="F0-I03",
+        )
+    expected_sha256 = _require_hex(expected_corpus_sha256, 64, "expected_corpus_sha256")
+    path = Path(corpus_path)
+    if not path.is_file():
+        raise ExperimentContractError(
+            f"Corpus congelado de fertilidade BPE não encontrado: {path}",
+            reason="fertility_corpus_not_found",
+            invariant="F0-I03",
+        )
+    raw_bytes = path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise ExperimentContractError(
+            f"SHA-256 do corpus congelado ({actual_sha256}) diverge do esperado "
+            f"({expected_sha256}).",
+            reason="fertility_corpus_sha256_mismatch",
+            invariant="F0-I03",
+        )
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ExperimentContractError(
+            f"Corpus congelado não é UTF-8 válido: {path}",
+            reason="invalid_fertility_corpus",
+            invariant="F0-I03",
+        ) from exc
+
+    pt_br_tokens = 0
+    pt_br_words = 0
+    code_tokens = 0
+    code_words = 0
+    total_digit_runs = 0
+    single_digit_runs = 0
+    seen_ids: set[str] = set()
+    seen_domains: set[str] = set()
+    observed_tokens: set[int | str] = set()
+    max_int_token = -1
+
+    for line_no, raw_line in enumerate(decoded.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado não é JSON válido.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            ) from exc
+        if not isinstance(record, Mapping):
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado deve ser objeto JSON.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            )
+        sample_id = _require_non_empty_str(record.get("sample_id"), f"sample_id[linha {line_no}]")
+        if sample_id in seen_ids:
+            raise ExperimentContractError(
+                f"sample_id duplicado no corpus congelado: {sample_id!r}",
+                reason="duplicate_fertility_sample_id",
+                invariant="F0-I03",
+            )
+        seen_ids.add(sample_id)
+
+        domain = _require_non_empty_str(record.get("domain"), f"domain[{sample_id}]").lower()
+        if domain not in REQUIRED_FERTILITY_CORPUS_DOMAINS:
+            raise ExperimentContractError(
+                f"Domínio não suportado no corpus congelado para {sample_id!r}: {domain!r}",
+                reason="invalid_fertility_corpus_domain",
+                invariant="F0-I03",
+            )
+        text = _require_non_empty_str(record.get("text"), f"text[{sample_id}]")
+        seen_domains.add(domain)
+
+        if domain in {"pt-br", "code"}:
+            words = text.split()
+            tokens = _validate_encoded_tokens(encode_fn(text), sample_id)
+            for tok in tokens:
+                observed_tokens.add(tok)
+                if isinstance(tok, int) and tok > max_int_token:
+                    max_int_token = tok
+            if domain == "pt-br":
+                pt_br_words += len(words)
+                pt_br_tokens += len(tokens)
+            else:
+                code_words += len(words)
+                code_tokens += len(tokens)
+        else:
+            digit_runs = re.findall(r"\d{2,}", text)
+            if not digit_runs:
+                raise ExperimentContractError(
+                    f"Amostra numérica {sample_id!r} não contém sequências multi-dígito.",
+                    reason="invalid_fertility_corpus",
+                    invariant="F0-I03",
+                )
+            for idx, digits_seq in enumerate(digit_runs):
+                tokens = _validate_encoded_tokens(encode_fn(digits_seq), f"{sample_id}[{idx}]")
+                for tok in tokens:
+                    observed_tokens.add(tok)
+                    if isinstance(tok, int) and tok > max_int_token:
+                        max_int_token = tok
+                total_digit_runs += 1
+                if _is_single_digit_split(digits_seq, tokens):
+                    single_digit_runs += 1
+
+    missing_domains = sorted(REQUIRED_FERTILITY_CORPUS_DOMAINS - seen_domains)
+    if missing_domains or pt_br_words == 0 or code_words == 0 or total_digit_runs == 0:
+        raise ExperimentContractError(
+            "Corpus congelado incompleto; domínios obrigatórios ausentes: "
+            f"{', '.join(missing_domains) or 'amostras insuficientes'}.",
+            reason="incomplete_fertility_corpus_domains",
+            invariant="F0-I03",
+        )
+
+    resolved_vocab_size = _resolve_tokenizer_vocab_size(
+        encode_fn, vocab_size, observed_tokens, max_int_token
+    )
+    pt_br_fertility = round(pt_br_tokens / pt_br_words, 6)
+    code_fertility = round(code_tokens / code_words, 6)
+    single_digit_split_rate = round(single_digit_runs / total_digit_runs, 6)
+
+    canonical_payload = {
+        "code_fertility": code_fertility,
+        "corpus_sha256": actual_sha256,
+        "pt_br_fertility": pt_br_fertility,
+        "single_digit_split_rate": single_digit_split_rate,
+        "vocab_size": resolved_vocab_size,
+    }
+    report = TokenizerFertilityReport(
+        corpus_sha256=actual_sha256,
+        pt_br_fertility=pt_br_fertility,
+        code_fertility=code_fertility,
+        single_digit_split_rate=single_digit_split_rate,
+        vocab_size=resolved_vocab_size,
+        report_digest=sha256_canonical(canonical_payload),
+    )
+    report.to_canonical_dict()
+    return report
 
 
 def validate_pretraining_data_contract(
@@ -1215,7 +1655,12 @@ def validate_pretraining_data_contract(
 
 @dataclass(frozen=True)
 class ShardVerificationReport:
-    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1)."""
+    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1).
+
+    Consolida a métrica por item/documento (`eval_contamination_rate_pct` e
+    `suite_contamination_rates_pct`), integridade SHA-256, deduplicação MinHash/LSH
+    e estado de pinagem formal (`pin_id`, `pin_path`, `passed`, `reasons`).
+    """
 
     verified_shards: tuple[str, ...]
     duplicate_pairs_detected: int
@@ -1337,8 +1782,11 @@ def verify_pretraining_shards_on_disk(
         Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
     ) = None,
     chunk_size_bytes: int = 65_536,
+    pin_path: str | os.PathLike[str] | None = None,
+    manifest: ExperimentManifest | None = None,
+    fail_closed: bool = True,
 ) -> ShardVerificationReport:
-    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH e contaminação F2/F6)."""
+    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH, contaminação F2/F6 e pinagem)."""
     from arkhe_runtime.pretraining_shard_verifier import verify_pretraining_shards_on_disk_impl
 
     return verify_pretraining_shards_on_disk_impl(
@@ -1346,6 +1794,9 @@ def verify_pretraining_shards_on_disk(
         shard_paths,
         benchmark_suite_paths=benchmark_suite_paths,
         chunk_size_bytes=chunk_size_bytes,
+        pin_path=pin_path,
+        manifest=manifest,
+        fail_closed=fail_closed,
     )
 
 
@@ -1589,6 +2040,243 @@ class LatencyBudgetSpec:
 
 
 @dataclass(frozen=True)
+class HumanoidEnvelopePrereg:
+    """Perfil imutável de pré-registro do envelope operacional em tempo real humanóide (F1).
+
+    Trava os dois orçamentos independentes da especificação canônica humanóide
+    (`docs/humanoid/architecture-spec-v1.md` §4 e §7):
+    - Loop proprioceptivo 1 kHz: `control_loop_max_ms <= 1.0` ms (`PC-3`);
+    - Pipeline de percepção assíncrono: `14.0 <= perception_min_ms <= perception_max_ms <= 25.0` ms;
+    - Caminho crítico de autorização no broker: `aae_p99_max_us <= 100.0` us (`AAE-6`).
+    """
+
+    control_loop_max_ms: float = HUMANOID_CONTROL_LOOP_MAX_MS
+    perception_min_ms: float = HUMANOID_PERCEPTION_MIN_MS
+    perception_max_ms: float = HUMANOID_PERCEPTION_MAX_MS
+    aae_p99_max_us: float = HUMANOID_AAE_P99_MAX_US
+    schema_version: str = HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION
+
+    @property
+    def control_loop_max_us(self) -> float:
+        """Retorna o teto do loop de controle 1 kHz em microssegundos."""
+        return round(float(self.control_loop_max_ms) * 1000.0, 6)
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed os limites normativos do envelope humanóide."""
+        if self.schema_version != HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                f"schema_version não suportada no HumanoidEnvelopePrereg: {self.schema_version!r}",
+                reason="unsupported_humanoid_envelope_schema_version",
+                invariant="F0-I03",
+            )
+        control_loop_ms = _require_finite_number(
+            self.control_loop_max_ms,
+            "humanoid_envelope_prereg.control_loop_max_ms",
+            strictly_positive=True,
+        )
+        perception_min_ms = _require_finite_number(
+            self.perception_min_ms,
+            "humanoid_envelope_prereg.perception_min_ms",
+            strictly_positive=True,
+        )
+        perception_max_ms = _require_finite_number(
+            self.perception_max_ms,
+            "humanoid_envelope_prereg.perception_max_ms",
+            strictly_positive=True,
+        )
+        aae_p99_us = _require_finite_number(
+            self.aae_p99_max_us,
+            "humanoid_envelope_prereg.aae_p99_max_us",
+            strictly_positive=True,
+        )
+        if control_loop_ms > HUMANOID_CONTROL_LOOP_MAX_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: control_loop_max_ms "
+                f"({control_loop_ms:.6f} ms) excede o teto de 1 kHz "
+                f"({HUMANOID_CONTROL_LOOP_MAX_MS:.6f} ms).",
+                reason="humanoid_control_loop_budget_relaxed",
+            )
+        if perception_min_ms < HUMANOID_PERCEPTION_MIN_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: perception_min_ms "
+                f"({perception_min_ms:.6f} ms) abaixo do piso assíncrono "
+                f"({HUMANOID_PERCEPTION_MIN_MS:.6f} ms).",
+                reason="humanoid_perception_min_budget_relaxed",
+            )
+        if perception_max_ms > HUMANOID_PERCEPTION_MAX_MS:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: perception_max_ms "
+                f"({perception_max_ms:.6f} ms) excede o teto assíncrono "
+                f"({HUMANOID_PERCEPTION_MAX_MS:.6f} ms).",
+                reason="humanoid_perception_max_budget_relaxed",
+            )
+        if perception_max_ms < perception_min_ms:
+            raise ExperimentContractError(
+                f"Janela de percepção inválida no HumanoidEnvelopePrereg: "
+                f"perception_max_ms ({perception_max_ms:.6f}) deve ser >= "
+                f"perception_min_ms ({perception_min_ms:.6f}).",
+                reason="invalid_humanoid_perception_window",
+                invariant="F0-I03",
+            )
+        if aae_p99_us > HUMANOID_AAE_P99_MAX_US:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento normativo rejeitado em fail-closed: aae_p99_max_us "
+                f"({aae_p99_us:.6f} us) excede o teto normativo AAE-6 "
+                f"({HUMANOID_AAE_P99_MAX_US:.6f} us).",
+                reason="humanoid_aae_p99_budget_relaxed",
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística vinculável ao hash do manifesto."""
+        self.validate()
+        return {
+            "aae_p99_max_us": round(float(self.aae_p99_max_us), 6),
+            "control_loop_max_ms": round(float(self.control_loop_max_ms), 6),
+            "perception_max_ms": round(float(self.perception_max_ms), 6),
+            "perception_min_ms": round(float(self.perception_min_ms), 6),
+            "schema_version": self.schema_version,
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico do perfil HumanoidEnvelopePrereg."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+DEFAULT_HUMANOID_ENVELOPE_PREREG = HumanoidEnvelopePrereg()
+
+
+def verify_humanoid_envelope_prereg(
+    manifest: ExperimentManifest,
+    *,
+    candidate_envelope: HumanoidEnvelopePrereg | None = None,
+    expected_manifest_digest: str | None = None,
+    observed_control_loop_ms: float | None = None,
+    observed_perception_ms: float | None = None,
+    observed_aae_p99_us: float | None = None,
+) -> HumanoidEnvelopePrereg:
+    """Verifica fail-closed o perfil `HumanoidEnvelopePrereg` vinculado ao manifesto F1.
+
+    Rejeita com `PosthocMetricRedefinitionError` qualquer tentativa de relaxamento
+    post hoc dos limites pré-registrados, divergência do hash canônico do manifesto
+    ou violação dos critérios explícitos de refutação em tempo real.
+    """
+    if not isinstance(manifest, ExperimentManifest):
+        raise PosthocMetricRedefinitionError(
+            "ExperimentManifest válido é obrigatório para verificar HumanoidEnvelopePrereg.",
+            reason="missing_humanoid_envelope_manifest",
+        )
+    if manifest.humanoid_envelope_prereg is None:
+        raise PosthocMetricRedefinitionError(
+            "Manifesto F1 não trava um perfil HumanoidEnvelopePrereg pré-registrado.",
+            reason="missing_humanoid_envelope_prereg",
+        )
+    if not isinstance(manifest.humanoid_envelope_prereg, HumanoidEnvelopePrereg):
+        raise PosthocMetricRedefinitionError(
+            "humanoid_envelope_prereg deve ser uma instância válida de HumanoidEnvelopePrereg, "
+            f"recebido {type(manifest.humanoid_envelope_prereg).__name__}.",
+            reason="invalid_humanoid_envelope_prereg",
+        )
+
+    manifest.validate()
+    locked = manifest.humanoid_envelope_prereg
+
+    if expected_manifest_digest is not None:
+        expected_hex = _require_hex(expected_manifest_digest, 64, "expected_manifest_digest")
+        actual_digest = manifest.artifact_digest()
+        if actual_digest != expected_hex:
+            raise PosthocMetricRedefinitionError(
+                "Hash canônico do manifesto diverge do pré-registro congelado "
+                "(adulteração ou relaxamento post hoc detectado).",
+                reason="humanoid_manifest_digest_mismatch",
+            )
+
+    if candidate_envelope is not None:
+        if not isinstance(candidate_envelope, HumanoidEnvelopePrereg):
+            raise PosthocMetricRedefinitionError(
+                "candidate_envelope deve ser uma instância válida de HumanoidEnvelopePrereg, "
+                f"recebido {type(candidate_envelope).__name__}.",
+                reason="invalid_humanoid_envelope_prereg",
+            )
+        candidate_envelope.validate()
+        if candidate_envelope.control_loop_max_ms > locked.control_loop_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: control_loop_max_ms "
+                f"({candidate_envelope.control_loop_max_ms:.6f} ms) > pré-registrado "
+                f"({locked.control_loop_max_ms:.6f} ms).",
+                reason="posthoc_humanoid_control_loop_relaxed",
+            )
+        if candidate_envelope.perception_min_ms < locked.perception_min_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: perception_min_ms "
+                f"({candidate_envelope.perception_min_ms:.6f} ms) < pré-registrado "
+                f"({locked.perception_min_ms:.6f} ms).",
+                reason="posthoc_humanoid_perception_window_relaxed",
+            )
+        if candidate_envelope.perception_max_ms > locked.perception_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: perception_max_ms "
+                f"({candidate_envelope.perception_max_ms:.6f} ms) > pré-registrado "
+                f"({locked.perception_max_ms:.6f} ms).",
+                reason="posthoc_humanoid_perception_window_relaxed",
+            )
+        if candidate_envelope.aae_p99_max_us > locked.aae_p99_max_us:
+            raise PosthocMetricRedefinitionError(
+                f"Relaxamento post hoc rejeitado em fail-closed: aae_p99_max_us "
+                f"({candidate_envelope.aae_p99_max_us:.6f} us) > pré-registrado "
+                f"({locked.aae_p99_max_us:.6f} us).",
+                reason="posthoc_humanoid_aae_p99_relaxed",
+            )
+        if candidate_envelope.canonical_digest() != locked.canonical_digest():
+            raise PosthocMetricRedefinitionError(
+                "Redefinição post hoc de HumanoidEnvelopePrereg rejeitada em fail-closed "
+                "(digest canônico diverge do manifesto pré-registrado).",
+                reason="posthoc_humanoid_envelope_redefinition_rejected",
+            )
+
+    if observed_control_loop_ms is not None:
+        obs_ctrl = _require_finite_number(
+            observed_control_loop_ms,
+            "observed_control_loop_ms",
+            min_value=0.0,
+        )
+        if obs_ctrl > locked.control_loop_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: loop de controle 1 kHz observou "
+                f"{obs_ctrl:.6f} ms > teto pré-registrado {locked.control_loop_max_ms:.6f} ms.",
+                reason="humanoid_control_loop_refutation_triggered",
+            )
+
+    if observed_perception_ms is not None:
+        obs_perc = _require_finite_number(
+            observed_perception_ms,
+            "observed_perception_ms",
+            min_value=0.0,
+        )
+        if obs_perc < locked.perception_min_ms or obs_perc > locked.perception_max_ms:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: percepção assíncrona observou "
+                f"{obs_perc:.6f} ms fora da janela pré-registrada "
+                f"[{locked.perception_min_ms:.6f}, {locked.perception_max_ms:.6f}] ms.",
+                reason="humanoid_perception_window_refutation_triggered",
+            )
+
+    if observed_aae_p99_us is not None:
+        obs_aae = _require_finite_number(
+            observed_aae_p99_us,
+            "observed_aae_p99_us",
+            min_value=0.0,
+        )
+        if obs_aae > locked.aae_p99_max_us:
+            raise PosthocMetricRedefinitionError(
+                f"Critério explícito de refutação violado: caminho crítico AAE-6 observou "
+                f"p99 {obs_aae:.6f} us > teto pré-registrado {locked.aae_p99_max_us:.6f} us.",
+                reason="humanoid_aae_p99_refutation_triggered",
+            )
+
+    return locked
+
+
+@dataclass(frozen=True)
 class ExperimentManifest:
     """Manifesto imutável de experimento e artefato da Fase F1."""
 
@@ -1609,8 +2297,9 @@ class ExperimentManifest:
     pin_id: str | None = None
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
+    humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
-    def validate(self) -> None:
+    def validate(self, *, require_measured_mup_evidence: bool = True) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
                 f"schema_version não suportada: {self.schema_version!r}",
@@ -1621,6 +2310,13 @@ class ExperimentManifest:
             raise ExperimentContractError(
                 f"is_pretraining deve ser booleano explícito: {self.is_pretraining!r}",
                 reason="invalid_is_pretraining",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_measured_mup_evidence, bool):
+            raise ExperimentContractError(
+                "require_measured_mup_evidence deve ser booleano explícito: "
+                f"{require_measured_mup_evidence!r}",
+                reason="invalid_require_measured_mup_evidence",
                 invariant="F0-I03",
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
@@ -1670,7 +2366,12 @@ class ExperimentManifest:
                 validate_arch_optimizer_contract,
             )
 
-            validate_arch_optimizer_contract(self.pretraining_arch_contract)
+            validate_arch_optimizer_contract(
+                self.pretraining_arch_contract,
+                require_measured_mup_evidence=(
+                    self.is_pretraining and require_measured_mup_evidence
+                ),
+            )
         if self.cognitive_prereg_contract is not None:
             verify_cognitive_prereg_contract(
                 self.cognitive_prereg_contract,
@@ -1685,6 +2386,16 @@ class ExperimentManifest:
                     invariant="F0-I03",
                 )
             self.latency_budget_ms.validate()
+        if self.humanoid_envelope_prereg is not None:
+            if not isinstance(self.humanoid_envelope_prereg, HumanoidEnvelopePrereg):
+                raise ExperimentContractError(
+                    "humanoid_envelope_prereg deve ser uma instância válida de "
+                    "HumanoidEnvelopePrereg, "
+                    f"recebido {type(self.humanoid_envelope_prereg).__name__}.",
+                    reason="invalid_humanoid_envelope_prereg",
+                    invariant="F0-I03",
+                )
+            self.humanoid_envelope_prereg.validate()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -1748,6 +2459,13 @@ class ExperimentManifest:
             )
         if self.latency_budget_ms is not None:
             canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
+        if self.humanoid_envelope_prereg is not None:
+            canonical["humanoid_envelope_prereg"] = (
+                self.humanoid_envelope_prereg.to_canonical_dict()
+            )
+            canonical["humanoid_envelope_prereg_digest"] = (
+                self.humanoid_envelope_prereg.canonical_digest()
+            )
         return canonical
 
     def artifact_digest(self) -> str:
@@ -2852,12 +3570,20 @@ __all__ = [
     "COGNITIVE_PREREG_SCHEMA_VERSION",
     "DEFAULT_F2_PREREG_METRICS",
     "DEFAULT_F2_PREREG_THRESHOLDS",
+    "DEFAULT_HUMANOID_ENVELOPE_PREREG",
     "DEFAULT_MAX_PT_BR_FERTILITY",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "HUMANOID_AAE_P99_MAX_US",
+    "HUMANOID_CONTROL_LOOP_MAX_MS",
+    "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
+    "HUMANOID_PERCEPTION_MAX_MS",
+    "HUMANOID_PERCEPTION_MIN_MS",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
@@ -2886,6 +3612,7 @@ __all__ = [
     "ExperimentManifest",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "HumanoidEnvelopePrereg",
     "InvalidStateTransitionError",
     "LatencyBudgetSpec",
     "MeasurementRecord",
@@ -2902,11 +3629,13 @@ __all__ = [
     "ShardVerificationReport",
     "TaskRecord",
     "TaskState",
+    "TokenizerFertilityReport",
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
+    "measure_bpe_tokenizer_fertility",
     "measurement_from_eval_receipt",
     "sign_cognitive_prereg_contract",
     "sign_measurement",
@@ -2915,6 +3644,7 @@ __all__ = [
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",
+    "verify_humanoid_envelope_prereg",
     "verify_measurement",
     "verify_pretraining_shards_on_disk",
 ]
