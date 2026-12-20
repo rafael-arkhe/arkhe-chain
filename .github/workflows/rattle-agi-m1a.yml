@@ -1,0 +1,41 @@
+name: Homologação Rattle-AGI M1-A
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "rattle-agi-m1a/**"
+      - ".github/workflows/rattle-agi-m1a.yml"
+  pull_request:
+    paths:
+      - "rattle-agi-m1a/**"
+      - ".github/workflows/rattle-agi-m1a.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rattle-agi-m1a-gate:
+    name: Validar workspace isolado e contratos Rattle-AGI M1-A
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificar formatação Rust de rattle-agi-m1a
+        run: cargo fmt --manifest-path rattle-agi-m1a/Cargo.toml --all -- --check
+
+      - name: Verificar Clippy em rattle-agi-m1a
+        run: cargo clippy --manifest-path rattle-agi-m1a/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Executar testes de conformidade de rattle-agi-m1a
+        run: cargo test --manifest-path rattle-agi-m1a/Cargo.toml --workspace

@@ -18,14 +18,13 @@ Preserva integralmente os invariantes `F0-I02`, `F0-I03`, `F0-I06`, `F0-I07`,
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ExperimentContractError,
@@ -74,10 +73,6 @@ class IsoFlopScalingError(ExperimentContractError):
         invariant: str = "F0-I08",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
-
-
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -964,7 +959,7 @@ def fit_isoflop_scaling_and_emit_forecast(
         valid_until=valid_until_ts,
         frozen=True,
     )
-    digest = _sha256_canonical(provisional.to_canonical_dict())
+    digest = sha256_canonical(provisional.to_canonical_dict())
 
     return IsoFlopScalingForecast(
         schema_version=provisional.schema_version,
@@ -1053,7 +1048,7 @@ def verify_isoflop_scaling_forecast(
             invariant="F0-I06",
         )
 
-    expected_digest = _sha256_canonical(forecast.to_canonical_dict())
+    expected_digest = sha256_canonical(forecast.to_canonical_dict())
     if forecast.frozen_digest != expected_digest:
         raise IsoFlopScalingError(
             "Digest SHA-256 congelado do forecast IsoFLOP F4 foi adulterado ou diverge do conteúdo.",

@@ -10,6 +10,7 @@ Valida:
 6. Centralização e paridade SHA-256 do registro e do validador em `rafael-arkhe/arkhe-chain`.
 7. Propriedade, pinos `solc`/`evm_version`, fronteiras `.sol` e pinos Foundry em workflows CI.
 8. Fronteira do copiloto Python AGI-N1 (rejeição fail-closed de módulos `agi_n1_copilot` fora de `rafael-arkhe/quadratic-agi`).
+9. Registro obrigatório fail-closed de servidores MCP (`[canonical_mcp_servers]`) e verificadores (`[canonical_verifiers]`).
 """
 
 from __future__ import annotations
@@ -76,6 +77,8 @@ QUADRATIC_AGI_REPO = "rafael-arkhe/quadratic-agi"
 CANONICAL_ENUM_DECL_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+(ArkheInvariant|VerificationOutcome)\b"
 )
+MCP_SERVER_CRATE_RE = re.compile(r"(?:^|[-_])mcp(?:$|[-_])", re.IGNORECASE)
+VERIFIER_CRATE_RE = re.compile(r"(?:^|[-_])(?:verify|verifier)(?:$|[-_])", re.IGNORECASE)
 # Wire-format lowercase serde DTO in p2p/services/governance-sidecar inside arkhe-chain
 # (not an external crate; preserved for Python agi_core IPC compatibility).
 LEGACY_WIRE_VERIFICATION_OUTCOME_PATHS = {
@@ -460,6 +463,29 @@ def load_registry(registry_path: Path) -> dict:
                 raise ValueError(
                     "Campo [repositories.quadratic-agi].agi_n1_copilot_forbidden_modules deve ser "
                     "lista não vazia de nomes de módulos"
+                )
+
+    for section_key, label in (
+        ("canonical_mcp_servers", "Servidor MCP canônico"),
+        ("canonical_verifiers", "Verificador canônico"),
+    ):
+        section = data.get(section_key, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"Seção [{section_key}] inválida em architecture-registry.toml")
+        for crate_name, entry in section.items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"Entrada inválida em [{section_key}.{crate_name}]")
+            for field in ("owner_repo", "canonical_path"):
+                val = entry.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(
+                        f"{label} {crate_name!r} sem campo obrigatório {field!r} em [{section_key}]"
+                    )
+            norm_path = entry["canonical_path"].strip()
+            if ":" in norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
+                raise ValueError(
+                    f"{label} {crate_name!r} com canonical_path inválido em [{section_key}]: "
+                    f"{norm_path!r}"
                 )
 
     return data
@@ -1722,6 +1748,9 @@ def validate_repository(
                 f"Crate duplicado intra-repositório {crate_name!r} em {repo_name}: {joined}"
             )
 
+    # 4b. Validar servidores MCP canônicos e verificadores canônicos (fail-closed).
+    errors.extend(validate_canonical_mcp_and_verifiers(repo_name, manifests, registry))
+
     # 5. Validar fronteiras de espelhos solana/ e os/.
     solana_repo = registry.get("repositories", {}).get("arkhe-solana", {}).get("repo")
     if solana_repo and repo_name != solana_repo and (repo_root / "solana").exists():
@@ -1828,6 +1857,83 @@ def validate_repository(
 
     # 15. Validar existência de caminhos canônicos registrados e alcançabilidade de min_rev na branch main.
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))
+
+    return errors
+
+
+def validate_canonical_mcp_and_verifiers(
+    repo_name: str,
+    manifests: list[tuple[str, str]],
+    registry: dict,
+) -> list[str]:
+    """Bloqueia em modo fail-closed servidores MCP não registrados e verificadores duplicados/não registrados."""
+    errors: list[str] = []
+    canonical_mcp = registry.get("canonical_mcp_servers", {})
+    if not isinstance(canonical_mcp, dict):
+        canonical_mcp = {}
+    canonical_verifiers = registry.get("canonical_verifiers", {})
+    if not isinstance(canonical_verifiers, dict):
+        canonical_verifiers = {}
+    deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
+
+    canonical_mcp_names = ", ".join(sorted(canonical_mcp)) or "<nenhum>"
+    canonical_verifier_names = ", ".join(sorted(canonical_verifiers)) or "<nenhum>"
+
+    for crate_name, rel_dir in sorted(manifests, key=lambda item: (item[1], item[0])):
+        norm_dir = rel_dir.strip().rstrip("/")
+        if MCP_SERVER_CRATE_RE.search(crate_name):
+            spec = canonical_mcp.get(crate_name)
+            if not isinstance(spec, dict):
+                errors.append(
+                    f"Servidor MCP não registrado {crate_name!r} em {repo_name} ({norm_dir}/Cargo.toml); "
+                    f"registre explicitamente em [canonical_mcp_servers] em architecture-registry.toml "
+                    f"ou consolide nos servidores MCP canônicos: {canonical_mcp_names}"
+                )
+            else:
+                owner_repo = spec["owner_repo"].strip()
+                canonical_path = spec["canonical_path"].strip().rstrip("/")
+                allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+                if (repo_name, norm_dir) == (owner_repo, canonical_path):
+                    pass
+                elif (repo_name, norm_dir) in allowed_legacy:
+                    pass
+                elif repo_name != owner_repo:
+                    errors.append(
+                        f"Servidor MCP canônico {crate_name!r} duplicado ou proibido em {repo_name} "
+                        f"({norm_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                    )
+                else:
+                    errors.append(
+                        f"Servidor MCP canônico {crate_name!r} fora do caminho canônico em {repo_name}: "
+                        f"encontrado em {norm_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+                    )
+
+        if VERIFIER_CRATE_RE.search(crate_name):
+            spec = canonical_verifiers.get(crate_name)
+            if not isinstance(spec, dict):
+                errors.append(
+                    f"Verificador não registrado ou duplicado {crate_name!r} em {repo_name} "
+                    f"({norm_dir}/Cargo.toml); consolide nos crates canônicos em [canonical_verifiers] "
+                    f"({canonical_verifier_names}) ou registre explicitamente em architecture-registry.toml"
+                )
+            else:
+                owner_repo = spec["owner_repo"].strip()
+                canonical_path = spec["canonical_path"].strip().rstrip("/")
+                allowed_legacy = _deprecated_legacy_set(deprecated, crate_name)
+                if (repo_name, norm_dir) == (owner_repo, canonical_path):
+                    pass
+                elif (repo_name, norm_dir) in allowed_legacy:
+                    pass
+                elif repo_name != owner_repo:
+                    errors.append(
+                        f"Verificador canônico {crate_name!r} duplicado ou proibido em {repo_name} "
+                        f"({norm_dir}/Cargo.toml); proprietário canônico: {owner_repo}:{canonical_path}"
+                    )
+                else:
+                    errors.append(
+                        f"Verificador canônico {crate_name!r} fora do caminho canônico em {repo_name}: "
+                        f"encontrado em {norm_dir}/Cargo.toml, esperado em {canonical_path}/Cargo.toml"
+                    )
 
     return errors
 
