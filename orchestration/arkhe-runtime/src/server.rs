@@ -2969,17 +2969,20 @@ impl PostCrashReconciliationSource for CompositePostCrashReconciliationSource {
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
     let health_store = state.store.clone();
-    let health_registry =
-        Arc::new(
-            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+    let slo_guard = Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env()));
+    let health_registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-runtime")
+            .with_check(arkhe_health::AsyncHealthCheck::new(
+                "evidence_store",
+                move || {
                     let store = Arc::clone(&health_store);
                     async move {
                         arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
                     }
-                }),
-            ),
-        );
+                },
+            ))
+            .with_check(slo_envelope_health_check(Arc::clone(&slo_guard))),
+    );
     let mut reconciliation_sources: Vec<Arc<dyn PostCrashReconciliationSource>> = Vec::new();
     if let Some(pipeline) = state.dispatch.as_ref() {
         reconciliation_sources
@@ -3002,7 +3005,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         health_registry,
         reconciliation_barrier,
     ));
-    build_router_with_readiness(state, readiness_gate)
+    build_router_with_readiness_and_slo_guard(state, readiness_gate, slo_guard)
 }
 
 /// Constrói o router completo do `arkhe-runtime` com um [`RuntimeReadinessGate`]
@@ -3014,7 +3017,7 @@ pub fn build_router_with_readiness(
     build_router_with_readiness_and_slo_guard(
         state,
         readiness_gate,
-        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::default())),
+        Arc::new(SloEnvelopeGuard::new(SloEnvelopeConfig::from_env())),
     )
 }
 
