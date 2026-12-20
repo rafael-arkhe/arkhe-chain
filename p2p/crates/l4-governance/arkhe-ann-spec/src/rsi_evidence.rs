@@ -614,6 +614,12 @@ fn check_bounds_within_policy(
             reason: "policy_ceiling_max_entropy_exceeded".to_string(),
         });
     }
+    committed
+        .numerical_envelope
+        .validate_against_policy(&policy_ceiling.numerical_envelope)
+        .map_err(|_| RsiEvidenceError::PolicyCeilingExceeded {
+            reason: "policy_ceiling_numerical_envelope_exceeded".to_string(),
+        })?;
     Ok(())
 }
 

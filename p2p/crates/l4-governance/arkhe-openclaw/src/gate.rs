@@ -1551,7 +1551,9 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         scope: ProposalScope,
     ) -> ProposalVerdict {
         match bft_state {
-            BftRoundState::InProgress | BftRoundState::Timeout => ProposalVerdict::Pending,
+            BftRoundState::InProgress | BftRoundState::Timeout | BftRoundState::Hold { .. } => {
+                ProposalVerdict::Pending
+            }
             BftRoundState::FinalizedReject => ProposalVerdict::Rejected,
             BftRoundState::FinalizedCommit => {
                 if scope.requires_human_quorum() {
