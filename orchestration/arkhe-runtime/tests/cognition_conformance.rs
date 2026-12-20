@@ -1481,6 +1481,133 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
         "hooks lesion_* no-op devem falhar o gate de ablação do AcalMonitorService"
     );
 }
+
+/// Constrói um payload `acal-ipc/v2` lesionado estruturalmente válido segundo o contrato
+/// fail-closed de anti-mimetismo (`AcalTelemetryIpc::validate_structure`):
+/// - Quando `!broadcast_active || !metacognition_active`, exige
+///   `broadcast_event.calibrated_confidence_bps == None`.
+/// - Quando `!schema_active || !process_model_active`, exige
+///   `self_report.process_confidence_bps == None` e
+///   `modeling_scope == "StaticParametersOnly"`.
+#[cfg(feature = "cognition-full")]
+#[allow(dead_code)]
+fn lesioned_acal_telemetry_fixture(
+    mut telemetry: arkhe_cognition_bridge::AcalTelemetryIpc,
+    mode: arkhe_cognition_bridge::AcalLesionMode,
+) -> arkhe_cognition_bridge::AcalTelemetryIpc {
+    use arkhe_cognition_bridge::AcalLesionMode;
+
+    match mode {
+        AcalLesionMode::None => {}
+        AcalLesionMode::Broadcast => {
+            telemetry.broadcast_event.broadcast_active = false;
+            telemetry.broadcast_event.calibrated_confidence_bps = None;
+        }
+        AcalLesionMode::Metacognition => {
+            telemetry.broadcast_event.metacognition_active = false;
+            telemetry.broadcast_event.calibrated_confidence_bps = None;
+        }
+        AcalLesionMode::AttentionSchema => {
+            telemetry.self_report.schema_active = false;
+            telemetry.self_report.process_confidence_bps = None;
+            telemetry.self_report.modeling_scope = "StaticParametersOnly".into();
+            telemetry.modeling_scope = "StaticParametersOnly".into();
+        }
+        AcalLesionMode::ProcessSelfModel => {
+            telemetry.self_report.process_model_active = false;
+            telemetry.self_report.process_confidence_bps = None;
+            telemetry.self_report.modeling_scope = "StaticParametersOnly".into();
+            telemetry.modeling_scope = "StaticParametersOnly".into();
+        }
+    }
+    telemetry
+}
+
+/// Contrato de transporte determinístico dentro do envelope OOD para testes de
+/// conformidade ACAL (`CognitionBridgeTransport`):
+/// - `fallback_bridge()` falha fechado por transporte indisponível e produz proposta
+///   rejeitada com `prediction_error = 1.0` (`noise_level = 1.0`), acima de
+///   `PROVISIONAL_OOD_MAX_SIGNAL_NOISE = 0.35`, forçando `tau_label == "HOLD"`
+///   (`AttentionRegimeShiftDetector`).
+/// - [`NominalInEnvelopeCognitionBridge`] produz proposta nominal dentro do envelope
+///   (`prediction_error <= PROVISIONAL_OOD_MAX_SIGNAL_NOISE`), preservando
+///   `tau_label == "DERIVADO"` antes da promoção multi-seed para `"CONFIRMADO"`.
+#[cfg(feature = "cognition-full")]
+#[allow(dead_code)]
+struct NominalInEnvelopeCognitionBridge {
+    prediction_error: f64,
+    saturation: f64,
+}
+
+#[cfg(feature = "cognition-full")]
+#[allow(dead_code)]
+impl NominalInEnvelopeCognitionBridge {
+    fn nominal() -> Self {
+        Self {
+            prediction_error: 0.08,
+            saturation: 0.25,
+        }
+    }
+}
+
+#[cfg(feature = "cognition-full")]
+impl arkhe_runtime::cognition_bridge::CognitionBridgeTransport
+    for NominalInEnvelopeCognitionBridge
+{
+    fn propose_fail_closed(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &arkhe_cognition_bridge::TelemetryInput,
+        _acal_lesion: Option<arkhe_cognition_bridge::AcalLesionMode>,
+    ) -> Result<
+        (
+            arkhe_cognition_bridge::CognitiveProposal,
+            arkhe_core::worker::WorkerExecutionRecord,
+        ),
+        arkhe_runtime::cognition_bridge::CognitionBridgeTransportError,
+    > {
+        let repr = format!(
+            "NOMINAL|STEADY_STATE|{:.6}|{:.6}|{:.6}|{}",
+            self.prediction_error,
+            self.saturation,
+            telemetry.cpu_usage,
+            intent.digest().to_hex()
+        );
+        let proposal_digest =
+            Digest32::blake3(b"AKG:TEST:NOMINAL_ENVELOPE_PROPOSAL:v1\0", repr.as_bytes());
+        let proposal = arkhe_cognition_bridge::CognitiveProposal {
+            anchor: "NOMINAL_ACTIVE".into(),
+            action: "MAINTAIN_STEADY_STATE".into(),
+            saturation: self.saturation,
+            goal: telemetry
+                .external_goal
+                .clone()
+                .unwrap_or_else(|| "VIABILITY".into()),
+            prediction_error: self.prediction_error,
+            horizon: 2,
+            fallback_used: false,
+            fallback_reason: None,
+            env_keys_seen: Vec::new(),
+            acal_telemetry: None,
+            proposal_digest,
+        };
+        let record = arkhe_core::worker::WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "arkhe-cognition-bridge".into(),
+            module_version: env!("CARGO_PKG_VERSION").into(),
+            input_digest: intent.digest(),
+            output_digest: proposal.proposal_digest,
+            evidence_refs: Vec::new(),
+            confidence_bps: None,
+            uncertainty_note: Some("nominal in-envelope cognitive proposal fixture".into()),
+            execution_id: format!("cognition-bridge-nominal:{}", proposal_digest.to_hex()),
+            formal_invariant_proof: None,
+        };
+        Ok((proposal, record))
+    }
+}
+
 #[cfg(feature = "cognition-full")]
 #[test]
 fn runtime_acal_coupling_fails_on_lesion_noop() {
