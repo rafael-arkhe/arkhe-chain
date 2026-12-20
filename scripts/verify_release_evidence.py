@@ -25,6 +25,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -626,6 +627,188 @@ class TargetSandboxOodEvidence(NamedTuple):
         }
 
 
+REPLICATION_BUNDLE_FIELD = "independent_replication_bundle"
+REPLICATION_COI_NO_CONFLICT = "NO_CONFLICT"
+REPLICATION_ALLOWED_KEYS = frozenset(
+    {
+        "replicator_org",
+        "coi_declaration_status",
+        "no_coi_attestation",
+        "replicated_artifact_sha256",
+        "reproduction_report_sha256",
+        "signature",
+    }
+)
+EVIDENCE_REPLICATION_BUNDLE_MISSING = "EVIDENCE_REPLICATION_BUNDLE_MISSING"
+EVIDENCE_REPLICATION_COI_CONFLICT = "EVIDENCE_REPLICATION_COI_CONFLICT"
+EVIDENCE_REPLICATION_HASH_INVALID = "EVIDENCE_REPLICATION_HASH_INVALID"
+EVIDENCE_REPLICATION_SIGNATURE_INVALID = "EVIDENCE_REPLICATION_SIGNATURE_INVALID"
+EVIDENCE_REPLICATION_ORG_INVALID = "EVIDENCE_REPLICATION_ORG_INVALID"
+
+
+@dataclass(frozen=True)
+class ReleaseReplicationRequirement:
+    """Contrato imutável de replicação independente por terceiros sem conflito de interesse (COI)."""
+
+    replicator_org: str
+    coi_declaration_status: str
+    replicated_artifact_sha256: str
+    reproduction_report_sha256: str
+    signature: dict[str, Any]
+    no_coi_attestation: bool = True
+
+
+def validate_independent_replication_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> ReleaseReplicationRequirement | None:
+    """Validar `independent_replication_bundle` em modo fail-closed conforme `ReleaseReplicationRequirement`."""
+    repl = bundle.get(REPLICATION_BUNDLE_FIELD)
+    if not isinstance(repl, dict) or not repl:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_BUNDLE_MISSING,
+            REPLICATION_BUNDLE_FIELD,
+            "Qualificação empírica de release exige `independent_replication_bundle` não vazio",
+        )
+        return None
+
+    initial_error_count = len(errors)
+    _validate_not_observational_telemetry(repl, errors)
+
+    extra_keys = sorted(set(repl.keys()) - REPLICATION_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_BUNDLE_MISSING,
+            REPLICATION_BUNDLE_FIELD,
+            f"Propriedades inesperadas em independent_replication_bundle: {extra_keys!r}",
+        )
+
+    replicator_org = repl.get("replicator_org")
+    if not isinstance(replicator_org, str) or len(replicator_org.strip()) < 3:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_ORG_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+            "replicator_org deve ser uma organização terceira não vazia (>= 3 caracteres)",
+        )
+        replicator_org_clean = ""
+    else:
+        replicator_org_clean = replicator_org.strip()
+        tok = _contains_forbidden_token(replicator_org_clean)
+        if tok is not None:
+            _add_error(
+                errors,
+                "EVIDENCE_INDEPENDENCE_VIOLATION",
+                f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+                f"Token proibido {tok!r} em replicator_org",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_REPLICATION_COI_CONFLICT,
+                f"{REPLICATION_BUNDLE_FIELD}.replicator_org",
+                f"Auto-replicação ou organização não independente ({tok!r}) viola ausência de COI",
+            )
+
+    coi_status = repl.get("coi_declaration_status")
+    if not isinstance(coi_status, str) or coi_status != REPLICATION_COI_NO_CONFLICT:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_COI_CONFLICT,
+            f"{REPLICATION_BUNDLE_FIELD}.coi_declaration_status",
+            f"coi_declaration_status deve ser {REPLICATION_COI_NO_CONFLICT!r} (recebido {coi_status!r})",
+        )
+
+    no_coi_attestation = repl.get("no_coi_attestation", True)
+    if "no_coi_attestation" in repl and repl.get("no_coi_attestation") is not True:
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_COI_CONFLICT,
+            f"{REPLICATION_BUNDLE_FIELD}.no_coi_attestation",
+            "no_coi_attestation deve ser true para confirmar ausência de conflito de interesse",
+        )
+        no_coi_attestation = False
+
+    artifact_sha = repl.get("replicated_artifact_sha256")
+    if artifact_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{REPLICATION_BUNDLE_FIELD}.replicated_artifact_sha256",
+            "replicated_artifact_sha256 não pode ser SHA-256 zerado",
+        )
+    if (
+        not isinstance(artifact_sha, str)
+        or not HEX64_RE.match(artifact_sha)
+        or artifact_sha == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_HASH_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.replicated_artifact_sha256",
+            "replicated_artifact_sha256 deve ser um SHA-256 hex minúsculo de 64 caracteres não zerado",
+        )
+
+    report_sha = repl.get("reproduction_report_sha256")
+    if report_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{REPLICATION_BUNDLE_FIELD}.reproduction_report_sha256",
+            "reproduction_report_sha256 não pode ser SHA-256 zerado",
+        )
+    if (
+        not isinstance(report_sha, str)
+        or not HEX64_RE.match(report_sha)
+        or report_sha == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_HASH_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.reproduction_report_sha256",
+            "reproduction_report_sha256 deve ser um SHA-256 hex minúsculo de 64 caracteres não zerado",
+        )
+
+    sig_errors: list[dict[str, Any]] = []
+    _verify_signature_envelope(
+        repl,
+        bundle_dir=bundle_dir,
+        require_independent_signer=True,
+        trusted_pubkeys=trusted_pubkeys,
+        errors=sig_errors,
+    )
+    if sig_errors:
+        for err in sig_errors:
+            _add_error(
+                errors,
+                err["code"],
+                f"{REPLICATION_BUNDLE_FIELD}.{err['field']}",
+                err["message"],
+            )
+        _add_error(
+            errors,
+            EVIDENCE_REPLICATION_SIGNATURE_INVALID,
+            f"{REPLICATION_BUNDLE_FIELD}.signature",
+            "Assinatura independente de independent_replication_bundle ausente ou inválida",
+        )
+
+    if len(errors) > initial_error_count:
+        return None
+
+    return ReleaseReplicationRequirement(
+        replicator_org=replicator_org_clean,
+        coi_declaration_status=str(coi_status),
+        replicated_artifact_sha256=str(artifact_sha),
+        reproduction_report_sha256=str(report_sha),
+        signature=dict(repl["signature"]),
+        no_coi_attestation=bool(no_coi_attestation),
+    )
+
+
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
     payload = {k: v for k, v in bundle.items() if k != "signature"}
@@ -1055,6 +1238,8 @@ def _validate_acal_epistemic_attestation(
     errors: list[dict[str, Any]],
     *,
     require_cognitive_flag: bool = False,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> None:
     """Fail-closed ACAL epistemic attestation validator for M1/M4 release bundles.
 
@@ -1105,6 +1290,14 @@ def _validate_acal_epistemic_attestation(
     has_attestation = "acal_epistemic_attestation" in bundle
     attestation = bundle.get("acal_epistemic_attestation")
     requires_attestation = (packages_cognitive is True) or (top_label == "CONFIRMADO")
+
+    if requires_attestation:
+        validate_independent_replication_bundle(
+            bundle,
+            errors,
+            bundle_dir=bundle_dir,
+            trusted_pubkeys=trusted_pubkeys,
+        )
 
     if not has_attestation:
         if top_label == "CONFIRMADO":
@@ -1738,7 +1931,13 @@ def validate_trusted_base_manifest(
     )
 
 
-def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_m1_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
     if not isinstance(bundle.get("release_tag"), str) or not bundle["release_tag"].strip():
@@ -1815,12 +2014,24 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
         if bundle.get(flag) is not True:
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
-    _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
+    _validate_acal_epistemic_attestation(
+        bundle,
+        errors,
+        require_cognitive_flag=True,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
     validate_prereg_manifest_ref(bundle, execution_timestamp_field="executed_at_utc", errors=errors)
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M1, errors=errors)
 
 
-def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_m4_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "M4":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M4'")
     if bundle.get("invoice_status") != "issued":
@@ -1875,7 +2086,12 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
                 f"Forbidden token {tok!r} in M4 field {field}",
             )
 
-    _validate_acal_epistemic_attestation(bundle, errors)
+    _validate_acal_epistemic_attestation(
+        bundle,
+        errors,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
     m4_exec_field = "executed_at_utc" if "executed_at_utc" in bundle else "settled_at_utc"
     validate_prereg_manifest_ref(bundle, execution_timestamp_field=m4_exec_field, errors=errors)
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_M4, errors=errors)
@@ -2537,7 +2753,13 @@ def _validate_acal_tau_label(
     return normalized
 
 
-def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+def _validate_acal_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> None:
     if bundle.get("gate") != "acal_epistemic_qualification":
         _add_error(
             errors,
@@ -2721,6 +2943,12 @@ def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) 
             "executed_at_utc",
             "Invalid UTC ISO-8601 timestamp",
         )
+    validate_independent_replication_bundle(
+        bundle,
+        errors,
+        bundle_dir=bundle_dir,
+        trusted_pubkeys=trusted_pubkeys,
+    )
 
 
 def verify_evidence_bundle(
@@ -2780,9 +3008,9 @@ def verify_evidence_bundle(
     )
 
     if schema == SCHEMA_M1:
-        _validate_m1_bundle(bundle, errors)
+        _validate_m1_bundle(bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys)
     elif schema == SCHEMA_M4:
-        _validate_m4_bundle(bundle, errors)
+        _validate_m4_bundle(bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys)
     elif schema == SCHEMA_SALESFORCE:
         _validate_salesforce_bundle(bundle, errors)
     elif schema == SCHEMA_ONPREM:
@@ -2794,7 +3022,24 @@ def verify_evidence_bundle(
     elif schema == SCHEMA_PODMAN:
         _validate_podman_bundle(bundle, errors)
     elif schema == SCHEMA_ACAL:
-        _validate_acal_bundle(bundle, errors)
+        _validate_acal_bundle(
+            bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys
+        )
+
+    already_validated_replication = schema == SCHEMA_ACAL or (
+        schema in (SCHEMA_M1, SCHEMA_M4)
+        and (
+            bundle.get("packages_cognitive_modules") is True
+            or bundle.get("epistemic_label") == "CONFIRMADO"
+        )
+    )
+    if REPLICATION_BUNDLE_FIELD in bundle and not already_validated_replication:
+        validate_independent_replication_bundle(
+            bundle,
+            errors,
+            bundle_dir=bundle_dir,
+            trusted_pubkeys=trusted_pubkeys,
+        )
 
     if "human_parity_floor" in bundle:
         _validate_human_parity_floor(bundle.get("human_parity_floor"), errors)

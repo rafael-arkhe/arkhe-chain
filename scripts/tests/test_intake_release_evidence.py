@@ -128,6 +128,41 @@ def _make_signed(
 
 
 def _write_bundle_with_cosign(path: Path, bundle: dict) -> Path:
+    repl = bundle.get(ev.REPLICATION_BUNDLE_FIELD)
+    if isinstance(repl, dict):
+        repl_sig = repl.get("signature")
+        if (
+            isinstance(repl_sig, dict)
+            and repl_sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3"
+        ):
+            repl_cosign_name = f"{path.name}.replication.sigstore.json"
+            repl_sig["cosign_bundle_path"] = repl_cosign_name
+            repl_stmt = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {
+                        "name": f"{path.name}.replication",
+                        "digest": {"sha256": repl_sig["payload_sha256"]},
+                    }
+                ],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {},
+            }
+            repl_cosign = {
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                "dsseEnvelope": {
+                    "payloadType": "application/vnd.in-toto+json",
+                    "payload": base64.b64encode(json.dumps(repl_stmt).encode("utf-8")).decode(
+                        "ascii"
+                    ),
+                    "signatures": [],
+                },
+            }
+            (path.parent / repl_cosign_name).write_text(json.dumps(repl_cosign), encoding="utf-8")
+            sig = bundle.get("signature")
+            if isinstance(sig, dict):
+                sig["payload_sha256"] = ev.compute_canonical_payload_sha256(bundle)
     sig = bundle.get("signature")
     if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
         cosign_name = f"{path.name}.sigstore.json"
@@ -598,6 +633,17 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "synthetic": False,
                     "ablation_report_sha256": VALID_SHA256,
                     "executed_at_utc": "2026-12-13T09:25:00Z",
+                    "independent_replication_bundle": _make_signed(
+                        {
+                            "replicator_org": "Independent Replication Lab",
+                            "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
+                            "no_coi_attestation": True,
+                            "replicated_artifact_sha256": VALID_SHA256,
+                            "reproduction_report_sha256": VALID_SHA256,
+                        },
+                        signer="replicator@independent-lab.org",
+                        cosign_bundle_path="acal.json.replication.sigstore.json",
+                    ),
                 },
                 signer="github-actions[bot]@users.noreply.github.com",
             )
