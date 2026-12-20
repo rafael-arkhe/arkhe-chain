@@ -2636,6 +2636,23 @@ class ExperimentManifest:
                 invariant="F0-I03",
             )
         if self.pretraining_data_contract is not None:
+            if (
+                self.is_pretraining
+                and require_measured_tokenizer_fertility
+                and isinstance(self.pretraining_data_contract, PretrainingDataTokenizerContract)
+                and isinstance(self.pretraining_data_contract.tokenizer, FrozenBpeTokenizerSpec)
+                and (
+                    self.pretraining_data_contract.tokenizer.measured_from_report is not True
+                    or self.pretraining_data_contract.tokenizer.fertility_report_digest is None
+                )
+            ):
+                raise ExperimentContractError(
+                    "Manifesto de pré-treino exige FrozenBpeTokenizerSpec construído via "
+                    "from_measured_report() com fertility_report_digest íntegro "
+                    "(fertilidade pt-BR autodeclarada é rejeitada fail-closed).",
+                    reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
+                    invariant="F0-I03",
+                )
             validate_pretraining_data_contract(self.pretraining_data_contract)
         if self.pretraining_arch_contract is not None:
             from arkhe_runtime.pretraining_arch_contract import (
