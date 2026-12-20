@@ -98,6 +98,22 @@ def _make_m1_payload(**overrides: Any) -> dict[str, Any]:
         "no_private_secrets_confirmed": True,
         "packages_cognitive_modules": False,
         "prereg_manifest_ref": _make_prereg_ref(signed_at_utc="2026-12-12T09:00:00Z"),
+        "trusted_base_manifest": {
+            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": ev.GATE_ID_M1,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_SHA256,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "rustc 1.100.1",
+            "trusted_keys": [
+                {
+                    "key_id": "acme-audit-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
     }
     payload.update(overrides)
     return payload
@@ -121,6 +137,22 @@ def _make_m4_payload(**overrides: Any) -> dict[str, Any]:
         "reconcile_ok": True,
         "witness": "CFO Acme Corp",
         "prereg_manifest_ref": _make_prereg_ref(signed_at_utc="2026-12-12T10:00:00Z"),
+        "trusted_base_manifest": {
+            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": ev.GATE_ID_M4,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_SHA256,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "rustc 1.100.1",
+            "trusted_keys": [
+                {
+                    "key_id": "acme-billing-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
     }
     payload.update(overrides)
     return payload
