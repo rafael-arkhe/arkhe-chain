@@ -760,3 +760,596 @@ async fn confirmed_effect_not_reauthorized_by_fresh_challenge(pool: PgPool) {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn append_receipt_incremental_mmr_avoids_full_scan_and_releases_lock_before_gateway(
+    pool: PgPool,
+) {
+    use arkhe_core::Digest32;
+    use arkhe_ritual::anchor::{self, GatewayCosignOutcome, RitualAnchorGateway};
+    use arkhe_verify_core::mmr::Mmr;
+    use arkhe_verify_core::release_keyset::message_with_domain;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{
+        CheckpointTrust, TimestampAuthorityTrust, TimestampProof, WitnessCosignature,
+        WitnessQuorumTrust,
+    };
+    use arkhe_wormgraph::regenerate::rebuild;
+    use ed25519_dalek::Signer;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct GateControlledGateway {
+        witnesses: Vec<SigningKey>,
+        leaf_seed: [u8; 32],
+        leaf_der: Vec<u8>,
+        gen_time: u64,
+        entered: Option<Arc<Notify>>,
+        release: Option<Arc<Notify>>,
+        parked_once: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl RitualAnchorGateway for GateControlledGateway {
+        async fn timestamp_and_cosign(
+            &self,
+            checkpoint_digest: [u8; 32],
+            timestamp_imprint: [u8; 32],
+            witness_domain: &[u8],
+        ) -> arkhe_ritual::Result<GatewayCosignOutcome> {
+            if let (Some(entered), Some(release)) = (&self.entered, &self.release) {
+                if !self.parked_once.swap(true, Ordering::SeqCst) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            let cms_der = build_rfc3161_cms_token_from_seed(
+                &timestamp_imprint,
+                1,
+                self.gen_time,
+                &self.leaf_seed,
+                std::slice::from_ref(&self.leaf_der),
+            )
+            .map_err(|_| arkhe_ritual::Error::Rejected("cms"))?;
+            let msg = message_with_domain(witness_domain, &checkpoint_digest);
+            let witness_signatures = self
+                .witnesses
+                .iter()
+                .map(|w| WitnessCosignature {
+                    public_key: w.verifying_key().to_bytes(),
+                    signature_hex: hex::encode(w.sign(&msg).to_bytes()),
+                })
+                .collect();
+            Ok(GatewayCosignOutcome {
+                timestamp_proof: TimestampProof::Rfc3161CmsToken {
+                    tsa_id: "tsa-incremental-test".into(),
+                    token_der_hex: hex::encode(cms_der),
+                    gen_time: self.gen_time,
+                    message_imprint_hex: hex::encode(timestamp_imprint),
+                },
+                gen_time: self.gen_time,
+                witness_signatures,
+            })
+        }
+    }
+
+    async fn confirm_effect(f: &Fixture, tenant: Uuid, idx: u64) -> Hash {
+        let payload = format!("payload-{tenant}-{idx}").into_bytes();
+        let req = Request {
+            tenant,
+            operation: [5; 32],
+            intent: [6; 32],
+            parameters: [7; 32],
+            input: [8; 32],
+            policy: f.request.policy,
+            effect_index: idx as u32,
+            destination: f.request.destination.clone(),
+            payload_digest: hash(b"AKG:RITUAL:PAYLOAD:v1\0", &payload),
+        };
+        let challenge = f.store.issue_challenge(tenant, &req, 300).await.unwrap();
+        let bundle = make_bundle(&f.vendor, &f.app, &req, &challenge);
+        let now = f.store.now().await.unwrap();
+        let verified = f
+            .verifier
+            .verify(&bundle, &challenge, &req, &payload, now)
+            .unwrap();
+        let auth = f
+            .issuer
+            .issue(&Rule(true), &verified, &challenge, now, 300)
+            .await
+            .unwrap();
+        f.store
+            .accept(
+                tenant,
+                &req,
+                &payload,
+                &challenge,
+                &bundle,
+                &f.verifier,
+                &auth,
+            )
+            .await
+            .unwrap();
+        let acquired = f.store.acquire("worker", 30).await.unwrap().unwrap();
+        let dest = f.destination();
+        let evidence = dest.deliver(&req, &payload).await.unwrap();
+        f.store
+            .confirm(&acquired, &evidence, &dest.public_key())
+            .await
+            .unwrap();
+        acquired.effect
+    }
+
+    let f = Fixture::new(pool).await;
+    let tenant_a = f.request.tenant;
+    let tenant_b = Uuid::new_v4();
+
+    let cp_key = SigningKey::from_bytes(&[20; 32]);
+    let log_id = [21; 32];
+    let w1 = SigningKey::from_bytes(&[31; 32]);
+    let w2 = SigningKey::from_bytes(&[32; 32]);
+    let w3 = SigningKey::from_bytes(&[33; 32]);
+    let root_seed = [0x41u8; 32];
+    let leaf_seed = [0x42u8; 32];
+    let (root_der, leaf_der) =
+        build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, 1_000, 3_000).unwrap();
+
+    let fast_gw = GateControlledGateway {
+        witnesses: vec![w1.clone(), w2.clone()],
+        leaf_seed,
+        leaf_der: leaf_der.clone(),
+        gen_time: 1_850,
+        entered: None,
+        release: None,
+        parked_once: Arc::new(AtomicBool::new(false)),
+    };
+
+    let make_trust = |tenant: Uuid| CheckpointTrust {
+        log_id,
+        public_key: cp_key.verifying_key().to_bytes(),
+        tenant_id: tenant.to_string(),
+        stream_id: "ritual-receipts-v1".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 100,
+        earliest_issued_at: 1_000,
+        latest_issued_at: 3_000,
+        rotated_keys: vec![],
+        witness_quorum: Some(WitnessQuorumTrust {
+            witness_public_keys: vec![
+                w1.verifying_key().to_bytes(),
+                w2.verifying_key().to_bytes(),
+                w3.verifying_key().to_bytes(),
+            ],
+            threshold: 2,
+        }),
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+            max_skew_secs: 60,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let trust_a = make_trust(tenant_a);
+    let trust_b = make_trust(tenant_b);
+
+    // 1. Paridade bit-a-bit de raiz, picos, mmr_size e provas ao longo de 9 folhas
+    //    (cobrindo múltiplas fronteiras de potência de 2: 1, 2, 4, 8 e 9).
+    let mut effects_a = Vec::new();
+    let mut records_a = Vec::new();
+    let mut raw_leaves_a = Vec::new();
+
+    for idx in 0..9u64 {
+        let eff = confirm_effect(&f, tenant_a, idx).await;
+        effects_a.push(eff);
+        let pkg = anchor::append_receipt(
+            f.store.pool(),
+            tenant_a,
+            eff,
+            log_id,
+            &cp_key,
+            &f.store.audit_key(),
+            &fast_gw,
+        )
+        .await
+        .unwrap();
+
+        records_a.push(Digest32(pkg.record));
+        raw_leaves_a.push(pkg.record.to_vec());
+
+        let rebuilt = rebuild(&records_a).unwrap();
+        let full_mmr = Mmr::from_raw_leaves(&raw_leaves_a);
+        let full_proof = full_mmr.generate_proof(idx as usize).unwrap();
+
+        assert_eq!(pkg.position, idx);
+        assert_eq!(pkg.checkpoint.leaf_count, rebuilt.leaf_count);
+        assert_eq!(pkg.checkpoint.mmr_size, rebuilt.mmr_size);
+        assert_eq!(pkg.checkpoint.root, rebuilt.root.0);
+        assert_eq!(pkg.checkpoint.binding().peaks, rebuilt.peaks);
+        assert_eq!(pkg.proof, full_proof);
+
+        anchor::verify(&pkg, &trust_a, &f.store.audit_key()).unwrap();
+        anchor::verify_authorization(&pkg, &trust_a, &f.store.audit_key(), &f.issuer.public_key())
+            .unwrap();
+    }
+
+    // Reancoragem idempotente de folhas históricas (posições 0 e 3) deve gerar prova O(log N)
+    // bit-a-bit idêntica à reconstrução completa sem incrementar leaf_count.
+    let full_mmr_9 = Mmr::from_raw_leaves(&raw_leaves_a);
+    for hist_idx in [0usize, 3usize] {
+        let reanchored = anchor::append_receipt(
+            f.store.pool(),
+            tenant_a,
+            effects_a[hist_idx],
+            log_id,
+            &cp_key,
+            &f.store.audit_key(),
+            &fast_gw,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reanchored.position, hist_idx as u64);
+        assert_eq!(reanchored.checkpoint.leaf_count, 9);
+        assert_eq!(reanchored.checkpoint.root, full_mmr_9.root());
+        assert_eq!(
+            reanchored.proof,
+            full_mmr_9.generate_proof(hist_idx).unwrap()
+        );
+        anchor::verify(&reanchored, &trust_a, &f.store.audit_key()).unwrap();
+    }
+
+    let (persisted_leaves, persisted_mmr_size): (i64, i64) =
+        sqlx::query_as("SELECT leaf_count, mmr_size FROM ritual_tenant_mmr_state WHERE tenant=$1")
+            .bind(tenant_a)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted_leaves, 9);
+    assert_eq!(persisted_mmr_size, full_mmr_9.node_count() as i64);
+    let persisted_nodes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_log_mmr_nodes WHERE tenant=$1")
+            .bind(tenant_a)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted_nodes, full_mmr_9.node_count() as i64);
+
+    // 2. Ausência de bloqueio entre tenants e liberação do lock antes do RPC externo do gateway.
+    let effect_a10 = confirm_effect(&f, tenant_a, 9).await;
+    let effect_b0 = confirm_effect(&f, tenant_b, 0).await;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let blocking_gw = GateControlledGateway {
+        witnesses: vec![w1.clone(), w2.clone()],
+        leaf_seed,
+        leaf_der,
+        gen_time: 1_850,
+        entered: Some(Arc::clone(&entered)),
+        release: Some(Arc::clone(&release)),
+        parked_once: Arc::new(AtomicBool::new(false)),
+    };
+
+    let pool_a = f.store.pool().clone();
+    let cp_key_a = cp_key.clone();
+    let audit_key_a = f.store.audit_key();
+    let tenant_a_task = tokio::spawn(async move {
+        anchor::append_receipt(
+            &pool_a,
+            tenant_a,
+            effect_a10,
+            log_id,
+            &cp_key_a,
+            &audit_key_a,
+            &blocking_gw,
+        )
+        .await
+    });
+
+    // Aguarda Tenant A entrar em sign_and_attest_checkpoint (já após o commit do banco).
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("tenant A deve alcançar o gateway");
+
+    // Enquanto Tenant A está bloqueado no gateway, Tenant B deve concluir append_receipt
+    // sem qualquer bloqueio, e ritual_control também não deve estar travado.
+    let pkg_b = tokio::time::timeout(
+        Duration::from_secs(5),
+        anchor::append_receipt(
+            f.store.pool(),
+            tenant_b,
+            effect_b0,
+            log_id,
+            &cp_key,
+            &f.store.audit_key(),
+            &fast_gw,
+        ),
+    )
+    .await
+    .expect("tenant B não deve bloquear enquanto tenant A aguarda o gateway")
+    .unwrap();
+    anchor::verify(&pkg_b, &trust_b, &f.store.audit_key()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), f.store.set_policy([0xEE; 32], true))
+        .await
+        .expect("ritual_control não deve ficar bloqueado durante RPC do gateway")
+        .unwrap();
+
+    // O estado de Tenant A já deve estar commitado com 10 folhas mesmo antes do gateway responder.
+    let committed_a_leaves: i64 =
+        sqlx::query_scalar("SELECT leaf_count FROM ritual_tenant_mmr_state WHERE tenant=$1")
+            .bind(tenant_a)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(committed_a_leaves, 10);
+
+    // Libera o gateway de Tenant A e valida paridade bit-a-bit da 10ª folha.
+    release.notify_one();
+    let pkg_a10 = tokio::time::timeout(Duration::from_secs(5), tenant_a_task)
+        .await
+        .expect("tenant A deve concluir após liberação do gateway")
+        .unwrap()
+        .unwrap();
+    raw_leaves_a.push(pkg_a10.record.to_vec());
+    let full_mmr_10 = Mmr::from_raw_leaves(&raw_leaves_a);
+    assert_eq!(pkg_a10.position, 9);
+    assert_eq!(pkg_a10.checkpoint.leaf_count, 10);
+    assert_eq!(pkg_a10.checkpoint.root, full_mmr_10.root());
+    assert_eq!(pkg_a10.proof, full_mmr_10.generate_proof(9).unwrap());
+    anchor::verify(&pkg_a10, &trust_a, &f.store.audit_key()).unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn append_receipt_releases_lock_before_gateway_and_retries_idempotently(pool: PgPool) {
+    use arkhe_ritual::anchor::{self, GatewayCosignOutcome, RitualAnchorGateway};
+    use arkhe_verify_core::release_keyset::message_with_domain;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{
+        CheckpointTrust, TimestampAuthorityTrust, TimestampProof, WitnessCosignature,
+        WitnessQuorumTrust,
+    };
+    use ed25519_dalek::Signer;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct LockCheckingGateway {
+        pool: PgPool,
+        tenant: Uuid,
+        expected_effect: Hash,
+        witnesses: Vec<SigningKey>,
+        leaf_seed: [u8; 32],
+        leaf_der: Vec<u8>,
+        gen_time: u64,
+        fail_once: AtomicBool,
+        verified_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl RitualAnchorGateway for LockCheckingGateway {
+        async fn timestamp_and_cosign(
+            &self,
+            checkpoint_digest: [u8; 32],
+            timestamp_imprint: [u8; 32],
+            witness_domain: &[u8],
+        ) -> arkhe_ritual::Result<GatewayCosignOutcome> {
+            // Antes de responder ao RPC, o lock `FOR UPDATE` em `ritual_control` já deve
+            // ter sido liberado e a folha já deve estar comitada em `ritual_log_leaves`.
+            let mut probe_tx = self.pool.begin().await?;
+            sqlx::query("SELECT singleton FROM ritual_control WHERE singleton FOR UPDATE NOWAIT")
+                .fetch_one(&mut *probe_tx)
+                .await
+                .expect("ritual_control FOR UPDATE lock must be released before gateway RPC");
+            let committed_leaves: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM ritual_log_leaves WHERE tenant=$1 AND effect=$2",
+            )
+            .bind(self.tenant)
+            .bind(self.expected_effect.as_slice())
+            .fetch_one(&mut *probe_tx)
+            .await?;
+            probe_tx.commit().await?;
+            assert_eq!(
+                committed_leaves, 1,
+                "ritual_log_leaves row must be committed before gateway RPC"
+            );
+            self.verified_calls.fetch_add(1, Ordering::SeqCst);
+
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::Rejected("transient gateway failure"));
+            }
+
+            let cms_der = build_rfc3161_cms_token_from_seed(
+                &timestamp_imprint,
+                1,
+                self.gen_time,
+                &self.leaf_seed,
+                std::slice::from_ref(&self.leaf_der),
+            )
+            .map_err(|_| Error::Rejected("cms"))?;
+            let msg = message_with_domain(witness_domain, &checkpoint_digest);
+            let witness_signatures = self
+                .witnesses
+                .iter()
+                .map(|w| WitnessCosignature {
+                    public_key: w.verifying_key().to_bytes(),
+                    signature_hex: hex::encode(w.sign(&msg).to_bytes()),
+                })
+                .collect();
+            Ok(GatewayCosignOutcome {
+                timestamp_proof: TimestampProof::Rfc3161CmsToken {
+                    tsa_id: "tsa-lock-check".into(),
+                    token_der_hex: hex::encode(cms_der),
+                    gen_time: self.gen_time,
+                    message_imprint_hex: hex::encode(timestamp_imprint),
+                },
+                gen_time: self.gen_time,
+                witness_signatures,
+            })
+        }
+    }
+
+    let f = Fixture::new(pool).await;
+    f.accept().await.unwrap();
+    let a1 = f.store.acquire("worker", 30).await.unwrap().unwrap();
+    let d = f.destination();
+    let ev1 = d.deliver(&f.request, &f.payload).await.unwrap();
+    f.store.confirm(&a1, &ev1, &d.public_key()).await.unwrap();
+
+    // Prepara um segundo efeito confirmado no mesmo tenant para validar MMR multi-folha.
+    let mut req2 = f.request.clone();
+    req2.effect_index = 1;
+    let c2 = f
+        .store
+        .issue_challenge(req2.tenant, &req2, 300)
+        .await
+        .unwrap();
+    let b2 = make_bundle(&f.vendor, &f.app, &req2, &c2);
+    let now = f.store.now().await.unwrap();
+    let v2 = f.verifier.verify(&b2, &c2, &req2, &f.payload, now).unwrap();
+    let auth2 = f
+        .issuer
+        .issue(&Rule(true), &v2, &c2, now, 300)
+        .await
+        .unwrap();
+    f.store
+        .accept(
+            req2.tenant,
+            &req2,
+            &f.payload,
+            &c2,
+            &b2,
+            &f.verifier,
+            &auth2,
+        )
+        .await
+        .unwrap();
+    let a2 = f.store.acquire("worker", 30).await.unwrap().unwrap();
+    let ev2 = d.deliver(&req2, &f.payload).await.unwrap();
+    f.store.confirm(&a2, &ev2, &d.public_key()).await.unwrap();
+
+    let key = SigningKey::from_bytes(&[20; 32]);
+    let log = [21; 32];
+    let w1 = SigningKey::from_bytes(&[31; 32]);
+    let w2 = SigningKey::from_bytes(&[32; 32]);
+    let w3 = SigningKey::from_bytes(&[33; 32]);
+    let root_seed = [0x41u8; 32];
+    let leaf_seed = [0x42u8; 32];
+    let (root_der, leaf_der) =
+        build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, 1_000, 3_000).unwrap();
+
+    let trust = CheckpointTrust {
+        log_id: log,
+        public_key: key.verifying_key().to_bytes(),
+        tenant_id: f.request.tenant.to_string(),
+        stream_id: "ritual-receipts-v1".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 100,
+        earliest_issued_at: 1_000,
+        latest_issued_at: 3_000,
+        rotated_keys: vec![],
+        witness_quorum: Some(WitnessQuorumTrust {
+            witness_public_keys: vec![
+                w1.verifying_key().to_bytes(),
+                w2.verifying_key().to_bytes(),
+                w3.verifying_key().to_bytes(),
+            ],
+            threshold: 2,
+        }),
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+            max_skew_secs: 60,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+
+    let gw1 = LockCheckingGateway {
+        pool: f.store.pool().clone(),
+        tenant: f.request.tenant,
+        expected_effect: a1.effect,
+        witnesses: vec![w1.clone(), w2.clone()],
+        leaf_seed,
+        leaf_der: leaf_der.clone(),
+        gen_time: 1_800,
+        fail_once: AtomicBool::new(false),
+        verified_calls: AtomicUsize::new(0),
+    };
+    let pkg1 = anchor::append_receipt(
+        f.store.pool(),
+        f.request.tenant,
+        a1.effect,
+        log,
+        &key,
+        &f.store.audit_key(),
+        &gw1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pkg1.position, 0);
+    assert_eq!(pkg1.checkpoint.leaf_count, 1);
+    assert!(gw1.verified_calls.load(Ordering::SeqCst) >= 2);
+    anchor::verify(&pkg1, &trust, &f.store.audit_key()).unwrap();
+    anchor::verify_authorization(&pkg1, &trust, &f.store.audit_key(), &f.issuer.public_key())
+        .unwrap();
+
+    // Simula falha transitória do gateway após o commit e valida reexecução idempotente.
+    let gw2 = LockCheckingGateway {
+        pool: f.store.pool().clone(),
+        tenant: req2.tenant,
+        expected_effect: a2.effect,
+        witnesses: vec![w1.clone(), w2.clone()],
+        leaf_seed,
+        leaf_der,
+        gen_time: 1_805,
+        fail_once: AtomicBool::new(true),
+        verified_calls: AtomicUsize::new(0),
+    };
+    assert!(anchor::append_receipt(
+        f.store.pool(),
+        req2.tenant,
+        a2.effect,
+        log,
+        &key,
+        &f.store.audit_key(),
+        &gw2,
+    )
+    .await
+    .is_err());
+
+    let pkg2 = anchor::append_receipt(
+        f.store.pool(),
+        req2.tenant,
+        a2.effect,
+        log,
+        &key,
+        &f.store.audit_key(),
+        &gw2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pkg2.position, 1);
+    assert_eq!(pkg2.checkpoint.leaf_count, 2);
+    assert!(gw2.verified_calls.load(Ordering::SeqCst) >= 3);
+    anchor::verify(&pkg2, &trust, &f.store.audit_key()).unwrap();
+    anchor::verify_authorization(&pkg2, &trust, &f.store.audit_key(), &f.issuer.public_key())
+        .unwrap();
+
+    let total_leaves: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_log_leaves WHERE tenant=$1")
+            .bind(f.request.tenant)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(total_leaves, 2);
+}

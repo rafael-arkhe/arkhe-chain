@@ -4,6 +4,18 @@ use cosmwasm_std::Binary;
 use crate::bn254::Groth16ProofHex;
 use crate::state::{ProofSchemeStatus, TeePolicy, VerifyingKeyHex};
 
+/// Número canônico de sinais públicos exigidos em provas Groth16 BN254 de replicação independente:
+/// `[0] = digest`, `[1] = workload_id`, `[2] = publisher_id_hash`, `[3] = replicator_id_hash`.
+pub const PUBLIC_INPUTS_LEN: usize = 4;
+/// Índice canônico do `digest` (mod `Fr`) em `public_inputs`.
+pub const PUBLIC_INPUT_DIGEST_IDX: usize = 0;
+/// Índice canônico do `workload_id` (mod `Fr`) em `public_inputs`.
+pub const PUBLIC_INPUT_WORKLOAD_ID_IDX: usize = 1;
+/// Índice canônico do `publisher_id_hash` (mod `Fr`) em `public_inputs`.
+pub const PUBLIC_INPUT_PUBLISHER_ID_HASH_IDX: usize = 2;
+/// Índice canônico do `replicator_id_hash` (mod `Fr`) em `public_inputs`.
+pub const PUBLIC_INPUT_REPLICATOR_ID_HASH_IDX: usize = 3;
+
 #[cw_serde]
 pub struct InstantiateMsg {
     pub governance: Option<String>,
@@ -55,7 +67,8 @@ pub enum ExecuteMsg {
         scheme_id: String,
     },
     /// Verifica simultaneamente prova Groth16 BN254 e atestação TEE WAVS/SGX vinculadas
-    /// ao mesmo `digest` e ao mesmo `workload_id`.
+    /// ao mesmo `digest` e ao mesmo `workload_id`, exigindo `publisher_id_hash` e
+    /// `replicator_id_hash` não-nulos e estritamente distintos em `public_inputs[2..4]`.
     VerifyDualFactor {
         scheme_id: String,
         digest: String,
@@ -63,7 +76,9 @@ pub enum ExecuteMsg {
         /// a `public_inputs[1]` (mod Fr) da prova BN254 e ao envelope TEE WAVS/SGX.
         workload_id: String,
         proof: Groth16ProofHex,
-        public_inputs: [String; 2],
+        /// Layout canônico obrigatório de 4 sinais públicos (mod Fr):
+        /// `[0]=digest, [1]=workload_id, [2]=publisher_id_hash, [3]=replicator_id_hash`.
+        public_inputs: [String; PUBLIC_INPUTS_LEN],
         tee_attestation: Option<TeeAttestationMsg>,
     },
 }
@@ -78,7 +93,9 @@ pub enum QueryMsg {
     #[returns(VerifyGroth16Response)]
     VerifyGroth16 {
         proof: Box<Groth16ProofHex>,
-        public_inputs: [String; 2],
+        /// Layout canônico obrigatório de 4 sinais públicos (mod Fr):
+        /// `[0]=digest, [1]=workload_id, [2]=publisher_id_hash, [3]=replicator_id_hash`.
+        public_inputs: [String; PUBLIC_INPUTS_LEN],
     },
     /// Interface padrão plugável de verificação de envelope de prova consumida pelo `proof-scheme-router`.
     #[returns(VerifyProofEnvelopeResponse)]
@@ -123,4 +140,6 @@ pub struct VerifiedDigestResponse {
     pub verified: bool,
     pub scheme_id: Option<String>,
     pub workload_id: Option<String>,
+    pub publisher_id_hash: Option<String>,
+    pub replicator_id_hash: Option<String>,
 }
