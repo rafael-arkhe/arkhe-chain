@@ -285,6 +285,120 @@ pub fn aggregate_consensus(
     review(ReviewVerdict::AutoAccept, reasons)
 }
 
+/// Separates evaluators optimized inside a generation loop from independent held-out judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvaluatorRole {
+    /// Used during generation/filtering/optimization; never satisfies the held-out quorum.
+    InLoop,
+    /// Frozen, held-out evaluator with no gradient or selection feedback from the loop.
+    HeldOut,
+}
+
+/// Structured judgment from one evaluator/oracle, including degeneration signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OracleVerdict {
+    pub oracle_id: String,
+    /// Distinct inductive-bias family (e.g., "enformer-conv", "kmer-stat", "deterministic-replay").
+    pub inductive_bias_family: String,
+    pub role: EvaluatorRole,
+    pub supports_candidate: bool,
+    /// Optional scalar score in basis points (0..=10000). High score never overrides disagreement.
+    pub score_bps: Option<u16>,
+    /// Explicit collapse/degeneration check (e.g., repetitive 12-mer where likelihood rises).
+    /// `None` fails closed in strict dual-oracle evaluation.
+    pub degeneration_detected: Option<bool>,
+    pub evidence_digest: Digest32,
+}
+
+/// Pure dual-held-out-oracle guard (adapted from Genome-JEPA's `guards4.py` pattern):
+/// - `InLoop` oracles never satisfy quorum;
+/// - requires at least two `HeldOut` oracles from distinct `inductive_bias_family`;
+/// - any disagreement between held-out families or any degeneration flag (`Some(true)` or `None`)
+///   forces `ReviewRequired`, even when scalar scores/likelihoods are maximal;
+/// - never grants execution authority by itself (feeds `ContainmentGate::authorize_routed_admitted`).
+pub fn evaluate_dual_oracles(
+    oracles: &[OracleVerdict],
+    policy: &ConsensusPolicy,
+) -> ReviewDecision {
+    let mut reasons = Vec::new();
+    let review = |verdict: ReviewVerdict, reasons: Vec<ReviewReason>| ReviewDecision {
+        verdict,
+        reasons,
+        review_policy_digest: policy.policy_digest,
+    };
+
+    if !policy.validate() || oracles.is_empty() {
+        push_unique(&mut reasons, ReviewReason::UncalibratedPolicy);
+        return review(ReviewVerdict::ReviewRequired, reasons);
+    }
+    if policy.policy_exception {
+        push_unique(&mut reasons, ReviewReason::PolicyException);
+    }
+    if policy.irreversible {
+        push_unique(&mut reasons, ReviewReason::Irreversible);
+    }
+    if policy.high_impact {
+        push_unique(&mut reasons, ReviewReason::HighImpact);
+    }
+
+    let mut held_out_by_family: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut conflict = false;
+
+    for o in oracles {
+        if !non_empty_trimmed(&o.oracle_id)
+            || !non_empty_trimmed(&o.inductive_bias_family)
+            || o.evidence_digest == Digest32::ZERO
+        {
+            push_unique(&mut reasons, ReviewReason::UnknownAmbiguity);
+            continue;
+        }
+        match o.degeneration_detected {
+            Some(false) => {}
+            Some(true) => push_unique(&mut reasons, ReviewReason::Disagreement),
+            None => push_unique(&mut reasons, ReviewReason::UnknownAmbiguity),
+        }
+        if o.score_bps.is_some_and(|bps| bps > 10000) {
+            push_unique(&mut reasons, ReviewReason::UnknownConfidence);
+        }
+        if o.role == EvaluatorRole::InLoop {
+            // In-loop evaluators cannot satisfy quorum, only surface risk.
+            continue;
+        }
+        if let Some(prev) = held_out_by_family.get(o.inductive_bias_family.as_str()) {
+            if *prev != o.supports_candidate {
+                conflict = true;
+                push_unique(&mut reasons, ReviewReason::Disagreement);
+            }
+        } else {
+            held_out_by_family.insert(o.inductive_bias_family.as_str(), o.supports_candidate);
+        }
+    }
+
+    let required = policy.min_distinct_families.max(2);
+    if held_out_by_family.len() < required {
+        push_unique(&mut reasons, ReviewReason::UncalibratedPolicy);
+        return review(ReviewVerdict::ReviewRequired, reasons);
+    }
+
+    let first = *held_out_by_family.values().next().expect("non-empty map");
+    if conflict || held_out_by_family.values().any(|s| *s != first) {
+        push_unique(&mut reasons, ReviewReason::Disagreement);
+    }
+
+    if !reasons.is_empty() {
+        return review(ReviewVerdict::ReviewRequired, reasons);
+    }
+    if !first {
+        push_unique(&mut reasons, ReviewReason::ModelRejects);
+        return review(ReviewVerdict::AutoReject, reasons);
+    }
+    if !policy.automation_approved {
+        push_unique(&mut reasons, ReviewReason::UncalibratedPolicy);
+        return review(ReviewVerdict::ReviewRequired, reasons);
+    }
+    review(ReviewVerdict::AutoAccept, reasons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +519,82 @@ mod tests {
         );
         assert_eq!(out.verdict, ReviewVerdict::ReviewRequired);
         assert!(out.reasons.contains(&ReviewReason::UnknownAmbiguity));
+    }
+
+    fn oracle(id: &str, bias: &str, role: EvaluatorRole, support: bool, degen: Option<bool>) -> OracleVerdict {
+        OracleVerdict {
+            oracle_id: id.into(),
+            inductive_bias_family: bias.into(),
+            role,
+            supports_candidate: support,
+            score_bps: Some(10000),
+            degeneration_detected: degen,
+            evidence_digest: digest(id.as_bytes()),
+        }
+    }
+
+    #[test]
+    fn dual_held_out_oracles_agree_allows_when_policy_approved() {
+        let out = evaluate_dual_oracles(
+            &[
+                oracle("reward", "in-loop-reward", EvaluatorRole::InLoop, true, Some(false)),
+                oracle("oracle-1", "bias-a", EvaluatorRole::HeldOut, true, Some(false)),
+                oracle("oracle-2", "bias-b", EvaluatorRole::HeldOut, true, Some(false)),
+            ],
+            &approved_policy(),
+        );
+        assert_eq!(out.verdict, ReviewVerdict::AutoAccept);
+        assert!(out.reasons.is_empty());
+    }
+
+    #[test]
+    fn in_loop_plus_single_held_out_never_satisfies_quorum() {
+        let out = evaluate_dual_oracles(
+            &[
+                oracle("reward", "bias-a", EvaluatorRole::InLoop, true, Some(false)),
+                oracle("oracle-1", "bias-b", EvaluatorRole::HeldOut, true, Some(false)),
+            ],
+            &approved_policy(),
+        );
+        assert_eq!(out.verdict, ReviewVerdict::ReviewRequired);
+        assert!(out.reasons.contains(&ReviewReason::UncalibratedPolicy));
+    }
+
+    #[test]
+    fn discordant_held_out_oracles_override_maximal_score() {
+        // Mirrors Genome-JEPA 12-mer reward hacking: in-loop + oracle1 love it, oracle2 disagrees.
+        let out = evaluate_dual_oracles(
+            &[
+                oracle("reward", "in-loop-reward", EvaluatorRole::InLoop, true, Some(false)),
+                oracle("oracle-1", "bias-a", EvaluatorRole::HeldOut, true, Some(false)),
+                oracle("oracle-2", "bias-b", EvaluatorRole::HeldOut, false, Some(false)),
+            ],
+            &approved_policy(),
+        );
+        assert_eq!(out.verdict, ReviewVerdict::ReviewRequired);
+        assert!(out.reasons.contains(&ReviewReason::Disagreement));
+    }
+
+    #[test]
+    fn degeneration_flag_or_unknown_fails_closed() {
+        let flagged = evaluate_dual_oracles(
+            &[
+                oracle("oracle-1", "bias-a", EvaluatorRole::HeldOut, true, Some(true)),
+                oracle("oracle-2", "bias-b", EvaluatorRole::HeldOut, true, Some(false)),
+            ],
+            &approved_policy(),
+        );
+        assert_eq!(flagged.verdict, ReviewVerdict::ReviewRequired);
+        assert!(flagged.reasons.contains(&ReviewReason::Disagreement));
+
+        let unknown = evaluate_dual_oracles(
+            &[
+                oracle("oracle-1", "bias-a", EvaluatorRole::HeldOut, true, None),
+                oracle("oracle-2", "bias-b", EvaluatorRole::HeldOut, true, Some(false)),
+            ],
+            &approved_policy(),
+        );
+        assert_eq!(unknown.verdict, ReviewVerdict::ReviewRequired);
+        assert!(unknown.reasons.contains(&ReviewReason::UnknownAmbiguity));
     }
 }
