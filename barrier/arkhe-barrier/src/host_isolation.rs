@@ -46,6 +46,135 @@ pub const LANDLOCK_ACCESS_NET_TCP_ALL: u64 =
 
 /// Default KVM character device path on Linux hosts.
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
+
+/// Environment variables that attempt to enable permissive/unconfined sandbox fallbacks.
+/// Strictly forbidden in [`SandboxRuntimeMode::Production`].
+pub const FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS: &[&str] = &[
+    "ARKHE_SANDBOX_PERMISSIVE_FALLBACK",
+    "ARKHE_ALLOW_PERMISSIVE_SANDBOX",
+    "ARKHE_SANDBOX_FALLBACK",
+    "ARKHE_ALLOW_UNCONFINED",
+    "ARKHE_DISABLE_SANDBOX",
+];
+
+/// Operational mode governing host sandbox enforcement (defaults fail-closed to `Production`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxRuntimeMode {
+    /// Production posture: strictly fail-closed. Requires active Landlock LSM (ABI >= 4
+    /// with `restrict_network = true`) or verified Firecracker microVM jailer.
+    /// Any missing policy, permissive fallback flag, or backend failure aborts with error.
+    Production,
+    /// Non-production development/test posture (still requires an explicit policy; never unconfined).
+    Development,
+}
+
+impl SandboxRuntimeMode {
+    /// Resolve runtime mode from `ARKHE_ENV`, defaulting fail-closed to [`Self::Production`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var("ARKHE_ENV").ok().as_deref())
+    }
+
+    /// Parse an optional `ARKHE_ENV` value; empty or unknown values default fail-closed to [`Self::Production`].
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("development" | "dev" | "local" | "test") => Self::Development,
+            _ => Self::Production,
+        }
+    }
+}
+
+/// Reject any permissive sandbox fallback environment variable when running in production.
+pub fn reject_permissive_fallback_env_with<F>(
+    mode: SandboxRuntimeMode,
+    get_env: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if mode != SandboxRuntimeMode::Production {
+        return Ok(());
+    }
+    for var in FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS {
+        if let Some(raw) = get_env(var) {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !matches!(
+                normalized.as_str(),
+                "" | "0" | "false" | "none" | "disabled" | "fail_closed"
+            ) {
+                return Err(format!(
+                    "FAIL_CLOSED: permissive sandbox fallback env '{var}={raw}' is forbidden in production"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check process environment variables against [`FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS`].
+pub fn reject_permissive_fallback_env(mode: SandboxRuntimeMode) -> Result<(), String> {
+    reject_permissive_fallback_env_with(mode, |name| std::env::var(name).ok())
+}
+
+/// Validate a host isolation policy under the given [`SandboxRuntimeMode`] (fail-closed).
+///
+/// In [`SandboxRuntimeMode::Production`]:
+/// - `None` (missing sandbox policy / unconfined fallback) is rejected.
+/// - `LandlockLsm` requires `restrict_network == true` and `min_abi_version >= 4`
+///   (forbidding silent degradation to filesystem-only or ABI < 4).
+/// - `FirecrackerMicroVm` requires all structural invariants (`seccomp_strict == true`,
+///   non-root UID/GID, pinned SHA-256 kernel/rootfs digests).
+pub fn validate_host_isolation_for_mode(
+    policy: Option<&HostIsolationPolicy>,
+    mode: SandboxRuntimeMode,
+) -> Result<(), String> {
+    let policy = policy.ok_or_else(|| {
+        "FAIL_CLOSED: host_isolation (landlock_lsm or firecracker_micro_vm) is required; permissive unconfined fallback is forbidden"
+            .to_owned()
+    })?;
+    policy.validate()?;
+
+    if mode == SandboxRuntimeMode::Production {
+        if let HostIsolationPolicy::LandlockLsm(ll) = policy {
+            if !ll.restrict_network {
+                return Err(
+                    "FAIL_CLOSED: production Landlock policy requires restrict_network=true (ABI >= 4); permissive filesystem-only fallback is forbidden"
+                        .into(),
+                );
+            }
+            if ll.min_abi_version < MIN_LANDLOCK_NET_ABI_VERSION {
+                return Err(format!(
+                    "FAIL_CLOSED: production Landlock policy requires min_abi_version >= {MIN_LANDLOCK_NET_ABI_VERSION} (got {}); permissive ABI downgrade is forbidden",
+                    ll.min_abi_version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforce host isolation under [`SandboxRuntimeMode`] with zero permissive fallback.
+pub fn enforce_host_isolation_for_mode(
+    policy: Option<&HostIsolationPolicy>,
+    mode: SandboxRuntimeMode,
+) -> Result<HostIsolationAttestation, String> {
+    reject_permissive_fallback_env(mode)?;
+    validate_host_isolation_for_mode(policy, mode)?;
+    let policy = policy.expect("validated Some(HostIsolationPolicy)");
+    let attestation = enforce_host_isolation(policy)?;
+    if !attestation.enforced {
+        return Err("FAIL_CLOSED: host isolation attestation reported enforced=false".into());
+    }
+    if mode == SandboxRuntimeMode::Production && !attestation.network_restricted {
+        return Err(
+            "FAIL_CLOSED: production host isolation requires active network confinement (network_restricted=true)"
+                .into(),
+        );
+    }
+    Ok(attestation)
+}
 /// Configuration for Linux Landlock LSM process confinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandlockPolicy {

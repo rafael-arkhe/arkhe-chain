@@ -188,6 +188,37 @@ mat-icon.mat-icon svg {
   background-color: #22d3ee;
 }
 
+/* WCAG 2.2 SC 2.5.8 minimum target size (24x24px) */
+.preflight-target-min {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+/* Epistemic tau state palette — WCAG 2.2 AA (SC 1.4.3 >= 4.5:1 text, SC 1.4.11 >= 3:1 border on #0d1322) */
+.preflight-tau-verified {
+  background-color: #062c22;
+  color: #a7f3d0;
+  border-color: #10b981;
+}
+
+.preflight-tau-hold {
+  background-color: #350d16;
+  color: #fecdd3;
+  border-color: #f43f5e;
+}
+
+.preflight-tau-indeterminate {
+  background-color: #332105;
+  color: #fde68a;
+  border-color: #f59e0b;
+}
+
+.preflight-tau-not-demonstrated {
+  background-color: #1e293b;
+  color: #e2e8f0;
+  border-color: #94a3b8;
+}
+
 /* Print-only verification report container */
 #arkhe-print-report-root {
   display: none;
