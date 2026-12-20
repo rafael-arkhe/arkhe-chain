@@ -475,6 +475,72 @@ def evaluate_human_parity_floor(
     summary["errors"] = errors
     return summary
 
+PREREG_MANIFEST_REF_KEY = "prereg_manifest_ref"
+PREREG_MANIFEST_REF_REQUIRED_KEYS: tuple[str, ...] = (
+    "manifest_path",
+    "manifest_sha256",
+    "signed_at_utc",
+    "signature_scheme",
+)
+PREREG_MANIFEST_REF_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "manifest_path",
+        "manifest_sha256",
+        "signed_at_utc",
+        "signature_scheme",
+        "signature_hex",
+        "cosign_bundle_path",
+        "signature_ref",
+        "signer_identity",
+        "public_key_id",
+    }
+)
+SUPPORTED_PREREG_SIGNATURE_SCHEMES: tuple[str, ...] = (
+    "cosign-oidc-bundle-v0.3",
+    "ed25519-detached-v1",
+)
+
+EVIDENCE_PREREG_MANIFEST_MISSING = "EVIDENCE_PREREG_MANIFEST_MISSING"
+EVIDENCE_PREREG_MANIFEST_PATH_INVALID = "EVIDENCE_PREREG_MANIFEST_PATH_INVALID"
+EVIDENCE_PREREG_MANIFEST_SHA256_INVALID = "EVIDENCE_PREREG_MANIFEST_SHA256_INVALID"
+EVIDENCE_PREREG_SIGNED_AT_INVALID = "EVIDENCE_PREREG_SIGNED_AT_INVALID"
+EVIDENCE_PREREG_TIMESTAMP_ORDER = "EVIDENCE_PREREG_TIMESTAMP_ORDER"
+EVIDENCE_PREREG_SIGNATURE_MISSING = "EVIDENCE_PREREG_SIGNATURE_MISSING"
+EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID = "EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID"
+
+
+class PreregManifestRef(NamedTuple):
+    """Contrato imutável de referência criptográfica a manifesto pré-registrado assinado (M1/M4)."""
+
+    manifest_path: str
+    manifest_sha256: str
+    signed_at_utc: str
+    signature_scheme: str
+    signature_hex: str | None = None
+    cosign_bundle_path: str | None = None
+    signature_ref: str | None = None
+    signer_identity: str | None = None
+    public_key_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "manifest_path": self.manifest_path,
+            "manifest_sha256": self.manifest_sha256,
+            "signed_at_utc": self.signed_at_utc,
+            "signature_scheme": self.signature_scheme,
+        }
+        for optional_field in (
+            "signature_hex",
+            "cosign_bundle_path",
+            "signature_ref",
+            "signer_identity",
+            "public_key_id",
+        ):
+            val = getattr(self, optional_field)
+            if val is not None:
+                payload[optional_field] = val
+        return payload
+
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
@@ -485,17 +551,21 @@ def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _is_valid_utc_iso8601(value: Any) -> bool:
+def _parse_utc_iso8601(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
-        return False
+        return None
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
-        return False
-    return (
-        dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
-    )
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None or dt.utcoffset().total_seconds() != 0:
+        return None
+    return dt
+
+
+def _is_valid_utc_iso8601(value: Any) -> bool:
+    return _parse_utc_iso8601(value) is not None
 
 
 def _contains_forbidden_token(value: Any) -> str | None:
@@ -1102,6 +1172,203 @@ def _validate_acal_epistemic_attestation(
         )
 
 
+def validate_prereg_manifest_ref(
+    bundle: dict[str, Any],
+    *,
+    execution_timestamp_field: str,
+    errors: list[dict[str, Any]],
+) -> PreregManifestRef | None:
+    """Fail-closed validator requiring a signed `prereg_manifest_ref` on M1/M4 bundles."""
+    before_count = len(errors)
+    ref = bundle.get(PREREG_MANIFEST_REF_KEY)
+    if not isinstance(ref, dict) or not ref:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_MISSING,
+            PREREG_MANIFEST_REF_KEY,
+            "M1/M4 release evidence requires a non-empty signed `prereg_manifest_ref` object",
+        )
+        return None
+
+    _validate_not_observational_telemetry(ref, errors)
+
+    extra_keys = sorted(set(ref.keys()) - PREREG_MANIFEST_REF_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_MISSING,
+            PREREG_MANIFEST_REF_KEY,
+            f"Unexpected properties in prereg_manifest_ref: {extra_keys!r}",
+        )
+
+    manifest_path = ref.get("manifest_path")
+    if (
+        not isinstance(manifest_path, str)
+        or not manifest_path.strip()
+        or ".." in Path(manifest_path).parts
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_PATH_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_path",
+            "prereg_manifest_ref.manifest_path must be a non-empty relative path without '..'",
+        )
+
+    manifest_sha = ref.get("manifest_sha256")
+    if manifest_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must not be all-zero SHA-256",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_SHA256_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    elif not isinstance(manifest_sha, str) or not HEX64_RE.match(manifest_sha):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_MANIFEST_SHA256_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.manifest_sha256",
+            "prereg_manifest_ref.manifest_sha256 must be a 64-char lowercase hex SHA-256 digest",
+        )
+
+    signed_at_raw = ref.get("signed_at_utc")
+    signed_dt = _parse_utc_iso8601(signed_at_raw)
+    if signed_dt is None:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNED_AT_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.signed_at_utc",
+            "prereg_manifest_ref.signed_at_utc must be a valid UTC ISO-8601 timestamp",
+        )
+    else:
+        exec_raw = bundle.get(execution_timestamp_field)
+        exec_dt = _parse_utc_iso8601(exec_raw)
+        if exec_dt is not None and signed_dt > exec_dt:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_TIMESTAMP_ORDER,
+                f"{PREREG_MANIFEST_REF_KEY}.signed_at_utc",
+                (
+                    f"prereg_manifest_ref.signed_at_utc ({signed_at_raw}) must be <= "
+                    f"{execution_timestamp_field} ({exec_raw})"
+                ),
+            )
+
+    scheme = ref.get("signature_scheme")
+    if (
+        not isinstance(scheme, str)
+        or not scheme.strip()
+        or scheme.strip().lower() in ("none", "unsigned", "null")
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNATURE_MISSING,
+            f"{PREREG_MANIFEST_REF_KEY}.signature_scheme",
+            "prereg_manifest_ref.signature_scheme is required and must indicate a signed manifest",
+        )
+    elif scheme not in SUPPORTED_PREREG_SIGNATURE_SCHEMES:
+        _add_error(
+            errors,
+            EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID,
+            f"{PREREG_MANIFEST_REF_KEY}.signature_scheme",
+            f"Unsupported prereg_manifest_ref.signature_scheme: {scheme!r}",
+        )
+
+    if "signature_hex" in ref:
+        sig_hex = ref.get("signature_hex")
+        if (
+            not isinstance(sig_hex, str)
+            or len(sig_hex) != 128
+            or sig_hex != sig_hex.lower()
+            or sig_hex == "0" * 128
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
+                "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
+            )
+        else:
+            try:
+                bytes.fromhex(sig_hex)
+            except ValueError:
+                _add_error(
+                    errors,
+                    EVIDENCE_PREREG_SIGNATURE_MISSING,
+                    f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
+                    "prereg_manifest_ref.signature_hex is not valid hexadecimal",
+                )
+
+    if "cosign_bundle_path" in ref:
+        cosign_path = ref.get("cosign_bundle_path")
+        if not isinstance(cosign_path, str) or not cosign_path.strip():
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.cosign_bundle_path",
+                "prereg_manifest_ref.cosign_bundle_path must be a non-empty string when provided",
+            )
+
+    if "signature_ref" in ref:
+        sig_ref = ref.get("signature_ref")
+        if not isinstance(sig_ref, str) or not sig_ref.strip():
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signature_ref",
+                "prereg_manifest_ref.signature_ref must be a non-empty string when provided",
+            )
+
+    if "signer_identity" in ref:
+        signer = ref.get("signer_identity")
+        if not isinstance(signer, str) or len(signer.strip()) < 3:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.signer_identity",
+                "prereg_manifest_ref.signer_identity must be a non-empty string when provided",
+            )
+        else:
+            tok = _contains_forbidden_token(signer)
+            if tok is not None:
+                _add_error(
+                    errors,
+                    "EVIDENCE_INDEPENDENCE_VIOLATION",
+                    f"{PREREG_MANIFEST_REF_KEY}.signer_identity",
+                    f"Forbidden token {tok!r} in prereg_manifest_ref.signer_identity",
+                )
+
+    if "public_key_id" in ref:
+        key_id = ref.get("public_key_id")
+        if not isinstance(key_id, str) or len(key_id.strip()) < 3:
+            _add_error(
+                errors,
+                EVIDENCE_PREREG_SIGNATURE_MISSING,
+                f"{PREREG_MANIFEST_REF_KEY}.public_key_id",
+                "prereg_manifest_ref.public_key_id must be a non-empty string when provided",
+            )
+
+    if len(errors) != before_count:
+        return None
+
+    return PreregManifestRef(
+        manifest_path=manifest_path,
+        manifest_sha256=manifest_sha,
+        signed_at_utc=signed_at_raw,
+        signature_scheme=scheme,
+        signature_hex=ref.get("signature_hex"),
+        cosign_bundle_path=ref.get("cosign_bundle_path"),
+        signature_ref=ref.get("signature_ref"),
+        signer_identity=ref.get("signer_identity"),
+        public_key_id=ref.get("public_key_id"),
+    )
+
+
 def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
@@ -1180,6 +1447,7 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
     _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
+    validate_prereg_manifest_ref(bundle, execution_timestamp_field="executed_at_utc", errors=errors)
 
 
 def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -1238,6 +1506,8 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
             )
 
     _validate_acal_epistemic_attestation(bundle, errors)
+    m4_exec_field = "executed_at_utc" if "executed_at_utc" in bundle else "settled_at_utc"
+    validate_prereg_manifest_ref(bundle, execution_timestamp_field=m4_exec_field, errors=errors)
 
 
 def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
