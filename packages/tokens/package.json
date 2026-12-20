@@ -37,6 +37,7 @@
     "./dtcg/primitives.tokens.json": "./src/dtcg/primitives.tokens.json",
     "./dtcg/semantic.tokens.json": "./src/dtcg/semantic.tokens.json",
     "./dtcg/surfaces.tokens.json": "./src/dtcg/surfaces.tokens.json",
+    "./dtcg/dashboard-craft.tokens.json": "./src/dtcg/dashboard-craft.tokens.json",
     "./package.json": "./package.json"
   },
   "files": [

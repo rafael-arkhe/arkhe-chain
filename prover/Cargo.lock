@@ -296,6 +296,7 @@ dependencies = [
 name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
@@ -304,6 +305,41 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "arkhe-agi-lean-bridge"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=87a797ab8e59ee154ad3166c1c81bb6ead721e76#87a797ab8e59ee154ad3166c1c81bb6ead721e76"
+dependencies = [
+ "hex",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "arkhe-cognition-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
+ "arkhe-pqc-core 0.2.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wait-timeout",
+]
+
+[[package]]
+name = "arkhe-cognition-sdk"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-verify-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -336,9 +372,8 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "arkhe-pqc-core 0.2.0",
  "ed25519-dalek",
- "fips204",
  "hex",
  "k256",
  "serde",
@@ -396,8 +431,8 @@ dependencies = [
 
 [[package]]
 name = "arkhe-pqc-core"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde#bf934663c24a79a98a0cbae56f98b40165807dde"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
 dependencies = [
  "fips204",
  "fips205",
@@ -456,6 +491,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-spdx-eval",
  "arkhe-tee",
  "arkhe-verify-primitives",
@@ -464,7 +500,6 @@ dependencies = [
  "dcap-qvl",
  "der 0.7.10",
  "ed25519-dalek",
- "fips204",
  "getrandom 0.2.17",
  "hex",
  "p256",
@@ -488,7 +523,7 @@ name = "arkhe-verify-primitives"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb)",
+ "arkhe-pqc-core 0.1.0",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -499,10 +534,10 @@ dependencies = [
 name = "arkhe-zkvm-guest"
 version = "0.1.0"
 dependencies = [
+ "arkhe-pqc-core 0.2.0",
  "blake3",
  "ciborium",
  "ed25519-dalek",
- "fips204",
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
@@ -517,10 +552,10 @@ dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-zkvm-guest",
  "ciborium",
  "ed25519-dalek",
- "fips204",
  "hex",
  "reqwest 0.12.28",
  "risc0-binfmt",
@@ -5771,6 +5806,15 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wait-timeout"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "want"

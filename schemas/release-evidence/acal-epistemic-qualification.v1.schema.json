@@ -25,6 +25,7 @@
     "synthetic",
     "ablation_report_sha256",
     "executed_at_utc",
+    "independent_replication_bundle",
     "signature"
   ],
   "properties": {
@@ -118,6 +119,40 @@
     "executed_at_utc": {
       "type": "string",
       "format": "date-time"
+    },
+    "independent_replication_bundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replicator_org",
+        "coi_declaration_status",
+        "replicated_artifact_sha256",
+        "reproduction_report_sha256",
+        "signature"
+      ],
+      "properties": {
+        "replicator_org": {
+          "type": "string",
+          "minLength": 3
+        },
+        "coi_declaration_status": {
+          "const": "NO_CONFLICT"
+        },
+        "no_coi_attestation": {
+          "const": true
+        },
+        "replicated_artifact_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reproduction_report_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "signature": {
+          "$ref": "./signature-envelope.v1.schema.json"
+        }
+      }
     },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"
