@@ -19,6 +19,6 @@ pub use crypto::{
 };
 pub use server::{
     serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine, DEFAULT_DRAIN_TIMEOUT,
-    DEFAULT_IPC_READ_TIMEOUT,
+    DEFAULT_IPC_READ_TIMEOUT, DEFAULT_MAX_PENDING_WRITES,
 };
 pub use wal::SqliteEvidentialWal;
