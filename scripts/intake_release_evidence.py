@@ -225,6 +225,9 @@ def build_m4_bundle(
     packages_cognitive_modules: bool = False,
     acal_epistemic_attestation: dict[str, Any] | None = None,
     epistemic_label: str | None = None,
+    git_commit: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-m4-payment/v1 bundle with explicit TCB manifest and prereg ref."""
     payload: dict[str, Any] = {
@@ -261,6 +264,9 @@ def build_m4_bundle(
         cosign_bundle_path=cosign_bundle_path,
         public_key_id=public_key_id,
         signature_hex=signature_hex,
+        git_commit=git_commit,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
