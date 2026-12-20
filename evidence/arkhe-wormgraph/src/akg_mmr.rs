@@ -274,4 +274,122 @@ mod tests {
         assert_ne!(wg2.nodes.len(), wg2.mmr.len());
         assert!(wg2.verify_chain().is_err());
     }
+
+    #[test]
+    fn akg_mmr_v2_binds_workload_id_into_record_hash() {
+        let wid_a = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-a",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload A válida");
+        let wid_b_digest = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-a",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-b"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload B digest válida");
+        let wid_b_id = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/worker-b",
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"AKG:TEST:QUOTE", b"quote-a"),
+        )
+        .expect("workload B id válida");
+
+        let mut wg_a = MmrWormGraph::new();
+        let h_a = wg_a
+            .append(wid_a.clone(), b"mesmo-payload".to_vec(), 4242)
+            .expect("append com workload A");
+
+        let mut wg_b_digest = MmrWormGraph::new();
+        let h_b_digest = wg_b_digest
+            .append(wid_b_digest, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com binary_digest divergente");
+
+        let mut wg_b_id = MmrWormGraph::new();
+        let h_b_id = wg_b_id
+            .append(wid_b_id, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com workload_id divergente");
+
+        assert_ne!(
+            h_a, h_b_digest,
+            "binary_digest distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_digest.root(),
+            "binary_digest distinto deve alterar a raiz AKG-MMR-v2"
+        );
+        assert_ne!(
+            h_a, h_b_id,
+            "workload_id distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_id.root(),
+            "workload_id distinto deve alterar a raiz AKG-MMR-v2"
+        );
+
+        // Adulterar binary_digest após inserção deve falhar fechado na verificação da cadeia.
+        assert!(wg_a.verify_chain().is_ok());
+        wg_a.nodes[0].workload_identity.binary_digest.0[0] ^= 0xFF;
+        assert!(
+            wg_a.verify_chain().is_err(),
+            "adulteração de binary_digest deve invalidar verify_chain()"
+        );
+
+        let mut wg_tamper_quote = MmrWormGraph::new();
+        wg_tamper_quote
+            .append(wid_a, b"mesmo-payload".to_vec(), 4242)
+            .expect("append válido");
+        wg_tamper_quote.nodes[0]
+            .workload_identity
+            .attestation_quote_digest
+            .0[0] ^= 0xFF;
+        assert!(
+            wg_tamper_quote.verify_chain().is_err(),
+            "adulteração de attestation_quote_digest deve invalidar verify_chain()"
+        );
+
+        // Identidades inválidas devem ser rejeitadas fail-closed antes de mutar o MMR.
+        let mut wg_invalid = MmrWormGraph::new();
+        assert_eq!(
+            wg_invalid.append(
+                WorkloadIdentity {
+                    workload_id: "spiffe://arkhe.local/ns/mmr/sa/zero-bin".into(),
+                    binary_digest: Digest32::ZERO,
+                    model_digest: None,
+                    attestation_kind: WorkloadAttestationKind::Tee,
+                    attestation_quote_digest: Digest32::blake3(b"Q", b"ok"),
+                },
+                b"payload".to_vec(),
+                1
+            ),
+            Err(WorkloadIdentityError::ZeroBinaryDigest)
+        );
+        assert_eq!(
+            wg_invalid.append(
+                WorkloadIdentity {
+                    workload_id: "spiffe://arkhe.local/ns/mmr/sa/zero-quote".into(),
+                    binary_digest: Digest32::blake3(b"B", b"ok"),
+                    model_digest: None,
+                    attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+                    attestation_quote_digest: Digest32::ZERO,
+                },
+                b"payload".to_vec(),
+                2
+            ),
+            Err(WorkloadIdentityError::ZeroAttestationQuoteDigest)
+        );
+        assert!(
+            wg_invalid.is_empty(),
+            "rejeições fail-closed não podem inserir folhas no MMR"
+        );
+    }
 }

@@ -676,6 +676,26 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
 
 #[tokio::test]
 async fn rejects_evidential_receipt_without_bound_workload_identity() {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn send_raw_ipc_json(socket: &Path, raw_json: &str) -> EvidentialIpcResponse {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .expect("conectar ao socket evidencial");
+        stream
+            .write_all(raw_json.as_bytes())
+            .await
+            .expect("enviar JSON bruto");
+        stream.write_all(b"\n").await.expect("enviar newline");
+        stream.shutdown().await.expect("encerrar escrita");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("ler resposta");
+        serde_json::from_str(line.trim()).expect("desserializar EvidentialIpcResponse")
+    }
+
     let tmp = TempDir::new().expect("tempdir");
     let my_uid = current_uid(tmp.path());
     let my_pid = current_pid();
@@ -743,7 +763,21 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
         "mensagem de erro deve citar WorkloadIdentity, obtido: {missing_err}"
     );
 
-    // 2. Append com WorkloadIdentity vazia ou com digest de atestação zero -> rejeitado fail-closed.
+    // 2. Pedido IPC bruto com metadados livres/desconhecidos de origem -> rejeitado fail-closed (`deny_unknown_fields`).
+    let free_meta_json = serde_json::json!({
+        "command": "append",
+        "envelope": env,
+        "origin": "telemetry-free-text",
+        "workload_identity": sample_workload_identity("free-meta"),
+    })
+    .to_string();
+    let free_meta_resp = send_raw_ipc_json(&ev_sock, &free_meta_json).await;
+    assert!(
+        !free_meta_resp.ok && free_meta_resp.receipt.is_none(),
+        "metadados livres de origem não podem ser aceitos no comando IPC evidencial"
+    );
+
+    // 3. Append com WorkloadIdentity inválida (digest de atestação zero) -> rejeitado fail-closed.
     let zero_quote_wi = WorkloadIdentity {
         workload_id: "spiffe://arkhe.local/ns/prod/sa/unattested".into(),
         binary_digest: Digest32::blake3(b"EV:WI:BIN", b"bin-1"),
@@ -781,12 +815,12 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
             .expect("Health");
     assert_eq!(health_resp.mmr_len, Some(0));
 
-    // 3. Append com WorkloadIdentity válida -> emitido e assinado sobre a WorkloadIdentity.
+    // 4. Append com WorkloadIdentity válida -> emitido e assinado sobre a WorkloadIdentity.
     let valid_wi = sample_workload_identity("bound-worker-1");
     let ok_resp = send_evidential_ipc_command_pinned(
         &ev_sock,
         &EvidentialIpcCommand::Append {
-            envelope: env,
+            envelope: env.clone(),
             workload_identity: Some(valid_wi.clone()),
         },
         std::slice::from_ref(&pinned_pk),
@@ -796,8 +830,25 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
     assert!(ok_resp.ok);
     let receipt = ok_resp.receipt.expect("recibo assinado esperado");
     assert_eq!(receipt.workload_identity, valid_wi);
+    assert!(receipt
+        .verify_with_pinned_keys_and_workload(std::slice::from_ref(&pinned_pk), &valid_wi)
+        .is_ok());
 
-    // 4. Recibo JSON sem o campo `workload_identity` é rejeitado na desserialização.
+    // 5. Reenvio idempotente do mesmo envelope com `WorkloadIdentity` divergente -> falha fechado.
+    let divergent_wi = sample_workload_identity("bound-worker-other");
+    let mismatch_resp = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env,
+            workload_identity: Some(divergent_wi.clone()),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("resposta JSON fail-closed para WorkloadIdentity divergente");
+    assert!(!mismatch_resp.ok && mismatch_resp.receipt.is_none());
+
+    // 6. Recibo JSON sem o campo `workload_identity` é rejeitado na desserialização.
     let mut receipt_json = serde_json::to_value(&receipt).expect("serializar recibo");
     receipt_json
         .as_object_mut()
@@ -808,7 +859,7 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
         "SignedEvidentialReceipt sem workload_identity deve falhar na desserialização"
     );
 
-    // 5. Adulteração da WorkloadIdentity após assinatura -> falha na verificação ML-DSA-65.
+    // 7. Adulteração da WorkloadIdentity após assinatura -> falha na verificação ML-DSA-65.
     let mut tampered_wi = receipt.clone();
     tampered_wi.workload_identity.workload_id =
         "spiffe://arkhe.local/ns/evidential/sa/spoofed".into();
@@ -817,12 +868,19 @@ async fn rejects_evidential_receipt_without_bound_workload_identity() {
         Err(EvidentialError::InvalidSignature(_))
     ));
 
-    // 6. WorkloadIdentity invalidada (quote zero) -> falha fechada antes mesmo da assinatura.
-    let mut unbound_wi = receipt;
+    // 8. WorkloadIdentity invalidada (quote zero) -> falha fechada antes mesmo da assinatura.
+    let mut unbound_wi = receipt.clone();
     unbound_wi.workload_identity.attestation_quote_digest = Digest32::ZERO;
     assert!(matches!(
         unbound_wi.verify_with_pinned_keys(std::slice::from_ref(&pinned_pk)),
         Err(EvidentialError::InvalidWorkloadIdentity(_))
+    ));
+
+    // 9. Divergência de WorkloadIdentity esperada na verificação offline -> WorkloadIdentityMismatch.
+    assert!(matches!(
+        receipt
+            .verify_with_pinned_keys_and_workload(std::slice::from_ref(&pinned_pk), &divergent_wi),
+        Err(EvidentialError::WorkloadIdentityMismatch)
     ));
 
     daemon.stop();

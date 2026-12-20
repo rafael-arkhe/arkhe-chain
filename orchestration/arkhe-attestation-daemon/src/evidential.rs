@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+pub use arkhe_core::WorkloadIdentity;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
-    Digest32, WorkloadIdentity,
+    Digest32,
 };
 use arkhe_mmr::Mmr;
 use arkhe_wormgraph::WormGraph;
@@ -31,8 +32,9 @@ use tokio::{
     task::JoinSet,
 };
 
-/// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais.
-pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v1";
+/// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais
+/// com `WorkloadIdentity` vinculada obrigatoriamente.
+pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v2";
 
 /// Limite máximo de tamanho de requisição IPC evidencial (1 MiB).
 pub const MAX_EVIDENTIAL_IPC_LINE_BYTES: usize = 1_048_576;
@@ -106,6 +108,8 @@ pub enum EvidentialError {
     MissingWorkloadIdentity,
     #[error("FAIL_CLOSED: WorkloadIdentity inválida no recibo evidencial: {0}")]
     InvalidWorkloadIdentity(String),
+    #[error("FAIL_CLOSED: identidade de workload divergente no recibo evidencial")]
+    WorkloadIdentityMismatch,
 }
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
@@ -347,10 +351,11 @@ pub struct SignedEvidentialReceipt {
 }
 
 impl SignedEvidentialReceipt {
-    /// Bytes canônicos com separação de domínio cobertos pela assinatura `ML-DSA-65`.
+    /// Bytes canônicos com separação de domínio cobertos pela assinatura `ML-DSA-65`,
+    /// vinculando obrigatoriamente a [`WorkloadIdentity`] canônica.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AKG:EVIDENTIAL:RECEIPT:PAYLOAD:v1\0");
+        out.extend_from_slice(b"AKG:EVIDENTIAL:RECEIPT:PAYLOAD:v2\0");
         out.extend_from_slice(&self.record_hash.0);
         out.extend_from_slice(&self.mmr_root.0);
         out.extend_from_slice(&(self.mmr_len as u64).to_le_bytes());
@@ -405,11 +410,28 @@ impl SignedEvidentialReceipt {
         }
         Ok(())
     }
+
+    /// Verifica a assinatura `ML-DSA-65` contra chaves pinadas e exige correspondência exata
+    /// com a `WorkloadIdentity` esperada em modo fail-closed.
+    pub fn verify_with_pinned_keys_and_workload(
+        &self,
+        pinned_public_keys: &[Vec<u8>],
+        expected_workload_identity: &WorkloadIdentity,
+    ) -> Result<(), EvidentialError> {
+        expected_workload_identity
+            .validate()
+            .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
+        self.verify_with_pinned_keys(pinned_public_keys)?;
+        if &self.workload_identity != expected_workload_identity {
+            return Err(EvidentialError::WorkloadIdentityMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// Comandos NDJSON aceitos no Unix domain socket evidencial dedicado (`0o600`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum EvidentialIpcCommand {
     Health,
@@ -698,9 +720,7 @@ impl EvidentialService {
             }
             let (mmr_root, leaf_index, anchor_ref, persisted_wi) = self.load_persisted_meta(id)?;
             if persisted_wi != workload_identity {
-                return Err(EvidentialError::InvalidWorkloadIdentity(
-                    "same record_hash bound to different WorkloadIdentity".into(),
-                ));
+                return Err(EvidentialError::WorkloadIdentityMismatch);
             }
             let mmr_len = self.graph.mmr_len().await;
             return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref, persisted_wi);
@@ -895,6 +915,9 @@ impl EvidentialService {
         anchor_ref: String,
         workload_identity: WorkloadIdentity,
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
+        workload_identity
+            .validate()
+            .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
         let mut receipt = SignedEvidentialReceipt {
             record_hash,
             mmr_root,
@@ -1244,7 +1267,18 @@ pub async fn send_evidential_ipc_command_pinned(
 
     if resp.ok {
         if let Some(ref receipt) = resp.receipt {
-            receipt.verify_with_pinned_keys(pinned_public_keys)?;
+            match cmd {
+                EvidentialIpcCommand::Append {
+                    workload_identity: Some(ref expected_wi),
+                    ..
+                } => {
+                    receipt
+                        .verify_with_pinned_keys_and_workload(pinned_public_keys, expected_wi)?;
+                }
+                _ => {
+                    receipt.verify_with_pinned_keys(pinned_public_keys)?;
+                }
+            }
         }
     }
     Ok(resp)
