@@ -1726,3 +1726,156 @@ export function validateReplicationBundleV1(bundle) {
   }
   return bundle;
 }
+
+export const THRESHOLD_LOCK_STATUS = Object.freeze({
+  LOCKED: 'LOCKED',
+  REJECTED_THRESHOLD_MUTATION: 'REJECTED_THRESHOLD_MUTATION',
+});
+export const THRESHOLD_VIOLATION_TAU = 'HOLD';
+export const THRESHOLD_VIOLATION_REASON = 'THRESHOLD_MUTATION_POST_LOCK';
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+function cloneAndFreeze(value) {
+  if (Array.isArray(value)) return Object.freeze(value.map(cloneAndFreeze));
+  if (isPlainObject(value)) {
+    const copy = {};
+    for (const key of Object.keys(value).sort()) copy[key] = cloneAndFreeze(value[key]);
+    return Object.freeze(copy);
+  }
+  return value;
+}
+function collectMutatedFields(expected, observed, prefix = '') {
+  if (expected === observed) return [];
+  if (Array.isArray(expected) && Array.isArray(observed)) {
+    return canonical(expected) === canonical(observed) ? [] : [prefix || 'root'];
+  }
+  if (isPlainObject(expected) && isPlainObject(observed)) {
+    const keys = new Set([...Object.keys(expected), ...Object.keys(observed)]);
+    const mutated = [];
+    for (const key of [...keys].sort()) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (!Object.hasOwn(expected, key) || !Object.hasOwn(observed, key)) {
+        mutated.push(path);
+      } else {
+        mutated.push(...collectMutatedFields(expected[key], observed[key], path));
+      }
+    }
+    return mutated;
+  }
+  return [prefix || 'root'];
+}
+
+export class ThresholdMutationError extends Error {
+  constructor(message, {
+    protocolDigest = null,
+    expectedDigest = null,
+    observedDigest = null,
+    checkpoint = 'checkpoint',
+    mutatingFields = [],
+  } = {}) {
+    super(message);
+    this.name = 'ThresholdMutationError';
+    this.status = THRESHOLD_LOCK_STATUS.REJECTED_THRESHOLD_MUTATION;
+    this.code = THRESHOLD_LOCK_STATUS.REJECTED_THRESHOLD_MUTATION;
+    this.tau = THRESHOLD_VIOLATION_TAU;
+    this.reason = THRESHOLD_VIOLATION_REASON;
+    this.protocolDigest = protocolDigest;
+    this.expectedDigest = expectedDigest;
+    this.observedDigest = observedDigest;
+    this.checkpoint = checkpoint;
+    const fields = Object.freeze([...new Set(mutatingFields)].sort());
+    const receiptBody = {
+      tau: THRESHOLD_VIOLATION_TAU,
+      status: THRESHOLD_LOCK_STATUS.REJECTED_THRESHOLD_MUTATION,
+      reason: THRESHOLD_VIOLATION_REASON,
+      protocolDigest,
+      expectedDigest,
+      observedDigest,
+      checkpoint,
+      mutatingFields: fields,
+    };
+    this.receipt = Object.freeze({
+      ...receiptBody,
+      receiptDigest: hash('ARKHE:THRESHOLD_LOCK_VIOLATION:v1\0' + canonical(receiptBody)),
+    });
+  }
+}
+
+export class ThresholdLockGuard {
+  constructor({ protocolDigest, lockedThresholds } = {}) {
+    const normalizedDigest = typeof protocolDigest === 'string' ? protocolDigest.trim().toLowerCase() : '';
+    if (!/^[a-f0-9]{64}$/.test(normalizedDigest)) {
+      throw new ThresholdMutationError(
+        'REJECTED_THRESHOLD_MUTATION: protocolDigest SHA-256 inválido ou ausente para trava de limiares.',
+        { protocolDigest: normalizedDigest || null, checkpoint: 'lock_init', mutatingFields: ['protocolDigest'] },
+      );
+    }
+    if (!isPlainObject(lockedThresholds) || Object.keys(lockedThresholds).length === 0) {
+      throw new ThresholdMutationError(
+        'REJECTED_THRESHOLD_MUTATION: lockedThresholds deve ser um objeto não vazio para iniciar a trava imutável.',
+        { protocolDigest: normalizedDigest, checkpoint: 'lock_init', mutatingFields: ['lockedThresholds'] },
+      );
+    }
+    this.protocolDigest = normalizedDigest;
+    this.lockedThresholds = cloneAndFreeze(lockedThresholds);
+    this.thresholdsDigest = hash(this.lockedThresholds);
+    Object.freeze(this);
+  }
+
+  assertUnchanged(currentConfig, { checkpoint = 'checkpoint' } = {}) {
+    if (!isPlainObject(currentConfig)) {
+      throw new ThresholdMutationError(
+        `REJECTED_THRESHOLD_MUTATION: configuração atual inválida no checkpoint '${checkpoint}'.`,
+        {
+          protocolDigest: this.protocolDigest,
+          expectedDigest: this.thresholdsDigest,
+          observedDigest: null,
+          checkpoint,
+          mutatingFields: ['currentConfig'],
+        },
+      );
+    }
+    if (Object.hasOwn(currentConfig, 'protocolDigest')) {
+      const currentProtocolDigest = typeof currentConfig.protocolDigest === 'string'
+        ? currentConfig.protocolDigest.trim().toLowerCase()
+        : null;
+      if (currentProtocolDigest !== this.protocolDigest) {
+        throw new ThresholdMutationError(
+          `REJECTED_THRESHOLD_MUTATION: divergência de protocolDigest SHA-256 no checkpoint '${checkpoint}'.`,
+          {
+            protocolDigest: this.protocolDigest,
+            expectedDigest: this.protocolDigest,
+            observedDigest: currentProtocolDigest,
+            checkpoint,
+            mutatingFields: ['protocolDigest'],
+          },
+        );
+      }
+    }
+    const candidateThresholds = Object.hasOwn(currentConfig, 'lockedThresholds') && isPlainObject(currentConfig.lockedThresholds)
+      ? currentConfig.lockedThresholds
+      : currentConfig;
+    const observedDigest = hash(candidateThresholds);
+    if (observedDigest !== this.thresholdsDigest || canonical(candidateThresholds) !== canonical(this.lockedThresholds)) {
+      const mutatingFields = collectMutatedFields(this.lockedThresholds, candidateThresholds);
+      throw new ThresholdMutationError(
+        `REJECTED_THRESHOLD_MUTATION: mutação pós-trava detectada no checkpoint '${checkpoint}' (${mutatingFields.join(', ') || 'config'}).`,
+        {
+          protocolDigest: this.protocolDigest,
+          expectedDigest: this.thresholdsDigest,
+          observedDigest,
+          checkpoint,
+          mutatingFields,
+        },
+      );
+    }
+    return Object.freeze({
+      ok: true,
+      protocolDigest: this.protocolDigest,
+      thresholdsDigest: this.thresholdsDigest,
+      checkpoint,
+    });
+  }
+}

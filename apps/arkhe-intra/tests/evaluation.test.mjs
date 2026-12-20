@@ -920,6 +920,162 @@ test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async
   }
 });
 
+test('test_worker_aborts_on_threshold_mutation_post_lock',async()=>{
+  const { spawn } = await import('node:child_process');
+  const {
+    ThresholdLockGuard,
+    ThresholdMutationError,
+    THRESHOLD_LOCK_STATUS,
+    THRESHOLD_VIOLATION_TAU,
+    THRESHOLD_VIOLATION_REASON,
+  } = await import('../lib/evaluation-core.mjs');
+  const { evaluateWorker } = await import('../lib/evaluation-worker.mjs');
+
+  const tasks = [
+    { id: 'task-r-1', split: 'fresh', domain: 'reasoning', task: { domain: 'reasoning', expression: 7 }, expected: 7 },
+    { id: 'task-r-2', split: 'fresh', domain: 'reasoning', task: { domain: 'reasoning', expression: 11 }, expected: 11 },
+  ];
+  const preregisteredPolicy = { ...policy, minimumGain: 0.05, maximumP: 0.05 };
+  const preregisteredStopping = { taskTimeoutMs: 1500, buildTimeoutMs: 1500, sessionTimeoutMs: 5000, maxToolCalls: 4 };
+  const preregisteredSeeds = { retentionSeed: 'seed-ret-1', cycleSeed: 'seed-cyc-1', taskCommitment: hash(tasks.map(t => t.id)) };
+  const preregisteredDigest = hash({
+    protocol: 'arkhe-capability-evaluation/v1',
+    policy: preregisteredPolicy,
+    stoppingCriteria: preregisteredStopping,
+    seeds: preregisteredSeeds,
+  });
+
+  // 1. Contrato ThresholdLockGuard: aceita configuração intacta e rejeita mutação de limiar/critério/seed/digest
+  const guard = new ThresholdLockGuard({
+    protocolDigest: preregisteredDigest,
+    lockedThresholds: {
+      policy: preregisteredPolicy,
+      stoppingCriteria: preregisteredStopping,
+      seeds: preregisteredSeeds,
+    },
+  });
+  const okCheck = guard.assertUnchanged({
+    policy: { ...preregisteredPolicy },
+    stoppingCriteria: { ...preregisteredStopping },
+    seeds: { ...preregisteredSeeds },
+  });
+  assert.equal(okCheck.ok, true);
+  assert.equal(okCheck.protocolDigest, preregisteredDigest);
+  assert.throws(
+    () => guard.assertUnchanged({
+      policy: { ...preregisteredPolicy, minimumGain: 0.01 },
+      stoppingCriteria: preregisteredStopping,
+      seeds: preregisteredSeeds,
+    }),
+    err => err instanceof ThresholdMutationError
+      && err.status === THRESHOLD_LOCK_STATUS.REJECTED_THRESHOLD_MUTATION
+      && err.tau === THRESHOLD_VIOLATION_TAU
+      && err.reason === THRESHOLD_VIOLATION_REASON
+      && err.receipt.tau === 'HOLD'
+      && err.receipt.reason === 'THRESHOLD_MUTATION_POST_LOCK'
+      && err.receipt.mutatingFields.includes('policy.minimumGain'),
+  );
+  assert.throws(
+    () => guard.assertUnchanged({
+      policy: preregisteredPolicy,
+      stoppingCriteria: preregisteredStopping,
+      seeds: { ...preregisteredSeeds, cycleSeed: 'mutated-seed' },
+    }),
+    err => err instanceof ThresholdMutationError && err.receipt.mutatingFields.includes('seeds.cycleSeed'),
+  );
+
+  // Helper para criar um worker Node real falando o protocolo arkhe-eval-worker/v1
+  const spawnProtocolWorker = (extraPayload = null) => spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+      rl.on('line', line => {
+        const req = JSON.parse(line);
+        const answer = req.task.expression;
+        const msg = { id: req.id, response: { answer } };
+        const extra = ${JSON.stringify(extraPayload)};
+        if (extra) Object.assign(msg, extra);
+        process.stdout.write(JSON.stringify(msg) + '\\n');
+      });
+      `,
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+
+  // 2. Mutação de limiar no meio da rodada (entre tarefa 1 e tarefa 2) aborta fail-closed
+  const mutablePolicy = { ...preregisteredPolicy };
+  let configReads = 0;
+  await assert.rejects(
+    () => evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+      protocolDigest: preregisteredDigest,
+      policy: mutablePolicy,
+      stoppingCriteria: { ...preregisteredStopping },
+      seeds: { ...preregisteredSeeds },
+      getConfig: () => {
+        configReads += 1;
+        // Após o início da rodada e processamento da 1ª tarefa, tenta mutar o limiar dinamicamente
+        if (configReads >= 4) {
+          mutablePolicy.minimumGain = 0.001;
+        }
+        return {
+          policy: mutablePolicy,
+          stoppingCriteria: preregisteredStopping,
+          seeds: preregisteredSeeds,
+        };
+      },
+      spawnWorker: () => spawnProtocolWorker(),
+      cleanupWorker: async () => {},
+    }),
+    err => {
+      assert.ok(err instanceof ThresholdMutationError);
+      assert.equal(err.status, 'REJECTED_THRESHOLD_MUTATION');
+      assert.equal(err.tau, 'HOLD');
+      assert.equal(err.reason, 'THRESHOLD_MUTATION_POST_LOCK');
+      assert.equal(err.protocolDigest, preregisteredDigest);
+      assert.equal(err.receipt.tau, 'HOLD');
+      assert.equal(err.receipt.status, 'REJECTED_THRESHOLD_MUTATION');
+      assert.equal(err.receipt.reason, 'THRESHOLD_MUTATION_POST_LOCK');
+      assert.equal(err.receipt.protocolDigest, preregisteredDigest);
+      assert.ok(err.receipt.mutatingFields.includes('policy.minimumGain'));
+      assert.match(err.receipt.receiptDigest, /^[a-f0-9]{64}$/);
+      return true;
+    },
+  );
+
+  // 3. Tentativa de sobrescrita dinâmica de limiar enviada pelo próprio worker aborta fail-closed
+  await assert.rejects(
+    () => evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+      protocolDigest: preregisteredDigest,
+      policy: { ...preregisteredPolicy },
+      stoppingCriteria: { ...preregisteredStopping },
+      seeds: { ...preregisteredSeeds },
+      spawnWorker: () => spawnProtocolWorker({ thresholds: { minimumGain: 0.0 } }),
+      cleanupWorker: async () => {},
+    }),
+    err => err instanceof ThresholdMutationError
+      && err.status === 'REJECTED_THRESHOLD_MUTATION'
+      && err.tau === 'HOLD'
+      && err.reason === 'THRESHOLD_MUTATION_POST_LOCK'
+      && err.receipt.mutatingFields.includes('policy.minimumGain'),
+  );
+
+  // 4. Rodada íntegra sem mutação conclui normalmente e preserva o digest da trava
+  const cleanResult = await evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+    protocolDigest: preregisteredDigest,
+    policy: { ...preregisteredPolicy },
+    stoppingCriteria: { ...preregisteredStopping },
+    seeds: { ...preregisteredSeeds },
+    spawnWorker: () => spawnProtocolWorker(),
+    cleanupWorker: async () => {},
+  });
+  assert.deepEqual(cleanResult.outcomes, { 'task-r-1': true, 'task-r-2': true });
+  assert.equal(cleanResult.protocolDigest, preregisteredDigest);
+  assert.match(cleanResult.thresholdLockDigest, /^[a-f0-9]{64}$/);
+});
+
 test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
   evaluationTables();
   const {
