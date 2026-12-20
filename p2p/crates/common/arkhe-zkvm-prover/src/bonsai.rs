@@ -1,6 +1,6 @@
 use crate::{
-    encode_canonical_risc0_seal, guest_image_id, sha256_bytes, ProofOutput, ProverError,
-    RISC0_GROTH16_SELECTOR,
+    encode_canonical_risc0_seal, guest_image_id, sha256_bytes, verify_journal_header, ProofOutput,
+    ProverError, RISC0_GROTH16_SELECTOR,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,7 @@ pub(crate) async fn prove_via_bonsai(
     poll_interval_ms: u64,
     timeout_secs: u64,
     input_frame: Vec<u8>,
+    expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
 ) -> Result<ProofOutput, ProverError> {
     let base = api_url.trim_end_matches('/');
@@ -324,6 +325,7 @@ pub(crate) async fn prove_via_bonsai(
         }
     };
 
+    verify_journal_header(&snark_payload.journal, expected_workload_id)?;
     if snark_payload.journal != expected_public_values {
         return Err(ProverError::JournalMismatch);
     }

@@ -3,11 +3,14 @@ use arkhe_zkvm_guest::{
     compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
     tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
     verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote,
-    GuestError, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
-    InferenceClaimInput, SettlementBatchInput, SettlementVoucher, TdxQuoteCollateralInput,
-    ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_FIPS204_CONTEXT,
-    TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256, TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET,
-    TDX_DCAP_QUOTE_VERSION_4, TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX,
+    GuestError, GuestJournalHeader, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest,
+    GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
+    TdxQuoteCollateralInput, ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT,
+    BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID, INFERENCE_CLAIM_WORKLOAD_DOMAIN,
+    INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_DOMAIN,
+    SETTLEMENT_WORKLOAD_ID, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256, TDX_DCAP_MIN_QUOTE_LEN,
+    TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4, TDX_DCAP_REPORT_DATA_OFFSET,
+    TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use fips204::ml_dsa_65;
@@ -71,6 +74,17 @@ fn test_guest_verifies_real_mldsa65_settlement_batch_and_rejects_forgeries() {
     };
 
     let public_values = verify_mldsa65_settlement_batch(&batch).expect("valid batch must verify");
+    assert_eq!(
+        public_values.header,
+        GuestJournalHeader {
+            workload_id: SETTLEMENT_WORKLOAD_ID,
+            abi_version: ZKVM_JOURNAL_ABI_VERSION,
+        }
+    );
+    assert_eq!(
+        SETTLEMENT_WORKLOAD_ID,
+        hash_blake3(SETTLEMENT_WORKLOAD_DOMAIN)
+    );
     assert_eq!(public_values.chain_id, chain_id);
     assert_eq!(public_values.verifying_contract, verifying_contract);
     assert_eq!(public_values.channel_id, channel_id);
@@ -78,9 +92,13 @@ fn test_guest_verifies_real_mldsa65_settlement_batch_and_rejects_forgeries() {
     assert_eq!(public_values.cumulative_amount, 950);
     assert_eq!(public_values.nonce, 3);
 
-    // ABI encoding must be exactly 6 x 32 = 192 bytes matching PaymentChannel.sol
+    // Codificação ABI deve ter exatamente 8 x 32 = 256 bytes (prefixo GuestJournalHeader + 6 palavras)
     let abi = execute_guest_request(&GuestRequest::SettlementBatch(batch.clone())).unwrap();
-    assert_eq!(abi.len(), 192);
+    assert_eq!(abi.len(), 256);
+    assert_eq!(
+        GuestJournalHeader::abi_decode_prefix(&abi).unwrap(),
+        public_values.header
+    );
 
     // Reject wrong sender_pubkey_hash
     let mut wrong_pk_hash = batch.clone();
@@ -190,15 +208,30 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
     };
 
     let pv = verify_openclaw_bft_quorum(&input).expect("valid OpenCLAW BFT QC must verify");
+    assert_eq!(
+        pv.header,
+        GuestJournalHeader {
+            workload_id: BFT_QUORUM_WORKLOAD_ID,
+            abi_version: ZKVM_JOURNAL_ABI_VERSION,
+        }
+    );
+    assert_eq!(
+        BFT_QUORUM_WORKLOAD_ID,
+        hash_blake3(BFT_QUORUM_WORKLOAD_DOMAIN)
+    );
     assert_eq!(pv.validator_set_hash, validator_set_hash);
     assert_eq!(pv.epoch, 1);
     assert_eq!(pv.signed_weight, 3);
     assert_eq!(pv.total_weight, 4);
     assert!(pv.approve);
 
-    // ABI encoding must be exactly 10 x 32 = 320 bytes matching Governance.sol
+    // Codificação ABI deve ter exatamente 12 x 32 = 384 bytes (prefixo GuestJournalHeader + 10 palavras)
     let abi = execute_guest_request(&GuestRequest::BftQuorum(input.clone())).unwrap();
-    assert_eq!(abi.len(), 320);
+    assert_eq!(abi.len(), 384);
+    assert_eq!(
+        GuestJournalHeader::abi_decode_prefix(&abi).unwrap(),
+        pv.header
+    );
 
     // Reject wrong expected_validator_set_hash
     let mut wrong_vs = input.clone();
@@ -271,7 +304,23 @@ fn test_guest_verifies_afir_inference_claim() {
         zkml_input: None,
     };
     let afir_pv = verify_inference_claim(&afir).expect("valid AFiR claim must verify");
-    assert_eq!(afir_pv.abi_encode().len(), 256);
+    assert_eq!(
+        afir_pv.header,
+        GuestJournalHeader {
+            workload_id: INFERENCE_CLAIM_WORKLOAD_ID,
+            abi_version: ZKVM_JOURNAL_ABI_VERSION,
+        }
+    );
+    assert_eq!(
+        INFERENCE_CLAIM_WORKLOAD_ID,
+        hash_blake3(INFERENCE_CLAIM_WORKLOAD_DOMAIN)
+    );
+    let afir_abi = afir_pv.abi_encode();
+    assert_eq!(afir_abi.len(), 320);
+    assert_eq!(
+        GuestJournalHeader::abi_decode_prefix(&afir_abi).unwrap(),
+        afir_pv.header
+    );
 
     // Rejeição fail-closed de assinatura AFiR com contexto FIPS 204 vazio (&[])
     let mut empty_ctx_afir = afir.clone();

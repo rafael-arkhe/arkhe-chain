@@ -8,8 +8,8 @@
 
 use crate::{
     http_auth::{
-        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthConfig,
-        JtiReplayCache,
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, FencingEpochGuard,
+        HttpAuthConfig, JtiReplayCache,
     },
     http_error::{resolve_locale, HttpApiError},
     portable_wer::{InMemoryEd25519Signer, WerSigner},
@@ -1132,6 +1132,7 @@ struct AuthenticatedAp2Tenant(String);
 
 fn authenticate_ap2_service_request(
     headers: &HeaderMap,
+    method: &axum::http::Method,
     auth_config: &HttpAuthConfig,
     locale: arkhe_l10n::Locale,
 ) -> Result<String, HttpApiError> {
@@ -1142,7 +1143,9 @@ fn authenticate_ap2_service_request(
             allow_static_dev_token: false,
             static_token: "",
             static_actor: "",
-            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+            jti_replay_cache: &auth_config.jti_replay_cache,
+            fencing_epoch_guard: &auth_config.fencing_epoch_guard,
+            require_fencing_epoch: crate::http_auth::is_mutating_http_method(method),
         },
         locale,
     )?;
@@ -1156,7 +1159,8 @@ async fn ap2_service_auth_middleware(
     next: Next,
 ) -> Response {
     let locale = resolve_locale(request.headers());
-    match authenticate_ap2_service_request(request.headers(), &state.auth, locale) {
+    match authenticate_ap2_service_request(request.headers(), request.method(), &state.auth, locale)
+    {
         Ok(tenant_id) => {
             request
                 .extensions_mut()
@@ -1262,6 +1266,7 @@ pub struct HttpAp2RoleConnector {
     client: reqwest::Client,
     delegation_key: Vec<u8>,
     issuer: String,
+    fencing_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl HttpAp2RoleConnector {
@@ -1285,11 +1290,32 @@ impl HttpAp2RoleConnector {
             client,
             delegation_key,
             issuer: "arkhe-runtime".to_owned(),
+            fencing_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn next_fencing_epoch(&self) -> u64 {
+        let now_micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros().clamp(1, u64::MAX as u128) as u64)
+            .unwrap_or(1);
+        let mut prev = self.fencing_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let next = prev.saturating_add(1).max(now_micros);
+            match self.fencing_epoch.compare_exchange_weak(
+                prev,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     fn mint_delegated_bearer(&self, tenant_id: &str) -> Result<String, String> {
@@ -1314,10 +1340,12 @@ impl HttpAp2RoleConnector {
     pub async fn request_challenge(&self, tenant_id: &str) -> Result<Ap2ChallengeResponse, String> {
         let url = format!("{}/v1/ap2/challenge", self.base_url);
         let token = self.mint_delegated_bearer(tenant_id)?;
+        let epoch = self.next_fencing_epoch();
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&token)
+            .header(crate::http_auth::HEADER_FENCING_EPOCH, epoch.to_string())
             .send()
             .await
             .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
@@ -1340,10 +1368,12 @@ impl HttpAp2RoleConnector {
     ) -> Result<Ap2AttestResponse, String> {
         let url = format!("{}/v1/ap2/attest", self.base_url);
         let token = self.mint_delegated_bearer(tenant_id)?;
+        let epoch = self.next_fencing_epoch();
         let resp = self
             .client
             .post(&url)
             .bearer_auth(&token)
+            .header(crate::http_auth::HEADER_FENCING_EPOCH, epoch.to_string())
             .json(request)
             .send()
             .await
@@ -1366,6 +1396,7 @@ struct RuntimeAp2ProxyState {
 
 fn authenticate_proxy_request(
     headers: &HeaderMap,
+    method: &axum::http::Method,
     auth_config: &HttpAuthConfig,
     locale: arkhe_l10n::Locale,
 ) -> Result<String, HttpApiError> {
@@ -1376,7 +1407,9 @@ fn authenticate_proxy_request(
             allow_static_dev_token: auth_config.allow_static_dev_token,
             static_token: &auth_config.static_token,
             static_actor: &auth_config.static_actor,
-            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+            jti_replay_cache: &auth_config.jti_replay_cache,
+            fencing_epoch_guard: &auth_config.fencing_epoch_guard,
+            require_fencing_epoch: crate::http_auth::is_mutating_http_method(method),
         },
         locale,
     )?;
@@ -1405,7 +1438,7 @@ async fn ap2_proxy_auth_middleware(
     next: Next,
 ) -> Response {
     let locale = resolve_locale(request.headers());
-    match authenticate_proxy_request(request.headers(), &state.auth, locale) {
+    match authenticate_proxy_request(request.headers(), request.method(), &state.auth, locale) {
         Ok(tenant_id) => {
             request
                 .extensions_mut()
@@ -1486,6 +1519,7 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         allow_static_dev_token: false,
         delegation_key: Some(connector.delegation_key.clone()),
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
     });
     ap2_role_client_router_with_auth(connector, auth_config)
 }

@@ -59,6 +59,19 @@
     },
     {
       "inputs": [],
+      "name": "MIN_REPLICATOR_QUORUM_FLOOR",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "admin",
       "outputs": [
         {
@@ -67,6 +80,19 @@
           "type": "address"
         }
       ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "assertConsensusVerdictActive",
+      "outputs": [],
       "stateMutability": "view",
       "type": "function"
     },
@@ -174,6 +200,62 @@
             }
           ],
           "internalType": "struct AegisPolicyRegistry.TypedClaim",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getConsensusVerdict",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "verdictHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "enum AegisPolicyRegistry.VerdictStatus",
+              "name": "status",
+              "type": "uint8"
+            },
+            {
+              "internalType": "uint256",
+              "name": "attestationCount",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "firstAttestedAt",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct AegisPolicyRegistry.ConsensusVerdict",
           "name": "",
           "type": "tuple"
         }
@@ -495,6 +577,30 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "hasAttested",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "policyId",
           "type": "bytes32"
         },
@@ -515,6 +621,30 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isConsensusVerdictActive",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "active",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -582,6 +712,19 @@
         }
       ],
       "name": "latestVersion",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "minReplicatorQuorum",
       "outputs": [
         {
           "internalType": "uint256",
@@ -900,6 +1043,19 @@
           "type": "uint256"
         }
       ],
+      "name": "setMinReplicatorQuorum",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "newQuorum",
+          "type": "uint256"
+        }
+      ],
       "name": "setOodDemotionQuorum",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -915,6 +1071,40 @@
       ],
       "name": "setRelayer",
       "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        }
+      ],
+      "name": "submitReplicationAttestation",
+      "outputs": [
+        {
+          "internalType": "enum AegisPolicyRegistry.VerdictStatus",
+          "name": "status",
+          "type": "uint8"
+        },
+        {
+          "internalType": "uint256",
+          "name": "attestationCount",
+          "type": "uint256"
+        }
+      ],
       "stateMutability": "nonpayable",
       "type": "function"
     },
@@ -1028,6 +1218,43 @@
         }
       ],
       "name": "ClaimRegistered",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "attestationCount",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "activatedAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "ConsensusVerdictActivated",
       "type": "event"
     },
     {
@@ -1243,6 +1470,25 @@
           "internalType": "uint256",
           "name": "newQuorum",
           "type": "uint256"
+        }
+      ],
+      "name": "MinReplicatorQuorumUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "previousQuorum",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "newQuorum",
+          "type": "uint256"
         },
         {
           "indexed": true,
@@ -1421,6 +1667,55 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "verdictHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "replicator",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "attestationCount",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "requiredQuorum",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum AegisPolicyRegistry.VerdictStatus",
+          "name": "status",
+          "type": "uint8"
+        }
+      ],
+      "name": "ReplicationAttestationSubmitted",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "skillId",
           "type": "bytes32"
         },
@@ -1477,6 +1772,11 @@
     },
     {
       "inputs": [],
+      "name": "DuplicateReplicatorAttestation",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "EdgeAlreadyExists",
       "type": "error"
     },
@@ -1488,6 +1788,11 @@
     {
       "inputs": [],
       "name": "EmergencyRevokeNotPending",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InsufficientReplicatorQuorum",
       "type": "error"
     },
     {
@@ -1577,7 +1882,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "33d1429eb2baf09ca183a0f74ef2b972c0567df78535405fc55525cb2699c682",
+  "abi_sha256": "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
   "contract": "AegisPolicyRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

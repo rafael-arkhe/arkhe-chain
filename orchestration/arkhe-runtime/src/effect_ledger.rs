@@ -352,3 +352,177 @@ pub fn canonical_schema_digest_sha256() -> String {
     hasher.update(json.as_bytes());
     hex::encode(hasher.finalize())
 }
+
+/// Separador de domínio criptográfico para derivar `operation_id` canônico de ordens de quarentena L10.
+pub const QUARANTINE_OPERATION_ID_DOMAIN: &[u8] = b"ARKHE:QUARANTINE:OPERATION_ID:v1\0";
+
+/// Deriva um `operation_id` determinístico de 64 caracteres hexadecimais minúsculos
+/// a partir de um `order_id` de quarentena L10 para compatibilidade com [`EffectLedgerTransitionRecord`].
+#[must_use]
+pub fn quarantine_operation_id_hex(order_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(QUARANTINE_OPERATION_ID_DOMAIN);
+    hasher.update(order_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Representação JSON serializável e canônica de uma `NetworkQuarantineOrder` assinada
+/// para persistência durável no ledger transacional de quarentena L10.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineOrderSnapshot {
+    pub protocol_version: String,
+    pub order_id: String,
+    pub issuer_hub_id: String,
+    pub region_id: String,
+    pub reason: String,
+    pub coherence_score_e6: u64,
+    pub threshold_e6: u64,
+    pub issued_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+    #[serde(default)]
+    pub ood_hold_state: i32,
+}
+
+/// Entrada transacional de quarentena L10 vinculada à máquina de estados [`EffectLedgerState`].
+///
+/// Governa o ciclo de vida `Prepare -> Execute -> Commit | ReconciliationRequired | Compensate`
+/// por `order_id` e lista determinística de `peer_hub_ids` pendentes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineLedgerEntry {
+    pub order_id: String,
+    pub operation_id: String,
+    pub state: EffectLedgerState,
+    pub fence: u64,
+    pub pending_peer_hub_ids: Vec<String>,
+    pub acked_peer_hub_ids: Vec<String>,
+    pub order: QuarantineOrderSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_at_unix: i64,
+}
+
+impl QuarantineLedgerEntry {
+    /// Retorna `true` se a entrada ainda exige reconciliação ou conclusão fail-closed
+    /// (qualquer estado não terminal: `Prepare`, `Execute` ou `ReconciliationRequired`).
+    #[must_use]
+    pub const fn requires_reconciliation(&self) -> bool {
+        !self.state.is_terminal()
+    }
+
+    /// Retorna `true` se a entrada mantém a quarentena local ativa em `now_unix`.
+    ///
+    /// Entradas não terminais (`Prepare`, `Execute`, `ReconciliationRequired`) permanecem
+    /// ativas em modo estritamente fail-closed independentemente de `expires_at_unix`
+    /// até reconciliação confirmada (`Commit` ou `Compensate`).
+    #[must_use]
+    pub fn is_quarantine_active(&self, now_unix: i64) -> bool {
+        match self.state {
+            EffectLedgerState::Prepare
+            | EffectLedgerState::Execute
+            | EffectLedgerState::ReconciliationRequired => true,
+            EffectLedgerState::Commit => self.order.expires_at_unix > now_unix,
+            EffectLedgerState::Compensate => false,
+        }
+    }
+}
+
+/// Erros determinísticos fail-closed do armazenamento transacional de quarentena L10.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QuarantineLedgerError {
+    #[error("FAIL_CLOSED: erro de contrato do Effect Ledger na quarentena L10: {0}")]
+    Contract(#[from] EffectLedgerError),
+    #[error("FAIL_CLOSED: ordem de quarentena '{0}' já existe no QuarantineLedgerStore")]
+    DuplicateOrder(String),
+    #[error("FAIL_CLOSED: ordem de quarentena '{0}' não encontrada no QuarantineLedgerStore")]
+    OrderNotFound(String),
+    #[error("FAIL_CLOSED: erro de persistência WAL no QuarantineLedgerStore: {0}")]
+    Persistence(String),
+    #[error("FAIL_CLOSED: WAL corrompido no QuarantineLedgerStore: {0}")]
+    CorruptedWal(String),
+    #[error("FAIL_CLOSED: lock interno envenenado no QuarantineLedgerStore")]
+    LockPoisoned,
+}
+
+/// Interface durável do coordenador para governar o ciclo de vida da quarentena L10
+/// sobre a máquina de estados canônica [`EffectLedgerState`].
+pub trait QuarantineLedgerStore: Send + Sync {
+    /// Registra uma nova ordem de quarentena no estado inicial `Prepare` antes de iniciar
+    /// qualquer RPC de fan-out para peers.
+    fn prepare(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
+
+    /// Aplica uma transição validada `from -> to_state` (`Execute`, `Commit`,
+    /// `ReconciliationRequired` ou `Compensate`) seguindo [`CANONICAL_EFFECT_TRANSITIONS`]
+    /// e [`EffectLedgerTransitionRecord`] com persistência durável (`fsync`).
+    #[allow(clippy::too_many_arguments)]
+    fn transition(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
+
+    /// Atualiza o progresso parcial de peers confirmados enquanto a entrada permanece
+    /// em `ReconciliationRequired` (exigindo ao menos um peer ainda pendente).
+    fn record_reconciliation_progress(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
+
+    /// Consulta a entrada atual de uma ordem específica pelo `order_id`.
+    fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError>;
+
+    /// Lista todas as entradas persistidas no ledger em ordem determinística.
+    fn list_entries(&self) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError>;
+
+    /// Retorna todas as entradas que exigem reconciliação fail-closed
+    /// (`ReconciliationRequired`, `Prepare` ou `Execute`).
+    fn pending_reconciliation_entries(
+        &self,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        Ok(self
+            .list_entries()?
+            .into_iter()
+            .filter(QuarantineLedgerEntry::requires_reconciliation)
+            .collect())
+    }
+
+    /// Retorna a entrada de quarentena ativa mais relevante em `now_unix`.
+    ///
+    /// Prioriza entradas pendentes de reconciliação (`ReconciliationRequired` / `Prepare` /
+    /// `Execute`) em modo fail-closed antes de entradas `Commit` não expiradas.
+    fn latest_active_entry(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let entries = self.list_entries()?;
+        if let Some(pending) = entries
+            .iter()
+            .filter(|entry| entry.requires_reconciliation())
+            .max_by_key(|entry| (entry.updated_at_unix, entry.fence))
+        {
+            return Ok(Some(pending.clone()));
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.is_quarantine_active(now_unix))
+            .max_by_key(|entry| (entry.updated_at_unix, entry.fence)))
+    }
+}

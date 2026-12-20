@@ -31,6 +31,7 @@ pub const CODE_ENVELOPE_REJECTED: &str = "ENVELOPE_REJECTED";
 pub const CODE_ANCHOR_FAILED_WAL_ROLLED_BACK: &str = "ANCHOR_FAILED_WAL_ROLLED_BACK";
 pub const CODE_WAL_PERSIST_FAILED: &str = "WAL_PERSIST_FAILED";
 pub const CODE_SIGNING_FAILED: &str = "SIGNING_FAILED";
+pub const CODE_PERSISTENCE_OVERLOADED: &str = "PERSISTENCE_OVERLOADED";
 pub const CODE_WRITE_BACKPRESSURE: &str = "WRITE_BACKPRESSURE";
 
 /// Erros fail-closed da fronteira do `arkhe-evidential-daemon`.
@@ -60,6 +61,10 @@ pub enum EvidentialError {
     LegacyWalFormat { path: String },
     #[error("falha de WAL evidencial: {0}")]
     Wal(String),
+    #[error("fila de persistência evidencial saturada (fail-closed, capacidade {capacity})")]
+    PersistenceOverloaded { capacity: usize },
+    #[error("actor de persistência evidencial indisponível (fail-closed): {0}")]
+    PersistenceUnavailable(String),
     #[error("falha de I/O IPC: {0}")]
     Io(String),
     #[error("falha de protocolo IPC: {0}")]

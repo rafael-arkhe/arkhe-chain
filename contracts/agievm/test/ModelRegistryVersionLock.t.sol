@@ -20,6 +20,7 @@ contract ModelRegistryVersionLockTest is Test {
     bytes32 private constant GATE_VERSION = keccak256("agievm-version-lock-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-version-lock");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-version-lock-001");
+    bytes32 private constant PREREG_HASH = keccak256("prereg-version-lock-v1");
     bytes private constant PROMPT = bytes("executar inferencia verificada");
     bytes32 private constant ACTIVE_MODEL_UPDATED_TOPIC = keccak256("ActiveModelUpdated(bytes32,bytes32,address)");
 
@@ -72,7 +73,7 @@ contract ModelRegistryVersionLockTest is Test {
         assertEq(registry.activeModelId(), initialModelId);
 
         vm.recordLogs();
-        bytes32 v2Id = registry.registerModelVersion("arkhe-core", "2.0.0", address(modelV2));
+        bytes32 v2Id = registry.registerModelVersion("arkhe-core", "2.0.0", address(modelV2), PREREG_HASH);
         Vm.Log[] memory logsV2 = vm.getRecordedLogs();
 
         assertEq(registry.activeModelId(), initialModelId);
@@ -81,7 +82,7 @@ contract ModelRegistryVersionLockTest is Test {
 
         vm.recordLogs();
         bytes32 v3Id = registry.registerModelVersionWithScheme(
-            "arkhe-core", "3.0.0", address(modelV3), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-core", "3.0.0", address(modelV3), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
         Vm.Log[] memory logsV3 = vm.getRecordedLogs();
 
@@ -111,8 +112,8 @@ contract ModelRegistryVersionLockTest is Test {
     }
 
     function test_register_model_version_is_idempotent_before_gate_and_never_overwrites() public {
-        bytes32 firstId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1));
-        bytes32 secondId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1));
+        bytes32 firstId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1), PREREG_HASH);
+        bytes32 secondId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1), PREREG_HASH);
 
         assertEq(firstId, secondId);
         assertEq(registry.resolve(firstId), address(modelV1));
@@ -122,13 +123,13 @@ contract ModelRegistryVersionLockTest is Test {
 
     function test_register_model_version_reverts_on_address_mismatch() public {
         // 1. Re-registro via registerModelVersion com endereço divergente reverte com ModelAddressMismatch.
-        bytes32 v1Id = registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV1));
+        bytes32 v1Id = registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV1), PREREG_HASH);
         vm.expectRevert(
             abi.encodeWithSelector(
                 ModelRegistry.ModelAddressMismatch.selector, v1Id, address(modelV1), address(modelV2)
             )
         );
-        registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV2));
+        registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV2), PREREG_HASH);
 
         // 2. Modelo pré-registrado via setModel rejeita registerModelVersion e registerModelVersionWithScheme
         //    com endereço divergente antes de mutar _modelProofSchemes ou _versionRecords.
@@ -140,7 +141,7 @@ contract ModelRegistryVersionLockTest is Test {
                 ModelRegistry.ModelAddressMismatch.selector, preRegId, address(modelV1), address(modelV2)
             )
         );
-        registry.registerModelVersion("arkhe-prereg", "1.0.0", address(modelV2));
+        registry.registerModelVersion("arkhe-prereg", "1.0.0", address(modelV2), PREREG_HASH);
         assertFalse(registry.getVersionRecord("arkhe-prereg", "1.0.0").registered);
 
         vm.expectRevert(
@@ -149,7 +150,7 @@ contract ModelRegistryVersionLockTest is Test {
             )
         );
         registry.registerModelVersionWithScheme(
-            "arkhe-prereg", "1.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-prereg", "1.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
         assertEq(registry.proofSchemeOf(preRegId), bytes32(0));
         assertFalse(registry.getVersionRecord("arkhe-prereg", "1.0.0").registered);
@@ -158,7 +159,7 @@ contract ModelRegistryVersionLockTest is Test {
         vm.expectEmit(true, true, false, true, address(registry));
         emit ModelRegistry.ModelVersionRegistered(preRegId, "arkhe-prereg", "1.0.0", address(modelV1));
         bytes32 resolvedId = registry.registerModelVersionWithScheme(
-            "arkhe-prereg", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-prereg", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
         assertEq(resolvedId, preRegId);
         assertEq(registry.resolve(preRegId), address(modelV1));
@@ -219,16 +220,16 @@ contract ModelRegistryVersionLockTest is Test {
     function test_register_model_version_with_scheme_validates_scheme_and_enforces_action_gate_checks() public {
         // Esquema zero deve reverter com InvalidProofSchemeId.
         vm.expectRevert(ModelRegistry.InvalidProofSchemeId.selector);
-        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), bytes32(0));
+        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), bytes32(0), PREREG_HASH);
 
         // Esquema não registrado deve reverter com ProofSchemeNotActive.
         bytes32 unknownScheme = keccak256("UNKNOWN_SCHEME");
         vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ProofSchemeNotActive.selector, unknownScheme));
-        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), unknownScheme);
+        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), unknownScheme, PREREG_HASH);
 
         // Registra versão com BN254+TEE obrigatório.
         bytes32 teeModelId = registry.registerModelVersionWithScheme(
-            "arkhe-zk", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-zk", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
         assertEq(registry.proofSchemeOf(teeModelId), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
         assertEq(
@@ -251,7 +252,7 @@ contract ModelRegistryVersionLockTest is Test {
             )
         );
         registry.registerModelVersionWithScheme(
-            "arkhe-zk", "1.1.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-zk", "1.1.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
 
         ActionGate.GateResult memory resDeprecated =
@@ -262,7 +263,7 @@ contract ModelRegistryVersionLockTest is Test {
 
     function test_bind_model_proof_scheme_rejects_overwrites() public {
         // 1. Modelo registrado sem esquema pode ser vinculado uma única vez.
-        bytes32 v1Id = registry.registerModelVersion("arkhe-bind", "1.0.0", address(modelV1));
+        bytes32 v1Id = registry.registerModelVersion("arkhe-bind", "1.0.0", address(modelV1), PREREG_HASH);
         registry.bindModelProofScheme(v1Id, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
         assertEq(registry.proofSchemeOf(v1Id), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
         assertEq(
@@ -279,14 +280,14 @@ contract ModelRegistryVersionLockTest is Test {
 
         // 2. Modelo registrado via registerModelVersionWithScheme já possui esquema imutável.
         bytes32 v2Id = registry.registerModelVersionWithScheme(
-            "arkhe-bind", "2.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            "arkhe-bind", "2.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, PREREG_HASH
         );
         vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelProofSchemeAlreadyBound.selector, v2Id));
         registry.bindModelProofScheme(v2Id, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
     }
 
     function test_promote_reverts_when_assurance_bundle_hash_is_zero() public {
-        bytes32 v1Id = registry.registerModelVersion("arkhe-assurance", "1.0.0", address(modelV1));
+        bytes32 v1Id = registry.registerModelVersion("arkhe-assurance", "1.0.0", address(modelV1), PREREG_HASH);
         bytes32 weightsHash = keccak256("weights-arkhe-assurance-1.0.0");
         bytes32 wrongWeightsHash = keccak256("weights-arkhe-assurance-mismatch");
         bytes32 assuranceBundleHash = keccak256("f6-assurance-bundle-arkhe-1.0.0");
@@ -345,7 +346,7 @@ contract ModelRegistryVersionLockTest is Test {
 
         // 6. Após vinculação via governança, promote() padrão também passa com requireAssuranceBundleBeforePromote ativo.
         bytes32 v2Id = registry.computeModelId("arkhe-assurance", "2.0.0");
-        registry.registerModel(v2Id, address(modelV2));
+        registry.registerModel(v2Id, address(modelV2), PREREG_HASH);
         registry.bindModelWeightsHash(v2Id, wrongWeightsHash);
         registry.bindModelAssuranceBundleHash(v2Id, wrongWeightsHash, otherAssuranceHash);
         assertEq(registry.modelAssuranceBundleHash(v2Id), otherAssuranceHash);

@@ -14,6 +14,81 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_pt_br_locale as locale_guard  # noqa: E402
 
+EXPECTED_F1_F6_MODULES: tuple[str, ...] = (
+    "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",
+    "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+    "cognition/arkhe-runtime/arkhe_runtime/cognitive_candidate_pipeline.py",
+    "cognition/arkhe-runtime/arkhe_runtime/viability_observatory.py",
+    "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+    "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
+)
+
+EXPECTED_INTRA_EVALUATION_MODULES: tuple[str, ...] = (
+    "apps/arkhe-intra/lib/evaluation-artifacts.mjs",
+    "apps/arkhe-intra/lib/evaluation-core.mjs",
+    "apps/arkhe-intra/lib/evaluation-worker.mjs",
+    "apps/arkhe-intra/lib/evaluations.mjs",
+)
+
+
+def test_scans_f1_f6_and_intra_evaluation_modules_for_ptbr() -> None:
+    default_paths = [ROOT / rel for rel in locale_guard.DEFAULT_TARGETS]
+    collected = locale_guard.collect_files(default_paths)
+    collected_rel = {path.relative_to(ROOT).as_posix() for path in collected}
+
+    for rel in EXPECTED_F1_F6_MODULES:
+        assert rel in collected_rel, f"Módulo F1-F6 ausente em collect_files: {rel}"
+    for rel in EXPECTED_INTRA_EVALUATION_MODULES:
+        assert rel in collected_rel, f"Módulo evaluation*.mjs ausente em collect_files: {rel}"
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        mjs_dir = root / "intra"
+        mjs_dir.mkdir()
+        mjs_clean = mjs_dir / "evaluation-ok.mjs"
+        mjs_clean.write_text(
+            "export const MSG = 'Indicador funcional auditável em pt-BR.';\n",
+            encoding="utf-8",
+        )
+        assert locale_guard.collect_files([mjs_dir]) == [mjs_clean]
+        assert locale_guard.main([str(mjs_dir)]) == 0
+
+        pt_pt_term = "fich" + "eiro"
+        mjs_pt_pt = mjs_dir / "evaluation-ptpt.mjs"
+        mjs_pt_pt.write_text(
+            f"export const ERR = 'Falha ao abrir o {pt_pt_term}';\n",
+            encoding="utf-8",
+        )
+        stderr_pt_pt = io.StringIO()
+        with contextlib.redirect_stderr(stderr_pt_pt):
+            assert locale_guard.main([str(mjs_pt_pt)]) == 1
+        assert "termo pt-PT proibido" in stderr_pt_pt.getvalue()
+        assert pt_pt_term in stderr_pt_pt.getvalue()
+
+        sentience_term = "senci" + "ência"
+        py_anthro = root / "f1_anthro.py"
+        py_anthro.write_text(
+            f'STATUS = "Evidência de {sentience_term} no runtime"\n',
+            encoding="utf-8",
+        )
+        stderr_py_anthro = io.StringIO()
+        with contextlib.redirect_stderr(stderr_py_anthro):
+            assert locale_guard.main([str(py_anthro)]) == 1
+        assert "termo antropomórfico proibido" in stderr_py_anthro.getvalue()
+        assert sentience_term in stderr_py_anthro.getvalue()
+
+        phenom_term = "consci" + "ência fenomenal"
+        mjs_anthro = root / "evaluation-anthro.mjs"
+        mjs_anthro.write_text(
+            f"export const LABEL = `Selo de {phenom_term}`;\n",
+            encoding="utf-8",
+        )
+        stderr_mjs_anthro = io.StringIO()
+        with contextlib.redirect_stderr(stderr_mjs_anthro):
+            assert locale_guard.main([str(mjs_anthro)]) == 1
+        assert "termo antropomórfico proibido" in stderr_mjs_anthro.getvalue()
+        assert phenom_term in stderr_mjs_anthro.getvalue()
+
 
 class CheckPtBrLocaleTests(unittest.TestCase):
     def test_real_repository_default_targets_exist_and_pass(self) -> None:
@@ -22,6 +97,8 @@ class CheckPtBrLocaleTests(unittest.TestCase):
             (
                 "kernel/arkhe-chain/src/main.rs",
                 "kernel/arkhe-chain/src/error.rs",
+                *EXPECTED_F1_F6_MODULES,
+                *EXPECTED_INTRA_EVALUATION_MODULES,
             ),
         )
         for rel in locale_guard.DEFAULT_TARGETS:
@@ -39,6 +116,9 @@ class CheckPtBrLocaleTests(unittest.TestCase):
         self.assertEqual(exit_code, 0, stderr.getvalue())
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn("OK:", stdout.getvalue())
+
+    def test_scans_f1_f6_and_intra_evaluation_modules_for_ptbr_unittest(self) -> None:
+        test_scans_f1_f6_and_intra_evaluation_modules_for_ptbr()
 
     def test_missing_target_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
