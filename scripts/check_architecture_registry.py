@@ -416,6 +416,29 @@ def load_registry(registry_path: Path) -> dict:
                 f"Entrada [excluded_integrations.{integration_id}] deve declarar lista não vazia 'forbidden_patterns'"
             )
 
+    repositories_section = data.get("repositories", {})
+    if isinstance(repositories_section, dict):
+        for short_name, repo_spec in repositories_section.items():
+            if not isinstance(repo_spec, dict) or "forbidden_paths" not in repo_spec:
+                continue
+            forbidden_paths = repo_spec.get("forbidden_paths")
+            if (
+                not isinstance(forbidden_paths, list)
+                or not forbidden_paths
+                or not all(isinstance(p, str) and p.strip() for p in forbidden_paths)
+            ):
+                raise ValueError(
+                    f"Campo [repositories.{short_name}].forbidden_paths deve ser "
+                    "lista não vazia de caminhos relativos"
+                )
+            for idx, raw_path in enumerate(forbidden_paths):
+                stripped = raw_path.strip()
+                if stripped.startswith("/") or ".." in Path(stripped).parts:
+                    raise ValueError(
+                        f"Campo [repositories.{short_name}].forbidden_paths[{idx}]={raw_path!r} "
+                        "inválido (apenas caminhos relativos dentro do repositório são permitidos)"
+                    )
+
     quadratic_spec = data.get("repositories", {}).get("quadratic-agi")
     if isinstance(quadratic_spec, dict):
         if "agi_n1_copilot_python_path" in quadratic_spec:
@@ -731,12 +754,18 @@ def _read_workspace_members(repo_root: Path, manifest_rel: str) -> set[str]:
     workspace_table = manifest.get("workspace")
     if not isinstance(workspace_table, dict):
         return set()
-    members = workspace_table.get("members")
-    if not isinstance(members, list):
-        return set()
     ws_dir = manifest_path.parent
     resolved_root = repo_root.resolve()
     normalized: set[str] = set()
+    pkg_table = manifest.get("package")
+    if isinstance(pkg_table, dict) and isinstance(pkg_table.get("name"), str) and pkg_table["name"].strip():
+        try:
+            normalized.add(ws_dir.resolve().relative_to(resolved_root).as_posix())
+        except ValueError:
+            pass
+    members = workspace_table.get("members")
+    if not isinstance(members, list):
+        return normalized
     for item in members:
         if not isinstance(item, str):
             continue
@@ -1899,6 +1928,37 @@ def validate_cargo_git_pin_ancestry(
     return errors
 
 
+def validate_forbidden_repo_paths(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+) -> list[str]:
+    """Falha fechado se qualquer caminho declarado em `[repositories.<nome>].forbidden_paths` existir no repositório."""
+    errors: list[str] = []
+    repositories = registry.get("repositories", {})
+    if not isinstance(repositories, dict):
+        return errors
+
+    for short_name, spec in sorted(repositories.items()):
+        if not isinstance(spec, dict) or spec.get("repo") != repo_name:
+            continue
+        forbidden_paths = spec.get("forbidden_paths", [])
+        if not isinstance(forbidden_paths, list):
+            continue
+        for raw_path in forbidden_paths:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            rel_path = raw_path.strip().strip("/")
+            candidate = repo_root / rel_path
+            if candidate.exists() or candidate.is_symlink():
+                errors.append(
+                    f"Caminho legado proibido encontrado em {repo_name}: '{rel_path}' está "
+                    f"bloqueado em [repositories.{short_name}].forbidden_paths "
+                    f"(remova o espelho descontinuado)"
+                )
+    return errors
+
+
 def validate_repository(
     repo_root: Path,
     repo_name: str,
@@ -2111,6 +2171,9 @@ def validate_repository(
             f"Espelho OS (AGPL-3.0-only) proibido em {repo_name} (diretório 'os/' encontrado); "
             f"repositório OS canônico único: {os_repo}"
         )
+
+    # 5b. Validar caminhos legados proibidos por repositório (ex.: arkhe-agi-p2p em rbb-arkhe).
+    errors.extend(validate_forbidden_repo_paths(repo_root, repo_name, registry))
 
     # 6. Validar manifesto constitucional, locales/ARCHITECTURE.md e pinos de arkhe-core.
     errors.extend(
