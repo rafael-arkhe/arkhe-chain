@@ -595,7 +595,7 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
     /input,button\{[^}]*border:1px solid (#[0-9a-f]{3,6})/i,
     'govtech/offline.html input,button border',
   );
-  assert.equal(govBorder, '#5c6e52', 'public/govtech/offline.html input,button border must be #5c6e52');
+  assert.equal(govBorder, '#5c6e52', 'govtech/offline.html input,button border must be #5c6e52');
   assert.ok(contrastRatio(govBorder, '#ffffff') >= 3.0);
   assert.ok(contrastRatio(govBorder, '#fcfdfb') >= 3.0);
 
@@ -605,4 +605,258 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
     'govtech/offline.html :focus-visible outline',
   );
   assert.ok(contrastRatio(govFocusOutline, '#ffffff') >= 3.0);
+});
+
+test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, landmarks, and GovTech offline parity', () => {
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+
+  const normalizeHex = value => {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === 'white') return '#ffffff';
+    if (trimmed === 'black') return '#000000';
+    const shortMatch = trimmed.match(/^#([0-9a-f]{3})$/);
+    if (shortMatch) {
+      const [r, g, b] = shortMatch[1];
+      return `#${r}${r}${g}${g}${b}${b}`;
+    }
+    return /^#[0-9a-f]{6}$/.test(trimmed) ? trimmed : null;
+  };
+
+  const relativeLuminance = hex => {
+    const normalized = normalizeHex(hex);
+    assert.ok(normalized, `Invalid hex color: ${hex}`);
+    const channels = [
+      parseInt(normalized.slice(1, 3), 16) / 255,
+      parseInt(normalized.slice(3, 5), 16) / 255,
+      parseInt(normalized.slice(5, 7), 16) / 255,
+    ].map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+
+  const contrastRatio = (hexA, hexB) => {
+    const l1 = relativeLuminance(hexA);
+    const l2 = relativeLuminance(hexB);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const parseTopLevelRules = css => {
+    const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const rules = new Map();
+    let i = 0;
+    while (i < clean.length) {
+      while (i < clean.length && /\s/.test(clean[i])) i += 1;
+      if (i >= clean.length) break;
+      if (clean[i] === '@') {
+        let depth = 0;
+        while (i < clean.length) {
+          if (clean[i] === '{') depth += 1;
+          else if (clean[i] === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              i += 1;
+              break;
+            }
+          } else if (clean[i] === ';' && depth === 0) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      const braceIndex = clean.indexOf('{', i);
+      if (braceIndex === -1) break;
+      const selectorText = clean.slice(i, braceIndex).trim();
+      const closeIndex = clean.indexOf('}', braceIndex + 1);
+      if (closeIndex === -1) break;
+      const bodyText = clean.slice(braceIndex + 1, closeIndex);
+      i = closeIndex + 1;
+
+      const decls = new Map();
+      for (const part of bodyText.split(';')) {
+        const colon = part.indexOf(':');
+        if (colon === -1) continue;
+        const prop = part.slice(0, colon).trim().toLowerCase();
+        const val = part.slice(colon + 1).trim();
+        if (prop && val) decls.set(prop, val);
+      }
+
+      for (const rawSelector of selectorText.split(',')) {
+        const selector = rawSelector.trim().replace(/\s+/g, ' ');
+        if (!selector) continue;
+        const existing = rules.get(selector) ?? new Map();
+        for (const [prop, val] of decls.entries()) existing.set(prop, val);
+        rules.set(selector, existing);
+      }
+    }
+    return rules;
+  };
+
+  const extractColor = value => {
+    assert.ok(value, 'Expected non-empty CSS declaration');
+    const hex = value.match(/#[0-9a-f]{3,6}\b/i);
+    if (hex) return normalizeHex(hex[0]);
+    if (/\bwhite\b/i.test(value)) return '#ffffff';
+    if (/\bblack\b/i.test(value)) return '#000000';
+    assert.fail(`Could not extract color from "${value}"`);
+  };
+
+  // 1. SC 1.4.3 (Contrast Minimum >= 4.5:1) for apps/arkhe-intra/public/offline/style.css
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+  const rules = parseTopLevelRules(offlineCss);
+
+  const textContrastChecks = [
+    { selector: ':root', bgs: ['#f3f5f9'] },
+    { selector: 'a', bgs: ['#ffffff', '#f3f5f9'] },
+    { selector: '.brand', bgs: ['#ffffff'] },
+    { selector: '.brand>span', bgs: ['#19366d'] },
+    { selector: '.header-label', bgs: ['#ffffff'] },
+    { selector: '.eyebrow', bgs: ['#f3f5f9', '#ffffff', '#eef3fd'] },
+    { selector: '.back', bgs: ['#ffffff'] },
+    { selector: 'p', bgs: ['#f3f5f9', '#ffffff', '#f1f5fc'] },
+    { selector: '.scope p', bgs: ['#eef3fd'] },
+    { selector: '.local-badge', bgs: ['#edf8f2'] },
+    { selector: '.step-icon', bgs: ['#eef3fd'] },
+    { selector: '.required', bgs: ['#ffffff'] },
+    { selector: '.optional', bgs: ['#ffffff'] },
+    { selector: 'input', bgs: ['#fbfcff'] },
+    { selector: 'input::file-selector-button', bgs: ['#edf2fc'] },
+    { selector: 'small', bgs: ['#ffffff'] },
+    { selector: 'button', bgs: ['#2348ba'] },
+    { selector: 'button.secondary', bgs: ['#ffffff', '#f2f6fd'] },
+    { selector: '.scope strong', bgs: ['#eef3fd'] },
+    { selector: 'li:before', bgs: ['#ffffff'] },
+    { selector: 'li span', bgs: ['#ffffff'] },
+    { selector: '#status[data-state=error]', bgs: ['#fff5f5'] },
+    { selector: '#status[data-state=busy]', bgs: ['#f5f8fe'] },
+    { selector: 'dd[data-state=PASS]', bgs: ['#eaf8f1'] },
+    { selector: 'dd[data-state=FAIL]', bgs: ['#fff0f0'] },
+    { selector: 'dd[data-state=INCONCLUSIVE]', bgs: ['#fff7e8'] },
+    { selector: 'summary', bgs: ['#f9fbfe'] },
+    { selector: 'pre', bgs: ['#f0f4fa'] },
+    { selector: 'footer', bgs: ['#f3f5f9'] },
+    { selector: 'footer strong', bgs: ['#f3f5f9'] },
+  ];
+
+  for (const { selector, bgs } of textContrastChecks) {
+    const rule = rules.get(selector);
+    assert.ok(rule, `public/offline/style.css must define ${selector}`);
+    const fgDecl = rule.get('color');
+    assert.ok(fgDecl, `${selector} must declare color`);
+    const fg = extractColor(fgDecl);
+    for (const bg of bgs) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `WCAG 2.2 SC 1.4.3: ${selector} (${fg} on ${bg}) must be >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+
+  // 2. SC 1.4.11 (Non-text Contrast >= 3.0:1) for control borders
+  const inputRule = rules.get('input');
+  assert.ok(inputRule?.get('border'), 'input must declare border');
+  const inputBorder = extractColor(inputRule.get('border'));
+  for (const bg of ['#fbfcff', '#ffffff']) {
+    const ratio = contrastRatio(inputBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: input border (${inputBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  const secondaryBtnRule = rules.get('button.secondary');
+  const secondaryBorderDecl = secondaryBtnRule?.get('border-color') ?? secondaryBtnRule?.get('border');
+  assert.ok(secondaryBorderDecl, 'button.secondary must declare border-color or border');
+  const secondaryBorder = extractColor(secondaryBorderDecl);
+  for (const bg of ['#ffffff', '#f2f6fd']) {
+    const ratio = contrastRatio(secondaryBorder, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `WCAG 2.2 SC 1.4.11: button.secondary border (${secondaryBorder} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+
+  // 3. SC 2.4.7 (Focus Visible) >= 3.0:1 outline with halo
+  for (const focusSelector of [
+    'button:focus-visible',
+    'a:focus-visible',
+    'input:focus-visible',
+    'summary:focus-visible',
+  ]) {
+    const focusRule = rules.get(focusSelector);
+    assert.ok(focusRule, `public/offline/style.css must define ${focusSelector}`);
+    const outlineDecl = focusRule.get('outline') ?? '';
+    assert.match(
+      outlineDecl,
+      /^3px\s+solid\s+#1d4ed8$/i,
+      `${focusSelector} must use outline: 3px solid #1d4ed8, got "${outlineDecl}"`,
+    );
+    assert.equal(focusRule.get('outline-offset'), '2px', `${focusSelector} must set outline-offset: 2px`);
+    assert.match(
+      focusRule.get('box-shadow') ?? '',
+      /^0\s+0\s+0\s+2px\s+#(?:fff|ffffff)$/i,
+      `${focusSelector} must set box-shadow: 0 0 0 2px #ffffff`,
+    );
+    const outlineColor = extractColor(outlineDecl);
+    for (const bg of ['#ffffff', '#f3f5f9']) {
+      const ratio = contrastRatio(outlineColor, bg);
+      assert.ok(
+        ratio >= 3.0,
+        `WCAG 2.2 SC 2.4.7: ${focusSelector} outline (${outlineColor} vs ${bg}) must be >= 3.0:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+
+  // 4. SC 1.3.1 & SC 2.4.1 (Landmarks & Bypass Blocks) in apps/arkhe-intra/public/offline/index.html
+  const offlineHtml = readFileSync(join(root, 'public/offline/index.html'), 'utf8');
+  assert.ok(
+    offlineHtml.includes('<a class="skip" href="#content">'),
+    'public/offline/index.html must preserve skip link targeting #content',
+  );
+  assert.ok(
+    offlineHtml.includes('<main id="content" tabindex="-1">'),
+    'WCAG 2.2 SC 2.4.1: public/offline/index.html must set tabindex="-1" on <main id="content">',
+  );
+  const mainMatch = offlineHtml.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  assert.ok(mainMatch, 'public/offline/index.html must contain a <main> landmark');
+  assert.equal(
+    /<footer\b/i.test(mainMatch[1]),
+    false,
+    'WCAG 2.2 SC 1.3.1: <footer> must not be nested inside <main>',
+  );
+  assert.match(
+    offlineHtml,
+    /<\/main>\s*<footer\b[^>]*>[\s\S]*?<\/footer>/i,
+    'WCAG 2.2 SC 1.3.1: <footer> must appear as a top-level landmark outside <main>',
+  );
+
+  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1)
+  const intraGovOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
+  const govtechOffline = readFileSync(join(repoRoot, 'apps/arkhe-govtech/public/govtech/offline.html'), 'utf8');
+  assert.equal(
+    intraGovOffline.includes('#bbcdb0'),
+    false,
+    'apps/arkhe-intra/public/govtech/offline.html must not keep low-contrast #bbcdb0 border',
+  );
+  assert.match(
+    intraGovOffline,
+    /input,button\{[^}]*border:1px solid #5c6e52/i,
+    'apps/arkhe-intra/public/govtech/offline.html must set input,button border to #5c6e52',
+  );
+  assert.match(
+    govtechOffline,
+    /input,button\{[^}]*border:1px solid #5c6e52/i,
+    'apps/arkhe-govtech/public/govtech/offline.html must set input,button border to #5c6e52',
+  );
+  assert.equal(
+    intraGovOffline,
+    govtechOffline,
+    'apps/arkhe-intra/public/govtech/offline.html must match apps/arkhe-govtech/public/govtech/offline.html',
+  );
+  const govBorderRatio = contrastRatio('#5c6e52', '#fcfdfb');
+  assert.ok(
+    govBorderRatio >= 3.0,
+    `WCAG 2.2 SC 1.4.11: GovTech offline border (#5c6e52 vs #fcfdfb) must be >= 3.0:1, got ${govBorderRatio.toFixed(2)}:1`,
+  );
 });
