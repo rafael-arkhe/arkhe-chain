@@ -8,6 +8,7 @@ use crate::protocol::{
     EvidentialWalStore, WalEntry, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_ENVELOPE_REJECTED,
     CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE, CODE_SIGNING_FAILED,
     CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WAL_PERSIST_FAILED,
+    CODE_WRITE_BACKPRESSURE,
 };
 use crate::wal::SqliteEvidentialWal;
 use arkhe_core::{
@@ -21,7 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
+
+/// Limite padrão de escritas concorrentes pendentes antes de rejeitar em modo fail-closed.
+pub const DEFAULT_MAX_PENDING_WRITES: usize = 16;
 
 /// Motor evidencial isolado envolvendo `arkhe_wormgraph::WormGraph` com WAL durável,
 /// assinatura `ML-DSA-65` fixada e ordenação estrita âncora-antes-do-WAL.
@@ -34,10 +38,13 @@ pub struct EvidentialDaemonEngine {
     pinned_anchor_pk_hex: String,
     receipts: Mutex<HashMap<Digest32, EvidentialReceipt>>,
     append_gate: Mutex<()>,
+    max_pending_writes: usize,
+    write_semaphore: Arc<Semaphore>,
 }
 
 impl EvidentialDaemonEngine {
-    /// Abre o motor evidencial, valida a chave fixada da âncora e realiza replay do WAL no `WormGraph`.
+    /// Abre o motor evidencial com o limite padrão de escritas pendentes (`DEFAULT_MAX_PENDING_WRITES`),
+    /// valida a chave fixada da âncora e realiza replay do WAL no `WormGraph`.
     pub async fn open(
         wal_path: &Path,
         peer_policy: EvidentialPeerPolicy,
@@ -45,6 +52,31 @@ impl EvidentialDaemonEngine {
         anchor: Arc<dyn EvidenceAnchor>,
         pinned_anchor_pk_hex: String,
     ) -> Result<Self, EvidentialError> {
+        Self::open_with_max_pending_writes(
+            wal_path,
+            peer_policy,
+            signer,
+            anchor,
+            pinned_anchor_pk_hex,
+            DEFAULT_MAX_PENDING_WRITES,
+        )
+        .await
+    }
+
+    /// Abre o motor evidencial com limite explícito de escritas pendentes (`max_pending_writes >= 1`).
+    pub async fn open_with_max_pending_writes(
+        wal_path: &Path,
+        peer_policy: EvidentialPeerPolicy,
+        signer: Arc<dyn DaemonReceiptSigner>,
+        anchor: Arc<dyn EvidenceAnchor>,
+        pinned_anchor_pk_hex: String,
+        max_pending_writes: usize,
+    ) -> Result<Self, EvidentialError> {
+        if max_pending_writes == 0 {
+            return Err(EvidentialError::Protocol(
+                "max_pending_writes deve ser >= 1 (fail-closed)".into(),
+            ));
+        }
         let _ = parse_ml_dsa_65_public_key_hex(&pinned_anchor_pk_hex)?;
         let (wal, entries) = SqliteEvidentialWal::open_and_load(wal_path)?;
         let wal = Arc::new(wal);
@@ -73,7 +105,14 @@ impl EvidentialDaemonEngine {
             pinned_anchor_pk_hex: pinned_anchor_pk_hex.trim().to_ascii_lowercase(),
             receipts: Mutex::new(receipts),
             append_gate: Mutex::new(()),
+            max_pending_writes,
+            write_semaphore: Arc::new(Semaphore::new(max_pending_writes)),
         })
+    }
+
+    /// Retorna o limite configurado de escritas pendentes antes de aplicar contrapressão fail-closed.
+    pub fn max_pending_writes(&self) -> usize {
+        self.max_pending_writes
     }
 
     /// Retorna quantas varreduras completas do WAL ocorreram desde a abertura do motor.
@@ -260,6 +299,23 @@ impl EvidentialDaemonEngine {
                 }
             }
             EvidentialIpcCommand::AppendEvidence { envelope } => {
+                let _write_permit = match self.write_semaphore.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                        return Self::error_response(
+                            CODE_WRITE_BACKPRESSURE,
+                            Some(creds),
+                            root,
+                            mmr_len,
+                            wal_len,
+                            format!(
+                                "limite de escritas pendentes ({}) excedido (fail-closed)",
+                                self.max_pending_writes
+                            ),
+                        );
+                    }
+                };
                 let _append_guard = self.append_gate.lock().await;
 
                 match self.validate_prospective_envelope(&envelope).await {
@@ -389,7 +445,7 @@ impl EvidentialDaemonEngine {
                     anchor_proof,
                     receipt: receipt.clone(),
                 };
-                if let Err(err) = self.wal.append_atomic(&wal_entry) {
+                if let Err(err) = self.wal.append_atomic_async(wal_entry).await {
                     let (root, mmr_len, wal_len) = self.snapshot_meta().await;
                     return Self::error_response(
                         CODE_WAL_PERSIST_FAILED,

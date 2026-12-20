@@ -117,7 +117,7 @@ impl Kernel for TestSigner {
         Ok(hash)
     }
 }
-async fn executor_pg<L: LlmAnalyzer>(
+async fn executor_pg<L: ModelProvider>(
     url: &str,
     tenant: &str,
     analyzer: L,
