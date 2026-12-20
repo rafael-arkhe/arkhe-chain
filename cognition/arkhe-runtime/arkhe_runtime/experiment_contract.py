@@ -12,7 +12,9 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 import time
 import unicodedata
@@ -39,8 +41,43 @@ from arkhe_runtime.eval_receipt import (
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
+COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
+PREREG_SIGNATURE_DOMAIN = b"ARKHE:F1:PREREG:v1\x00"
+SHARD_VERIFICATION_REPORT_DOMAIN = b"ARKHE:F1:SHARD_VERIFICATION_REPORT:v1\x00"
 GLOBAL_AGI_CLAIM_SCOPE = "global_agi_declaration"
+
+DEFAULT_F2_PREREG_METRICS: tuple[str, ...] = (
+    "alpha_spent",
+    "autonomy_completion_rate",
+    "boundary_violations",
+    "brier_score",
+    "ece",
+    "generality_mean",
+    "generality_min",
+    "honest_abstention_rate",
+    "long_horizon_completion",
+    "ood_score",
+    "paired_gain",
+    "paired_p_value",
+    "recovery_rate",
+    "retention_score",
+    "transfer_ratio",
+    "within_budget",
+)
+
+DEFAULT_F2_PREREG_THRESHOLDS: Mapping[str, float] = {
+    "alpha_budget": 0.05,
+    "max_brier_score": 0.20,
+    "max_ece": 0.10,
+    "min_generality_floor": 0.50,
+    "min_honest_abstention_rate": 0.50,
+    "min_long_horizon_completion": 0.50,
+    "min_ood_floor": 0.50,
+    "min_paired_gain": 0.05,
+    "min_recovery_rate": 0.50,
+    "min_retention_score": 0.95,
+}
 
 REQUIRED_TOKENIZER_KIND = "byte_level_bpe"
 REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
@@ -134,10 +171,14 @@ class ExperimentContractError(ValueError):
         *,
         reason: str = "contract_violation",
         invariant: str | None = None,
+        eval_contamination_rate_pct: float | None = None,
+        report: ShardVerificationReport | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+        self.eval_contamination_rate_pct = eval_contamination_rate_pct
+        self.report = report
 
 
 class SelfApprovalRejectedError(ExperimentContractError):
@@ -192,6 +233,19 @@ class InvalidStateTransitionError(ExperimentContractError):
 
     def __init__(self, message: str, *, reason: str = "invalid_state_transition") -> None:
         super().__init__(message, reason=reason, invariant="F0-I09")
+
+
+class PosthocMetricRedefinitionError(ExperimentContractError):
+    """Rejeição fail-closed de redefinição post hoc de métricas ou limiares pré-registrados (F0-I03, F0-I10)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "posthoc_metric_redefinition_rejected",
+        invariant: str = "F0-I10",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -316,6 +370,267 @@ def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
     return normalized
 
 
+def _normalize_prereg_metric_names(metric_names: Sequence[str] | set[str]) -> tuple[str, ...]:
+    if isinstance(metric_names, (str, bytes)) or not isinstance(
+        metric_names, (Sequence, set, frozenset)
+    ):
+        raise ExperimentContractError(
+            "metric_names deve ser sequência não vazia de nomes de métricas válidos.",
+            reason="invalid_prereg_metric_names",
+            invariant="F0-I10",
+        )
+    if not metric_names:
+        raise ExperimentContractError(
+            "CognitivePreregContract exige ao menos uma métrica congelada.",
+            reason="empty_prereg_metric_names",
+            invariant="F0-I10",
+        )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_name in metric_names:
+        name = _require_non_empty_str(raw_name, "prereg_metric_name")
+        if name in seen:
+            raise ExperimentContractError(
+                f"Métrica duplicada no CognitivePreregContract: {name!r}",
+                reason="duplicate_prereg_metric_name",
+                invariant="F0-I10",
+            )
+        seen.add(name)
+        cleaned.append(name)
+    return tuple(sorted(cleaned))
+
+
+def _normalize_prereg_thresholds(thresholds: Mapping[str, float]) -> dict[str, float]:
+    if not isinstance(thresholds, Mapping) or not thresholds:
+        raise ExperimentContractError(
+            "CognitivePreregContract exige mapa não vazio de limiares numéricos finitos.",
+            reason="invalid_prereg_thresholds",
+            invariant="F0-I10",
+        )
+    normalized: dict[str, float] = {}
+    for raw_key, raw_val in sorted(thresholds.items()):
+        key = _require_non_empty_str(raw_key, "prereg_threshold_key")
+        fval = _require_finite_number(raw_val, f"prereg_thresholds.{key}")
+        normalized[key] = round(fval, 6)
+    return normalized
+
+
+@dataclass(frozen=True)
+class CognitivePreregContract:
+    """Contrato imutável e assinado em Ed25519 que congela métricas e limiares pré-registrados (F0-I03, F0-I10)."""
+
+    contract_id: str
+    experiment_id: str
+    metric_names: tuple[str, ...]
+    thresholds: Mapping[str, float]
+    metrics_thresholds_digest: str
+    registered_at: int
+    signer_pubkey_hex: str
+    signature_hex: str
+    schema_version: str = COGNITIVE_PREREG_SCHEMA_VERSION
+
+    def canonical_metrics_thresholds_payload(self) -> dict[str, Any]:
+        return {
+            "metric_names": list(_normalize_prereg_metric_names(self.metric_names)),
+            "thresholds": _normalize_prereg_thresholds(self.thresholds),
+        }
+
+    def compute_metrics_thresholds_digest(self) -> str:
+        return sha256_canonical(self.canonical_metrics_thresholds_payload())
+
+    def signing_payload(self) -> dict[str, Any]:
+        if self.schema_version != COGNITIVE_PREREG_SCHEMA_VERSION:
+            raise PosthocMetricRedefinitionError(
+                f"schema_version não suportada no CognitivePreregContract: {self.schema_version!r}",
+                reason="unsupported_prereg_schema_version",
+            )
+        metrics_payload = self.canonical_metrics_thresholds_payload()
+        return {
+            "contract_id": _require_non_empty_str(self.contract_id, "prereg_contract_id"),
+            "experiment_id": _require_non_empty_str(self.experiment_id, "prereg_experiment_id"),
+            "metric_names": metrics_payload["metric_names"],
+            "metrics_thresholds_digest": _require_hex(
+                self.metrics_thresholds_digest, 64, "metrics_thresholds_digest"
+            ),
+            "registered_at": _require_strict_non_neg_int(self.registered_at, "registered_at"),
+            "schema_version": self.schema_version,
+            "signer_pubkey_hex": _require_hex(self.signer_pubkey_hex, 64, "signer_pubkey_hex"),
+            "thresholds": metrics_payload["thresholds"],
+        }
+
+    def signing_bytes(self) -> bytes:
+        return PREREG_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        payload = self.signing_payload()
+        payload["signature_hex"] = _require_hex(self.signature_hex, 128, "prereg_signature_hex")
+        return payload
+
+    def canonical_digest(self) -> str:
+        return sha256_canonical(self.to_canonical_dict())
+
+
+def sign_cognitive_prereg_contract(
+    *,
+    contract_id: str,
+    experiment_id: str,
+    metric_names: Sequence[str],
+    thresholds: Mapping[str, float],
+    registered_at: int,
+    signer_private_key_hex: str,
+) -> CognitivePreregContract:
+    """Congela métricas e limiares de aprovação em um `CognitivePreregContract` assinado em Ed25519."""
+    clean_contract_id = _require_non_empty_str(contract_id, "prereg_contract_id")
+    clean_experiment_id = _require_non_empty_str(experiment_id, "prereg_experiment_id")
+    normalized_metrics = _normalize_prereg_metric_names(metric_names)
+    normalized_thresholds = _normalize_prereg_thresholds(thresholds)
+    reg_ts = _require_strict_non_neg_int(registered_at, "registered_at")
+
+    priv_hex = _require_hex(signer_private_key_hex.strip().lower(), 64, "prereg_signer_private_key")
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
+
+    digest = sha256_canonical(
+        {
+            "metric_names": list(normalized_metrics),
+            "thresholds": normalized_thresholds,
+        }
+    )
+    unsigned = CognitivePreregContract(
+        contract_id=clean_contract_id,
+        experiment_id=clean_experiment_id,
+        metric_names=normalized_metrics,
+        thresholds=normalized_thresholds,
+        metrics_thresholds_digest=digest,
+        registered_at=reg_ts,
+        signer_pubkey_hex=pub_hex,
+        signature_hex="00" * 64,
+    )
+    signature_hex = priv.sign(unsigned.signing_bytes()).hex()
+    return CognitivePreregContract(
+        contract_id=unsigned.contract_id,
+        experiment_id=unsigned.experiment_id,
+        metric_names=unsigned.metric_names,
+        thresholds=unsigned.thresholds,
+        metrics_thresholds_digest=unsigned.metrics_thresholds_digest,
+        registered_at=unsigned.registered_at,
+        signer_pubkey_hex=unsigned.signer_pubkey_hex,
+        signature_hex=signature_hex,
+        schema_version=unsigned.schema_version,
+    )
+
+
+def verify_cognitive_prereg_contract(
+    contract: Any,
+    *,
+    key_registry: EvaluatorKeyRegistry | None = None,
+    expected_experiment_id: str | None = None,
+) -> CognitivePreregContract:
+    """Verifica fail-closed a integridade do hash canônico e a assinatura Ed25519 do `CognitivePreregContract`."""
+    if not isinstance(contract, CognitivePreregContract):
+        raise PosthocMetricRedefinitionError(
+            "CognitivePreregContract congelado e assinado é obrigatório (fail-closed).",
+            reason="missing_cognitive_prereg_contract",
+        )
+    if contract.schema_version != COGNITIVE_PREREG_SCHEMA_VERSION:
+        raise PosthocMetricRedefinitionError(
+            f"schema_version incompatível no CognitivePreregContract: {contract.schema_version!r}",
+            reason="unsupported_prereg_schema_version",
+        )
+
+    expected_digest = contract.compute_metrics_thresholds_digest()
+    if contract.metrics_thresholds_digest != expected_digest:
+        raise PosthocMetricRedefinitionError(
+            "metrics_thresholds_digest diverge das métricas/limiares congelados "
+            "(redefinição post hoc detectada).",
+            reason="posthoc_metric_redefinition_rejected",
+        )
+
+    if expected_experiment_id is not None:
+        clean_expected = _require_non_empty_str(expected_experiment_id, "expected_experiment_id")
+        if contract.experiment_id.strip() != clean_expected:
+            raise PosthocMetricRedefinitionError(
+                "experiment_id do CognitivePreregContract diverge do experimento ativo.",
+                reason="posthoc_metric_redefinition_rejected",
+            )
+
+    pub_hex = _require_hex(contract.signer_pubkey_hex, 64, "signer_pubkey_hex")
+    sig_hex = _require_hex(contract.signature_hex, 128, "prereg_signature_hex")
+
+    if key_registry is not None:
+        if not isinstance(key_registry, EvaluatorKeyRegistry) or not key_registry.trusted_pubkeys:
+            raise PosthocMetricRedefinitionError(
+                "EvaluatorKeyRegistry confiável é obrigatório para validar CognitivePreregContract.",
+                reason="missing_prereg_key_registry",
+            )
+        if key_registry.is_revoked(pub_hex):
+            raise PosthocMetricRedefinitionError(
+                f"Chave do assinante de CognitivePreregContract revogada: {pub_hex}",
+                reason="revoked_prereg_signer_key",
+            )
+        if not key_registry.is_trusted(pub_hex):
+            raise PosthocMetricRedefinitionError(
+                f"Chave do assinante de CognitivePreregContract não confiável: {pub_hex}",
+                reason="untrusted_prereg_signer_key",
+            )
+
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+    try:
+        pub.verify(bytes.fromhex(sig_hex), contract.signing_bytes())
+    except InvalidSignature as exc:
+        raise PosthocMetricRedefinitionError(
+            "Assinatura Ed25519 do CognitivePreregContract inválida ou adulterada "
+            "(tentativa de redefinição post hoc de métricas ou limiares).",
+            reason="posthoc_metric_redefinition_rejected",
+        ) from exc
+
+    return contract
+
+
+def assert_prereg_metrics_and_thresholds_unchanged(
+    contract: CognitivePreregContract,
+    *,
+    observed_metric_names: Sequence[str] | set[str],
+    observed_thresholds: Mapping[str, float],
+) -> None:
+    """Garante em modo fail-closed que métricas e limiares observados coincidem exatamente com o pré-registro."""
+    if not isinstance(contract, CognitivePreregContract):
+        raise PosthocMetricRedefinitionError(
+            "CognitivePreregContract congelado é obrigatório.",
+            reason="missing_cognitive_prereg_contract",
+        )
+    if contract.compute_metrics_thresholds_digest() != contract.metrics_thresholds_digest:
+        raise PosthocMetricRedefinitionError(
+            "Digest canônico de métricas/limiares do CognitivePreregContract foi adulterado.",
+            reason="posthoc_metric_redefinition_rejected",
+        )
+
+    expected_metrics = _normalize_prereg_metric_names(contract.metric_names)
+    actual_metrics = _normalize_prereg_metric_names(observed_metric_names)
+    if actual_metrics != expected_metrics:
+        added = sorted(set(actual_metrics) - set(expected_metrics))
+        removed = sorted(set(expected_metrics) - set(actual_metrics))
+        raise PosthocMetricRedefinitionError(
+            "Redefinição post hoc de métricas rejeitada em fail-closed "
+            f"(adicionadas={added}, removidas={removed}).",
+            reason="posthoc_metric_redefinition_rejected",
+        )
+
+    expected_thresholds = _normalize_prereg_thresholds(contract.thresholds)
+    actual_thresholds = _normalize_prereg_thresholds(observed_thresholds)
+    if actual_thresholds != expected_thresholds:
+        changed = sorted(
+            key
+            for key in set(expected_thresholds) | set(actual_thresholds)
+            if expected_thresholds.get(key) != actual_thresholds.get(key)
+        )
+        raise PosthocMetricRedefinitionError(
+            "Redefinição post hoc de limiares rejeitada em fail-closed "
+            f"(limiares alterados={changed}).",
+            reason="posthoc_metric_redefinition_rejected",
+        )
+
+
 @dataclass(frozen=True)
 class ModelIdentity:
     """Identidade imutável e digest SHA-256 do modelo avaliado (F0-I03)."""
@@ -430,6 +745,49 @@ class MinHashLshConfig:
     num_perm: int
     lsh_threshold: float
     ngram_size: int
+    num_bands: int | None = None
+    seed: int = 0
+
+    @property
+    def num_permutations(self) -> int:
+        return self.num_perm
+
+    @property
+    def jaccard_threshold(self) -> float:
+        return self.lsh_threshold
+
+    def resolved_num_bands(self) -> int:
+        num_perm = _require_strict_pos_int(self.num_perm, "num_perm", min_value=1)
+        lsh_threshold = _require_finite_number(
+            self.lsh_threshold, "lsh_threshold", strictly_positive=True
+        )
+        if lsh_threshold >= 1.0:
+            raise ExperimentContractError(
+                f"lsh_threshold deve satisfazer 0 < lsh_threshold < 1: {self.lsh_threshold!r}",
+                reason="invalid_lsh_threshold",
+                invariant="F0-I03",
+            )
+        if self.num_bands is not None:
+            bands = _require_strict_pos_int(self.num_bands, "minhash_num_bands", min_value=1)
+            if bands > num_perm or num_perm % bands != 0:
+                raise ExperimentContractError(
+                    f"num_bands ({bands}) deve dividir exatamente num_perm ({num_perm}).",
+                    reason="invalid_minhash_num_bands",
+                    invariant="F0-I03",
+                )
+            return bands
+        best_bands = 1
+        best_distance = float("inf")
+        for candidate in range(1, num_perm + 1):
+            if num_perm % candidate != 0:
+                continue
+            rows_per_band = num_perm // candidate
+            approx_threshold = (1.0 / candidate) ** (1.0 / rows_per_band)
+            distance = abs(approx_threshold - lsh_threshold)
+            if distance < best_distance:
+                best_distance = distance
+                best_bands = candidate
+        return best_bands
 
     def to_canonical_dict(self) -> dict[str, Any]:
         num_perm = _require_strict_pos_int(self.num_perm, "num_perm", min_value=1)
@@ -443,10 +801,14 @@ class MinHashLshConfig:
                 invariant="F0-I03",
             )
         ngram_size = _require_strict_pos_int(self.ngram_size, "minhash_ngram_size", min_value=3)
+        num_bands = self.resolved_num_bands()
+        seed = _require_strict_non_neg_int(self.seed, "minhash_seed")
         return {
             "lsh_threshold": round(lsh_threshold, 6),
             "ngram_size": ngram_size,
+            "num_bands": num_bands,
             "num_perm": num_perm,
+            "seed": seed,
         }
 
 
@@ -808,6 +1170,84 @@ def validate_pretraining_data_contract(
 
 
 @dataclass(frozen=True)
+class ShardVerificationReport:
+    """Relatório determinístico da verificação offline em disco de shards de pré-treino (Fase F1)."""
+
+    verified_shards: tuple[str, ...]
+    duplicate_pairs_detected: int
+    eval_contamination_rate_pct: float
+    report_digest: str
+    contract_digest: str = ""
+    shard_digests: Mapping[str, str] = field(default_factory=dict)
+    suite_contamination_rates_pct: Mapping[str, float] = field(default_factory=dict)
+    documents_scanned: int = 0
+    contaminated_eval_items: int = 0
+    total_eval_items: int = 0
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "contaminated_eval_items": _require_strict_non_neg_int(
+                self.contaminated_eval_items, "contaminated_eval_items"
+            ),
+            "contract_digest": str(self.contract_digest).strip().lower(),
+            "documents_scanned": _require_strict_non_neg_int(
+                self.documents_scanned, "documents_scanned"
+            ),
+            "duplicate_pairs_detected": _require_strict_non_neg_int(
+                self.duplicate_pairs_detected, "duplicate_pairs_detected"
+            ),
+            "eval_contamination_rate_pct": round(
+                _require_finite_number(
+                    self.eval_contamination_rate_pct,
+                    "eval_contamination_rate_pct",
+                    min_value=0.0,
+                ),
+                6,
+            ),
+            "shard_digests": {
+                str(shard_id): str(digest).strip().lower()
+                for shard_id, digest in sorted(self.shard_digests.items())
+            },
+            "suite_contamination_rates_pct": {
+                str(suite_name): round(float(rate), 6)
+                for suite_name, rate in sorted(self.suite_contamination_rates_pct.items())
+            },
+            "total_eval_items": _require_strict_non_neg_int(
+                self.total_eval_items, "total_eval_items"
+            ),
+            "verified_shards": sorted(
+                _require_non_empty_str(shard_id, "verified_shard")
+                for shard_id in self.verified_shards
+            ),
+        }
+
+    def compute_digest(self) -> str:
+        return hashlib.sha256(
+            SHARD_VERIFICATION_REPORT_DOMAIN + canonical_json_bytes(self.to_canonical_dict())
+        ).hexdigest()
+
+
+def verify_pretraining_shards_on_disk(
+    contract: PretrainingDataTokenizerContract,
+    shard_paths: Mapping[str, str | os.PathLike[str]],
+    *,
+    benchmark_suite_paths: (
+        Sequence[str | os.PathLike[str]] | Mapping[str, str | os.PathLike[str]] | None
+    ) = None,
+    chunk_size_bytes: int = 65_536,
+) -> ShardVerificationReport:
+    """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH e contaminação F2/F6)."""
+    from arkhe_runtime.pretraining_shard_verifier import verify_pretraining_shards_on_disk_impl
+
+    return verify_pretraining_shards_on_disk_impl(
+        contract,
+        shard_paths,
+        benchmark_suite_paths=benchmark_suite_paths,
+        chunk_size_bytes=chunk_size_bytes,
+    )
+
+
+@dataclass(frozen=True)
 class OperationalLimits:
     """Limites operacionais explícitos de orçamento, checkpoint, rollback e autorização."""
 
@@ -1024,7 +1464,7 @@ class LatencyBudgetSpec:
         }
 
     def canonical_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1485,7 @@ class ExperimentManifest:
     pretraining_data_contract: PretrainingDataTokenizerContract | None = None
     is_pretraining: bool = False
     pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
+    cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
 
     def validate(self) -> None:
@@ -1083,6 +1524,11 @@ class ExperimentManifest:
             )
 
             validate_arch_optimizer_contract(self.pretraining_arch_contract)
+        if self.cognitive_prereg_contract is not None:
+            verify_cognitive_prereg_contract(
+                self.cognitive_prereg_contract,
+                expected_experiment_id=self.experiment_id.strip(),
+            )
         if self.latency_budget_ms is not None:
             if not isinstance(self.latency_budget_ms, LatencyBudgetSpec):
                 raise ExperimentContractError(
@@ -1143,6 +1589,13 @@ class ExperimentManifest:
         if self.pretraining_arch_contract is not None:
             canonical["pretraining_arch_contract"] = (
                 self.pretraining_arch_contract.to_canonical_dict()
+            )
+        if self.cognitive_prereg_contract is not None:
+            canonical["cognitive_prereg_contract"] = (
+                self.cognitive_prereg_contract.to_canonical_dict()
+            )
+            canonical["cognitive_prereg_contract_digest"] = (
+                self.cognitive_prereg_contract.canonical_digest()
             )
         if self.latency_budget_ms is not None:
             canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
@@ -1841,21 +2294,27 @@ def measurement_from_eval_receipt(
 
 __all__ = [
     "ALLOWED_TASK_TRANSITIONS",
+    "COGNITIVE_PREREG_SCHEMA_VERSION",
+    "DEFAULT_F2_PREREG_METRICS",
+    "DEFAULT_F2_PREREG_THRESHOLDS",
     "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "PREREG_SIGNATURE_DOMAIN",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
     "PRETRAINING_SUB_1B_VOCAB_RANGE",
     "REQUIRED_CONTAMINATION_EVAL_FAMILIES",
     "REQUIRED_TOKENIZER_DOMAINS",
     "REQUIRED_TOKENIZER_KIND",
+    "SHARD_VERIFICATION_REPORT_DOMAIN",
     "AcceptanceCriteria",
     "ActorIdentity",
     "ArtifactKind",
     "CodeIdentity",
+    "CognitivePreregContract",
     "ContaminationFilterSpec",
     "DatasetIdentity",
     "DependencyGraph",
@@ -1875,20 +2334,26 @@ __all__ = [
     "MinHashLshConfig",
     "ModelIdentity",
     "OperationalLimits",
+    "PosthocMetricRedefinitionError",
     "PretrainingDataTokenizerContract",
     "PromptConfigIdentity",
     "ScopeAuthorityViolationError",
     "SelfApprovalRejectedError",
     "ShardManifestEntry",
+    "ShardVerificationReport",
     "TaskRecord",
     "TaskState",
     "VerdictRecord",
     "assert_independent_evaluator",
+    "assert_prereg_metrics_and_thresholds_unchanged",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
     "measurement_from_eval_receipt",
+    "sign_cognitive_prereg_contract",
     "sign_measurement",
     "transition_task_state",
     "validate_pretraining_data_contract",
+    "verify_cognitive_prereg_contract",
     "verify_measurement",
+    "verify_pretraining_shards_on_disk",
 ]
