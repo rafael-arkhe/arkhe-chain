@@ -11,6 +11,7 @@
  * Status: TLC_VERIFIED (2026-12-20, TLC2 2026.12.16):
  *   - 2 reqs (sem simetria): 24669 generated, 9556 distinct, depth 16, 02s, 0 errors (Safety + Liveness)
  *   - 3 reqs (SYMMETRY Permutations): 495241 generated, 138521 distinct, depth 23, 02s, 0 errors (7/7 Safety)
+ *   - 3 reqs (sem simetria, V01): 2896925 generated, 813790 distinct, depth 23, 01m20s, 0 errors (7/7 Safety + 2/2 Liveness)
  *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 

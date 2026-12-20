@@ -2,14 +2,14 @@
 
 **Status do manuscrito:** `DRAFT / TECHNICAL PAPER / NOT_HOMOLOGATED_FOR_PRODUCTION`  
 **Data:** `2026-12-20`  
-**Classificação τ:** `REFERENCE_PROTOTYPE_VERIFIED / FORMAL_VERIFICATION_3_REQS / NOT_HOMOLOGATED_FOR_PRODUCTION`  
+**Classificação τ:** `TLC_VERIFIED_SAFETY_AND_LIVENESS_3REQS / REFERENCE_PROTOTYPE_VERIFIED / NOT_HOMOLOGATED_FOR_PRODUCTION`  
 **Artefatos reproduzíveis:** [SADI-ABIN-v5-draft.md](file:///d:/arkhe/docs/specs/SADI-ABIN-v5-draft.md) · [sadi-abin-afir-v5.schema.json](file:///d:/arkhe/schemas/sadi-abin-afir-v5.schema.json) · [SadiAbinTopology.tla](file:///d:/arkhe/formal/sadi-abin/SadiAbinTopology.tla) · [SadiAbinConcurrent.tla](file:///d:/arkhe/formal/sadi-abin/SadiAbinConcurrent.tla) · [crates/sadi-abin-afir-verifier](file:///d:/arkhe/crates/sadi-abin-afir-verifier/README.md) · [SADI-ABIN-v5-BENCHMARK-REPORT.md](file:///d:/arkhe/docs/reports/SADI-ABIN-v5-BENCHMARK-REPORT.md)
 
 ---
 
 ## Resumo
 
-Sistemas de inteligência assistida por IA em agências estatais impõem riscos estruturais à democracia, à privacidade e ao devido processo legal. Este artigo apresenta o **SADI-ABIN v5**, uma arquitetura de referência não autônoma (*multi-agent system* verificado com *human-in-the-loop*) baseada em **dois caminhos independentes** (execução `L1→L7` e auditoria transversal sem dependência de `L6`), **33 invariantes (`I-ABIN-01..33`)**, **registro `AFiR v5`** com assinatura pós-quântica **`ML-DSA-65` (`FIPS 204`)** em envelope **`COSE_Sign1` + CBOR (`RFC 9052 / 9942`)**, *spot checks* verificáveis via **`ECVRF` (`RFC 9381`)**, provas em conhecimento zero **Pedersen + Σ** (PoC sem *trusted setup*), ***crypto-shredding*** (`AES-256-GCM` + `zeroize`), contratos de atestação TEE e proveniência `SLSA/in-toto`, além de separação controle × dados (*CaMeL*). A topologia de coordenação foi verificada exaustivamente em **TLA+/TLC2** até **3 requisições concorrentes com simetria** (`495.241` estados gerados, `138.521` distintos, `0` erros, `2s`). O protótipo de referência em Rust atinge **`42/42` testes aprovados** (`35` unitários + `7` suítes determinísticas de *fuzzing*) com `ML-DSA-65 verify` em **`0.258 ms/op`** (`3.873 ops/s`) e envelope `COSE_Sign1` compacto de **`4.939 B`**.
+Sistemas de inteligência assistida por IA em agências estatais impõem riscos estruturais à democracia, à privacidade e ao devido processo legal. Este artigo apresenta o **SADI-ABIN v5**, uma arquitetura de referência não autônoma (*multi-agent system* verificado com *human-in-the-loop*) baseada em **dois caminhos independentes** (execução `L1→L7` e auditoria transversal sem dependência de `L6`), **33 invariantes (`I-ABIN-01..33`)**, **registro `AFiR v5`** com assinatura pós-quântica **`ML-DSA-65` (`FIPS 204`)** em envelope **`COSE_Sign1` + CBOR (`RFC 9052 / 9942`)**, *spot checks* verificáveis via **`ECVRF` (`RFC 9381`)**, provas em conhecimento zero **Pedersen + Σ** (PoC sem *trusted setup*), ***crypto-shredding*** (`AES-256-GCM` + `zeroize`), contratos de atestação TEE e proveniência `SLSA/in-toto`, além de separação controle × dados (*CaMeL*). A topologia de coordenação foi verificada exaustivamente em **TLA+/TLC2** até **3 requisições concorrentes sem simetria** (*safety* + *liveness*: `2.896.925` estados gerados, `813.790` distintos, profundidade `23`, `0` erros, `1m20s`). O protótipo de referência em Rust atinge **`42/42` testes aprovados** (`35` unitários + `7` suítes determinísticas de *fuzzing*) com `ML-DSA-65 verify` em **`0.258 ms/op`** (`3.873 ops/s`) e envelope `COSE_Sign1` compacto de **`4.939 B`**.
 
 ---
 
@@ -42,6 +42,9 @@ Executada com `TLC2 Version 2026.12.16.022133` (`Eclipse Adoptium JDK 21.0.11`):
 | `SadiAbinTopology.tla` (1 req) | `1.047` | `622` | `9` | `1s` | `0` | `Safety`, `EventuallyTerminal` |
 | `SadiAbinConcurrent.tla` (2 reqs, `MaxConcurrentHitl=1`) | `24.669` | `9.556` | `16` | `2s` | `0` | 7/7 *safety* + `EventuallyAllTerminal` + `AuditCatchesUp` |
 | `SadiAbinConcurrent3.cfg` (3 reqs, `SYMMETRY Permutations(ReqIds)`) | `495.241` | `138.521` | `23` | `2s` | `0` | 7/7 *safety* (`NoInterference`, `ConsistentGrant`, `IsolatedHitl`, `HitlBounded`, `AuditMonotonicity`, `MmrLengthMatchesLogged`, `Safety`) |
+| `SadiAbinConcurrent3Liveness.cfg` (3 reqs, **sem simetria**, `V01`, `MaxConcurrentHitl=1`) | `2.896.925` | `813.790` | `23` | `1m20s` | `0` | **9/9:** 7/7 *safety* + `EventuallyAllTerminal` + `AuditCatchesUp` |
+
+O run `V01` omitiu intencionalmente `SYMMETRY` para preservar solidez matemática da verificação temporal no TLC (`1.627.580` estados distintos no espaço produto verificados em `28s`, probabilidade estimada de colisão `9.2E-8` otimista / `6.3E-9` fingerprints reais; `12` workers, `7282 MB` heap, Eclipse Adoptium `21.0.11`, Windows 11).
 
 Na primeira execução do modelo de 1 requisição, o TLC detectou deadlock nos estados terminais (`SAFE_HALT`/`EXECUTED`/`BLOCKED`), corrigido pela inclusão da ação explícita `Terminal` e justiça fraca `WF_vars(Next)`.
 
@@ -67,7 +70,7 @@ A deduplicação da assinatura `ML-DSA-65` para residir apenas no envelope `COSE
 
 ## 5. Limitações e Trabalhos Futuros
 
-1. **Verificação formal:** *liveness* verificada até 2 requisições; *safety* verificada até 3 requisições com simetria; `N >= 4` e federação SISBIN permanecem fora do escopo modelado.
+1. **Verificação formal:** *safety* e *liveness* verificados até 3 requisições concorrentes sem simetria (`V01`, `813.790` estados distintos); `N >= 4` e federação SISBIN permanecem fora do escopo modelado.
 2. **Hardware e *supply chain*:** `LocalKeyStore`, `LocalAttestor` e `LocalProvenanceVerifier` são adaptadores locais de validação de contrato; produção exige HSM real (ex.: PKCS#11/CloudHSM), TEE de hardware (AMD SEV-SNP, Intel TDX, AWS Nitro) e verificação Sigstore/`in-toto`.
 3. **ZKP:** `2/6` invariantes ZK-provable implementados (`I-ABIN-06a`, `I-ABIN-16`); circuitos para `I-ABIN-20/22/23/27` permanecem em aberto.
 4. **Segurança e escala:** requer pentest externo, *coverage-guided fuzzing* (`cargo-fuzz`), análise de *side-channels* e testes de carga com milhões de `AFiR`s.

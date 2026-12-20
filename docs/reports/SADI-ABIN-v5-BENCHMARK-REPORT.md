@@ -2,11 +2,11 @@
 
 **Data:** `2026-12-20`  
 **Versão:** `5.0.0-draft`  
-**Classificação τ:** `REFERENCE_PROTOTYPE_VERIFIED / FORMAL_VERIFICATION_3_REQS / NOT_HOMOLOGATED_FOR_PRODUCTION`
+**Classificação τ:** `TLC_VERIFIED_SAFETY_AND_LIVENESS_3REQS / REFERENCE_PROTOTYPE_VERIFIED / NOT_HOMOLOGATED_FOR_PRODUCTION`
 
 ## Sumário Executivo
 
-O **SADI-ABIN v5** consolida arquitetura, verificação formal TLA+ (`TLC_VERIFIED` para 1 e 2 requisições concorrentes), JSON Schema Draft 2020-12 e **7/7 fases** do roadmap criptográfico implementadas, testadas (`35/35 PASS`) e medidas em `--release` no crate [`crates/sadi-abin-afir-verifier`](file:///d:/arkhe/crates/sadi-abin-afir-verifier/README.md).
+O **SADI-ABIN v5** consolida arquitetura, verificação formal TLA+ (`TLC_VERIFIED` para 1, 2 e **3 requisições concorrentes com *safety* + *liveness* sem simetria**), JSON Schema Draft 2020-12 e **7/7 fases** do roadmap criptográfico implementadas, testadas (`42/42 PASS`) e medidas em `--release` no crate [`crates/sadi-abin-afir-verifier`](file:///d:/arkhe/crates/sadi-abin-afir-verifier/README.md).
 
 ## 1. Especificação e Schema
 - **Especificação:** [SADI-ABIN-v5-draft.md](file:///d:/arkhe/docs/specs/SADI-ABIN-v5-draft.md) (22 seções, `I-ABIN-01..33`; `07` `[REFUTADO]`, `09`/`26` `RESERVED`).
@@ -22,8 +22,9 @@ Ferramenta: `TLC2 Version 2026.12.16.022133` (`Eclipse Adoptium JDK 21.0.11`).
 | [SadiAbinTopology.tla](file:///d:/arkhe/formal/sadi-abin/SadiAbinTopology.tla) (1 req) | `1.047` | `622` | `9` | `1s` | `0` | `Safety`, `EventuallyTerminal` |
 | [SadiAbinConcurrent.tla](file:///d:/arkhe/formal/sadi-abin/SadiAbinConcurrent.tla) (2 reqs, `MaxConcurrentHitl=1`) | `24.669` | `9.556` | `16` | `2s` | `0` | `Safety`, `NoInterference`, `ConsistentGrant`, `IsolatedHitl`, `HitlBounded`, `AuditMonotonicity`, `MmrLengthMatchesLogged`, `EventuallyAllTerminal`, `AuditCatchesUp` |
 | [SadiAbinConcurrent3.cfg](file:///d:/arkhe/formal/sadi-abin/SadiAbinConcurrent3.cfg) (3 reqs, `SYMMETRY Permutations(ReqIds)`, `MaxConcurrentHitl=1`) | `495.241` | `138.521` | `23` | `2s` | `0` | 7/7 invariantes de segurança (`Safety`, `NoInterference`, `ConsistentGrant`, `IsolatedHitl`, `HitlBounded`, `AuditMonotonicity`, `MmrLengthMatchesLogged`) |
+| [SadiAbinConcurrent3Liveness.cfg](file:///d:/arkhe/formal/sadi-abin/SadiAbinConcurrent3Liveness.cfg) (3 reqs, **sem simetria**, `V01`, `MaxConcurrentHitl=1`) | `2.896.925` | `813.790` | `23` | `1m20s` | `0` | **9/9:** 7/7 *safety* + `EventuallyAllTerminal` + `AuditCatchesUp` |
 
-*(Nota: *liveness* foi verificada no modelo sem simetria de 2 reqs; o run de 3 reqs usa `SYMMETRY` para os 7 invariantes de segurança, probabilidade de colisão empírica `2.0E-10`.)*
+*(Nota: o run `V01` de 3 reqs **não** usa `SYMMETRY`, garantindo verificação temporal/liveness matematicamente sã no TLC; `1.627.580` estados distintos no espaço produto verificados em `28s`, probabilidade estimada de colisão `9.2E-8` otimista / `6.3E-9` fingerprints reais.)*
 
 *(Nota: na 1ª execução do modelo de 1 req, o TLC detectou deadlock nos estados terminais, corrigido com a ação `Terminal` + `WF_vars(Next)`.)*
 
@@ -93,7 +94,7 @@ Ferramenta: `TLC2 Version 2026.12.16.022133` (`Eclipse Adoptium JDK 21.0.11`).
     - `fuzz_topology_monitor_random_sequences_preserve_invariants` (500 sequências × 40 ações = 20.000 transições)
 
 ## 6. Limitações Honestas
-1. **Escala TLA+:** verificado para 1 e 2 requisições concorrentes; `N >= 3` e federação SISBIN não modelados.
+1. **Escala TLA+:** *safety* + *liveness* verificados até 3 requisições concorrentes sem simetria (`V01`, `813.790` estados distintos); `N >= 4` e federação SISBIN não modelados.
 2. **Adaptadores locais:** `LocalKeyStore`, `LocalAttestor` e `LocalProvenanceVerifier` não substituem HSM, TEE hardware nem assinatura Sigstore/`in-toto` real.
 3. **ZKP parcial:** `2/6` invariantes ZK-provable implementados (`I-ABIN-06a`, `I-ABIN-16`); restam `I-ABIN-20/22/23/27`.
 4. **Validação externa:** fuzzing determinístico de parsers adicionado em [fuzz_parsers.rs](file:///d:/arkhe/crates/sadi-abin-afir-verifier/tests/fuzz_parsers.rs); ainda sem pentest externo, *coverage-guided fuzzing* (`cargo-fuzz`/libFuzzer) ou análise de *side-channels*.

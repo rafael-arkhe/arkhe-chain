@@ -4,10 +4,10 @@ Validador *fail-closed* do `AFiR v5`, avaliador determinístico do estado de aut
 
 ## Status
 
-- **35/35 testes unitários passando** (`0.20s`)
+- **42/42 testes passando** (`35` unitários em `0.21s` + `7` suítes determinísticas de *fuzzing* em `7.27s`)
 - **7/7 fases do roadmap criptográfico** com código funcional e benchmark `--release`
-- **TLA+ verificado formalmente** (1 requisição e 2 requisições concorrentes, `0` erros)
-- **Classificação τ:** `SUBSTANTIAL_PROGRESS / REFERENCE_PROTOTYPE_VERIFIED / NOT_HOMOLOGATED_FOR_PRODUCTION`
+- **TLA+ verificado formalmente** (1, 2 e **3 requisições concorrentes com *safety* + *liveness* sem simetria**: `2.896.925` estados gerados, `813.790` distintos, `0` erros, `1m20s`)
+- **Classificação τ:** `TLC_VERIFIED_SAFETY_AND_LIVENESS_3REQS / REFERENCE_PROTOTYPE_VERIFIED / NOT_HOMOLOGATED_FOR_PRODUCTION`
 
 ## Componentes
 
@@ -40,10 +40,10 @@ Validador *fail-closed* do `AFiR v5`, avaliador determinístico do estado de aut
 
 ## Limitações
 
-- **TLA+:** verificado para `1` e `2` requisições concorrentes, não `N >= 3` ou federação SISBIN.
+- **TLA+:** *safety* + *liveness* verificados para `1`, `2` e `3` requisições concorrentes (sem simetria, [`SadiAbinConcurrent3Liveness.cfg`](../../formal/sadi-abin/SadiAbinConcurrent3Liveness.cfg)); `N >= 4` e federação SISBIN permanecem fora do escopo modelado.
 - **Adaptadores locais:** `LocalKeyStore`, `LocalAttestor` e `LocalProvenanceVerifier` validam contratos; produção exige HSM/TEE hardware e verificação `in-toto`/Sigstore.
 - **ZKP parcial:** `2/6` invariantes ZK-provable implementados (`I-ABIN-06a`, `I-ABIN-16`).
-- **Segurança externa:** sem pentest, análise de *side-channels* ou fuzzing de parsers.
+- **Segurança externa:** *fuzzing* determinístico de parsers adicionado em [`tests/fuzz_parsers.rs`](tests/fuzz_parsers.rs); ainda sem pentest, análise de *side-channels* ou *coverage-guided fuzzing* (`cargo-fuzz`).
 
 ## Reprodução
 
