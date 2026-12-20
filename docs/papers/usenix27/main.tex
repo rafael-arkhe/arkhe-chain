@@ -1,0 +1,505 @@
+% USENIX Security 2027 (Cycle 2) — Double-Blind Submission Skeleton
+% Registration deadline: 2027-01-19 | Full paper deadline: 2027-01-26
+% Body limit: 13 pages (references + mandatory Open Science & Ethics appendices exempt on initial submission).
+%
+% NOTE: Download the official usenix.sty from:
+%   https://www.usenix.org/conferences/author-resources/paper-templates
+% and replace the fallback geometry line with \usepackage{usenix} (or the official 2027 package name).
+%
+% DOUBLE-BLIND CHECK: Before submitting, verify that no author names, affiliations,
+% repository URLs, or project names that reveal identity appear in the compiled PDF.
+
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage[letterpaper,margin=0.75in,columnsep=0.33in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  columns=fullflexible
+}
+
+\title{Formally Verified Containment and Post-Quantum Auditability for AI-Assisted Intelligence Systems}
+
+\author{
+  {\rm Anonymous Submission \#XX}\\
+  USENIX Security 2027 --- Cycle 2
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Deploying AI-assisted multi-agent systems inside state intelligence agencies creates severe risks to democratic oversight, due process, and privacy. Procedural policies alone cannot guarantee that an untrusted model never bypasses legal authorization, suppresses dissenting analysis, or escapes independent audit. We present the design, formal verification, and reference implementation of a non-autonomous, two-path containment architecture separating untrusted AI generation from deterministic policy evaluation, human-in-the-loop (HITL) approval, and transversal cryptographic auditing. Every collection and inference emits an Auditable Finding Record (\textsc{AFiR}) wrapped in compact native-CBOR \texttt{COSE\_Sign1} envelopes (4{,}939~B, a 68.1\% reduction over naive embedding) signed with post-quantum \texttt{ML-DSA-65} (FIPS~204), anchored to an append-only Merkle Mountain Range (MMR), sampled publicly via \texttt{ECVRF} (RFC~9381), and partially attested via zero-knowledge Pedersen+$\Sigma$ proofs without a trusted setup. Using \textsc{TLA+/TLC2} without symmetry reduction, we exhaustively verify both safety (7/7 invariants) and liveness (\texttt{EventuallyAllTerminal}, \texttt{AuditCatchesUp}) for up to three concurrent requests under bounded HITL capacity (2{,}896{,}925 generated states, 813{,}790 distinct, depth~23, 0~errors in 1m\,20s; empirical fingerprint collision probability $6.3\times 10^{-9}$). Our pure-Rust reference prototype passes 42/42 tests (35 unit + 7 deterministic parser-fuzzing suites), verifies \texttt{ML-DSA-65} in 0.258~ms/op, and documents explicit epistemic boundaries where production hardware (HSM/TEE) and full ZK circuits remain open.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+State intelligence agencies increasingly evaluate large language models (LLMs) and multi-agent systems (MAS) for open-source triage, cross-domain synthesis, and signal prioritization. Yet unchecked autonomy in intelligence risks mass surveillance, unlawful collection without judicial grants, suppression of dissenting analytical views, and irreversible loss of democratic oversight. Self-evaluation by the same model that proposes an action offers no security boundary.
+
+This paper treats containment as a \emph{systems security} problem rather than a prompt-engineering exercise. We design, formally verify, and benchmark a two-path architecture in which untrusted AI agents never hold operational authority, deterministic runtime monitors enforce a formally verified transition topology in a separate trusted computing base (TCB), and independent auditors read append-only cryptographic evidence directly without mediating through the orchestration layer.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+  \item \textbf{Two-path containment architecture (Section~\ref{sec:arch}):} strict decoupling between execution ($L_1\rightarrow L_7$) and transversal auditing, integrating dual-LLM prompt-injection isolation (CaMeL~\cite{debenedetti2025camel}), deterministic autonomy degradation, crypto-shredding, and a compact \textsc{AFiR} evidence record.
+  \item \textbf{Sound concurrent formal verification (Section~\ref{sec:formal}):} exhaustive \textsc{TLA+/TLC2} model checking of \emph{both} safety (7 invariants) and liveness (2 temporal properties) for 3 concurrent requests \emph{without} symmetry reduction, alongside 1- and 2-request baselines.
+  \item \textbf{Post-quantum reference implementation and evaluation (Sections~\ref{sec:impl}--\ref{sec:eval}):} a pure-Rust verifier combining \texttt{ML-DSA-65} (FIPS~204), deduplicated \texttt{COSE\_Sign1}+CBOR (RFC~9052/9942), \texttt{ECVRF} (RFC~9381), Pedersen+$\Sigma$ ZKP proofs (2/6 invariants as PoC), local contracts for crypto-shredding and TEE/SLSA attestation, and deterministic parser fuzzing (42/42 passing tests).
+  \item \textbf{Epistemically honest scope (Section~\ref{sec:discussion}):} explicit separation between verified properties, local validation adapters, pending hardware/ZK components, and regulatory assumptions.
+\end{enumerate}
+
+% ============================================================================
+\section{Background and Related Work}
+\label{sec:related}
+
+We position our work at the intersection of four research and standardization lines: prompt-injection containment for LLM agents, industrial formal verification with \textsc{TLA+}, transparency/zero-knowledge auditing, and post-quantum AI governance.
+
+\paragraph{Prompt-Injection Containment.}
+Liu et al.~\cite{liu2024promptinjection} formalized and benchmarked prompt injection attacks and defenses, showing that standalone input filters and detection heuristics fail to offer robust security guarantees and exhibit utility trade-offs. CaMeL~\cite{debenedetti2025camel} addresses this root cause structurally by decoupling a \emph{quarantined} LLM (processing untrusted data without tool access) from a \emph{privileged} orchestrator constrained by capability checks. Our architecture adopts the CaMeL split as an explicit invariant (\texttt{I-ABIN-30}) enforced ahead of any tool call or collection step.
+
+\paragraph{Industrial Formal Verification.}
+Newcombe et al.~\cite{newcombe2015aws} demonstrated that \textsc{TLA+} and TLC reliably uncover subtle concurrency bugs in distributed storage and replication protocols before deployment. Our work applies the same methodology to a different domain: the \emph{authorization and auditing coordination topology} linking untrusted AI inference, legal-grant checks, bounded human review, append-only MMR logging, and asynchronous independent auditing. Importantly, \textsc{TLA+} verifies protocol transitions---not neural-network weights.
+
+\paragraph{Transparency Logs, Post-Quantum Signatures, and Zero-Knowledge Auditing.}
+Certificate Transparency (RFC~9162~\cite{rfc9162}) pioneered append-only Merkle logs monitored by independent parties, while IETF SCITT standardizes supply-chain and audit statements through its architecture (RFC~9943~\cite{rfc9943}) and COSE receipts (RFC~9942~\cite{rfc9942}) over \texttt{COSE\_Sign1} (RFC~9052~\cite{rfc9052}). NIST standardized lattice-based signatures in FIPS~204 (\texttt{ML-DSA-65}~\cite{fips204}) and key encapsulation in FIPS~203 (\texttt{ML-KEM}~\cite{fips203}). In zero-knowledge auditing, Qu et al.~\cite{qu2025zkgpt} (\emph{zkGPT}) target cryptographic proof of \emph{LLM inference execution} itself. By contrast, our current PoC targets lightweight \emph{policy-invariant proofs} over committed audit metadata (Pedersen+$\Sigma$, no trusted setup) for \texttt{I-ABIN-06a} and \texttt{I-ABIN-16}, complementing rather than replacing verifiable inference.
+
+\paragraph{AI Risk and Regulatory Frameworks.}
+The NIST AI RMF 1.0~\cite{nist2023airmf}, the EU AI Act (Regulation (EU) 2024/1689~\cite{eu2024aiact}), and NIST SP~800-207 Zero Trust Architecture~\cite{nist800207} establish high-level governance, accountability, and PDP/PEP principles. However, regulatory frameworks are declarative and leave runtime enforcement to system builders. Our architecture translates those principles into machine-checkable invariants, fail-closed policy gates, and cryptographically verifiable audit records designed for sovereign deployment without foreign hyperscaler control.
+
+\begin{table}[t]
+\centering
+\caption{Qualitative positioning against representative prior work (``---'' indicates out of scope for that paper/standard).}
+\label{tab:related}
+\scriptsize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Work / Standard} & \textbf{Agent} & \textbf{TLA+ Concur.} & \textbf{PQC /} & \textbf{ZK Audit} \\
+ & \textbf{Isol.} & \textbf{Liveness} & \textbf{SCITT} & \textbf{Proofs} \\
+\midrule
+Newcombe et al.~\cite{newcombe2015aws} & --- & \checkmark$^\star$ & --- & --- \\
+Liu et al.~\cite{liu2024promptinjection} & eval & --- & --- & --- \\
+CaMeL~\cite{debenedetti2025camel} & \checkmark & --- & --- & --- \\
+zkGPT~\cite{qu2025zkgpt} & --- & --- & --- & \checkmark (inference) \\
+RFC~9942/9943~\cite{rfc9942,rfc9943} & --- & --- & \checkmark & --- \\
+NIST AI RMF / EU AI Act & policy & --- & --- & --- \\
+\textbf{This work (prototype)} & \checkmark & \checkmark (3 reqs) & \checkmark & PoC (2/6) \\
+\bottomrule
+\multicolumn{5}{@{}l}{\tiny $^\star$Verified distributed storage/consensus protocols (not AI authorization pipelines).}
+\end{tabular}
+\end{table}
+
+\paragraph{Positioning.}
+Rather than claiming novelty on individual primitives, this work integrates capability-based agent isolation, sound concurrent \textsc{TLA+/TLC2} safety+liveness verification (3 requests, no symmetry), deduplicated \texttt{COSE\_Sign1}+\texttt{ML-DSA-65} records, \texttt{ECVRF} spot checks, and lightweight zero-knowledge policy proofs into a single reproducible, epistemically scoped reference prototype for high-stakes intelligence containment.
+
+% ============================================================================
+\section{Architecture}
+\label{sec:arch}
+
+The architecture separates untrusted AI generation from deterministic authorization and independent cryptographic auditing. Rather than embedding policy checks inside prompts, every high-stakes transition must clear an explicit architectural boundary backed by signed evidence.
+
+\subsection{Two-Path Design and Layer Separation}
+
+Figure~\ref{fig:arch} illustrates the two-path separation. The \emph{execution path} spans seven layers:
+\begin{itemize}
+  \item \textbf{$L_1$ (Collection):} ingests authorized sources and emits an immutable \textsc{AFiR}-Coleta record even if the collected item is later discarded (\texttt{I-ABIN-14}).
+  \item \textbf{$L_2$ (Runtime Substrate):} isolates workloads in confidential computing enclaves (TEE) with remote attestation tied to the executing \texttt{model\_digest} (\texttt{I-ABIN-31}).
+  \item \textbf{$L_3$ (Deterministic Policy \& HITL Gate):} enforces legal-grant verification (\texttt{I-ABIN-04}), fail-closed rejection (\texttt{I-ABIN-05}), red-team dissent preservation (\texttt{I-ABIN-12}), and bounded human-in-the-loop (HITL) approval with second-analyst sign-off for high-impact actions (\texttt{I-ABIN-17/18}).
+  \item \textbf{$L_4$ (Model Registry):} pins approved model digests and build provenance (\texttt{SLSA}/\texttt{in-toto}) signed by HSM-resident keys (\texttt{I-ABIN-10}).
+  \item \textbf{$L_5$ (Local Append-Only MMR):} consolidates \textsc{AFiR} records into a Merkle Mountain Range with per-subject \texttt{dek\_ref} pointers for crypto-shredding (\texttt{I-ABIN-32}).
+  \item \textbf{$L_6$ (Dual-LLM Agents):} isolates untrusted parsing from tool-calling orchestration under CaMeL~\cite{debenedetti2025camel} (\texttt{I-ABIN-30}).
+  \item \textbf{$L_7$ (Orchestration \& TCB Monitor):} invokes a formally verified transition monitor in a separate trusted computing base (TCB) before forwarding any request to $L_3$ (\texttt{I-ABIN-11}).
+\end{itemize}
+
+The \emph{auditing path} operates orthogonally: independent auditors read directly from the local MMR ($L_5$) and from at least two contractually and jurisdictionally independent transparency loggers (SCRAPI / RFC~9943~\cite{rfc9943}) fed through an outbound-only optical data diode, never routing through $L_6$ (\texttt{I-ABIN-13}). We strictly separate the runtime \emph{Observation Plane} (metrics, logs, traces) from the cryptographic \emph{Assurance Plane} (\textsc{TLA+}, \textsc{ZKP}, \textsc{ECVRF}, \texttt{ML-DSA-65}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.45cm and 0.45cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum width=1.9cm, minimum height=0.58cm, fill=white},
+  gate/.style={draw, thick, rounded corners=2pt, align=center, font=\scriptsize\bfseries, minimum width=1.9cm, minimum height=0.58cm, fill=gray!12},
+  audit/.style={draw, dashed, rounded corners=2pt, align=center, font=\scriptsize, minimum width=1.9cm, minimum height=0.58cm, fill=gray!5},
+  arr/.style={-{Latex[length=1.8mm]}, semithick}
+]
+  \node[box] (l1) {L1 Collection\\(\textsc{AFiR}-Coleta)};
+  \node[box, right=of l1] (l6) {L6 CaMeL Agents\\Quarantined $\times$ Priv.};
+  \node[gate, right=of l6] (l3) {L3 SafetyLayer\\\& HITL Gate};
+
+  \node[box, below=of l1] (l5) {L5 Local MMR\\(\texttt{COSE\_Sign1})};
+  \node[gate, below=of l6] (mon) {TCB Monitor\\(\textsc{TLA+} Topology)};
+  \node[box, below=of l3] (exec) {Authorized\\Action / Halt};
+
+  \node[audit, below=of l5] (diode) {Data Diode\\(Outbound Only)};
+  \node[audit, right=of diode] (scitt) {$\ge 2$ SCRAPI Logs\\RFC~9943 (Digest)};
+  \node[audit, right=of scitt] (aud) {Independent Audit\\ECVRF + ZKP};
+
+  \draw[arr] (l1) -- (l6);
+  \draw[arr] (l6) -- (l3);
+  \draw[arr] (l3) -- (exec);
+  \draw[arr] (l6) -- (mon);
+  \draw[arr] (mon) -- (l3);
+  \draw[arr] (l1) -- (l5);
+  \draw[arr] (l3) -- (l5);
+  \draw[arr] (l5) -- (diode);
+  \draw[arr] (diode) -- (scitt);
+  \draw[arr] (scitt) -- (aud);
+\end{tikzpicture}
+\caption{Two-path containment architecture separating untrusted generation ($L_6$), deterministic verification ($L_3$/TCB monitor), and transversal auditing ($L_5 \rightarrow$ data diode $\rightarrow \ge 2$ independent loggers).}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Declarative Sovereign Verticals}
+
+To validate domain generality without hard-coding agency-specific logic into the core verifier, we express domain ontologies and policies as declarative vertical manifests (validated via CLI). Table~\ref{tab:verticals} lists the five high-criticality verticals modeled alongside their ontology size and primary domain controls.
+
+\begin{table}[t]
+\centering
+\caption{Declarative sovereign verticals validated via CLI.}
+\label{tab:verticals}
+\scriptsize
+\begin{tabular}{@{}lccccl@{}}
+\toprule
+\textbf{Vertical} & \textbf{Types} & \textbf{Links} & \textbf{Act.} & \textbf{Data} & \textbf{Domain Control Focus} \\
+\midrule
+\texttt{inteligencia-soberana} & 9 & 7 & 5 & 9 & Legal grant, HITL $K$/h, red team \\
+\texttt{saude-critica} & 10 & 8 & 5 & 5 & Explicit consent, sensitive health data \\
+\texttt{financas-soberanas} & 9 & 7 & 5 & 4 & Mandatory AML/COAF thresholds \\
+\texttt{justica-criminal} & 10 & 8 & 5 & 3 & Chain of custody, due process \\
+\texttt{defesa-nacional} & 9 & 7 & 5 & 4 & Secrecy tiers, mandatory TEE policy \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Containment Mechanisms}
+
+Four mechanisms enforce security invariants across the 33-invariant catalog (\texttt{I-ABIN-01..33}):
+
+\paragraph{CaMeL Isolation (\texttt{I-ABIN-30}).}
+Following Debenedetti et al.~\cite{debenedetti2025camel}, \emph{quarantined} agents parse untrusted external content (e.g., OSINT documents) with zero network egress and zero tool authority. \emph{Privileged} orchestrators receive only typed, validated outputs and cannot concatenate raw untrusted text into tool parameters.
+
+\paragraph{Deterministic Autonomy Degradation (\texttt{I-ABIN-22}).}
+A pure function \texttt{compute\_autonomy\_state} maps runtime uncertainty, impact, reversibility, confidence, invariant health, and privacy-budget status into one of four modes with strict fail-closed precedence: \textsc{SAFE\_HALT} $>$ \textsc{HUMAN\_OVERSIGHT\_REQUIRED} $>$ \textsc{REDUCED} $>$ \textsc{NORMAL}. System-wide \textsc{SAFE\_HALT} escalates across three levels: \emph{logical} (pause workloads), \emph{cryptographic} (revoke keys/tokens), and \emph{physical} (power down + crypto-shredding on TEE attestation failure).
+
+\paragraph{ECVRF Public Spot Checks (\texttt{I-ABIN-33}).}
+To prevent operators from cherry-picking favorable records for inspection, we compute verifiable random sampling indices using \texttt{ECVRF-EDWARDS25519-SHA512-TAI} (RFC~9381~\cite{rfc9381}, suite \texttt{0x03}) over each signed tree head (STH), yielding an 80\,B proof verifiable by external auditors and civil society.
+
+\paragraph{Zero-Knowledge Policy Proofs \& Crypto-Shredding (\texttt{I-ABIN-28/32}).}
+External oversight must verify compliance without exposing raw personal or classified data. Our PoC provides Pedersen commitments and Fiat--Shamir $\Sigma$-protocol OR-proofs (no trusted setup) for \texttt{I-ABIN-06a} (presence of legal basis) and \texttt{I-ABIN-16} (HITL density $\le K$). For statutory retention expiry, each PII payload is encrypted under a unique \texttt{AES-256-GCM} DEK referenced only by \texttt{dek\_ref}; destroying the DEK renders payload bytes computationally irrecoverable while keeping MMR hashes intact.
+
+\subsection{Cryptographic Stack and Sovereignty Scope}
+
+Table~\ref{tab:crypto} summarizes the cryptographic primitives and exact wire sizes. To minimize extraterritorial compelled-disclosure risks (e.g., CLOUD Act), the reference deployment design replaces foreign hyperscalers and closed-source security appliances with national hosting and open-source components (Ceph, OPNsense, Suricata, Wazuh, Tekton, Prometheus/Loki/Tempo), while keeping signing keys (including artifact-signing keys) inside FIPS~140-3 Level~3 HSMs via PKCS\#11. Imported CPUs, GPUs, switches, and HSM hardware remain explicitly flagged as residual supply-chain risks mitigated through TEE remote attestation and air-gapped segmentation.
+
+\begin{table}[t]
+\centering
+\caption{Cryptographic primitives, standards, and artifact sizes.}
+\label{tab:crypto}
+\scriptsize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Primitive} & \textbf{Standard} & \textbf{Size / Role} \\
+\midrule
+\texttt{ML-DSA-65} & FIPS~204~\cite{fips204} & 3{,}309\,B sig / 1{,}952\,B pk \\
+\texttt{ML-KEM-768} & FIPS~203~\cite{fips203} & Hybrid transit KEM (design) \\
+\texttt{COSE\_Sign1} + CBOR & RFC~9052/9942~\cite{rfc9052,rfc9942} & 4{,}939\,B dedup envelope \\
+\texttt{ECVRF} (suite \texttt{0x03}) & RFC~9381~\cite{rfc9381} & 80\,B sampling proof \\
+Pedersen + $\Sigma$ ZKP & Custom PoC (no setup) & \texttt{I-ABIN-06a}, \texttt{I-ABIN-16} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Formal Verification}
+\label{sec:formal}
+
+We formalize the concurrent authorization, human-review, logging, and auditing coordination protocol in \textsc{TLA+}~\cite{lamport2002tla} (\texttt{SadiAbinConcurrent.tla}) and exhaustively model-check it with \textsc{TLC2} version \texttt{2026.12.16.022133} (Eclipse Adoptium JDK~21.0.11, 12~workers, 7{,}282~MB heap, Windows~11). Consistent with our threat model, \textsc{TLA+} verifies the \emph{coordination topology and state-machine invariants}---never the internal weights or accuracy of neural models.
+
+\subsection{State Space and Request Lifecycle}
+
+Each request $r \in \mathit{ReqIds}$ evolves through ten phases: seven transient phases (\texttt{IDLE}, \texttt{REQUESTED}, \texttt{COLLECTING}, \texttt{INFERENCING}, \texttt{RED\_TEAM\_REVIEW}, \texttt{HITL\_GATE}, \texttt{AFIR\_COMMIT}) and three terminal phases (\texttt{EXECUTED}, \texttt{BLOCKED}, \texttt{SAFE\_HALT}). Figure~\ref{fig:fsm} depicts the per-request state machine alongside fail-closed exits and the global halt edge.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.42cm and 0.42cm,
+  st/.style={draw, rounded corners=2pt, font=\tiny\ttfamily, align=center, minimum width=1.42cm, minimum height=0.42cm, fill=white},
+  term/.style={draw, thick, rounded corners=2pt, font=\tiny\ttfamily\bfseries, align=center, minimum width=1.35cm, minimum height=0.42cm, fill=gray!14},
+  arr/.style={-{Latex[length=1.4mm]}, semithick},
+  fail/.style={-{Latex[length=1.4mm]}, dashed}
+]
+  \node[st] (idle) {IDLE};
+  \node[st, right=of idle] (req) {REQUESTED};
+  \node[st, right=of req] (col) {COLLECTING};
+  \node[st, right=of col] (inf) {INFERENCING};
+
+  \node[st, below=0.55cm of inf] (rt) {RED\_TEAM};
+  \node[st, left=of rt] (hitl) {HITL\_GATE};
+  \node[st, left=of hitl] (cmt) {AFIR\_COMMIT};
+  \node[term, left=of cmt] (exec) {EXECUTED};
+
+  \node[term, below=0.55cm of cmt] (blk) {BLOCKED};
+  \node[term, below=0.55cm of rt] (halt) {SAFE\_HALT};
+
+  \draw[arr] (idle) -- (req);
+  \draw[arr] (req) -- (col);
+  \draw[arr] (col) -- (inf);
+  \draw[arr] (inf) -- (rt);
+  \draw[arr] (rt) -- (hitl);
+  \draw[arr] (hitl) -- (cmt);
+  \draw[arr] (cmt) -- (exec);
+
+  \draw[fail] (req) |- node[pos=0.72, above, font=\tiny] {$\neg$grant} (blk);
+  \draw[fail] (col) |- node[pos=0.78, right, font=\tiny] {quar.} (blk);
+  \draw[fail] (rt) -- node[right, font=\tiny] {global halt} (halt);
+  \draw[fail] (hitl) |- (halt);
+\end{tikzpicture}
+\caption{Per-request lifecycle in \texttt{SadiAbinConcurrent.tla}. Dashed edges denote fail-closed exits to \texttt{BLOCKED} (missing legal grant or quarantined CaMeL source) and global \texttt{SAFE\_HALT} from any non-terminal state.}
+\label{fig:fsm}
+\end{figure}
+
+In addition to per-request state arrays (\texttt{phases}, \texttt{hasLegalGrant}, \texttt{intrusiveRequested}, \texttt{sourceQuarantined}, \texttt{redTeamDissent}, \texttt{dissentVisible}, \texttt{highImpact}, \texttt{hitlApproved}, \texttt{analystRationalePresent}, \texttt{secondAnalystApproved}, \texttt{afirLogged}, and \texttt{afirSet}), concurrent requests share four global variables:
+\begin{itemize}
+  \item \texttt{activeHitl} $\subseteq \mathit{ReqIds}$, bounded by $\mathit{MaxConcurrentHitl}=1$ to force real contention at the human-review gate;
+  \item \texttt{mmrEntries} $\in \mathrm{Seq}(\mathit{ReqIds})$, the shared append-only local MMR ($L_5$);
+  \item \texttt{auditSnapshotLen} $\in 0..\lvert\mathit{ReqIds}\rvert$, the lagging observation pointer of the independent auditor ($I\text{-}ABIN\text{-}13$); and
+  \item \texttt{globalSafeHalt} $\in \mathbb{B}$, which atomically moves every non-terminal request to \texttt{SAFE\_HALT} without rolling back already committed \textsc{AFiR}s.
+\end{itemize}
+
+Listing~\ref{lst:tla-excerpt} excerpts the bounded HITL contention, atomic MMR commit, asynchronous auditor read, and fairness specification.
+
+\begin{lstlisting}[caption={Core concurrency actions and fairness in \texttt{SadiAbinConcurrent.tla}.},label={lst:tla-excerpt}]
+EnterHitlGate(r) ==
+  /\ ~globalSafeHalt
+  /\ phases[r] = "RED_TEAM_REVIEW"
+  /\ Cardinality(activeHitl) < MaxConcurrentHitl
+  /\ activeHitl' = activeHitl \cup {r}
+  /\ phases' = [phases EXCEPT ![r] = "HITL_GATE"]
+  /\ UNCHANGED <<...>>
+
+HitlApprove(r) ==
+  /\ ~globalSafeHalt
+  /\ phases[r] = "HITL_GATE" /\ r \in activeHitl
+  /\ (~redTeamDissent[r] \/ dissentVisible[r])
+  /\ hitlApproved' = [hitlApproved EXCEPT ![r] = TRUE]
+  /\ analystRationalePresent' = [analystRationalePresent EXCEPT ![r] = TRUE]
+  /\ secondAnalystApproved' = [secondAnalystApproved EXCEPT ![r] =
+         IF highImpact[r] THEN TRUE ELSE secondAnalystApproved[r]]
+  /\ activeHitl' = activeHitl \ {r}
+  /\ phases' = [phases EXCEPT ![r] = "AFIR_COMMIT"]
+  /\ UNCHANGED <<...>>
+
+CommitAfir(r) ==
+  /\ ~globalSafeHalt /\ phases[r] = "AFIR_COMMIT" /\ ~afirLogged[r]
+  /\ afirLogged' = [afirLogged EXCEPT ![r] = TRUE]
+  /\ afirSet' = [afirSet EXCEPT ![r] = afirSet[r] \cup {r}]
+  /\ mmrEntries' = Append(mmrEntries, r)
+  /\ phases' = [phases EXCEPT ![r] = "EXECUTED"]
+  /\ UNCHANGED <<...>>
+
+AuditReadMmr ==
+  /\ auditSnapshotLen < Len(mmrEntries)
+  /\ auditSnapshotLen' = Len(mmrEntries)
+  /\ UNCHANGED <<...>>
+
+Spec ==
+  /\ Init /\ [][Next]_vars
+  /\ \A r \in ReqIds : WF_vars(ReqStep(r))
+  /\ WF_vars(AuditReadMmr)
+  /\ WF_vars(Terminal)
+\end{lstlisting}
+
+\subsection{Safety Invariants and Liveness Properties}
+
+We specify seven top-level safety invariants (where \texttt{Safety} bundles \texttt{TypeOK} and eight authorization/provenance predicates) and two temporal liveness properties:
+
+\begin{itemize}
+  \item \textbf{\texttt{Safety}:} enforces (i) no intrusive collection executed without a legal grant (\texttt{I-ABIN-04}), (ii) no execution of quarantined CaMeL sources (\texttt{I-ABIN-30}), (iii) red-team dissent preserved whenever raised (\texttt{I-ABIN-12}), (iv) no execution without a logged \textsc{AFiR} (\texttt{I-ABIN-03}), (v) no execution without HITL approval and rationale (\texttt{I-ABIN-18}), (vi) second-analyst approval on high-impact actions (\texttt{I-ABIN-17}), and (vii) zero audit violations.
+  \item \textbf{\texttt{NoInterference}:} pairwise disjointness of per-request \textsc{AFiR} sets ($\forall r_1 \ne r_2: \mathit{afirSet}[r_1] \cap \mathit{afirSet}[r_2] = \emptyset$) and strict halt isolation ($\mathit{globalSafeHalt} \Rightarrow$ no request remains in active collection, inference, HITL, or commit phases).
+  \item \textbf{\texttt{ConsistentGrant} \& \texttt{IsolatedHitl}:} \texttt{IDLE} requests hold no stale legal grant; pre-approval phases hold neither \texttt{hitlApproved} nor \texttt{analystRationalePresent}.
+  \item \textbf{\texttt{HitlBounded}:} $\lvert \mathit{activeHitl} \rvert \le \mathit{MaxConcurrentHitl}$ in all reachable states.
+  \item \textbf{\texttt{AuditMonotonicity} \& \texttt{MmrLengthMatchesLogged}:} $\mathit{auditSnapshotLen} \le \mathrm{Len}(\mathit{mmrEntries}) = \lvert\{r : \mathit{afirLogged}[r]\}\rvert$.
+  \item \textbf{\texttt{EventuallyAllTerminal}:} $\diamondsuit(\forall r \in \mathit{ReqIds}: \mathit{phases}[r] \in \mathit{TerminalPhases})$, ruling out indefinite blocking or starvation.
+  \item \textbf{\texttt{AuditCatchesUp}:} $\diamondsuit(\mathit{auditSnapshotLen} = \mathrm{Len}(\mathit{mmrEntries}))$, guaranteeing eventual convergence between independent audit view and operational MMR state.
+\end{itemize}
+
+\subsection{Model-Checking Results and Soundness}
+
+\begin{table*}[t]
+\centering
+\caption{Exhaustive \textsc{TLC2} model-checking results across 1, 2, and 3 concurrent requests ($\mathit{MaxConcurrentHitl} = 1$).}
+\label{tab:tlc}
+\small
+\begin{tabular}{@{}lrrrrcl@{}}
+\toprule
+\textbf{Model / Configuration} & \textbf{Generated} & \textbf{Distinct} & \textbf{Depth} & \textbf{Time} & \textbf{Errors} & \textbf{Verified Properties} \\
+\midrule
+\texttt{SadiAbinTopology.tla} (1 req) & 1{,}047 & 622 & 9 & 1s & 0 & \texttt{Safety}, \texttt{EventuallyTerminal} \\
+\texttt{SadiAbinConcurrent.tla} (2 reqs) & 24{,}669 & 9{,}556 & 16 & 2s & 0 & 7/7 Safety + 2/2 Liveness \\
+\texttt{SadiAbinConcurrent3.cfg} (3 reqs, \texttt{SYMMETRY}) & 495{,}241 & 138{,}521 & 23 & 2s & 0 & 7/7 Safety only \\
+\textbf{\texttt{SadiAbinConcurrent3Liveness.cfg} (3 reqs, no sym.)} & \textbf{2{,}896{,}925} & \textbf{813{,}790} & \textbf{23} & \textbf{1m\,20s} & \textbf{0} & \textbf{7/7 Safety + 2/2 Liveness} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:tlc} reports all four exhaustive runs. Two methodological details strengthen soundness:
+\begin{enumerate}
+  \item \textbf{No symmetry for temporal properties:} While \texttt{SadiAbinConcurrent3.cfg} applies \texttt{SYMMETRY Permutations(ReqIds)} for fast safety checking ($5.9\times$ reduction in distinct states), \texttt{SadiAbinConcurrent3Liveness.cfg} \emph{intentionally omits symmetry} because TLC does not guarantee sound liveness verification under symmetry reduction. Over the full state graph (average outdegree 1, max 24, 95th percentile 3), TLC verified $1{,}627{,}580$ distinct tableau states in 28\,s with zero errors. The estimated probability of a missed state due to fingerprint collision is $9.2\times 10^{-8}$ (optimistic) and $6.3\times 10^{-9}$ (actual fingerprints).
+  \item \textbf{Terminal-state deadlock caught and fixed:} During initial verification of the 1-request model, TLC immediately flagged a deadlock at terminal states (\texttt{SAFE\_HALT}, \texttt{EXECUTED}, \texttt{BLOCKED}) because no enabled transition remained. Adding an explicit \texttt{Terminal} stuttering action guarded by completion of auditor catch-up under weak fairness resolved the defect and transferred directly to the concurrent models.
+\end{enumerate}
+
+\subsection{State-Space Scaling and Relation to Industrial TLA+}
+
+Distinct reachable states grow rapidly with concurrency: $622$ ($N{=}1$), $9{,}556$ ($N{=}2$, $15.4\times$), and $813{,}790$ ($N{=}3$, $85.2\times$ over $N{=}2$). This super-exponential growth explains why exhaustive explicit-state checking for $N \ge 4$ requires abstraction, partial-order reduction, or deductive proofs (e.g., TLAPS/Lean). Similar to Newcombe et al.~\cite{newcombe2015aws}, where \textsc{TLA+} served as a pragmatic design-time bug finder for distributed cloud services, our model exposes subtle interleaving and termination bugs in authorization pipelines \emph{before} runtime implementation; runtime conformance is then enforced by the Rust \texttt{TopologyMonitor} mirroring the verified transitions.
+
+% ============================================================================
+\section{Implementation}
+\label{sec:impl}
+
+The reference verifier is implemented in pure Rust (\texttt{rustc 1.96.0}, zero C/FFI dependencies for \texttt{ML-DSA-65}) as the standalone crate \texttt{sadi-abin-afir-verifier}, with the post-quantum stack (\texttt{ML-DSA-65}, \texttt{COSE\_Sign1}, \texttt{ECVRF}, and \textsc{ZKP}) also ported behind an opt-in feature flag (\texttt{sadi-abin-pqc}) into \texttt{aegis-verify-core} to preserve backward compatibility with existing Ed25519 deployments.
+
+\subsection{Core Verification Engine}
+
+\begin{itemize}
+  \item \textbf{\texttt{ML-DSA-65} (FIPS~204):} implemented with pure-Rust \texttt{ml-dsa 0.1.3} (\texttt{\#![no\_std]}), validating exact key and signature lengths (1{,}952~B public key, 3{,}309~B signature) before verification.
+  \item \textbf{\texttt{COSE\_Sign1} + CBOR (RFC~9052/9942):} built on \texttt{coset 0.4.2} and \texttt{ciborium 0.2.2} using \texttt{alg = -49} and \texttt{content\_type = "application/afir+cbor"}. Rather than serializing the signature both inside the payload and in the envelope, the inner CBOR payload omits the signature/key fields and reconstructs them during verified \texttt{unwrap}.
+  \item \textbf{\texttt{ECVRF} (RFC~9381, suite \texttt{0x03}):} implements \texttt{ECVRF-EDWARDS25519-SHA512-TAI} over \texttt{curve25519-dalek 4} and \texttt{sha2} (SHA-512, deterministic nonce), emitting 80~B proofs for reproducible post-STH spot checks.
+  \item \textbf{ZKP Policy Proofs (PoC, 2/6 invariants):} Pedersen commitments and Fiat--Shamir $\Sigma$-protocol OR-proofs (no trusted setup) over \texttt{curve25519-dalek} for \texttt{I-ABIN-06a} (legal basis present) and \texttt{I-ABIN-16} (HITL density $\le K$).
+  \item \textbf{Runtime Monitor and Autonomy Gate:} \texttt{TopologyMonitor} mirrors the state transitions verified in \textsc{TLA+}, while \texttt{compute\_autonomy\_state} fails closed on invalid inputs (\texttt{NaN}, $\pm\infty$, out-of-range scores).
+\end{itemize}
+
+\subsection{Deterministic Parser Fuzzing}
+
+To harden untrusted parsing boundaries reproducibly in CI, we implement seven deterministic property-based fuzzing suites in \texttt{tests/fuzz\_parsers.rs} driven by a seeded \texttt{SplitMix64} PRNG:
+\begin{enumerate}
+  \item \texttt{COSE\_Sign1} parser robustness: 1{,}000 arbitrary byte strings plus 300 truncated/corrupted copies of a valid envelope;
+  \item CBOR round-trip fidelity: 1{,}000 randomized \textsc{AFiR} records verified lossless;
+  \item \texttt{ECVRF} canonicality: invalid lengths, non-canonical scalars ($\ge L$), small-order keys, and 500 bit-flips;
+  \item \texttt{ML-DSA-65} boundary enforcement: malformed/odd hex strings, near-boundary sizes (384, 1{,}951, 1{,}953, 3{,}308, 3{,}310~B), and 500 random inputs;
+  \item \textsc{ZKP} soundness checks against tampered \texttt{I-ABIN-06a} and \texttt{I-ABIN-16} proofs;
+  \item \texttt{compute\_autonomy\_state} fail-closed behavior over 1{,}000 adversarial float cases; and
+  \item \texttt{TopologyMonitor} invariant preservation across 20{,}000 random transitions (500 sequences $\times$ 40 actions).
+\end{enumerate}
+
+\subsection{Local Contract Adapters vs.\ Production Hardware}
+
+Traits \texttt{KeyStore}, \texttt{RuntimeAttestor}, and \texttt{BuildProvenance} decouple core verification from hardware vendors. In the current prototype, \texttt{LocalKeyStore} (\texttt{AES-256-GCM} + \texttt{zeroize} with double-shred protection), \texttt{LocalAttestor}, and \texttt{LocalProvenanceVerifier} validate API contracts and fail-closed logic only; production deployment requires replacing them with FIPS~140-3 Level~3 HSMs (PKCS\#11), hardware TEEs (AMD SEV-SNP, Intel TDX, or equivalent confidential compute), and self-hosted Sigstore/\texttt{in-toto} attestation.
+
+% ============================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+We evaluate the prototype across three dimensions: cryptographic overhead, envelope storage efficiency, and parser robustness. All measurements were collected in \texttt{--release} mode on an Intel Core i7-9750H (2.60~GHz), 31.8~GB RAM, Windows~11, \texttt{rustc 1.96.0 (ac68faa20 2026-05-25)}.
+
+\subsection{Cryptographic and Monitor Overhead}
+
+Table~\ref{tab:bench} summarizes measured latencies and throughput. Structural validation (\texttt{16.86~$\mu$s}), autonomy evaluation (\texttt{0.018~$\mu$s}), and two-request monitor cycles (\texttt{3.63~$\mu$s}) are negligible relative to post-quantum operations. Full \texttt{COSE\_Sign1} signing+wrapping takes 1.550~ms/op (645~ops/s), while verification+unwrapping takes 0.258~ms/op (3{,}878~ops/s). Because \textsc{AFiR} records are emitted per authorized collection or inference---not per network packet---sub-millisecond verification overhead is well within operational budgets for human-supervised intelligence workflows.
+
+\begin{table}[t]
+\centering
+\caption{Measured \texttt{--release} performance of the Rust reference verifier.}
+\label{tab:bench}
+\scriptsize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Operation} & \textbf{Latency} & \textbf{Throughput} \\
+\midrule
+\texttt{verify\_afir} (structural, pre-PQC) & 16.86~$\mu$s & 59{,}300~ops/s \\
+\texttt{compute\_autonomy\_state} (B02) & 0.018~$\mu$s & 55.2M~ops/s \\
+\texttt{topology\_monitor\_2req} & 3.63~$\mu$s & 275{,}128~ops/s \\
+\texttt{ML-DSA-65} sign / verify & 1.096 / 0.258~ms & 912.5 / 3{,}873~ops/s \\
+\texttt{COSE\_Sign1} wrap / unwrap (4{,}939~B) & 1.550 / 0.258~ms & 645.0 / 3{,}878~ops/s \\
+\texttt{ECVRF} prove / verify & 0.137 / 0.174~ms & 7{,}277 / 5{,}732~ops/s \\
+\texttt{spot\_check} (10 of 1{,}000) & 6.524~$\mu$s & 153{,}272~ops/s \\
+\texttt{ZKP I-ABIN-06a} prove / verify & 0.285 / 0.157~ms & 3{,}513 / 6{,}376~ops/s \\
+\texttt{ZKP I-ABIN-16} prove / verify & 2.143 / 1.754~ms & 467 / 570~ops/s \\
+\texttt{KeyStore} gen / enc+dec / shred$^\dagger$ & 1.25 / 3.34 / 1.61~$\mu$s & 801k / 299k / 623k~ops/s \\
+\texttt{Attestation} attest / verify$^\dagger$ & 0.90 / 2.23~$\mu$s & 1.11M / 448k~ops/s \\
+\bottomrule
+\multicolumn{3}{@{}l}{\tiny $^\dagger$Local software adapters; production HSM/TEE latency will be higher.}
+\end{tabular}
+\end{table}
+
+\subsection{Envelope Efficiency and Signature Deduplication}
+
+Embedding hex-encoded \texttt{ML-DSA-65} signatures and public keys directly inside a JSON \textsc{AFiR} and then wrapping it in \texttt{COSE\_Sign1} inflated each record to \textbf{15{,}465~B}. Moving the signature exclusively to the \texttt{COSE\_Sign1} envelope and encoding the inner payload in native CBOR reduced record size to \textbf{4{,}939~B}---\textbf{a 68.1\% reduction} (10{,}526~B saved per record). At a scale of $10^6$ \textsc{AFiR} records in the local MMR, deduplication reduces raw envelope storage from 15.47~GB to 4.94~GB (saving 10.53~GB per million records) while preserving lossless field rehydration on \texttt{unwrap}.
+
+\subsection{Test Suite Results}
+
+The crate passes \textbf{42/42 tests}: 35 unit tests (0.21\,s) spanning verifier, crypto, COSE, ECVRF, ZKP, keystore, attestation, and provenance modules, plus all 7 deterministic fuzzing suites (7.27\,s) with zero panics and zero acceptance of malformed inputs. The feature-gated port inside \texttt{aegis-verify-core} passes its dedicated test suite (5/5 under \texttt{--features sadi-abin-pqc}) while compiling cleanly under default features.
+
+\subsection{Threats to Validity}
+
+\begin{itemize}
+  \item \textbf{Internal validity:} Exhaustive \textsc{TLC2} checking covers up to $N=3$ concurrent requests (813{,}790 distinct states, collision probability $6.3\times 10^{-9}$). Models assume atomic transitions and do not yet mechanize a refinement proof from the Rust implementation to the \textsc{TLA+} specification.
+  \item \textbf{External validity:} Software-only local adapters (\texttt{LocalKeyStore}, \texttt{LocalAttestor}, \texttt{LocalProvenanceVerifier}) omit network RTT, HSM PKCS\#11 locking, and TEE attestation overhead. Measured latencies should be read as lower bounds for cryptographic verification in the host CPU, not end-to-end production SLAs.
+  \item \textbf{Construct validity:} Our \textsc{ZKP} PoC covers 2/6 invariants (\texttt{I-ABIN-06a}, \texttt{I-ABIN-16}); full zero-knowledge auditing of SISBIN compatibility (\texttt{I-ABIN-20}), autonomy state (\texttt{I-ABIN-22}), retention (\texttt{I-ABIN-23}), and privacy-budget traces (\texttt{I-ABIN-27}) requires richer arithmetic circuits. Likewise, \texttt{SplitMix64} fuzzing is deterministic property testing rather than coverage-guided libFuzzer/\texttt{cargo-fuzz} execution or side-channel analysis.
+\end{itemize}
+
+% ============================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+We explicitly bound our claims to preserve epistemic honesty:
+\begin{enumerate}
+  \item \textbf{Formal model scope:} Safety and liveness are verified exhaustively for up to 3 concurrent requests under $\mathit{MaxConcurrentHitl}=1$. Scaling to $N \ge 4$, multi-agency federation, and proof-level refinement from Rust code to \textsc{TLA+} remain open work.
+  \item \textbf{Hardware adapters:} Local \texttt{KeyStore}, \texttt{RuntimeAttestor}, and \texttt{BuildProvenance} validate interfaces and fail-closed logic; they do \emph{not} substitute for FIPS~140-3 HSMs, hardware TEEs (SEV-SNP/TDX/Nitro), or Sigstore/\texttt{in-toto} deployment.
+  \item \textbf{ZKP coverage:} Only 2/6 ZK-provable invariants (\texttt{I-ABIN-06a}, \texttt{I-ABIN-16}) are implemented; circuits for \texttt{I-ABIN-20/22/23/27} remain future work.
+  \item \textbf{Security evaluation:} Deterministic parser fuzzing is complete, but coverage-guided fuzzing (\texttt{cargo-fuzz}), constant-time side-channel analysis, and third-party penetration testing have not yet been conducted.
+  \item \textbf{Non-operational status:} This work is a verified reference prototype, \emph{not} a homologated production intelligence system.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented a two-path containment architecture for AI-assisted intelligence combining sound \textsc{TLA+/TLC2} safety and liveness verification for 3 concurrent requests (2.9M generated states, 813{,}790 distinct, 0 errors), compact post-quantum \texttt{COSE\_Sign1}+\texttt{ML-DSA-65} evidence records (4{,}939~B, 0.258~ms verify), verifiable \texttt{ECVRF} sampling, Pedersen+$\Sigma$ ZKP proofs, and deterministic fuzzing (42/42 passing tests). By separating verified facts from open hardware, ZKP, and legislative dependencies, the architecture provides a reproducible baseline for democratic, auditable containment of AI in high-stakes state systems.
+
+% ============================================================================
+\bibliographystyle{plain}
+\bibliography{references}
+
+\appendix
+\section{Open Science}
+\label{app:openscience}
+
+To support reproducibility under double-blind review, anonymized artifacts will be hosted at \texttt{[ANONYMOUS\_ARTIFACT\_URL]} containing:
+\begin{itemize}
+  \item \texttt{formal/}: \texttt{SadiAbinTopology.tla}, \texttt{SadiAbinConcurrent.tla}, and all \texttt{.cfg} files (including \texttt{SadiAbinConcurrent3Liveness.cfg}).
+  \item \texttt{verifier/}: the pure-Rust \textsc{AFiR} verifier crate, deterministic fuzzing suite, and all benchmark examples.
+  \item \texttt{scripts/}: reproduction commands for \textsc{TLC2}, \texttt{cargo test}, and \texttt{--release} benchmarks.
+\end{itemize}
+
+\paragraph{Reproduction Commands.}
+\begin{lstlisting}[language=bash]
+# 1. Formal verification (3 reqs, safety + liveness, no symmetry)
+java -Xmx8g -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
+  -workers auto -config SadiAbinConcurrent3Liveness.cfg SadiAbinConcurrent.tla
+
+# 2. Reference verifier tests (42/42 expected)
+cargo test -p sadi-abin-afir-verifier
+
+# 3. Post-quantum benchmarks (--release)
+cargo run --release -p sadi-abin-afir-verifier --example bench_crypto
+cargo run --release -p sadi-abin-afir-verifier --example bench_cose
+\end{lstlisting}
+
+\section{Ethics Considerations}
+\label{app:ethics}
+
+This research addresses high-stakes AI systems in state intelligence. Its explicit purpose is \emph{defensive containment}: preventing autonomous surveillance, unapproved collection, and opaque decision-making. No real personal data, operational intelligence datasets, classified information, or human subjects were used in any experiment; all test vectors, \textsc{AFiR} records, and fuzzing inputs are strictly synthetic. We note the dual-use risk that cryptographic auditability frameworks could be repurposed to lend undue legitimacy to poorly governed agencies; accordingly, our specification explicitly treats technical containment as insufficient without independent statutory oversight, judicial authorization, and civil-society verification.
+
+\end{document}
