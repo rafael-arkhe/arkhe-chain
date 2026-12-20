@@ -545,7 +545,7 @@ class FrontierStabilityCertificate:
 
     def compute_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do certificado de estabilidade."""
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_payload())).hexdigest()
+        return sha256_canonical(self.to_canonical_payload())
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna representação canônica completa incluindo `certificate_digest`."""
