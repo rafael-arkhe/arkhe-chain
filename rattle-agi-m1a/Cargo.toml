@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/m1a-types",
+  "crates/m1a-crypto",
+  "crates/m0-root-policy",
+  "crates/m1a-projection",
+  "crates/m1a-validation",
+  "crates/m1a-store",
+  "crates/m1a-tx",
+  "crates/m1a-checkpoint",
+  "crates/m1a-log",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+m1a-types = { path = "crates/m1a-types" }
+m1a-crypto = { path = "crates/m1a-crypto" }
+m0-root-policy = { path = "crates/m0-root-policy" }
+m1a-projection = { path = "crates/m1a-projection" }
+m1a-validation = { path = "crates/m1a-validation" }
+m1a-store = { path = "crates/m1a-store" }
+m1a-tx = { path = "crates/m1a-tx" }
+m1a-checkpoint = { path = "crates/m1a-checkpoint" }

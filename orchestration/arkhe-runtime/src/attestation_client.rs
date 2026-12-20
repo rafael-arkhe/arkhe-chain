@@ -67,10 +67,12 @@ impl AttestationClient {
         &self,
         request: AttestationRequest,
     ) -> Result<SignedConstitutionalAttestation, AttestationClientError> {
+        let policy_version_digest = request.policy.policy_digest;
         let resp = send_ipc_command(
             &self.socket_path,
             &AttestationIpcCommand::Attest {
                 request: Box::new(request),
+                policy_version_digest,
             },
         )
         .await

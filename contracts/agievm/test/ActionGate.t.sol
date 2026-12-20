@@ -642,7 +642,17 @@ contract ActionGateTest is Test {
         );
 
         SafetyPlane prodSafetyPlane = new SafetyPlane(policyReg);
-        prodSafetyPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodSafetyPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("policy-doc-skill-v1"),
+                activatedAt: 0
+            })
+        );
         prodSafetyPlane.setModelAllowed(MODEL_ID, true);
 
         ActionGate skillGate = new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
