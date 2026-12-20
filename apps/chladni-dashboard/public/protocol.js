@@ -378,6 +378,276 @@ export function parseFrame(raw) {
   return m;
 }
 export function reconnectDelay(attempt,random=Math.random()) {return Math.min(30000,1000*2**Math.min(10,Math.max(0,attempt-1)))*(0.8+0.2*Math.max(0,Math.min(1,random)));}
+export const STREAM_STATES = Object.freeze({
+  CONNECTED: 'connected',
+  STALE: 'stale',
+  RECONNECTING: 'reconnecting',
+  DISCONNECTED_DEGRADED: 'disconnected_degraded',
+});
+export const DEFAULT_STALE_THRESHOLD_MS = 20000;
+export const DEFAULT_STABLE_WINDOW_MS = 10000;
+
+function freezeFrameMeta(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  const receivedAt = Number.isFinite(frame.receivedAt) ? frame.receivedAt : 0;
+  if (receivedAt <= 0) return null;
+  return Object.freeze({
+    receivedAt,
+    frameType: typeof frame.frameType === 'string' && frame.frameType ? frame.frameType : 'unknown',
+    topic: typeof frame.topic === 'string' && frame.topic ? frame.topic : null,
+    metric: typeof frame.metric === 'string' && frame.metric ? frame.metric : null,
+    timestamp: typeof frame.timestamp === 'string' && frame.timestamp ? frame.timestamp : null,
+  });
+}
+
+function normalizeSnapshot(snapshot) {
+  return Object.freeze({
+    state: snapshot.state,
+    socketOpen: Boolean(snapshot.socketOpen),
+    awaitingVerification: Boolean(snapshot.awaitingVerification),
+    intentionalClose: Boolean(snapshot.intentionalClose),
+    reconnectAttempts: Number.isSafeInteger(snapshot.reconnectAttempts) && snapshot.reconnectAttempts >= 0 ? snapshot.reconnectAttempts : 0,
+    nextRetryDelayMs: Number.isFinite(snapshot.nextRetryDelayMs) && snapshot.nextRetryDelayMs >= 0 ? snapshot.nextRetryDelayMs : null,
+    connectedAt: Number.isFinite(snapshot.connectedAt) && snapshot.connectedAt >= 0 ? snapshot.connectedAt : 0,
+    degradedSince: Number.isFinite(snapshot.degradedSince) && snapshot.degradedSince > 0 ? snapshot.degradedSince : null,
+    closeCode: Number.isSafeInteger(snapshot.closeCode) ? snapshot.closeCode : null,
+    reason: typeof snapshot.reason === 'string' && snapshot.reason ? snapshot.reason : null,
+    staleThresholdMs: Number.isFinite(snapshot.staleThresholdMs) && snapshot.staleThresholdMs > 0 ? snapshot.staleThresholdMs : DEFAULT_STALE_THRESHOLD_MS,
+    stableWindowMs: Number.isFinite(snapshot.stableWindowMs) && snapshot.stableWindowMs >= 0 ? snapshot.stableWindowMs : DEFAULT_STABLE_WINDOW_MS,
+    lastValidFrame: freezeFrameMeta(snapshot.lastValidFrame),
+  });
+}
+
+export class StreamConnectionStateMachine {
+  static STATES = STREAM_STATES;
+
+  static createInitialState(options = {}) {
+    const staleThresholdMs = Number.isFinite(options.staleThresholdMs) && options.staleThresholdMs > 0
+      ? options.staleThresholdMs
+      : DEFAULT_STALE_THRESHOLD_MS;
+    const stableWindowMs = Number.isFinite(options.stableWindowMs) && options.stableWindowMs >= 0
+      ? options.stableWindowMs
+      : DEFAULT_STABLE_WINDOW_MS;
+    const initialNow = Number.isFinite(options.now) && options.now > 0 ? options.now : null;
+    return normalizeSnapshot({
+      state: STREAM_STATES.DISCONNECTED_DEGRADED,
+      socketOpen: false,
+      awaitingVerification: false,
+      intentionalClose: false,
+      reconnectAttempts: 0,
+      nextRetryDelayMs: null,
+      connectedAt: 0,
+      degradedSince: initialNow,
+      closeCode: null,
+      reason: 'initial_disconnected',
+      staleThresholdMs,
+      stableWindowMs,
+      lastValidFrame: null,
+    });
+  }
+
+  static isDegraded(snapshot) {
+    return !snapshot || snapshot.state !== STREAM_STATES.CONNECTED;
+  }
+
+  static isStale(snapshot) {
+    return !snapshot || snapshot.state !== STREAM_STATES.CONNECTED;
+  }
+
+  static canMutate(snapshot) {
+    return Boolean(
+      snapshot
+      && snapshot.state === STREAM_STATES.CONNECTED
+      && snapshot.socketOpen === true
+      && snapshot.awaitingVerification === false
+    );
+  }
+
+  static transition(snapshot, event) {
+    const current = snapshot && typeof snapshot === 'object'
+      ? normalizeSnapshot(snapshot)
+      : StreamConnectionStateMachine.createInitialState();
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      return current;
+    }
+    const now = Number.isFinite(event.now) && event.now > 0 ? event.now : Date.now();
+
+    switch (event.type) {
+      case 'CONNECT_START': {
+        if (current.intentionalClose) {
+          return current;
+        }
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.RECONNECTING,
+          socketOpen: false,
+          awaitingVerification: false,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : current.reason,
+        });
+      }
+
+      case 'SOCKET_OPEN': {
+        const verified = event.verified === true;
+        return normalizeSnapshot({
+          ...current,
+          state: verified ? STREAM_STATES.CONNECTED : STREAM_STATES.RECONNECTING,
+          socketOpen: true,
+          awaitingVerification: !verified,
+          intentionalClose: false,
+          connectedAt: now,
+          nextRetryDelayMs: null,
+          degradedSince: verified ? null : (current.degradedSince ?? now),
+          closeCode: verified ? null : current.closeCode,
+          reason: verified ? null : 'awaiting_verified_frame',
+        });
+      }
+
+      case 'FRAME_RECEIVED': {
+        const nextFrame = freezeFrameMeta({
+          receivedAt: now,
+          frameType: event.frameType,
+          topic: event.topic,
+          metric: event.metric,
+          timestamp: event.timestamp,
+        });
+        if (!current.socketOpen) {
+          return normalizeSnapshot({
+            ...current,
+            lastValidFrame: nextFrame ?? current.lastValidFrame,
+          });
+        }
+        const stableReset = current.connectedAt > 0 && (now - current.connectedAt) > current.stableWindowMs;
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.CONNECTED,
+          awaitingVerification: false,
+          reconnectAttempts: stableReset ? 0 : current.reconnectAttempts,
+          nextRetryDelayMs: null,
+          degradedSince: null,
+          closeCode: null,
+          reason: null,
+          lastValidFrame: nextFrame ?? current.lastValidFrame,
+        });
+      }
+
+      case 'CHECK_FRESHNESS': {
+        if (current.state !== STREAM_STATES.CONNECTED) {
+          return current;
+        }
+        const refTime = current.lastValidFrame?.receivedAt || current.connectedAt;
+        if (refTime > 0 && (now - refTime) > current.staleThresholdMs) {
+          return normalizeSnapshot({
+            ...current,
+            state: STREAM_STATES.STALE,
+            degradedSince: current.degradedSince ?? now,
+            reason: 'freshness_expired',
+          });
+        }
+        return current;
+      }
+
+      case 'SOCKET_CLOSE': {
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.DISCONNECTED_DEGRADED,
+          socketOpen: false,
+          awaitingVerification: false,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          closeCode: Number.isSafeInteger(event.code) ? event.code : current.closeCode,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : (current.intentionalClose ? 'intentional_close' : 'socket_closed'),
+        });
+      }
+
+      case 'SCHEDULE_RECONNECT': {
+        if (current.intentionalClose) {
+          return normalizeSnapshot({
+            ...current,
+            state: STREAM_STATES.DISCONNECTED_DEGRADED,
+            socketOpen: false,
+            awaitingVerification: false,
+            nextRetryDelayMs: null,
+          });
+        }
+        const attempts = current.reconnectAttempts + 1;
+        const delay = reconnectDelay(attempts, event.random);
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.RECONNECTING,
+          socketOpen: false,
+          awaitingVerification: false,
+          reconnectAttempts: attempts,
+          nextRetryDelayMs: delay,
+          degradedSince: current.degradedSince ?? now,
+          reason: typeof event.reason === 'string' && event.reason ? event.reason : current.reason,
+        });
+      }
+
+      case 'INTENTIONAL_CLOSE': {
+        return normalizeSnapshot({
+          ...current,
+          state: STREAM_STATES.DISCONNECTED_DEGRADED,
+          socketOpen: false,
+          awaitingVerification: false,
+          intentionalClose: true,
+          nextRetryDelayMs: null,
+          degradedSince: current.degradedSince ?? now,
+          reason: 'intentional_close',
+        });
+      }
+
+      default:
+        return current;
+    }
+  }
+
+  constructor(options = {}) {
+    this._snapshot = StreamConnectionStateMachine.createInitialState(options);
+  }
+
+  get state() {
+    return this._snapshot.state;
+  }
+
+  get snapshot() {
+    return this._snapshot;
+  }
+
+  getSnapshot() {
+    return this._snapshot;
+  }
+
+  get lastValidFrame() {
+    return this._snapshot.lastValidFrame;
+  }
+
+  get reconnectAttempts() {
+    return this._snapshot.reconnectAttempts;
+  }
+
+  get intentionalClose() {
+    return this._snapshot.intentionalClose;
+  }
+
+  isDegraded() {
+    return StreamConnectionStateMachine.isDegraded(this._snapshot);
+  }
+
+  isStale() {
+    return StreamConnectionStateMachine.isStale(this._snapshot);
+  }
+
+  canMutate() {
+    return StreamConnectionStateMachine.canMutate(this._snapshot);
+  }
+
+  transition(event) {
+    this._snapshot = StreamConnectionStateMachine.transition(this._snapshot, event);
+    return this._snapshot;
+  }
+}
 export function mmrPeaks(leaves) {
   if(!count(leaves))return [];
   const peaks=[];let left=leaves,pos=0;
