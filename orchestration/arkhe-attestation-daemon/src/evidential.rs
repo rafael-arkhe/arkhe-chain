@@ -18,6 +18,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_mmr::Mmr;
+pub use arkhe_wormgraph::akg_mmr::WorkloadIdentity;
 use arkhe_wormgraph::WormGraph;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
@@ -31,8 +32,9 @@ use tokio::{
     task::JoinSet,
 };
 
-/// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais.
-pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v1";
+/// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais
+/// com `WorkloadIdentity` vinculada obrigatoriamente.
+pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v2";
 
 /// Limite máximo de tamanho de requisição IPC evidencial (1 MiB).
 pub const MAX_EVIDENTIAL_IPC_LINE_BYTES: usize = 1_048_576;
@@ -102,6 +104,10 @@ pub enum EvidentialError {
     InvalidKeyMaterial(String),
     #[error("FAIL_CLOSED: erro de transporte IPC evidencial: {0}")]
     Ipc(String),
+    #[error("FAIL_CLOSED: identidade de workload inválida no pedido/recibo evidencial: {0}")]
+    InvalidWorkloadIdentity(String),
+    #[error("FAIL_CLOSED: identidade de workload divergente no recibo evidencial")]
+    WorkloadIdentityMismatch,
 }
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
@@ -332,6 +338,7 @@ impl AnchorPersistence for FileAnchorStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedEvidentialReceipt {
     pub record_hash: Digest32,
+    pub workload_id: WorkloadIdentity,
     pub mmr_root: Digest32,
     pub mmr_len: usize,
     pub leaf_index: usize,
@@ -341,11 +348,13 @@ pub struct SignedEvidentialReceipt {
 }
 
 impl SignedEvidentialReceipt {
-    /// Bytes canônicos com separação de domínio cobertos pela assinatura `ML-DSA-65`.
+    /// Bytes canônicos com separação de domínio cobertos pela assinatura `ML-DSA-65`,
+    /// vinculando obrigatoriamente `workload_id` (`workload_digest` + `commit_sha`).
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AKG:EVIDENTIAL:RECEIPT:PAYLOAD:v1\0");
+        out.extend_from_slice(b"AKG:EVIDENTIAL:RECEIPT:PAYLOAD:v2\0");
         out.extend_from_slice(&self.record_hash.0);
+        self.workload_id.encode_canonical(&mut out);
         out.extend_from_slice(&self.mmr_root.0);
         out.extend_from_slice(&(self.mmr_len as u64).to_le_bytes());
         out.extend_from_slice(&(self.leaf_index as u64).to_le_bytes());
@@ -354,11 +363,15 @@ impl SignedEvidentialReceipt {
         out
     }
 
-    /// Verifica a assinatura `ML-DSA-65` contra um conjunto não-vazio de chaves públicas pinadas.
+    /// Verifica a assinatura `ML-DSA-65` e a validade de `workload_id` contra um conjunto
+    /// não-vazio de chaves públicas pinadas em modo fail-closed.
     pub fn verify_with_pinned_keys(
         &self,
         pinned_public_keys: &[Vec<u8>],
     ) -> Result<(), EvidentialError> {
+        self.workload_id
+            .validate()
+            .map_err(EvidentialError::InvalidWorkloadIdentity)?;
         if pinned_public_keys.is_empty() {
             return Err(EvidentialError::UntrustedPublicKey);
         }
@@ -392,16 +405,39 @@ impl SignedEvidentialReceipt {
         }
         Ok(())
     }
+
+    /// Verifica a assinatura `ML-DSA-65` contra chaves pinadas e exige correspondência exata
+    /// com a `WorkloadIdentity` esperada em modo fail-closed.
+    pub fn verify_with_pinned_keys_and_workload(
+        &self,
+        pinned_public_keys: &[Vec<u8>],
+        expected_workload_id: &WorkloadIdentity,
+    ) -> Result<(), EvidentialError> {
+        expected_workload_id
+            .validate()
+            .map_err(EvidentialError::InvalidWorkloadIdentity)?;
+        self.verify_with_pinned_keys(pinned_public_keys)?;
+        if &self.workload_id != expected_workload_id {
+            return Err(EvidentialError::WorkloadIdentityMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// Comandos NDJSON aceitos no Unix domain socket evidencial dedicado (`0o600`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum EvidentialIpcCommand {
     Health,
     GetPublicKey,
-    Append { envelope: EvidenceEnvelope },
-    Get { record_hash: Digest32 },
+    Append {
+        envelope: EvidenceEnvelope,
+        workload_id: WorkloadIdentity,
+    },
+    Get {
+        record_hash: Digest32,
+    },
 }
 
 /// Resposta NDJSON estruturada da superfície IPC evidencial.
@@ -576,6 +612,8 @@ impl EvidentialService {
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  record_hash TEXT UNIQUE NOT NULL,
                  envelope_json TEXT NOT NULL,
+                 workload_digest TEXT NOT NULL,
+                 commit_sha TEXT NOT NULL,
                  mmr_root TEXT NOT NULL,
                  leaf_index INTEGER NOT NULL,
                  anchor_ref TEXT NOT NULL
@@ -651,7 +689,12 @@ impl EvidentialService {
     pub async fn append(
         &self,
         envelope: EvidenceEnvelope,
+        workload_id: WorkloadIdentity,
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
+        workload_id
+            .validate()
+            .map_err(EvidentialError::InvalidWorkloadIdentity)?;
+
         let _write_guard = self.write_lock.lock().await;
 
         self.validate_envelope_before_commit(&envelope).await?;
@@ -668,9 +711,20 @@ impl EvidentialService {
                     "same record_hash bound to different envelope".into(),
                 ));
             }
-            let (mmr_root, leaf_index, anchor_ref) = self.load_persisted_meta(id)?;
+            let (mmr_root, leaf_index, anchor_ref, persisted_workload_id) =
+                self.load_persisted_meta(id)?;
+            if persisted_workload_id != workload_id {
+                return Err(EvidentialError::WorkloadIdentityMismatch);
+            }
             let mmr_len = self.graph.mmr_len().await;
-            return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref);
+            return self.sign_receipt(
+                id,
+                persisted_workload_id,
+                mmr_root,
+                mmr_len,
+                leaf_index,
+                anchor_ref,
+            );
         }
 
         // Calcula a próxima raiz MMR determinística antes de abrir a transação WAL.
@@ -699,11 +753,13 @@ impl EvidentialService {
             // Estagia o registro na transação SQLite WAL antes de persistir a âncora.
             tx.execute(
                 "INSERT INTO evidential_records
-                    (record_hash, envelope_json, mmr_root, leaf_index, anchor_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (record_hash, envelope_json, workload_digest, commit_sha, mmr_root, leaf_index, anchor_ref)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     record_hex,
                     envelope_json,
+                    workload_id.workload_digest.to_hex(),
+                    workload_id.commit_sha,
                     mmr_root_hex,
                     i64::try_from(next_leaf_index).unwrap_or(i64::MAX),
                     "PENDING_ANCHOR",
@@ -747,6 +803,7 @@ impl EvidentialService {
 
         self.sign_receipt(
             id,
+            workload_id,
             committed_root,
             next_mmr_len,
             next_leaf_index,
@@ -815,38 +872,58 @@ impl EvidentialService {
     fn load_persisted_meta(
         &self,
         record_hash: Digest32,
-    ) -> Result<(Digest32, usize, String), EvidentialError> {
+    ) -> Result<(Digest32, usize, String, WorkloadIdentity), EvidentialError> {
         let conn = self.wal.lock().map_err(|_| EvidentialError::LockPoisoned)?;
-        let row: Option<(String, i64, String)> = conn
+        let row: Option<(String, i64, String, String, String)> = conn
             .query_row(
-                "SELECT mmr_root, leaf_index, anchor_ref FROM evidential_records WHERE record_hash = ?1",
+                "SELECT mmr_root, leaf_index, anchor_ref, workload_digest, commit_sha
+                 FROM evidential_records
+                 WHERE record_hash = ?1",
                 params![record_hash.to_hex()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-        let (root_hex, leaf_idx, anchor_ref) = row.ok_or_else(|| {
-            EvidentialError::WalSqlite("metadados de registro ausentes no WAL evidencial".into())
-        })?;
+        let (root_hex, leaf_idx, anchor_ref, workload_digest_hex, commit_sha) =
+            row.ok_or_else(|| {
+                EvidentialError::WalSqlite(
+                    "metadados de registro ausentes no WAL evidencial".into(),
+                )
+            })?;
         let root_bytes = hex::decode(root_hex)
             .map_err(|e| EvidentialError::WalSqlite(format!("mmr_root hex inválido: {e}")))?;
         let root_arr: [u8; 32] = root_bytes
             .try_into()
             .map_err(|_| EvidentialError::WalSqlite("mmr_root deve ter 32 bytes".into()))?;
+        let workload_bytes = hex::decode(workload_digest_hex).map_err(|e| {
+            EvidentialError::WalSqlite(format!("workload_digest hex inválido no WAL: {e}"))
+        })?;
+        let workload_arr: [u8; 32] = workload_bytes.try_into().map_err(|_| {
+            EvidentialError::WalSqlite("workload_digest no WAL deve ter 32 bytes".into())
+        })?;
+        let workload_id = WorkloadIdentity::new(Digest32(workload_arr), commit_sha);
+        workload_id
+            .validate()
+            .map_err(EvidentialError::InvalidWorkloadIdentity)?;
         let leaf_index = usize::try_from(leaf_idx).unwrap_or(0);
-        Ok((Digest32(root_arr), leaf_index, anchor_ref))
+        Ok((Digest32(root_arr), leaf_index, anchor_ref, workload_id))
     }
 
     fn sign_receipt(
         &self,
         record_hash: Digest32,
+        workload_id: WorkloadIdentity,
         mmr_root: Digest32,
         mmr_len: usize,
         leaf_index: usize,
         anchor_ref: String,
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
+        workload_id
+            .validate()
+            .map_err(EvidentialError::InvalidWorkloadIdentity)?;
         let mut receipt = SignedEvidentialReceipt {
             record_hash,
+            workload_id,
             mmr_root,
             mmr_len,
             leaf_index,
@@ -1100,7 +1177,10 @@ async fn handle_evidential_connection(
                     error: None,
                 }
             }
-            Ok(EvidentialIpcCommand::Append { envelope }) => match service.append(envelope).await {
+            Ok(EvidentialIpcCommand::Append {
+                envelope,
+                workload_id,
+            }) => match service.append(envelope, workload_id).await {
                 Ok(receipt) => EvidentialIpcResponse {
                     ok: true,
                     mldsa65_public_key_hex: Some(receipt.public_key_hex.clone()),
@@ -1190,7 +1270,15 @@ pub async fn send_evidential_ipc_command_pinned(
 
     if resp.ok {
         if let Some(ref receipt) = resp.receipt {
-            receipt.verify_with_pinned_keys(pinned_public_keys)?;
+            match cmd {
+                EvidentialIpcCommand::Append { workload_id, .. } => {
+                    receipt
+                        .verify_with_pinned_keys_and_workload(pinned_public_keys, workload_id)?;
+                }
+                _ => {
+                    receipt.verify_with_pinned_keys(pinned_public_keys)?;
+                }
+            }
         }
     }
     Ok(resp)
