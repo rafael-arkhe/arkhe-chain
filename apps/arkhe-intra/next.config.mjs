@@ -33,13 +33,14 @@ export default {
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'Referrer-Policy', value: 'no-referrer' },
           { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Reporting-Endpoints', value: 'csp-endpoint="/api/csp-report"' },
           {
             key: 'Content-Security-Policy',
-            value: `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${process.env.NODE_ENV === 'development' ? " 'unsafe-eval'" : ''}; script-src-attr 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+            value: `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' 'report-sample'${process.env.NODE_ENV === 'development' ? " 'unsafe-eval'" : ''}; script-src-attr 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; report-to csp-endpoint; report-uri /api/csp-report`,
           },
           {
             key: 'Content-Security-Policy-Report-Only',
-            value: "require-trusted-types-for 'script'; trusted-types default nextjs nextjs#bundler",
+            value: "require-trusted-types-for 'script'; trusted-types default nextjs nextjs#bundler; report-to csp-endpoint; report-uri /api/csp-report",
           },
         ],
       },

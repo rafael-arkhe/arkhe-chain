@@ -315,10 +315,10 @@ test('POST /api/csp-report responde 415 em Content-Type inválido e 204 imediato
     assert.equal(unknownRow.repeats, LOW_VOLUME_THRESHOLD);
     assert.equal(unknownRow.classification, 'UNKNOWN_REQUIRES_REVIEW');
 
-    // Avaliação persistida detecta a violação legítima de trusted-types-sink
+    // Avaliação persistida detecta a violação legítima de trusted-types-sink dentro da janela de 7 dias
     const evalResult = evaluatePersistedPromotionWindow({
       dataDir,
-      now: Date.now() + 7 * DAY_MS,
+      now: ttRow.lastSeen + 7 * DAY_MS,
     });
     assert.equal(evalResult.violations_legitimate, 1);
     assert.equal(evalResult.eligible, false);
