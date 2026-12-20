@@ -33,6 +33,15 @@ pub const DEFAULT_SAFETY_DAEMON_SOCKET: &str = "/tmp/arkhe-safety-daemon.sock";
 /// Variável de ambiente canônica para o caminho do socket Unix do daemon de segurança.
 pub const SAFETY_DAEMON_SOCKET_ENV: &str = "ARKHE_SAFETY_DAEMON_SOCKET";
 
+/// Quantidade nominal de graus de liberdade (DOFs) do anel EtherCAT superior.
+pub const ETHERCAT_UPPER_DOF_COUNT: u8 = 18;
+
+/// Quantidade nominal de graus de liberdade (DOFs) do anel EtherCAT inferior.
+pub const ETHERCAT_LOWER_DOF_COUNT: u8 = 15;
+
+/// Orçamento máximo de tempo de ciclo do barramento EtherCAT em 1 kHz (em microssegundos).
+pub const ETHERCAT_MAX_CYCLE_TIME_US: u64 = 1_000;
+
 /// Erros fail-closed de serialização, enquadramento ou verificação criptográfica do protocolo.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
@@ -90,6 +99,29 @@ pub enum SafetyWatchdogLevel {
     ActiveStopEscalated,
     CertifiedDeEnergized,
     ClockFault,
+}
+
+/// Estado da topologia física do anel redundante EtherCAT de 18/15 DOFs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EtherCatRingTopologyState {
+    /// Anel redundante fechado e íntegro nas duas portas.
+    ClosedRing,
+    /// Corte único detectado: tráfego bidirecional ativo mantendo todos os DOFs alcançáveis com alerta.
+    SingleCutDegraded,
+    /// Corte duplo ou perda de segmento que isola escravos: requer transição fail-closed.
+    DoubleCutFault,
+}
+
+/// Contrato unificado de diagnóstico de topologia e latência do anel EtherCAT (18/15 DOFs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EtherCatRingDiagnostics {
+    pub topology_state: EtherCatRingTopologyState,
+    pub upper_dof: u8,
+    pub lower_dof: u8,
+    pub cycle_time_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<String>,
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).
@@ -503,6 +535,8 @@ pub struct CanonicalSafetyResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<CanonicalSafetyReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethercat_ring: Option<EtherCatRingDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -541,6 +575,7 @@ impl CanonicalSafetyResponse {
     ///     command_evaluation: None,
     ///     capability_decision: None,
     ///     receipt: None,
+    ///     ethercat_ring: None,
     ///     error: None,
     /// };
     /// response.is_nominal_for_actuation();
