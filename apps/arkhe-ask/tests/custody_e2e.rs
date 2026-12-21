@@ -382,9 +382,11 @@ impl ProofJournal for FailingOutboxJournal {
     }
 }
 
+type SagaTransitionLog = Arc<tokio::sync::Mutex<Vec<(String, SagaState, Option<String>)>>>;
+
 #[derive(Default)]
 struct SagaRecordingJournal {
-    transitions: Arc<tokio::sync::Mutex<Vec<(String, SagaState, Option<String>)>>>,
+    transitions: SagaTransitionLog,
     fail_on_committed: bool,
 }
 

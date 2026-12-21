@@ -1,6 +1,6 @@
 //! Durable PostgreSQL and in-memory storage backends for `arkhe-custody`.
 
-use crate::bundle::MultiRailCustodyBundle;
+use crate::bundle::{CustodySagaStatus, MultiRailCustodyBundle};
 use crate::CustodyError;
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -370,6 +370,7 @@ impl CustodyStore for PgCustodyStore {
                 FROM custody_records
                 WHERE tenant_id = $1
                   AND (($2 AND rekor_log_index IS NULL) OR ($3 AND bitcoin_txid IS NULL))
+                  AND COALESCE(bundle_json->>'saga_status', '') NOT IN ('compensation_required', 'compensated')
                 ORDER BY created_at_unix ASC, receipt_id ASC
                 LIMIT $4
                 "#,
@@ -468,8 +469,11 @@ impl CustodyStore for InMemoryCustodyStore {
         let mut items: Vec<(i64, String, String)> = guard
             .values()
             .filter(|b| {
-                (require_rekor && b.rekor_witness.is_none())
-                    || (require_bitcoin && b.bitcoin_anchor.is_none())
+                !matches!(
+                    b.saga_status,
+                    Some(CustodySagaStatus::CompensationRequired | CustodySagaStatus::Compensated)
+                ) && ((require_rekor && b.rekor_witness.is_none())
+                    || (require_bitcoin && b.bitcoin_anchor.is_none()))
             })
             .map(|b| {
                 (

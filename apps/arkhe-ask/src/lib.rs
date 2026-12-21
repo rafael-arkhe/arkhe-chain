@@ -250,6 +250,181 @@ struct AskRequest {
     query: String,
 }
 
+async fn orchestrate_outbox_and_custody(
+    state: &AppState,
+    tenant: &str,
+    query: &str,
+    response: &mut pipeline::AskResponse,
+) -> Result<(), (&'static str, Option<String>)> {
+    let custody_plan = if let Some(custody) = &state.custody {
+        let commit_req = custody_client::build_custody_commit_request(tenant, query, response)
+            .map_err(|err| {
+                tracing::error!(error = %err, "custody commit request rejected");
+                ("custody_commit_invalid", Some(err))
+            })?;
+        let saga_id = commit_req
+            .canonical_commitment_digest()
+            .map(hex::encode)
+            .map_err(|err| {
+                tracing::error!(error = %err, "custody commitment digest invalid");
+                ("custody_commit_invalid", Some(err.to_string()))
+            })?;
+        Some((Arc::clone(custody), commit_req, saga_id))
+    } else {
+        None
+    };
+
+    // Outbox-first: persiste a intenção no outbox ANTES de chamar arkhe-custody via HTTP,
+    // eliminando commits órfãos em caso de indisponibilidade do PostgreSQL.
+    let mut outbox_event_id: Option<String> = None;
+    if let Some(journal) = &state.journal {
+        match journal
+            .record_with_receipt_and_custody(&response.citation_proof)
+            .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
+            .await
+        {
+            Ok((receipt_id, proof)) => {
+                if !receipt_id.is_empty() {
+                    outbox_event_id = Some(receipt_id.clone());
+                    response.custody_receipt_id = Some(receipt_id);
+                }
+                response.custody_proof = proof;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "verified outbox persistence failed");
+                return Err(("proof_journal_unavailable", None));
+            }
+        }
+
+        if let (Some(event_id), Some((_, _, saga_id))) =
+            (outbox_event_id.as_deref(), custody_plan.as_ref())
+        {
+            if let Err(err) = journal
+                .record_saga_transition(
+                    tenant,
+                    event_id,
+                    saga_id,
+                    events::SagaState::PendingCustody,
+                    None,
+                    None,
+                )
+                .await
+            {
+                tracing::error!(
+                    saga_id = %saga_id,
+                    event_id = %event_id,
+                    error = %err,
+                    "failed to record PendingCustody Saga intent before custody commit"
+                );
+                return Err(("proof_journal_unavailable", None));
+            }
+        }
+    }
+
+    if let Some((custody, commit_req, saga_id)) = custody_plan {
+        let receipt = match custody
+            .commit(&commit_req)
+            .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+                arkhe_observability::record_saga_compensation(
+                    "ask_custody_commit",
+                    "custody_commit_failed",
+                );
+                tracing::error!(
+                    saga_id = %saga_id,
+                    traceparent = %traceparent,
+                    error = %err,
+                    "arkhe-custody commit failed; marking Saga as compensation_required"
+                );
+                if let (Some(journal), Some(event_id)) =
+                    (&state.journal, outbox_event_id.as_deref())
+                {
+                    let _ = journal
+                        .record_saga_transition(
+                            tenant,
+                            event_id,
+                            &saga_id,
+                            events::SagaState::CompensationRequired,
+                            None,
+                            Some("custody_commit_failed"),
+                        )
+                        .await;
+                }
+                return Err(("custody_service_unavailable", None));
+            }
+        };
+
+        if let (Some(journal), Some(event_id)) = (&state.journal, outbox_event_id.as_deref()) {
+            if let Err(err) = journal
+                .record_saga_transition(
+                    tenant,
+                    event_id,
+                    &saga_id,
+                    events::SagaState::CustodyCommitted,
+                    Some(&receipt.receipt_id),
+                    None,
+                )
+                .await
+            {
+                let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+                arkhe_observability::record_saga_compensation(
+                    "ask_outbox_reconcile",
+                    "outbox_commit_update_failed",
+                );
+                tracing::warn!(
+                    saga_id = %saga_id,
+                    event_id = %event_id,
+                    custody_receipt_id = %receipt.receipt_id,
+                    traceparent = %traceparent,
+                    error = %err,
+                    "outbox Saga reconciliation failed after custody commit; triggering semantic compensation"
+                );
+                let comp_req = arkhe_custody::bundle::CustodyCompensateRequest {
+                    saga_id: saga_id.clone(),
+                    stage: "ask_outbox_reconcile".into(),
+                    reason: "outbox_commit_update_failed".into(),
+                };
+                let terminal_state = match custody
+                    .compensate(tenant, &receipt.receipt_id, &comp_req)
+                    .instrument(tracing::info_span!("arkhe.ask.custody.compensate"))
+                    .await
+                {
+                    Ok(_) => events::SagaState::Compensated,
+                    Err(comp_err) => {
+                        tracing::error!(
+                            saga_id = %saga_id,
+                            custody_receipt_id = %receipt.receipt_id,
+                            traceparent = %traceparent,
+                            error = %comp_err,
+                            "semantic compensation call to arkhe-custody failed; retaining compensation_required"
+                        );
+                        events::SagaState::CompensationRequired
+                    }
+                };
+                let _ = journal
+                    .record_saga_transition(
+                        tenant,
+                        event_id,
+                        &saga_id,
+                        terminal_state,
+                        Some(&receipt.receipt_id),
+                        Some("outbox_commit_update_failed"),
+                    )
+                    .await;
+                return Err(("proof_journal_unavailable", None));
+            }
+        }
+
+        response.custody_receipt = Some(receipt);
+    }
+
+    Ok(())
+}
+
 async fn ask(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
@@ -261,59 +436,14 @@ async fn ask(
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
-            if let Some(custody) = &state.custody {
-                let commit_req = match custody_client::build_custody_commit_request(
-                    &tenant, &req.query, &response,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        tracing::error!(error = %err, "custody commit request rejected");
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"custody_commit_invalid","detail":err})),
-                        )
-                            .into_response();
-                    }
+            if let Err((code, detail)) =
+                orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+            {
+                let payload = match detail {
+                    Some(d) => json!({"error": code, "detail": d}),
+                    None => json!({"error": code}),
                 };
-                match custody
-                    .commit(&commit_req)
-                    .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
-                    .await
-                {
-                    Ok(receipt) => {
-                        response.custody_receipt = Some(receipt);
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "arkhe-custody commit failed");
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"custody_service_unavailable"})),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            if let Some(journal) = &state.journal {
-                match journal
-                    .record_with_receipt_and_custody(&response.citation_proof)
-                    .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
-                    .await
-                {
-                    Ok((receipt_id, proof)) => {
-                        if !receipt_id.is_empty() {
-                            response.custody_receipt_id = Some(receipt_id);
-                        }
-                        response.custody_proof = proof;
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "verified outbox persistence failed");
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"proof_journal_unavailable"})),
-                        )
-                            .into_response();
-                    }
-                }
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response();
             }
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -419,56 +549,11 @@ async fn ask_stream(
             Ok(mut response) => {
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "accepted")
                     .increment(1);
-                if let Some(custody) = &state.custody {
-                    let commit_req = match custody_client::build_custody_commit_request(
-                        &tenant, &req.query, &response,
-                    ) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            tracing::error!(error = %err, "custody commit request rejected");
-                            let _ = tx
-                                .send(Ok(sse_error_frame("custody_commit_invalid", Some(&err))))
-                                .await;
-                            return;
-                        }
-                    };
-                    match custody
-                        .commit(&commit_req)
-                        .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
-                        .await
-                    {
-                        Ok(receipt) => {
-                            response.custody_receipt = Some(receipt);
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "arkhe-custody commit failed");
-                            let _ = tx
-                                .send(Ok(sse_error_frame("custody_service_unavailable", None)))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-                if let Some(journal) = &state.journal {
-                    match journal
-                        .record_with_receipt_and_custody(&response.citation_proof)
-                        .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
-                        .await
-                    {
-                        Ok((receipt_id, proof)) => {
-                            if !receipt_id.is_empty() {
-                                response.custody_receipt_id = Some(receipt_id);
-                            }
-                            response.custody_proof = proof;
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "verified outbox persistence failed");
-                            let _ = tx
-                                .send(Ok(sse_error_frame("proof_journal_unavailable", None)))
-                                .await;
-                            return;
-                        }
-                    }
+                if let Err((code, detail)) =
+                    orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+                {
+                    let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
+                    return;
                 }
 
                 for chunk in split_verified_deltas(&response.answer) {

@@ -268,7 +268,34 @@ async fn spawn_anchor_job(
                         error = %err,
                         "falha na ancoragem externa; reagendando com backoff"
                     );
-                    if attempt == max_retries || *task_shutdown.borrow() {
+                    if attempt == max_retries {
+                        if !*task_shutdown.borrow() {
+                            let reason = match &err {
+                                crate::CustodyError::Rekor(_) => "rekor_rail_exhausted",
+                                crate::CustodyError::Bitcoin(_) => "bitcoin_rail_exhausted",
+                                crate::CustodyError::Storage(_) => "storage_exhausted",
+                                _ => "anchor_retries_exhausted",
+                            };
+                            if let Err(quarantine_err) = service
+                                .mark_compensation_required(
+                                    &job.tenant_id,
+                                    &job.receipt_id,
+                                    "anchor_worker",
+                                    reason,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    tenant_id = %job.tenant_id,
+                                    receipt_id = %job.receipt_id,
+                                    error = %quarantine_err,
+                                    "falha ao persistir quarentena CompensationRequired após esgotar max_retries"
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if *task_shutdown.borrow() {
                         return;
                     }
                     let sleep_dur = backoff.min(max_backoff);
