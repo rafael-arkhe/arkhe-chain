@@ -2063,3 +2063,216 @@ fn test_constitutional_update_replay_rejected_after_sidecar_restart() {
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
 }
+
+#[tokio::test]
+async fn init_weight_gate_rejects_degenerate_policy_over_ipc() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let (engine, _, _, _, _) = build_test_engine();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_mg6_ipc_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let degenerate_cases: &[(&str, serde_json::Value)] = &[
+        (
+            "empty-scopes",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": []
+            }),
+        ),
+        (
+            "forbidden-scope",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": ["gate.policy"]
+            }),
+        ),
+        (
+            "zero-max-delta",
+            serde_json::json!({
+                "max_delta_norm": 0.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 0.0,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+        (
+            "cumulative-lt-max-delta",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 4.9,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+        (
+            "budget-zero",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 0.0,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+        (
+            "budget-gt-one",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 1.01,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+        (
+            "forgetting-gt-one",
+            serde_json::json!({
+                "max_delta_norm": 5.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 1.01,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 1e-6,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+        (
+            "delta-tol-gt-max-delta",
+            serde_json::json!({
+                "max_delta_norm": 2.0,
+                "max_budget_ratio": 0.8,
+                "max_forgetting_tolerance": 0.15,
+                "max_cumulative_delta_norm": 10.0,
+                "delta_tolerance": 2.1,
+                "allowed_scopes": ["lifelong_projector.encoder"]
+            }),
+        ),
+    ];
+
+    let client = SidecarIpcClient::new(&sock_path);
+
+    for (case_id, policy_json) in degenerate_cases {
+        let gate_id = format!("mg6-bad-{case_id}");
+        let raw_req = serde_json::json!({
+            "op": "init_weight_gate",
+            "runtime_id": "arkhe-runtime",
+            "gate_id": gate_id,
+            "policy": policy_json,
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let line = serde_json::to_string(&raw_req).unwrap();
+        writer.write_all(line.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        buf_reader.read_line(&mut resp_line).await.unwrap();
+        let resp: IpcResponse = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(
+            matches!(resp, IpcResponse::Error { .. }),
+            "InitWeightGate deveria falhar fechado para '{case_id}', obtido: {resp:?}"
+        );
+
+        let state_resp = client
+            .send(&IpcRequest::GetWeightGateState {
+                gate_id: gate_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(state_resp, IpcResponse::Error { .. }),
+            "portão '{gate_id}' não deve ter sido criado após rejeição MG-6, obtido: {state_resp:?}"
+        );
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn authority_policy_manifest_rejects_mg6_violations() {
+    let valid_boundary = {
+        let mut m = AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+        m.max_delta_norm = 1.0;
+        m.max_cumulative_delta_norm = 1.0;
+        m.max_budget_ratio = 1.0;
+        m.max_forgetting_tolerance = 1.0;
+        m.delta_tolerance = 1.0;
+        m
+    };
+    assert!(
+        valid_boundary.validate().is_ok(),
+        "manifesto nas fronteiras válidas MG-6 deve ser aceito"
+    );
+
+    type ManifestMutator = fn(&mut AuthorityPolicyManifest);
+    let invalid_mutators: &[(&str, ManifestMutator)] = &[
+        ("max_delta_norm == 0", |m| {
+            m.max_delta_norm = 0.0;
+            m.delta_tolerance = 0.0;
+        }),
+        ("max_delta_norm NaN", |m| {
+            m.max_delta_norm = f64::NAN;
+        }),
+        ("max_cumulative_delta_norm < max_delta_norm", |m| {
+            m.max_delta_norm = 5.0;
+            m.max_cumulative_delta_norm = 4.5;
+        }),
+        ("max_budget_ratio == 0", |m| {
+            m.max_budget_ratio = 0.0;
+        }),
+        ("max_budget_ratio > 1.0", |m| {
+            m.max_budget_ratio = 1.01;
+        }),
+        ("max_forgetting_tolerance > 1.0", |m| {
+            m.max_forgetting_tolerance = 1.01;
+        }),
+        ("delta_tolerance > max_delta_norm", |m| {
+            m.max_delta_norm = 2.0;
+            m.delta_tolerance = 2.01;
+        }),
+        ("allowed_scopes vazio", |m| {
+            m.allowed_scopes.clear();
+        }),
+        ("escopo proibido", |m| {
+            m.allowed_scopes = vec!["gate.policy".to_string()];
+        }),
+    ];
+
+    for (label, mutate) in invalid_mutators {
+        let mut manifest =
+            AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+        mutate(&mut manifest);
+        assert!(
+            manifest.validate().is_err(),
+            "AuthorityPolicyManifest::validate deveria rejeitar violação MG-6: {label}"
+        );
+    }
+}

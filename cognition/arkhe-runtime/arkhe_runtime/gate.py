@@ -582,7 +582,37 @@ class GatePolicy:
             val = getattr(self, field_name)
             if not _is_valid_non_negative_metric(val):
                 raise ValueError(f"limiar inválido para '{field_name}': {val!r}")
-            object.__setattr__(self, field_name, float(val))
+            normalized = 0.0 if float(val) == 0.0 else float(val)
+            object.__setattr__(self, field_name, normalized)
+
+        # Paridade MG-6 com MetacognitiveGate.sol, arkhe-gate-fp-core e arkhe-metacognition:
+        if self.max_delta_norm <= 0.0:
+            raise ValueError(
+                "limiar inválido para 'max_delta_norm': deve ser maior que zero "
+                f"({self.max_delta_norm!r})"
+            )
+        if self.max_cumulative_delta_norm < self.max_delta_norm:
+            raise ValueError(
+                "limiar inválido para 'max_cumulative_delta_norm': "
+                "deve ser maior ou igual a max_delta_norm "
+                f"({self.max_cumulative_delta_norm!r} < {self.max_delta_norm!r})"
+            )
+        if self.max_budget_ratio <= 0.0 or self.max_budget_ratio > 1.0:
+            raise ValueError(
+                "limiar inválido para 'max_budget_ratio': "
+                f"deve estar no intervalo (0.0, 1.0] ({self.max_budget_ratio!r})"
+            )
+        if self.max_forgetting_tolerance > 1.0:
+            raise ValueError(
+                "limiar inválido para 'max_forgetting_tolerance': "
+                f"não pode exceder 1.0 ({self.max_forgetting_tolerance!r})"
+            )
+        if self.delta_tolerance > self.max_delta_norm:
+            raise ValueError(
+                "limiar inválido para 'delta_tolerance': "
+                "não pode exceder max_delta_norm "
+                f"({self.delta_tolerance!r} > {self.max_delta_norm!r})"
+            )
 
         if isinstance(self.allowed_scopes, str) or not isinstance(self.allowed_scopes, Iterable):
             raise ValueError("allowed_scopes deve ser uma coleção de strings")

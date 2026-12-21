@@ -254,6 +254,41 @@ impl GatePolicy {
                 return Err(GateError::InvalidThreshold { field });
             }
         }
+        let max_delta_norm = normalize_zero(max_delta_norm);
+        let max_budget_ratio = normalize_zero(max_budget_ratio);
+        let max_forgetting_tolerance = normalize_zero(max_forgetting_tolerance);
+        let max_cumulative_delta_norm = normalize_zero(max_cumulative_delta_norm);
+        let delta_tolerance = normalize_zero(delta_tolerance);
+
+        // Paridade MG-6 com MetacognitiveGate.sol e arkhe-gate-fp-core:
+        if max_delta_norm <= 0.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_delta_norm",
+            });
+        }
+        if max_cumulative_delta_norm < max_delta_norm {
+            return Err(GateError::InvalidThresholdRelation {
+                field: "max_cumulative_delta_norm",
+                reason: "deve ser maior ou igual a max_delta_norm",
+            });
+        }
+        if max_budget_ratio <= 0.0 || max_budget_ratio > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_budget_ratio",
+            });
+        }
+        if max_forgetting_tolerance > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_forgetting_tolerance",
+            });
+        }
+        if delta_tolerance > max_delta_norm {
+            return Err(GateError::InvalidThresholdRelation {
+                field: "delta_tolerance",
+                reason: "não pode exceder max_delta_norm",
+            });
+        }
+
         if allowed_scopes.is_empty() {
             return Err(GateError::EmptyAllowedScopes);
         }
@@ -263,12 +298,12 @@ impl GatePolicy {
             }
         }
         Ok(Self {
-            max_delta_norm: normalize_zero(max_delta_norm),
-            max_budget_ratio: normalize_zero(max_budget_ratio),
-            max_forgetting_tolerance: normalize_zero(max_forgetting_tolerance),
-            max_cumulative_delta_norm: normalize_zero(max_cumulative_delta_norm),
+            max_delta_norm,
+            max_budget_ratio,
+            max_forgetting_tolerance,
+            max_cumulative_delta_norm,
             allowed_scopes,
-            delta_tolerance: normalize_zero(delta_tolerance),
+            delta_tolerance,
         })
     }
 

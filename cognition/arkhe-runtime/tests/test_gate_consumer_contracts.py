@@ -109,6 +109,37 @@ class ConsumerEvaluatorSeamTests(unittest.TestCase):
         self.assertTrue(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
 
+    def test_lifelong_projector_and_meta_controller_reject_mg6_degenerate_policy(self) -> None:
+        from arkhe_runtime.gate import MetacognitiveGate
+
+        degenerate_cases = [
+            {"max_delta_norm": 0.0, "delta_tolerance": 0.0},
+            {"max_delta_norm": 5.0, "max_cumulative_delta_norm": 4.9},
+            {"max_budget_ratio": 0.0},
+            {"max_budget_ratio": 1.01},
+            {"max_forgetting_tolerance": 1.01},
+            {"max_delta_norm": 2.0, "delta_tolerance": 2.01},
+            {"allowed_scopes": ()},
+            {"allowed_scopes": ("gate.policy",)},
+        ]
+
+        for bad_kwargs in degenerate_cases:
+            with self.assertRaises(
+                ValueError,
+                msg=f"LifelongProjector deveria rejeitar política MG-6 degenerada: {bad_kwargs}",
+            ):
+                LifelongProjector(
+                    seed=7,
+                    gate=MetacognitiveGate(**bad_kwargs),
+                )
+            with self.assertRaises(
+                ValueError,
+                msg=f"MetaController deveria rejeitar política MG-6 degenerada: {bad_kwargs}",
+            ):
+                MetaController(
+                    gate=MetacognitiveGate(**bad_kwargs),
+                )
+
 
 class LocalEmbeddedGuardTests(unittest.TestCase):
     def test_local_embedded_raises_runtime_error_outside_test_environment(self) -> None:
