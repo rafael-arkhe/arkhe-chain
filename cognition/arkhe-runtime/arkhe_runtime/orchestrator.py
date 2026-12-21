@@ -58,7 +58,16 @@ from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     MetacognitiveProfile,
 )
-from arkhe_runtime.metacognition.rollback import RollbackManager
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointHandle,
+    RollbackManager,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointIntegrityError as CheckpointIntegrityError,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CrossRunCheckpointStore as CrossRunCheckpointStore,
+)
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.perception import cognitive_anchor, raw_vector
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -925,6 +934,35 @@ class AgenticCognitiveCycle:
             self.meta.replay_capacity = int(state["meta_replay_capacity"])
         self.projector.lr = float(state["projector_lr"])
         self.projector.replay_capacity = int(state["projector_replay_capacity"])
+
+    def commit_run_checkpoint(
+        self,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Persiste snapshot verificado por digest das 7 camadas registradas em SQLite WAL.
+
+        Falha fechado (acionando `_latch_halt` e levantando `CheckpointIntegrityError`)
+        em caso de halt ativo, kill switch L2 engajado ou falha de persistência WAL.
+        """
+        raise NotImplementedError(
+            "commit_run_checkpoint será conectado ao RollbackManager no commit de implementação."
+        )
+
+    def resume_from_checkpoint(
+        self,
+        checkpoint_db_path: str | Path | None = None,
+        *,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Hidrata cross-run as 7 camadas registradas a partir do checkpoint WAL verificado por digest.
+
+        Se o checkpoint estiver ausente, corrompido, truncado ou com digest inválido,
+        aciona `_latch_halt` em modo fail-closed sem iniciar atuação e levanta
+        `CheckpointIntegrityError`.
+        """
+        raise NotImplementedError(
+            "resume_from_checkpoint será conectado ao RollbackManager no commit de implementação."
+        )
 
     def decide(
         self,

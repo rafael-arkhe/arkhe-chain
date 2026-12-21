@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 from ..registry import Registry, RestorableLayer
 
@@ -230,6 +230,10 @@ class RollbackVerificationError(ValueError):
 
 class KillSwitchEngagedError(RollbackVerificationError):
     """Raised when the persisted L2 kill switch is engaged (e.g. uncompensated split-brain)."""
+
+
+class CheckpointIntegrityError(RollbackVerificationError):
+    """Raised fail-closed when cross-run WAL checkpoint verification or hydration fails."""
 
 
 @dataclass(frozen=True)
@@ -540,6 +544,35 @@ class CheckpointHandle:
     @property
     def checkpoint_id(self) -> str:
         return self.state_id
+
+
+@runtime_checkable
+class CrossRunCheckpointStore(Protocol):
+    """Protocolo canônico para persistência e hidratação cross-run de checkpoints WAL."""
+
+    @property
+    def db_path(self) -> Path: ...
+
+    @property
+    def current_state_id(self) -> str | None: ...
+
+    @property
+    def handles(self) -> Mapping[str, CheckpointHandle]: ...
+
+    def save_checkpoint(
+        self, state_id: str, layer_states: Mapping[str, Any]
+    ) -> CheckpointHandle: ...
+
+    def rollback(self, state_id: str) -> CheckpointHandle: ...
+
+    def latest_verified_handle(self) -> CheckpointHandle | None: ...
+
+    def hydrate_from_checkpoint(
+        self,
+        state_id: str | None = None,
+        *,
+        expected_layers: Sequence[str] | None = None,
+    ) -> CheckpointHandle: ...
 
 
 @dataclass(frozen=True)
@@ -1894,6 +1927,23 @@ class RollbackManager:
         with self._lock:
             self._resolve_layer_handlers(tuple(sorted(layer_states.keys())))
             return self._backend.save_checkpoint(state_id, layer_states)
+
+    def latest_verified_handle(self) -> CheckpointHandle | None:
+        """Retorna o `CheckpointHandle` ativo/mais recente verificado por digest, ou `None`."""
+        raise NotImplementedError(
+            "latest_verified_handle será implementado no commit de integração WAL."
+        )
+
+    def hydrate_from_checkpoint(
+        self,
+        state_id: str | None = None,
+        *,
+        expected_layers: Sequence[str] | None = None,
+    ) -> CheckpointHandle:
+        """Restaura cross-run todas as camadas registradas com verificação de digest fail-closed."""
+        raise NotImplementedError(
+            "hydrate_from_checkpoint será implementado no commit de integração WAL."
+        )
 
     def _resolve_layer_handlers(
         self, layer_names: tuple[str, ...]
