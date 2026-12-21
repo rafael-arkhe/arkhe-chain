@@ -1,6 +1,7 @@
 """Testes de extração de features espectrais."""
 
 import numpy as np
+
 from arkhe_rf.features import (
     compute_spectrum,
     extract_features,

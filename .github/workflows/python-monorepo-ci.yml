@@ -172,6 +172,10 @@ jobs:
             cognition/arkhe-runtime/arkhe_runtime/mup_coordinate_check.py \
             --max-lr-drift-pct 5.0
 
+      - name: Verify MLOps ExperimentTracker & fail-closed drift/latency gate
+        run: |
+          uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_mlops_tracking.py -v
+
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:
           JAX_PLATFORMS: "cpu"

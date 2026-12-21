@@ -36,9 +36,10 @@ for _base in (Path.cwd(), Path.cwd().parent, Path.cwd().parents[1]):
 else:
     ROOT = Path.cwd()
 
-import arkhe_rf  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+
+import arkhe_rf  # noqa: E402
 from arkhe_rf.config import ELF_FEATURE_DIM, RF_FEATURE_DIM  # noqa: E402
 from arkhe_rf.quantum_pipeline import (  # noqa: E402
     QuantumKernel,
@@ -121,9 +122,10 @@ print("disclaimer:", rep["disclaimer"])
 
 # 4) VQC experimental (ansatz + COBYLA)
 # PCA p/ n_qubits + wrap, igual ao pipeline QKM.
-from arkhe_rf.quantum_pipeline import _wrap_transform  # noqa: E402
 from sklearn.decomposition import PCA  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
+
+from arkhe_rf.quantum_pipeline import _wrap_transform  # noqa: E402
 
 N_QV = 72
 scaler = StandardScaler().fit(X_train[:N_QV])

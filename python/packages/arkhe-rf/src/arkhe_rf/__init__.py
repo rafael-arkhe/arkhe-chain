@@ -32,6 +32,21 @@ from .doppler import (
 from .dpdm_reference import DPDMReference
 from .elf_loop import ELFLoop, schumann_feature_vector_size
 from .elf_saturation_monitor import IonosphericSaturationMonitor
+from .etl_contract import (
+    ETL_MANIFEST_SCHEMA_VERSION,
+    FeatureDatasetManifest,
+    FeaturePipelineResult,
+    FeaturePipelineStage,
+)
+from .etl_pipeline import (
+    DeterministicFeatureETLPipeline,
+    FeatureValidationStage,
+    SpectralFeatureExtractStage,
+    build_default_rf_etl_pipeline,
+    canonical_json_bytes,
+    compute_canonical_sha256,
+    verify_feature_manifest,
+)
 from .features import compute_spectrum, extract_features, feature_vector_size
 from .gps_sync import GPSSync, pps_next_second
 
@@ -65,11 +80,21 @@ except ImportError:  # pragma: no cover
 __all__ = [
     "AntSDRCapture",
     "DPDMReference",
+    "DeterministicFeatureETLPipeline",
     "DopplerState",
     "DopplerTracker",
     "ELFLoop",
+    "ETL_MANIFEST_SCHEMA_VERSION",
+    "FeatureDatasetManifest",
+    "FeaturePipelineResult",
+    "FeaturePipelineStage",
+    "FeatureValidationStage",
     "GPSSync",
     "IonosphericSaturationMonitor",
+    "SpectralFeatureExtractStage",
+    "build_default_rf_etl_pipeline",
+    "canonical_json_bytes",
+    "compute_canonical_sha256",
     "compute_spectrum",
     "config",
     "doppler",
@@ -81,6 +106,7 @@ __all__ = [
     "pps_next_second",
     "schumann_feature_vector_size",
     "validate_doppler_claim",
+    "verify_feature_manifest",
 ]
 if TORCH_OK:  # pragma: no cover
     __all__ += [
