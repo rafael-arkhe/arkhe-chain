@@ -141,7 +141,20 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
         "trust_root_id": "rekor:dryrun:" + arkhe_native.blake3_hex(mmr_root.encode()),
         "signatures": [receipt["signature_hex"]],
     }
-    assert verify_ovb_bundle(ovb, creator_key_id="creator")["ok"] is True
+    from arkhe_attestation import sign_ovb_bundle
+
+    assert verify_ovb_bundle(ovb, creator_key_id="creator")["ok"] is False
+    assert (
+        verify_ovb_bundle(ovb, creator_key_id="creator", allow_unsigned_dryrun=True)["ok"] is True
+    )
+    signed_ovb = dict(ovb)
+    signed_ovb["trust_root_id"] = "rekor:prod:" + arkhe_native.blake3_hex(mmr_root.encode())
+    signed_ovb["signatures"] = [
+        sign_ovb_bundle(signed_ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    ]
+    assert (
+        verify_ovb_bundle(signed_ovb, creator_key_id="creator", trusted_keys=[ed_pk])["ok"] is True
+    )
 
 
 def test_metacognition_gate_mg1_to_mg7():
