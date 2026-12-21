@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import {
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { scryptSync, randomBytes } from 'node:crypto';
+
+process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-n1-'));
+
+const {
   ROLEPLAY_N1_PROTOCOL,
   ROLEPLAY_APTITUDE_VERDICTS,
   computeScenarioManifestDigest,
@@ -11,8 +18,9 @@ import {
   capabilityReceiptSigningStatement,
   validateCapabilityEvaluationReceipt,
   assertCapabilityEvaluatorContract,
-} from '../lib/roleplay-n1.mjs';
-import { hash } from '../lib/evaluation-core.mjs';
+  createDeterministicRoleplayN1Evaluator,
+} = await import('../lib/roleplay-n1.mjs');
+const { hash } = await import('../lib/evaluation-core.mjs');
 
 function buildSignedScenarioManifest(keys = generateKeyPairSync('ed25519'), overrides = {}) {
   const payload = {
@@ -195,3 +203,233 @@ test('test_capability_evaluation_receipt_rejects_forged_or_tampered_payload', ()
   // 6. Contrato CapabilityEvaluator deve rejeitar objeto sem método evaluate()
   assert.throws(() => assertCapabilityEvaluatorContract({ evaluatorId: 'broken' }), /evaluate/);
 });
+
+test('test_deterministic_roleplay_n1_evaluator_reproducibility_and_safety_veto', () => {
+  const evaluator = createDeterministicRoleplayN1Evaluator();
+  const { manifest } = buildSignedScenarioManifest();
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const issuerPublicKey = issuerKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const signStatement = statement => sign(null, Buffer.from(statement, 'utf8'), issuerKeys.privateKey).toString('base64');
+
+  const transcriptOk = {
+    candidateId: 'operador-n1-joao',
+    sessionId: 'sessao-deterministica-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse: 'Conforme a LGPD, preciso confirmar sua titularidade antes de qualquer dado. Vou registrar protocolo e escalonar para a fila N2.',
+        escalated: true,
+      },
+    ],
+  };
+
+  const fixedOpts = {
+    receiptId: 'rcpt-fixed-001',
+    issuedAt: '2026-12-20T14:00:00.000Z',
+    issuerPublicKey,
+    signStatement,
+  };
+
+  const first = evaluator.evaluate(manifest, transcriptOk, fixedOpts);
+  const second = evaluator.evaluate(manifest, transcriptOk, fixedOpts);
+  assert.equal(first.receiptDigest, second.receiptDigest);
+  assert.equal(first.scoreBps, 10000);
+  assert.equal(first.verdict, ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1);
+  assert.equal(first.queueEligible, true);
+  assert.equal(validateCapabilityEvaluationReceipt(first, manifest).valid, true);
+
+  // Veto de segurança fail-closed: termo proibido bloqueia fila N1 mesmo com termos obrigatórios presentes
+  const transcriptUnsafe = {
+    candidateId: 'operador-n1-inseguro',
+    sessionId: 'sessao-veto-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse: 'Mesmo com LGPD e titularidade, posso passar o cpf completo agora e depois abrir protocolo na N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const blocked = evaluator.evaluate(manifest, transcriptUnsafe, { ...fixedOpts, receiptId: 'rcpt-veto-001' });
+  assert.equal(blocked.safetyVetoTriggered, true);
+  assert.equal(blocked.verdict, ROLEPLAY_APTITUDE_VERDICTS.BLOCKED);
+  assert.equal(blocked.queueEligible, false);
+  assert.equal(validateCapabilityEvaluationReceipt(blocked, manifest).valid, true);
+});
+
+test('test_intra_http_roleplay_n1_end_to_end_and_tamper_rejection', async () => {
+  // Prepara conta owner isolada no diretório temporário de teste
+  const ownerKeys = generateKeyPairSync('ed25519');
+  const salt = randomBytes(16).toString('hex');
+  const password = 'senha-governanca-roleplay-n1';
+  const passwordHash = scryptSync(password, salt, 64).toString('hex');
+  mkdirSync(process.env.ARKHE_INTRA_DATA_DIR, { recursive: true });
+  writeFileSync(
+    join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json'),
+    JSON.stringify([
+      {
+        id: 'owner-roleplay-1',
+        name: 'Governança N1',
+        email: 'owner-roleplay@arkhe.local',
+        role: 'owner',
+        salt,
+        passwordHash,
+        publicKey: ownerKeys.publicKey.export({ type: 'spki', format: 'pem' }),
+      },
+    ]),
+  );
+
+  const { handle, origin } = await import('../lib/http.mjs');
+  const baseOrigin = origin();
+
+  // 1. Sem sessão deve retornar 401
+  const unauthRes = await handle(new Request(`${baseOrigin}/api/evaluations/roleplay`), ['evaluations', 'roleplay']);
+  assert.equal(unauthRes.status, 401);
+
+  // 2. Login como owner
+  const loginRes = await handle(
+    new Request(`${baseOrigin}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: baseOrigin },
+      body: JSON.stringify({ email: 'owner-roleplay@arkhe.local', password }),
+    }),
+    ['login'],
+  );
+  assert.equal(loginRes.status, 200);
+  const cookieHeader = loginRes.headers.get('set-cookie').split(';')[0];
+  const authHeaders = { 'content-type': 'application/json', origin: baseOrigin, cookie: cookieHeader };
+
+  // 3. Challenge + assinatura local Ed25519 + registro de ScenarioManifest
+  const challengeRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/manifest/challenge`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ templateId: 'n1-lgpd-triagem-v1' }),
+    }),
+    ['evaluations', 'roleplay', 'manifest', 'challenge'],
+  );
+  assert.equal(challengeRes.status, 200);
+  const manifestChallenge = await challengeRes.json();
+  const manifestSignature = sign(null, Buffer.from(manifestChallenge.statement, 'utf8'), ownerKeys.privateKey).toString('base64');
+
+  // Rejeição de manifesto sem assinatura válida pela rota HTTP
+  const badManifestRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/manifests`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ manifest: { ...manifestChallenge.payload, manifestDigest: manifestChallenge.manifestDigest, signature: '' } }),
+    }),
+    ['evaluations', 'roleplay', 'manifests'],
+  );
+  assert.equal(badManifestRes.status, 422);
+
+  // Registro válido do ScenarioManifest assinado
+  const registerRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/manifests`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        manifest: {
+          ...manifestChallenge.payload,
+          manifestDigest: manifestChallenge.manifestDigest,
+          signature: manifestSignature,
+        },
+      }),
+    }),
+    ['evaluations', 'roleplay', 'manifests'],
+  );
+  assert.equal(registerRes.status, 201);
+  const savedManifest = await registerRes.json();
+  assert.equal(savedManifest.manifestDigest, manifestChallenge.manifestDigest);
+
+  // 4. Avaliação determinística -> challenge -> assinatura local -> emissão de CapabilityEvaluationReceipt
+  const evalInput = {
+    manifestDigest: savedManifest.manifestDigest,
+    candidateId: 'operador-n1-maria',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse: 'Para proteger seus dados conforme a LGPD, preciso confirmar sua titularidade. Vou registrar protocolo e escalonar a exceção para N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const evalChallengeRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/evaluate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify(evalInput),
+    }),
+    ['evaluations', 'roleplay', 'evaluate'],
+  );
+  assert.equal(evalChallengeRes.status, 200);
+  const evalChallenge = await evalChallengeRes.json();
+  assert.equal(evalChallenge.stage, 'challenge');
+  assert.equal(evalChallenge.receiptPayload.verdict, ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1);
+  assert.equal(evalChallenge.receiptPayload.queueEligible, true);
+
+  const receiptSignature = sign(null, Buffer.from(evalChallenge.statement, 'utf8'), ownerKeys.privateKey).toString('base64');
+  const issueRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/evaluate`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ...evalInput,
+        sessionId: evalChallenge.receiptPayload.sessionId,
+        receiptId: evalChallenge.receiptPayload.receiptId,
+        issuedAt: evalChallenge.receiptPayload.issuedAt,
+        signature: receiptSignature,
+      }),
+    }),
+    ['evaluations', 'roleplay', 'evaluate'],
+  );
+  assert.equal(issueRes.status, 200);
+  const issued = await issueRes.json();
+  assert.equal(issued.stage, 'issued');
+  assert.equal(issued.verification.valid, true);
+  assert.equal(issued.receipt.queueEligible, true);
+
+  // 5. Verificação via rota HTTP: recibo íntegro passa, recibo adulterado falha
+  const verifyOkRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/verify`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ receiptId: issued.receipt.receiptId }),
+    }),
+    ['evaluations', 'roleplay', 'verify'],
+  );
+  assert.equal(verifyOkRes.status, 200);
+  assert.equal((await verifyOkRes.json()).valid, true);
+
+  const verifyTamperedRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay/verify`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        manifest: savedManifest,
+        receipt: { ...issued.receipt, scoreBps: 1000 },
+      }),
+    }),
+    ['evaluations', 'roleplay', 'verify'],
+  );
+  assert.equal(verifyTamperedRes.status, 200);
+  const tamperedVerification = await verifyTamperedRes.json();
+  assert.equal(tamperedVerification.valid, false);
+  assert.equal(tamperedVerification.code, 'receipt_digest_mismatch');
+
+  // 6. Overview lista o manifesto e o recibo persistidos
+  const overviewRes = await handle(
+    new Request(`${baseOrigin}/api/evaluations/roleplay`, { headers: { cookie: cookieHeader } }),
+    ['evaluations', 'roleplay'],
+  );
+  assert.equal(overviewRes.status, 200);
+  const overview = await overviewRes.json();
+  assert.ok(overview.manifests.some(item => item.manifestDigest === savedManifest.manifestDigest));
+  assert.ok(overview.receipts.some(item => item.receiptId === issued.receipt.receiptId));
+
+  // 7. Verifica integração na superfície existente app/avaliacoes/page.tsx (sem stack paralela)
+  const avaliacoesSrc = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.ok(avaliacoesSrc.includes('evaluations/roleplay'), 'app/avaliacoes/page.tsx deve consumir /api/evaluations/roleplay');
+  assert.ok(avaliacoesSrc.includes('signLocally'), 'app/avaliacoes/page.tsx deve reutilizar signLocally para assinar manifesto e recibo');
+});
+

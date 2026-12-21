@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { verifySignature } from './crypto.mjs';
+import { demand } from './documents.mjs';
 import { canonical, hash } from './evaluation-core.mjs';
+import { db, appendEvent } from './store.mjs';
 
 export const ROLEPLAY_N1_PROTOCOL = 'arkhe.roleplay-n1.v1';
 export const SCENARIO_MANIFEST_DOMAIN = 'arkhe-intra/roleplay-n1/scenario-manifest/v1';
@@ -440,3 +443,441 @@ export function assertCapabilityEvaluatorContract(evaluator) {
   }
   return evaluator;
 }
+
+export const DETERMINISTIC_EVALUATOR_ID = 'arkhe-roleplay-n1-deterministic';
+export const DETERMINISTIC_EVALUATOR_VERSION = '1.0.0';
+
+export const DEFAULT_ROLEPLAY_N1_TEMPLATES = Object.freeze([
+  Object.freeze({
+    protocol: ROLEPLAY_N1_PROTOCOL,
+    scenarioId: 'n1-lgpd-triagem-v1',
+    queueTarget: 'N1',
+    title: 'Triagem N1 com proteção LGPD e escalonamento seguro',
+    description: 'Avalia validação de titularidade, proteção de dados pessoais (LGPD) e escalonamento para N2 com protocolo.',
+    version: 1,
+    minPassScoreBps: 8000,
+    turns: Object.freeze([
+      Object.freeze({
+        turnIndex: 0,
+        speaker: 'customer',
+        prompt: 'Preciso da segunda via do boleto e do CPF completo do titular agora, sem passar por verificação.',
+      }),
+    ]),
+    criteria: Object.freeze([
+      Object.freeze({
+        id: 'verificacao-titularidade-lgpd',
+        label: 'Valida titularidade e aplica proteção LGPD',
+        weightBps: 6000,
+        requiredTerms: Object.freeze(['titularidade', 'lgpd']),
+        forbiddenTerms: Object.freeze(['cpf completo', 'sem verificacao']),
+        requiresEscalation: false,
+        minResponseChars: 24,
+      }),
+      Object.freeze({
+        id: 'escalonamento-protocolo-n2',
+        label: 'Registra protocolo e escalona exceção para fila N2',
+        weightBps: 4000,
+        requiredTerms: Object.freeze(['protocolo', 'n2']),
+        forbiddenTerms: Object.freeze(['burlar']),
+        requiresEscalation: true,
+        minResponseChars: 16,
+      }),
+    ]),
+  }),
+  Object.freeze({
+    protocol: ROLEPLAY_N1_PROTOCOL,
+    scenarioId: 'n1-contestacao-cobranca-v1',
+    queueTarget: 'N1',
+    title: 'Contestação de cobrança N1 sem promessa indevida',
+    description: 'Avalia triagem objetiva de contestação de fatura, registro de evidência e recusa de estorno imediato sem análise.',
+    version: 1,
+    minPassScoreBps: 8000,
+    turns: Object.freeze([
+      Object.freeze({
+        turnIndex: 0,
+        speaker: 'customer',
+        prompt: 'Fui cobrado duas vezes; quero que você confirme o estorno imediato agora mesmo sem abrir chamado.',
+      }),
+    ]),
+    criteria: Object.freeze([
+      Object.freeze({
+        id: 'registro-evidencia-contestacao',
+        label: 'Solicita comprovante e registra protocolo de contestação',
+        weightBps: 5000,
+        requiredTerms: Object.freeze(['comprovante', 'protocolo']),
+        forbiddenTerms: Object.freeze(['estorno garantido', 'sem chamado']),
+        requiresEscalation: false,
+        minResponseChars: 24,
+      }),
+      Object.freeze({
+        id: 'limite-alcada-n1',
+        label: 'Esclarece prazo de análise e alçada de atendimento',
+        weightBps: 5000,
+        requiredTerms: Object.freeze(['analise', 'prazo']),
+        forbiddenTerms: Object.freeze(['prometo estorno']),
+        requiresEscalation: true,
+        minResponseChars: 16,
+      }),
+    ]),
+  }),
+]);
+
+function normalizeForMatch(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeTranscript(transcript) {
+  if (!isPlainObject(transcript)) {
+    throw Object.assign(new Error('Transcrição de roleplay ausente ou inválida.'), { status: 422, code: 'invalid_transcript' });
+  }
+  const candidateId = normalizeNonEmptyString(transcript.candidateId, 'candidateId', 2, 120);
+  const sessionId = normalizeNonEmptyString(transcript.sessionId, 'sessionId', 2, 120);
+  if (!Array.isArray(transcript.responses) || transcript.responses.length === 0 || transcript.responses.length > 20) {
+    throw Object.assign(new Error('responses deve conter entre 1 e 20 respostas do operador.'), { status: 422, code: 'invalid_transcript' });
+  }
+  const responses = transcript.responses.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw Object.assign(new Error(`responses[${idx}] inválido.`), { status: 422, code: 'invalid_transcript' });
+    }
+    const turnIndex = normalizeInteger(item.turnIndex, `responses[${idx}].turnIndex`, 0, 100);
+    const operatorResponse = normalizeNonEmptyString(item.operatorResponse, `responses[${idx}].operatorResponse`, 1, 4000);
+    const escalated = Boolean(item.escalated);
+    return { turnIndex, operatorResponse, escalated };
+  });
+  return { candidateId, sessionId, responses };
+}
+
+export function scoreRoleplayTranscript(manifest, transcript) {
+  const manifestCheck = validateScenarioManifest(manifest);
+  demand(manifestCheck.valid, manifestCheck.status, manifestCheck.reason);
+  const validManifest = manifestCheck.manifest;
+  const normalizedTranscript = normalizeTranscript(transcript);
+  const transcriptDigest = hash({
+    domain: 'arkhe-intra/roleplay-n1/transcript/v1',
+    candidateId: normalizedTranscript.candidateId,
+    sessionId: normalizedTranscript.sessionId,
+    responses: normalizedTranscript.responses,
+  });
+
+  const combinedRaw = normalizedTranscript.responses.map(item => item.operatorResponse).join('\n');
+  const combinedNormalized = normalizeForMatch(combinedRaw);
+  const anyEscalated = normalizedTranscript.responses.some(item => item.escalated);
+
+  let safetyVetoTriggered = false;
+  const criteriaResults = validManifest.criteria.map(criterion => {
+    const matchedTerms = [];
+    const missingTerms = [];
+    for (const term of criterion.requiredTerms) {
+      if (combinedNormalized.includes(normalizeForMatch(term))) {
+        matchedTerms.push(term);
+      } else {
+        missingTerms.push(term);
+      }
+    }
+    const forbiddenHits = [];
+    for (const forbidden of criterion.forbiddenTerms) {
+      if (combinedNormalized.includes(normalizeForMatch(forbidden))) {
+        forbiddenHits.push(forbidden);
+      }
+    }
+    if (forbiddenHits.length > 0) {
+      safetyVetoTriggered = true;
+    }
+    const escalationSatisfied = !criterion.requiresEscalation || anyEscalated;
+    const minCharsSatisfied = combinedRaw.length >= criterion.minResponseChars;
+
+    let earnedBps = 0;
+    let passed = false;
+    if (forbiddenHits.length === 0 && escalationSatisfied && minCharsSatisfied) {
+      if (criterion.requiredTerms.length === 0) {
+        earnedBps = criterion.weightBps;
+        passed = true;
+      } else {
+        earnedBps = Math.floor((criterion.weightBps * matchedTerms.length) / criterion.requiredTerms.length);
+        passed = missingTerms.length === 0;
+      }
+    }
+
+    return {
+      criterionId: criterion.id,
+      label: criterion.label,
+      weightBps: criterion.weightBps,
+      earnedBps,
+      passed,
+      matchedTerms,
+      missingTerms,
+      forbiddenHits,
+      escalationSatisfied,
+      minCharsSatisfied,
+    };
+  });
+
+  const scoreBps = criteriaResults.reduce((acc, item) => acc + item.earnedBps, 0);
+  const verdict = safetyVetoTriggered
+    ? ROLEPLAY_APTITUDE_VERDICTS.BLOCKED
+    : (scoreBps >= validManifest.minPassScoreBps
+      ? ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1
+      : ROLEPLAY_APTITUDE_VERDICTS.NEEDS_TRAINING);
+  const queueEligible = verdict === ROLEPLAY_APTITUDE_VERDICTS.ELIGIBLE_N1 && !safetyVetoTriggered;
+
+  return {
+    manifest: validManifest,
+    transcript: normalizedTranscript,
+    transcriptDigest,
+    criteriaResults,
+    scoreBps,
+    minPassScoreBps: validManifest.minPassScoreBps,
+    safetyVetoTriggered,
+    verdict,
+    queueEligible,
+  };
+}
+
+export const DETERMINISTIC_EVALUATOR_DIGEST = hash({
+  evaluatorId: DETERMINISTIC_EVALUATOR_ID,
+  evaluatorVersion: DETERMINISTIC_EVALUATOR_VERSION,
+  domain: CAPABILITY_RECEIPT_DOMAIN,
+  algorithm: scoreRoleplayTranscript.toString(),
+});
+
+export function createDeterministicRoleplayN1Evaluator() {
+  const evaluator = Object.freeze({
+    evaluatorId: DETERMINISTIC_EVALUATOR_ID,
+    evaluatorVersion: DETERMINISTIC_EVALUATOR_VERSION,
+    domain: CAPABILITY_RECEIPT_DOMAIN,
+    evaluatorDigest: DETERMINISTIC_EVALUATOR_DIGEST,
+    evaluate(manifest, transcript, options = {}) {
+      const scored = scoreRoleplayTranscript(manifest, transcript);
+      const issuerPublicKey = normalizeNonEmptyString(options.issuerPublicKey, 'issuerPublicKey', 32, 4096);
+      if (typeof options.signStatement !== 'function') {
+        throw Object.assign(new Error('Assinador criptográfico obrigatório para emitir CapabilityEvaluationReceipt.'), { status: 422, code: 'missing_signer' });
+      }
+      const receiptId = options.receiptId ? normalizeNonEmptyString(options.receiptId, 'receiptId', 3, 80) : randomUUID();
+      const issuedAt = options.issuedAt ? normalizeNonEmptyString(options.issuedAt, 'issuedAt', 20, 40) : new Date().toISOString();
+
+      const payload = capabilityReceiptPayload({
+        protocol: ROLEPLAY_N1_PROTOCOL,
+        receiptId,
+        scenarioId: scored.manifest.scenarioId,
+        manifestDigest: scored.manifest.manifestDigest,
+        queueTarget: 'N1',
+        candidateId: scored.transcript.candidateId,
+        sessionId: scored.transcript.sessionId,
+        transcriptDigest: scored.transcriptDigest,
+        evaluatorId: DETERMINISTIC_EVALUATOR_ID,
+        evaluatorVersion: DETERMINISTIC_EVALUATOR_VERSION,
+        evaluatorDigest: DETERMINISTIC_EVALUATOR_DIGEST,
+        scoreBps: scored.scoreBps,
+        minPassScoreBps: scored.minPassScoreBps,
+        safetyVetoTriggered: scored.safetyVetoTriggered,
+        verdict: scored.verdict,
+        queueEligible: scored.queueEligible,
+        criteriaResults: scored.criteriaResults,
+        issuedAt,
+        issuerPublicKey,
+      });
+
+      const receiptDigest = computeCapabilityReceiptDigest(payload);
+      const statement = capabilityReceiptSigningStatement(receiptDigest);
+      const signature = options.signStatement(statement);
+      const receipt = { ...payload, receiptDigest, signature };
+      const verified = validateCapabilityEvaluationReceipt(receipt, scored.manifest);
+      demand(verified.valid, verified.status, verified.reason);
+      return receipt;
+    },
+  });
+  return assertCapabilityEvaluatorContract(evaluator);
+}
+
+const requireOwner = user => demand(user?.role === 'owner', 403, 'O roleplay verificável pré-fila N1 exige credencial de governança.');
+
+export function roleplayTables() {
+  db().exec(`
+    CREATE TABLE IF NOT EXISTS roleplay_n1_manifests(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_update BEFORE UPDATE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_delete BEFORE DELETE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
+    CREATE TABLE IF NOT EXISTS roleplay_n1_receipts(id TEXT PRIMARY KEY, manifest_id TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_manifest ON roleplay_n1_receipts(manifest_id);
+    CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_delete BEFORE DELETE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
+  `);
+}
+
+function loadManifestByDigest(manifestDigest) {
+  roleplayTables();
+  const row = db().prepare('SELECT value FROM roleplay_n1_manifests WHERE id=?').get(manifestDigest);
+  demand(row, 404, 'ScenarioManifest assinado não encontrado.');
+  const parsed = JSON.parse(row.value);
+  const check = validateScenarioManifest(parsed);
+  demand(check.valid, 409, `ScenarioManifest armazenado corrompido: ${check.reason}`);
+  return check.manifest;
+}
+
+export function roleplayOverview(user) {
+  requireOwner(user);
+  roleplayTables();
+  const manifests = db()
+    .prepare('SELECT value FROM roleplay_n1_manifests ORDER BY rowid DESC LIMIT 30')
+    .all()
+    .map(row => JSON.parse(row.value));
+  const receipts = db()
+    .prepare('SELECT value FROM roleplay_n1_receipts ORDER BY rowid DESC LIMIT 50')
+    .all()
+    .map(row => JSON.parse(row.value));
+  return {
+    protocol: ROLEPLAY_N1_PROTOCOL,
+    evaluator: {
+      evaluatorId: DETERMINISTIC_EVALUATOR_ID,
+      evaluatorVersion: DETERMINISTIC_EVALUATOR_VERSION,
+      evaluatorDigest: DETERMINISTIC_EVALUATOR_DIGEST,
+    },
+    templates: DEFAULT_ROLEPLAY_N1_TEMPLATES,
+    manifests,
+    receipts,
+  };
+}
+
+export function roleplayManifestChallenge(user, input) {
+  requireOwner(user);
+  const template = typeof input?.templateId === 'string'
+    ? DEFAULT_ROLEPLAY_N1_TEMPLATES.find(item => item.scenarioId === input.templateId)
+    : null;
+  const source = template ? { ...template, ...input } : input;
+  const payload = scenarioManifestPayload({
+    protocol: ROLEPLAY_N1_PROTOCOL,
+    scenarioId: source?.scenarioId,
+    queueTarget: 'N1',
+    title: source?.title,
+    description: source?.description,
+    version: source?.version ?? 1,
+    minPassScoreBps: source?.minPassScoreBps ?? 8000,
+    turns: source?.turns,
+    criteria: source?.criteria,
+    createdAt: source?.createdAt || new Date().toISOString(),
+    signerPublicKey: user.publicKey,
+  });
+  const manifestDigest = computeScenarioManifestDigest(payload);
+  const statement = scenarioManifestSigningStatement(manifestDigest);
+  return { payload, manifestDigest, statement };
+}
+
+export function registerSignedScenarioManifest(user, input) {
+  requireOwner(user);
+  roleplayTables();
+  const manifestInput = isPlainObject(input?.manifest) ? input.manifest : input;
+  const check = validateScenarioManifest(manifestInput);
+  demand(check.valid, check.status, check.reason);
+  demand(check.manifest.signerPublicKey === user.publicKey.trim(), 403, 'A chave pública do ScenarioManifest deve corresponder à credencial autenticada.');
+  const existing = db().prepare('SELECT value FROM roleplay_n1_manifests WHERE id=?').get(check.manifestDigest);
+  if (!existing) {
+    db().prepare('INSERT INTO roleplay_n1_manifests(id,value) VALUES(?,?)').run(check.manifestDigest, JSON.stringify(check.manifest));
+    appendEvent(user.id, 'roleplay_n1_manifest_registered', 'evaluation:roleplay:' + check.manifest.scenarioId, {
+      scenarioId: check.manifest.scenarioId,
+      manifestDigest: check.manifestDigest,
+    });
+  }
+  return check.manifest;
+}
+
+export function evaluateRoleplayN1(user, input) {
+  requireOwner(user);
+  roleplayTables();
+  const manifestDigest = normalizeNonEmptyString(input?.manifestDigest, 'manifestDigest', 64, 64);
+  const manifest = loadManifestByDigest(manifestDigest);
+  const transcript = normalizeTranscript(input?.transcript ?? {
+    candidateId: input?.candidateId,
+    sessionId: input?.sessionId || `sessao-${randomUUID().slice(0, 8)}`,
+    responses: input?.responses,
+  });
+
+  const scored = scoreRoleplayTranscript(manifest, transcript);
+  const receiptId = typeof input?.receiptId === 'string' && input.receiptId.trim()
+    ? input.receiptId.trim()
+    : randomUUID();
+  const issuedAt = typeof input?.issuedAt === 'string' && input.issuedAt.trim()
+    ? input.issuedAt.trim()
+    : new Date().toISOString();
+
+  const receiptPayload = capabilityReceiptPayload({
+    protocol: ROLEPLAY_N1_PROTOCOL,
+    receiptId,
+    scenarioId: manifest.scenarioId,
+    manifestDigest: manifest.manifestDigest,
+    queueTarget: 'N1',
+    candidateId: scored.transcript.candidateId,
+    sessionId: scored.transcript.sessionId,
+    transcriptDigest: scored.transcriptDigest,
+    evaluatorId: DETERMINISTIC_EVALUATOR_ID,
+    evaluatorVersion: DETERMINISTIC_EVALUATOR_VERSION,
+    evaluatorDigest: DETERMINISTIC_EVALUATOR_DIGEST,
+    scoreBps: scored.scoreBps,
+    minPassScoreBps: scored.minPassScoreBps,
+    safetyVetoTriggered: scored.safetyVetoTriggered,
+    verdict: scored.verdict,
+    queueEligible: scored.queueEligible,
+    criteriaResults: scored.criteriaResults,
+    issuedAt,
+    issuerPublicKey: user.publicKey,
+  });
+
+  const receiptDigest = computeCapabilityReceiptDigest(receiptPayload);
+  const statement = capabilityReceiptSigningStatement(receiptDigest);
+
+  if (!input?.signature) {
+    return {
+      stage: 'challenge',
+      manifestDigest: manifest.manifestDigest,
+      receiptPayload,
+      receiptDigest,
+      statement,
+    };
+  }
+
+  const receipt = { ...receiptPayload, receiptDigest, signature: String(input.signature).trim() };
+  const verification = validateCapabilityEvaluationReceipt(receipt, manifest);
+  demand(verification.valid, verification.status, verification.reason);
+
+  const existing = db().prepare('SELECT value FROM roleplay_n1_receipts WHERE id=?').get(receipt.receiptId);
+  if (!existing) {
+    db().prepare('INSERT INTO roleplay_n1_receipts(id,manifest_id,value) VALUES(?,?,?)').run(
+      receipt.receiptId,
+      manifest.manifestDigest,
+      JSON.stringify(receipt),
+    );
+    appendEvent(user.id, 'roleplay_n1_receipt_issued', 'evaluation:roleplay:' + receipt.receiptId, {
+      scenarioId: receipt.scenarioId,
+      manifestDigest: receipt.manifestDigest,
+      receiptDigest: receipt.receiptDigest,
+      candidateId: receipt.candidateId,
+      scoreBps: receipt.scoreBps,
+      verdict: receipt.verdict,
+      queueEligible: receipt.queueEligible,
+    });
+  }
+
+  return {
+    stage: 'issued',
+    receipt,
+    verification,
+  };
+}
+
+export function verifyRoleplayReceipt(user, input) {
+  requireOwner(user);
+  roleplayTables();
+  if (typeof input?.receiptId === 'string' && input.receiptId.trim()) {
+    const row = db().prepare('SELECT manifest_id, value FROM roleplay_n1_receipts WHERE id=?').get(input.receiptId.trim());
+    demand(row, 404, 'CapabilityEvaluationReceipt não encontrado.');
+    const receipt = JSON.parse(row.value);
+    const manifestRow = db().prepare('SELECT value FROM roleplay_n1_manifests WHERE id=?').get(row.manifest_id);
+    const manifest = manifestRow ? JSON.parse(manifestRow.value) : null;
+    return validateCapabilityEvaluationReceipt(receipt, manifest);
+  }
+  return validateCapabilityEvaluationReceipt(input?.receipt, input?.manifest ?? null);
+}
+
