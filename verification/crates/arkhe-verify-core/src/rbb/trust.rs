@@ -1,5 +1,7 @@
 //! Offline verification in TRUSTED_ATTESTATION mode. Trust is supplied by the host,
 //! never bootstrapped from witness keys or configuration inside an untrusted bundle.
+#[cfg(feature = "rbb-legacy-mldsa44")]
+use super::PROFILE_ML_DSA_44;
 use super::{keccak, Envelope, Error, MLDSA_CONTEXT, PROFILE_ML_DSA_65};
 use crate::pqc::{self, PqcError};
 use arkhe_verify_primitives::{
@@ -42,13 +44,8 @@ pub struct HybridKey {
     pub mldsa: Vec<u8>,
 }
 
-/// Verifica assinatura híbrida Ed25519 + ML-DSA-65 para um [`SuiteId`] explícito
-/// sob uma [`SuitePolicy`] explícita, delegando para `arkhe-verify-primitives`.
-///
-/// **Depreciação formal de `profile_id == 1` (`SuiteId::MlDsa44`):** a verificação
-/// de ML-DSA-44 foi aposentada em `arkhe-verify-core`. Qualquer tentativa de
-/// verificar `SuiteId::MlDsa44` falha de forma fechada com `Err(Error::Profile)`,
-/// inclusive sob políticas de compatibilidade como [`SuitePolicy::rbb_compat`].
+/// Verifica assinatura híbrida Ed25519 + ML-DSA para um [`SuiteId`] explícito
+/// sob uma [`SuitePolicy`] explícita, delegando para [`crate::pqc::verify_mldsa_with_policy`].
 pub fn verify_hybrid_with_policy(
     key: &HybridKey,
     digest: &[u8; 32],
@@ -59,9 +56,6 @@ pub fn verify_hybrid_with_policy(
     policy: &SuitePolicy,
 ) -> Result<(), Error> {
     policy.require_allowed(suite).map_err(|_| Error::Profile)?;
-    if suite != SuiteId::MlDsa65 {
-        return Err(Error::Profile);
-    }
     if ed.len() != ED25519_SIGNATURE_LEN {
         return Err(Error::SignatureLength);
     }
@@ -70,7 +64,7 @@ pub fn verify_hybrid_with_policy(
         _ => Error::Signature,
     })?;
 
-    pqc::verify_mldsa65_with_policy(&key.mldsa, digest, ml, ctx, suite, policy).map_err(|err| {
+    pqc::verify_mldsa_with_policy(&key.mldsa, digest, ml, ctx, suite, policy).map_err(|err| {
         match err {
             PqcError::WrongPublicKeyLength { .. } | PqcError::WrongSignatureLength { .. } => {
                 Error::SignatureLength
@@ -106,10 +100,8 @@ pub fn verify_hybrid(
 }
 
 /// Despacha verificação híbrida pelo `profile_id` do cabeçalho RBB.
-///
-/// Apenas `profile_id == 2` (`PROFILE_ML_DSA_65`) é aceito. O perfil legado
-/// `profile_id == 1` (`PROFILE_ML_DSA_44` / ML-DSA-44) está formalmente aposentado
-/// e retorna sempre `Err(Error::Profile)` em modo fail-closed.
+/// Somente aceita `profile_id == 1` (`ML-DSA-44`) quando a feature opt-in
+/// `rbb-legacy-mldsa44` está habilitada.
 pub fn verify_hybrid_for_profile(
     profile_id: u16,
     key: &HybridKey,
@@ -120,6 +112,16 @@ pub fn verify_hybrid_for_profile(
 ) -> Result<(), Error> {
     match profile_id {
         PROFILE_ML_DSA_65 => verify_hybrid(key, digest, ed, ml, ctx),
+        #[cfg(feature = "rbb-legacy-mldsa44")]
+        PROFILE_ML_DSA_44 => verify_hybrid_with_policy(
+            key,
+            digest,
+            ed,
+            ml,
+            ctx,
+            SuiteId::MlDsa44,
+            &SuitePolicy::rbb_compat(),
+        ),
         _ => Err(Error::Profile),
     }
 }
@@ -350,10 +352,6 @@ pub fn verify_attested_checkpoint(
 /// Verifica identidade de checkpoint, assinaturas híbridas e vinculação atestada
 /// de instituição/âncora sob uma [`SuitePolicy`] explícita.
 /// Não reivindica verificação de inclusão WER ou MMR: utilize `mmr::verify` para essas propriedades.
-///
-/// **Depreciação formal de `profile_id == 1` (`SuiteId::MlDsa44`):** cabeçalhos RBB
-/// com `profile_id == 1` são rejeitados de forma fail-closed com `Err(Error::Profile)`,
-/// independentemente da [`SuitePolicy`] informada.
 pub fn verify_attested_checkpoint_with_policy(
     env: &Envelope,
     keyset: &Keyset,
@@ -369,9 +367,6 @@ pub fn verify_attested_checkpoint_with_policy(
     policy
         .require_allowed(header_suite)
         .map_err(|_| Error::Profile)?;
-    if header_suite != SuiteId::MlDsa65 {
-        return Err(Error::Profile);
-    }
     if trust.witnesses.len() != 4 || votes.len() > 4 {
         return Err(Error::Quorum);
     }
