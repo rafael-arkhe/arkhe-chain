@@ -468,3 +468,40 @@ test('formatInvoicesCsv formats header/rows and neutralizes CSV formula injectio
     `expected comma/quote cell RFC4180-quoted, got: ${lines[2]}`,
   );
 });
+
+test('billing UI surface contracts: invoice status filter, ID/period search, CSV export, and empty recovery', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(page.includes('filterInvoices('), 'faturamento page must filter invoices via filterInvoices');
+  assert.ok(page.includes('formatInvoicesCsv('), 'faturamento page must serialize CSV via formatInvoicesCsv');
+  assert.ok(page.includes('filteredInvoices.map('), 'invoices table must render derived filteredInvoices');
+  assert.equal(
+    page.includes('invoices.map('),
+    false,
+    'invoices table must not render raw invoices.map directly',
+  );
+  assert.ok(
+    page.includes('aria-label="Filtrar faturas por status"'),
+    'status filter select must expose explicit pt-BR aria-label',
+  );
+  assert.ok(
+    page.includes('aria-label="Buscar fatura por ID ou período"'),
+    'search input must expose explicit pt-BR aria-label',
+  );
+  assert.ok(
+    page.includes('Mostrando {filteredInvoices.length} de {invoices.length} faturas'),
+    'filter toolbar must show filtered/total invoice counter',
+  );
+  assert.ok(
+    page.includes('Exportar CSV') && page.includes('disabled={filteredInvoices.length === 0}'),
+    'Exportar CSV button must be disabled when filteredInvoices is empty',
+  );
+  assert.ok(
+    page.includes('Nenhuma fatura filtrada para exportar'),
+    'disabled Exportar CSV button must expose clear pt-BR reason',
+  );
+  assert.ok(
+    page.includes('Limpar filtros') && page.includes('handleClearInvoiceFilters'),
+    'contextual empty state must provide Limpar filtros recovery button',
+  );
+});

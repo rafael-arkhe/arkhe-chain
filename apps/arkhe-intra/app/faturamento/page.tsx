@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   ExternalLink,
   Plus,
   RefreshCw,
@@ -28,12 +29,15 @@ import {
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
+  filterInvoices,
+  formatInvoicesCsv,
   resolvePanelState,
   toAlertRowDrafts,
   validateAlertRowDrafts,
   type AlertRowDraft,
   type AlertThresholdRow,
   type BillingUsagePoint,
+  type InvoiceFilterStatus,
 } from '@/lib/billing-view';
 
 type UsagePoint = BillingUsagePoint;
@@ -242,6 +246,17 @@ function statusMeta(status: string): { label: string; tone: string } {
   }
 }
 
+const INVOICE_STATUS_FILTER_OPTIONS: ReadonlyArray<{
+  value: InvoiceFilterStatus;
+  label: string;
+}> = [
+  { value: 'all', label: 'Todos os status' },
+  { value: 'paid', label: 'Paga' },
+  { value: 'open', label: 'Aberta' },
+  { value: 'uncollectible', label: 'Inadimplente' },
+  { value: 'void', label: 'Anulada' },
+];
+
 function invoiceStatusMeta(status: string): { label: string; tone: string } {
   switch (status) {
     case 'paid':
@@ -414,6 +429,8 @@ export default function FaturamentoPage() {
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutNotice, setCheckoutNotice] = useState<string>('');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<InvoiceFilterStatus>('all');
+  const [invoiceSearchQuery, setInvoiceSearchQuery] = useState('');
 
   const alertClientIdSeq = useRef(0);
   const nextAlertClientId = () => {
@@ -477,6 +494,20 @@ export default function FaturamentoPage() {
     enabled: tenantQueriesEnabled,
   });
 
+  const invoices = useMemo(
+    () => invoicesQuery.data?.invoices ?? [],
+    [invoicesQuery.data?.invoices],
+  );
+
+  const filteredInvoices = useMemo(
+    () =>
+      filterInvoices(invoices, {
+        status: invoiceStatusFilter,
+        query: invoiceSearchQuery,
+      }),
+    [invoices, invoiceStatusFilter, invoiceSearchQuery],
+  );
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const statusParam = new URLSearchParams(window.location.search).get('billing');
@@ -530,6 +561,25 @@ export default function FaturamentoPage() {
   function handleFocusCatalog() {
     catalogRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     catalogRef.current?.focus();
+  }
+
+  function handleClearInvoiceFilters() {
+    setInvoiceStatusFilter('all');
+    setInvoiceSearchQuery('');
+  }
+
+  function handleExportInvoicesCsv() {
+    if (filteredInvoices.length === 0 || typeof window === 'undefined') return;
+    const csv = formatInvoicesCsv(filteredInvoices);
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `faturas-${selectedCycle}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   }
 
   async function handleStartCheckout(planTier: string) {
@@ -696,7 +746,6 @@ export default function FaturamentoPage() {
   const hasBillingAccount = Boolean(billingState?.customerId);
   const prioritizeCatalog = !billingState?.customerId || !billingState?.anchoringAllowed;
   const usage = usageQuery.data;
-  const invoices = invoicesQuery.data?.invoices ?? [];
   const planBadge = statusMeta(usage?.status ?? billingState?.status ?? 'inactive');
 
   const rawPct = usage ? Math.max(0, usage.usagePercent) : 0;
@@ -1102,62 +1151,164 @@ export default function FaturamentoPage() {
               isEmpty={invoicesState === 'empty'}
               emptyMessage="Nenhuma fatura sincronizada para este tenant até o momento."
             >
-              <div className="billing-table-wrap">
-                <table className="billing-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Fatura</th>
-                      <th scope="col">Período</th>
-                      <th scope="col">Status</th>
-                      <th scope="col">Total</th>
-                      <th scope="col">Comprovante</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {invoices.map(inv => {
-                      const badge = invoiceStatusMeta(inv.status);
-                      return (
-                        <tr key={inv.id}>
-                          <td className="billing-mono">{inv.id}</td>
-                          <td>{formatPeriodLabel(inv.period)}</td>
-                          <td>
-                            <span className={`billing-pill ${badge.tone}`}>{badge.label}</span>
-                          </td>
-                          <td className="billing-mono">
-                            {formatMoney(inv.totalMinor, inv.currency)}
-                          </td>
-                          <td>
-                            <span className="billing-invoice-actions">
-                              {inv.invoicePdfUrl ? (
-                                <a
-                                  href={inv.invoicePdfUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  Baixar PDF
-                                </a>
-                              ) : (
-                                <span className="billing-cycle-range">PDF indisponível</span>
-                              )}
-                              {inv.hostedInvoiceUrl ? (
-                                <a
-                                  href={inv.hostedInvoiceUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={`Abrir fatura hospedada ${inv.id}`}
-                                  title="Abrir fatura hospedada no Stripe"
-                                >
-                                  <ExternalLink size={14} aria-hidden="true" />
-                                </a>
-                              ) : null}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div
+                className="billing-chart-toolbar"
+                role="region"
+                aria-label="Filtros e exportação de faturas"
+              >
+                <div className="billing-header-actions">
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <label
+                      htmlFor="billing-invoice-status-filter"
+                      className="billing-cycle-range"
+                    >
+                      Status
+                    </label>
+                    <select
+                      id="billing-invoice-status-filter"
+                      aria-label="Filtrar faturas por status"
+                      className="billing-cycle-select"
+                      style={{ minWidth: 150, minHeight: 34 }}
+                      value={invoiceStatusFilter}
+                      onChange={e =>
+                        setInvoiceStatusFilter(e.target.value as InvoiceFilterStatus)
+                      }
+                    >
+                      {INVOICE_STATUS_FILTER_OPTIONS.map(opt => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <label
+                      htmlFor="billing-invoice-search"
+                      className="billing-cycle-range"
+                    >
+                      Buscar
+                    </label>
+                    <input
+                      id="billing-invoice-search"
+                      type="search"
+                      aria-label="Buscar fatura por ID ou período"
+                      placeholder="ID ou período (ex.: 2026-03)"
+                      value={invoiceSearchQuery}
+                      onChange={e => setInvoiceSearchQuery(e.target.value)}
+                      style={{
+                        minHeight: 34,
+                        minWidth: 200,
+                        padding: '0 10px',
+                        border: '1px solid var(--arkhe-input-border, #64748b)',
+                        borderRadius: 'var(--radius-lg, 8px)',
+                        background: '#ffffff',
+                        color: 'var(--arkhe-ink, #0f172a)',
+                        fontSize: 13,
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="billing-header-actions">
+                  <span
+                    className="billing-cycle-range"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    Mostrando {filteredInvoices.length} de {invoices.length} faturas
+                  </span>
+                  <button
+                    type="button"
+                    className="billing-alert-add-btn"
+                    onClick={handleExportInvoicesCsv}
+                    disabled={filteredInvoices.length === 0}
+                    title={
+                      filteredInvoices.length === 0
+                        ? 'Nenhuma fatura filtrada para exportar'
+                        : 'Exportar faturas filtradas em CSV'
+                    }
+                    aria-label={
+                      filteredInvoices.length === 0
+                        ? 'Exportar CSV indisponível: nenhuma fatura filtrada'
+                        : 'Exportar faturas filtradas em CSV'
+                    }
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>Exportar CSV</span>
+                  </button>
+                </div>
               </div>
+
+              {filteredInvoices.length === 0 ? (
+                <div className="billing-chart-empty" role="status">
+                  <p style={{ margin: '0 0 12px' }}>
+                    Nenhuma fatura encontrada para os filtros selecionados.
+                  </p>
+                  <button
+                    type="button"
+                    className="billing-retry-btn"
+                    onClick={handleClearInvoiceFilters}
+                  >
+                    Limpar filtros
+                  </button>
+                </div>
+              ) : (
+                <div className="billing-table-wrap">
+                  <table className="billing-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Fatura</th>
+                        <th scope="col">Período</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Total</th>
+                        <th scope="col">Comprovante</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredInvoices.map(inv => {
+                        const badge = invoiceStatusMeta(inv.status);
+                        return (
+                          <tr key={inv.id}>
+                            <td className="billing-mono">{inv.id}</td>
+                            <td>{formatPeriodLabel(inv.period)}</td>
+                            <td>
+                              <span className={`billing-pill ${badge.tone}`}>{badge.label}</span>
+                            </td>
+                            <td className="billing-mono">
+                              {formatMoney(inv.totalMinor, inv.currency)}
+                            </td>
+                            <td>
+                              <span className="billing-invoice-actions">
+                                {inv.invoicePdfUrl ? (
+                                  <a
+                                    href={inv.invoicePdfUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    Baixar PDF
+                                  </a>
+                                ) : (
+                                  <span className="billing-cycle-range">PDF indisponível</span>
+                                )}
+                                {inv.hostedInvoiceUrl ? (
+                                  <a
+                                    href={inv.hostedInvoiceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Abrir fatura hospedada ${inv.id}`}
+                                    title="Abrir fatura hospedada no Stripe"
+                                  >
+                                    <ExternalLink size={14} aria-hidden="true" />
+                                  </a>
+                                ) : null}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </QueryPanelState>
             )}
           </section>
