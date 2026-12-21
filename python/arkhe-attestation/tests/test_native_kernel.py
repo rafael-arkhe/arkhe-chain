@@ -326,7 +326,8 @@ def _build_sample_ovb(trust_root_prefix: str = "rekor:dryrun:") -> dict:
     }
 
 
-def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr():
+def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr(monkeypatch):
+    from arkhe_attestation import bundle as bundle_mod
     from arkhe_attestation import sign_ovb_bundle, verify_ovb_bundle
     from arkhe_native import blake3_hex
 
@@ -383,15 +384,29 @@ def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr():
     ed_pk, ed_sk = generate_ed25519_keypair()
     other_ed_pk, _ = generate_ed25519_keypair()
     prod_ed = _build_sample_ovb("rekor:prod:")
-    prod_ed["signatures"] = [
-        sign_ovb_bundle(prod_ed, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
-    ]
+    ed_sig = sign_ovb_bundle(prod_ed, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    prod_ed["signatures"] = [ed_sig]
     assert verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[ed_pk])["ok"] is True
     assert (
         verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[other_ed_pk])["ok"]
         is False
     )
     assert verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[])["ok"] is False
+
+    # Tampered Ed25519 signature bytes rejected fail-closed
+    raw_sig = bytearray.fromhex(ed_sig["signature"])
+    raw_sig[0] ^= 0xFF
+    tampered_ed = {**prod_ed, "signatures": [{**ed_sig, "signature": raw_sig.hex()}]}
+    tampered_report = verify_ovb_bundle(tampered_ed, creator_key_id="creator", trusted_keys=[ed_pk])
+    assert tampered_report["ok"] is False
+    assert tampered_report["signature_ok"] is False
+
+    # Empty signatures rejected fail-closed
+    empty_report = verify_ovb_bundle(
+        {**prod_ed, "signatures": []}, creator_key_id="creator", trusted_keys=[ed_pk]
+    )
+    assert empty_report["ok"] is False
+    assert empty_report["signature_ok"] is False
 
     # Production bundle signed with ML-DSA-65 verifies with trusted_keys
     pq_pk, pq_sk = generate_mldsa65_keypair()
@@ -403,3 +418,8 @@ def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr():
     assert pq_report["ok"] is True
     assert pq_report["signature_ok"] is True
     assert pq_report["profile"] == "production"
+
+    # Fail-closed when arkhe_native signature verifier is unavailable
+    monkeypatch.setattr(bundle_mod, "verify_ed25519", None)
+    with pytest.raises(RuntimeError, match="arkhe_native"):
+        verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[ed_pk])

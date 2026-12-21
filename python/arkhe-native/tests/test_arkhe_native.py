@@ -16,6 +16,7 @@ from arkhe_attestation import (
     compute_ovb_mmr_root,
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
+    sign_ovb_bundle,
     verify_ovb_bundle,
 )
 from arkhe_attestation.solidity import keccak256
@@ -133,16 +134,16 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
         content=content,
     )
     mmr_root = compute_ovb_mmr_root([node["node_id"]])
+    agent_identity = canonical_agent_identity([node])
+    trust_root_id = "rekor:dryrun:" + arkhe_native.blake3_hex(mmr_root.encode())
     ovb = {
         "bundle_version": 1,
         "wormgraph_nodes": [node],
-        "agent_identity": canonical_agent_identity([node]),
+        "agent_identity": agent_identity,
         "mmr_root": mmr_root,
-        "trust_root_id": "rekor:dryrun:" + arkhe_native.blake3_hex(mmr_root.encode()),
-        "signatures": [receipt["signature_hex"]],
+        "trust_root_id": trust_root_id,
+        "signatures": ["sig-1"],
     }
-    from arkhe_attestation import sign_ovb_bundle
-
     assert verify_ovb_bundle(ovb, creator_key_id="creator")["ok"] is False
     assert (
         verify_ovb_bundle(ovb, creator_key_id="creator", allow_unsigned_dryrun=True)["ok"] is True
@@ -152,9 +153,10 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
     signed_ovb["signatures"] = [
         sign_ovb_bundle(signed_ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
     ]
-    assert (
-        verify_ovb_bundle(signed_ovb, creator_key_id="creator", trusted_keys=[ed_pk])["ok"] is True
-    )
+    report = verify_ovb_bundle(signed_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
+    assert report["ok"] is True
+    assert report["signature_ok"] is True
+    assert report["mmr_root_ok"] is True
 
 
 def test_metacognition_gate_mg1_to_mg7():

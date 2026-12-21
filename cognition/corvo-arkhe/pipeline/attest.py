@@ -12,7 +12,7 @@ verificador dele (`wasm-host/verify.mjs`) valide este bundle sem alteracao:
     node_id         = blake3(state_id|intent_id|verdict|transition_id|
                              reject_reason|parent_ids|timestamp)
     agent_identity  = blake3(json(nodes, sort_keys, separators, ensure_ascii=False))
-    mmr_root        = blake3(concat(leaf_hashes))
+    mmr_root        = AKG-MMR-v2(leaf_hashes)
     trust_root_id   = "rekor:dryrun:" + blake3(mmr_root)
 
 O ponto que faz isto valer a pena: **a identidade do agente e o hash da
@@ -36,11 +36,12 @@ import sys
 from arkhe_attestation.bundle import (
     BUNDLE_VERSION,
     compute_ovb_mmr_root,
+    sign_ovb_bundle,
     verify_ovb_bundle,
 )
 from arkhe_attestation.bundle import build_wormgraph_node as build_node
 from arkhe_attestation.bundle import canonical_agent_identity as canonical_identity
-from arkhe_native import blake3_hex
+from arkhe_native import blake3_hex, generate_ed25519_keypair
 
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
 
@@ -66,7 +67,7 @@ def verify(
     )
 
 
-def run(out_dir):
+def run(out_dir, *, signing_secret_key=None, signing_public_key=None):
     adir = os.path.join(out_dir, "attest")
     os.makedirs(adir, exist_ok=True)
     mem = os.path.join(out_dir, "memory")
@@ -122,6 +123,8 @@ def run(out_dir):
     agent_identity = canonical_identity(nodes)
     mmr_root = compute_ovb_mmr_root([nd["node_id"] for nd in nodes])
     trust_root_id = "rekor:dryrun:" + h(mmr_root)
+    if signing_secret_key is None or signing_public_key is None:
+        signing_public_key, signing_secret_key = generate_ed25519_keypair()
 
     with open(os.path.join(adir, "wormgraph.jsonl"), "w", encoding="utf-8") as fh:
         for nd in nodes:
@@ -134,7 +137,7 @@ def run(out_dir):
         "mmr_root": mmr_root,
         "agent_identity": agent_identity,
         "wormgraph_nodes": nodes,
-        "signatures": [h(f"selfsig|{agent_identity}")],
+        "signatures": [],
         "trust_root_id": trust_root_id,
         "verifier_wasm": [],
         "calibration_summary": {
@@ -145,10 +148,18 @@ def run(out_dir):
             "max_gap": 0.0,
         },
     }
+    ovb["signatures"] = [
+        sign_ovb_bundle(
+            ovb,
+            algorithm="ed25519",
+            secret_key=signing_secret_key,
+            public_key=signing_public_key,
+        )
+    ]
     with open(os.path.join(adir, "ovb.json"), "w", encoding="utf-8") as fh:
         json.dump(ovb, fh, ensure_ascii=False, separators=(",", ":"))
 
-    report = verify(ovb)
+    report = verify(ovb, allow_unsigned_dryrun=False, trusted_keys=[signing_public_key])
     identity = {
         "agent": "Corvo/Arkhe",
         "agent_identity": agent_identity,

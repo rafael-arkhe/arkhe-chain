@@ -32,6 +32,14 @@ DRYRUN_TRUST_ROOT_PREFIX = "rekor:dryrun:"
 OVB_SIGNATURE_DOMAIN = b"AKG:OVB:SIG:v1\0"
 
 
+class OvbSignature(TypedDict):
+    """Assinatura criptográfica verificável sobre o domínio canônico do OVB."""
+
+    algorithm: str
+    public_key: str
+    signature: str
+
+
 class OvbVerificationReport(TypedDict):
     """Contrato estruturado de retorno de `verify_ovb_bundle()`."""
 
@@ -145,7 +153,7 @@ def sign_ovb_bundle(
     algorithm: str,
     secret_key: bytes,
     public_key: bytes,
-) -> dict[str, str]:
+) -> OvbSignature:
     """Assina um OVB com `arkhe-native` (`ed25519` ou `ml-dsa-65`) e retorna entrada de assinatura."""
     alg = algorithm.strip().lower()
     msg = ovb_signing_message(ovb)
@@ -305,13 +313,16 @@ def verify_ovb_bundle(
     if not ovb.get("agent_identity"):
         errors.append("agent_identity ausente")
 
-    signatures = ovb.get("signatures")
+    raw_signatures = ovb.get("signatures")
     if (
-        not isinstance(signatures, Sequence)
-        or isinstance(signatures, (str, bytes, bytearray))
-        or len(signatures) == 0
+        not isinstance(raw_signatures, Sequence)
+        or isinstance(raw_signatures, (str, bytes, bytearray))
+        or len(raw_signatures) == 0
     ):
         errors.append("signatures ausentes")
+        signatures: Sequence[Any] = ()
+    else:
+        signatures = raw_signatures
 
     trust_root_id = ovb.get("trust_root_id")
     if not isinstance(trust_root_id, str) or not trust_root_id.strip():
@@ -327,8 +338,9 @@ def verify_ovb_bundle(
             errors.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
 
     nodes = ovb.get("wormgraph_nodes") or []
-    if not nodes:
+    if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes, bytearray)) or not nodes:
         errors.append("wormgraph vazio")
+        nodes = []
     if ovb.get("bundle_version") != BUNDLE_VERSION:
         errors.append(f"versao nao suportada: {ovb.get('bundle_version')}")
     for idx, node in enumerate(nodes):

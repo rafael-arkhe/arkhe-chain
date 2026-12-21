@@ -92,6 +92,7 @@ def main():
     check("trust_root derivado do mmr_root", rep["trust_root_derivation_ok"])
     check("trust_root != creator_key", rep["trust_root_independent"])
     check("cadeia de pais intacta", rep["parent_chain_ok"])
+    check("assinaturas conferem", rep["signature_ok"])
 
     print("\nviolacao 1: alterar o conteudo de um atomo no meio do grafo")
     t = copy.deepcopy(base)
@@ -179,7 +180,10 @@ def main():
     t["agent_identity"] = attest.canonical_identity(n)
     t["mmr_root"] = compute_ovb_mmr_root([x["node_id"] for x in n])
     t["trust_root_id"] = "rekor:dryrun:" + attest.h(t["mmr_root"])
-    t["signatures"] = [attest.h(f"selfsig|{t['agent_identity']}")]
+    forger_pk, forger_sk = generate_ed25519_keypair()
+    t["signatures"] = [
+        sign_ovb_bundle(t, algorithm="ed25519", secret_key=forger_sk, public_key=forger_pk)
+    ]
     r = attest.verify(t)
     check(
         "a forja completa PASSA na verificacao offline",
@@ -191,6 +195,13 @@ def main():
         t["agent_identity"] != base["agent_identity"],
         f"{base['agent_identity'][:16]}... -> {t['agent_identity'][:16]}...",
     )
+    if isinstance(base["signatures"][0], dict) and "public_key" in base["signatures"][0]:
+        base_pk = bytes.fromhex(base["signatures"][0]["public_key"])
+        r_pinned = attest.verify(t, allow_unsigned_dryrun=False, trusted_keys=[base_pk])
+        check(
+            "e com trusted_keys fixado a forja FALHA",
+            not r_pinned["ok"] and not r_pinned["signature_ok"],
+        )
     print("  -> Conclusao: a verificacao offline prova CONSISTENCIA INTERNA.")
     print("     Autenticidade exige que o agent_identity tenha sido publicado")
     print("     antes, por alguem que nao o criador (Rekor real). Em DryRun o")
@@ -215,7 +226,7 @@ def main():
 
     print("\nviolacao 11: fail-closed por padrao (allow_unsigned_dryrun=False)")
     r = attest.verify(base, allow_unsigned_dryrun=False)
-    check("dryrun sem assinatura criptografica FALHA no modo fail-closed", not r["ok"])
+    check("dryrun sem trusted_keys FALHA no modo fail-closed", not r["ok"])
     check("  signature_ok fica falso no modo fail-closed", not r["signature_ok"])
 
     print("\nperfil producao assinado via arkhe-native (Ed25519)")
@@ -241,10 +252,10 @@ def main():
         all(len(nd["content"]) == len("restricted:") + 64 for nd in leaked),
     )
 
-    print("\npersona e memoria carregam")
-    from corvo_memory import CorvoMemory
-
     if has_local_out and os.path.isfile(os.path.join(OUT, "persona", "mode-mirror.md")):
+        print("\npersona e memoria carregam")
+        from corvo_memory import CorvoMemory
+
         m = CorvoMemory(OUT)
         check(
             "recall devolve resultado com proveniencia",
