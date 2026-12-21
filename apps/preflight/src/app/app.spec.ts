@@ -1812,4 +1812,53 @@ describe('App (Arkhe Preflight Studio)', () => {
       }
     }
   });
+
+  it('exposes tabindex="-1" on #preflight-main and >= 3:1 control borders on subnav buttons', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const mainEl = el.querySelector('main#preflight-main') as HTMLElement | null;
+    expect(mainEl).toBeTruthy();
+    expect(mainEl!.getAttribute('tabindex')).toBe('-1');
+
+    const subnavGroups: readonly {
+      navLabel: string;
+      tabs: readonly Parameters<App['setTab']>[0][];
+    }[] = [
+      {navLabel: 'Subseções de Verificação', tabs: ['cockpit', 'matrix', 'audio']},
+      {navLabel: 'Subseções de Provas e MMR', tabs: ['mmr', 'c2pa']},
+      {navLabel: 'Subseções de Ferramentas', tabs: ['editor', 'calibration', 'selftest']},
+    ];
+
+    for (const group of subnavGroups) {
+      for (const tab of group.tabs) {
+        app.setTab(tab);
+        fixture.detectChanges();
+
+        const nav = el.querySelector(`nav[aria-label="${group.navLabel}"]`);
+        expect(nav, `Subnav "${group.navLabel}" deve existir na aba "${tab}"`).toBeTruthy();
+        const buttons = Array.from(nav!.querySelectorAll<HTMLButtonElement>('button'));
+        expect(buttons.length).toBe(group.tabs.length);
+
+        const activeButtons = buttons.filter(btn => btn.getAttribute('aria-current') === 'page');
+        expect(activeButtons.length).toBe(1);
+
+        for (const btn of buttons) {
+          expect(btn.classList.contains('border-slate-800')).toBe(false);
+          expect(btn.classList.contains('border-cyan-500/50')).toBe(false);
+          if (btn.getAttribute('aria-current') === 'page') {
+            expect(btn.classList.contains('border-cyan-400')).toBe(true);
+          } else {
+            expect(btn.classList.contains('preflight-control-border')).toBe(true);
+          }
+        }
+      }
+    }
+  });
 });

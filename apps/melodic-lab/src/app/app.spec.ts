@@ -252,4 +252,17 @@ describe('App', () => {
     fixture.componentInstance.selectTab('youtube');
     expect(ensureSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('exposes tabindex="-1" on #melodic-main for skip-to-main bypass block navigation', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const skipLink = el.querySelector<HTMLAnchorElement>('a[href="#melodic-main"]');
+    expect(skipLink).toBeTruthy();
+
+    const mainEl = el.querySelector<HTMLElement>('main#melodic-main');
+    expect(mainEl).toBeTruthy();
+    expect(mainEl!.getAttribute('tabindex')).toBe('-1');
+  });
 });

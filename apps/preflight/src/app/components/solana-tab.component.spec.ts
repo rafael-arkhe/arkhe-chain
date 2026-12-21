@@ -181,4 +181,75 @@ describe('SolanaTabComponent', () => {
     expect(el.querySelector('[data-testid="solana-rule-badge-I6"]')?.textContent?.trim()).toBe('PENDENTE');
     expect(el.querySelector('[data-testid="solana-rule-badge-I7"]')?.textContent?.trim()).toBe('PENDENTE');
   });
+
+  it('enforces >= 3:1 border contrast on Devnet wallet and retry buttons', () => {
+    const store = TestBed.inject(SolanaInspectionStore);
+    const fixture = TestBed.createComponent(SolanaTabComponent);
+    fixture.componentRef.setInput('solanaWallet', {
+      connected: false,
+      connecting: false,
+      publicKey: null,
+      balanceLamports: 0,
+      balanceSol: 0,
+      providerType: 'ephemeral',
+      walletName: 'Nenhuma Carteira',
+      cluster: 'devnet',
+      lastUpdated: null,
+      error: null,
+    });
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+
+    store.phase.set('resolved');
+    store.inspectedTx.set({
+      signature: CANONICAL_EXAMPLE_SOLANA_SIGNATURE,
+      cluster: 'devnet',
+      signatureValid: true,
+      signatureByteLength: 64,
+      signatureError: null,
+      found: false,
+      fetching: false,
+      error: 'Transação não encontrada no RPC selecionado.',
+      slot: null,
+      blockTime: null,
+      blockTimeIso: null,
+      confirmationStatus: null,
+      feeLamports: null,
+      feeSol: null,
+      err: null,
+      extractedMemos: [],
+      matchedArkheMemo: null,
+      extractedCommitment: null,
+      expectedCommitment: null,
+      commitmentMatches: false,
+      blockTimeCompliesWithGeneratedAt: false,
+      driftSeconds: null,
+      driftFormatted: '—',
+      programLogs: [],
+      rawResult: null,
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('button'));
+
+    const devnetBtn = buttons.find(btn => btn.textContent?.includes('Gerar Carteira Devnet'));
+    expect(devnetBtn).toBeTruthy();
+    expect(devnetBtn!.classList.contains('border-slate-700')).toBe(false);
+    expect(
+      devnetBtn!.classList.contains('preflight-control-border') ||
+        devnetBtn!.classList.contains('arkhe-form-control'),
+    ).toBe(true);
+
+    const rpcBanner = el.querySelector<HTMLElement>('[data-testid="solana-rpc-error-banner"]');
+    expect(rpcBanner).toBeTruthy();
+    const retryBtn = Array.from(rpcBanner!.querySelectorAll<HTMLButtonElement>('button')).find(btn =>
+      btn.textContent?.includes('Inspecionar Novamente'),
+    );
+    expect(retryBtn).toBeTruthy();
+    expect(retryBtn!.classList.contains('border-slate-700')).toBe(false);
+    expect(
+      retryBtn!.classList.contains('preflight-control-border') ||
+        retryBtn!.classList.contains('arkhe-form-control'),
+    ).toBe(true);
+  });
 });

@@ -151,7 +151,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="generateEphemeralWallet.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 cursor-pointer">
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border preflight-control-border cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="key"></mat-icon>
                   <span>Gerar Carteira Devnet</span>
                 </button>
@@ -429,7 +429,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                       type="button"
                       (click)="onInspect(tx.signature)"
                       [disabled]="inspectionStore.isInspecting()"
-                      class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50">
+                      class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border preflight-control-border text-slate-100 font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50">
                       <mat-icon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="refresh"></mat-icon>
                       <span>Inspecionar Novamente</span>
                     </button>
