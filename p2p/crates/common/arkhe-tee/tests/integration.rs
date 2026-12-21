@@ -1220,3 +1220,77 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
         "report_data sem digest do TrustedBaseManifest deve falhar fechado"
     );
 }
+
+#[cfg(feature = "model-attestation")]
+#[test]
+fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
+    use arkhe_tee::model_attestation::{
+        derive_model_attestation_report_data, verify_model_attestation_quote, ModelAttestation,
+        ModelAttestationPolicy, SignedModelAdapter,
+    };
+    use arkhe_tee::quote_meta::TdxQuoteMetadata;
+    use ed25519_dalek::SigningKey;
+
+    let expected_digest = Digest32::from([0x44u8; 32]);
+    let signer = SigningKey::from_bytes(&[0x77u8; 32]);
+    let adapter = SignedModelAdapter::sign(
+        expected_digest,
+        "lora-tdx-v1",
+        Digest32::from([0x88u8; 32]),
+        &signer,
+    )
+    .expect("assinar adaptador TDX");
+    let valid_att = ModelAttestation {
+        base_model_sha256: expected_digest,
+        active_adapters: vec![adapter],
+        memory_patch_guard_enabled: true,
+    };
+    let policy =
+        ModelAttestationPolicy::with_expected_model_digest(expected_digest).expect("política");
+
+    let bound_report_data = derive_model_attestation_report_data(&valid_att);
+    let meta = TdxQuoteMetadata {
+        quote_version: 4,
+        tee_type: TEE_TYPE_TDX,
+        report_kind: TdReportKind::Td10,
+        tee_tcb_svn: [0; 16],
+        mr_td: Digest48::from([0xaa; 48]),
+        mr_config_id: Digest48::from([0x10; 48]),
+        mr_owner: Digest48::from([0x11; 48]),
+        mr_owner_config: Digest48::from([0x12; 48]),
+        rtmrs: [Digest48::from([0x01; 48]); 4],
+        report_data: bound_report_data,
+        mr_service_td: None,
+    };
+
+    verify_model_attestation_quote(&meta, &valid_att, &policy)
+        .expect("quote TDX vinculado à ModelAttestation válida deve passar");
+
+    // 1. report_data divergente no quote TDX -> fail-closed.
+    let mut tampered_meta = meta.clone();
+    tampered_meta.report_data = ReportData64::from([0xffu8; 64]);
+    assert!(matches!(
+        verify_model_attestation_quote(&tampered_meta, &valid_att, &policy),
+        Err(TeeError::ReportDataMismatch { .. })
+    ));
+
+    // 2. base_model_sha256 divergente mesmo se report_data recomputado -> fail-closed.
+    let mut wrong_base = valid_att.clone();
+    wrong_base.base_model_sha256 = Digest32::from([0x99u8; 32]);
+    let mut wrong_base_meta = meta.clone();
+    wrong_base_meta.report_data = derive_model_attestation_report_data(&wrong_base);
+    assert!(matches!(
+        verify_model_attestation_quote(&wrong_base_meta, &wrong_base, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    // 3. memory_patch_guard_enabled == false mesmo se report_data recomputado -> fail-closed.
+    let mut disabled_guard = valid_att.clone();
+    disabled_guard.memory_patch_guard_enabled = false;
+    let mut disabled_guard_meta = meta;
+    disabled_guard_meta.report_data = derive_model_attestation_report_data(&disabled_guard);
+    assert!(matches!(
+        verify_model_attestation_quote(&disabled_guard_meta, &disabled_guard, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+}

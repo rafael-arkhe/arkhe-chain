@@ -28,11 +28,14 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", features = ["serde"], optional = true }
 tokio = { version = "1", features = ["rt", "time", "net"], optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 
 [features]
-default = ["tdx", "pccs"]
+default = ["tdx", "pccs", "model-attestation"]
 # Módulo leve de co-atestação TEE (`ARKHE-TEE-COATTEST-V2` via SHA-256), compatível com CosmWasm/WASM.
 co-attestation = []
+# Contrato de atestação de modelo em runtime (`ModelAttestation`) com verificação Ed25519 de adaptadores.
+model-attestation = ["dep:ed25519-dalek"]
 # Verificação de quotes TDX/SGX DCAP, cache de colateral e driver RTMR.
 tdx = ["dep:dcap-qvl", "dep:serde_json", "dep:chrono", "dep:tokio"]
 # The live PCCS collateral client (`dcap_qvl::collateral::CollateralClient`).
