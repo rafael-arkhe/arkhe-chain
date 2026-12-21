@@ -254,14 +254,16 @@ export function scanSourceText(text, file = '<synthetic>') {
   };
 }
 
-export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs') {
+export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '') {
   const violations = [];
   const extractHeaderValue = (name) => {
     const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`));
     return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
   };
 
-  const enforceCsp = extractHeaderValue('Content-Security-Policy');
+  const nextConfigEnforceCsp = extractHeaderValue('Content-Security-Policy');
+  const hasMiddlewareCsp = Boolean(middlewareSrc) && /headers\.set\s*\(\s*['"]Content-Security-Policy['"]/.test(middlewareSrc);
+  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareSrc : ''].filter(Boolean).join('; ');
   const reportOnlyCsp = extractHeaderValue('Content-Security-Policy-Report-Only');
   const xContentTypeOptions = extractHeaderValue('X-Content-Type-Options');
   const allCsp = `${enforceCsp}; ${reportOnlyCsp}`;
@@ -280,7 +282,7 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs') {
   const hasTrustedTypesReportOnly = !hasTrustedTypesEnforced && /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
   const hasAllowDuplicates = /trusted-types[^;]*\ballow-duplicates\b/i.test(allCsp);
   const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
-  const ttMatch = allCsp.match(/trusted-types\s+([^;]+)/i);
+  const ttMatch = allCsp.match(/trusted-types\s+([^;'"`]+)/i);
   const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
   const hasNextjsPolicy = ttPolicies.includes('nextjs');
   const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
@@ -405,10 +407,13 @@ export function run() {
     }
   }
 
-  // G2 / G4 / G10 / G13: inspect next.config.mjs distinguishing ENFORCED vs REPORT-ONLY CSP
+  // G2 / G4 / G10 / G13: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP
   const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
   const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
-  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs');
+  const middlewarePath = path.join(APP_ROOT, 'middleware.ts');
+  const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
+  const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
+  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc);
   violations.push(...hdr.violations);
 
   // G6: canary discipline + encoder contract self-test (no false live claim)
@@ -468,11 +473,22 @@ export function run() {
   // G4: AST-based root layout dynamic-rendering check (replaces regex)
   const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
   const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
-  const rootLayoutDynamic = layoutSrc ? checkRootLayoutSource(layoutSrc, 'layout.tsx').ok : false;
+  const rootLayoutCheck = layoutSrc
+    ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
+    : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
+  const rootLayoutDynamic = rootLayoutCheck.ok;
+  if (!rootLayoutDynamic) {
+    violations.push({
+      gate: 'G4',
+      code: rootLayoutCheck.code || 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      file: 'app/layout.tsx',
+      match: rootLayoutCheck.message || 'Root layout must be dynamic',
+    });
+  }
   const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(hdr.enforceCsp);
-  const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(nextConfig);
-  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(nextConfig);
-  const hasReportingEndpoints = /Reporting-Endpoints/i.test(nextConfig);
+  const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(cspSourceText);
+  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(cspSourceText);
+  const hasReportingEndpoints = /Reporting-Endpoints/i.test(cspSourceText);
   const hasReportSample = /'report-sample'/i.test(hdr.enforceCsp);
 
   const verdict = violations.some(v => v.gate === 'G1')

@@ -956,3 +956,134 @@ def test_lesioned_self_model_and_forged_confidence_trigger_fail_closed_interrupt
     assert live_self_model.modeling_scope == "ProcessDynamics"
     assert live_self_model.metacognitive_self_report()["schema_active"] is True
     assert live_self_model.metacognitive_self_report()["process_model_active"] is True
+
+
+def test_self_model_consumes_task_representation_contract() -> None:
+    """Valida o mesmo LifelongProjector + SelfModel em domínio não-infra com verificação de schema_digest."""
+    from arkhe_runtime.lifelong import (
+        CanonicalTaskEmbedding,
+        InfraTelemetryTaskEncoder,
+        LifelongProjector,
+        TaskStateEncoder,
+        compute_task_schema_digest,
+    )
+
+    class _SymbolicTheoremEncoder:
+        _DOMAIN_ID = "symbolic.theorem_search"
+        _FEATURES = ("clause_density", "backtrack_rate", "heuristic_gap", "lemma_reuse")
+        _DIGEST = compute_task_schema_digest(_DOMAIN_ID, _FEATURES, input_dim=4, version="v1")
+
+        @property
+        def domain_id(self) -> str:
+            return self._DOMAIN_ID
+
+        @property
+        def input_dim(self) -> int:
+            return 4
+
+        @property
+        def schema_digest(self) -> str:
+            return self._DIGEST
+
+        def encode(self, observation) -> CanonicalTaskEmbedding:
+            if isinstance(observation, CanonicalTaskEmbedding):
+                return observation
+            return CanonicalTaskEmbedding(
+                domain_id=self._DOMAIN_ID,
+                vector=(
+                    float(observation["clause_density"]),
+                    float(observation["backtrack_rate"]),
+                    float(observation["heuristic_gap"]),
+                    float(observation["lemma_reuse"]),
+                ),
+                schema_digest=self._DIGEST,
+            )
+
+    symbolic_encoder = _SymbolicTheoremEncoder()
+    assert isinstance(symbolic_encoder, TaskStateEncoder)
+    infra_encoder = InfraTelemetryTaskEncoder()
+    assert symbolic_encoder.schema_digest != infra_encoder.schema_digest
+
+    projector = LifelongProjector(state_dim=2, hidden_dim=8, enforce_gate=False, seed=42)
+    self_model = SelfModel(identity="arkhe-cross-task")
+
+    # 1. Domínio padrão de infraestrutura
+    infra_latent, infra_emb = projector.project_embedding(
+        {
+            "cpu_usage": 35.0,
+            "network_latency": 25.0,
+            "active_connections": 150.0,
+            "memory_usage": 45.0,
+        }
+    )
+    assert infra_latent.shape == (2,)
+    assert infra_emb.domain_id == infra_encoder.domain_id
+    assert infra_emb.schema_digest == infra_encoder.schema_digest
+
+    infra_bcast = self_model.broadcast(
+        [{"kind": "goal", "value": "VIABILITY", "salience": 0.8, "noise_level": 0.08}],
+        task_embedding=infra_emb,
+    )
+    assert infra_bcast["task_representation"]["domain_id"] == infra_encoder.domain_id
+    assert infra_bcast["task_representation"]["schema_digest"] == infra_encoder.schema_digest
+    snap_after_infra = self_model.capture_state()
+
+    # 2. Segundo domínio não-infraestrutura usando o mesmo projetor + SelfModel
+    sym_latent, sym_emb = projector.project_embedding(
+        {
+            "clause_density": 0.62,
+            "backtrack_rate": 0.18,
+            "heuristic_gap": 0.31,
+            "lemma_reuse": 0.84,
+        },
+        encoder=symbolic_encoder,
+    )
+    assert sym_latent.shape == (2,)
+    assert np.isclose(float(np.linalg.norm(sym_latent)), 1.0, atol=1e-5)
+    assert sym_emb.domain_id == symbolic_encoder.domain_id
+    assert sym_emb.schema_digest == symbolic_encoder.schema_digest
+
+    sym_bcast = self_model.broadcast(
+        [
+            {"kind": "goal", "value": "PROVE_INVARIANT", "salience": 0.9, "noise_level": 0.07},
+            {"kind": "branch", "value": "LEMMA_SPLIT", "salience": 0.4, "noise_level": 0.09},
+        ],
+        task_embedding=sym_emb,
+    )
+    assert sym_bcast["task_representation"]["domain_id"] == symbolic_encoder.domain_id
+    assert sym_bcast["task_representation"]["schema_digest"] == symbolic_encoder.schema_digest
+    assert sym_bcast["task_representation"]["observed_domains"] == {
+        infra_encoder.domain_id: infra_encoder.schema_digest,
+        symbolic_encoder.domain_id: symbolic_encoder.schema_digest,
+    }
+    assert sym_bcast["acal_telemetry"]["schema_version"] == ACAL_IPC_SCHEMA_VERSION
+    assert sym_bcast["acal_telemetry"]["tau_status"] == "DERIVADO"
+    assert sym_bcast["modeling_scope"] == "ProcessDynamics"
+
+    # Rollback restaura exatamente o schema_digest e domínios observados
+    self_model.restore_state(snap_after_infra)
+    assert self_model.last_task_domain_id == infra_encoder.domain_id
+    assert self_model.last_task_schema_digest == infra_encoder.schema_digest
+    assert self_model.observed_task_schemas == {
+        infra_encoder.domain_id: infra_encoder.schema_digest
+    }
+
+    # Controle negativo fail-closed: contrato sem schema_digest ou vetor não finito é rejeitado
+    class _ForgedEmbedding:
+        domain_id = "forged.domain"
+        vector = (0.1, 0.2, 0.3, 0.4)
+        schema_digest = "   "
+
+    with pytest.raises(ValueError, match="schema_digest"):
+        self_model.broadcast(
+            [{"kind": "goal", "value": "INVALID", "salience": 0.5, "noise_level": 0.05}],
+            task_embedding=_ForgedEmbedding(),
+        )
+
+    class _NanEmbedding:
+        domain_id = "forged.domain"
+        vector = (0.1, float("nan"), 0.3, 0.4)
+        schema_digest = "sha256:0123456789abcdef"
+
+    with pytest.raises(ValueError, match="finitos"):
+        self_model.observe_task_embedding(_NanEmbedding())

@@ -44,7 +44,11 @@ from arkhe_runtime.embodiment import (
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
-from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.lifelong import (
+    CanonicalTaskEmbedding,
+    LifelongProjector,
+    TaskStateEncoder,
+)
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
 )
@@ -60,7 +64,7 @@ from arkhe_runtime.metacognition.interrupt import (
 )
 from arkhe_runtime.metacognition.rollback import RollbackManager
 from arkhe_runtime.metalearning import MetaController
-from arkhe_runtime.perception import cognitive_anchor, raw_vector
+from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
 from arkhe_runtime.self_model import (
@@ -420,10 +424,15 @@ class AgenticCognitiveCycle:
         authority_key_registry: Any | None = None,
         active_epoch_id: int = 0,
         require_authority_token: bool = True,
+        task_encoder: TaskStateEncoder | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
-        self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
+        self.projector = LifelongProjector(
+            lr=0.08,
+            seed=encoder_seed,
+            task_encoder=task_encoder,
+        )
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
         self.driver = IntrinsicDriver()
@@ -625,6 +634,12 @@ class AgenticCognitiveCycle:
             "last_anchor": self.projector._last_anchor,
             "consolidated_anchor": self.projector._consolidated_anchor,
             "last_status": self.projector.last_status,
+            "last_embedding": (
+                None
+                if self.projector.last_embedding is None
+                else self.projector.last_embedding.to_dict()
+            ),
+            "seen_schema_digests": dict(self.projector.seen_schema_digests),
             "gate": self.projector.gate.capture_state(),
         }
 
@@ -664,6 +679,20 @@ class AgenticCognitiveCycle:
         self.projector._last_anchor = state["last_anchor"]
         self.projector._consolidated_anchor = state["consolidated_anchor"]
         self.projector.last_status = state["last_status"]
+        raw_last_embedding = state.get("last_embedding")
+        self.projector.last_embedding = (
+            CanonicalTaskEmbedding(
+                domain_id=str(raw_last_embedding["domain_id"]),
+                vector=tuple(float(v) for v in raw_last_embedding["vector"]),
+                schema_digest=str(raw_last_embedding["schema_digest"]),
+            )
+            if isinstance(raw_last_embedding, dict)
+            else None
+        )
+        raw_seen = state.get("seen_schema_digests")
+        self.projector.seen_schema_digests = (
+            {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
+        )
         self.projector.gate.restore_state(state["gate"])
 
     def _capture_meta(self) -> dict[str, Any]:
@@ -939,6 +968,8 @@ class AgenticCognitiveCycle:
         peers: list[dict] | None = None,
         peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
         mutate: bool = False,
+        task_encoder: TaskStateEncoder | None = None,
+        task_embedding: CanonicalTaskEmbedding | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -952,11 +983,14 @@ class AgenticCognitiveCycle:
                 raise RuntimeError(containment.reason)
 
         anchor = cognitive_anchor(telemetry)
-        if raw is None:
-            raw = raw_vector(telemetry)
-        raw = np.asarray(raw, dtype=float)
+        if task_embedding is None:
+            source_obs = raw if raw is not None else telemetry
+            task_embedding = self.projector.encode_state(source_obs, encoder=task_encoder)
+        else:
+            task_embedding = self.projector.encode_state(task_embedding, encoder=task_encoder)
+        raw = task_embedding.as_array()
         if latent is None:
-            latent = self.projector.project(raw)
+            latent, task_embedding = self.projector.project_embedding(task_embedding)
         latent = np.asarray(latent, dtype=float)
         if bonuses is None:
             bonuses = {action: self.curiosity.bonus(latent, action) for action in MOTOR_ACTIONS}
@@ -1085,6 +1119,7 @@ class AgenticCognitiveCycle:
             anchored_episodes=anchored_episodes,
             strict_onchain_finality=self.strict_onchain_finality,
             social_context=social_context,
+            task_embedding=task_embedding,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -1109,6 +1144,9 @@ class AgenticCognitiveCycle:
         return {
             "anchor": anchor,
             "raw": raw,
+            "task_embedding": task_embedding,
+            "domain_id": task_embedding.domain_id,
+            "schema_digest": task_embedding.schema_digest,
             "latent": latent,
             "latent_intensity": float(np.mean(np.abs(latent))),
             "curiosity_bonus": bonuses,
@@ -1232,6 +1270,8 @@ class AgenticCognitiveCycle:
         revoked_token_ids: Any | None = None,
         required_capability: str = "actuate:runtime",
         ditl_approval_hash: Any | None = None,
+        task_encoder: TaskStateEncoder | None = None,
+        task_embedding: CanonicalTaskEmbedding | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -1276,9 +1316,11 @@ class AgenticCognitiveCycle:
                 peers=peers,
                 peer_outcomes=peer_outcomes,
                 mutate=True,
+                task_encoder=task_encoder,
+                task_embedding=task_embedding,
             )
             anchor = decision["anchor"]
-            raw = decision["raw"]
+            resolved_embedding: CanonicalTaskEmbedding = decision["task_embedding"]
             latent = decision["latent"]
             prediction_error = decision["prediction_error"]
             energy = decision["sensory_energy"]
@@ -1702,8 +1744,8 @@ class AgenticCognitiveCycle:
             else:
                 predicted_next = dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
-                float(predicted_next["cpu_usage"]),
-                float(predicted_next["network_latency"]),
+                float(predicted_next.get("cpu_usage", 0.0)),
+                float(predicted_next.get("network_latency", 0.0)),
             )["Saturação"]
             cycle_reward = (
                 float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
@@ -1721,11 +1763,16 @@ class AgenticCognitiveCycle:
                     outcome="APPROVED",
                     reward=cycle_reward,
                 )
+            next_observation = (
+                {**telemetry, **predicted_next} if task_encoder is not None else predicted_next
+            )
+            next_embedding = self.projector.encode_state(next_observation, encoder=task_encoder)
             lifelong = self.projector.propose_and_apply(
-                raw,
+                resolved_embedding,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
                 reward=cycle_reward,
-                next_raw=raw_vector(predicted_next),
+                next_raw=next_embedding,
+                encoder=task_encoder,
             )
             consolidated = self.projector.note_anchor(anchor)
             self.projector.lr = self.meta.lr
@@ -1771,7 +1818,8 @@ class AgenticCognitiveCycle:
                         "salience": 0.3 if social_act else 0.0,
                         "noise_level": base_noise * 0.95,
                     },
-                ]
+                ],
+                task_embedding=resolved_embedding,
             )
             meu, purge, probs = self.causal.evaluate_decisions(
                 float(telemetry.get("cpu_usage", 0.0)),
@@ -1787,6 +1835,9 @@ class AgenticCognitiveCycle:
                 "checkpoint_handle": pre_step_handle.handle_token,
                 "cognitive_anchor": anchor,
                 "latent_state_vector": latent.tolist(),
+                "task_representation": resolved_embedding.to_dict(),
+                "domain_id": resolved_embedding.domain_id,
+                "schema_digest": resolved_embedding.schema_digest,
                 "goal": drive,
                 "plan": {
                     "subgoals": [
@@ -1807,6 +1858,8 @@ class AgenticCognitiveCycle:
                     "anchored_episodes_considered": hierarchy.get(
                         "anchored_episodes_considered", 0
                     ),
+                    "task_domain_id": hierarchy.get("task_domain_id"),
+                    "schema_digest": hierarchy.get("schema_digest"),
                 },
                 "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
                 "action_gate": action_gate_payload,

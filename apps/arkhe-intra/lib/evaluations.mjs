@@ -6,8 +6,8 @@ import { db, transaction, appendEvent } from './store.mjs';
 import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { sourceSnapshot, sandboxReady, getRun, validateProposal, catalog } from './development.mjs';
-import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest } from './evaluation-artifacts.mjs';
-import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, replicationBundleSchemaVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, REGIME_STATUS_LABELS_PTBR, EVALUATION_FAILURE_LABELS_PTBR, EVALUATION_PROGRESS_LABELS_PTBR, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, CanonicalHarnessSpec, loadEvaluationSuite, hash, canonical, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState, normalizeComputeAccounting, ReplicationBundleV1, validateReplicationBundleV1 } from './evaluation-core.mjs';
+import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest, exportArtifact } from './evaluation-artifacts.mjs';
+import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, replicationBundleSchemaVersion, humanParityFloorContractVersion, HUMAN_PARITY_COLLAPSE_REASON, humanParityFloorPolicy, HumanParityFloorReport, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, REGIME_STATUS_LABELS_PTBR, EVALUATION_FAILURE_LABELS_PTBR, EVALUATION_PROGRESS_LABELS_PTBR, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, CanonicalHarnessSpec, loadEvaluationSuite, hash, canonical, metrics, computeHumanParityFloor, compare, evaluatorIdentity, mapIntraStateToTaskState, normalizeComputeAccounting, ReplicationBundleV1, validateReplicationBundleV1 } from './evaluation-core.mjs';
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
@@ -64,7 +64,7 @@ export function evaluationOverview(user) {
     const failure=localizeFailure(cycle.failure,cycle.state),progress=localizeProgress(cycle.progress);
     return {...cycle,...(failure!==undefined?{failure}:{}),...(progress!==undefined?{progress}:{}),canonicalState:mapIntraStateToTaskState(cycle.state),globalAgiValidated:false};
   });
-  return {studies,cycles,busy:labBusy(),policy,protocol,canonicalHarnessSpec:CanonicalHarnessSpec,harnessDigest:CanonicalHarnessSpec.harnessDigest,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,replicationBundleSchemaVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,regimeStatusLabels:REGIME_STATUS_LABELS_PTBR,forecastAdmissibility:FORECAST_ADMISSIBILITY,evaluationFailureLabels:EVALUATION_FAILURE_LABELS_PTBR,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  return {studies,cycles,busy:labBusy(),policy,protocol,canonicalHarnessSpec:CanonicalHarnessSpec,harnessDigest:CanonicalHarnessSpec.harnessDigest,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,replicationBundleSchemaVersion,humanParityFloorContractVersion,humanParityFloorPolicy,humanParityFloorReportContract:HumanParityFloorReport,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,regimeStatusLabels:REGIME_STATUS_LABELS_PTBR,forecastAdmissibility:FORECAST_ADMISSIBILITY,evaluationFailureLabels:EVALUATION_FAILURE_LABELS_PTBR,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
 }
 export function readEvaluation(user,id) {
   owner(user);
@@ -77,7 +77,7 @@ export function readEvaluation(user,id) {
     study.computeAccounting??study.baselineReport?.computeAccounting,
     ...cycles.map(c=>c.computeAccounting??c.report?.computeAccounting),
   ]);
-  return validateReplicationBundleV1(ReplicationBundleV1({
+  const bundle=validateReplicationBundleV1(ReplicationBundleV1({
     protocol:study.protocol||protocol,
     studyId:study.id,
     modelSha256:study.modelSha256??study.head??study.baseline,
@@ -88,6 +88,10 @@ export function readEvaluation(user,id) {
     cycles,
     history:historyRows,
   }));
+  const hasArtifact=typeof study.head==='string'&&Boolean(db().prepare('SELECT 1 FROM evaluation_artifacts WHERE id=?').get(study.head));
+  if(!hasArtifact) return bundle;
+  const exportedArtifact=exportArtifact(study.head);
+  return {...bundle,artifact:exportedArtifact,preregisteredManifest:exportedArtifact.preregisteredManifest,preregDigest:exportedArtifact.preregDigest,cryptographicSeal:exportedArtifact.cryptographicSeal};
 }
 async function measured(artifact,image,tasks,onProgress) {
   let previous,result; const receipts=[]; let tokens=0,gpuSeconds=0,wallTimeMs=0;
@@ -108,18 +112,20 @@ export async function createStudy(user,input) {
   owner(user);demand(typeof input.name==='string'&&input.name.trim().length>=3&&input.name.length<=100,400,'Nome do estudo: 3 a 100 caracteres.');
   const release=claimLab();let started=false;
   try {
-    const image=await sandboxReady(),snapshot=mkdtempSync(join(tmpdir(),'arkhe-baseline-')),manifest=sourceSnapshot(snapshot),artifact=freezeArtifact(snapshot,manifest);
+    const image=await sandboxReady(),snapshot=mkdtempSync(join(tmpdir(),'arkhe-baseline-')),manifest=sourceSnapshot(snapshot),preregManifest=input.preregManifest??input.preregisteredManifest,artifact=freezeArtifact(snapshot,manifest,preregManifest);
     demand(manifest['cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs'],409,'O workspace precisa conter o adaptador arkhe-eval-worker.');
-    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,evaluator:evaluator(),progress:EVALUATION_PROGRESS_LABELS_PTBR.baseline,authority:false};
+    const exported=exportArtifact(artifact);
+    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,evaluator:evaluator(),progress:EVALUATION_PROGRESS_LABELS_PTBR.baseline,authority:false,preregManifest:exported.preregisteredManifest,preregDigest:exported.preregDigest};
     saveSecret(study.id,{retentionSeed:secret(),initialSeed:secret()});saveStudy(study);record(study.id,{action:'baseline-frozen',artifact,image,evaluator:study.evaluator,harnessDigest:CanonicalHarnessSpec.harnessDigest});
     appendEvent(user.id,'evaluation_baseline_frozen','evaluation:'+study.id,{artifact,harnessDigest:CanonicalHarnessSpec.harnessDigest});started=true;
     void (async()=>{
       try {
         const seeds=get('evaluation_secrets',study.id),suite=loadEvaluationSuite({retentionSeed:seeds.retentionSeed,cycleSeed:seeds.initialSeed,roundId:study.id}),tasks=suite.tasks;
         const result=await measured(artifact,image,tasks,count=>{study.progress=EVALUATION_PROGRESS_LABELS_PTBR.baseline+' '+count+'/'+policy.repetitions;saveStudy(study);});
+        const baselineMetrics=metrics(tasks,result.outcomes);
         const taskCommitment=hash(tasks),seedCommitmentSha256=hash({domain:'arkhe-intra/study-seeds/v1',retentionSeedHash:hash(seeds.retentionSeed),initialSeedHash:hash(seeds.initialSeed),taskCommitment});
         study.modelSha256=artifact;study.harnessSha256=study.evaluator;study.seedCommitmentSha256=seedCommitmentSha256;study.computeAccounting=result.computeAccounting;
-        study.baselineReport={taskCommitment,modelSha256:artifact,harnessSha256:study.evaluator,seedCommitmentSha256,computeAccounting:result.computeAccounting,harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,metrics:metrics(tasks,result.outcomes),receipts:result.receipts,evaluator:study.evaluator,image,policy};
+        study.baselineReport={taskCommitment,modelSha256:artifact,harnessSha256:study.evaluator,seedCommitmentSha256,computeAccounting:result.computeAccounting,harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,metrics:baselineMetrics,humanParityFloor:computeHumanParityFloor(baselineMetrics),receipts:result.receipts,evaluator:study.evaluator,image,policy};
         study.baselineReportDigest=hash(study.baselineReport);study.state='ready';study.progress=EVALUATION_PROGRESS_LABELS_PTBR.baseline_completed;
       }catch{study.state='failed';study.progress='';study.failure=EVALUATION_FAILURE_LABELS_PTBR['baseline-evaluation-failed'];}
       finally{study.finishedAt=now();saveStudy(study);record(study.id,{action:'baseline-measured',state:study.state,reportDigest:study.baselineReportDigest||null});appendEvent(user.id,'evaluation_baseline_measured','evaluation:'+study.id,{state:study.state});}
@@ -151,11 +157,19 @@ export async function replayBaseline(user,input) {
     throw error;
   }finally{release();}
 }
+export function buildCycleReport({tasks,baselineOutcomes,incumbentOutcomes,candidateOutcomes,alpha,study,candidate,receipts={},humanParityOptions={},harnessDigest,roundManifest}) {
+  const comparison=compare(tasks,baselineOutcomes,incumbentOutcomes,candidateOutcomes,alpha,humanParityOptions);
+  const humanParityFloor=computeHumanParityFloor(comparison.candidate,humanParityOptions);
+  const reasons=[...comparison.reasons];
+  if(!humanParityFloor.eligible&&!reasons.includes(HUMAN_PARITY_COLLAPSE_REASON)) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
+  const gatedComparison={...comparison,eligible:Boolean(comparison.eligible&&humanParityFloor.eligible),reasons,humanParityFloor};
+  return {protocol,evaluator:study.evaluator,policy,image:study.image,baseline:study.baseline,incumbent:study.head,candidate,taskCommitment:hash(tasks),...(harnessDigest!==undefined?{harnessDigest}:{}),...(roundManifest!==undefined?{roundManifest}:{}),comparison:gatedComparison,humanParityFloor,receipts,reproducible:true};
+}
 export async function createCycle(user,input) {
   owner(user);const study=get('evaluation_studies',input.studyId);
   demand(study.state==='ready'&&study.evaluator===evaluator(),409,'Baseline indisponível ou avaliador alterado.');
   const run=getRun(input.runId);demand(['passed','approved'].includes(run.state),409,'O candidato precisa concluir os testes de desenvolvimento.');
-  demand(run.studyId===study.id&&run.parentArtifact===study.head&&hash(run.baseline)===study.head,409,'O candidato não deriva do baseline ativo deste estudo.');
+  demand(run.studyId===study.id&&run.parentArtifact===study.head&&hash(run.baseline)===exportArtifact(study.head).filesDigest,409,'O candidato não deriva do baseline ativo deste estudo.');
   demand(legacyHash(run.proposal)===run.proposalDigest,409,'Proposta de desenvolvimento alterada.');
   const module=catalog().find(item=>item.id===run.moduleId),proposal=validateProposal(run.proposal,module);
   const release=claimLab();let started=false;
@@ -163,7 +177,7 @@ export async function createCycle(user,input) {
     const image=await sandboxReady();demand(image===study.image,409,'A imagem difere da usada no baseline.');
     const snapshot=mkdtempSync(join(tmpdir(),'arkhe-candidate-')),manifest=checkoutArtifact(study.head,snapshot);
     for(const file of proposal.files){mkdirSync(dirname(join(snapshot,file.path)),{recursive:true});writeFileSync(join(snapshot,file.path),file.content);manifest[file.path]=hash(file.content);}
-    const artifact=freezeArtifact(snapshot,manifest);demand(artifact!==study.head,409,'O candidato é idêntico ao baseline ativo.');
+    const artifact=freezeArtifact(snapshot,manifest,input.preregManifest??input.preregisteredManifest??study.preregManifest);demand(artifact!==study.head,409,'O candidato é idêntico ao baseline ativo.');
     const attempt=db().prepare('SELECT COUNT(*) AS count FROM evaluation_cycles WHERE study_id=?').get(study.id).count+1;
     const cycle={id:randomUUID(),studyId:study.id,runId:run.id,state:'measuring',boot,createdAt:now(),baseline:study.baseline,incumbent:study.head,revision:study.revision,candidate:artifact,image,harnessDigest:CanonicalHarnessSpec.harnessDigest,evaluator:study.evaluator,attempt,alpha:policy.maximumP/(attempt*(attempt+1)),progress:EVALUATION_PROGRESS_LABELS_PTBR.baseline,authority:false};
     saveSecret(cycle.id,{seed:secret()});saveCycle(cycle);record(study.id,{action:'cycle-started',cycleId:cycle.id,parent:study.head,candidate:artifact,harnessDigest:CanonicalHarnessSpec.harnessDigest});started=true;
@@ -176,10 +190,9 @@ export async function createCycle(user,input) {
           if(!measuredArtifacts[artifactId])measuredArtifacts[artifactId]=await measured(artifactId,image,tasks,count=>{cycle.progress=roleLabel+' '+count+'/'+policy.repetitions;saveCycle(cycle);});
         }
         const baseline=measuredArtifacts[study.baseline],incumbent=measuredArtifacts[study.head],candidate=measuredArtifacts[artifact];
-        const taskCommitment=hash(tasks);
-        const seedCommitmentSha256=hash({domain:'arkhe-intra/cycle-seeds/v1',retentionSeedHash:hash(seeds.retentionSeed),cycleSeedHash:hash(fresh.seed),taskCommitment});
+        const reportBody=buildCycleReport({tasks,baselineOutcomes:baseline.outcomes,incumbentOutcomes:incumbent.outcomes,candidateOutcomes:candidate.outcomes,alpha:cycle.alpha,study,candidate:artifact,harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),humanParityOptions:input.humanParityOptions||{}});
+        const seedCommitmentSha256=hash({domain:'arkhe-intra/cycle-seeds/v1',retentionSeedHash:hash(seeds.retentionSeed),cycleSeedHash:hash(fresh.seed),taskCommitment:reportBody.taskCommitment});
         const computeAccounting=aggregateComputeAccounting(Object.values(measuredArtifacts).map(value=>value.computeAccounting));
-        const reportBody={protocol,evaluator:study.evaluator,policy,image,baseline:study.baseline,incumbent:study.head,candidate:artifact,taskCommitment,harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,comparison:compare(tasks,baseline.outcomes,incumbent.outcomes,candidate.outcomes,cycle.alpha),receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),reproducible:true};
         const replicationBundle=validateReplicationBundleV1(ReplicationBundleV1({
           protocol,
           studyId:study.id,
@@ -199,7 +212,7 @@ export async function createCycle(user,input) {
         cycle.computeAccounting=replicationBundle.computeAccounting;
         cycle.replicationBundle=replicationBundle;
         cycle.report={...reportBody,modelSha256:replicationBundle.modelSha256,harnessSha256:replicationBundle.harnessSha256,seedCommitmentSha256:replicationBundle.seedCommitmentSha256,computeAccounting:replicationBundle.computeAccounting,bundleDigest:replicationBundle.bundleDigest};
-        cycle.evidenceDigest=hash(cycle.report);cycle.state=cycle.report.comparison.eligible?'eligible':'blocked';cycle.progress=EVALUATION_PROGRESS_LABELS_PTBR.comparison_completed;
+        cycle.evidenceDigest=hash(cycle.report);cycle.state=cycle.report.comparison.eligible&&cycle.report.humanParityFloor.eligible?'eligible':'blocked';cycle.progress=EVALUATION_PROGRESS_LABELS_PTBR.comparison_completed;
       }catch{cycle.state='failed';cycle.progress='';cycle.failure=EVALUATION_FAILURE_LABELS_PTBR['independent-evaluation-failed'];}
       finally{cycle.finishedAt=now();saveCycle(cycle);record(study.id,{action:'cycle-measured',cycleId:cycle.id,state:cycle.state,evidenceDigest:cycle.evidenceDigest||null});appendEvent(user.id,'evaluation_cycle_measured','evaluation:'+study.id,{cycleId:cycle.id,state:cycle.state});}
     })().catch(()=>console.error('Falha ao persistir evidência do ciclo')).finally(release);
@@ -211,7 +224,8 @@ function decision(user,input) {
   demand(study.evaluator===evaluator(),409,'O avaliador mudou.');
   if(input.action==='promote') {
     const cycle=get('evaluation_cycles',input.cycleId);
-    demand(cycle.studyId===study.id&&cycle.state==='eligible'&&cycle.report?.comparison.eligible&&hash(cycle.report)===cycle.evidenceDigest,409,'O ciclo não é elegível ou a evidência foi alterada.');
+    const parityOk=cycle.report?.humanParityFloor?cycle.report.humanParityFloor.eligible===true:true;
+    demand(cycle.studyId===study.id&&cycle.state==='eligible'&&cycle.report?.comparison.eligible&&parityOk&&hash(cycle.report)===cycle.evidenceDigest,409,'O ciclo não é elegível ou a evidência foi alterada.');
     demand(cycle.incumbent===study.head&&cycle.revision===study.revision,409,'O baseline ativo mudou; execute outra comparação.');
     artifactManifest(cycle.candidate);
     return {study,cycle,target:cycle.candidate,evidence:cycle.evidenceDigest};

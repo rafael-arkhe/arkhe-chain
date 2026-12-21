@@ -203,13 +203,53 @@ class SelfModel:
         self._last_observation: AcalProcessObservationPayload | None = None
         self._last_broadcast_event: AcalBroadcastEventPayload | None = None
 
+        # Contrato de representação cross-tarefa compartilhado com LifelongProjector e HTN
+        self.last_task_domain_id: str | None = None
+        self.last_task_schema_digest: str | None = None
+        self.observed_task_schemas: dict[str, str] = {}
+
     @property
     def modeling_scope(self) -> str:
         if self.attention_schema_active and self.process_self_model_active:
             return "ProcessDynamics"
         return "StaticParametersOnly"
 
-    def broadcast(self, items: list[dict]) -> dict:
+    def observe_task_embedding(self, embedding: Any) -> dict[str, Any]:
+        """Consome e valida `CanonicalTaskEmbedding` (domain_id, vector, schema_digest)."""
+        domain_id = getattr(embedding, "domain_id", None)
+        schema_digest = getattr(embedding, "schema_digest", None)
+        vector = getattr(embedding, "vector", None)
+        if not isinstance(domain_id, str) or not domain_id.strip():
+            raise ValueError("`task_embedding.domain_id` deve ser uma string não vazia")
+        if not isinstance(schema_digest, str) or not schema_digest.strip():
+            raise ValueError("`task_embedding.schema_digest` deve ser uma string não vazia")
+        if vector is None:
+            raise ValueError("`task_embedding.vector` deve ser uma sequência numérica não vazia")
+        try:
+            values = tuple(float(v) for v in vector)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "`task_embedding.vector` deve conter apenas escalares finitos"
+            ) from exc
+        if not values or not all(math.isfinite(v) for v in values):
+            raise ValueError("`task_embedding.vector` deve ser não vazio e conter valores finitos")
+
+        cleaned_domain = domain_id.strip()
+        cleaned_digest = schema_digest.strip()
+        self.last_task_domain_id = cleaned_domain
+        self.last_task_schema_digest = cleaned_digest
+        self.observed_task_schemas[cleaned_domain] = cleaned_digest
+        return {
+            "domain_id": cleaned_domain,
+            "schema_digest": cleaned_digest,
+            "vector_dim": len(values),
+            "observed_domains": dict(self.observed_task_schemas),
+        }
+
+    def broadcast(self, items: list[dict], *, task_embedding: Any | None = None) -> dict:
+        task_representation: dict[str, Any] | None = None
+        if task_embedding is not None:
+            task_representation = self.observe_task_embedding(task_embedding)
         self.updates_processed += 1
         current_step = self.step_index
         self.step_index += 1
@@ -382,6 +422,15 @@ class SelfModel:
             "observation": copy.deepcopy(observation),
             "self_report": self_report,
             "acal_telemetry": self.export_acal_telemetry(),
+            "task_representation": (
+                task_representation
+                if task_representation is not None
+                else {
+                    "domain_id": self.last_task_domain_id,
+                    "schema_digest": self.last_task_schema_digest,
+                    "observed_domains": dict(self.observed_task_schemas),
+                }
+            ),
         }
 
     def metacognitive_self_report(self) -> AcalSelfReportPayload:
@@ -551,6 +600,9 @@ class SelfModel:
             "access_markers_emitted": int(self.access_markers_emitted),
             "last_observation": copy.deepcopy(self._last_observation),
             "last_broadcast_event": copy.deepcopy(self._last_broadcast_event),
+            "last_task_domain_id": self.last_task_domain_id,
+            "last_task_schema_digest": self.last_task_schema_digest,
+            "observed_task_schemas": dict(self.observed_task_schemas),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -578,3 +630,11 @@ class SelfModel:
         self.access_markers_emitted = int(state.get("access_markers_emitted", 0))
         self._last_observation = copy.deepcopy(state.get("last_observation"))
         self._last_broadcast_event = copy.deepcopy(state.get("last_broadcast_event"))
+        self.last_task_domain_id = state.get("last_task_domain_id")
+        self.last_task_schema_digest = state.get("last_task_schema_digest")
+        raw_schemas = state.get("observed_task_schemas")
+        self.observed_task_schemas = (
+            {str(k): str(v) for k, v in raw_schemas.items()}
+            if isinstance(raw_schemas, dict)
+            else {}
+        )
