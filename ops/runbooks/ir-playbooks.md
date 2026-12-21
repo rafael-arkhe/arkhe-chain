@@ -1,0 +1,164 @@
+# Playbooks de Resposta a Incidentes (IR) — SOC / Falco (`ops/prometheus/soc-security-rules.yml`)
+
+Este documento versionado define os playbooks canônicos de resposta a incidentes (IR) para os alertas de segurança em runtime (Falco/SIEM + Prometheus) do ecossistema Arkhe em `ops/prometheus/soc-security-rules.yml`, roteados pelo Alertmanager para o canal dedicado `oncall-soc` (`soc-webhook-critical` / `soc-webhook-warning`).
+
+A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e sua seção correspondente neste documento é verificada em modo *fail-closed* por `ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## Matriz de Severidade, Metas de MTTD/MTTR e Papéis
+
+| Severidade | Classificação | Exemplos de Eventos | Meta MTTD | Meta MTTR (Contenção) | Canal / Receiver Alertmanager |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, queda de `falco-exporter` | `<= 5m` | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
+| **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
+| **SEV-3** | Médio | Tentativas bloqueadas por NetworkPolicy/admissão sem impacto operacional, ajustes de baseline Falco | `<= 60m` | `<= 24h` | `oncall-soc` (`soc-webhook-warning`) |
+
+### Papéis e Responsabilidades
+
+- **Incident Commander (IC):** Coordena a ponte de incidente, classifica/reclassifica a severidade (`SEV-1`/`SEV-2`/`SEV-3`), autoriza quarentena/rotação de segredos e comunica partes interessadas.
+- **SOC Analyst (`oncall-soc`):** Executa triagem inicial dentro da meta de MTTD, correlaciona eventos Falco/SIEM, conduz preservação forense e valida indicadores de comprometimento (IoCs).
+- **SRE / Platform On-Call (`oncall-sre`):** Executa ações de contenção em Kubernetes/infraestrutura (NetworkPolicy de quarentena, cordon/drain, rotação de credenciais e reconstrução imutável de workloads) preservando a continuidade segura (*fail-closed*).
+
+---
+
+## Ciclo Completo de Resposta a Incidentes
+
+1. **Triagem:** Confirmar alerta, identificar `k8s_ns_name`, `k8s_pod_name`, `rule`, `category`, `cmdline` e correlacionar com deploys ou manutenções autorizadas. Nunca silenciar alertas críticos antes da confirmação documental.
+2. **Contenção / Quarentena:** Isolar o pod suspeito sem destruí-lo imediatamente (aplicar label de quarentena / NetworkPolicy *deny-all* para cortar ingress e egress; impedir tráfego de serviço removendo o pod dos endpoints).
+3. **Coleta Forense:** Preservar logs do container e do Falco, árvore de processos, conexões abertas, digest da imagem e snapshot do filesystem/volumes antes de encerrar o pod. Registrar hashes SHA-256 dos artefatos coletados.
+4. **Erradicação / Rotação:** Encerrar o pod comprometido, reconstruir a carga apenas a partir de imagem assinada com digest imutável verificado, revogar e rotacionar tokens de ServiceAccount, segredos de aplicação e chaves potencialmente expostas.
+5. **Pós-Incidente:** Conduzir revisão *blameless* em até 48h úteis para SEV-1 (ou 5 dias úteis para SEV-2), medir MTTD/MTTR reais, atualizar regras Falco/NetworkPolicy e registrar ações preventivas rastreáveis.
+
+---
+
+## ArkheSocFalcoShellInContainer
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Falco / Alerta:** `Arkhe Terminal Shell in Container` (`increase(falco_events_total{rule="Arkhe Terminal Shell in Container"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `runtime-execution` (MITRE ATT&CK: Execution)
+- **1. Triagem:**
+  1. Inspecione os logs do Falco para `k8s_ns_name`, `k8s_pod_name`, `user`, `proc.name`, `proc.pname` e `proc.cmdline`.
+  2. Verifique na auditoria da API do Kubernetes (`kubectl-audit` / CloudTrail / AKS Audit) se houve `pods/exec` autorizado com ticket de mudança aprovado.
+- **2. Contenção / Quarentena:**
+  1. Se não houver mudança autorizada, aplique imediatamente isolamento de rede ao pod (label de quarentena com NetworkPolicy `ingress: []` e `egress: []`) e remova-o dos seletores de Service.
+  2. Mantenha o pod em execução isolada durante a coleta forense; não execute `kubectl delete pod` antes de preservar evidências.
+- **3. Coleta Forense:**
+  1. Capture logs do pod (`kubectl logs --timestamps`), descrição do pod (incluindo `imageID` digest), eventos Falco correlacionados e registros de auditoria `pods/exec`.
+  2. Registre artefatos com hash SHA-256 no repositório seguro de evidências.
+- **4. Erradicação / Rotação:**
+  1. Encerre o pod comprometido e recrie o workload a partir do digest imutável validado.
+  2. Rotacione o token de ServiceAccount e quaisquer segredos montados no pod.
+- **5. Pós-Incidente:**
+  1. Endureça políticas RBAC (`pods/exec` bloqueado em produção) e valide imagem distroless/sem shell para o serviço afetado.
+
+---
+
+## ArkheSocFalcoSensitiveSecretRead
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Falco / Alerta:** `Arkhe Read Sensitive Secrets or Credentials` (`increase(falco_events_total{rule="Arkhe Read Sensitive Secrets or Credentials"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `credential-access` (MITRE ATT&CK: Credential Access)
+- **1. Triagem:**
+  1. Identifique o arquivo acessado (`fd.name`, ex.: `/etc/shadow`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, `/etc/arkhe/secrets/*`, `/root/.ssh/*`) e o processo leitor (`proc.name`, `proc.cmdline`).
+  2. Correlacione com alertas simultâneos de `ArkheSocFalcoShellInContainer` ou `ArkheSocFalcoUnexpectedEgress`.
+- **2. Contenção / Quarentena:**
+  1. Isole imediatamente o pod via NetworkPolicy *deny-all* para impedir exfiltração das credenciais lidas.
+  2. Revogue sessões ativas associadas ao ServiceAccount ou credenciais montadas no container.
+- **3. Coleta Forense:**
+  1. Preserve eventos Falco, logs de auditoria da API Kubernetes usando o ServiceAccount afetado e logs de acesso a cofres de segredos / bancos de dados.
+- **4. Erradicação / Rotação:**
+  1. Rotacione imediatamente todas as credenciais, tokens, chaves de API e certificados acessíveis pelo pod (assumindo comprometimento total do segredo).
+  2. Recrie o pod com imagem limpa e confirme que `automountServiceAccountToken: false` esteja aplicado onde o acesso à API não é necessário.
+- **5. Pós-Incidente:**
+  1. Audite escopo de segredos montados por namespace e reduza permissões ao mínimo privilégio.
+
+---
+
+## ArkheSocFalcoSystemBinaryWrite
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Falco / Alerta:** `Arkhe Write Below System Binary Dir` (`increase(falco_events_total{rule="Arkhe Write Below System Binary Dir"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `persistence` (MITRE ATT&CK: Persistence)
+- **1. Triagem:**
+  1. Identifique o caminho modificado (`fd.name` sob `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`) e o processo autor (`proc.name`, `proc.cmdline`).
+  2. Verifique se o container violou a política de `readOnlyRootFilesystem: true`.
+- **2. Contenção / Quarentena:**
+  1. Isole o pod imediatamente com NetworkPolicy *deny-all* e marque o nó com `cordon` caso haja suspeita de escape de container ou montagem `hostPath`.
+- **3. Coleta Forense:**
+  1. Preserve o diff do filesystem do container (camada overlay), o digest da imagem original e os eventos Falco completos.
+  2. Calcule o hash SHA-256 do binário alterado para varredura em outros nós/containers.
+- **4. Erradicação / Rotação:**
+  1. Elimine o pod comprometido (e substitua o nó se houver indício de comprometimento de host).
+  2. Reimplante exclusivamente a partir de imagem assinada verificada e rotacione credenciais expostas ao workload.
+- **5. Pós-Incidente:**
+  1. Enforce `readOnlyRootFilesystem: true` e `runAsNonRoot: true` no Helm chart / Pod Security Admission.
+
+---
+
+## ArkheSocFalcoUnexpectedEgress
+
+- **Severidade:** `SEV-2` (`warning` / `pager: oncall-soc` / `soc-webhook-warning`)
+- **Metas:** `MTTD <= 15m` | `MTTR <= 2h`
+- **Regra Falco / Alerta:** `Arkhe Unexpected Egress Connection` (`increase(falco_events_total{rule="Arkhe Unexpected Egress Connection"}[5m]) >= 3`, `for: 1m`)
+- **Categoria:** `network-egress` (MITRE ATT&CK: Exfiltration / Command and Control)
+- **1. Triagem:**
+  1. Extraia dos eventos Falco o destino (`connection=%fd.name`), porta remota, `proc.name` e `proc.cmdline`.
+  2. Compare com as portas permitidas em `arkhe_allowed_egress_ports` e com a `NetworkPolicy` ativa do namespace (`ops/multicloud/charts/arkhe-service/templates/network-policy.yaml`).
+  3. Se houver correlação com leitura de segredos ou shell, promova imediatamente para **SEV-1**.
+- **2. Contenção / Quarentena:**
+  1. Confirme que a `NetworkPolicy` default-deny está bloqueando o tráfego de saída inesperado; caso contrário, aplique quarentena ao pod imediatamente.
+  2. Bloqueie o IP/domínio de destino malicioso no firewall de egress / DNS corporativo se confirmado como não autorizado.
+- **3. Coleta Forense:**
+  1. Preserve logs de fluxo de rede (VPC Flow Logs / Azure NSG Flow Logs), consultas DNS do CoreDNS e eventos Falco da janela de 30 minutos anterior ao alerta.
+- **4. Erradicação / Rotação:**
+  1. Se a conexão for maliciosa, siga o fluxo de erradicação SEV-1 (encerramento após coleta, redeploy imutável e rotação de segredos).
+  2. Se for nova dependência legítima, registre exceção explícita e restrita (CIDR/porta específicos) via PR revisado na `NetworkPolicy` e em `arkhe-runtime-rules.yaml`.
+- **5. Pós-Incidente:**
+  1. Valide ausência de desvios com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## ArkheSocFalcoPrivilegeEscalation
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Falco / Alerta:** `Arkhe Container Privilege Escalation` (`increase(falco_events_total{rule="Arkhe Container Privilege Escalation"}[5m]) >= 1`, `for: 0m`)
+- **Categoria:** `privilege-escalation` (MITRE ATT&CK: Privilege Escalation)
+- **1. Triagem:**
+  1. Verifique no evento Falco se o disparo veio de binário privilegiado (`sudo`, `su`, `doas`, `nsenter`, `chroot`) ou syscall de elevação para UID `0` (`setuid`/`setgid`/`setresuid`/`setresgid`).
+  2. Audite o `securityContext` do pod (`allowPrivilegeEscalation`, `privileged`, `capabilities`).
+- **2. Contenção / Quarentena:**
+  1. Isole o pod com NetworkPolicy *deny-all* e aplique `kubectl cordon` no nó hospedeiro imediatamente para prevenir movimentação lateral no host.
+- **3. Coleta Forense:**
+  1. Capture logs do kernel (`dmesg` / `auditd` do nó), eventos Falco, árvore de processos do pod e manifesto completo do pod/nó antes de drenar.
+- **4. Erradicação / Rotação:**
+  1. Encerre o pod, drene e recicle o nó hospedeiro afetado caso haja qualquer evidência de execução com UID 0 ou `nsenter`.
+  2. Rotacione todas as credenciais acessíveis pelo pod e pelo nó (incluindo identidades IAM/Managed Identity associadas ao node pool).
+- **5. Pós-Incidente:**
+  1. Garanta `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` e políticas de admissão restritas (`restricted` PSS) no cluster.
+
+---
+
+## ArkheSocFalcoExporterDown
+
+- **Severidade:** `SEV-1` (`critical` / `pager: oncall-soc` / `soc-webhook-critical`)
+- **Metas:** `MTTD <= 5m` | `MTTR <= 30m`
+- **Regra Falco / Alerta:** `ArkheSocFalcoExporterDown` (`up{job="falco-exporter"} == 0`, `for: 2m`)
+- **Categoria:** `telemetry-blindspot` (MITRE ATT&CK: Defense Evasion — Impair Defenses)
+- **1. Triagem:**
+  1. Verifique se a indisponibilidade do target `falco-exporter` (`instance`) decorre de falha operacional (crashloop, OOM, falha de rede/DNS) ou possível tentativa de evasão/desativação deliberada da telemetria de segurança.
+  2. Inspecione o status dos pods do DaemonSet `falco` e `falco-exporter`, bem como logs do Prometheus (`ops/prometheus/prometheus.yml`).
+- **2. Contenção / Quarentena:**
+  1. Enquanto a detecção Falco estiver cega (`telemetry-blindspot`), suspenda promoções/deploys não emergenciais e monitore logs de auditoria da API Kubernetes e fluxo de rede diretamente.
+  2. Se houver indício de encerramento malicioso do agente Falco em um nó específico, aplique `cordon` no nó e acione investigação SEV-1 de comprometimento de host.
+- **3. Coleta Forense:**
+  1. Capture eventos Kubernetes do DaemonSet `falco-exporter`, logs anteriores (`kubectl logs --previous`) e auditoria de mutações em DaemonSets/ConfigMaps/NetworkPolicies no namespace de segurança.
+- **4. Erradicação / Rotação:**
+  1. Restaure o `falco-exporter` e o agente Falco a partir dos manifestos canônicos versionados e confirme retorno de `up{job="falco-exporter"} == 1` no Prometheus.
+  2. Valide emissão de evento sintético de teste ou métrica `falco_events_total` confirmando retomada da visibilidade.
+- **5. Pós-Incidente:**
+  1. Documente a duração exata do ponto cego, audite eventos da janela sem cobertura nos logs de infraestrutura e ajuste limites de recursos/alertas preventivos do DaemonSet.

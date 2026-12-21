@@ -80,3 +80,16 @@ executa os comandos reais. Nenhum teste ou deploy Salesforce foi realizado.
 
 Os formatos v1 e v2 são incompatíveis. A biblioteca mantém o protótipo v1 para
 referência; o CLI não aceita sua prova nem importa automaticamente seu diário.
+
+## Fluxo E2E Salesforce CRM Bridge
+
+```mermaid
+flowchart LR
+    PROD[Produtor Ed25519] -->|Evento canônico v2| BR[arkhe-crm-bridge SQLite + MMR]
+    BR -->|Replay conflitante / campo não autorizado| REJ1[FAIL_CLOSED / REJECTED_CONFLICTING_REPLAY / REJECTED_UNAUTHORIZED_FIELD]
+    BR -->|Checkpoint assinado + aprovação curta| SF[Salesforce Arkhe_Write_Approval__c]
+    SF -->|Before Trigger FOR UPDATE| GATE[Validação org/campo/valor/versão/prazo]
+    GATE -->|Ausente, expirado ou divergente| REJ2[addError / REJECTED_EXPIRED_APPROVAL]
+    GATE -->|Aprovado na mesma transação| REC[Outbox Queueable + Receipt Receiver OAuth]
+```
+

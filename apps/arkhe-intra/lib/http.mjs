@@ -32,7 +32,14 @@ function cookieDomainAttr() {
   return domain ? `; Domain=${domain}` : '';
 }
 export function cookie(request) { return /(?:^|;\s*)arkhe_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get('cookie') || '')?.[1]; }
-function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } }); }
+export const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  'Cache-Control': 'no-store',
+});
+function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
   const reader = request.body?.getReader(); demand(reader, 400, 'Corpo ausente.');
@@ -216,9 +223,9 @@ async function dispatch(request, segments = []) {
         return new Response(artifact.body, {
           status: 200,
           headers: {
+            ...SECURITY_HEADERS,
             'Content-Type': artifact.contentType,
             'Content-Disposition': `attachment; filename="${artifact.fileName}"`,
-            'Cache-Control': 'no-store',
           },
         });
       }

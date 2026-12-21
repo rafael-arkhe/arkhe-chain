@@ -6,6 +6,8 @@ FP32 logits. Both are loaded in the runtime representation.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 from dataclasses import replace
@@ -23,6 +25,123 @@ logger = init_logger(__name__)
 
 _HC_FN = re.compile(r"^module\.module\.(\d+)\.(?:block\.)?(?:hc_(?:attn|ffn)_fn|hc_head_layer_fn)$")
 _SINK = re.compile(r"^module\.module\.(\d+)\.(?:block\.)?self_attn\.attn_sink_params$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_DIGEST_CHUNK_BYTES = 1024 * 1024
+
+MODEL_DIGEST_DOMAIN = b"DEEPINFER_MODEL_DIGEST_V1\0"
+
+
+class ModelDigestError(ValueError):
+    """Erro fail-closed para verificação estática de digest do modelo no boot."""
+
+
+def normalize_expected_model_digest(expected_digest: str) -> str:
+    """Valida e normaliza `--expected-model-digest` (64 hex chars SHA-256, prefixo `sha256:` opcional)."""
+    if not isinstance(expected_digest, str):
+        raise ModelDigestError("FAIL_CLOSED: --expected-model-digest deve ser uma string SHA-256 de 64 caracteres hexadecimais")
+    raw = expected_digest
+    if raw[:7].lower() == "sha256:":
+        raw = raw[7:]
+    if not _HEX64_RE.fullmatch(raw):
+        raise ModelDigestError(
+            "FAIL_CLOSED: --expected-model-digest inválido (esperado SHA-256 com exatamente 64 dígitos hexadecimais, opcionalmente com prefixo 'sha256:')"
+        )
+    return raw.lower()
+
+
+def _resolve_confined_file(base_dir: Path, rel_path: str) -> tuple[str, Path]:
+    """Resolve um caminho relativo de arquivo estritamente dentro de `base_dir` (sem path traversal nem symlink escape)."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ModelDigestError(f"FAIL_CLOSED: caminho de artefato inválido no checkpoint: {rel_path!r}")
+    candidate = Path(rel_path)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ModelDigestError(f"FAIL_CLOSED: caminho fora do diretório do modelo rejeitado: {rel_path!r}")
+    joined = base_dir / candidate
+    try:
+        resolved = joined.resolve(strict=True)
+    except OSError as exc:
+        raise ModelDigestError(f"FAIL_CLOSED: artefato ausente ou ilegível no checkpoint ({rel_path}): {exc}") from exc
+    if not resolved.is_relative_to(base_dir):
+        raise ModelDigestError(f"FAIL_CLOSED: symlink escape detectado fora do diretório do modelo: {rel_path!r}")
+    if not resolved.is_file():
+        raise ModelDigestError(f"FAIL_CLOSED: artefato do checkpoint não é arquivo regular: {rel_path!r}")
+    return resolved.relative_to(base_dir).as_posix(), resolved
+
+
+def _sha256_file(path: Path) -> tuple[int, str]:
+    """Calcula tamanho real lido e digest SHA-256 hexadecimal de um arquivo em streaming."""
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(_DIGEST_CHUNK_BYTES):
+                hasher.update(chunk)
+                total_bytes += len(chunk)
+    except OSError as exc:
+        raise ModelDigestError(f"FAIL_CLOSED: falha ao ler arquivo do checkpoint '{path}': {exc}") from exc
+    return total_bytes, hasher.hexdigest()
+
+
+def compute_hf_model_digest(hf_dir: Path) -> str:
+    """Calcula o digest SHA-256 canônico e determinístico do checkpoint HF (config.json, index e shards).
+
+    Escopo (Alternativa Rank 2): verificação estática apenas no boot/inicialização do modelo;
+    não rastreia `active_adapters` assinados nem `memory_patch_guard_enabled` por inferência.
+    """
+    try:
+        base_dir = Path(hf_dir).resolve(strict=True)
+    except OSError as exc:
+        raise ModelDigestError(f"FAIL_CLOSED: diretório de modelo inexistente ou inacessível '{hf_dir}': {exc}") from exc
+    if not base_dir.is_dir():
+        raise ModelDigestError(f"FAIL_CLOSED: caminho do modelo não é um diretório: '{hf_dir}'")
+
+    entries: dict[str, Path] = {}
+    cfg_rel, cfg_path = _resolve_confined_file(base_dir, "config.json")
+    entries[cfg_rel] = cfg_path
+
+    index_candidate = base_dir / INDEX_FILE
+    if index_candidate.exists() or index_candidate.is_symlink():
+        idx_rel, idx_path = _resolve_confined_file(base_dir, INDEX_FILE)
+        entries[idx_rel] = idx_path
+        try:
+            payload = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ModelDigestError(f"FAIL_CLOSED: índice '{INDEX_FILE}' inválido em '{base_dir}': {exc}") from exc
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ModelDigestError(f"FAIL_CLOSED: 'weight_map' ausente ou vazio em '{idx_path}'")
+        shard_names = sorted(set(weight_map.values()))
+        for shard in shard_names:
+            shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            entries[shard_rel] = shard_path
+    else:
+        direct_shards = sorted(p.name for p in base_dir.iterdir() if p.name.endswith(".safetensors"))
+        if not direct_shards:
+            raise ModelDigestError(f"FAIL_CLOSED: nenhum shard '.safetensors' nem '{INDEX_FILE}' encontrado em '{base_dir}'")
+        for shard in direct_shards:
+            shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            entries[shard_rel] = shard_path
+
+    outer = hashlib.sha256(MODEL_DIGEST_DOMAIN)
+    for rel_path in sorted(entries):
+        size, file_hex = _sha256_file(entries[rel_path])
+        outer.update(f"{rel_path}\0{size}\0{file_hex}\n".encode())
+    return outer.hexdigest()
+
+
+def verify_hf_model_digest(hf_dir: Path, expected_digest: str) -> str:
+    """Valida estaticamente o checkpoint HF contra `--expected-model-digest` no boot (fail-closed).
+
+    Nota de segurança (Rank 2): protege apenas o carregamento inicial em disco; não rastreia
+    `active_adapters` assinados nem `memory_patch_guard_enabled` por inferência, mantendo
+    aberto o vetor de runtime weight patching após o carregamento.
+    """
+    expected = normalize_expected_model_digest(expected_digest)
+    actual = compute_hf_model_digest(hf_dir)
+    if not hmac.compare_digest(actual, expected):
+        raise ModelDigestError(f"FAIL_CLOSED: divergência de digest SHA-256 do modelo em '{hf_dir}': esperado={expected}, obtido={actual}")
+    logger.info(f"Verificação estática de digest do modelo no boot aprovada ({hf_dir}): sha256:{actual}")
+    return actual
 
 
 def prepare_hf_coverage(gpt_cfg: Any, *, hf_dir: Path) -> HFCoverage:

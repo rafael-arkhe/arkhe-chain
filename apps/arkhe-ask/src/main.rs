@@ -185,7 +185,7 @@ fn select_store(
     {
         "default" => {}
         "hybrid-invariants" => {
-            use arkhe_ask::providers::invariant::InvariantRetriever;
+            use arkhe_ask::providers::invariant::{reranker_from_env, InvariantRetriever};
             use std::io::Read;
             assert!(
                 !database_url.trim().is_empty(),
@@ -206,6 +206,7 @@ fn select_store(
             );
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
+            let reranker = reranker_from_env()?;
             let store = InvariantRetriever::new(
                 PgVectorStore::lazy(database_url, embedder),
                 corpus,
@@ -214,10 +215,11 @@ fn select_store(
                 60,
                 32,
             )
-            .expect("valid invariant snapshot");
+            .expect("valid invariant snapshot")
+            .with_reranker(reranker);
             tracing::info!(
                 store = "hybrid-invariants",
-                "configured BM25 + pgvector + RRF + overlap retriever"
+                "configured BM25 + pgvector + RRF + calibrated/HTTP reranker retriever"
             );
             return Ok(Box::new(store));
         }

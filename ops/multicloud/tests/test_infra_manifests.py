@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 HEALTH_AGENT_WORKFLOW = ROOT / ".github/workflows/health-agent.yml"
 MULTICLOUD_WORKFLOW = ROOT / ".github/workflows/multicloud-validate.yml"
 ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
+GLOBAL_LB_MAIN = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
 PROMETHEUS_DIR = ROOT / "ops/prometheus"
 ENTERPRISE_DIR = ROOT / "ops/enterprise"
 TESTNET_SYSTEMD_DIR = ROOT / "testnet/systemd"
@@ -172,6 +174,90 @@ class InfraManifestTests(unittest.TestCase):
             combined = (res.stdout + res.stderr).strip()
             self.assertEqual(res.returncode, 0, combined)
             self.assertEqual(combined, "", f"systemd-analyze emitiu diagnósticos: {combined}")
+
+    def test_global_lb_uses_readyz_and_latency_steering(self):
+        self.assertTrue(GLOBAL_LB_MAIN.is_file(), f"Módulo ausente: {GLOBAL_LB_MAIN}")
+        raw = GLOBAL_LB_MAIN.read_bytes()
+        self.assertNotIn(b"\r\n", raw, "global-lb/main.tf não pode conter CRLF")
+        content = raw.decode("utf-8")
+
+        health_var = re.search(
+            r'variable\s+"health_path"\s*\{(?P<body>.*?)\n\}',
+            content,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            health_var, 'Variável "health_path" não declarada em global-lb/main.tf'
+        )
+        self.assertRegex(
+            health_var.group("body"),
+            r'default\s*=\s*"/readyz"',
+            'Variável "health_path" deve usar "/readyz" como padrão',
+        )
+        self.assertIn(
+            "validation {",
+            health_var.group("body"),
+            'Variável "health_path" deve definir bloco validation',
+        )
+
+        steering_var = re.search(
+            r'variable\s+"steering_policy"\s*\{(?P<body>.*?)\n\}',
+            content,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            steering_var, 'Variável "steering_policy" não declarada em global-lb/main.tf'
+        )
+        self.assertRegex(
+            steering_var.group("body"),
+            r'default\s*=\s*"dynamic_latency"',
+            'Variável "steering_policy" deve usar "dynamic_latency" como padrão',
+        )
+        self.assertIn(
+            "validation {",
+            steering_var.group("body"),
+            'Variável "steering_policy" deve definir bloco validation',
+        )
+
+        monitor_block = re.search(
+            r'resource\s+"cloudflare_load_balancer_monitor"\s+"http"\s*\{(?P<body>.*?)\n\}',
+            content,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            monitor_block,
+            'Recurso "cloudflare_load_balancer_monitor.http" não encontrado',
+        )
+        self.assertRegex(
+            monitor_block.group("body"),
+            r"\bpath\s*=\s*var\.health_path\b",
+            "Monitor HTTP do global-lb deve sondar var.health_path (/readyz)",
+        )
+        self.assertNotIn(
+            '"/healthz"',
+            content,
+            "global-lb não deve sondar /healthz (liveness) como padrão de readiness",
+        )
+
+        lb_block = re.search(
+            r'resource\s+"cloudflare_load_balancer"\s+"data"\s*\{(?P<body>.*?)\n\}',
+            content,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            lb_block,
+            'Recurso "cloudflare_load_balancer.data" não encontrado',
+        )
+        self.assertRegex(
+            lb_block.group("body"),
+            r'steering_policy\s*=\s*var\.active_active_reads\s*\?\s*var\.steering_policy\s*:\s*"off"',
+            "Load balancer deve usar var.steering_policy (dynamic_latency) em active_active_reads",
+        )
+        self.assertRegex(
+            lb_block.group("body"),
+            r"adaptive_routing\s*\{[^}]*failover_across_pools\s*=\s*true[^}]*\}",
+            "Load balancer deve habilitar adaptive_routing com failover_across_pools = true",
+        )
 
 
 if __name__ == "__main__":

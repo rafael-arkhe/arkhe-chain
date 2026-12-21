@@ -132,3 +132,18 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
 | `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `63d48cbaf6ac63efc71627961a69a140f93fe1f58444a3a56aa81d2afeda4bd4` | `7c5443223a7d448358c397f9a08823b637f1b92416bf34279aa72a8e12e8bfa5` |
 <!-- END:AGIEVM_ABI_HASHES -->
+
+## Fluxo E2E AGIEVM
+
+```mermaid
+flowchart LR
+    REQ[Proposta assinada + nonce] --> SP[SafetyPlane.evaluateAction]
+    SP -->|Veto / disjuntor / TTL expirado| REJ1[SAFETY_VETO / REJECTED_CIRCUIT_BREAKER / REJECTED_INDETERMINATE]
+    SP -->|Aprovado| SIG[ISignatureVerifier low-s + nonce monotônico]
+    SIG -->|Inválido / replay| REJ2[REJECTED_INVALID_SIGNATURE / REJECTED_REPLAY_NONCE]
+    SIG -->|Válido| MR[ModelRegistry.resolve + AegisPolicyRegistry.verifySkill]
+    MR -->|Desconhecido / não pinado| REJ3[REJECTED_UNKNOWN_MODEL / REJECTED_UNPINNED_SKILL]
+    MR -->|Resolvido| CHAT[IChatModel.chat + WormGraphReceiptAnchor]
+    CHAT -->|ReceiptAnchored| REP[IChatModel.replay verificável]
+```
+

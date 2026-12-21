@@ -66,6 +66,15 @@ def get_model(
     model_config: ModelConfig,
     skip_load: bool = False,
 ) -> nn.Module:
+    if model_config.expected_model_digest is not None:
+        from deepinfer.hugging_face import ModelDigestError, verify_hf_model_digest
+
+        if skip_load:
+            raise ModelDigestError("FAIL_CLOSED: --expected-model-digest não pode ser ignorado com skip_load=True")
+        model_config.verified_model_digest = verify_hf_model_digest(
+            Path(model_config.model),
+            model_config.expected_model_digest,
+        )
     model_class = _get_model_architecture(model_config)
     with _set_default_torch_dtype(model_config.dtype), torch.device("cuda"):
         model = model_class.load_model(
