@@ -55,7 +55,8 @@
       "append_only_roles": [],
       "migrations": {
         "20261201000001_custody_records.sql": "406ae15e66cb6c0928ac981fee361751c7ed8b6e0896d7a93e81ce27a63e00fd",
-        "20261215000002_custody_records_rls.sql": "c3457f14510fd02bca03011e36621f669b9460202e1a0528aacc9ab6742c888b"
+        "20261215000002_custody_records_rls.sql": "c3457f14510fd02bca03011e36621f669b9460202e1a0528aacc9ab6742c888b",
+        "20261221000003_custody_unanchored_partial_index.sql": "8463f542bb9918771b8c5e7d064e5b4b9b673d394a1d79e60c05bcde54425c64"
       }
     },
     "arkhe-ritual": {

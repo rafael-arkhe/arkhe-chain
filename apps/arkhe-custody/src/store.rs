@@ -170,6 +170,7 @@ impl CustodyStore for PgCustodyStore {
             .bitcoin_anchor
             .as_ref()
             .map(|a| a.proof.confirmations as i32);
+        let saga_status = bundle.saga_status.map(|s| s.as_str());
 
         let mut tx =
             self.pool.begin().await.map_err(|e| {
@@ -195,11 +196,12 @@ impl CustodyStore for PgCustodyStore {
                 rekor_log_index,
                 bitcoin_txid,
                 bitcoin_confirmations,
+                saga_status,
                 bundle_json,
                 created_at_unix,
                 updated_at_unix
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(&bundle.receipt_id)
@@ -213,6 +215,7 @@ impl CustodyStore for PgCustodyStore {
         .bind(rekor_log_index)
         .bind(bitcoin_txid)
         .bind(bitcoin_confirmations)
+        .bind(saga_status)
         .bind(bundle_json)
         .bind(bundle.created_at_unix)
         .bind(bundle.created_at_unix)
@@ -292,6 +295,7 @@ impl CustodyStore for PgCustodyStore {
             .bitcoin_anchor
             .as_ref()
             .map(|a| a.proof.confirmations as i32);
+        let saga_status = bundle.saga_status.map(|s| s.as_str());
         let now = chrono::Utc::now().timestamp();
 
         let mut tx =
@@ -310,8 +314,9 @@ impl CustodyStore for PgCustodyStore {
             SET rekor_log_index = $3,
                 bitcoin_txid = $4,
                 bitcoin_confirmations = $5,
-                bundle_json = $6,
-                updated_at_unix = $7
+                saga_status = $6,
+                bundle_json = $7,
+                updated_at_unix = $8
             WHERE tenant_id = $1 AND receipt_id = $2
             "#,
         )
@@ -320,6 +325,7 @@ impl CustodyStore for PgCustodyStore {
         .bind(rekor_log_index)
         .bind(bitcoin_txid)
         .bind(bitcoin_confirmations)
+        .bind(saga_status)
         .bind(bundle_json)
         .bind(now)
         .execute(&mut *tx)
