@@ -576,3 +576,100 @@ async fn large_snapshot_multi_hit_evidence_verifies_with_and_without_checkpoint(
         .verify_with_checkpoint("tenant-large", &trust)
         .is_err());
 }
+
+#[tokio::test]
+async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_single_root() {
+    use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
+    use ed25519_dalek::SigningKey;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let multi_corpus = vec![
+        chunk(
+            "a",
+            "pay-1",
+            "Pagamentos exigem aprovação humana obrigatória.",
+        ),
+        chunk(
+            "a",
+            "pay-2",
+            "Pagamentos acima do limite exigem aprovação dupla.",
+        ),
+        chunk(
+            "a",
+            "pay-3",
+            "Logs de pagamentos registram aprovação e trilha de auditoria.",
+        ),
+        chunk("a", "other", "Política interna de backups."),
+        chunk("b", "pay-1", "Pagamentos secretos do outro tenant."),
+    ];
+    let base = InvariantRetriever::new(
+        Dense(Err("offline".into())),
+        multi_corpus,
+        1.2,
+        0.75,
+        60,
+        32,
+    )
+    .unwrap();
+    let root = base.snapshot_root("a").unwrap();
+    let sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let trust = SnapshotCheckpointTrust::single_key("corpus-k1", sk.verifying_key().to_bytes());
+    let mut checkpoints = BTreeMap::new();
+    for tenant in ["a", "b"] {
+        let cp = SignedSnapshotCheckpoint::sign(
+            tenant,
+            format!("snap-{tenant}-multi-v1"),
+            base.snapshot_root(tenant).unwrap(),
+            base.snapshot_leaf_count(tenant).unwrap(),
+            1_760_000_100,
+            "corpus-k1",
+            &sk,
+        )
+        .unwrap();
+        checkpoints.insert(tenant.to_string(), cp);
+    }
+    let retriever = base.with_signed_checkpoints(checkpoints, &trust).unwrap();
+
+    let batch = retriever
+        .retrieve_evidenced("a", "pagamentos aprovação", 3)
+        .await
+        .unwrap();
+    assert_eq!(batch.chunks.len(), 3);
+    assert_eq!(batch.evidence.len(), 3);
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_indices = BTreeSet::new();
+    for (chunk, ev) in batch.chunks.iter().zip(batch.evidence.iter()) {
+        assert_eq!(chunk.tenant_id, "a");
+        assert_eq!(chunk.id, ev.id);
+        assert_eq!(chunk.text, ev.text);
+        assert!(seen_ids.insert(ev.id.clone()));
+        assert!(seen_indices.insert(ev.inclusion_proof.leaf_index));
+        assert_eq!(ev.inclusion_proof.root, root);
+        assert_eq!(ev.inclusion_proof.leaf_count, 4);
+        assert!(ev.verify("a", &root));
+        ev.verify_with_checkpoint("a", &trust).unwrap();
+        assert!(!ev.verify("b", &root));
+    }
+
+    // Truncation to k=2 preserves valid proofs for every returned hit.
+    let truncated = retriever
+        .retrieve_evidenced("a", "pagamentos aprovação", 2)
+        .await
+        .unwrap();
+    assert_eq!(truncated.chunks.len(), 2);
+    assert_eq!(truncated.evidence.len(), 2);
+    for ev in &truncated.evidence {
+        assert_eq!(ev.inclusion_proof.root, root);
+        assert!(ev.verify("a", &root));
+        ev.verify_with_checkpoint("a", &trust).unwrap();
+    }
+
+    // Query with zero matches returns an empty batch without building proofs.
+    let empty = retriever
+        .retrieve_evidenced("a", "termo_inexistente_xyz", 3)
+        .await
+        .unwrap();
+    assert!(empty.chunks.is_empty());
+    assert!(empty.evidence.is_empty());
+}
