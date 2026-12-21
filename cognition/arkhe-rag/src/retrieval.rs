@@ -122,6 +122,89 @@ pub struct Hit {
     pub score: f64,
 }
 
+/// Relatório determinístico de avaliação RAG sobre um conjunto congelado de consultas.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RagEvalReport {
+    pub recall_at_k: f64,
+    pub mrr: f64,
+    pub ndcg: f64,
+    pub faithfulness_rate: f64,
+}
+
+impl RagEvalReport {
+    /// Verifica de forma fail-closed se todas as métricas são finitas e atendem
+    /// aos limiares mínimos exigidos.
+    pub fn meets_thresholds(&self, min_recall: f64, min_mrr: f64, min_faithfulness: f64) -> bool {
+        self.recall_at_k.is_finite()
+            && self.mrr.is_finite()
+            && self.ndcg.is_finite()
+            && self.faithfulness_rate.is_finite()
+            && min_recall.is_finite()
+            && min_mrr.is_finite()
+            && min_faithfulness.is_finite()
+            && self.recall_at_k >= min_recall
+            && self.mrr >= min_mrr
+            && self.faithfulness_rate >= min_faithfulness
+    }
+}
+
+/// Calcula Recall@k para uma única consulta (fração de IDs relevantes presentes no top-k).
+/// Retorna `0.0` quando `relevant_ids` está vazio ou `k == 0`.
+pub fn compute_recall_at_k(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    let mut hits = 0usize;
+    let mut seen = BTreeSet::new();
+    for id in retrieved_ids.iter().take(k) {
+        if seen.insert(id.as_str()) && relevant.contains(id.as_str()) {
+            hits += 1;
+        }
+    }
+    hits as f64 / relevant.len() as f64
+}
+
+/// Calcula o Reciprocal Rank (1 / posição_base_1 do primeiro ID relevante) até `k`.
+/// Retorna `0.0` quando nenhum documento relevante aparece no top-k.
+pub fn compute_reciprocal_rank(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    for (idx, id) in retrieved_ids.iter().take(k).enumerate() {
+        if relevant.contains(id.as_str()) {
+            return 1.0 / (idx + 1) as f64;
+        }
+    }
+    0.0
+}
+
+/// Calcula NDCG@k binário (ganho 1 para documento relevante, 0 caso contrário).
+/// Retorna `0.0` quando `relevant_ids` está vazio ou `k == 0`.
+pub fn compute_ndcg_at_k(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    let mut dcg = 0.0;
+    let mut seen = BTreeSet::new();
+    for (idx, id) in retrieved_ids.iter().take(k).enumerate() {
+        if seen.insert(id.as_str()) && relevant.contains(id.as_str()) {
+            dcg += 1.0 / ((idx + 2) as f64).log2();
+        }
+    }
+    let ideal_count = relevant.len().min(k);
+    let idcg: f64 = (0..ideal_count)
+        .map(|idx| 1.0 / ((idx + 2) as f64).log2())
+        .sum();
+    if idcg == 0.0 {
+        0.0
+    } else {
+        dcg / idcg
+    }
+}
+
 /// Unicode alphanumeric runs, lowercased; accents are preserved.
 pub fn tokenize(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())

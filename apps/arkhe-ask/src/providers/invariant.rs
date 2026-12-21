@@ -13,6 +13,7 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InclusionProof {
@@ -93,6 +94,7 @@ struct TenantSnapshot {
 pub struct InvariantRetriever<S> {
     dense: S,
     snapshots: BTreeMap<String, TenantSnapshot>,
+    reranker: Arc<dyn Reranker>,
 }
 
 impl<S: ChunkStore> InvariantRetriever<S> {
@@ -143,7 +145,17 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 },
             );
         }
-        Ok(Self { dense, snapshots })
+        Ok(Self {
+            dense,
+            snapshots,
+            reranker: Arc::new(OverlapReranker),
+        })
+    }
+
+    /// Substitui o `Reranker` aplicado após a fusão RRF.
+    pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>) -> Self {
+        self.reranker = reranker;
+        self
     }
 
     /// Attach signed corpus snapshot checkpoints (keyed by tenant id) verified against `trust`.
@@ -221,7 +233,9 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = OverlapReranker.rerank(query, fused, &snapshot.retriever.lexical)?;
+        let mut ranked = self
+            .reranker
+            .rerank(query, fused, &snapshot.retriever.lexical)?;
         ranked.truncate(k);
         for hit in ranked {
             let document = snapshot
