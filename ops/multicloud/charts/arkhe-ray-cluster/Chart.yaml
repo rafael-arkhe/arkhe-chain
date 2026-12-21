@@ -1,0 +1,6 @@
+apiVersion: v2
+name: arkhe-ray-cluster
+description: Subchart Helm declarativo para clusters Ray multi-nó com GPUs dedicadas via KubeRay Operator
+type: application
+version: 0.1.0
+appVersion: "2.40.0"
