@@ -810,7 +810,23 @@
           "minimum": 1
         },
         "imageName": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+        },
+        "postgresql": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "archive_timeout": {
+                  "type": "string",
+                  "const": "60s"
+                }
+              }
+            }
+          }
         },
         "storage": {
           "type": "object",
@@ -892,7 +908,15 @@
             "required": ["enabled"]
           },
           "then": {
-            "required": ["clusterName", "instances", "imageName", "storage", "backup", "pooler"],
+            "required": [
+              "clusterName",
+              "instances",
+              "imageName",
+              "postgresql",
+              "storage",
+              "backup",
+              "pooler"
+            ],
             "properties": {
               "clusterName": {
                 "type": "string",
@@ -904,7 +928,24 @@
               },
               "imageName": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "^(?:.+pgvector.*:16(?:\\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+              },
+              "postgresql": {
+                "type": "object",
+                "required": ["parameters"],
+                "properties": {
+                  "parameters": {
+                    "type": "object",
+                    "required": ["archive_timeout"],
+                    "properties": {
+                      "archive_timeout": {
+                        "type": "string",
+                        "const": "60s"
+                      }
+                    }
+                  }
+                }
               },
               "backup": {
                 "type": "object",

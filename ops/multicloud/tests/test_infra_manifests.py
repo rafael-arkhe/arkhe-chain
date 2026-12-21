@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jsonschema
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,13 +28,17 @@ CNPG_GITOPS_DIR = ROOT / "ops/multicloud/gitops/cnpg"
 CNPG_KUSTOMIZATION = CNPG_GITOPS_DIR / "kustomization.yaml"
 CNPG_MANIFESTS = CNPG_GITOPS_DIR / "cluster-and-pooler.yaml"
 CNPG_AZURE_OVERLAY = CNPG_GITOPS_DIR / "overlays/azure/kustomization.yaml"
+CNPG_APPLICATIONSET = ROOT / "ops/multicloud/gitops/applicationsets/cnpg-data-plane.yaml"
 CNPG_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
+PITR_WAL_PROFILE = ROOT / "ops/multicloud/postgres/pitr-wal-profile.yaml"
 ARKHE_SERVICE_SCHEMA = ROOT / "ops/multicloud/charts/arkhe-service/values.schema.json"
 ARKHE_SERVICE_VALUES = ROOT / "ops/multicloud/charts/arkhe-service/values.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
+ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
+CUSTODY_MAIN_RS = ROOT / "apps/arkhe-custody/src/main.rs"
 
 COMPOSE_FILES = (
     ROOT / "docker-compose.yml",
@@ -464,7 +469,13 @@ class InfraManifestTests(unittest.TestCase):
 
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
-        for path in (CNPG_KUSTOMIZATION, CNPG_MANIFESTS, CNPG_AZURE_OVERLAY, CNPG_APP_PROJECT):
+        for path in (
+            CNPG_KUSTOMIZATION,
+            CNPG_MANIFESTS,
+            CNPG_AZURE_OVERLAY,
+            CNPG_APPLICATIONSET,
+            CNPG_APP_PROJECT,
+        ):
             self.assertTrue(path.is_file(), f"Manifesto CNPG ausente: {path.relative_to(ROOT)}")
             self.assertNotIn(
                 b"\r\n",
@@ -484,11 +495,29 @@ class InfraManifestTests(unittest.TestCase):
         by_kind = {doc.get("kind"): doc for doc in docs}
         self.assertEqual(set(by_kind.keys()), {"Cluster", "ScheduledBackup", "Pooler"})
 
-        # 2. Cluster CNPG com PITR contínuo via barmanObjectStore (S3)
+        # 2. Cluster CNPG com imagem PG16 + pgvector, archive_timeout 60s e PITR via barmanObjectStore (S3)
+        pgvector_pg16_re = re.compile(
+            r"^(?:.+pgvector.*:16(?:\.[0-9]+)?(?:[-._a-zA-Z0-9]+)?|.+:16(?:\.[0-9]+)?-pgvector(?:[-._a-zA-Z0-9]+)?)(?:@sha256:[a-f0-9]{64})?$"
+        )
         cluster = by_kind["Cluster"]
         self.assertEqual(cluster.get("apiVersion"), "postgresql.cnpg.io/v1")
         cluster_spec = cluster.get("spec", {})
         self.assertGreaterEqual(cluster_spec.get("instances", 0), 2)
+        cluster_image = str(cluster_spec.get("imageName", ""))
+        self.assertRegex(
+            cluster_image,
+            pgvector_pg16_re,
+            f"Cluster CNPG deve usar imagem PG16 com pgvector (obtido: {cluster_image!r})",
+        )
+        pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
+        expected_archive_timeout = pitr_profile["spec"]["postgresql"]["archive_timeout"]
+        self.assertEqual(expected_archive_timeout, "60s")
+        pg_params = cluster_spec.get("postgresql", {}).get("parameters", {})
+        self.assertEqual(
+            pg_params.get("archive_timeout"),
+            expected_archive_timeout,
+            "Cluster CNPG deve alinhar archive_timeout=60s com pitr-wal-profile.yaml",
+        )
         backup = cluster_spec.get("backup", {})
         self.assertTrue(backup.get("retentionPolicy"))
         barman = backup.get("barmanObjectStore", {})
@@ -528,7 +557,7 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("blob.core.windows.net", patch_text)
         self.assertIn("azureCredentials", patch_text)
 
-        # 6. AppProject ArgoCD libera recursos postgresql.cnpg.io
+        # 6. AppProject e ApplicationSet ArgoCD reconciliam ops/multicloud/gitops/cnpg (AWS base / overlay Azure)
         app_project = yaml.safe_load(CNPG_APP_PROJECT.read_text(encoding="utf-8"))
         wl = {
             (item.get("group"), item.get("kind"))
@@ -542,11 +571,41 @@ class InfraManifestTests(unittest.TestCase):
             }.issubset(wl)
         )
 
-        # 7. Schema Helm e values.yaml preservam contrato CNPG fail-closed
+        cnpg_appset = yaml.safe_load(CNPG_APPLICATIONSET.read_text(encoding="utf-8"))
+        self.assertEqual(cnpg_appset.get("apiVersion"), "argoproj.io/v1alpha1")
+        self.assertEqual(cnpg_appset.get("kind"), "ApplicationSet")
+        appset_spec = cnpg_appset.get("spec", {})
+        self.assertTrue(appset_spec.get("goTemplate"))
+        generators = appset_spec.get("generators", [])
+        self.assertGreater(len(generators), 0)
+        cluster_selector = generators[0].get("clusters", {}).get("selector", {})
+        self.assertEqual(cluster_selector.get("matchLabels", {}).get("arkhe.io/plane"), "data")
+        cloud_exprs = [
+            expr
+            for expr in cluster_selector.get("matchExpressions", [])
+            if expr.get("key") == "arkhe.io/cloud"
+        ]
+        self.assertEqual(len(cloud_exprs), 1)
+        self.assertEqual(set(cloud_exprs[0].get("values", [])), {"aws", "azure"})
+        template_spec = appset_spec.get("template", {}).get("spec", {})
+        self.assertEqual(template_spec.get("project"), "arkhe")
+        source_path = str(template_spec.get("source", {}).get("path", ""))
+        self.assertIn("ops/multicloud/gitops/cnpg", source_path)
+        self.assertIn("ops/multicloud/gitops/cnpg/overlays/azure", source_path)
+        self.assertEqual(template_spec.get("destination", {}).get("namespace"), "arkhe-system")
+
+        # 7. Schema Helm e values.yaml preservam contrato CNPG fail-closed (pgvector PG16 + archive_timeout 60s)
         schema = json.loads(ARKHE_SERVICE_SCHEMA.read_text(encoding="utf-8"))
         cnpg_schema = schema["properties"]["cnpg"]
         then_clause = cnpg_schema["allOf"][0]["then"]
         self.assertEqual(then_clause["properties"]["instances"]["minimum"], 2)
+        self.assertIn("pgvector", then_clause["properties"]["imageName"].get("pattern", ""))
+        self.assertEqual(
+            then_clause["properties"]["postgresql"]["properties"]["parameters"]["properties"][
+                "archive_timeout"
+            ]["const"],
+            "60s",
+        )
         self.assertEqual(
             then_clause["properties"]["pooler"]["properties"]["poolMode"]["const"],
             "transaction",
@@ -557,14 +616,51 @@ class InfraManifestTests(unittest.TestCase):
         )
         values = yaml.safe_load(ARKHE_SERVICE_VALUES.read_text(encoding="utf-8"))
         self.assertFalse(values["cnpg"]["enabled"])
+        self.assertRegex(
+            str(values["cnpg"].get("imageName", "")),
+            pgvector_pg16_re,
+            "values.yaml cnpg.imageName deve usar imagem PG16 com pgvector",
+        )
+        self.assertEqual(
+            values["cnpg"].get("postgresql", {}).get("parameters", {}).get("archive_timeout"),
+            "60s",
+            "values.yaml cnpg.postgresql.parameters.archive_timeout deve ser '60s'",
+        )
         self.assertEqual(values["cnpg"]["pooler"]["poolMode"], "transaction")
+
+        # Validação negativa fail-closed no schema CNPG (rejeita imagem sem pgvector e archive_timeout != 60s)
+        valid_cnpg_enabled = {
+            **values["cnpg"],
+            "enabled": True,
+            "backup": {
+                **values["cnpg"]["backup"],
+                "destinationPath": "s3://arkhe-postgres-wal-pitr/aws",
+            },
+        }
+        jsonschema.validate(instance=valid_cnpg_enabled, schema=cnpg_schema)
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={
+                    **valid_cnpg_enabled,
+                    "imageName": "ghcr.io/cloudnative-pg/postgresql:16.4",
+                },
+                schema=cnpg_schema,
+            )
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(
+                instance={
+                    **valid_cnpg_enabled,
+                    "postgresql": {"parameters": {"archive_timeout": "5min"}},
+                },
+                schema=cnpg_schema,
+            )
 
         # 8. Dev local (ops/jobplan/docker-compose.yml) sem WAL-G e com PgBouncer em transaction mode
         jobplan_compose = yaml.safe_load(JOBPLAN_COMPOSE.read_text(encoding="utf-8"))
         jobplan_services = set(jobplan_compose.get("services", {}).keys())
         self.assertNotIn("wal-g", jobplan_services)
 
-        # 9. apps/arkhe-ask aplica statement_cache_capacity(0) para PgBouncer transaction mode
+        # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody) aplicam statement_cache_capacity(0)
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
@@ -572,6 +668,21 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_src)
         self.assertIn("http_pool_cfg\n            .connect(&database_url)", main_src)
         self.assertIn("DbPoolConfig::http_from_env()", pgvector_src)
+
+        arkhe_sql_pool_src = ARKHE_SQL_POOL_RS.read_text(encoding="utf-8")
+        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", arkhe_sql_pool_src)
+        self.assertIn("ARKHE_PG_TRANSACTION_POOLING", arkhe_sql_pool_src)
+        self.assertIn("PgConnectOptions::from_str(database_url)?", arkhe_sql_pool_src)
+        self.assertIn(".statement_cache_capacity(", arkhe_sql_pool_src)
+        self.assertIn(".connect_with(", arkhe_sql_pool_src)
+
+        custody_main_src = CUSTODY_MAIN_RS.read_text(encoding="utf-8")
+        self.assertIn("arkhe_sql::pool::connect", custody_main_src)
+        self.assertNotIn(
+            "PgPoolOptions::new()",
+            custody_main_src,
+            "apps/arkhe-custody/src/main.rs não deve duplicar PgPoolOptions::new(); usar arkhe_sql::pool::connect",
+        )
 
     def test_global_lb_cdn_cache_rules_and_purge_contract(self):
         self.assertTrue(GLOBAL_LB_TF.is_file(), f"Módulo ausente: {GLOBAL_LB_TF}")
