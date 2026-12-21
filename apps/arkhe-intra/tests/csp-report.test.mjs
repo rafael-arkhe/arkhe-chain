@@ -8,6 +8,8 @@ import {
   DAY_MS,
   DEDUP_WINDOW_MS,
   LOW_VOLUME_THRESHOLD,
+  MAX_CSP_REPORT_BYTES,
+  MAX_REPORTS_PER_BATCH,
   MAX_SUMMARY_PATTERNS_PER_DAY,
   buildPatternKey,
   classifyReport,
@@ -15,6 +17,7 @@ import {
   evaluatePersistedPromotionWindow,
   evaluatePromotionWindow,
   flushPendingReports,
+  normalizeCspReportPayload,
   persistSummaryRecord,
   readPersistedSummaries,
   recordSummaryInMemory,
@@ -387,6 +390,131 @@ test('persistência em SQLite respeita o teto de 512 padrões por dia e sobreviv
     assert.equal(promo.eligible, true);
   } finally {
     closeCspReportStore(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/csp-report rejeita payloads acima de MAX_CSP_REPORT_BYTES com 413 e limita lotes a MAX_REPORTS_PER_BATCH', async () => {
+  const dataDir = makeTempDataDir('arkhe-csp-limits-');
+  const prevDir = process.env.ARKHE_INTRA_DATA_DIR;
+  process.env.ARKHE_INTRA_DATA_DIR = dataDir;
+
+  try {
+    const { POST } = await import('../app/api/csp-report/route.ts');
+
+    // 1) Corpo > 64 KiB com header Content-Length explícito -> 413 antes do JSON.parse
+    const oversizedWithHeaderBody = 'x'.repeat(MAX_CSP_REPORT_BYTES + 1);
+    const reqWithHeader = new Request(`${SELF_ORIGIN}/api/csp-report`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/csp-report',
+        'content-length': String(Buffer.byteLength(oversizedWithHeaderBody)),
+      },
+      body: oversizedWithHeaderBody,
+    });
+    const resWithHeader = await POST(reqWithHeader);
+    assert.equal(resWithHeader.status, 413);
+
+    // 2) Corpo > 64 KiB sem header Content-Length (streaming por chunks) -> 413 antes do JSON.parse
+    let pulledChunks = 0;
+    const chunkPayload = new Uint8Array(8 * 1024).fill(0x61); // 8 KiB de 'a'
+    const streamWithoutLength = new ReadableStream({
+      pull(controller) {
+        pulledChunks += 1;
+        if (pulledChunks <= 12) {
+          controller.enqueue(chunkPayload);
+        } else {
+          controller.close();
+        }
+      },
+    });
+    const reqWithoutHeader = new Request(`${SELF_ORIGIN}/api/csp-report`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/csp-report' },
+      body: streamWithoutLength,
+      duplex: 'half',
+    });
+    assert.equal(reqWithoutHeader.headers.get('content-length'), null);
+    const resWithoutHeader = await POST(reqWithoutHeader);
+    assert.equal(resWithoutHeader.status, 413);
+    assert.ok(
+      pulledChunks < 12,
+      `leitura em streaming deve interromper assim que exceder 64 KiB (chunks lidos: ${pulledChunks})`,
+    );
+
+    // 3) Content-Length subestimado mas corpo em streaming > 64 KiB -> 413
+    const spoofedBody = JSON.stringify({
+      'csp-report': {
+        'effective-directive': 'script-src',
+        'blocked-uri': `https://spoof.example/${'b'.repeat(MAX_CSP_REPORT_BYTES)}`,
+      },
+    });
+    const reqSpoofedLength = new Request(`${SELF_ORIGIN}/api/csp-report`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/csp-report',
+        'content-length': '16',
+      },
+      body: spoofedBody,
+    });
+    const resSpoofed = await POST(reqSpoofedLength);
+    assert.equal(resSpoofed.status, 413);
+
+    await flushPendingReports();
+    assert.equal(readPersistedSummaries({ dataDir }).length, 0);
+
+    // 4) Corpo exatamente igual a MAX_CSP_REPORT_BYTES (64 KiB) -> aceito (204)
+    const baseExactPayload = JSON.stringify({
+      'csp-report': {
+        'document-uri': `${SELF_ORIGIN}/exact`,
+        'effective-directive': 'script-src',
+        'blocked-uri': 'https://exact-limit.example/a.js',
+        'source-file': '',
+      },
+    });
+    const padBytes = MAX_CSP_REPORT_BYTES - Buffer.byteLength(baseExactPayload);
+    assert.ok(padBytes > 0);
+    const exactPayload = `${baseExactPayload}${' '.repeat(padBytes)}`;
+    assert.equal(Buffer.byteLength(exactPayload), MAX_CSP_REPORT_BYTES);
+    const exactRes = await POST(makeCspRequest(exactPayload, 'application/csp-report'));
+    assert.equal(exactRes.status, 204);
+    await flushPendingReports();
+    assert.equal(readPersistedSummaries({ dataDir }).length, 1);
+
+    // 5) Lote com 200 itens em normalizeCspReportPayload normaliza no máximo MAX_REPORTS_PER_BATCH (64) sem lançar exceção
+    const largeBatch = Array.from({ length: 200 }, (_, i) => ({
+      type: 'csp-violation',
+      url: `${SELF_ORIGIN}/lote`,
+      body: {
+        effectiveDirective: 'img-src',
+        blockedURL: `https://b${i}.ex/i.png`,
+      },
+    }));
+    const normalizedBatch = normalizeCspReportPayload(largeBatch);
+    assert.equal(normalizedBatch.length, MAX_REPORTS_PER_BATCH);
+    assert.equal(normalizedBatch[0]['blocked-uri'], 'https://b0.ex/i.png');
+    assert.equal(
+      normalizedBatch[MAX_REPORTS_PER_BATCH - 1]['blocked-uri'],
+      `https://b${MAX_REPORTS_PER_BATCH - 1}.ex/i.png`,
+    );
+
+    // 6) POST /api/csp-report com lote de 200 itens (< 64 KiB) responde 204 e persiste no máximo 64 entradas
+    const batchJson = JSON.stringify(largeBatch);
+    assert.ok(
+      Buffer.byteLength(batchJson) <= MAX_CSP_REPORT_BYTES,
+      'lote de teste deve caber no limite de 64 KiB',
+    );
+    const batchRes = await POST(makeCspRequest(batchJson, 'application/reports+json'));
+    assert.equal(batchRes.status, 204);
+    await flushPendingReports();
+
+    const persistedAfterBatch = readPersistedSummaries({ dataDir });
+    // 1 entrada do teste exato + no máximo 64 entradas do lote de 200 itens
+    assert.equal(persistedAfterBatch.length, 1 + MAX_REPORTS_PER_BATCH);
+  } finally {
+    closeCspReportStore(dataDir);
+    if (prevDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
+    else process.env.ARKHE_INTRA_DATA_DIR = prevDir;
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

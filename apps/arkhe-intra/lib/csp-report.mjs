@@ -7,6 +7,8 @@ export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
 export const PROMOTION_WINDOW_DAYS = 7;
 export const DAY_MS = 24 * 60 * 60 * 1000;
+export const MAX_CSP_REPORT_BYTES = 64 * 1024;
+export const MAX_REPORTS_PER_BATCH = 64;
 
 const EXTENSION_SCHEMES = [
   'chrome-extension://',
@@ -86,8 +88,84 @@ export function normalizeReportEntry(item) {
   };
 }
 
+/**
+ * @typedef {{ ok: true; data: unknown } | { ok: false; reason: 'PAYLOAD_TOO_LARGE' | 'INVALID_JSON' }} BoundedJsonBodyResult
+ */
+
+/**
+ * Lê e analisa o corpo JSON de uma requisição respeitando um limite rígido de bytes.
+ *
+ * @param {Request} request
+ * @param {number} [maxBytes]
+ * @returns {Promise<BoundedJsonBodyResult>}
+ */
+export async function readBoundedJsonBody(request, maxBytes = MAX_CSP_REPORT_BYTES) {
+  const limit =
+    typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
+      ? maxBytes
+      : MAX_CSP_REPORT_BYTES;
+
+  const contentLengthHeader = request?.headers?.get?.('content-length');
+  if (typeof contentLengthHeader === 'string') {
+    const trimmed = contentLengthHeader.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > limit) {
+      await request.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: 'PAYLOAD_TOO_LARGE' };
+    }
+  }
+
+  if (!request?.body || typeof request.body.getReader !== 'function') {
+    return { ok: false, reason: 'INVALID_JSON' };
+  }
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      const chunk =
+        value instanceof Uint8Array
+          ? value
+          : new TextEncoder().encode(String(value));
+      totalBytes += chunk.byteLength;
+      if (totalBytes > limit) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: 'PAYLOAD_TOO_LARGE' };
+      }
+      chunks.push(chunk);
+    }
+  } catch {
+    return { ok: false, reason: 'INVALID_JSON' };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignora caso o reader já tenha sido liberado/cancelado
+    }
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const text = new TextDecoder().decode(combined);
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, reason: 'INVALID_JSON' };
+  }
+}
+
 export function normalizeCspReportPayload(raw) {
-  const entries = Array.isArray(raw) ? raw : [raw];
+  const entries = (Array.isArray(raw) ? raw : [raw]).slice(0, MAX_REPORTS_PER_BATCH);
   const normalized = [];
   for (const item of entries) {
     const entry = normalizeReportEntry(item);
