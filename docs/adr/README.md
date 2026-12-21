@@ -42,12 +42,12 @@ Este diretório centraliza todos os **31 Architecture Decision Records (ADRs)** 
 
 ## Notas de Migração
 
-- Todos os novos ADRs devem ser criados diretamente em `docs/adr/` a partir de `ADR-031`, redigidos em `pt-BR` canônico conforme [`ADR-021`](ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md).
+- Todos os novos ADRs devem ser criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`), redigidos em `pt-BR` canônico conforme [`ADR-021`](ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md).
 - Os pacotes selados de referência (`storage/sql` e `verification`) mantêm seus guias complementares em [`docs/selados/storage-sql.md`](../selados/storage-sql.md) e [`docs/selados/verification-docs.md`](../selados/verification-docs.md).
 
 ## Como Criar um Novo ADR
 
-1. Copie [`docs/adr/0000-template.md`](0000-template.md) para `docs/adr/ADR-<NÚMERO>-<slug-em-kebab-case>.md`, escolhendo o próximo número sequencial livre (a partir de `ADR-031`).
+1. Copie [`docs/adr/0000-template.md`](0000-template.md) para `docs/adr/ADR-<NÚMERO>-<slug-em-kebab-case>.md`, escolhendo o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`).
 2. Redija o documento em **`pt-BR` canônico** (`ADR-021`), incluindo cabeçalho `Status:` válido (`Proposto`, `Aceito`, `Depreciado` ou `Substituído`) e todas as seções obrigatórias (`Contexto`, `Decisão`, `Alternativas Rejeitadas`, `Consequências` e `Validação e Testes Consumidores`).
 3. Adicione a entrada correspondente na tabela **Índice Mestre** deste arquivo (`docs/adr/README.md`) com data no formato `AAAA-MM-DD`.
 4. Valide localmente antes de abrir o PR:
