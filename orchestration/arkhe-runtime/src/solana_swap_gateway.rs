@@ -72,6 +72,7 @@ pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
 pub const SWAP_CHECKPOINT_SCHEMA: &str = "arkhe-solana-swap-checkpoint/v1";
 pub const SWAP_CONFIRMATION_SCHEMA: &str = "arkhe-solana-swap-confirmation/v1";
 pub const RUST_SWAP_AUTHORITY: &str = "arkhe-verify-core/solana_swap/v1";
+pub const SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT: &str = "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT";
 
 pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
 

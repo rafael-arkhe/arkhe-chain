@@ -26,6 +26,31 @@ pub const ATA_RENT_EXEMPT_LAMPORTS: u64 = 2_039_280;
 pub const DEFAULT_CU_PER_INSTRUCTION: u64 = 200_000;
 pub const MAX_CU_LIMIT: u64 = 1_400_000;
 
+/// Protocol maximum serialized Solana transaction packet size in bytes (IPv6 MTU budget).
+pub const SOLANA_MAX_PACKET_DATA_SIZE: usize = 1232;
+
+/// Policy violation / error code emitted when a serialized Solana transaction exceeds
+/// [`SOLANA_MAX_PACKET_DATA_SIZE`] (1232 bytes).
+pub const TX_PACKET_SIZE_EXCEEDED: &str = "TX_PACKET_SIZE_EXCEEDED";
+
+fn compact_u16_len(v: u16) -> usize {
+    if v < 0x80 {
+        1
+    } else if v < 0x4000 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Computes the exact serialized Solana wire transaction size in bytes:
+/// `compact_u16_len(num_required_signatures) + 64 * num_required_signatures + message_len`.
+pub fn serialized_transaction_wire_size(num_required_signatures: u8, message_len: usize) -> usize {
+    compact_u16_len(u16::from(num_required_signatures))
+        .saturating_add(64usize.saturating_mul(usize::from(num_required_signatures)))
+        .saturating_add(message_len)
+}
+
 const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
 pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -2266,6 +2291,7 @@ pub struct CompiledMessageV0Artifact {
     pub sha256: String,
     pub blake3: String,
     pub byte_length: usize,
+    pub serialized_tx_byte_length: usize,
     pub static_account_count: usize,
     pub alt_lookup_count: usize,
 }
@@ -2452,6 +2478,7 @@ pub fn compile_solana_message_v0(
     let blake3 = hex::encode(crate::hash::blake3_256(&buf));
     let compiled_message_base64 = base64_encode(&buf);
     let byte_length = buf.len();
+    let serialized_tx_byte_length = serialized_transaction_wire_size(num_req_sigs, byte_length);
 
     Ok(CompiledMessageV0Artifact {
         compiled_message_bytes: buf,
@@ -2459,6 +2486,7 @@ pub fn compile_solana_message_v0(
         sha256,
         blake3,
         byte_length,
+        serialized_tx_byte_length,
         static_account_count: static_strs.len(),
         alt_lookup_count: wire_lookups.len(),
     })
