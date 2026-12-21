@@ -34,6 +34,8 @@ class HTNState:
     legal_actions: frozenset[str]
     recalled_receipts: tuple[Any, ...] = ()
     action_outcomes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    task_domain_id: str | None = None
+    task_schema_digest: str | None = None
 
     def last_recalled_action(self) -> str | None:
         if not self.recalled_receipts:
@@ -750,7 +752,30 @@ class HierarchicalPlanner:
         anchored_episodes: Sequence[AnchoredEpisode | AnchoredReceipt | Mapping[str, Any]]
         | None = None,
         strict_onchain_finality: bool = True,
+        task_embedding: Any | None = None,
+        schema_digest: str | None = None,
     ) -> dict:
+        task_domain_id: str | None = None
+        resolved_schema_digest: str | None = None
+        if task_embedding is not None:
+            raw_domain = getattr(task_embedding, "domain_id", None)
+            raw_digest = getattr(task_embedding, "schema_digest", None)
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                raise ValueError("`task_embedding.domain_id` deve ser não vazio")
+            if not isinstance(raw_digest, str) or not raw_digest.strip():
+                raise ValueError("`task_embedding.schema_digest` deve ser não vazio")
+            task_domain_id = raw_domain.strip()
+            resolved_schema_digest = raw_digest.strip()
+        if schema_digest is not None:
+            cleaned_digest = schema_digest.strip() if isinstance(schema_digest, str) else ""
+            if not cleaned_digest:
+                raise ValueError("`schema_digest` deve ser uma string não vazia")
+            if resolved_schema_digest is not None and resolved_schema_digest != cleaned_digest:
+                raise ValueError(
+                    "`schema_digest` explícito diverge de `task_embedding.schema_digest`"
+                )
+            resolved_schema_digest = cleaned_digest
+
         effective_horizon = max(1, int(horizon))
         effective_depth = (
             self.max_htn_depth if max_htn_depth is None else max(1, int(max_htn_depth))
@@ -795,6 +820,8 @@ class HierarchicalPlanner:
             legal_actions=legal,
             recalled_receipts=combined_recalled,
             action_outcomes=action_outcomes,
+            task_domain_id=task_domain_id,
+            task_schema_digest=resolved_schema_digest,
         )
 
         htn_context = {
@@ -802,6 +829,8 @@ class HierarchicalPlanner:
             "anchor": anchor,
             "telemetry": telemetry,
             "saturation_now": saturation_now,
+            "task_domain_id": task_domain_id,
+            "task_schema_digest": resolved_schema_digest,
         }
         matched_method, htn_trace = self._select_htn_method(
             goal=goal,
@@ -934,6 +963,8 @@ class HierarchicalPlanner:
             "htn_fallback": htn_fallback,
             "htn_preconditions_trace": htn_trace,
             "anchored_episodes_considered": len(eligible_episodes),
+            "task_domain_id": task_domain_id,
+            "schema_digest": resolved_schema_digest,
             "htn": {
                 "applied_methods": list(decomposition.applied_methods),
                 "skipped_methods": list(decomposition.skipped_methods),
@@ -943,5 +974,7 @@ class HierarchicalPlanner:
                 "recalled_receipt_count": len(recalled_tuple),
                 "anchored_episodes_considered": len(eligible_episodes),
                 "declarative_trace": htn_trace,
+                "task_domain_id": task_domain_id,
+                "schema_digest": resolved_schema_digest,
             },
         }
