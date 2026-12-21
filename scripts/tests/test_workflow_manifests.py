@@ -130,6 +130,57 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             )
             self.assertEqual(audit_workflow_manifests(wf, tmp_root), [])
 
+    def test_agievm_downstream_quadratic_agi_gate_contract(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "agievm-contracts.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        jobs = doc.get("jobs", {})
+        self.assertIn("agievm-downstream-quadratic-agi", jobs)
+        job = jobs["agievm-downstream-quadratic-agi"]
+
+        self.assertEqual(job.get("permissions"), {"contents": "read"})
+        self.assertEqual(job.get("needs"), "changes")
+        self.assertIn("needs.changes.outputs.affected == 'true'", str(job.get("if", "")))
+
+        steps = job.get("steps", [])
+        self.assertIsInstance(steps, list)
+
+        app_token_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/create-github-app-token@")
+        ]
+        self.assertEqual(len(app_token_steps), 1)
+        app_with = app_token_steps[0].get("with", {})
+        self.assertEqual(app_with.get("owner"), "rafael-arkhe")
+        self.assertEqual(app_with.get("repositories"), "quadratic-agi")
+        self.assertEqual(app_with.get("permission-contents"), "read")
+
+        downstream_checkouts = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/checkout@")
+            and isinstance(step.get("with"), dict)
+            and step["with"].get("repository") == "rafael-arkhe/quadratic-agi"
+        ]
+        self.assertEqual(len(downstream_checkouts), 1)
+        self.assertIs(downstream_checkouts[0]["with"].get("persist-credentials"), False)
+        self.assertEqual(downstream_checkouts[0]["with"].get("path"), ".downstream/quadratic-agi")
+
+        run_scripts = "\n".join(
+            str(step.get("run", "")) for step in steps if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn("scripts/check_agievm_abi_drift.py --canonical-manifest", run_scripts)
+        self.assertIn("tools/agievm_verifier/tests/", run_scripts)
+        self.assertIn("packages/agievm-client/tests/", run_scripts)
+        self.assertIn("venv-agievm-verifier", run_scripts)
+        self.assertIn("venv-agievm-client", run_scripts)
+
 
 if __name__ == "__main__":
     unittest.main()
