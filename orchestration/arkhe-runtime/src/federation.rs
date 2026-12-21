@@ -57,7 +57,8 @@ use arkhe_kernel::{
     AuthorizationDecision, ContainmentGate,
 };
 use arkhe_lease_distributor::{
-    keccak256_bytes, OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+    keccak256_bytes, EvmJsonRpcSeamS7AuthorityPublisher, OnChainAuthorityGrant,
+    OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
 };
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AcalEpistemicAttestationClaim, AuthorityTokenClaim,
@@ -239,6 +240,7 @@ pub struct FederationConfig {
     pub quarantine_allowed_peers: Vec<String>,
     pub correlated_audit_path: Option<PathBuf>,
     pub emergent_policy_budget: EmergentPolicyBudget,
+    pub seam_s7: Option<SeamS7PublisherConfig>,
 }
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
@@ -380,6 +382,9 @@ impl FederationConfig {
                         .into(),
                 ));
             }
+        }
+        if let Some(ref seam_s7) = self.seam_s7 {
+            seam_s7.validate()?;
         }
         Ok(())
     }
@@ -603,6 +608,7 @@ impl FederationConfig {
             }
         }
 
+        let seam_s7 = SeamS7PublisherConfig::from_env()?;
         let quorum_n = regional_hubs.len();
         let cfg = Self {
             instance_id,
@@ -620,6 +626,7 @@ impl FederationConfig {
             quarantine_allowed_peers,
             correlated_audit_path,
             emergent_policy_budget,
+            seam_s7,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -713,6 +720,220 @@ impl Default for SeamS7EnvelopeConfig {
     }
 }
 
+/// Configuração do publicador off-chain L9 -> Seam S7 (`SeamS7AuthorityVerifier.sol`)
+/// vinculada ao protocolo de refutação pré-registrado (`prereg_refutation_hash != [0u8; 32]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeamS7PublisherConfig {
+    pub rpc_url: String,
+    pub contract_address: String,
+    pub governance_from: String,
+    pub strict: bool,
+    pub envelope: SeamS7EnvelopeConfig,
+    pub prereg_refutation_hash: [u8; 32],
+}
+
+fn is_valid_non_zero_evm_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    let Some(hex_part) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    if hex_part.len() != 40 {
+        return false;
+    }
+    match hex::decode(hex_part) {
+        Ok(bytes) if bytes.len() == 20 => bytes.iter().any(|&b| b != 0),
+        _ => false,
+    }
+}
+
+fn decode_non_zero_bytes32_env(var: &str) -> Result<[u8; 32], String> {
+    let raw = env::var(var)
+        .map_err(|_| format!("FAIL_CLOSED: {var} é obrigatório para publicação Seam S7"))?;
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes =
+        hex::decode(hex_part).map_err(|e| format!("FAIL_CLOSED: hex inválido em {var}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {var} deve ter 32 bytes (64 caracteres hex)"))?;
+    if arr == [0u8; 32] {
+        return Err(format!("FAIL_CLOSED: {var} não pode ser nulo ([0u8; 32])"));
+    }
+    Ok(arr)
+}
+
+fn parse_env_bool_strict(var: &str) -> Result<Option<bool>, String> {
+    let Ok(raw) = env::var(var) else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    match normalized.as_str() {
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
+        _ => Err(format!(
+            "FAIL_CLOSED: valor booleano inválido em {var}: '{raw}'"
+        )),
+    }
+}
+
+impl SeamS7PublisherConfig {
+    /// Carrega a configuração do publicador off-chain L9 -> Seam S7 a partir das variáveis
+    /// de ambiente `ARKHE_SEAM_S7_*`. Retorna `Ok(None)` somente quando nenhuma variável
+    /// `ARKHE_SEAM_S7_*` está definida e `ARKHE_SEAM_S7_STRICT` não está ativo.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let strict = parse_env_bool_strict("ARKHE_SEAM_S7_STRICT")?.unwrap_or(false);
+        let rpc_url = env::var("ARKHE_SEAM_S7_RPC_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let contract_address = env::var("ARKHE_SEAM_S7_CONTRACT_ADDRESS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let governance_from = env::var("ARKHE_SEAM_S7_GOVERNANCE_FROM")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let has_prereg = env::var("ARKHE_SEAM_S7_PREREG_REFUTATION_HASH")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_chain_id = env::var("ARKHE_SEAM_S7_CHAIN_ID")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_max_latency = env::var("ARKHE_SEAM_S7_MAX_LATENCY_MS")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let has_hw_profile = env::var("ARKHE_SEAM_S7_HARDWARE_PROFILE_HASH")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        if !strict
+            && rpc_url.is_none()
+            && contract_address.is_none()
+            && governance_from.is_none()
+            && !has_prereg
+            && !has_chain_id
+            && !has_max_latency
+            && !has_hw_profile
+        {
+            return Ok(None);
+        }
+
+        let rpc_url = rpc_url.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_RPC_URL é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let contract_address = contract_address.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_CONTRACT_ADDRESS é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let governance_from = governance_from.ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_SEAM_S7_GOVERNANCE_FROM é obrigatório quando Seam S7 está habilitado"
+                .to_string()
+        })?;
+        let prereg_refutation_hash =
+            decode_non_zero_bytes32_env("ARKHE_SEAM_S7_PREREG_REFUTATION_HASH")?;
+
+        let default_envelope = SeamS7EnvelopeConfig::default();
+        let chain_id = match env::var("ARKHE_SEAM_S7_CHAIN_ID") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("FAIL_CLOSED: ARKHE_SEAM_S7_CHAIN_ID inválido: {e}"))?,
+            _ => default_envelope.chain_id,
+        };
+        let max_latency_ms = match env::var("ARKHE_SEAM_S7_MAX_LATENCY_MS") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("FAIL_CLOSED: ARKHE_SEAM_S7_MAX_LATENCY_MS inválido: {e}"))?,
+            _ => default_envelope.max_latency_ms,
+        };
+        let hardware_profile_hash = if has_hw_profile {
+            decode_non_zero_bytes32_env("ARKHE_SEAM_S7_HARDWARE_PROFILE_HASH")?
+        } else {
+            default_envelope.hardware_profile_hash
+        };
+
+        let cfg = Self {
+            rpc_url,
+            contract_address,
+            governance_from,
+            strict,
+            envelope: SeamS7EnvelopeConfig {
+                chain_id,
+                max_latency_ms,
+                hardware_profile_hash,
+                token_ttl_secs: default_envelope.token_ttl_secs,
+            },
+            prereg_refutation_hash,
+        };
+        cfg.validate()
+            .map_err(|e| format!("FAIL_CLOSED: configuração Seam S7 inválida: {e}"))?;
+        Ok(Some(cfg))
+    }
+
+    /// Valida em modo fail-closed os parâmetros de conexão, endereços EVM, envelope e
+    /// `prereg_refutation_hash` não nulo do publicador Seam S7.
+    pub fn validate(&self) -> Result<(), FederationError> {
+        let rpc = self.rpc_url.trim();
+        if !(rpc.starts_with("http://") || rpc.starts_with("https://")) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.rpc_url deve iniciar com http:// ou https://".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.contract_address) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.contract_address deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.governance_from) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.governance_from deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if self.prereg_refutation_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.prereg_refutation_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.chain_id == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.chain_id deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.max_latency_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.max_latency_ms deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.hardware_profile_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.hardware_profile_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.token_ttl_secs == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.token_ttl_secs deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
 /// revogação em cascata sob quarentena L10 ou revogação L9.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -724,6 +945,7 @@ pub struct PublishedSeamS7Authority {
     pub signer_key: [u8; 32],
     pub commit_certificate_digest: [u8; 32],
     pub expires_at: u64,
+    pub prereg_refutation_hash: [u8; 32],
     pub envelope: OnChainOperationalEnvelope,
     pub tx_hash: String,
 }
@@ -1469,6 +1691,7 @@ pub struct FederationCoordinator {
     seam_s7_publisher: Option<Arc<dyn SeamS7AuthorityPublisher>>,
     require_seam_s7_publisher: bool,
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
+    seam_s7_prereg_refutation_hash: [u8; 32],
     active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
 }
 
@@ -1534,6 +1757,7 @@ impl FederationCoordinator {
             seam_s7_publisher: None,
             require_seam_s7_publisher: false,
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
+            seam_s7_prereg_refutation_hash: [0u8; 32],
             active_seam_s7_authorities: Mutex::new(Vec::new()),
         })
     }
@@ -1558,6 +1782,14 @@ impl FederationCoordinator {
     #[must_use]
     pub fn with_seam_s7_envelope_config(mut self, cfg: SeamS7EnvelopeConfig) -> Self {
         self.seam_s7_envelope_config = cfg;
+        self
+    }
+
+    /// Define o digest `prereg_refutation_hash` (nunca nulo) propagado nos registros
+    /// `ISeamS7.AuthorityGrant` enviados ao contrato `SeamS7AuthorityVerifier.sol`.
+    #[must_use]
+    pub fn with_seam_s7_prereg_refutation_hash(mut self, prereg_refutation_hash: [u8; 32]) -> Self {
+        self.seam_s7_prereg_refutation_hash = prereg_refutation_hash;
         self
     }
 
@@ -2384,9 +2616,33 @@ impl FederationCoordinator {
                     config.emergent_policy_budget.clone(),
                 ))
             });
-        let coordinator = Self::try_new(config)?
+        let seam_s7_cfg = config.seam_s7.clone();
+        if let Some(ref seam_s7) = seam_s7_cfg {
+            seam_s7.validate()?;
+        } else if parse_env_bool_strict("ARKHE_SEAM_S7_STRICT")
+            .map_err(FederationError::InvalidConfig)?
+            .unwrap_or(false)
+        {
+            return Err(FederationError::InvalidConfig(
+                "ARKHE_SEAM_S7_STRICT=true exige SeamS7PublisherConfig válido (RPC, contrato, governança e prereg_refutation_hash)".into(),
+            ));
+        }
+
+        let mut coordinator = Self::try_new(config)?
             .with_audit_sink(Arc::new(sink))
             .with_emergent_aggregator(aggregator);
+        if let Some(seam_s7) = seam_s7_cfg {
+            let publisher = Arc::new(EvmJsonRpcSeamS7AuthorityPublisher::new(
+                seam_s7.rpc_url,
+                seam_s7.contract_address,
+                seam_s7.governance_from,
+            ));
+            coordinator = coordinator
+                .with_seam_s7_publisher(publisher)
+                .with_strict_seam_s7_publishing(seam_s7.strict)
+                .with_seam_s7_envelope_config(seam_s7.envelope)
+                .with_seam_s7_prereg_refutation_hash(seam_s7.prereg_refutation_hash);
+        }
         coordinator
             .logical_clock
             .store(last_clock, Ordering::Release);
@@ -3341,17 +3597,34 @@ impl FederationCoordinator {
             max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
             hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
         };
+        let seam_s7_grant = OnChainAuthorityGrant {
+            proposal_hash: proposal_digest,
+            model_id: seam_s7_model_id,
+            message_hash: intent_digest,
+            signer_key: seam_s7_signer_key,
+            token_digest: commit_cert_digest,
+            expires_at: seam_s7_expires_at,
+            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+        };
         if let Some(ref publisher) = self.seam_s7_publisher {
-            match publisher
-                .register_authority_token_with_envelope(
-                    proposal_digest,
-                    seam_s7_model_id,
+            if let Err(grant_err) = seam_s7_grant.validate() {
+                let err = FederationError::SeamS7PublicationFailed {
+                    reason: grant_err.to_string(),
+                };
+                self.record_block(
+                    store,
+                    &correlation_id,
                     intent_digest,
-                    seam_s7_signer_key,
-                    commit_cert_digest,
-                    seam_s7_expires_at,
-                    &seam_s7_envelope,
+                    policy.policy_digest,
+                    "seam_s7_publish",
+                    err.error_code(),
+                    &err.to_string(),
                 )
+                .await;
+                return Err(err);
+            }
+            match publisher
+                .register_authority_token_with_envelope(&seam_s7_grant, &seam_s7_envelope)
                 .await
             {
                 Ok(tx_hash) => {
@@ -3364,6 +3637,7 @@ impl FederationCoordinator {
                             signer_key: seam_s7_signer_key,
                             commit_certificate_digest: commit_cert_digest,
                             expires_at: seam_s7_expires_at,
+                            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
                             envelope: seam_s7_envelope.clone(),
                             tx_hash: tx_hash.clone(),
                         });

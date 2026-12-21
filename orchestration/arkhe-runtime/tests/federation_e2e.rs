@@ -806,6 +806,7 @@ async fn spawn_mesh_with_options(
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1452,6 +1453,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1801,6 +1803,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1828,6 +1831,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2506,6 +2510,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3402,6 +3407,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3645,6 +3651,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         quarantine_allowed_peers: Vec::new(),
         correlated_audit_path: None,
         emergent_policy_budget: Default::default(),
+        seam_s7: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -4633,6 +4640,7 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
     cfg.correlated_audit_path = Some(audit_path_ok.clone());
 
     let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-l9-e2e-v1");
     let envelope_cfg = SeamS7EnvelopeConfig {
         chain_id: 421_614,
         max_latency_ms: 250,
@@ -4650,7 +4658,8 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         .with_audit_sink(audit_sink_ok)
         .with_seam_s7_publisher(publisher.clone())
         .with_strict_seam_s7_publishing(true)
-        .with_seam_s7_envelope_config(envelope_cfg.clone());
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash);
 
     let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
@@ -4696,13 +4705,14 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
     {
         let calls = rpc_state.captured_calldata.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].len(), 4 + 32 * 10);
+        assert_eq!(calls[0].len(), 4 + 32 * 11);
         assert_eq!(
             &calls[0][0..4],
             &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
         );
         assert_eq!(&calls[0][4..36], &active[0].proposal_hash);
-        assert_eq!(&calls[0][292..324], &hw_profile);
+        assert_eq!(&calls[0][196..228], &prereg_refutation_hash);
+        assert_eq!(&calls[0][324..356], &hw_profile);
     }
 
     // 2. Ordem de quarentena L10 dispara revogação em cascata fail-closed via revokeAuthorityToken.
@@ -4765,7 +4775,8 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         .with_audit_sink(audit_sink_fail)
         .with_seam_s7_publisher(publisher.clone())
         .with_strict_seam_s7_publishing(true)
-        .with_seam_s7_envelope_config(envelope_cfg);
+        .with_seam_s7_envelope_config(envelope_cfg)
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash);
 
     rpc_state.fail_next_register.store(true, Ordering::SeqCst);
     let mut intent_fail = signed_intent(&gateway_key, PROTOCOL_VERSION);
@@ -4859,4 +4870,210 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
     rpc_server.abort();
     let _ = std::fs::remove_file(&audit_path_ok);
     let _ = std::fs::remove_file(&audit_path_fail);
+}
+
+#[tokio::test]
+async fn test_production_coordinator_wires_seam_s7_publisher_with_prereg_refutation_hash() {
+    use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder};
+    use arkhe_lease_distributor::{
+        keccak256_bytes, solidity_selector, REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG,
+        REVOKE_AUTHORITY_TOKEN_SIG,
+    };
+    use arkhe_runtime::federation::{SeamS7EnvelopeConfig, SeamS7PublisherConfig};
+    use axum::{extract::State, routing::post, Json, Router};
+
+    #[derive(Clone)]
+    struct MockProdSeamS7State {
+        captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    async fn handle_prod_rpc(
+        State(state): State<MockProdSeamS7State>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        assert_eq!(
+            req.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+            "eth_sendTransaction"
+        );
+        let data_hex = req["params"][0]["data"]
+            .as_str()
+            .expect("missing calldata in eth_sendTransaction");
+        let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+            .expect("valid hex calldata");
+        let idx = {
+            let mut guard = state.captured_calldata.lock().unwrap();
+            guard.push(raw);
+            guard.len()
+        };
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": format!("0x{:064x}", idx)
+        }))
+    }
+
+    let rpc_state = MockProdSeamS7State {
+        captured_calldata: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_prod_rpc))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-prod-e2e-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+    cfg.correlated_audit_path = Some(audit_path.clone());
+
+    let hw_profile = keccak256_bytes(b"arkhe-prod-kvm-sgx-profile-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prod-prereg-refutation-manifest-v1");
+
+    // 1. Falha fechada (InvalidConfig) quando strict=true com prereg_refutation_hash nulo ou RPC inválido.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.seam_s7 = Some(SeamS7PublisherConfig {
+        rpc_url: rpc_url.clone(),
+        contract_address: "0x0000000000000000000000000000000000000057".into(),
+        governance_from: "0x00000000000000000000000000000000000000aa".into(),
+        strict: true,
+        envelope: SeamS7EnvelopeConfig {
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: hw_profile,
+            token_ttl_secs: 600,
+        },
+        prereg_refutation_hash: [0u8; 32],
+    });
+    let invalid_err = match FederationCoordinator::try_new_production(bad_cfg, None) {
+        Ok(_) => panic!("prereg_refutation_hash nulo deve falhar fechado em try_new_production"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(invalid_err, FederationError::InvalidConfig(_)),
+        "expected InvalidConfig, got: {invalid_err:?}"
+    );
+
+    // 2. Bootstrap de produção com SeamS7PublisherConfig válido conecta EvmJsonRpcSeamS7AuthorityPublisher.
+    cfg.seam_s7 = Some(SeamS7PublisherConfig {
+        rpc_url,
+        contract_address: "0x0000000000000000000000000000000000000057".into(),
+        governance_from: "0x00000000000000000000000000000000000000aa".into(),
+        strict: true,
+        envelope: SeamS7EnvelopeConfig {
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: hw_profile,
+            token_ttl_secs: 600,
+        },
+        prereg_refutation_hash,
+    });
+    let coordinator = FederationCoordinator::try_new_production(cfg, None)
+        .expect("try_new_production deve inicializar com publicador Seam S7 acoplado");
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 3. Commit formal L9 emite calldata de 356 bytes com seletor canônico e prereg_refutation_hash não nulo.
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+    let outcome = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect("L9 commit em produção deve publicar AuthorityGrant de 356 bytes no Seam S7");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    let active = coordinator.active_seam_s7_authorities();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].prereg_refutation_hash, prereg_refutation_hash);
+    assert_eq!(
+        active[0].proposal_hash,
+        outcome.authority_token.proposal_digest.0
+    );
+
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 356);
+        assert_eq!(
+            &calls[0][0..4],
+            &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
+        );
+        assert_eq!(&calls[0][4..36], &active[0].proposal_hash);
+        assert_eq!(&calls[0][196..228], &prereg_refutation_hash);
+        assert_ne!(&calls[0][196..228], &[0u8; 32]);
+        assert_eq!(&calls[0][324..356], &hw_profile);
+    }
+
+    // 4. Quarentena L10 dispara revokeAuthorityToken em cascata.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut quarantine_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-prod-cascade-l10-001".into(),
+        issuer_hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        reason: "l10_prod_quarantine_revokes_seam_s7".into(),
+        coherence_score_e6: 150_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 300,
+        attestations: vec![],
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+    sign_quarantine_order(&mut quarantine_order, &gateway_key);
+    let ack = coordinator
+        .apply_network_quarantine_order(quarantine_order, now_unix)
+        .await
+        .expect("quarentena L10 deve revogar AuthorityToken no Seam S7");
+    assert!(ack.quarantine_active);
+    assert!(coordinator.active_seam_s7_authorities().is_empty());
+
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].len(), 4 + 32 * 4);
+        assert_eq!(
+            &calls[1][0..4],
+            &solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG)
+        );
+        assert_eq!(&calls[1][4..36], &active[0].proposal_hash);
+        assert_eq!(&calls[1][36..68], &active[0].model_id);
+        assert_eq!(&calls[1][68..100], &active[0].message_hash);
+        assert_eq!(&calls[1][100..132], &active[0].signer_key);
+    }
+
+    rpc_server.abort();
+    let _ = std::fs::remove_file(&audit_path);
 }
