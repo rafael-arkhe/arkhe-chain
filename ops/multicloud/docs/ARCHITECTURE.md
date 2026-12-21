@@ -8,6 +8,20 @@ não se assume que todo arkhe-ask ou Keycloak seja stateless. A sessão HTTP nã
 deve depender do filesystem efêmero de um pod. Secret externo configura cada
 serviço. Os charts não desativam autenticação nem habilitam dev-header.
 
+Para sincronização declarativa e rotação periódica de segredos sem expor valores
+literais em `values*.yaml`, o chart `arkhe-service` suporta o **External Secrets
+Operator** (`external-secrets.io/v1beta1` `ExternalSecret`) quando
+`externalSecrets.enabled=true` (desabilitado por padrão para retrocompatibilidade).
+O manifesto gerado aplica `creationPolicy: Owner`, `deletionPolicy: Retain` e
+`refreshInterval` configurável, validando em modo fail-closed o `secretStoreRef`,
+as chaves em `data` e a correspondência exata entre
+`externalSecrets.targetSecretName` e `configSecret`. Os provedores suportados via
+`ClusterSecretStore`/`SecretStore` são:
+
+* **HashiCorp Vault** (autenticação Kubernetes/JWT no cluster);
+* **AWS Secrets Manager** via **IRSA** (IAM Roles for Service Accounts no EKS);
+* **Azure Key Vault** via **Workload Identity** (identidade federada no AKS).
+
 Terraform provisiona a base. Git/Argo CD reconcilia manifests. Terraform também
 é declarativo; a escolha GitOps se deve à reconciliação contínua de Kubernetes,
 não a uma suposta natureza imperativa do Terraform.
