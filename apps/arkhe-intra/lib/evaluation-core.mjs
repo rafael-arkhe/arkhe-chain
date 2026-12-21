@@ -1,5 +1,5 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, sign, verify } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
@@ -1825,6 +1825,170 @@ export function evaluateAgiValidationGate({
   }
   return makeDecision(ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,true,['independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated'],divergenceReport,verifiedEvaluators,verifiedRepIds);
 }
+export const preregisteredManifestVersion = 'arkhe.preregistered-manifest.v1';
+export const PREREGISTERED_MANIFEST_DOMAIN = 'ARKHE:PREREGISTERED_MANIFEST:v1';
+export const PREREGISTERED_MANIFEST_REQUIRED_FIELDS = Object.freeze([
+  'protocolId',
+  'metricSchemaDigest',
+  'lockedThresholds',
+  'refutationCriteria',
+  'signedAt',
+  'signerPublicKey',
+  'signature',
+]);
+const ED25519_SIG_B64_RE = /^[A-Za-z0-9+/]{86}==$/;
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+function hasOnlyFiniteNumbers(value) {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(hasOnlyFiniteNumbers);
+  if (isPlainObject(value)) return Object.values(value).every(hasOnlyFiniteNumbers);
+  return value !== undefined;
+}
+function parseEd25519Key(publicKeyPem) {
+  if (typeof publicKeyPem !== 'string' || !publicKeyPem.trim()) return null;
+  try {
+    const key = createPublicKey(publicKeyPem.trim());
+    return key.asymmetricKeyType === 'ed25519' ? key : null;
+  } catch {
+    return null;
+  }
+}
+function normalizeSignedAt(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || !Number.isFinite(Date.parse(trimmed))) return null;
+    return trimmed;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  return null;
+}
+export function preregisteredManifestPayload(manifest) {
+  if (!isPlainObject(manifest)) {
+    const err = new Error('Manifesto pré-registrado ausente ou inválido.');
+    err.status = 422;
+    throw err;
+  }
+  const protocolId = typeof manifest.protocolId === 'string' ? manifest.protocolId.trim() : '';
+  if (!protocolId) {
+    const err = new Error('Manifesto pré-registrado inválido: protocolId obrigatório.');
+    err.status = 422;
+    throw err;
+  }
+  const metricSchemaDigest = typeof manifest.metricSchemaDigest === 'string' ? manifest.metricSchemaDigest.trim() : '';
+  if (!HEX_64_RE.test(metricSchemaDigest)) {
+    const err = new Error('Manifesto pré-registrado inválido: metricSchemaDigest deve ser SHA-256 hex de 64 caracteres.');
+    err.status = 422;
+    throw err;
+  }
+  if (!isPlainObject(manifest.lockedThresholds) || Object.keys(manifest.lockedThresholds).length === 0 || !hasOnlyFiniteNumbers(manifest.lockedThresholds)) {
+    const err = new Error('Manifesto pré-registrado inválido: lockedThresholds deve ser objeto não vazio.');
+    err.status = 422;
+    throw err;
+  }
+  const validCriteriaObject = isPlainObject(manifest.refutationCriteria) && Object.keys(manifest.refutationCriteria).length > 0 && hasOnlyFiniteNumbers(manifest.refutationCriteria);
+  const validCriteriaArray = Array.isArray(manifest.refutationCriteria) && manifest.refutationCriteria.length > 0 && manifest.refutationCriteria.every(item => (typeof item === 'string' && item.trim().length > 0) || (isPlainObject(item) && Object.keys(item).length > 0));
+  if (!validCriteriaObject && !validCriteriaArray) {
+    const err = new Error('Manifesto pré-registrado inválido: refutationCriteria obrigatório e não vazio.');
+    err.status = 422;
+    throw err;
+  }
+  const signedAt = normalizeSignedAt(manifest.signedAt);
+  if (signedAt === null) {
+    const err = new Error('Manifesto pré-registrado inválido: signedAt deve ser timestamp ISO-8601 ou época válida.');
+    err.status = 422;
+    throw err;
+  }
+  const signerPublicKey = typeof manifest.signerPublicKey === 'string' ? manifest.signerPublicKey.trim() : '';
+  if (!parseEd25519Key(signerPublicKey)) {
+    const err = new Error('Manifesto pré-registrado inválido: signerPublicKey Ed25519 válida é obrigatória.');
+    err.status = 422;
+    throw err;
+  }
+  return {
+    schemaVersion: preregisteredManifestVersion,
+    protocolId,
+    metricSchemaDigest,
+    lockedThresholds: manifest.lockedThresholds,
+    refutationCriteria: manifest.refutationCriteria,
+    signedAt,
+    signerPublicKey,
+  };
+}
+export function computePreregDigest(manifest) {
+  const payload = preregisteredManifestPayload(manifest);
+  return hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+}
+export function preregisteredManifestSigningStatement(manifest) {
+  return `${PREREGISTERED_MANIFEST_DOMAIN}\0${computePreregDigest(manifest)}`;
+}
+export function signPreregisteredManifest(manifest, privateKey) {
+  const payload = preregisteredManifestPayload(manifest);
+  const preregDigest = hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+  const signature = sign(null, Buffer.from(`${PREREGISTERED_MANIFEST_DOMAIN}\0${preregDigest}`, 'utf8'), privateKey).toString('base64');
+  return {
+    ...payload,
+    preregDigest,
+    signature,
+  };
+}
+export function validatePreregisteredManifest(manifest) {
+  if (!isPlainObject(manifest)) {
+    return { valid: false, status: 422, code: 'missing_prereg_manifest', reason: 'PreregisteredManifest obrigatório ausente ou inválido.', preregDigest: null, manifest: null };
+  }
+  let payload;
+  try {
+    payload = preregisteredManifestPayload(manifest);
+  } catch (err) {
+    return { valid: false, status: err.status || 422, code: 'invalid_prereg_schema', reason: err.message, preregDigest: null, manifest: null };
+  }
+  const expectedDigest = hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+  if (manifest.preregDigest !== undefined && manifest.preregDigest !== null) {
+    if (typeof manifest.preregDigest !== 'string' || manifest.preregDigest.trim() !== expectedDigest) {
+      return { valid: false, status: 409, code: 'prereg_digest_mismatch', reason: 'preregDigest diverge do manifesto pré-registrado.', preregDigest: expectedDigest, manifest: null };
+    }
+  }
+  if (typeof manifest.signature !== 'string' || !manifest.signature.trim()) {
+    return { valid: false, status: 422, code: 'missing_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado ausente.', preregDigest: expectedDigest, manifest: null };
+  }
+  const signature = manifest.signature.trim();
+  if (!ED25519_SIG_B64_RE.test(signature)) {
+    return { valid: false, status: 409, code: 'invalid_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado inválida.', preregDigest: expectedDigest, manifest: null };
+  }
+  const key = parseEd25519Key(payload.signerPublicKey);
+  let verified = false;
+  try {
+    verified = Boolean(key && verify(null, Buffer.from(`${PREREGISTERED_MANIFEST_DOMAIN}\0${expectedDigest}`, 'utf8'), key, Buffer.from(signature, 'base64')));
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { valid: false, status: 409, code: 'invalid_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado inválida.', preregDigest: expectedDigest, manifest: null };
+  }
+  return {
+    valid: true,
+    status: 200,
+    code: 'ok',
+    reason: null,
+    preregDigest: expectedDigest,
+    manifest: {
+      ...payload,
+      preregDigest: expectedDigest,
+      signature,
+    },
+  };
+}
+export function assertPreregisteredManifest(manifest) {
+  const result = validatePreregisteredManifest(manifest);
+  if (!result.valid) {
+    const err = new Error(result.reason);
+    err.status = result.status;
+    err.code = result.code;
+    throw err;
+  }
+  return result;
+}
 function requireSha256(value,field) {
   if(typeof value!=='string'||!HEX_64_RE.test(value.trim())) {
     throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
@@ -1949,9 +2113,6 @@ export const THRESHOLD_LOCK_STATUS = Object.freeze({
 export const THRESHOLD_VIOLATION_TAU = 'HOLD';
 export const THRESHOLD_VIOLATION_REASON = 'THRESHOLD_MUTATION_POST_LOCK';
 
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
 function cloneAndFreeze(value) {
   if (Array.isArray(value)) return Object.freeze(value.map(cloneAndFreeze));
   if (isPlainObject(value)) {
