@@ -185,6 +185,38 @@ def test_deleting_stride_threat_model_or_dropping_category_fails_audit() -> None
         assert stride.main(["--root", str(repo)]) == 1
 
 
+def test_stride_audit_fails_on_broken_symbol_ref() -> None:
+    """Teste consumidor fail-closed: arquivo existente com `::simbolo_inexistente` deve falhar com STRIDE_SYMBOL_NOT_FOUND."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        existing_rs = repo / "src/caminho_existente.rs"
+        existing_rs.parent.mkdir(parents=True, exist_ok=True)
+        existing_rs.write_text("pub fn simbolo_real() {}\n", encoding="utf-8")
+
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(text)
+        assert match is not None
+        payload = json.loads(match.group(1))
+        payload["threats"][0]["mitigation_ref"] = [
+            "src/caminho_existente.rs::simbolo_inexistente"
+        ]
+        mutated = (
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :]
+        )
+        target_doc.write_text(mutated, encoding="utf-8")
+
+        findings = stride.audit_stride_threat_models(repo)
+        codes = {f.code for f in findings}
+        assert stride.STRIDE_SYMBOL_NOT_FOUND in codes, (
+            f"Esperado {stride.STRIDE_SYMBOL_NOT_FOUND} para símbolo ausente, obtido: {findings}"
+        )
+        assert stride.main(["--root", str(repo)]) == 1
+
+
 class SecurityArchitectureTests(unittest.TestCase):
     def test_real_repository_passes_zero_trust_matrix_and_pr_template_audit(self) -> None:
         matrix_findings = soc.audit_zero_trust_matrix(ROOT)
@@ -257,6 +289,9 @@ class SecurityArchitectureTests(unittest.TestCase):
 
     def test_deleting_stride_threat_model_or_dropping_category_fails_audit(self) -> None:
         test_deleting_stride_threat_model_or_dropping_category_fails_audit()
+
+    def test_stride_audit_fails_on_broken_symbol_ref(self) -> None:
+        test_stride_audit_fails_on_broken_symbol_ref()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

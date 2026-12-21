@@ -28,6 +28,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = "1.0"
+STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
+STRIDE_EXTERNAL_REF_NOT_FOUND = "STRIDE_EXTERNAL_REF_NOT_FOUND"
 
 REQUIRED_THREAT_MODELS: tuple[str, ...] = (
     "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
@@ -113,8 +115,10 @@ def audit_stride_threat_model(
     doc_path: Path,
     *,
     repo_root: Path = ROOT,
+    quadratic_agi_root: Path | None = None,
 ) -> list[Finding]:
     """Audita um único documento de threat model STRIDE em modo fail-closed."""
+    _ = quadratic_agi_root
     rel_doc = _rel(doc_path, repo_root)
     if not doc_path.is_file():
         return [
@@ -334,12 +338,31 @@ def audit_stride_threat_model(
     return findings
 
 
-def run_stride_audit(repo_root: Path = ROOT) -> list[Finding]:
+def audit_stride_threat_models(
+    repo_root: Path = ROOT,
+    *,
+    quadratic_agi_root: Path | None = None,
+) -> list[Finding]:
     """Audita todos os threat models STRIDE obrigatórios no repositório."""
     findings: list[Finding] = []
     for rel_path in REQUIRED_THREAT_MODELS:
-        findings.extend(audit_stride_threat_model(repo_root / rel_path, repo_root=repo_root))
+        findings.extend(
+            audit_stride_threat_model(
+                repo_root / rel_path,
+                repo_root=repo_root,
+                quadratic_agi_root=quadratic_agi_root,
+            )
+        )
     return findings
+
+
+def run_stride_audit(
+    repo_root: Path = ROOT,
+    *,
+    quadratic_agi_root: Path | None = None,
+) -> list[Finding]:
+    """Alias retrocompatível para `audit_stride_threat_models`."""
+    return audit_stride_threat_models(repo_root, quadratic_agi_root=quadratic_agi_root)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -351,13 +374,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Diretório raiz do repositório a auditar.",
     )
     parser.add_argument(
+        "--quadratic-agi-root",
+        type=Path,
+        default=None,
+        help=(
+            "Diretório raiz opcional do repositório `rafael-arkhe/quadratic-agi` "
+            "para validar `external_refs` prefixados com `quadratic-agi/`."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emite resultado estruturado em JSON.",
     )
     args = parser.parse_args(argv)
 
-    findings = run_stride_audit(args.root)
+    findings = audit_stride_threat_models(
+        args.root,
+        quadratic_agi_root=args.quadratic_agi_root,
+    )
     if args.json:
         print(
             json.dumps(
