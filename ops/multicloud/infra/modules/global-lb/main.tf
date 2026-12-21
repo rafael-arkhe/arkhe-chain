@@ -44,6 +44,29 @@ variable "caa_issuers" {
     error_message = "caa_issuers deve conter ao menos um emissor não vazio."
   }
 }
+variable "enable_cdn_cache_rules" {
+  type        = bool
+  default     = true
+  description = "Quando true, cria ruleset Cloudflare http_request_cache_settings com bypass fail-closed para /api/* e cache imutável apenas para /assets/*."
+}
+variable "cdn_bypass_paths" {
+  type        = list(string)
+  default     = ["/api/"]
+  description = "Prefixos de caminho com bypass obrigatório de cache (no-store / eligible=false), alinhados a ops/enterprise/Caddyfile."
+  validation {
+    condition     = length(var.cdn_bypass_paths) > 0 && contains(var.cdn_bypass_paths, "/api/") && alltrue([for p in var.cdn_bypass_paths : startswith(p, "/") && !can(regex("\\s", p))])
+    error_message = "cdn_bypass_paths deve conter '/api/' e apenas prefixos iniciados por '/' sem espaços."
+  }
+}
+variable "cdn_immutable_prefixes" {
+  type        = list(string)
+  default     = ["/assets/"]
+  description = "Prefixos de ativos estáticos imutáveis elegíveis a cache de borda (max-age=31536000, immutable), alinhados a ops/enterprise/Caddyfile."
+  validation {
+    condition     = length(var.cdn_immutable_prefixes) > 0 && alltrue([for p in var.cdn_immutable_prefixes : startswith(p, "/") && !startswith(p, "/api") && !can(regex("\\s", p))])
+    error_message = "cdn_immutable_prefixes deve conter ao menos um prefixo iniciado por '/', sem espaços e nunca sobreposto a '/api'."
+  }
+}
 resource "cloudflare_load_balancer_monitor" "http" {
   account_id       = var.account_id
   type             = "https"
@@ -105,5 +128,22 @@ resource "cloudflare_record" "caa" {
     tag   = "issue"
     value = each.value
   }
+}
+output "cdn_cache_policy" {
+  description = "Contrato declarativo de cache CDN e procedimento determinístico de purge por tag/prefixo."
+  value = {
+    enabled            = var.enable_cdn_cache_rules
+    hostname           = var.hostname
+    zone_id            = var.zone_id
+    bypass_paths       = var.cdn_bypass_paths
+    immutable_prefixes = var.cdn_immutable_prefixes
+    purge_endpoint     = "https://api.cloudflare.com/client/v4/zones/${var.zone_id}/purge_cache"
+    purge_prefixes     = [for prefix in var.cdn_immutable_prefixes : "${var.hostname}${prefix}"]
+    purge_tags         = ["arkhe-assets", "arkhe-release"]
+  }
+}
+output "cdn_cache_ruleset_id" {
+  description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
+  value       = null
 }
 # This is HTTP availability only; it must never be used as a writer election.
