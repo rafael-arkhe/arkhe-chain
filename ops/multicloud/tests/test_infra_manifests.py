@@ -98,6 +98,29 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("sh -n", multicloud_wf)
         self.assertIn("ops/otel/envoy.yaml", multicloud_wf)
 
+    def test_envoy_mtls_ci_validation_wired(self):
+        multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "envoy --mode validate -c ops/otel/envoy.yaml",
+            multicloud_wf,
+            "multicloud-validate.yml deve validar ops/otel/envoy.yaml com envoy --mode validate",
+        )
+        self.assertIn(
+            "envoy --mode validate -c ops/otel/envoy-mtls.yaml",
+            multicloud_wf,
+            "multicloud-validate.yml deve validar ops/otel/envoy-mtls.yaml com envoy --mode validate",
+        )
+        self.assertIn(
+            "test_envoy_config_structure_and_cluster_references",
+            multicloud_wf,
+            "Fallback Python em multicloud-validate.yml deve executar test_envoy_config_structure_and_cluster_references",
+        )
+        self.assertIn(
+            "test_envoy_mtls_upstream_transport_socket_configured",
+            multicloud_wf,
+            "Fallback Python em multicloud-validate.yml deve validar ops/otel/envoy-mtls.yaml via test_envoy_mtls_upstream_transport_socket_configured",
+        )
+
     def test_yaml_manifests_are_syntactically_valid(self):
         prometheus_files = sorted([*PROMETHEUS_DIR.glob("*.yml"), *PROMETHEUS_DIR.glob("*.yaml")])
         self.assertGreater(len(prometheus_files), 0, "Esperados manifests YAML em ops/prometheus/")

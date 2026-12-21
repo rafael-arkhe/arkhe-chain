@@ -306,10 +306,12 @@ resource "azurerm_network_security_group" "unsafe" {
         )
         self.assertNotEqual(denied.returncode, 0)
 
-        # Desabilitar com escape explícito allowUnsafeDisable=true é permitido
+        # Desabilitar com escape explícito allowUnsafeDisable=true (e ciliumL7.enabled=false) é permitido
         escaped = subprocess.run(
             [
                 *base_args,
+                "--set",
+                "ciliumL7.enabled=false",
                 "--set",
                 "networkPolicy.enabled=false",
                 "--set",

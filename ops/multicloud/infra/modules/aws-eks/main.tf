@@ -134,10 +134,11 @@ module "eks" {
   }
   eks_managed_node_groups = {
     arkhe = {
-      instance_types = ["m6i.xlarge"]
-      min_size       = 2
-      max_size       = 10
-      desired_size   = 3
+      instance_types         = ["m6i.xlarge"]
+      min_size               = 2
+      max_size               = 10
+      desired_size           = 3
+      vpc_security_group_ids = [aws_security_group.workload_plane.id]
     }
   }
 }
@@ -164,6 +165,14 @@ resource "aws_security_group" "workload_plane" {
   }
 
   egress {
+    description = "Conexao do plano de workloads privados para o pooler PgBouncer no plano isolado de dados"
+    from_port   = 6432
+    to_port     = 6432
+    protocol    = "tcp"
+    cidr_blocks = var.data_subnet_cidrs
+  }
+
+  egress {
     description = "Comunicacao mTLS interna entre workloads privados"
     from_port   = 443
     to_port     = 443
@@ -181,6 +190,14 @@ resource "aws_security_group" "data_plane" {
     description     = "PostgreSQL exclusivamente a partir do Security Group de workloads privados"
     from_port       = 5432
     to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.workload_plane.id]
+  }
+
+  ingress {
+    description     = "PgBouncer exclusivamente a partir do Security Group de workloads privados"
+    from_port       = 6432
+    to_port         = 6432
     protocol        = "tcp"
     security_groups = [aws_security_group.workload_plane.id]
   }
