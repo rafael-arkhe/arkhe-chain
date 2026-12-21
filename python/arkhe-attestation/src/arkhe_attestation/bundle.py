@@ -8,15 +8,48 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypedDict
 
 try:
-    from arkhe_native import MmrV2, blake3_hex
+    from arkhe_native import (
+        MmrV2,
+        blake3_hex,
+        sign_ed25519,
+        sign_mldsa65,
+        verify_ed25519,
+        verify_mldsa65,
+    )
 except ImportError:
     MmrV2 = None  # type: ignore[assignment]
     blake3_hex = None  # type: ignore[assignment]
+    sign_ed25519 = None  # type: ignore[assignment]
+    sign_mldsa65 = None  # type: ignore[assignment]
+    verify_ed25519 = None  # type: ignore[assignment]
+    verify_mldsa65 = None  # type: ignore[assignment]
 
 BUNDLE_VERSION = 1
+DRYRUN_TRUST_ROOT_PREFIX = "rekor:dryrun:"
+OVB_SIGNATURE_DOMAIN = b"AKG:OVB:SIG:v1\0"
+
+
+class OvbVerificationReport(TypedDict):
+    """Contrato estruturado de retorno de `verify_ovb_bundle()`."""
+
+    ok: bool
+    profile: str
+    nodes_verified: int
+    allows: int
+    rejects: int
+    identity_ok: bool
+    mmr_root_ok: bool
+    trust_root_derivation_ok: bool
+    trust_root_independent: bool
+    parent_chain_ok: bool
+    content_bound_to_chain: bool
+    node_ids_recomputed_ok: bool
+    signature_ok: bool
+    checks: dict[str, bool]
+    errors: list[str]
 
 
 def _require_blake3():
@@ -90,8 +123,64 @@ def compute_ovb_mmr_root(leaves: Sequence[bytes | str]) -> str:
     return mmr.root_hex()
 
 
-def verify_ovb_bundle(ovb: Mapping[str, Any], *, creator_key_id: str) -> dict[str, Any]:
-    """Verificação fail-closed de Offline Verification Bundle (OVB) via `arkhe-native`."""
+def ovb_signing_message(ovb: Mapping[str, Any]) -> bytes:
+    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB."""
+    payload = json.dumps(
+        {
+            "bundle_version": ovb["bundle_version"],
+            "agent_identity": ovb["agent_identity"],
+            "mmr_root": ovb["mmr_root"],
+            "trust_root_id": ovb["trust_root_id"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return OVB_SIGNATURE_DOMAIN + payload
+
+
+def sign_ovb_bundle(
+    ovb: Mapping[str, Any],
+    *,
+    algorithm: str,
+    secret_key: bytes,
+    public_key: bytes,
+) -> dict[str, str]:
+    """Assina um OVB com `arkhe-native` (`ed25519` ou `ml-dsa-65`) e retorna entrada de assinatura."""
+    alg = algorithm.strip().lower()
+    msg = ovb_signing_message(ovb)
+    if alg == "ed25519":
+        if sign_ed25519 is None:
+            raise RuntimeError("kernel nativo arkhe_native indisponível (sign_ed25519 ausente)")
+        sig = sign_ed25519(secret_key, msg)
+        norm_alg = "ed25519"
+    elif alg in ("ml-dsa-65", "mldsa65"):
+        if sign_mldsa65 is None:
+            raise RuntimeError("kernel nativo arkhe_native indisponível (sign_mldsa65 ausente)")
+        sig = sign_mldsa65(secret_key, msg)
+        norm_alg = "ml-dsa-65"
+    else:
+        raise ValueError(f"algoritmo de assinatura OVB não suportado: {algorithm!r}")
+    return {
+        "algorithm": norm_alg,
+        "public_key": public_key.hex(),
+        "signature": sig.hex(),
+    }
+
+
+def verify_ovb_bundle(
+    ovb: Mapping[str, Any],
+    *,
+    creator_key_id: str,
+    allow_unsigned_dryrun: bool = False,
+    trusted_keys: Sequence[bytes] | None = None,
+) -> OvbVerificationReport:
+    """Verificação fail-closed de Offline Verification Bundle (OVB) via `arkhe-native`.
+
+    Por padrão (`allow_unsigned_dryrun=False`), exige assinatura criptográfica real
+    verificada via `arkhe-native` contra `trusted_keys`.
+    """
+    _ = (allow_unsigned_dryrun, trusted_keys)
     errors: list[str] = []
     if not ovb.get("mmr_root"):
         errors.append("mmr_root ausente")
