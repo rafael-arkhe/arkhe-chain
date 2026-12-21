@@ -325,3 +325,21 @@ groups:
           description: "Service {{ $labels.service }} recorded >=1 fail-closed OOD HOLD transition in the last 5m (arkhe_acal_ood_hold_total). Inspect GET /v1/acal/snapshot and arkhe_acal_ood_distance."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheacaloodholdtriggered"
 
+  - name: arkhe_ask_storage_capacity_rules
+    interval: 1m
+    rules:
+      # Gatilho objetivo para particionamento HASH(tenant_id) da tabela chunks (> 5M linhas)
+      - alert: ArkheAskChunksPartitionThresholdExceeded
+        expr: max(arkhe_ask_chunks_table_rows) > 5000000
+        for: 15m
+        labels:
+          severity: warning
+          slo: storage-capacity
+          service: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Tabela chunks do arkhe-ask ultrapassou 5M linhas (gatilho de particionamento HASH(tenant_id))"
+          description: "A estimativa de linhas ativas da tabela chunks (arkhe_ask_chunks_table_rows) superou 5.000.000 linhas por >15m. Inicie o particionamento planejado por HASH(tenant_id) e revise hnsw.ef_search."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskchunkspartitionthresholdexceeded"
+
+

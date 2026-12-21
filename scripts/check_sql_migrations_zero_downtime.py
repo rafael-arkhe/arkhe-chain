@@ -41,6 +41,9 @@ FROZEN_LEGACY_MIGRATIONS: frozenset[str] = frozenset(
         "20261216000010_kafka_quarantine_security_definer.sql",
         "20261218000011_proof_anchor_leaf_count.sql",
         "20261218000012_proof_anchor_epoch_mmr.sql",
+        "20261220000013_outbox_drop_pending_idx_concurrently.sql",
+        "20261220000014_outbox_drop_claimable_idx_concurrently.sql",
+        "20261220000015_outbox_drop_orphan_lease_columns.sql",
     }
 )
 

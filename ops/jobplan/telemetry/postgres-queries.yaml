@@ -4,3 +4,11 @@ arkhe_pg:
     - waiting_locks:
         usage: GAUGE
         description: "Database lock requests currently waiting (all databases)"
+
+arkhe_ask_chunks:
+  query: "SELECT COALESCE(SUM(n_live_tup), 0)::double precision AS table_rows FROM pg_stat_user_tables WHERE relname = 'chunks'"
+  metrics:
+    - table_rows:
+        usage: GAUGE
+        description: "Estimated live row count in chunks table (partitioning trigger at 5,000,000 rows)"
+

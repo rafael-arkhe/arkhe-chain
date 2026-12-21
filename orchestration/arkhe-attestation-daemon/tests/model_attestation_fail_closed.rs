@@ -605,3 +605,135 @@ async fn daemon_binary_enforces_expected_model_digest_cli_flag_fail_closed() {
     );
     assert!(ok_resp.attestation.is_some());
 }
+
+#[tokio::test]
+async fn daemon_binary_enforces_trusted_adapter_pubkey_cli_flag_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let trusted_signer = SigningKey::from_bytes(&[0x71u8; 32]);
+    let untrusted_signer = SigningKey::from_bytes(&[0x72u8; 32]);
+    let trusted_vk_hex = hex::encode(trusted_signer.verifying_key().to_bytes());
+    let expected = digest_byte(0xa5);
+
+    // 1. --trusted-adapter-pubkey sem --expected-model-digest deve falhar fechado no boot.
+    let missing_digest_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("missing_digest.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("missing_digest.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("missing_digest.key"))
+        .arg("--trusted-adapter-pubkey")
+        .arg(&trusted_vk_hex)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário sem --expected-model-digest");
+    assert!(
+        !missing_digest_status.success(),
+        "binário deve falhar fechado quando --trusted-adapter-pubkey é informado sem --expected-model-digest"
+    );
+
+    // 2. --trusted-adapter-pubkey malformado deve falhar fechado no boot.
+    let bad_pubkey_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("bad_pubkey.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("bad_pubkey.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("bad_pubkey.key"))
+        .arg("--expected-model-digest")
+        .arg(expected.to_hex())
+        .arg("--trusted-adapter-pubkey")
+        .arg("not-hex")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com pubkey malformada");
+    assert!(
+        !bad_pubkey_status.success(),
+        "binário deve falhar fechado quando --trusted-adapter-pubkey é inválida"
+    );
+
+    // 3. Binário com --trusted-adapter-pubkey rejeita adaptador assinado por chave não confiável
+    //    e aceita adaptador assinado pela chave confiável.
+    let socket_path = tmp.path().join("cli_trusted_adapter.sock");
+    let db_path = tmp.path().join("cli_trusted_adapter.sqlite");
+    let key_path = tmp.path().join("cli_trusted_adapter.key");
+
+    let child = Command::new(bin)
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--key-path")
+        .arg(&key_path)
+        .arg("--genesis-safety-e6")
+        .arg("920000")
+        .arg("--genesis-utility-e6")
+        .arg("860000")
+        .arg("--genesis-capability-e6")
+        .arg("500000")
+        .arg("--expected-model-digest")
+        .arg(expected.to_hex())
+        .arg("--trusted-adapter-pubkey")
+        .arg(&trusted_vk_hex)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário com --trusted-adapter-pubkey");
+    let _guard = ChildGuard(child);
+
+    wait_for_socket(&socket_path).await;
+
+    let untrusted_req = build_request_with_model(
+        b"cli-adapter-untrusted",
+        1_000,
+        1_010,
+        Some(valid_model_attestation(expected, &untrusted_signer)),
+    );
+    let untrusted_header = build_valid_third_party_header(&untrusted_req);
+    let untrusted_policy = untrusted_req.policy.policy_digest;
+    let untrusted_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(untrusted_req),
+            third_party_header: Some(untrusted_header),
+            policy_version_digest: untrusted_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para adaptador não confiável");
+    assert!(!untrusted_resp.ok);
+    assert_eq!(
+        untrusted_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+    assert!(untrusted_resp.attestation.is_none());
+
+    let trusted_req = build_request_with_model(
+        b"cli-adapter-trusted",
+        1_000,
+        1_015,
+        Some(valid_model_attestation(expected, &trusted_signer)),
+    );
+    let trusted_header = build_valid_third_party_header(&trusted_req);
+    let trusted_policy = trusted_req.policy.policy_digest;
+    let trusted_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(trusted_req),
+            third_party_header: Some(trusted_header),
+            policy_version_digest: trusted_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para adaptador confiável");
+    assert!(
+        trusted_resp.ok,
+        "erro inesperado para adaptador confiável: {:?}",
+        trusted_resp.error
+    );
+    assert!(trusted_resp.attestation.is_some());
+}

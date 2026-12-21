@@ -293,12 +293,143 @@ def test_rejects_divergent_federation_proto_pin_across_consumers() -> None:
         assert "arkhe-jules/crates/arkhe-jules-daemon/Cargo.toml" in stderr, stderr
 
 
+def test_breaking_field_tag_change_rejected() -> None:
+    """Renumeração de tag, mudança de tipo, renomeação de campo/enum ou remoção de RPC deve falhar."""
+    base_proto = (REPO_ROOT / PROTO_REL).read_text(encoding="utf-8")
+
+    # 1. Renumeração de tag em WorkIntent.prompt (9 -> 99) deve emitir PROTO_FIELD_TAG_CHANGED.
+    renumbered_proto = base_proto.replace("string prompt = 9;", "string prompt = 99;", 1)
+    assert renumbered_proto != base_proto
+    tag_diffs = contract.diff_proto_compatibility(base_proto, renumbered_proto)
+    assert any(
+        d.code == "PROTO_FIELD_TAG_CHANGED" and d.symbol == "WorkIntent.prompt" for d in tag_diffs
+    ), f"esperava PROTO_FIELD_TAG_CHANGED para WorkIntent.prompt, obtido: {tag_diffs}"
+
+    # 2. Alteração de tipo de campo (uint64 -> string) deve emitir PROTO_FIELD_TYPE_CHANGED.
+    retyped_proto = base_proto.replace("uint64 lamport = 1;", "string lamport = 1;", 1)
+    assert retyped_proto != base_proto
+    type_diffs = contract.diff_proto_compatibility(base_proto, retyped_proto)
+    assert any(
+        d.code == "PROTO_FIELD_TYPE_CHANGED" and d.symbol == "LogicalClock.lamport"
+        for d in type_diffs
+    ), f"esperava PROTO_FIELD_TYPE_CHANGED para LogicalClock.lamport, obtido: {type_diffs}"
+
+    # 3. Renomeação de campo mantendo o mesmo tag (quebra WIRE_JSON) deve emitir PROTO_FIELD_NAME_CHANGED.
+    renamed_proto = base_proto.replace("string tau_label = 1;", "string tau_tag = 1;", 1)
+    assert renamed_proto != base_proto
+    name_diffs = contract.diff_proto_compatibility(base_proto, renamed_proto)
+    assert any(
+        d.code == "PROTO_FIELD_NAME_CHANGED" and d.symbol == "AcalEpistemicAttestation.tau_label"
+        for d in name_diffs
+    ), f"esperava PROTO_FIELD_NAME_CHANGED, obtido: {name_diffs}"
+
+    # 4. Remoção de RPC deve emitir PROTO_RPC_REMOVED.
+    removed_rpc_proto = base_proto.replace(
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n",
+        "",
+        1,
+    )
+    assert removed_rpc_proto != base_proto
+    rpc_diffs = contract.diff_proto_compatibility(base_proto, removed_rpc_proto)
+    assert any(
+        d.code == "PROTO_RPC_REMOVED" and d.symbol == "CognitionService.Propose" for d in rpc_diffs
+    ), f"esperava PROTO_RPC_REMOVED para CognitionService.Propose, obtido: {rpc_diffs}"
+
+    # 5. Mudança puramente aditiva (novo campo com tag livre + novo RPC) deve passar.
+    additive_proto = base_proto.replace(
+        "  LogicalClock logical_clock = 13;\n}",
+        "  LogicalClock logical_clock = 13;\n  string trace_id = 14;\n}",
+        1,
+    ).replace(
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n}",
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n"
+        "  rpc HealthCheck(ProposeRequest) returns (ProposeResponse);\n}",
+        1,
+    )
+    assert additive_proto != base_proto
+    additive_diffs = contract.diff_proto_compatibility(base_proto, additive_proto)
+    assert additive_diffs == [], (
+        f"mudança aditiva em federation.proto deveria passar: {additive_diffs}"
+    )
+
+
 class VerifyFederationContractTest(unittest.TestCase):
     def test_ood_hold_state_enum_consistent_across_federation(self) -> None:
         test_ood_hold_state_enum_consistent_across_federation()
 
     def test_rejects_divergent_federation_proto_pin_across_consumers(self) -> None:
         test_rejects_divergent_federation_proto_pin_across_consumers()
+
+    def test_breaking_field_tag_change_rejected(self) -> None:
+        test_breaking_field_tag_change_rejected()
+
+    def test_cli_check_breaking_git_ref_and_buf_yaml(self) -> None:
+        buf_yaml = REPO_ROOT / contract.CANONICAL_BUF_YAML_RELPATH
+        self.assertTrue(buf_yaml.is_file(), f"buf.yaml canônico ausente: {buf_yaml}")
+        self.assertIn("WIRE_JSON", buf_yaml.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_dir = Path(tmp) / "arkhe-chain"
+            shutil.copy2(
+                REPO_ROOT / PROTO_REL,
+                _write_file(chain_dir, str(PROTO_REL), ""),
+            )
+            shutil.copy2(
+                buf_yaml,
+                _write_file(chain_dir, contract.CANONICAL_BUF_YAML_RELPATH, ""),
+            )
+            _git(chain_dir, "init")
+            _git(chain_dir, "config", "user.name", "Arkhe Test")
+            _git(chain_dir, "config", "user.email", "test@arkhe.local")
+            _git(chain_dir, "add", ".")
+            _git(chain_dir, "commit", "-m", "chore: base proto")
+            base_sha = _git(chain_dir, "rev-parse", "HEAD")
+
+            # 1. Sem alterações -> exit 0, status ok.
+            rc, stdout, stderr = _run_main(
+                ["--check-breaking", base_sha, "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertTrue(payload["buf_yaml_present"])
+
+            # 2. Renumeração de tag -> exit 1 sem --allow-breaking.
+            proto_path = chain_dir / PROTO_REL
+            original = proto_path.read_text(encoding="utf-8")
+            proto_path.write_text(
+                original.replace("string prompt = 9;", "string prompt = 99;", 1),
+                encoding="utf-8",
+            )
+            rc, stdout, stderr = _run_main(
+                ["--check-breaking", base_sha, "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "breaking_rejected")
+            self.assertTrue(
+                any(
+                    item["code"] == "PROTO_FIELD_TAG_CHANGED"
+                    for item in payload["breaking_changes"]
+                )
+            )
+
+            # 3. Com --allow-breaking -> exit 0, status breaking_allowed.
+            rc_allow, stdout_allow, _stderr_allow = _run_main(
+                ["--check-breaking", base_sha, "--allow-breaking", "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc_allow, 0)
+            self.assertEqual(json.loads(stdout_allow)["status"], "breaking_allowed")
+
+            # 4. base_ref inexistente -> fail-closed (PROTO_INVALID_BASE_REF).
+            rc_bad, stdout_bad, _ = _run_main(
+                ["--check-breaking", "refs/heads/nonexistent-ref", "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(
+                json.loads(stdout_bad)["breaking_changes"][0]["code"],
+                "PROTO_INVALID_BASE_REF",
+            )
 
     def test_rejects_obsolete_pin_relative_to_canonical_proto_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

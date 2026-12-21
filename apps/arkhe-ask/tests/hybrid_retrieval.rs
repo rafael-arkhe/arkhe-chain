@@ -283,108 +283,247 @@ async fn pipeline_enforces_signed_snapshot_checkpoint_before_trusting_mmr_root()
         .unwrap();
 }
 
-#[tokio::test]
-async fn test_pgvector_hnsw_ef_search_bound_and_applied() {
+#[test]
+fn test_pgvector_hnsw_ef_search_bound_and_applied() {
     use arkhe_ask::pipeline::Embedder;
     use arkhe_ask::providers::pgvector::{
-        IterativeScanMode, PgVectorSearchConfig, PgVectorStore, DEFAULT_HNSW_EF_SEARCH,
-        MAX_HNSW_EF_SEARCH, MIN_HNSW_EF_SEARCH,
+        PgVectorSearchConfig, PgVectorStore, CHUNKS_PARTITION_ROW_THRESHOLD,
+        DEFAULT_HNSW_EF_SEARCH, ENV_PGVECTOR_EF_SEARCH, MAX_HNSW_EF_SEARCH, MIN_HNSW_EF_SEARCH,
     };
+    use std::sync::{Arc, Mutex};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct DummyEmbedder;
+    #[async_trait]
+    impl Embedder for DummyEmbedder {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, String> {
+            Ok(vec![0.0; 1536])
+        }
+    }
+
+    // Limites fail-closed de hnsw.ef_search.
+    assert_eq!(
+        PgVectorSearchConfig::default().ef_search(),
+        DEFAULT_HNSW_EF_SEARCH
+    );
+    assert_eq!(DEFAULT_HNSW_EF_SEARCH, 40);
+    assert!(PgVectorSearchConfig::new(0).is_err());
+    assert!(PgVectorSearchConfig::new(MAX_HNSW_EF_SEARCH + 1).is_err());
+    assert_eq!(
+        PgVectorSearchConfig::new(MIN_HNSW_EF_SEARCH)
+            .unwrap()
+            .ef_search(),
+        1
+    );
+    assert_eq!(
+        PgVectorSearchConfig::new(MAX_HNSW_EF_SEARCH)
+            .unwrap()
+            .ef_search(),
+        1000
+    );
+
+    let cfg_128 = PgVectorSearchConfig::new(128).unwrap();
+    let lazy = PgVectorStore::lazy(
+        "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe".into(),
+        Arc::new(DummyEmbedder),
+    )
+    .with_search_config(cfg_128);
+    assert_eq!(lazy.search_config(), cfg_128);
+
+    // Parsing via variável de ambiente ARKHE_ASK_PGVECTOR_EF_SEARCH.
+    {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var(ENV_PGVECTOR_EF_SEARCH).ok();
+
+        std::env::remove_var(ENV_PGVECTOR_EF_SEARCH);
+        assert_eq!(
+            PgVectorSearchConfig::from_env().unwrap().ef_search(),
+            DEFAULT_HNSW_EF_SEARCH
+        );
+
+        std::env::set_var(ENV_PGVECTOR_EF_SEARCH, " 128 ");
+        assert_eq!(PgVectorSearchConfig::from_env().unwrap().ef_search(), 128);
+
+        for invalid in ["0", "1001", "-10", "nao-numerico"] {
+            std::env::set_var(ENV_PGVECTOR_EF_SEARCH, invalid);
+            assert!(
+                PgVectorSearchConfig::from_env().is_err(),
+                "esperado erro fail-closed para {ENV_PGVECTOR_EF_SEARCH}={invalid:?}"
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var(ENV_PGVECTOR_EF_SEARCH, v),
+            None => std::env::remove_var(ENV_PGVECTOR_EF_SEARCH),
+        }
+    }
+
+    // Gatilho objetivo de particionamento HASH(tenant_id) > 5M linhas e métrica Prometheus.
+    assert_eq!(CHUNKS_PARTITION_ROW_THRESHOLD, 5_000_000);
+    arkhe_ask::telemetry::record_chunks_table_rows(CHUNKS_PARTITION_ROW_THRESHOLD + 1);
+    let rendered = arkhe_observability::render_metrics();
+    assert!(
+        rendered.contains("arkhe_ask_chunks_table_rows"),
+        "métrica arkhe_ask_chunks_table_rows ausente em /metrics: {rendered}"
+    );
+
+    // Verificação estática do contrato de limpeza de schema (sem índices redundantes e colunas órfãs).
+    let drop_pending =
+        include_str!("../migrations/20261220000013_outbox_drop_pending_idx_concurrently.sql");
+    let drop_claimable =
+        include_str!("../migrations/20261220000014_outbox_drop_claimable_idx_concurrently.sql");
+    let drop_columns =
+        include_str!("../migrations/20261220000015_outbox_drop_orphan_lease_columns.sql");
+    assert_eq!(
+        drop_pending.lines().next(),
+        Some("-- no-transaction"),
+        "migração 013 com DROP INDEX CONCURRENTLY deve iniciar com `-- no-transaction`"
+    );
+    assert_eq!(
+        drop_claimable.lines().next(),
+        Some("-- no-transaction"),
+        "migração 014 com DROP INDEX CONCURRENTLY deve iniciar com `-- no-transaction`"
+    );
+    assert!(drop_pending.contains("DROP INDEX CONCURRENTLY IF EXISTS ask_verified_pending_idx"));
+    assert!(drop_claimable
+        .contains("DROP INDEX CONCURRENTLY IF EXISTS ask_verified_outbox_claimable_idx"));
+    assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_expires_at"));
+    assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_owner"));
+}
+
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL via DATABASE_URL; uses an isolated temporary schema"]
+async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
+    use arkhe_ask::pipeline::Embedder;
+    use arkhe_ask::providers::pgvector::{PgVectorSearchConfig, PgVectorStore};
     use std::sync::Arc;
 
-    // 1. Default and boundary validation (16..=512, default 64).
-    let default_cfg = PgVectorSearchConfig::default();
-    assert_eq!(default_cfg.ef_search, DEFAULT_HNSW_EF_SEARCH);
-    assert_eq!(default_cfg.ef_search, 64);
-    assert_eq!(default_cfg.iterative_scan, IterativeScanMode::RelaxedOrder);
-    assert_eq!(default_cfg.iterative_scan.as_sql_value(), "relaxed_order");
-
-    assert_eq!(PgVectorSearchConfig::parse_ef_search(None).unwrap(), 64);
-    assert_eq!(
-        PgVectorSearchConfig::parse_ef_search(Some("   ")).unwrap(),
-        64
-    );
-    assert_eq!(
-        PgVectorSearchConfig::parse_ef_search(Some("16")).unwrap(),
-        MIN_HNSW_EF_SEARCH
-    );
-    assert_eq!(
-        PgVectorSearchConfig::parse_ef_search(Some("128")).unwrap(),
-        128
-    );
-    assert_eq!(
-        PgVectorSearchConfig::parse_ef_search(Some("512")).unwrap(),
-        MAX_HNSW_EF_SEARCH
-    );
-
-    for invalid in ["0", "15", "513", "1024", "-1", "abc"] {
-        assert!(
-            PgVectorSearchConfig::parse_ef_search(Some(invalid)).is_err(),
-            "ARKHE_PGVECTOR_HNSW_EF_SEARCH={invalid} must fail closed"
-        );
-    }
-
-    assert!(PgVectorSearchConfig::new(15, IterativeScanMode::RelaxedOrder).is_err());
-    assert!(PgVectorSearchConfig::new(513, IterativeScanMode::RelaxedOrder).is_err());
-    let custom_cfg = PgVectorSearchConfig::new(128, IterativeScanMode::RelaxedOrder).unwrap();
-    assert_eq!(custom_cfg.ef_search, 128);
-
-    // 2. When a live pgvector PostgreSQL is configured via DATABASE_URL, verify
-    //    SET LOCAL hnsw.ef_search is applied during retrieve() and never leaks
-    //    to the pooled session after transaction commit.
-    if std::env::var("DATABASE_URL").is_err() {
-        return;
-    }
-
-    struct UnitEmbedder;
+    struct FixtureEmbedder;
     #[async_trait]
-    impl Embedder for UnitEmbedder {
-        async fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
-            let mut v = vec![0.0; 1536];
-            v[0] = 1.0;
-            Ok(v)
+    impl Embedder for FixtureEmbedder {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, String> {
+            let mut vector = vec![0.0; 1536];
+            vector[0] = 1.0;
+            Ok(vector)
         }
     }
 
     let (journal, admin, schema) = support::fixture().await;
-    let store = PgVectorStore::new(journal.pool().clone(), Arc::new(UnitEmbedder))
-        .with_search_config(custom_cfg)
-        .unwrap();
-    assert_eq!(store.search_config(), custom_cfg);
 
-    store
-        .insert("tenant-ef", "doc-1", "Pagamentos exigem aprovação humana.")
-        .await
-        .unwrap();
-
-    // Ensure the extension is loaded on a pooled connection and inspect its baseline ef_search.
-    let mut conn = store.pool().acquire().await.unwrap();
-    sqlx::query("SELECT '[1,0]'::vector")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    let (baseline_ef,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-    drop(conn);
-
-    // Execute retrieve() which applies SET LOCAL hnsw.ef_search = 128 and hnsw.iterative_scan = relaxed_order.
-    let results = store.retrieve("tenant-ef", "aprovação", 4).await.unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].id, "doc-1");
-
-    // Verify the session baseline was not mutated by SET LOCAL.
-    let (after_ef,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        after_ef, baseline_ef,
-        "SET LOCAL hnsw.ef_search must not leak outside retrieve() transaction"
+    // 1. Verifica no catálogo real do PostgreSQL que os 2 índices redundantes foram removidos
+    //    e apenas ask_verified_claimable_idx permanece ativo em ask_verified_outbox.
+    let indexes: Vec<(String,)> = sqlx::query_as(
+        "SELECT indexname FROM pg_indexes \
+         WHERE schemaname = $1 AND tablename = 'ask_verified_outbox' \
+         ORDER BY indexname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let index_names: Vec<&str> = indexes.iter().map(|(n,)| n.as_str()).collect();
+    assert!(
+        !index_names.contains(&"ask_verified_pending_idx"),
+        "índice redundante ask_verified_pending_idx ainda presente: {index_names:?}"
+    );
+    assert!(
+        !index_names.contains(&"ask_verified_outbox_claimable_idx"),
+        "índice redundante ask_verified_outbox_claimable_idx ainda presente: {index_names:?}"
+    );
+    assert!(
+        index_names.contains(&"ask_verified_claimable_idx"),
+        "índice canônico ask_verified_claimable_idx ausente: {index_names:?}"
     );
 
+    // 2. Verifica que as colunas órfãs lease_expires_at e lease_owner foram removidas,
+    //    mantendo claimed_until e claim_token.
+    let columns: Vec<(String,)> = sqlx::query_as(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'ask_verified_outbox' \
+         ORDER BY column_name",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let col_names: Vec<&str> = columns.iter().map(|(c,)| c.as_str()).collect();
+    assert!(
+        !col_names.contains(&"lease_expires_at"),
+        "coluna órfã lease_expires_at ainda presente: {col_names:?}"
+    );
+    assert!(
+        !col_names.contains(&"lease_owner"),
+        "coluna órfã lease_owner ainda presente: {col_names:?}"
+    );
+    assert!(
+        col_names.contains(&"claimed_until") && col_names.contains(&"claim_token"),
+        "colunas canônicas claimed_until/claim_token ausentes: {col_names:?}"
+    );
+
+    // 3. Verifica aplicação transacional (SET LOCAL) e restauração de hnsw.ef_search = 128.
+    let custom_cfg = PgVectorSearchConfig::new(128).unwrap();
+    let store = PgVectorStore::new(journal.pool().clone(), Arc::new(FixtureEmbedder))
+        .with_search_config(custom_cfg);
+    store
+        .insert("a", "chunk-1", "Pagamentos exigem aprovação humana.")
+        .await
+        .unwrap();
+
+    {
+        let mut tx = store.rls_pool().begin_tenant("a").await.unwrap();
+        store.apply_search_settings(tx.conn()).await.unwrap();
+        let (ef_search, iter_scan): (String, String) = sqlx::query_as(
+            "SELECT current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan')",
+        )
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+        assert_eq!(ef_search, "128");
+        assert_eq!(iter_scan, "relaxed_order");
+        tx.commit().await.unwrap();
+    }
+
+    // Fora da transação, o parâmetro local não vaza para a sessão.
+    let (after_ef,): (Option<String>,) =
+        sqlx::query_as("SELECT current_setting('hnsw.ef_search', true)")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_ne!(
+        after_ef.as_deref(),
+        Some("128"),
+        "hnsw.ef_search local não deve vazar fora da transação"
+    );
+
+    let retrieved = store.retrieve("a", "pagamentos", 2).await.unwrap();
+    assert_eq!(retrieved.len(), 1);
+    assert_eq!(retrieved[0].id, "chunk-1");
+
+    let _estimate = store.sample_chunks_row_estimate().await.unwrap();
     support::cleanup(&journal, admin, schema).await;
+}
+
+#[test]
+fn test_pgvector_iterative_scan_mode_sql_values() {
+    use arkhe_ask::providers::pgvector::{IterativeScanMode, PgVectorSearchConfig};
+
+    let cfg = PgVectorSearchConfig::default();
+    assert_eq!(cfg.iterative_scan(), IterativeScanMode::RelaxedOrder);
+    assert_eq!(IterativeScanMode::Off.as_sql_value(), "off");
+    assert_eq!(
+        IterativeScanMode::RelaxedOrder.as_sql_value(),
+        "relaxed_order"
+    );
+    assert_eq!(
+        IterativeScanMode::StrictOrder.as_sql_value(),
+        "strict_order"
+    );
+
+    let strict = PgVectorSearchConfig::new(128)
+        .unwrap()
+        .with_iterative_scan(IterativeScanMode::StrictOrder);
+    assert_eq!(strict.ef_search(), 128);
+    assert_eq!(strict.iterative_scan(), IterativeScanMode::StrictOrder);
 }
 
 #[tokio::test]
@@ -459,4 +598,101 @@ async fn large_snapshot_multi_hit_evidence_verifies_with_and_without_checkpoint(
     assert!(tampered
         .verify_with_checkpoint("tenant-large", &trust)
         .is_err());
+}
+
+#[tokio::test]
+async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_single_root() {
+    use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
+    use ed25519_dalek::SigningKey;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let multi_corpus = vec![
+        chunk(
+            "a",
+            "pay-1",
+            "Pagamentos exigem aprovação humana obrigatória.",
+        ),
+        chunk(
+            "a",
+            "pay-2",
+            "Pagamentos acima do limite exigem aprovação dupla.",
+        ),
+        chunk(
+            "a",
+            "pay-3",
+            "Logs de pagamentos registram aprovação e trilha de auditoria.",
+        ),
+        chunk("a", "other", "Política interna de backups."),
+        chunk("b", "pay-1", "Pagamentos secretos do outro tenant."),
+    ];
+    let base = InvariantRetriever::new(
+        Dense(Err("offline".into())),
+        multi_corpus,
+        1.2,
+        0.75,
+        60,
+        32,
+    )
+    .unwrap();
+    let root = base.snapshot_root("a").unwrap();
+    let sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let trust = SnapshotCheckpointTrust::single_key("corpus-k1", sk.verifying_key().to_bytes());
+    let mut checkpoints = BTreeMap::new();
+    for tenant in ["a", "b"] {
+        let cp = SignedSnapshotCheckpoint::sign(
+            tenant,
+            format!("snap-{tenant}-multi-v1"),
+            base.snapshot_root(tenant).unwrap(),
+            base.snapshot_leaf_count(tenant).unwrap(),
+            1_760_000_100,
+            "corpus-k1",
+            &sk,
+        )
+        .unwrap();
+        checkpoints.insert(tenant.to_string(), cp);
+    }
+    let retriever = base.with_signed_checkpoints(checkpoints, &trust).unwrap();
+
+    let batch = retriever
+        .retrieve_evidenced("a", "pagamentos aprovação", 3)
+        .await
+        .unwrap();
+    assert_eq!(batch.chunks.len(), 3);
+    assert_eq!(batch.evidence.len(), 3);
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_indices = BTreeSet::new();
+    for (chunk, ev) in batch.chunks.iter().zip(batch.evidence.iter()) {
+        assert_eq!(chunk.tenant_id, "a");
+        assert_eq!(chunk.id, ev.id);
+        assert_eq!(chunk.text, ev.text);
+        assert!(seen_ids.insert(ev.id.clone()));
+        assert!(seen_indices.insert(ev.inclusion_proof.leaf_index));
+        assert_eq!(ev.inclusion_proof.root, root);
+        assert_eq!(ev.inclusion_proof.leaf_count, 4);
+        assert!(ev.verify("a", &root));
+        ev.verify_with_checkpoint("a", &trust).unwrap();
+        assert!(!ev.verify("b", &root));
+    }
+
+    // Truncation to k=2 preserves valid proofs for every returned hit.
+    let truncated = retriever
+        .retrieve_evidenced("a", "pagamentos aprovação", 2)
+        .await
+        .unwrap();
+    assert_eq!(truncated.chunks.len(), 2);
+    assert_eq!(truncated.evidence.len(), 2);
+    for ev in &truncated.evidence {
+        assert_eq!(ev.inclusion_proof.root, root);
+        assert!(ev.verify("a", &root));
+        ev.verify_with_checkpoint("a", &trust).unwrap();
+    }
+
+    // Query with zero matches returns an empty batch without building proofs.
+    let empty = retriever
+        .retrieve_evidenced("a", "termo_inexistente_xyz", 3)
+        .await
+        .unwrap();
+    assert!(empty.chunks.is_empty());
+    assert!(empty.evidence.is_empty());
 }

@@ -49,21 +49,23 @@ pub struct ModelAttestation {
 - O vínculo explícito com `base_model_sha256` impede replay de um adaptador assinado para um modelo `A` sobre um modelo `B`.
 - A verificação utiliza `ed25519_dalek::VerifyingKey::verify_strict` e rejeita explicitamente chaves públicas de ordem fraca (`vk.is_weak()`), chaves fora da lista opcional `trusted_adapter_signers`, `adapter_id` vazio ou duplicado e `adapter_sha256 == Digest32::ZERO`.
 
-### 2.2 Opção CLI `--expected-model-digest`
+### 2.2 Opções CLI `--expected-model-digest` e `--trusted-adapter-pubkey`
 
-O binário `arkhe-attestation-daemon` expõe a opção:
+O binário `arkhe-attestation-daemon` expõe as opções:
 
 ```bash
 arkhe-attestation-daemon \
   --socket /run/arkhe/attestation.sock \
   --db-path /var/lib/arkhe/attestation.sqlite \
   --key-path /etc/arkhe/attestation.key \
-  --expected-model-digest <64_HEX_SHA256>
+  --expected-model-digest <64_HEX_SHA256> \
+  --trusted-adapter-pubkey <64_HEX_ED25519_PUBKEY>
 ```
 
-Regras de parsing (`parse_expected_model_digest`):
-- Aceita 64 caracteres hexadecimais (32 bytes), com prefixo opcional `sha256:` ou `0x`.
+Regras de parsing (`parse_expected_model_digest` e validação no boot):
+- `--expected-model-digest` aceita 64 caracteres hexadecimais (32 bytes), com prefixo opcional `sha256:` ou `0x`.
 - Rejeita em modo fail-closed na inicialização qualquer valor vazio, malformado, com comprimento diferente de 32 bytes ou composto exclusivamente por zeros (`Digest32::ZERO`).
+- `--trusted-adapter-pubkey` (repetível) exige `--expected-model-digest` configurado e valida no boot que cada chave pública Ed25519 possui 32 bytes hexadecimais válidos e não é de ordem fraca (`!vk.is_weak()`).
 - Quando configurado, `ModelAttestation` passa a ser obrigatório em toda requisição `AttestationRequest`; sua ausência resulta em rejeição imediata.
 
 ## 3. Integração no Pipeline de Atestação
@@ -92,6 +94,7 @@ Para ambientes com enclave Intel TDX:
 | Condição de Falha | Erro de Contrato (`ModelAttestationError`) | Código IPC (`AttestationIpcErrorCode`) | Consome Replay? |
 |---|---|---|---|
 | `--expected-model-digest` inválido ou nulo | `InvalidExpectedDigest` | Encerramento fail-closed no boot | Não |
+| `--trusted-adapter-pubkey` inválido, fraco ou sem `--expected-model-digest` | Erro fail-closed de boot (`main.rs`) | Encerramento fail-closed no boot | Não |
 | `model_attestation` ausente com digest esperado | `MissingAttestation` | `model_attestation_rejected` | Não |
 | `base_model_sha256` nulo | `ZeroBaseModelDigest` | `model_attestation_rejected` | Não |
 | `base_model_sha256 != expected_model_digest` | `BaseModelDigestMismatch` | `model_attestation_rejected` | Não |
@@ -111,6 +114,6 @@ A suíte de testes consumidores que valida esta defesa está distribuída em:
   - Testes negativos de contrato e parsing de `--expected-model-digest`;
   - Testes end-to-end em `IsolatedAttestationService::attest` (incluindo preservação de `operation_id` no replay journal após rejeição);
   - Testes sobre Unix domain socket IPC (`send_ipc_command`);
-  - Execução real do binário `arkhe-attestation-daemon` com `--expected-model-digest`.
+  - Execução real do binário `arkhe-attestation-daemon` com `--expected-model-digest` e `--trusted-adapter-pubkey`.
 - `p2p/crates/common/arkhe-tee/tests/integration.rs`:
   - Verificação de acoplamento `ModelAttestation` <-> `report_data` em `TdxQuoteMetadata`.

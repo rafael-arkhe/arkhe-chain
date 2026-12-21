@@ -1,0 +1,152 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from check_architecture import (  # noqa: E402
+    ADR_CATALOG_REL_PATH,
+    ADR_TEMPLATE_REL_PATH,
+    check_adr_catalog,
+    discover_adr_files,
+    parse_adr_catalog,
+)
+
+
+def _valid_madr_body(title: str, status: str = "Aceito") -> str:
+    return (
+        f"# {title}\n\n"
+        f"Status: {status}\n"
+        "Data: 2026-12-20\n"
+        "Escopo: GLOBAL\n\n"
+        "## Contexto\n\n"
+        "Contexto resumido da decisão.\n\n"
+        "## Decisão\n\n"
+        "Decisão normativa adotada.\n\n"
+        "## Alternativas Rejeitadas\n\n"
+        "- Alternativa descartada.\n\n"
+        "## Consequências\n\n"
+        "- Consequência verificável.\n\n"
+        "## Validação e Testes Consumidores\n\n"
+        "- `python3 -m unittest scripts/tests/test_check_architecture.py -v`\n"
+    )
+
+
+def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
+    adr_dir = root / "docs/adr"
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    (root / ADR_TEMPLATE_REL_PATH).write_text(
+        _valid_madr_body("ADR-XXXX — Template"), encoding="utf-8"
+    )
+    table = [
+        "# Catálogo Mestre de ADRs",
+        "",
+        "| ID | Título | Status | Data | Caminho |",
+        "| --- | --- | --- | --- | --- |",
+        *rows,
+        "",
+    ]
+    (root / ADR_CATALOG_REL_PATH).write_text("\n".join(table), encoding="utf-8")
+
+
+class AdrCatalogCheckTests(unittest.TestCase):
+    def test_adr_catalog_check(self):
+        """Real repository catalog must index all ADRs with valid scoped IDs and zero errors."""
+        self.assertEqual(check_adr_catalog(ROOT), [])
+        entries = parse_adr_catalog((ROOT / ADR_CATALOG_REL_PATH).read_text(encoding="utf-8"))
+        discovered = discover_adr_files(ROOT)
+        self.assertGreaterEqual(len(entries), 30)
+        self.assertEqual(len(entries), len(discovered))
+        self.assertEqual({entry["path"] for entry in entries}, set(discovered))
+
+    def test_adr_catalog_rejects_unindexed_or_duplicate_id(self):
+        """Fail closed when a new ADR is unindexed, collides IDs in the same scope, or lacks MADR structure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr1 = "docs/adr/ADR-001-exemplo.md"
+            (root / adr1).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr1).write_text(_valid_madr_body("ADR-001 — Exemplo"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `GLOBAL-001` | Exemplo | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-001-exemplo.md](ADR-001-exemplo.md) |"
+                ],
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 1. Unindexed (orphan) ADR must fail.
+            orphan = "docs/adr/ADR-022-orfao.md"
+            (root / orphan).write_text(_valid_madr_body("ADR-022 — Órfão"), encoding="utf-8")
+            orphan_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("unindexed ADR file docs/adr/ADR-022-orfao.md" in err for err in orphan_errors),
+                msg=f"expected unindexed ADR error, got: {orphan_errors}",
+            )
+            (root / orphan).unlink()
+
+            # 2. Duplicate numeric ID in the same scope (even with different zero-padding) must fail.
+            dup = "docs/adr/ADR-0001-colisao.md"
+            (root / dup).write_text(_valid_madr_body("ADR-0001 — Colisão"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `GLOBAL-001` | Exemplo | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-001-exemplo.md](ADR-001-exemplo.md) |",
+                    "| `GLOBAL-0001` | Colisão | Proposto | 2026-12-20 | "
+                    "[docs/adr/ADR-0001-colisao.md](ADR-0001-colisao.md) |",
+                ],
+            )
+            dup_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("duplicate ADR numeric ID 1 in scope GLOBAL" in err for err in dup_errors),
+                msg=f"expected duplicate scope ID error, got: {dup_errors}",
+            )
+            (root / dup).unlink()
+
+            # 3. New ADR with invalid Status or missing mandatory sections must fail.
+            bad = "docs/adr/ADR-023-incompleto.md"
+            (root / bad).write_text(
+                "# ADR-023 — Incompleto\n\nStatus: RascunhoInvalido\n\n## Contexto\n\nSó contexto.\n",
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `GLOBAL-001` | Exemplo | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-001-exemplo.md](ADR-001-exemplo.md) |",
+                    "| `GLOBAL-023` | Incompleto | Proposto | 2026-12-20 | "
+                    "[docs/adr/ADR-023-incompleto.md](ADR-023-incompleto.md) |",
+                ],
+            )
+            bad_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("invalid Status value" in err for err in bad_errors),
+                msg=f"expected invalid Status error, got: {bad_errors}",
+            )
+            self.assertTrue(
+                any("missing mandatory section '## Decisão'" in err for err in bad_errors),
+                msg=f"expected missing section error, got: {bad_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "missing mandatory section '## Validação e Testes Consumidores'" in err
+                    for err in bad_errors
+                ),
+                msg=f"expected missing validation section error, got: {bad_errors}",
+            )
+
+
+def test_adr_catalog_check():
+    AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
+
+
+def test_adr_catalog_rejects_unindexed_or_duplicate_id():
+    AdrCatalogCheckTests(
+        "test_adr_catalog_rejects_unindexed_or_duplicate_id"
+    ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+if __name__ == "__main__":
+    unittest.main()

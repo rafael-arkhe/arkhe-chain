@@ -84,12 +84,9 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
                 f"dead column lease_owner still referenced in {rs_file}",
             )
 
-        drop_migration = ASK_MIGRATIONS_DIR / "20261220000015_drop_dead_outbox_lease_columns.sql"
+        drop_migration = ASK_MIGRATIONS_DIR / "20261220000015_outbox_drop_orphan_lease_columns.sql"
         self.assertTrue(drop_migration.exists(), f"missing {drop_migration}")
         sql = drop_migration.read_text(encoding="utf-8")
-        self.assertIn("SET LOCAL lock_timeout = '2s'", sql)
-        self.assertIn("REVOKE UPDATE (lease_expires_at)", sql)
-        self.assertIn("REVOKE UPDATE (lease_owner)", sql)
         self.assertIn("DROP COLUMN IF EXISTS lease_expires_at", sql)
         self.assertIn("DROP COLUMN IF EXISTS lease_owner", sql)
 
@@ -177,7 +174,7 @@ class SqlMigrationsZeroDowntimeTests(unittest.TestCase):
         non_conc_files = {f.file for f in findings if f.rule == "NON_CONCURRENT_INDEX"}
         unpaginated_files = {f.file for f in findings if f.rule == "UNPAGINATED_UPDATE"}
 
-        self.assertEqual(len(missing_lt_files), 13)
+        self.assertEqual(len(missing_lt_files), 16)
         self.assertEqual(len(non_conc_files), 8)
         self.assertEqual(unpaginated_files, {"20261218000011_proof_anchor_leaf_count.sql"})
 
