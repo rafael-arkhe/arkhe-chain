@@ -2,10 +2,24 @@
 {$ARKHE_PUBLIC_HOST} {
     tls {$ARKHE_TLS_EMAIL}
     encode zstd gzip
+    request_body {
+        max_size 10MB
+    }
     header {
         Strict-Transport-Security "max-age=31536000"
         X-Content-Type-Options nosniff
+        X-Frame-Options DENY
         Referrer-Policy same-origin
+    }
+    @api path /api/*
+    header @api {
+        Cache-Control "no-store"
+        defer
+    }
+    @assets path /assets/*
+    header @assets {
+        Cache-Control "public, max-age=31536000, immutable"
+        defer
     }
     @metrics path /api/metrics
     respond @metrics 404

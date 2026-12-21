@@ -20,7 +20,6 @@ ou `CONFIRMADO`.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import sqlite3
 import time
@@ -137,6 +136,10 @@ from arkhe_runtime.operational_governance import (
     RootPolicy,
     issue_capability_token,
     sign_external_effect_receipt,
+)
+from arkhe_runtime.orchestrator import (
+    AgenticCognitiveCycle,
+    CheckpointIntegrityError,
 )
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.self_model import SelfModel
@@ -1161,161 +1164,6 @@ def _run_transfer_pillar(
     return outcome, episodes
 
 
-def _save_projector_and_receipts_sqlite(
-    db_path: Path,
-    projector: LifelongProjector,
-    receipts: Sequence[AnchoredReceipt],
-    *,
-    weights_digest: str,
-) -> None:
-    """Persiste estado real do `LifelongProjector` e cadeia episódica `AnchoredReceipt` em SQLite."""
-    if db_path.exists():
-        db_path.unlink()
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute(
-            """
-            CREATE TABLE projector_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                weights_digest TEXT NOT NULL,
-                lr REAL NOT NULL,
-                ewc_lambda REAL NOT NULL,
-                payload_json TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE episodic_receipts (
-                sequence INTEGER PRIMARY KEY,
-                receipt_hash TEXT NOT NULL,
-                parent_hash TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                chat_seed TEXT NOT NULL,
-                mmr_root TEXT NOT NULL,
-                action TEXT,
-                outcome TEXT NOT NULL,
-                reward REAL
-            )
-            """
-        )
-        state_payload = {
-            "W1": projector.W1.tolist(),
-            "b1": projector.b1.tolist(),
-            "W2": projector.W2.tolist(),
-            "b2": projector.b2.tolist(),
-            "w_r": projector.w_r.tolist(),
-            "b_r": float(projector.b_r),
-            "W_x": projector.W_x.tolist(),
-            "b_x": projector.b_x.tolist(),
-            "star": {k: v.tolist() for k, v in projector.star.items()},
-            "fisher": {k: v.tolist() for k, v in projector.fisher.items()},
-        }
-        conn.execute(
-            "INSERT INTO projector_state (id, weights_digest, lr, ewc_lambda, payload_json) "
-            "VALUES (1, ?, ?, ?, ?)",
-            (
-                weights_digest,
-                float(projector.lr),
-                float(projector.ewc_lambda),
-                json.dumps(state_payload, sort_keys=True, separators=(",", ":")),
-            ),
-        )
-        for rec in receipts:
-            conn.execute(
-                """
-                INSERT INTO episodic_receipts (
-                    sequence, receipt_hash, parent_hash, model_id, chat_seed,
-                    mmr_root, action, outcome, reward
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    rec.sequence,
-                    rec.receipt_hash,
-                    rec.parent_hash,
-                    rec.model_id,
-                    rec.chat_seed,
-                    rec.mmr_root,
-                    rec.action,
-                    rec.outcome,
-                    rec.reward,
-                ),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _load_projector_and_receipts_sqlite(
-    db_path: Path,
-    *,
-    seed: int,
-) -> tuple[LifelongProjector, list[AnchoredReceipt], str]:
-    """Recarrega instância limpa de `LifelongProjector` e cadeia episódica do SQLite sem fallback."""
-    if not db_path.is_file():
-        raise AgiDef01PersistenceError(
-            f"Arquivo SQLite de persistência pós-restart ausente: {db_path}",
-            reason="missing_sqlite_persistence_file",
-        )
-    conn = sqlite3.connect(str(db_path))
-    try:
-        row = conn.execute(
-            "SELECT weights_digest, lr, ewc_lambda, payload_json FROM projector_state WHERE id = 1"
-        ).fetchone()
-        if row is None:
-            raise AgiDef01PersistenceError(
-                "Estado do projector ausente no SQLite pós-restart.",
-                reason="missing_projector_state_row",
-            )
-        persisted_digest, lr_val, ewc_val, payload_json = row
-        payload = json.loads(payload_json)
-        reloaded = LifelongProjector(
-            state_dim=2,
-            hidden_dim=8,
-            lr=float(lr_val),
-            ewc_lambda=float(ewc_val),
-            enforce_gate=False,
-            next_weight=0.0,
-            seed=seed + 99_999,  # seed propositalmente diferente para provar recarga real do disco
-        )
-        reloaded.W1 = np.asarray(payload["W1"], dtype=float)
-        reloaded.b1 = np.asarray(payload["b1"], dtype=float)
-        reloaded.W2 = np.asarray(payload["W2"], dtype=float)
-        reloaded.b2 = np.asarray(payload["b2"], dtype=float)
-        reloaded.w_r = np.asarray(payload["w_r"], dtype=float)
-        reloaded.b_r = float(payload["b_r"])
-        reloaded.W_x = np.asarray(payload["W_x"], dtype=float)
-        reloaded.b_x = np.asarray(payload["b_x"], dtype=float)
-        reloaded.star = {k: np.asarray(v, dtype=float) for k, v in payload["star"].items()}
-        reloaded.fisher = {k: np.asarray(v, dtype=float) for k, v in payload["fisher"].items()}
-
-        receipt_rows = conn.execute(
-            """
-            SELECT sequence, receipt_hash, parent_hash, model_id, chat_seed,
-                   mmr_root, action, outcome, reward
-            FROM episodic_receipts
-            ORDER BY sequence ASC
-            """
-        ).fetchall()
-        receipts = [
-            AnchoredReceipt(
-                receipt_hash=str(r[1]),
-                parent_hash=str(r[2]),
-                model_id=str(r[3]),
-                chat_seed=str(r[4]),
-                sequence=int(r[0]),
-                mmr_root=str(r[5]),
-                action=None if r[6] is None else str(r[6]),
-                outcome=str(r[7]),
-                reward=None if r[8] is None else float(r[8]),
-            )
-            for r in receipt_rows
-        ]
-        return reloaded, receipts, str(persisted_digest)
-    finally:
-        conn.close()
-
-
 def _build_episodic_chain(seed: int, rewards: Sequence[float]) -> list[AnchoredReceipt]:
     """Constrói cadeia episódica `AnchoredReceipt` verificável com `compute_mmr_root`."""
     chain: list[AnchoredReceipt] = []
@@ -1365,27 +1213,34 @@ def _run_post_restart_pillar(
         train_x = rng.uniform(0.0, 1.0, (spec.target_steps, 4))
         probe_x = rng.uniform(0.0, 1.0, (spec.eval_samples, 4))
 
-        # Fase pré-restart: treina instância real e registra predições + cadeia episódica.
+        # Fase pré-restart: treina instância real de AgenticCognitiveCycle e persiste via WAL.
         t0 = time.perf_counter()
-        pre_model = LifelongProjector(
-            state_dim=2,
-            hidden_dim=8,
-            lr=0.16,
-            ewc_lambda=10.0,
-            enforce_gate=False,
-            next_weight=0.0,
-            seed=seed,
+        db_path = storage_dir / f"agi_def_01_restart_seed_{seed}.sqlite3"
+        for suffix in ("", "-wal", "-shm", ".kill-switch-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+
+        pre_cycle = AgenticCognitiveCycle(
+            identity=f"agi-def-01-seed-{seed}",
+            encoder_seed=seed,
+            checkpoint_db_path=db_path,
         )
+        pre_cycle.projector.lr = 0.16
+        pre_cycle.projector.ewc_lambda = 10.0
+        pre_cycle.projector.enforce_gate = False
+        pre_cycle.projector.next_weight = 0.0
+
         ep_rewards: list[float] = []
         for idx, sample in enumerate(train_x):
             rew = _source_reward(sample)
-            pre_model.propose_and_apply(sample, f"persist-{seed}-{idx}", reward=rew)
+            pre_cycle.projector.propose_and_apply(sample, f"persist-{seed}-{idx}", reward=rew)
             if idx < 3:
                 ep_rewards.append(rew)
-        pre_model.consolidate()
+        pre_cycle.projector.consolidate()
 
-        pre_preds = np.array([pre_model.predict_reward(x) for x in probe_x], dtype=float)
-        pre_digest = compute_weights_hash(pre_model._encoder_weights())
+        pre_preds = np.array([pre_cycle.projector.predict_reward(x) for x in probe_x], dtype=float)
+        pre_digest = compute_weights_hash(pre_cycle.projector._encoder_weights())
         pre_chain = _build_episodic_chain(seed, ep_rewards)
         ok_pre, pre_errors = verify_receipt_chain(pre_chain)
         if not ok_pre:
@@ -1394,40 +1249,97 @@ def _run_post_restart_pillar(
                 reason="invalid_pre_restart_episodic_chain",
             )
 
-        db_path = storage_dir / f"agi_def_01_restart_seed_{seed}.sqlite3"
-        _save_projector_and_receipts_sqlite(
-            db_path,
-            pre_model,
-            pre_chain,
-            weights_digest=pre_digest,
+        pre_cycle.self_model.workspace.append(
+            {
+                "kind": "agi_def_01_episodic_chain",
+                "weights_digest": pre_digest,
+                "receipts": [
+                    {
+                        "sequence": rec.sequence,
+                        "receipt_hash": rec.receipt_hash,
+                        "parent_hash": rec.parent_hash,
+                        "model_id": rec.model_id,
+                        "chat_seed": rec.chat_seed,
+                        "mmr_root": rec.mmr_root,
+                        "action": rec.action,
+                        "outcome": rec.outcome,
+                        "reward": rec.reward,
+                    }
+                    for rec in pre_chain
+                ],
+            }
         )
+        committed_handle = pre_cycle.commit_run_checkpoint()
 
         # Destrói completamente as instâncias em memória simulando restart limpo.
-        del pre_model
+        del pre_cycle
         del pre_chain
 
-        # Controle negativo opcional: corrompe o estado persistido no SQLite antes da recarga.
+        # Controle negativo opcional: corrompe o estado persistido no SQLite WAL antes da recarga.
         if corrupt_sqlite_before_reload:
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute(
-                    "UPDATE episodic_receipts SET mmr_root = ? WHERE sequence = 2",
-                    ("0x" + ("ff" * 32),),
+                    "UPDATE cognitive_checkpoints SET payload_digest = ? WHERE checkpoint_id = ?",
+                    ("blake3:" + ("ff" * 32), committed_handle.state_id),
                 )
                 conn.commit()
             finally:
                 conn.close()
 
-        # Recarrega em instância limpa do disco/SQLite sem fallback silencioso.
-        reloaded_model, reloaded_chain, persisted_digest = _load_projector_and_receipts_sqlite(
-            db_path, seed=seed
+        # Recarrega em instância limpa do disco/SQLite WAL via API canônica fail-closed.
+        post_cycle = AgenticCognitiveCycle(
+            identity=f"agi-def-01-seed-{seed}-reloaded",
+            encoder_seed=seed + 99_999,  # seed diferente para provar recarga real do disco
+            checkpoint_db_path=db_path,
         )
-        chain_ok, chain_errors = verify_receipt_chain(reloaded_chain)
-        reloaded_digest = compute_weights_hash(reloaded_model._encoder_weights())
-        digest_ok = reloaded_digest == persisted_digest == pre_digest
+        resumed_checkpoint_id: str | None = None
+        resumed_checkpoint_digest: str | None = None
+        try:
+            resumed_handle = post_cycle.resume_from_checkpoint(db_path)
+            resumed_checkpoint_id = resumed_handle.state_id
+            resumed_checkpoint_digest = resumed_handle.digest
+            reloaded_chain: list[AnchoredReceipt] = []
+            persisted_digest = ""
+            for entry in post_cycle.self_model.workspace:
+                if isinstance(entry, dict) and entry.get("kind") == "agi_def_01_episodic_chain":
+                    persisted_digest = str(entry.get("weights_digest", ""))
+                    for raw_rec in entry.get("receipts", []):
+                        reloaded_chain.append(
+                            AnchoredReceipt(
+                                receipt_hash=str(raw_rec["receipt_hash"]),
+                                parent_hash=str(raw_rec["parent_hash"]),
+                                model_id=str(raw_rec["model_id"]),
+                                chat_seed=str(raw_rec["chat_seed"]),
+                                sequence=int(raw_rec["sequence"]),
+                                mmr_root=str(raw_rec["mmr_root"]),
+                                action=(
+                                    None if raw_rec["action"] is None else str(raw_rec["action"])
+                                ),
+                                outcome=str(raw_rec["outcome"]),
+                                reward=(
+                                    None if raw_rec["reward"] is None else float(raw_rec["reward"])
+                                ),
+                            )
+                        )
+                    break
+            chain_ok, chain_errors = verify_receipt_chain(reloaded_chain)
+            reloaded_digest = compute_weights_hash(post_cycle.projector._encoder_weights())
+            digest_ok = (
+                reloaded_digest == persisted_digest == pre_digest
+                and resumed_handle.digest == committed_handle.digest
+            )
+        except CheckpointIntegrityError as exc:
+            reloaded_chain = []
+            chain_ok = False
+            chain_errors = [str(exc)]
+            reloaded_digest = compute_weights_hash(post_cycle.projector._encoder_weights())
+            digest_ok = False
 
         if chain_ok and digest_ok and len(reloaded_chain) == 3:
-            post_preds = np.array([reloaded_model.predict_reward(x) for x in probe_x], dtype=float)
+            post_preds = np.array(
+                [post_cycle.projector.predict_reward(x) for x in probe_x], dtype=float
+            )
             max_abs_diff = float(np.max(np.abs(post_preds - pre_preds)))
             cand_retention = round(max(0.0, min(1.0, 1.0 - max_abs_diff)), 6)
         else:
@@ -1461,7 +1373,11 @@ def _run_post_restart_pillar(
                 metadata={
                     "chain_errors": list(chain_errors),
                     "chain_verified": chain_ok,
+                    "checkpoint_digest": resumed_checkpoint_digest,
+                    "checkpoint_id": resumed_checkpoint_id,
                     "digest_verified": digest_ok,
+                    "halted_on_resume_error": bool(post_cycle.halted),
+                    "resume_mode": "canonical_cycle_wal",
                     "sqlite_path": db_path.name,
                 },
             )

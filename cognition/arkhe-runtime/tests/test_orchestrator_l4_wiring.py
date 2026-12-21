@@ -1431,6 +1431,163 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     assert resp["l4_gate"]["allowed"] is True
 
 
+def test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta(tmp_path):
+    import sqlite3
+
+    from arkhe_runtime.orchestrator import (
+        CheckpointIntegrityError,
+        CrossRunCheckpointStore,
+    )
+
+    db_path = tmp_path / "cross_run_cycle.sqlite3"
+    body1 = _RecordingBody()
+    cycle1 = AgenticCognitiveCycle(
+        identity="arkhe-cross-run-node",
+        encoder_seed=42,
+        body=body1,  # type: ignore[arg-type]
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert isinstance(cycle1.rollback_manager, CrossRunCheckpointStore)
+
+    for _ in range(2):
+        rep = cycle1.step(
+            NOMINAL,
+            peers=[{"id": "peer-alpha", "load": 0.75, "action": "COOPERATE"}],
+            authority_token=_orch_authority_token(),
+        )
+        assert rep["halted"] is False
+        assert rep["l4_gate"]["allowed"] is True
+
+    # Mutate MetaController and SelfModel explicitly to prove full cross-run hydration.
+    cycle1.meta.alpha = 0.42
+    cycle1.meta.lr = 0.13
+    cycle1.meta.horizon = 7
+    cycle1.meta.replay_capacity = 48
+    cycle1.self_model.workspace.append({"kind": "cross_run_marker", "value": 123})
+
+    committed = cycle1.commit_run_checkpoint()
+    assert committed.digest.startswith(("blake3:", "sha256:"))
+    assert set(committed.layer_names) == {
+        "affect",
+        "social",
+        "curiosity",
+        "projector",
+        "meta",
+        "self_model",
+        "cycle",
+    }
+
+    expected_w1 = cycle1.projector.W1.copy()
+    expected_w2 = cycle1.projector.W2.copy()
+    expected_wr = cycle1.projector.w_r.copy()
+    expected_meta = (
+        cycle1.meta.alpha,
+        cycle1.meta.lr,
+        cycle1.meta.horizon,
+        cycle1.meta.replay_capacity,
+    )
+    expected_self_model = cycle1.self_model.capture_state()
+    expected_step_index = cycle1.step_index
+    expected_affect = (cycle1.affect.valence, cycle1.affect.arousal, cycle1.affect.curiosity)
+    expected_social_keys = set(cycle1.social.beliefs.keys())
+    expected_fast_t = cycle1.curiosity.fast.T.copy()
+
+    del cycle1
+
+    # Fresh instance with a completely different encoder seed hydrates from the same WAL DB.
+    body2 = _RecordingBody()
+    cycle2 = AgenticCognitiveCycle(
+        identity="arkhe-cross-run-node-reloaded",
+        encoder_seed=999,
+        body=body2,  # type: ignore[arg-type]
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert not np.array_equal(cycle2.projector.W1, expected_w1)
+
+    resumed = cycle2.resume_from_checkpoint(db_path)
+    assert resumed.state_id == committed.state_id
+    assert resumed.digest == committed.digest
+    assert cycle2.halted is False
+    assert np.array_equal(cycle2.projector.W1, expected_w1)
+    assert np.array_equal(cycle2.projector.W2, expected_w2)
+    assert np.array_equal(cycle2.projector.w_r, expected_wr)
+    assert (
+        cycle2.meta.alpha,
+        cycle2.meta.lr,
+        cycle2.meta.horizon,
+        cycle2.meta.replay_capacity,
+    ) == expected_meta
+    assert cycle2.self_model.capture_state() == expected_self_model
+    assert cycle2.step_index == expected_step_index
+    assert (
+        cycle2.affect.valence,
+        cycle2.affect.arousal,
+        cycle2.affect.curiosity,
+    ) == expected_affect
+    assert set(cycle2.social.beliefs.keys()) == expected_social_keys
+    assert np.array_equal(cycle2.curiosity.fast.T, expected_fast_t)
+
+    # Subsequent step on resumed instance succeeds without checkpoint_id collision.
+    next_rep = cycle2.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(),
+    )
+    assert next_rep["halted"] is False
+    assert cycle2.step_index == expected_step_index + 1
+    assert len(body2.apply_calls) == 1
+
+    # Negative control 1: tampered digest in SQLite WAL latches halt fail-closed with zero actuation.
+    corrupt_db = tmp_path / "corrupt_digest.sqlite3"
+    corrupt_db.write_bytes(db_path.read_bytes())
+    conn = sqlite3.connect(str(corrupt_db))
+    try:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET payload_digest = ? WHERE checkpoint_id = ?",
+            ("blake3:" + ("00" * 32), committed.state_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    body_corrupt = _RecordingBody()
+    cycle_corrupt = AgenticCognitiveCycle(
+        body=body_corrupt,  # type: ignore[arg-type]
+        checkpoint_db_path=corrupt_db,
+        authority_key_registry=_orch_key_registry(),
+    )
+    with pytest.raises(CheckpointIntegrityError):
+        cycle_corrupt.resume_from_checkpoint(corrupt_db, state_id=committed.state_id)
+    assert cycle_corrupt.halted is True
+    assert cycle_corrupt.halt_reason is not None
+    halted_step = cycle_corrupt.step(NOMINAL, authority_token=_orch_authority_token())
+    assert halted_step["halted"] is True
+    assert halted_step["action"] is None
+    assert len(body_corrupt.apply_calls) == 0
+
+    # Negative control 2: truncated SQLite file latches halt fail-closed with zero actuation.
+    truncated_db = tmp_path / "truncated.sqlite3"
+    truncated_db.write_bytes(db_path.read_bytes()[:64])
+    body_trunc = _RecordingBody()
+    cycle_trunc = AgenticCognitiveCycle(
+        body=body_trunc,  # type: ignore[arg-type]
+        checkpoint_db_path=truncated_db,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert cycle_trunc.halted is True
+    with pytest.raises(CheckpointIntegrityError):
+        cycle_trunc.resume_from_checkpoint(truncated_db)
+    trunc_step = cycle_trunc.step(NOMINAL, authority_token=_orch_authority_token())
+    assert trunc_step["halted"] is True
+    assert trunc_step["action"] is None
+    assert len(body_trunc.apply_calls) == 0
+
+
 def test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback(monkeypatch):
     """B3: rejeição do ActionGate preserva rollback da atuação e retroalimenta MetaController e episodic_memory."""
     from arkhe_runtime.action_gate_client import (
