@@ -1426,6 +1426,7 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
     )
     assert isinstance(report_64k, TokenizerFertilityBenchmarkReport)
     assert isinstance(spec_64k, FrozenBpeTokenizerSpec)
+    assert not hasattr(bench_mod, "compute_fertility")
 
     canonical = report_64k.to_canonical_dict()
     by_vocab = canonical["by_vocab_size"]
@@ -1434,6 +1435,9 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
         entry = by_vocab[label]
         assert entry["pt_br_fertility"] > 0.0
         assert entry["code_fertility"] > 0.0
+        assert entry["corpus_sha256"] == canonical["corpus_sha256"]
+        assert len(entry["fertility_report_digest"]) == 64
+        assert entry["single_digit_split_rate"] == 1.0
         assert len(entry["frozen_sha256"]) == 64
         tok_file = artifacts_64k[label]
         assert tok_file.is_file()
@@ -1445,6 +1449,10 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
     assert hashlib.sha256(selected_tok_file.read_bytes()).hexdigest() == spec_64k.frozen_sha256
     assert spec_64k.vocab_size == 64_000
     assert spec_64k.pt_br_fertility <= spec_64k.max_pt_br_fertility
+    assert spec_64k.measured_from_report is True
+    assert spec_64k.corpus_sha256 == canonical["corpus_sha256"]
+    assert spec_64k.fertility_report_digest == by_vocab["64k"]["fertility_report_digest"]
+    assert spec_64k.single_digit_split_rate == 1.0
 
     # O FrozenBpeTokenizerSpec emitido passa fail-closed no contrato F1 de pré-treino (escala 3B)
     f1_contract_3b = PretrainingDataTokenizerContract(
@@ -1704,3 +1712,229 @@ def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_postho
             observed_thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
         )
     assert exc_rem.value.reason == "posthoc_metric_redefinition_rejected"
+
+
+def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path: Path) -> None:
+    """Spec emitido por benchmark_bpe_fertility.py passa no PretrainingPromotionGate e falha fechado se adulterado."""
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        PretrainingPromotionBundle,
+        PretrainingPromotionDecision,
+        PretrainingPromotionGate,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+    from arkhe_runtime.pretraining_shard_verifier import ShardVerificationReport
+
+    repo_root = Path(__file__).resolve().parents[3]
+    corpus_path = repo_root / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    script_path = (
+        repo_root / "cognition" / "arkhe-runtime" / "scripts" / "benchmark_bpe_fertility.py"
+    )
+    spec_loader = importlib.util.spec_from_file_location("benchmark_bpe_fertility", script_path)
+    assert spec_loader is not None and spec_loader.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec_loader)
+    spec_loader.loader.exec_module(bench_mod)
+    assert not hasattr(bench_mod, "compute_fertility")
+
+    corpus_records = [
+        json.loads(line)
+        for line in corpus_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ptbr_shard = tmp_path / "f1_shard_ptbr.jsonl"
+    code_shard = tmp_path / "f1_shard_code.txt"
+    ptbr_shard.write_text(
+        "\n".join(
+            [
+                json.dumps({"text": rec["text"]}, ensure_ascii=False)
+                for rec in corpus_records
+                if str(rec["domain"]).strip().lower() == "pt-br"
+            ]
+            * 4
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    code_shard.write_text(
+        "\n".join(
+            [
+                rec["text"]
+                for rec in corpus_records
+                if str(rec["domain"]).strip().lower() == "code"
+            ]
+            * 4
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report, emitted_spec, _artifacts = bench_mod.run_bpe_fertility_benchmark(
+        shard_paths=(ptbr_shard, code_shard),
+        output_dir=tmp_path / "bench_out",
+        corpus_path=corpus_path,
+        vocab_sizes=(32_000, 64_000),
+        model_scale_billions=3.0,
+        selected_vocab_size=64_000,
+        min_frequency=2,
+    )
+    selected_spec = report.selected_tokenizer_spec(require_measured=True)
+    assert selected_spec == emitted_spec
+    assert selected_spec.measured_from_report is True
+    assert selected_spec.fertility_report_digest is not None
+    assert selected_spec.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert selected_spec.single_digit_split_rate == 1.0
+
+    # Contrato: TokenizerFertilityEntry.to_frozen_spec(require_measured=True) falha fechado sem medição
+    unmeasured_entry = TokenizerFertilityEntry(
+        vocab_label="64k",
+        vocab_size=64_000,
+        pt_br_fertility=1.35,
+        code_fertility=1.80,
+        frozen_sha256=HEX_1,
+    )
+    with pytest.raises(ExperimentContractError) as exc_unmeasured:
+        unmeasured_entry.to_frozen_spec(require_measured=True)
+    assert exc_unmeasured.value.reason == "unmeasured_tokenizer_fertility"
+
+    partial_entry = replace(unmeasured_entry, corpus_sha256=DEFAULT_PTBR_FERTILITY_CORPUS_SHA256)
+    with pytest.raises(ExperimentContractError) as exc_partial:
+        partial_entry.to_frozen_spec()
+    assert exc_partial.value.reason == "incomplete_measured_fertility_report"
+
+    # Monta ExperimentManifest F1 real e submete ao consumidor PretrainingPromotionGate.evaluate()
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    measured_arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+
+    def _evaluate_with_tokenizer(
+        tok_spec: FrozenBpeTokenizerSpec,
+    ) -> PretrainingPromotionDecision:
+        data_contract = PretrainingDataTokenizerContract(
+            model_scale_billions=3.0,
+            shards=report.shards,
+            minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+                ngram_size=5,
+                blocked_ngrams_index_sha256=HEX_C,
+            ),
+            tokenizer=tok_spec,
+        )
+        manifest = replace(
+            base_manifest,
+            is_pretraining=True,
+            pretraining_data_contract=data_contract,
+            pretraining_arch_contract=measured_arch_contract,
+        )
+        try:
+            contract_digest = data_contract.canonical_digest()
+            f1_hash = manifest.artifact_digest()
+        except ExperimentContractError:
+            contract_digest = HEX_A
+            f1_hash = HEX_B
+
+        shard_draft = ShardVerificationReport(
+            verified_shards=tuple(s.shard_id for s in report.shards),
+            duplicate_pairs_detected=0,
+            eval_contamination_rate_pct=0.0,
+            report_digest="0" * 64,
+            contract_digest=contract_digest,
+            shard_digests={s.shard_id: s.sha256 for s in report.shards},
+            documents_scanned=40,
+            contaminated_eval_items=0,
+            total_eval_items=40,
+            contaminated_shards=(),
+            passed=True,
+        )
+        shard_report = replace(shard_draft, report_digest=shard_draft.compute_digest())
+        bundle = PretrainingPromotionBundle(
+            f1_experiment_hash=f1_hash,
+            isoflop_forecast_id="isoflop-fc-f4-bpe-benchmark",
+            f2_independent_eval_digest=HEX_1,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            weights_sha256=HEX_2,
+            external_replication_count=1,
+            evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+            f6_decision_digest=HEX_D,
+            shard_report_digest=shard_report.report_digest,
+            mup_evidence_digest=measured_mup_spec.evidence_digest,
+            global_agi_validated=False,
+        )
+        gate = PretrainingPromotionGate(min_external_replications=1)
+        return gate.evaluate(
+            bundle,
+            expected_weights_sha256=HEX_2,
+            f1_manifest=manifest,
+            shard_report=shard_report,
+            now=1_760_000_200,
+        )
+
+    # 1. Caminho positivo: spec medido emitido pelo benchmark é aprovado no PretrainingPromotionGate
+    ok_decision = _evaluate_with_tokenizer(selected_spec)
+    assert ok_decision.eligible is True
+    assert ok_decision.global_agi_validated is False
+
+    # 2. Adulteração de fertility_report_digest -> rejeição fail-closed
+    tampered_digest_spec = replace(selected_spec, fertility_report_digest="e" * 64)
+    digest_decision = _evaluate_with_tokenizer(tampered_digest_spec)
+    assert digest_decision.eligible is False
+    assert "fertility_report_digest_mismatch" in digest_decision.reasons
+
+    # 3. Adulteração de single_digit_split_rate (sem recalcular digest) -> rejeição fail-closed
+    tampered_rate_spec = replace(selected_spec, single_digit_split_rate=0.5)
+    rate_decision = _evaluate_with_tokenizer(tampered_rate_spec)
+    assert rate_decision.eligible is False
+    assert "multi_digit_grouping_rejected" in rate_decision.reasons
+
+    # 4. Remoção dos campos medidos (autodeclaração) -> rejeição fail-closed com unmeasured_tokenizer_fertility
+    stripped_spec = replace(
+        selected_spec,
+        measured_from_report=False,
+        fertility_report_digest=None,
+        corpus_sha256=None,
+        single_digit_split_rate=None,
+        require_single_digit_split=False,
+    )
+    unmeasured_decision = _evaluate_with_tokenizer(stripped_spec)
+    assert unmeasured_decision.eligible is False
+    assert "unmeasured_tokenizer_fertility" in unmeasured_decision.reasons
+

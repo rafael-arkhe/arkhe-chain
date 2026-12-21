@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     ShardManifestEntry,
     TokenizerFertilityBenchmarkReport,
     TokenizerFertilityEntry,
+    measure_bpe_tokenizer_fertility,
 )
 
 DEFAULT_CORPUS_PATH = (
@@ -171,22 +173,6 @@ def load_f1_shard_texts(
     return all_texts, tuple(entries)
 
 
-def compute_fertility(tokenizer: Any, texts: Sequence[str]) -> float:
-    """Calcula a fertilidade média (tokens / palavras) sobre uma sequência de textos."""
-    total_tokens = 0
-    total_words = 0
-    for text in texts:
-        words = text.split()
-        if not words:
-            continue
-        encoding = tokenizer.encode(text)
-        total_tokens += len(encoding.ids)
-        total_words += len(words)
-    if total_words <= 0 or total_tokens <= 0:
-        raise ValueError("Não foi possível calcular fertilidade: corpus sem palavras ou tokens.")
-    return round(total_tokens / total_words, 6)
-
-
 def train_byte_level_bpe_tokenizer(
     texts: Sequence[str],
     *,
@@ -198,7 +184,12 @@ def train_byte_level_bpe_tokenizer(
     Tokenizer, decoders, models, pre_tokenizers, processors, trainers = _import_hf_tokenizers()
 
     tokenizer = Tokenizer(models.BPE(unk_token="<|unk|>"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Digits(individual_digits=True),
+            pre_tokenizers.ByteLevel(add_prefix_space=False),
+        ]
+    )
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
 
@@ -267,7 +258,7 @@ def run_bpe_fertility_benchmark(
             invariant="F0-I03",
         )
 
-    pt_br_texts, code_texts, corpus_sha256 = load_fertility_corpus(corpus_path)
+    _, _, corpus_sha256 = load_fertility_corpus(corpus_path)
     training_texts, shard_entries = load_f1_shard_texts(shard_paths)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -288,19 +279,29 @@ def run_bpe_fertility_benchmark(
         artifact_paths[label] = tokenizer_file
         frozen_bytes_by_vocab[vocab_size] = frozen_bytes
 
-        pt_br_fertility = compute_fertility(tokenizer, pt_br_texts)
-        code_fertility = compute_fertility(tokenizer, code_texts)
+        def _encode_tokens(text: str, _tok: Any = tokenizer) -> list[str]:
+            return list(_tok.encode(text).tokens)
+
+        measured_report = measure_bpe_tokenizer_fertility(
+            _encode_tokens,
+            corpus_path=corpus_path,
+            expected_corpus_sha256=corpus_sha256,
+            vocab_size=vocab_size,
+        )
         results.append(
             TokenizerFertilityEntry(
                 vocab_label=label,
                 vocab_size=vocab_size,
                 actual_vocab_size=tokenizer.get_vocab_size(),
-                pt_br_fertility=pt_br_fertility,
-                code_fertility=code_fertility,
+                pt_br_fertility=measured_report.pt_br_fertility,
+                code_fertility=measured_report.code_fertility,
                 frozen_sha256=frozen_sha256,
                 tokenizer_path=str(tokenizer_file),
                 supported_domains=("pt-BR", "code"),
                 max_pt_br_fertility=max_pt_br_fertility,
+                fertility_report_digest=measured_report.report_digest,
+                corpus_sha256=measured_report.corpus_sha256,
+                single_digit_split_rate=measured_report.single_digit_split_rate,
             )
         )
 
@@ -318,7 +319,10 @@ def run_bpe_fertility_benchmark(
         model_scale_billions=model_scale_billions,
     )
     canonical_report = report.to_canonical_dict()
-    spec = report.selected_tokenizer_spec(max_pt_br_fertility=max_pt_br_fertility)
+    spec = report.selected_tokenizer_spec(
+        max_pt_br_fertility=max_pt_br_fertility,
+        require_measured=True,
+    )
 
     selected_tokenizer_path = output_dir / "tokenizer.json"
     selected_tokenizer_path.write_bytes(frozen_bytes_by_vocab[chosen_vocab])
@@ -362,14 +366,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        required=True,
+        default=None,
         help="Diretório de saída para tokenizer.json congelado e fertility_report.json.",
+    )
+    parser.add_argument(
+        "--ci-check",
+        action="store_true",
+        help=(
+            "Executa verificação rápida de CI em diretório temporário, validando "
+            "measured_from_report=True, fertility_report_digest e single_digit_split_rate."
+        ),
     )
     parser.add_argument(
         "--vocab-sizes",
         type=int,
         nargs="+",
-        default=list(DEFAULT_BENCHMARK_VOCAB_SIZES),
+        default=None,
         help="Tamanhos de vocabulário comparados (padrão: 32000 64000 128000).",
     )
     parser.add_argument(
@@ -393,8 +405,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-frequency",
         type=int,
-        default=2,
-        help="Frequência mínima de fusão BPE passada ao BpeTrainer.",
+        default=None,
+        help="Frequência mínima de fusão BPE passada ao BpeTrainer (padrão: 2; 1 em --ci-check).",
     )
     return parser
 
@@ -403,17 +415,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do benchmark comparativo de fertilidade BPE."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    report, _spec, _artifacts = run_bpe_fertility_benchmark(
-        shard_paths=args.shards,
-        output_dir=args.output_dir,
-        corpus_path=args.corpus,
-        corpus_id=args.corpus_id,
-        vocab_sizes=args.vocab_sizes,
-        model_scale_billions=args.model_scale_billions,
-        selected_vocab_size=args.selected_vocab_size,
-        max_pt_br_fertility=args.max_pt_br_fertility,
-        min_frequency=args.min_frequency,
+    if not args.ci_check and args.output_dir is None:
+        parser.error("Informe --output-dir ou execute com --ci-check.")
+
+    vocab_sizes = (
+        tuple(args.vocab_sizes)
+        if args.vocab_sizes is not None
+        else ((32_000, 64_000) if args.ci_check else DEFAULT_BENCHMARK_VOCAB_SIZES)
     )
+    min_frequency = (
+        args.min_frequency if args.min_frequency is not None else (1 if args.ci_check else 2)
+    )
+
+    if args.ci_check and args.output_dir is None:
+        with tempfile.TemporaryDirectory(prefix="arkhe_bpe_ci_check_") as tmp_dir:
+            report, spec, _artifacts = run_bpe_fertility_benchmark(
+                shard_paths=args.shards,
+                output_dir=Path(tmp_dir),
+                corpus_path=args.corpus,
+                corpus_id=args.corpus_id,
+                vocab_sizes=vocab_sizes,
+                model_scale_billions=args.model_scale_billions,
+                selected_vocab_size=args.selected_vocab_size,
+                max_pt_br_fertility=args.max_pt_br_fertility,
+                min_frequency=min_frequency,
+            )
+    else:
+        report, spec, _artifacts = run_bpe_fertility_benchmark(
+            shard_paths=args.shards,
+            output_dir=args.output_dir,
+            corpus_path=args.corpus,
+            corpus_id=args.corpus_id,
+            vocab_sizes=vocab_sizes,
+            model_scale_billions=args.model_scale_billions,
+            selected_vocab_size=args.selected_vocab_size,
+            max_pt_br_fertility=args.max_pt_br_fertility,
+            min_frequency=min_frequency,
+        )
+
+    if not spec.measured_from_report or spec.fertility_report_digest is None:
+        raise ExperimentContractError(
+            "Spec emitido pelo benchmark deve conter relatório medido íntegro.",
+            reason="unmeasured_tokenizer_fertility",
+            invariant="F0-I03",
+        )
     print(json.dumps(report.to_canonical_dict(), sort_keys=True, ensure_ascii=False, indent=2))
     return 0
 
