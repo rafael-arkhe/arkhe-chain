@@ -6,8 +6,9 @@ interface do adaptador de ciclo de vida `pin / promote / resolve` do `ModelRegis
 
 Regras invariantes:
 - Todos os digests (`weights_sha256`, `dataset_manifest_blake3`, `mup_coordinate_digest`,
-  `shard_report_digest`, `arch_contract_digest`, `qat_profile.export_digest`) devem ser
-  hexadecimais minúsculos de 64 caracteres e estritamente não nulos.
+  `shard_report_digest`, `arch_contract_digest`, `tokenizer_digest`,
+  `qat_profile.export_digest`) devem ser hexadecimais minúsculos de 64 caracteres e
+  estritamente não nulos.
 - Aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`,
   `canary`, `staging`, `head`, `main`) são rejeitados em `model_id` e `model_version`,
   em paridade com `contracts/agievm/src/ModelRegistry.sol`.
@@ -36,6 +37,10 @@ from arkhe_runtime.eval_receipt import (
     canonical_json_bytes,
     pubkey_hex_from_private_hex,
     sha256_canonical,
+)
+from arkhe_runtime.experiment_contract import (
+    PRETRAINING_1B_PLUS_VOCAB_RANGE,
+    PRETRAINING_SUB_1B_VOCAB_RANGE,
 )
 
 if TYPE_CHECKING:
@@ -290,6 +295,18 @@ class PretrainingArchitectureMetadata:
                 f"active_params ({active_params}) não pode exceder total_params ({total_params}).",
                 reason="active_params_exceeds_total",
             )
+        min_vocab, max_vocab = (
+            PRETRAINING_SUB_1B_VOCAB_RANGE
+            if total_params < 1_000_000_000
+            else PRETRAINING_1B_PLUS_VOCAB_RANGE
+        )
+        if not (min_vocab <= vocab_size <= max_vocab):
+            scale_band = "<1B" if total_params < 1_000_000_000 else ">=1B"
+            raise ModelArtifactManifestError(
+                f"vocab_size ({vocab_size}) fora da faixa obrigatória [{min_vocab}, {max_vocab}] "
+                f"para escala {scale_band} (total_params={total_params}).",
+                reason="vocab_size_out_of_scale_band",
+            )
         return {
             "active_params": active_params,
             "attention_type": REQUIRED_ATTENTION_TYPE,
@@ -422,6 +439,7 @@ class ModelArtifactManifest:
     mup_coordinate_digest: str
     shard_report_digest: str
     arch_contract_digest: str
+    tokenizer_digest: str
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
@@ -470,6 +488,9 @@ class ModelArtifactManifest:
         arch_contract_digest = _require_non_zero_hex(
             self.arch_contract_digest, "arch_contract_digest", length=64
         )
+        tokenizer_digest = _require_non_zero_hex(
+            self.tokenizer_digest, "tokenizer_digest", length=64
+        )
         seed = _require_strict_non_neg_int(self.seed, "seed")
         return {
             "arch_contract_digest": arch_contract_digest,
@@ -483,6 +504,7 @@ class ModelArtifactManifest:
             "schema_version": self.schema_version,
             "seed": seed,
             "shard_report_digest": shard_report_digest,
+            "tokenizer_digest": tokenizer_digest,
             "weights_sha256": weights_sha256,
         }
 
