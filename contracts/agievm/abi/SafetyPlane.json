@@ -298,6 +298,19 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "epochId",
+          "type": "uint256"
+        }
+      ],
+      "name": "activatePolicyEpoch",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "activeEnvelopeDigest",
       "outputs": [
@@ -305,6 +318,19 @@
           "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "activeEpochId",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -1086,6 +1112,56 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "getActivePolicyEpoch",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1183,6 +1259,62 @@
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "",
           "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "epochId",
+          "type": "uint256"
+        }
+      ],
+      "name": "getPolicyEpoch",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "epochId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "policyVersion",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireRegisteredClaim",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "requireActionScope",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyBundleHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "activatedAt",
+              "type": "uint64"
+            }
+          ],
+          "internalType": "struct ISafetyPlane.AtomicPolicyEpoch",
+          "name": "",
+          "type": "tuple"
         }
       ],
       "stateMutability": "view",
@@ -1743,6 +1875,19 @@
         }
       ],
       "name": "modelWindowBudget",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "nextEpochId",
       "outputs": [
         {
           "internalType": "uint256",
@@ -2370,6 +2515,40 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bool",
+          "name": "requireRegisteredClaim_",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "requireActionScope_",
+          "type": "bool"
+        }
+      ],
+      "name": "stagePolicyEpoch",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "epochId",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "strictConsentRegistry",
       "outputs": [
@@ -2990,6 +3169,86 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "uint256",
+          "name": "previousEpochId",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "activeEpochId",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireRegisteredClaim",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireActionScope",
+          "type": "bool"
+        }
+      ],
+      "name": "PolicyEpochActivated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "epochId",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint256",
+          "name": "policyVersion",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireRegisteredClaim",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "requireActionScope",
+          "type": "bool"
+        }
+      ],
+      "name": "PolicyEpochStaged",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -3452,6 +3711,17 @@
     {
       "inputs": [
         {
+          "internalType": "uint256",
+          "name": "epochId",
+          "type": "uint256"
+        }
+      ],
+      "name": "PolicyEpochNotFound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "reasonCode",
           "type": "bytes32"
@@ -3545,7 +3815,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "aacbc14db8710c7d5e248ceb91832d8913d93fa0830d1aca296fc3363b9e46eb",
+  "abi_sha256": "e5567688b8ee857e8f108cfbc7665ea78360eca06b0fb227ece005aad35ef9fa",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

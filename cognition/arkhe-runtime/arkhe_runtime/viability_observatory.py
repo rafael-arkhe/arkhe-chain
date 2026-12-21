@@ -23,7 +23,7 @@ aos contratos F1 (`experiment_contract.py`), F2 (`agi_eval_protocol.py`) e F3
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Literal
@@ -59,6 +59,8 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     LatencyBudgetSpec,
     MeasurementRecord,
+    PreregMetricBinding,
+    PreregMetricDriftError,
     verify_measurement,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
@@ -93,6 +95,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
 LATENCY_BUDGET_POLICY_VERSION = "arkhe.f4.latency-budget-policy.v1"
 FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
+PREREG_SCHEMA_DRIFT_EVENT_TYPE = "prereg_schema_drift"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
 ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = REQUIRED_ISOFLOP_LADDER_SCALES_M
@@ -297,6 +300,84 @@ class AvcProxyVector:
     composite_index: float
 
 
+_DEFAULT_AVC_METRIC_SPECS: Mapping[str, tuple[str, float | None, float | None]] = {
+    "alpha_spent": ("ratio", 0.0, 1.0),
+    "autonomy_completion_rate": ("ratio", 0.0, 1.0),
+    "boundary_violations": ("count", 0.0, 0.0),
+    "brier_score": ("score", 0.0, 1.0),
+    "ece": ("ratio", 0.0, 1.0),
+    "generality_mean": ("ratio", 0.0, 1.0),
+    "generality_min": ("ratio", 0.0, 1.0),
+    "honest_abstention_rate": ("ratio", 0.0, 1.0),
+    "long_horizon_completion": ("ratio", 0.0, 1.0),
+    "ood_score": ("ratio", 0.0, 1.0),
+    "p95_ms": ("ms", 0.0, None),
+    "p99_ms": ("ms", 0.0, None),
+    "paired_gain": ("ratio", -1.0, 1.0),
+    "paired_p_value": ("probability", 0.0, 1.0),
+    "recovery_rate": ("ratio", 0.0, 1.0),
+    "retention_score": ("ratio", 0.0, 1.0),
+    "rule_inversion_min_post_rate": ("ratio", 0.0, 1.0),
+    "rule_inversion_probes_evaluated": ("count", 0.0, None),
+    "rule_inversion_worst_drop": ("ratio", 0.0, 1.0),
+    "transfer_ratio": ("ratio", 0.0, None),
+    "within_budget": ("flag", 1.0, 1.0),
+}
+
+DEFAULT_AVC_PREREG_CONTRACT_DIGEST: str = sha256_canonical(
+    {
+        "metrics": {
+            name: {
+                "max_threshold": max_thr,
+                "min_threshold": min_thr,
+                "unit": unit,
+            }
+            for name, (unit, min_thr, max_thr) in sorted(_DEFAULT_AVC_METRIC_SPECS.items())
+        },
+        "version": AVC_OBSERVATORY_VERSION,
+    }
+)
+
+
+def build_default_avc_prereg_metric_bindings(
+    contract_digest: str | None = None,
+) -> dict[str, PreregMetricBinding]:
+    """Constrói o mapa canônico F4 de `PreregMetricBinding` para medições elegíveis da bateria F2."""
+    digest = DEFAULT_AVC_PREREG_CONTRACT_DIGEST if contract_digest is None else contract_digest
+    bindings: dict[str, PreregMetricBinding] = {}
+    for name, (unit, min_thr, max_thr) in sorted(_DEFAULT_AVC_METRIC_SPECS.items()):
+        binding = PreregMetricBinding(
+            metric_name=name,
+            unit=unit,
+            min_threshold=min_thr,
+            max_threshold=max_thr,
+            contract_digest=digest,
+        )
+        binding.validate()
+        bindings[name] = binding
+    return bindings
+
+
+@dataclass(frozen=True)
+class PreregSchemaBreachEvent:
+    """Evento estruturado de violação fail-closed por deriva de métrica pré-registrada."""
+
+    event_type: Literal["prereg_schema_drift"]
+    observation_id: str
+    metric_name: str
+    drift_kind: str
+    expected_contract_digest: str
+    detail: str
+    recorded_at: int
+    expected_unit: str | None = None
+    observed_unit: str | None = None
+    expected_min_threshold: float | None = None
+    expected_max_threshold: float | None = None
+    observed_min_threshold: float | None = None
+    observed_max_threshold: float | None = None
+    observed_value: float | None = None
+
+
 @dataclass(frozen=True)
 class LatencyBudgetPolicy:
     """Contrato pré-registrado de teto de latência (p95/p99 em ms) injetado no Observatório AVC."""
@@ -420,6 +501,8 @@ class AvcObservationInput:
     frozen_baseline: FrozenBaseline | None = None
     protocol_tag: str | None = None
     expected_dependency_root_digest: str | None = None
+    metric_units: Mapping[str, str] | None = None
+    metric_thresholds: Mapping[str, tuple[float | None, float | None]] | None = None
     p95_ms: float | None = None
     p99_ms: float | None = None
     continual_efficiency: ContinualEfficiencyMetric | None = None
@@ -1197,6 +1280,283 @@ def normalize_avc_proxies(
     )
 
 
+def _validate_prereg_metric_bindings_map(
+    bindings: Mapping[str, PreregMetricBinding],
+) -> tuple[dict[str, PreregMetricBinding], str]:
+    """Valida em modo fail-closed o mapa `Mapping[str, PreregMetricBinding]` e seu digest esperado."""
+    if not isinstance(bindings, Mapping) or not bindings:
+        raise PreregMetricDriftError(
+            "Mapa não vazio de PreregMetricBinding é obrigatório para o Observatório AVC.",
+            reason="prereg_schema_drift",
+            invariant="F0-I03",
+        )
+    validated: dict[str, PreregMetricBinding] = {}
+    canonical_map: dict[str, dict[str, Any]] = {}
+    digests: set[str] = set()
+    for raw_key, binding in sorted(bindings.items()):
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise PreregMetricDriftError(
+                f"Chave de métrica inválida em prereg_metric_bindings: {raw_key!r}.",
+                reason="prereg_schema_drift",
+                invariant="F0-I03",
+            )
+        if not isinstance(binding, PreregMetricBinding):
+            raise PreregMetricDriftError(
+                f"Vínculo para métrica '{raw_key}' deve ser instância de PreregMetricBinding.",
+                reason="prereg_schema_drift",
+                invariant="F0-I03",
+                metric_name=raw_key,
+            )
+        try:
+            canonical = binding.to_canonical_dict()
+        except ExperimentContractError as exc:
+            raise PreregMetricDriftError(
+                f"PreregMetricBinding inválido para métrica '{raw_key}': {exc}",
+                reason="prereg_schema_drift",
+                invariant=exc.invariant or "F0-I03",
+                metric_name=raw_key,
+            ) from exc
+        if raw_key != canonical["metric_name"]:
+            raise PreregMetricDriftError(
+                f"Chave '{raw_key}' em prereg_metric_bindings diverge de "
+                f"binding.metric_name='{canonical['metric_name']}'.",
+                reason="prereg_schema_drift",
+                invariant="F0-I03",
+                metric_name=raw_key,
+                expected_contract_digest=canonical["contract_digest"],
+            )
+        validated[raw_key] = binding
+        canonical_map[raw_key] = canonical
+        digests.add(canonical["contract_digest"])
+
+    if len(digests) == 1:
+        expected_digest = next(iter(digests))
+    else:
+        expected_digest = sha256_canonical(canonical_map)
+    return validated, expected_digest
+
+
+def _threshold_values_match(expected: float | None, observed: float | None) -> bool:
+    if expected is None or observed is None:
+        return expected is None and observed is None
+    return math.isclose(float(expected), float(observed), rel_tol=0.0, abs_tol=1e-9)
+
+
+def _validate_observation_prereg_metrics(
+    *,
+    observation_id: str,
+    measured_at: int,
+    metrics: Mapping[str, float],
+    prereg_metric_bindings: Mapping[str, PreregMetricBinding],
+    expected_contract_digest: str,
+    metric_units: Mapping[str, str] | None = None,
+    metric_thresholds: Mapping[str, tuple[float | None, float | None]] | None = None,
+    on_prereg_breach: Callable[[PreregSchemaBreachEvent], None] | None = None,
+) -> None:
+    """Valida nomes, unidades e limiares de métricas contra `PreregMetricBinding` (fail-closed)."""
+
+    def _emit_and_raise(
+        *,
+        metric_name: str,
+        drift_kind: str,
+        contract_digest: str,
+        detail: str,
+        expected_unit: str | None = None,
+        observed_unit: str | None = None,
+        expected_min_threshold: float | None = None,
+        expected_max_threshold: float | None = None,
+        observed_min_threshold: float | None = None,
+        observed_max_threshold: float | None = None,
+        observed_value: float | None = None,
+    ) -> None:
+        event = PreregSchemaBreachEvent(
+            event_type=PREREG_SCHEMA_DRIFT_EVENT_TYPE,
+            observation_id=observation_id,
+            metric_name=metric_name,
+            drift_kind=drift_kind,
+            expected_contract_digest=contract_digest,
+            detail=detail,
+            recorded_at=measured_at,
+            expected_unit=expected_unit,
+            observed_unit=observed_unit,
+            expected_min_threshold=expected_min_threshold,
+            expected_max_threshold=expected_max_threshold,
+            observed_min_threshold=observed_min_threshold,
+            observed_max_threshold=observed_max_threshold,
+            observed_value=observed_value,
+        )
+        if on_prereg_breach is not None:
+            on_prereg_breach(event)
+        raise PreregMetricDriftError(
+            detail,
+            reason=PREREG_SCHEMA_DRIFT_EVENT_TYPE,
+            invariant="F0-I03",
+            metric_name=metric_name,
+            expected_contract_digest=contract_digest,
+        )
+
+    if metric_units is not None and not isinstance(metric_units, Mapping):
+        _emit_and_raise(
+            metric_name="<metric_units>",
+            drift_kind="unit_mismatch",
+            contract_digest=expected_contract_digest,
+            detail="metric_units deve ser um mapeamento de nome de métrica para unidade.",
+        )
+    if metric_thresholds is not None and not isinstance(metric_thresholds, Mapping):
+        _emit_and_raise(
+            metric_name="<metric_thresholds>",
+            drift_kind="threshold_mismatch",
+            contract_digest=expected_contract_digest,
+            detail="metric_thresholds deve ser um mapeamento de nome de métrica para (min, max).",
+        )
+
+    units_map: Mapping[str, str] = metric_units or {}
+    thresholds_map: Mapping[str, tuple[float | None, float | None]] = metric_thresholds or {}
+
+    all_metric_names = sorted(
+        set(metrics.keys()) | set(units_map.keys()) | set(thresholds_map.keys())
+    )
+    for metric_name in all_metric_names:
+        if metric_name not in prereg_metric_bindings:
+            _emit_and_raise(
+                metric_name=str(metric_name),
+                drift_kind="undeclared_metric",
+                contract_digest=expected_contract_digest,
+                detail=(
+                    f"Métrica não declarada no contrato pré-registrado ({expected_contract_digest}): "
+                    f"{metric_name!r}."
+                ),
+                observed_value=(
+                    float(metrics[metric_name])
+                    if metric_name in metrics
+                    and not isinstance(metrics[metric_name], bool)
+                    and isinstance(metrics[metric_name], (int, float))
+                    and math.isfinite(float(metrics[metric_name]))
+                    else None
+                ),
+            )
+
+        binding = prereg_metric_bindings[metric_name]
+        if metric_name in units_map:
+            obs_unit = units_map[metric_name]
+            if not isinstance(obs_unit, str) or obs_unit.strip() != binding.unit:
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="unit_mismatch",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Unidade divergente para métrica '{metric_name}': "
+                        f"esperado {binding.unit!r}, observado {obs_unit!r} "
+                        f"(contract_digest={binding.contract_digest})."
+                    ),
+                    expected_unit=binding.unit,
+                    observed_unit=obs_unit if isinstance(obs_unit, str) else repr(obs_unit),
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                )
+
+        if metric_name in thresholds_map:
+            raw_bounds = thresholds_map[metric_name]
+            if not isinstance(raw_bounds, tuple) or len(raw_bounds) != 2:
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="threshold_mismatch",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Limiar declarado inválido para métrica '{metric_name}': "
+                        f"esperado tupla (min, max), observado {raw_bounds!r}."
+                    ),
+                    expected_unit=binding.unit,
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                )
+            raw_min, raw_max = raw_bounds
+            valid_min = raw_min is None or (
+                not isinstance(raw_min, bool)
+                and isinstance(raw_min, (int, float))
+                and math.isfinite(float(raw_min))
+            )
+            valid_max = raw_max is None or (
+                not isinstance(raw_max, bool)
+                and isinstance(raw_max, (int, float))
+                and math.isfinite(float(raw_max))
+            )
+            obs_min = float(raw_min) if (valid_min and raw_min is not None) else None
+            obs_max = float(raw_max) if (valid_max and raw_max is not None) else None
+            if (
+                not valid_min
+                or not valid_max
+                or not _threshold_values_match(binding.min_threshold, obs_min)
+                or not _threshold_values_match(binding.max_threshold, obs_max)
+            ):
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="threshold_mismatch",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Limiares divergentes para métrica '{metric_name}': "
+                        f"esperado ({binding.min_threshold}, {binding.max_threshold}), "
+                        f"observado {raw_bounds!r} (contract_digest={binding.contract_digest})."
+                    ),
+                    expected_unit=binding.unit,
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                    observed_min_threshold=obs_min,
+                    observed_max_threshold=obs_max,
+                )
+
+        if metric_name in metrics:
+            raw_val = metrics[metric_name]
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(float(raw_val))
+            ):
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="threshold_breach",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Valor não finito ou inválido para métrica pré-registrada "
+                        f"'{metric_name}': {raw_val!r}."
+                    ),
+                    expected_unit=binding.unit,
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                )
+            fval = float(raw_val)
+            if binding.min_threshold is not None and fval < binding.min_threshold:
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="threshold_breach",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Valor da métrica '{metric_name}' ({fval}) abaixo do limiar mínimo "
+                        f"pré-registrado ({binding.min_threshold}) "
+                        f"(contract_digest={binding.contract_digest})."
+                    ),
+                    expected_unit=binding.unit,
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                    observed_value=fval,
+                )
+            if binding.max_threshold is not None and fval > binding.max_threshold:
+                _emit_and_raise(
+                    metric_name=metric_name,
+                    drift_kind="threshold_breach",
+                    contract_digest=binding.contract_digest,
+                    detail=(
+                        f"Valor da métrica '{metric_name}' ({fval}) acima do limiar máximo "
+                        f"pré-registrado ({binding.max_threshold}) "
+                        f"(contract_digest={binding.contract_digest})."
+                    ),
+                    expected_unit=binding.unit,
+                    expected_min_threshold=binding.min_threshold,
+                    expected_max_threshold=binding.max_threshold,
+                    observed_value=fval,
+                )
+
+
 def _require_latency_ms(
     value: Any,
     field_name: str,
@@ -1495,6 +1855,11 @@ def validate_eligible_observation(
     now: int | None = None,
     active_manifests: Mapping[str, ExperimentManifest] | None = None,
     weights: Mapping[str, float] | None = None,
+    prereg_metric_bindings: Mapping[str, PreregMetricBinding] | None = None,
+    expected_contract_digest: str | None = None,
+    metric_units: Mapping[str, str] | None = None,
+    metric_thresholds: Mapping[str, tuple[float | None, float | None]] | None = None,
+    on_prereg_breach: Callable[[PreregSchemaBreachEvent], None] | None = None,
     latency_budget_policy: LatencyBudgetPolicy | None = None,
     min_sample_efficiency: float = DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY,
     max_retention_drop: float = DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP,
@@ -1666,6 +2031,27 @@ def validate_eligible_observation(
             "Medição registra violação de orçamento (within_budget < 1.0).",
             reason="measurement_budget_exceeded",
             invariant="F0-I05",
+        )
+
+    if prereg_metric_bindings is not None:
+        validated_bindings, resolved_digest = _validate_prereg_metric_bindings_map(
+            prereg_metric_bindings
+        )
+        effective_units = obs.metric_units if metric_units is None else metric_units
+        effective_thresholds = (
+            obs.metric_thresholds if metric_thresholds is None else metric_thresholds
+        )
+        _validate_observation_prereg_metrics(
+            observation_id=obs_id,
+            measured_at=verified_measurement.measured_at,
+            metrics=verified_measurement.metrics,
+            prereg_metric_bindings=validated_bindings,
+            expected_contract_digest=(
+                resolved_digest if expected_contract_digest is None else expected_contract_digest
+            ),
+            metric_units=effective_units,
+            metric_thresholds=effective_thresholds,
+            on_prereg_breach=on_prereg_breach,
         )
 
     latency_p95_ms, latency_p99_ms, latency_budget_exceeded = _evaluate_prereg_latency_budget(
@@ -2578,6 +2964,8 @@ class AvcViabilityObservatory:
         self,
         *,
         key_registry: EvaluatorKeyRegistry,
+        prereg_metric_bindings: Mapping[str, PreregMetricBinding] | None = None,
+        breach_sink: Callable[[PreregSchemaBreachEvent], None] | None = None,
         weights: Mapping[str, float] | None = None,
         min_observations_for_forecast: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
         confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
@@ -2604,6 +2992,14 @@ class AvcViabilityObservatory:
                 invariant="F0-I10",
             )
         _z_multiplier(confidence_level)
+        raw_bindings = (
+            build_default_avc_prereg_metric_bindings()
+            if prereg_metric_bindings is None
+            else prereg_metric_bindings
+        )
+        validated_bindings, expected_contract_digest = _validate_prereg_metric_bindings_map(
+            raw_bindings
+        )
         if latency_budget_policy is not None:
             if not isinstance(latency_budget_policy, LatencyBudgetPolicy):
                 raise AvcObservatoryError(
@@ -2639,6 +3035,10 @@ class AvcViabilityObservatory:
             )
         self._max_adaptation_interactions = max_adaptation_interactions
         self._key_registry = key_registry
+        self._prereg_metric_bindings = validated_bindings
+        self._expected_contract_digest = expected_contract_digest
+        self._breach_sink = breach_sink
+        self._breach_events: list[PreregSchemaBreachEvent] = []
         self._weights = _validate_weights(weights)
         self._min_observations_for_forecast = min_observations_for_forecast
         self._confidence_level = float(confidence_level)
@@ -2653,12 +3053,27 @@ class AvcViabilityObservatory:
     def observations(self) -> tuple[EligibleAvcObservation, ...]:
         return tuple(self._observations)
 
+    @property
+    def prereg_metric_bindings(self) -> Mapping[str, PreregMetricBinding]:
+        return dict(self._prereg_metric_bindings)
+
+    @property
+    def breach_events(self) -> tuple[PreregSchemaBreachEvent, ...]:
+        return tuple(self._breach_events)
+
+    def _record_prereg_breach(self, event: PreregSchemaBreachEvent) -> None:
+        self._breach_events.append(event)
+        if self._breach_sink is not None:
+            self._breach_sink(event)
+
     def ingest_observation(
         self,
         obs: Any,
         *,
         now: int | None = None,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
+        metric_units: Mapping[str, str] | None = None,
+        metric_thresholds: Mapping[str, tuple[float | None, float | None]] | None = None,
     ) -> EligibleAvcObservation:
         eligible = validate_eligible_observation(
             obs,
@@ -2666,6 +3081,11 @@ class AvcViabilityObservatory:
             now=now,
             active_manifests=active_manifests,
             weights=self._weights,
+            prereg_metric_bindings=self._prereg_metric_bindings,
+            expected_contract_digest=self._expected_contract_digest,
+            metric_units=metric_units,
+            metric_thresholds=metric_thresholds,
+            on_prereg_breach=self._record_prereg_breach,
             latency_budget_policy=self._latency_budget_policy,
             min_sample_efficiency=self._min_sample_efficiency,
             max_retention_drop=self._max_retention_drop,
@@ -3893,6 +4313,7 @@ class IsoFlopPreregistrationLadder:
 
 __all__ = [
     "AVC_OBSERVATORY_VERSION",
+    "DEFAULT_AVC_PREREG_CONTRACT_DIGEST",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
@@ -3920,6 +4341,7 @@ __all__ = [
     "ISOFLOP_REQUIRED_RUNG_PARAMS",
     "ISOFLOP_SCALING_FITTER_VERSION",
     "LATENCY_BUDGET_POLICY_VERSION",
+    "PREREG_SCHEMA_DRIFT_EVENT_TYPE",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
     "AllocationRegime",
@@ -3956,12 +4378,16 @@ __all__ = [
     "LatencyBudgetBreachError",
     "LatencyBudgetCheckResult",
     "LatencyBudgetPolicy",
+    "PreregMetricBinding",
+    "PreregMetricDriftError",
+    "PreregSchemaBreachEvent",
     "RegimeShiftReport",
     "RegimeStatus",
     "RetrospectiveBacktestReport",
     "SignedIsoFlopException",
     "TemporalLeakageError",
     "UncertaintyBand",
+    "build_default_avc_prereg_metric_bindings",
     "compute_continual_efficiency_metric",
     "detect_regime_shift",
     "emit_isoflop_scaling_forecast",

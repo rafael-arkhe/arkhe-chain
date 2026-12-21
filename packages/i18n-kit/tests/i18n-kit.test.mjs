@@ -12,6 +12,8 @@ import {
   validateCatalogSchema,
   migrateCatalogsToV2,
   findUnmanagedStitchScreens,
+  ingestStitchScreen,
+  parseStaticTailwindConfig,
   runBuildOrCheck,
   loadCanonicalGlossary,
 } from "../src/index.mjs";
@@ -304,4 +306,151 @@ test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIR
     messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_confirmed"],
     "MMR CONFIRMADO",
   );
+});
+
+test("ingestStitchScreen rejects arbitrary JS execution in tailwind-config script", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arkhe-i18n-tailwind-static-"));
+  try {
+    const sentinelPath = path.join(tmpDir, "pwned-side-effect.txt");
+    const stitchDir = path.join(tmpDir, "design", "stitch", "safe_screen");
+    fs.mkdirSync(stitchDir, { recursive: true });
+
+    const makeHtml = (scriptBody) => `<!DOCTYPE html>
+<html lang="pt-BR" class="dark">
+<head>
+  <meta charset="utf-8"/>
+  <title>Painel Seguro</title>
+  <script id="tailwind-config">
+${scriptBody}
+  </script>
+</head>
+<body class="bg-slate-950 text-white">
+  <h1>Painel Seguro</h1>
+</body>
+</html>
+`;
+
+    // 1. Valid Stitch tailwind-config object literal succeeds and persists canonical theme JSON
+    const validHtmlPath = path.join(stitchDir, "code.html");
+    fs.writeFileSync(
+      validHtmlPath,
+      makeHtml(`
+        // Configuração de tema gerada pelo Stitch
+        tailwind.config = {
+          darkMode: "class",
+          theme: {
+            extend: {
+              colors: {
+                primary: '#4edea3',
+                50: "#fafafa",
+                950: "#020617",
+              },
+              fontFamily: {
+                display: ["Inter", "sans-serif"],
+                mono: ['JetBrains Mono', 'monospace'],
+              },
+              zIndex: {
+                under: -1,
+                top: 50,
+              },
+              /* Opções booleanas e nulas permitidas */
+              important: true,
+              prefix: null,
+            },
+          },
+        };
+      `),
+      "utf8",
+    );
+
+    const ingested = ingestStitchScreen({
+      repoRoot: tmpDir,
+      filePath: validHtmlPath,
+      domain: "stitch-safe",
+      screen: "safe-screen",
+    });
+
+    assert.equal(ingested.output, "design/stitch/safe_screen/code.html");
+    assert.match(ingested.theme, /^stitch-safe-[0-9a-f]{8}$/);
+    const themeJson = JSON.parse(
+      fs.readFileSync(
+        path.join(tmpDir, "i18n", "templates", "themes", `${ingested.theme}.json`),
+        "utf8",
+      ),
+    );
+    assert.deepEqual(themeJson, {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            50: "#fafafa",
+            950: "#020617",
+            primary: "#4edea3",
+          },
+          fontFamily: {
+            display: ["Inter", "sans-serif"],
+            mono: ["JetBrains Mono", "monospace"],
+          },
+          important: true,
+          prefix: null,
+          zIndex: {
+            top: 50,
+            under: -1,
+          },
+        },
+      },
+    });
+
+    // 2. Malicious payloads must be rejected fail-closed with zero execution
+    const maliciousPayloads = [
+      // Trailing CallExpression attempting process.exit(1)
+      `tailwind.config = { darkMode: "class" }; process.exit(1);`,
+      // Leading side-effect payload attempting to write a sentinel file
+      `globalThis.process.mainModule.require("node:fs").writeFileSync(${JSON.stringify(sentinelPath)}, "pwned"); tailwind.config = {};`,
+      // CallExpression inside object value
+      `tailwind.config = { theme: process.exit(1) };`,
+      // NewExpression inside object value
+      `tailwind.config = { theme: new Date() };`,
+      // FunctionExpression inside object value
+      `tailwind.config = { plugins: [function () { process.exit(1); }] };`,
+      // Arrow function IIFE
+      `tailwind.config = (() => { process.exit(1); return {}; })();`,
+      // Direct process / globalThis identifier access
+      `tailwind.config = { env: process };`,
+      `tailwind.config = { root: globalThis };`,
+      // Template literal interpolation
+      `tailwind.config = { darkMode: \`\${process.exit(1)}\` };`,
+      // Prototype pollution key
+      `tailwind.config = { "__proto__": { polluted: true } };`,
+    ];
+
+    for (const [idx, payload] of maliciousPayloads.entries()) {
+      const evilHtmlPath = path.join(stitchDir, `evil-${idx}.html`);
+      fs.writeFileSync(evilHtmlPath, makeHtml(payload), "utf8");
+      assert.throws(
+        () =>
+          ingestStitchScreen({
+            repoRoot: tmpDir,
+            filePath: evilHtmlPath,
+            domain: "stitch-evil",
+            screen: `evil-${idx}`,
+          }),
+        /Invalid tailwind-config script/,
+        `Expected malicious payload #${idx} to be rejected fail-closed: ${payload}`,
+      );
+    }
+
+    assert.equal(
+      fs.existsSync(sentinelPath),
+      false,
+      "Malicious tailwind-config script must never execute side effects",
+    );
+
+    // Direct contract checks on parseStaticTailwindConfig
+    assert.throws(() => parseStaticTailwindConfig("tailwind.config = [1, 2];"), /object literal/);
+    assert.throws(() => parseStaticTailwindConfig("tailwind.config = { a: 1 } /* unclosed"), /unterminated block comment/);
+    assert.throws(() => parseStaticTailwindConfig(null), /expected string input/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

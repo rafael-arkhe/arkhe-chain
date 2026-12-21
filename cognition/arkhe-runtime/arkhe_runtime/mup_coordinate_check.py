@@ -11,8 +11,14 @@ Sem acoplamento a PyTorch/JAX e sem importar ou duplicar acumuladores de `arkhe-
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -661,6 +667,94 @@ def run_mup_coordinate_check(
     )
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Ponto de entrada CLI fail-closed para verificação de drift μP no CI."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Executa coordinate check determinístico μP + WSD + Muon/AdamW em CPU "
+            "e verifica μP LR Transfer Drift (meta <= 5%)."
+        )
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Semente determinística do lote sintético e inicialização μP.",
+    )
+    parser.add_argument(
+        "--parameterization",
+        type=str,
+        default="mup",
+        choices=sorted(ALLOWED_PARAMETERIZATION_MODES),
+        help="Modo de parametrização avaliado ('mup' ou 'sp').",
+    )
+    parser.add_argument(
+        "--max-lr-drift-pct",
+        type=float,
+        default=MUP_COORDINATE_CHECK_MAX_DRIFT * 100.0,
+        help="Limiar máximo aceitável de optimal_lr_drift em porcentagem (padrão: 5.0).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=True,
+        help="Emite resultado estruturado em JSON na saída padrão (ativo por padrão).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o relatório JSON em disco.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not math.isfinite(args.max_lr_drift_pct) or args.max_lr_drift_pct < 0.0:
+        payload: dict[str, Any] = {
+            "passed": False,
+            "reason": "invalid_max_lr_drift_pct",
+            "max_optimal_lr_drift_pct": args.max_lr_drift_pct,
+            "counts_as_evidence": False,
+            "global_agi_validated": False,
+        }
+        rendered = json.dumps(payload, indent=2, sort_keys=True)
+        print(rendered)
+        return 1
+
+    max_drift_ratio = args.max_lr_drift_pct / 100.0
+    spec = run_mup_coordinate_check(
+        parameterization=args.parameterization,
+        max_optimal_lr_drift=max_drift_ratio,
+        hyperparams_exported=True,
+        seed=args.seed,
+    )
+    optimal_lr_drift_pct = round(spec.optimal_lr_drift * 100.0, 6)
+    passed = bool(
+        spec.coordinate_check_passed
+        and math.isfinite(spec.optimal_lr_drift)
+        and (spec.optimal_lr_drift * 100.0) <= args.max_lr_drift_pct
+    )
+    result_payload: dict[str, Any] = {
+        "passed": passed,
+        "parameterization": args.parameterization,
+        "optimal_lr_drift": round(spec.optimal_lr_drift, 6),
+        "optimal_lr_drift_pct": optimal_lr_drift_pct,
+        "max_optimal_lr_drift": round(max_drift_ratio, 6),
+        "max_optimal_lr_drift_pct": round(args.max_lr_drift_pct, 6),
+        "coordinate_check_passed": spec.coordinate_check_passed,
+        "evidence_digest": spec.evidence_digest,
+        "transfer_ladder_widths": list(spec.transfer_ladder_widths),
+        "transfer_ladder_scales_m": list(spec.transfer_ladder_scales_m),
+        "counts_as_evidence": False,
+        "global_agi_validated": False,
+    }
+    rendered = json.dumps(result_payload, indent=2, sort_keys=True)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if passed else 1
+
+
 __all__ = [
     "ADAMW_PROXY_PARAM_GROUPS",
     "DEFAULT_BATCH_SIZE",
@@ -676,7 +770,12 @@ __all__ = [
     "DEFAULT_Z_LOSS_COEFF",
     "MUON_PROXY_PARAM_GROUPS",
     "TrialMeasurement",
+    "main",
     "newton_schulz_orthogonalize",
     "run_mup_coordinate_check",
     "wsd_lr_multiplier",
 ]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
