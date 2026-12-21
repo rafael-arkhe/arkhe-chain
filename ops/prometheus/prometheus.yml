@@ -11,6 +11,7 @@ alerting:
 
 rule_files:
   - slo-rules.yml
+  - soc-security-rules.yml
 
 scrape_configs:
   - job_name: otel-collector
@@ -41,4 +42,13 @@ scrape_configs:
       - targets: ["mcp:8787"]
         labels:
           service: arkhe-provenance-mcp
+
+  - job_name: falco-exporter
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["falco-exporter:9376"]
+        labels:
+          service: falco-exporter
+          component: soc-siem
 

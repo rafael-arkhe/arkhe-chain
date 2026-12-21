@@ -325,6 +325,101 @@
           }
         }
       ]
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "defaultDeny"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowUnsafeDisable": {
+          "type": "boolean"
+        },
+        "defaultDeny": {
+          "type": "boolean"
+        },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowServicePort": {
+              "type": "boolean"
+            },
+            "fromNamespaceSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "allowMetricsPort": {
+              "type": "boolean"
+            },
+            "metricsPort": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "metricsNamespaceSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "extraRules": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowDns": {
+              "type": "boolean"
+            },
+            "dnsNamespaceSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "dnsPodSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "extraRules": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": false }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["allowUnsafeDisable"],
+            "properties": {
+              "allowUnsafeDisable": { "const": true }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "defaultDeny": { "const": true }
+            }
+          }
+        }
+      ]
     }
   }
 }
