@@ -20,6 +20,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_architecture.py"
 CATALOG_PATH = ROOT / "docs" / "architecture" / "connectors-blueprints.json"
+SLO_BUDGETS_PATH = ROOT / "scripts" / "load" / "slo-budgets.json"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_architecture  # noqa: E402
@@ -27,6 +28,10 @@ import check_architecture  # noqa: E402
 
 def _load_real_catalog() -> dict:
     return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+
+
+def _load_real_slo_budgets() -> dict:
+    return json.loads(SLO_BUDGETS_PATH.read_text(encoding="utf-8"))
 
 
 def _run_check_architecture(catalog_path: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -50,6 +55,9 @@ def test_real_connector_blueprints_catalog_passes_validator() -> None:
     errors = check_architecture.check_connector_blueprints(ROOT)
     assert errors == [], f"Catálogo real falhou na validação: {errors}"
 
+    slo_errors = check_architecture.check_slo_budgets_parity(ROOT)
+    assert slo_errors == [], f"Paridade de slo-budgets.json falhou na validação: {slo_errors}"
+
     catalog = _load_real_catalog()
     assert catalog["contract"] == "ConnectorBlueprintContractV1"
     assert catalog["schema_version"] == 1
@@ -57,13 +65,31 @@ def test_real_connector_blueprints_catalog_passes_validator() -> None:
         set(catalog["connectors"].keys())
     )
 
-    # Garante que o CLI real não reporta nenhum erro de connector_blueprints no baseline.
+    # Defaults atuais dos clientes refletidos no catálogo e em scripts/load/slo-budgets.json.
+    assert catalog["connectors"]["agievm"]["sla"]["timeout_ms"] == 15000
+    assert catalog["connectors"]["juno"]["sla"]["timeout_ms"] == 30000
+
+    juno_failover = catalog["connectors"]["juno"].get("multi_endpoint_failover")
+    assert isinstance(juno_failover, dict), (
+        "Conector 'juno' deve registrar explicitamente o estado de failover multi-endpoint."
+    )
+    assert juno_failover.get("supported") is False
+    assert juno_failover.get("status") == "deferred_to_dedicated_pr"
+    assert isinstance(juno_failover.get("note"), str) and juno_failover["note"].strip()
+
+    slo_budgets = _load_real_slo_budgets()
+    assert slo_budgets["connectors"]["agievm"]["timeout_ms"] == 15000
+    assert slo_budgets["connectors"]["juno"]["timeout_ms"] == 30000
+
+    # Garante que o CLI real não reporta nenhum erro de connector_blueprints ou slo_budgets.
     proc = _run_check_architecture()
     connector_failures = [
-        line for line in proc.stdout.splitlines() if "connector_blueprints" in line
+        line
+        for line in proc.stdout.splitlines()
+        if "connector_blueprints" in line or "slo_budgets" in line
     ]
     assert connector_failures == [], (
-        f"CLI reportou falhas de conector no baseline: {connector_failures}"
+        f"CLI reportou falhas de conector/SLO no baseline: {connector_failures}"
     )
 
 

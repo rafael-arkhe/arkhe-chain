@@ -6,13 +6,13 @@
     "agievm": {
       "p95_ms": 80,
       "p99_ms": 100,
-      "timeout_ms": 5000,
+      "timeout_ms": 15000,
       "max_error_rate": 0.01
     },
     "juno": {
       "p95_ms": 1500,
       "p99_ms": 3000,
-      "timeout_ms": 10000,
+      "timeout_ms": 30000,
       "max_error_rate": 0.01
     },
     "mcp": {
