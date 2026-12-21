@@ -150,6 +150,22 @@ repos:
         language: system
         stages: [manual]
         pass_filenames: false
+      - id: binary-hardening
+        name: Verificador de hardening de binários ELF e configuração Cargo
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        stages: [manual]
+        pass_filenames: false
+      - id: sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em Compose e K8s/Helm
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        pass_filenames: false
+      - id: sql-migrations-zero-downtime
+        name: Verificador de migrações SQL PostgreSQL zero-downtime
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
+        language: system
+        pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR
         entry: python3 scripts/check_pt_br_locale.py
