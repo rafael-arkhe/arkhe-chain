@@ -9,8 +9,9 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationRequest,
-    AuthorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
-    PersistedFormalState, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
+    AuthorIdentity, IsolatedAttestationService, ModelAttestation, ModelAttestationPolicy,
+    OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState, ThirdPartyAttestationHeader,
+    DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -25,6 +26,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
+
+const TEST_BASE_MODEL_SHA256: &str =
+    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
 fn build_service(db_path: &Path) -> Arc<IsolatedAttestationService> {
     let ledger = AttestationLedger::open(db_path).expect("abrir ledger SQLite");
@@ -48,7 +52,11 @@ fn build_service(db_path: &Path) -> Arc<IsolatedAttestationService> {
             ledger,
             DEFAULT_WINDOW_SECS,
         )
-        .with_agi_gate(AgiGateBinding::embedded_wasm()),
+        .with_agi_gate(AgiGateBinding::embedded_wasm())
+        .with_model_attestation_policy(
+            ModelAttestationPolicy::from_expected_digest_hex(TEST_BASE_MODEL_SHA256)
+                .expect("digest de modelo de teste válido"),
+        ),
     )
 }
 
@@ -123,6 +131,11 @@ fn build_valid_request(
             next_update_epoch: claimed_created_at.saturating_add(DEFAULT_WINDOW_SECS),
             max_staleness_secs: DEFAULT_WINDOW_SECS,
             revocation_status: OcspRevocationStatus::Good,
+        }),
+        model_attestation: Some(ModelAttestation {
+            base_model_sha256: TEST_BASE_MODEL_SHA256.into(),
+            active_adapters: Vec::new(),
+            memory_patch_guard_enabled: true,
         }),
     }
 }

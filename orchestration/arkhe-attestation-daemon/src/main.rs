@@ -70,6 +70,12 @@ struct Args {
     /// Endereço loopback opcional para expor `/metrics` Prometheus (ex.: `127.0.0.1:9107`; env `ARKHE_ATTESTATION_METRICS_BIND`).
     #[arg(long)]
     metrics_bind: Option<String>,
+    /// Digest SHA-256 esperado (64 caracteres hex) dos pesos do modelo base para verificação fail-closed de `ModelAttestation`.
+    #[arg(long = "expected-model-digest")]
+    expected_model_digest: Option<String>,
+    /// Chaves públicas Ed25519 confiáveis (64 caracteres hex, repetível) autorizadas a assinar `active_adapters`.
+    #[arg(long = "trusted-adapter-pubkey")]
+    trusted_adapter_pubkeys: Vec<String>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {

@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationRequest,
-    AuthorIdentity, OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
+    AuthorIdentity, ModelAttestation, OcspFreshnessEnvelope, OcspRevocationStatus,
+    ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -73,6 +74,17 @@ impl EvidenceReader for MapEvidence {
     }
 }
 
+const TEST_BASE_MODEL_SHA256: &str =
+    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+fn valid_model_attestation() -> Option<ModelAttestation> {
+    Some(ModelAttestation {
+        base_model_sha256: TEST_BASE_MODEL_SHA256.into(),
+        active_adapters: Vec::new(),
+        memory_patch_guard_enabled: true,
+    })
+}
+
 struct DaemonGuard {
     child: Child,
 }
@@ -98,6 +110,8 @@ impl DaemonGuard {
                 "860000",
                 "--genesis-capability-e6",
                 "500000",
+                "--expected-model-digest",
+                TEST_BASE_MODEL_SHA256,
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -476,6 +490,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
@@ -576,6 +591,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
@@ -689,6 +705,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
@@ -722,6 +739,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
@@ -760,6 +778,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
@@ -792,6 +811,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: valid_model_attestation(),
         },
     )
     .await
