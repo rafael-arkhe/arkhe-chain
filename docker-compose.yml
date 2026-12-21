@@ -244,10 +244,16 @@ services:
     container_name: arkhe-live-minio
     labels: {io.arkhe.environment: live-v1}
     profiles: ["mlops"]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint:
+      - "/bin/sh"
+      - "-ec"
+      - 'test -n "$${MINIO_ROOT_PASSWORD:-}" || { echo "Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops" >&2; exit 1; }; exec /usr/bin/docker-entrypoint.sh "$$@"'
+      - "--"
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${ARKHE_MINIO_ROOT_USER:-arkhe-minio}
-      MINIO_ROOT_PASSWORD: ${ARKHE_MINIO_ROOT_PASSWORD:?Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops}
+      MINIO_ROOT_PASSWORD: ${ARKHE_MINIO_ROOT_PASSWORD:-}
     ports:
       - "127.0.0.1:${ARKHE_MINIO_API_PORT:-9000}:9000"
       - "127.0.0.1:${ARKHE_MINIO_CONSOLE_PORT:-9001}:9001"
@@ -264,6 +270,12 @@ services:
     container_name: arkhe-live-mlflow
     labels: {io.arkhe.environment: live-v1}
     profiles: ["mlops"]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint:
+      - "/bin/sh"
+      - "-ec"
+      - 'test -n "$${AWS_SECRET_ACCESS_KEY:-}" || { echo "Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops" >&2; exit 1; }; exec "$$@"'
+      - "--"
     command:
       - "mlflow"
       - "server"
@@ -278,7 +290,7 @@ services:
     environment:
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
       AWS_ACCESS_KEY_ID: ${ARKHE_MINIO_ROOT_USER:-arkhe-minio}
-      AWS_SECRET_ACCESS_KEY: ${ARKHE_MINIO_ROOT_PASSWORD:?Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops}
+      AWS_SECRET_ACCESS_KEY: ${ARKHE_MINIO_ROOT_PASSWORD:-}
       AWS_DEFAULT_REGION: ${ARKHE_MINIO_REGION:-us-east-1}
     ports:
       - "127.0.0.1:${ARKHE_MLFLOW_PORT:-5000}:5000"
