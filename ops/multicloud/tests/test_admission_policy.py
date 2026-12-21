@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 POLICY_TEMPLATE = CHART / "templates/cluster-image-policy.yaml"
 STATIC_POLICY = ROOT / "ops/verification/kubernetes/admission-policy/policy.yaml"
+ARCHITECTURE_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
+CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
+ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
 DUMMY_DIGEST = "sha256:" + "a" * 64
 
 
@@ -147,6 +150,111 @@ class AdmissionPolicyTests(unittest.TestCase):
                 unsigned_image="",
                 unauthorized_image=img_b,
             )
+
+
+class EdgeHardeningAndScopeContractTests(unittest.TestCase):
+    def test_adr_005_formalizes_aws_azure_scope_and_gcp_trigger(self):
+        doc = ARCHITECTURE_DOC.read_text(encoding="utf-8")
+        self.assertIn("## ADR-005", doc)
+        self.assertIn("aws-eks", doc)
+        self.assertIn("azure-aks", doc)
+        self.assertIn("gcp-gke", doc)
+        self.assertRegex(doc, re.compile(r"fora\s+de\s+escopo|gatilho", re.IGNORECASE))
+
+    def test_caddyfile_enforces_defensive_cache_headers_and_request_body_limit(self):
+        caddy = CADDYFILE.read_text(encoding="utf-8")
+        self.assertRegex(
+            caddy,
+            re.compile(r"@api\s+path\s+/api/\*", re.MULTILINE),
+            "Caddyfile deve definir matcher @api para /api/*",
+        )
+        self.assertRegex(
+            caddy,
+            re.compile(
+                r'header\s+@api\s+(?:Cache-Control\s+"no-store"|\{[^}]*Cache-Control\s+"no-store"[^}]*\})',
+                re.DOTALL,
+            ),
+            'Caddyfile deve impor Cache-Control "no-store" em /api/*',
+        )
+        self.assertRegex(
+            caddy,
+            re.compile(r"@assets\s+path\s+/assets/\*", re.MULTILINE),
+            "Caddyfile deve definir matcher @assets para /assets/*",
+        )
+        self.assertRegex(
+            caddy,
+            re.compile(
+                r'header\s+@assets\s+(?:Cache-Control\s+"public,\s*max-age=31536000,\s*immutable"|\{[^}]*Cache-Control\s+"public,\s*max-age=31536000,\s*immutable"[^}]*\})',
+                re.DOTALL,
+            ),
+            "Caddyfile deve restringir cache imutável a /assets/*",
+        )
+        self.assertIn("X-Frame-Options DENY", caddy)
+        self.assertRegex(
+            caddy,
+            re.compile(r"request_body\s*\{[^}]*max_size\s+10MB[^}]*\}", re.DOTALL),
+            "Caddyfile deve limitar request_body a 10MB",
+        )
+        self.assertIn("@metrics path /api/metrics", caddy)
+        self.assertIn("respond @metrics 404", caddy)
+
+    def test_envoy_edge_enforces_timeouts_header_limits_and_metrics_block(self):
+        envoy_text = ENVOY_CONFIG.read_text(encoding="utf-8")
+        self.assertIn("name: arkhe_chain_edge_ingress", envoy_text)
+        self.assertRegex(envoy_text, re.compile(r"^\s+request_timeout:\s+30s\s*$", re.MULTILINE))
+        self.assertRegex(
+            envoy_text, re.compile(r"^\s+max_request_headers_kb:\s+32\s*$", re.MULTILINE)
+        )
+
+        metrics_block = re.search(
+            r'-\s+match:\s*\n\s+prefix:\s*"/metrics"\s*\n\s+direct_response:\s*\n\s+status:\s*404\b',
+            envoy_text,
+        )
+        self.assertIsNotNone(
+            metrics_block,
+            "Envoy deve bloquear /metrics com direct_response status 404 na borda pública",
+        )
+
+        mcp_route = re.search(
+            r'-\s+match:\s*\n\s+prefix:\s*"/mcp"\s*\n\s+route:\s*\n(?:\s+(?:cluster:\s*arkhe_mcp_cluster|timeout:\s*15s)\s*\n){2}',
+            envoy_text,
+        )
+        self.assertIsNotNone(
+            mcp_route,
+            "Rota /mcp no Envoy deve definir cluster arkhe_mcp_cluster e timeout: 15s",
+        )
+
+        root_route = re.search(
+            r'-\s+match:\s*\n\s+prefix:\s*"/"\s*\n\s+route:\s*\n(?:\s+(?:cluster:\s*arkhe_runtime_cluster|timeout:\s*15s)\s*\n){2}',
+            envoy_text,
+        )
+        self.assertIsNotNone(
+            root_route,
+            "Rota / no Envoy deve definir cluster arkhe_runtime_cluster e timeout: 15s",
+        )
+
+        self.assertLess(
+            metrics_block.start(),
+            root_route.start(),
+            "Bloqueio de /metrics deve preceder a rota catch-all / no Envoy",
+        )
+
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError:
+            return
+
+        parsed = yaml.safe_load(envoy_text)
+        listeners = parsed["static_resources"]["listeners"]
+        edge = next(item for item in listeners if item["name"] == "arkhe_chain_edge_ingress")
+        hcm = edge["filter_chains"][0]["filters"][0]["typed_config"]
+        self.assertEqual(hcm["request_timeout"], "30s")
+        self.assertEqual(hcm["max_request_headers_kb"], 32)
+        routes = hcm["route_config"]["virtual_hosts"][0]["routes"]
+        by_prefix = {r["match"]["prefix"]: r for r in routes}
+        self.assertEqual(by_prefix["/metrics"]["direct_response"]["status"], 404)
+        self.assertEqual(by_prefix["/mcp"]["route"]["timeout"], "15s")
+        self.assertEqual(by_prefix["/"]["route"]["timeout"], "15s")
 
 
 if __name__ == "__main__":

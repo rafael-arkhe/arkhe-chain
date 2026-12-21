@@ -89,6 +89,10 @@ exporters:
     tls:
       insecure: ${env:ARKHE_OTLP_TRACES_TLS_INSECURE:-false}
       ca_file: ${env:ARKHE_OTLP_TRACES_CA_FILE:-}
+  otlphttp/loki:
+    endpoint: ${env:ARKHE_LOKI_OTLP_ENDPOINT:-http://loki:3100/otlp}
+    tls:
+      insecure: ${env:ARKHE_LOKI_OTLP_TLS_INSECURE:-true}
 
 service:
   telemetry:
@@ -109,3 +113,7 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, transform/drop_high_cardinality_metrics, batch]
       exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/drop_high_cardinality, batch]
+      exporters: [otlphttp/loki]

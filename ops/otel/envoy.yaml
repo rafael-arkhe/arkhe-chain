@@ -15,6 +15,8 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: arkhe_chain_edge
                 generate_request_id: true
+                request_timeout: 30s
+                max_request_headers_kb: 32
                 tracing:
                   spawn_upstream_span: true
                   provider:
@@ -33,13 +35,19 @@ static_resources:
                       domains: ["*"]
                       routes:
                         - match:
+                            prefix: "/metrics"
+                          direct_response:
+                            status: 404
+                        - match:
                             prefix: "/mcp"
                           route:
                             cluster: arkhe_mcp_cluster
+                            timeout: 15s
                         - match:
                             prefix: "/"
                           route:
                             cluster: arkhe_runtime_cluster
+                            timeout: 15s
                 http_filters:
                   - name: envoy.filters.http.router
                     typed_config:

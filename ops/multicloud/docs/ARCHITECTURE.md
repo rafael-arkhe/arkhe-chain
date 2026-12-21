@@ -8,6 +8,20 @@ não se assume que todo arkhe-ask ou Keycloak seja stateless. A sessão HTTP nã
 deve depender do filesystem efêmero de um pod. Secret externo configura cada
 serviço. Os charts não desativam autenticação nem habilitam dev-header.
 
+Para sincronização declarativa e rotação periódica de segredos sem expor valores
+literais em `values*.yaml`, o chart `arkhe-service` suporta o **External Secrets
+Operator** (`external-secrets.io/v1beta1` `ExternalSecret`) quando
+`externalSecrets.enabled=true` (desabilitado por padrão para retrocompatibilidade).
+O manifesto gerado aplica `creationPolicy: Owner`, `deletionPolicy: Retain` e
+`refreshInterval` configurável, validando em modo fail-closed o `secretStoreRef`,
+as chaves em `data` e a correspondência exata entre
+`externalSecrets.targetSecretName` e `configSecret`. Os provedores suportados via
+`ClusterSecretStore`/`SecretStore` são:
+
+* **HashiCorp Vault** (autenticação Kubernetes/JWT no cluster);
+* **AWS Secrets Manager** via **IRSA** (IAM Roles for Service Accounts no EKS);
+* **Azure Key Vault** via **Workload Identity** (identidade federada no AKS).
+
 Terraform provisiona a base. Git/Argo CD reconcilia manifests. Terraform também
 é declarativo; a escolha GitOps se deve à reconciliação contínua de Kubernetes,
 não a uma suposta natureza imperativa do Terraform.
@@ -88,6 +102,44 @@ Verifique o último prefixo autorizado e RPO tolerável, faça fencing do escrit
 promova com epoch/lease do mecanismo real, teste escrita/append e retorno da AWS
 como réplica. Em partição sem fencing verificável, o Evidence Plane recusa promoção.
 CometBFT/consenso fica adiado até validar esse fluxo em ambiente real.
+
+## ADR-005 — escopo multi-cloud (AWS + Azure ativos; GCP sob gatilho de demanda)
+
+O escopo ativo de infraestrutura em `ops/multicloud/infra/` cobre exclusivamente
+dois provedores em produção/validação contínua: **AWS (`modules/aws-eks`)** e
+**Azure (`modules/azure-aks`)**, complementados por `modules/evidence-storage`
+(S3 Object Lock + Azure Blob immutability) e `modules/global-lb` (Cloudflare LB).
+Os charts Helm (`ops/multicloud/charts/arkhe-service/values-{aws,azure}.yaml`),
+os fluxos de replicação/fencing do Evidence Plane e o workflow
+`.github/workflows/multicloud-validate.yml` refletem esse par ativo.
+
+O suporte a **Google Cloud Platform (`gcp-gke`)** permanece **explicitamente fora
+de escopo nesta fase** e adiado sob gatilho objetivo de demanda, para evitar
+código IaC morto, sem testes em ambiente real, sem revisão de segurança contínua
+e sujeito a deriva de schema.
+
+A introdução futura de um módulo `ops/multicloud/infra/modules/gcp-gke` só será
+aprovada quando **todos** os critérios objetivos abaixo forem atendidos:
+
+1. **Demanda contratual ou regulatória verificável:** cliente ou requisito de
+   residência/soberania de dados exigindo operação nativa em GCP com escopo e
+   SLA formalizados.
+2. **Paridade de CI e IaC:** pipeline dedicado executando `terraform fmt -check`,
+   `terraform validate`, `helm lint`/`helm template` com `values-gcp.yaml` e
+   testes de contrato equivalentes aos de AWS e Azure, sem credenciais hardcoded.
+3. **Paridade de admissão e identidade:** integração com Workload Identity
+   Federation (GKE) e Sigstore Policy Controller com identidades OIDC exatas
+   (sem wildcards/regex), preservando o contrato fail-closed do ADR-001/ADR-002.
+4. **Paridade do Evidence Plane:** adaptador verificado para Cloud Storage com
+   escritas condicionais, retenção imutável (Bucket Lock), verificação SHA-256
+   em leitura de retorno e ensaio de failover com fencing do escritor ativo
+   (ADR-003 e ADR-004).
+
+Enquanto esses gatilhos não forem satisfeitos, a superfície de borda ativa
+(incluindo `ops/enterprise/Caddyfile` e `ops/otel/envoy.yaml`) mantém políticas
+defensivas explícitas de `Cache-Control`, cabeçalhos de segurança, limites de
+corpo/cabeçalhos, timeouts de rota e bloqueio de endpoints internos de métricas
+verificados pela suíte de contratos em `ops/multicloud/tests/`.
 
 ## Referências primárias consultadas em 26/10/2026
 
