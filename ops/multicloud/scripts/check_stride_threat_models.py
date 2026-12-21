@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Validador automatizado e fail-closed dos Threat Models STRIDE do Arkhe.
+
+Audita mecanicamente os artefatos STRIDE canônicos em `docs/security/`:
+1. Existência obrigatória dos dois threat models canônicos:
+   - `docs/security/THREAT-MODEL-API-RAG-HTTP.md`
+   - `docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`
+2. Presença de bloco estruturado ````json stride-threat-model```` conforme o
+   contrato de schema (`schema_version`, `surface`, `assets`, `trust_boundaries`,
+   `threats[]` com `id`, `stride_category`, `entry_point`, `mitigation_ref`,
+   `verification_test`, `residual_risk`, `owner_role`).
+3. Cobertura completa das 6 categorias STRIDE em cada documento:
+   `Spoofing`, `Tampering`, `Repudiation`, `Information Disclosure`,
+   `Denial of Service` e `Elevation of Privilege`.
+4. Existência física no repositório de todo caminho citado em `mitigation_ref`
+   e `verification_test` (suportando sufixos opcionais `::simbolo_ou_teste`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[3]
+SCHEMA_VERSION = "1.0"
+
+REQUIRED_THREAT_MODELS: tuple[str, ...] = (
+    "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+)
+
+REQUIRED_STRIDE_CATEGORIES: tuple[str, ...] = (
+    "Spoofing",
+    "Tampering",
+    "Repudiation",
+    "Information Disclosure",
+    "Denial of Service",
+    "Elevation of Privilege",
+)
+
+REQUIRED_THREAT_FIELDS: tuple[str, ...] = (
+    "id",
+    "stride_category",
+    "entry_point",
+    "mitigation_ref",
+    "verification_test",
+    "residual_risk",
+    "owner_role",
+)
+
+STRIDE_FENCE_RE = re.compile(
+    r"```json\s+stride-threat-model[ \t]*\r?\n(.*?)\r?\n```",
+    re.DOTALL,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "path": self.path, "message": self.message}
+
+
+def _rel(path: Path, base: Path) -> str:
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return str(path)
+
+
+def _normalize_ref_list(value: Any) -> list[str] | None:
+    """Aceita string não vazia ou lista não vazia de strings não vazias."""
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return [cleaned] if cleaned else None
+    if isinstance(value, list) and value:
+        result: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                return None
+            result.append(item.strip())
+        return result
+    return None
+
+
+def _validate_repo_ref(ref: str, repo_root: Path) -> tuple[bool, str]:
+    """Valida que um caminho citado em `mitigation_ref`/`verification_test` existe no repo."""
+    file_part = ref.split("::", 1)[0].strip()
+    if not file_part:
+        return False, "referência vazia"
+
+    rel_path = Path(file_part)
+    if rel_path.is_absolute() or file_part.startswith("/"):
+        return False, f"caminho absoluto não permitido: `{ref}`"
+    if ".." in rel_path.parts:
+        return False, f"path traversal (`..`) não permitido: `{ref}`"
+
+    resolved = repo_root / rel_path
+    if not resolved.exists():
+        return False, f"caminho inexistente no repositório: `{file_part}` (ref: `{ref}`)"
+    return True, ""
+
+
+def audit_stride_threat_model(
+    doc_path: Path,
+    *,
+    repo_root: Path = ROOT,
+) -> list[Finding]:
+    """Audita um único documento de threat model STRIDE em modo fail-closed."""
+    rel_doc = _rel(doc_path, repo_root)
+    if not doc_path.is_file():
+        return [
+            Finding(
+                code="STRIDE_DOC_MISSING",
+                path=rel_doc,
+                message=f"Documento obrigatório de threat model STRIDE ausente: `{rel_doc}`.",
+            )
+        ]
+
+    text = doc_path.read_text(encoding="utf-8")
+    matches = list(STRIDE_FENCE_RE.finditer(text))
+    if not matches:
+        return [
+            Finding(
+                code="STRIDE_SCHEMA_BLOCK_MISSING",
+                path=rel_doc,
+                message=(
+                    "Bloco estruturado ```json stride-threat-model ... ``` ausente no documento."
+                ),
+            )
+        ]
+    if len(matches) > 1:
+        return [
+            Finding(
+                code="STRIDE_SCHEMA_BLOCK_DUPLICATE",
+                path=rel_doc,
+                message=(
+                    "Documento deve conter exatamente um bloco ```json stride-threat-model```."
+                ),
+            )
+        ]
+
+    try:
+        payload = json.loads(matches[0].group(1))
+    except json.JSONDecodeError as exc:
+        return [
+            Finding(
+                code="STRIDE_SCHEMA_INVALID_JSON",
+                path=rel_doc,
+                message=f"JSON inválido no bloco stride-threat-model: {exc}",
+            )
+        ]
+
+    if not isinstance(payload, dict):
+        return [
+            Finding(
+                code="STRIDE_SCHEMA_INVALID_ROOT",
+                path=rel_doc,
+                message="O bloco stride-threat-model deve ser um objeto JSON.",
+            )
+        ]
+
+    findings: list[Finding] = []
+
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        findings.append(
+            Finding(
+                code="STRIDE_SCHEMA_VERSION_INVALID",
+                path=rel_doc,
+                message=(
+                    f"`schema_version` deve ser `{SCHEMA_VERSION}` "
+                    f"(encontrado: `{payload.get('schema_version')}`)."
+                ),
+            )
+        )
+
+    surface = payload.get("surface")
+    if not isinstance(surface, str) or not surface.strip():
+        findings.append(
+            Finding(
+                code="STRIDE_FIELD_MISSING",
+                path=rel_doc,
+                message="Campo obrigatório `surface` ausente ou vazio.",
+            )
+        )
+
+    for list_field in ("assets", "trust_boundaries"):
+        items = payload.get(list_field)
+        if (
+            not isinstance(items, list)
+            or not items
+            or not all(isinstance(it, str) and it.strip() for it in items)
+        ):
+            findings.append(
+                Finding(
+                    code="STRIDE_FIELD_MISSING",
+                    path=rel_doc,
+                    message=(
+                        f"Campo obrigatório `{list_field}` deve ser uma lista não vazia de strings."
+                    ),
+                )
+            )
+
+    threats = payload.get("threats")
+    if not isinstance(threats, list) or not threats:
+        findings.append(
+            Finding(
+                code="STRIDE_THREATS_EMPTY",
+                path=rel_doc,
+                message="Campo obrigatório `threats` deve ser uma lista não vazia.",
+            )
+        )
+        return findings
+
+    seen_ids: set[str] = set()
+    covered_categories: set[str] = set()
+    valid_categories = set(REQUIRED_STRIDE_CATEGORIES)
+
+    for idx, threat in enumerate(threats):
+        if not isinstance(threat, dict):
+            findings.append(
+                Finding(
+                    code="STRIDE_THREAT_INVALID",
+                    path=rel_doc,
+                    message=f"threats[{idx}] deve ser um objeto JSON.",
+                )
+            )
+            continue
+
+        for req_field in REQUIRED_THREAT_FIELDS:
+            if req_field not in threat:
+                findings.append(
+                    Finding(
+                        code="STRIDE_THREAT_FIELD_MISSING",
+                        path=rel_doc,
+                        message=f"threats[{idx}] sem campo obrigatório `{req_field}`.",
+                    )
+                )
+
+        threat_id = threat.get("id")
+        if not isinstance(threat_id, str) or not threat_id.strip():
+            findings.append(
+                Finding(
+                    code="STRIDE_THREAT_FIELD_MISSING",
+                    path=rel_doc,
+                    message=f"threats[{idx}].id deve ser uma string não vazia.",
+                )
+            )
+            threat_label = f"threats[{idx}]"
+        else:
+            threat_label = threat_id.strip()
+            if threat_label in seen_ids:
+                findings.append(
+                    Finding(
+                        code="STRIDE_DUPLICATE_THREAT_ID",
+                        path=rel_doc,
+                        message=f"ID de ameaça duplicado: `{threat_label}`.",
+                    )
+                )
+            seen_ids.add(threat_label)
+
+        category = threat.get("stride_category")
+        if not isinstance(category, str) or category not in valid_categories:
+            findings.append(
+                Finding(
+                    code="STRIDE_CATEGORY_INVALID",
+                    path=rel_doc,
+                    message=(
+                        f"{threat_label}: `stride_category` inválido (`{category}`). "
+                        f"Esperado um de: {', '.join(REQUIRED_STRIDE_CATEGORIES)}."
+                    ),
+                )
+            )
+        else:
+            covered_categories.add(category)
+
+        for str_field in ("entry_point", "residual_risk", "owner_role"):
+            val = threat.get(str_field)
+            if not isinstance(val, str) or not val.strip():
+                findings.append(
+                    Finding(
+                        code="STRIDE_THREAT_FIELD_MISSING",
+                        path=rel_doc,
+                        message=f"{threat_label}: campo `{str_field}` deve ser string não vazia.",
+                    )
+                )
+
+        for ref_field, missing_code in (
+            ("mitigation_ref", "STRIDE_MITIGATION_REF_NOT_FOUND"),
+            ("verification_test", "STRIDE_VERIFICATION_TEST_NOT_FOUND"),
+        ):
+            refs = _normalize_ref_list(threat.get(ref_field))
+            if refs is None:
+                findings.append(
+                    Finding(
+                        code="STRIDE_THREAT_FIELD_MISSING",
+                        path=rel_doc,
+                        message=(
+                            f"{threat_label}: campo `{ref_field}` deve ser string não vazia "
+                            "ou lista não vazia de strings."
+                        ),
+                    )
+                )
+                continue
+            for ref in refs:
+                ok, reason = _validate_repo_ref(ref, repo_root)
+                if not ok:
+                    findings.append(
+                        Finding(
+                            code=missing_code,
+                            path=rel_doc,
+                            message=f"{threat_label}.{ref_field}: {reason}",
+                        )
+                    )
+
+    for category in REQUIRED_STRIDE_CATEGORIES:
+        if category not in covered_categories:
+            findings.append(
+                Finding(
+                    code="STRIDE_CATEGORY_MISSING",
+                    path=rel_doc,
+                    message=(f"Categoria STRIDE obrigatória ausente em `{rel_doc}`: `{category}`."),
+                )
+            )
+
+    return findings
+
+
+def run_stride_audit(repo_root: Path = ROOT) -> list[Finding]:
+    """Audita todos os threat models STRIDE obrigatórios no repositório."""
+    findings: list[Finding] = []
+    for rel_path in REQUIRED_THREAT_MODELS:
+        findings.extend(audit_stride_threat_model(repo_root / rel_path, repo_root=repo_root))
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=ROOT,
+        help="Diretório raiz do repositório a auditar.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emite resultado estruturado em JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    findings = run_stride_audit(args.root)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": len(findings) == 0,
+                    "count": len(findings),
+                    "required_models": list(REQUIRED_THREAT_MODELS),
+                    "required_categories": list(REQUIRED_STRIDE_CATEGORIES),
+                    "findings": [f.to_dict() for f in findings],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif findings:
+        for finding in findings:
+            print(f"FAIL [{finding.code}] {finding.path}: {finding.message}", file=sys.stderr)
+    else:
+        print(
+            "OK: Threat models STRIDE verificados "
+            f"({len(REQUIRED_THREAT_MODELS)} artefatos canônicos, 6 categorias STRIDE, "
+            "todas as referências de mitigação e testes existentes)."
+        )
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
