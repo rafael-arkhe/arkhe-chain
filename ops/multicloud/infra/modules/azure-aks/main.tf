@@ -9,6 +9,15 @@ variable "resource_group_name" { type = string }
 variable "location" { type = string }
 variable "subnet_id" { type = string }
 variable "administrator_group_ids" { type = list(string) }
+variable "cilium_encryption_mode" {
+  type        = string
+  default     = "wireguard"
+  description = "Modo de criptografia transparente nó-a-nó no Cilium eBPF."
+  validation {
+    condition     = contains(["wireguard", "ipsec"], var.cilium_encryption_mode)
+    error_message = "cilium_encryption_mode deve ser 'wireguard' ou 'ipsec'."
+  }
+}
 resource "azurerm_kubernetes_cluster" "this" {
   name                              = var.name
   location                          = var.location
@@ -36,8 +45,9 @@ resource "azurerm_kubernetes_cluster" "this" {
   }
   identity { type = "SystemAssigned" }
   network_profile {
-    network_plugin = "azure"
-    network_policy = "azure"
+    network_plugin     = "azure"
+    network_data_plane = "cilium"
+    network_policy     = "cilium"
   }
   lifecycle {
     ignore_changes = [default_node_pool[0].node_count]
@@ -45,3 +55,15 @@ resource "azurerm_kubernetes_cluster" "this" {
 }
 output "cluster_id" { value = azurerm_kubernetes_cluster.this.id }
 output "oidc_issuer_url" { value = azurerm_kubernetes_cluster.this.oidc_issuer_url }
+output "network_layer" {
+  description = "Contrato da camada de rede eBPF/Cilium do cluster AKS."
+  value = {
+    cni                    = "cilium"
+    subnet_id              = var.subnet_id
+    network_plugin         = azurerm_kubernetes_cluster.this.network_profile[0].network_plugin
+    network_data_plane     = azurerm_kubernetes_cluster.this.network_profile[0].network_data_plane
+    network_policy         = azurerm_kubernetes_cluster.this.network_profile[0].network_policy
+    transparent_encryption = var.cilium_encryption_mode
+    sidecarless            = true
+  }
+}

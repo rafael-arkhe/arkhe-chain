@@ -1,0 +1,130 @@
+{
+  "contract": "ConnectorBlueprintContractV1",
+  "schema_version": 1,
+  "required_connectors": [
+    "juno",
+    "agievm",
+    "salesforce-crm-bridge",
+    "mcp"
+  ],
+  "schema": {
+    "required_connector_fields": [
+      "diagram_ref",
+      "sla",
+      "fail_closed_modes",
+      "integration_test_refs"
+    ],
+    "required_sla_fields": [
+      "p95_ms",
+      "p99_ms",
+      "timeout_ms",
+      "rpo_seconds",
+      "rto_seconds",
+      "max_retries"
+    ]
+  },
+  "connectors": {
+    "juno": {
+      "diagram_ref": "contracts/cosmwasm/receipt-anchor/README.md#fluxo-e2e-juno",
+      "sla": {
+        "p95_ms": 1500,
+        "p99_ms": 3000,
+        "timeout_ms": 10000,
+        "rpo_seconds": 60,
+        "rto_seconds": 300,
+        "max_retries": 3
+      },
+      "fail_closed_modes": [
+        "REJECTED_UNAUTHORIZED_RELAYER",
+        "REJECTED_UNKNOWN_EMITTER",
+        "REJECTED_HIGH_S_SIGNATURE",
+        "REJECTED_INVALID_SIGNATURE",
+        "REJECTED_RATE_LIMIT_EXCEEDED",
+        "REJECTED_DUPLICATE_RECEIPT",
+        "REJECTED_SPONSOR_EXHAUSTED",
+        "REJECTED_INDETERMINATE"
+      ],
+      "integration_test_refs": [
+        "contracts/cosmwasm/metacognitive-gate/tests/integration.rs",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs",
+        "contracts/cosmwasm/proof-scheme-router/tests/co_attestation_workload_binding.rs"
+      ]
+    },
+    "agievm": {
+      "diagram_ref": "contracts/agievm/README.md#fluxo-e2e-agievm",
+      "sla": {
+        "p95_ms": 80,
+        "p99_ms": 100,
+        "timeout_ms": 5000,
+        "rpo_seconds": 0,
+        "rto_seconds": 120,
+        "max_retries": 3
+      },
+      "fail_closed_modes": [
+        "SAFETY_VETO",
+        "REJECTED_CIRCUIT_BREAKER",
+        "REJECTED_INDETERMINATE",
+        "REJECTED_INVALID_SIGNATURE",
+        "REJECTED_UNSUPPORTED_SIGNATURE_SCHEME",
+        "REJECTED_REPLAY_NONCE",
+        "REJECTED_UNKNOWN_MODEL",
+        "REJECTED_UNPINNED_SKILL"
+      ],
+      "integration_test_refs": [
+        "contracts/agievm/test/ActionGate.t.sol",
+        "contracts/agievm/test/Stage3Integration.t.sol",
+        "contracts/agievm/test/fork/ChatEvmFork.t.sol",
+        "tests/e2e/test_agievm_bitllm_g4_replay.py"
+      ]
+    },
+    "salesforce-crm-bridge": {
+      "diagram_ref": "integration/arkhe-crm-bridge/README.md#fluxo-e2e-salesforce-crm-bridge",
+      "sla": {
+        "p95_ms": 1200,
+        "p99_ms": 2500,
+        "timeout_ms": 10000,
+        "rpo_seconds": 60,
+        "rto_seconds": 300,
+        "max_retries": 5
+      },
+      "fail_closed_modes": [
+        "addError",
+        "FAIL_CLOSED",
+        "REJECTED_CONFLICTING_REPLAY",
+        "REJECTED_UNAUTHORIZED_FIELD",
+        "REJECTED_EXPIRED_APPROVAL"
+      ],
+      "integration_test_refs": [
+        "integration/arkhe-crm-bridge/tests/protocol_v2.rs",
+        "integration/arkhe-crm-bridge/receipt-receiver/tests/test_receiver.py",
+        "integration/arkhe-crm-bridge/salesforce/scripts/test_delivery.py",
+        "integration/arkhe-crm-bridge/salesforce/scripts/test_receipt_receiver.py"
+      ]
+    },
+    "mcp": {
+      "diagram_ref": "integrations/verify-mcp/README.md#fluxo-e2e-mcp",
+      "sla": {
+        "p95_ms": 150,
+        "p99_ms": 300,
+        "timeout_ms": 5000,
+        "rpo_seconds": 0,
+        "rto_seconds": 60,
+        "max_retries": 2
+      },
+      "fail_closed_modes": [
+        "PROOF_INVALID",
+        "FAIL_CLOSED",
+        "NOT_PERFORMED",
+        "REJECTED_PAYLOAD_TOO_LARGE",
+        "REJECTED_INVALID_SCHEMA"
+      ],
+      "integration_test_refs": [
+        "integrations/verify-mcp/tests/stdio.test.mjs",
+        "integrations/verify-mcp/tests/verification-scope.test.mjs",
+        "integrations/verify-mcp/tests/c2pa-signature.test.mjs",
+        "integrations/mcp-server/tests/health.test.mjs"
+      ]
+    }
+  }
+}

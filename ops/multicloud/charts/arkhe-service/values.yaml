@@ -111,6 +111,23 @@ networkPolicy:
     dnsPodSelector:
       k8s-app: kube-dns
     extraRules: []
+ciliumL7:
+  enabled: false
+  encryptionMode: wireguard
+  ingress:
+    fromEndpoints:
+      io.kubernetes.pod.namespace: ingress-nginx
+    httpRules:
+      - method: GET
+        path: /healthz
+      - method: GET
+        path: /readyz
+  egress:
+    allowDns: true
+    dnsNamespace: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    toFQDNs: []
 cnpg:
   enabled: false
   clusterName: arkhe-postgres

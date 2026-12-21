@@ -1,0 +1,141 @@
+name: CI Reutilizável de Pacote Python
+
+on:
+  workflow_call:
+    inputs:
+      package_dir:
+        description: "Diretório relativo do pacote Python (ex.: python/arkhe-validators ou packages/agi-core)"
+        type: string
+        required: true
+      tests_path:
+        description: "Caminho dos testes relativo ao pacote ou à raiz do repositório (padrão: tests)"
+        type: string
+        default: "tests"
+      python_version:
+        description: "Versão do interpretador Python (padrão: 3.12)"
+        type: string
+        default: "3.12"
+      working_directory:
+        description: "Diretório de trabalho onde reside o uv.lock / pyproject.toml raiz (padrão: '.')"
+        type: string
+        default: "."
+      uv_sync_args:
+        description: "Argumentos opcionais para uv sync --frozen (ex.: --extra cpsat)"
+        type: string
+        default: ""
+      timeout_minutes:
+        description: "Tempo limite em minutos para o job de CI Python"
+        type: number
+        default: 15
+    outputs:
+      package_dir:
+        description: "Diretório do pacote Python validado"
+        value: ${{ jobs.python-package-ci.outputs.package_dir }}
+      tests_path:
+        description: "Caminho resolvido de testes executado pelo pytest"
+        value: ${{ jobs.python-package-ci.outputs.tests_path }}
+      python_version:
+        description: "Versão do Python utilizada no job"
+        value: ${{ jobs.python-package-ci.outputs.python_version }}
+
+concurrency:
+  group: reusable-python-package-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.package_dir }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-package-ci:
+    name: Python Package (${{ inputs.package_dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      package_dir: ${{ steps.resolve.outputs.package_dir }}
+      tests_path: ${{ steps.resolve.outputs.tests_path }}
+      python_version: ${{ steps.resolve.outputs.python_version }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validar parâmetros e resolver caminho de testes
+        id: resolve
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_TESTS_PATH: ${{ inputs.tests_path }}
+          INPUT_PYTHON_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${INPUT_PACKAGE_DIR}" || ! -d "${INPUT_PACKAGE_DIR}" ]]; then
+            echo "::error::Diretório do pacote Python inválido ou inexistente: ${INPUT_PACKAGE_DIR}"
+            exit 1
+          fi
+          if [[ -e "${INPUT_TESTS_PATH}" ]]; then
+            resolved_tests="${INPUT_TESTS_PATH}"
+          elif [[ -e "${INPUT_PACKAGE_DIR}/${INPUT_TESTS_PATH}" ]]; then
+            resolved_tests="${INPUT_PACKAGE_DIR}/${INPUT_TESTS_PATH}"
+          else
+            echo "::error::Caminho de testes não encontrado: '${INPUT_TESTS_PATH}' nem '${INPUT_PACKAGE_DIR}/${INPUT_TESTS_PATH}'."
+            exit 1
+          fi
+          echo "package_dir=${INPUT_PACKAGE_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "tests_path=${resolved_tests}" >> "${GITHUB_OUTPUT}"
+          echo "python_version=${INPUT_PYTHON_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configurar Python (${{ inputs.python_version }})
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restaurar cache do uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py${{ inputs.python_version }}-${{ hashFiles('**/uv.lock', '**/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py${{ inputs.python_version }}-
+            ${{ runner.os }}-uv-
+
+      - name: Instalar uv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Sincronizar dependências congeladas (uv sync --frozen)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          UV_SYNC_ARGS: ${{ inputs.uv_sync_args }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${UV_SYNC_ARGS}" ]]; then
+            read -r -a sync_args <<< "${UV_SYNC_ARGS}"
+            uv sync --frozen "${sync_args[@]}"
+          else
+            uv sync --frozen
+          fi
+
+      - name: Executar lint Python (ruff check)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PACKAGE_DIR: ${{ steps.resolve.outputs.package_dir }}
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync ruff check "${PACKAGE_DIR}"
+
+      - name: Executar testes isolados (pytest)
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          TESTS_PATH: ${{ steps.resolve.outputs.tests_path }}
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync pytest "${TESTS_PATH}" --import-mode=importlib -v

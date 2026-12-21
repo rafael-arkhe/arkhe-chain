@@ -23,6 +23,11 @@ parser = argparse.ArgumentParser(description="V4 benchmark and profile")
 
 # model & parallel
 parser.add_argument("--model_name", default=DEFAULT_MODEL_NAME, help="HF model id or local HF checkpoint directory")
+parser.add_argument(
+    "--expected-model-digest",
+    default=None,
+    help="Digest SHA-256 esperado do checkpoint do modelo para verificação estática no boot (fail-closed)",
+)
 parser.add_argument("--cp", default=1, required=False, type=int)
 
 # input length & batch size
@@ -182,6 +187,7 @@ def setup_llm(dp_rank: int) -> LLM:
         max_model_len=max_model_len,
         gpu_memory_utilization=0.95,
         lookahead_tokens=min(1, int(os.getenv("DEEPINFER_USE_NEXTN_DECODE", "5"))),
+        expected_model_digest=args.expected_model_digest,
     )
     return llm
 

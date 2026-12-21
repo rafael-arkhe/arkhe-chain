@@ -9,9 +9,14 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from deepinfer.hugging_face.config import load_hf_model_config as load_hf_model_config
+    from deepinfer.hugging_face.loading import MODEL_DIGEST_DOMAIN as MODEL_DIGEST_DOMAIN
+    from deepinfer.hugging_face.loading import ModelDigestError as ModelDigestError
+    from deepinfer.hugging_face.loading import compute_hf_model_digest as compute_hf_model_digest
     from deepinfer.hugging_face.loading import cover_tied_parameters as cover_tied_parameters
+    from deepinfer.hugging_face.loading import normalize_expected_model_digest as normalize_expected_model_digest
     from deepinfer.hugging_face.loading import prepare_hf_coverage as prepare_hf_coverage
     from deepinfer.hugging_face.loading import validate_hf_shapes as validate_hf_shapes
+    from deepinfer.hugging_face.loading import verify_hf_model_digest as verify_hf_model_digest
     from deepinfer.hugging_face.parameters import model_params as model_params
     from deepinfer.hugging_face.processor import build_mm_processor as build_mm_processor
     from deepinfer.hugging_face.processor import load_processor_config as load_processor_config
@@ -22,7 +27,10 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "HFCoverage": "weights",
+    "MODEL_DIGEST_DOMAIN": "loading",
+    "ModelDigestError": "loading",
     "build_mm_processor": "processor",
+    "compute_hf_model_digest": "loading",
     "cover_tied_parameters": "loading",
     "get_hf_tokenizer": "tokenizer",
     "load_covered_params": "weights",
@@ -30,8 +38,10 @@ _EXPORTS = {
     "load_processor_config": "processor",
     "log_load_phase": "weights",
     "model_params": "parameters",
+    "normalize_expected_model_digest": "loading",
     "prepare_hf_coverage": "loading",
     "validate_hf_shapes": "loading",
+    "verify_hf_model_digest": "loading",
 }
 
 __all__ = list(_EXPORTS)

@@ -83,9 +83,11 @@ de uma mesma chave no S3; o protocolo exige chaves por conteúdo e upload condic
 ## ADR-004 — failover antes de consenso
 
 Root separado `infra/environments/routing` cria Cloudflare LB. Healthcheck é um
-recurso Monitor separado, com consecutive_down=3; `retries` trata timeout imediato,
-não significa três intervalos. O tempo de convergência precisa ser medido.
-`active_active_reads=true` usa random steering; false mantém pools por prioridade.
+recurso Monitor separado sondando `/readyz` (readiness), com consecutive_down=3;
+`retries` trata timeout imediato, não significa três intervalos. O tempo de
+convergência precisa ser medido. `active_active_reads=true` usa `dynamic_latency`
+(ou `geo` via variável validada) com `adaptive_routing` (`failover_across_pools=true`)
+e `location_strategy`; `false` mantém pools por prioridade (`off`).
 O fallback recebe tráfego até se estiver unhealthy quando todos falham: o cliente
 deve tratar erro/indisponibilidade. Origins precisam de TLS e ingress válidos.
 O plano Cloudflare precisa incluir recursos/intervalos usados. O provider 4.52.0

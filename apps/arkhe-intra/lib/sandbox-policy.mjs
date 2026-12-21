@@ -14,6 +14,8 @@ export function verifySeccompProfileDigest(actualSha256, expectedSha256 = PINNED
   return actualSha256;
 }
 
+export const ALLOWED_SANDBOX_RUNTIMES = Object.freeze(['runsc', 'crun']);
+
 export function buildSandboxArguments(image, name, snapshot, module, options = {}) {
   if (!/^sha256:[a-f0-9]{64}$/.test(image || '')) throw Object.assign(new Error('Configure ARKHE_SANDBOX_IMAGE com o ID sha256 de uma imagem local de desenvolvimento.'), {status:503});
   const seccompProfile = options.seccompProfile || PINNED_SECCOMP_PROFILE_RELPATH;
@@ -21,12 +23,28 @@ export function buildSandboxArguments(image, name, snapshot, module, options = {
     throw Object.assign(new Error('Perfil seccomp customizado e obrigatório para a sandbox.'), { status: 503 });
   }
   verifySeccompProfileDigest(options.seccompSha256, options.expectedSeccompSha256 || PINNED_SECCOMP_PROFILE_SHA256);
+  const runtimeArgs = [];
+  if (options.runtime !== undefined && options.runtime !== null && options.runtime !== '') {
+    if (typeof options.runtime !== 'string' || !ALLOWED_SANDBOX_RUNTIMES.includes(options.runtime)) {
+      throw Object.assign(new Error('Runtime OCI da sandbox inválido ou não permitido.'), { status: 503 });
+    }
+    runtimeArgs.push('--runtime=' + options.runtime);
+  }
+  const apparmorArgs = [];
+  if (options.apparmorProfile !== undefined && options.apparmorProfile !== null && options.apparmorProfile !== '') {
+    const profile = String(options.apparmorProfile).trim();
+    if (!profile || profile.toLowerCase() === 'unconfined' || !/^[a-zA-Z0-9._-]+$/.test(profile)) {
+      throw Object.assign(new Error('Perfil AppArmor da sandbox inválido ou unconfined (proibido).'), { status: 503 });
+    }
+    apparmorArgs.push('--security-opt=apparmor=' + profile);
+  }
   const maskedTmpfsFlags = MASKED_IMPLICIT_TMPFS_MOUNTS.map(
     mount => '--tmpfs=' + mount + ':ro,nosuid,nodev,noexec,size=4096'
   );
   return [
     '--connection', options.connection || 'arkhe-runtime',
     'run',
+    ...runtimeArgs,
     '--name', name,
     '--pull=never',
     '--network=none',
@@ -34,6 +52,7 @@ export function buildSandboxArguments(image, name, snapshot, module, options = {
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--security-opt=seccomp=' + seccompProfile,
+    ...apparmorArgs,
     '--user=10001:10001',
     '--pids-limit=128',
     '--memory=1536m',
