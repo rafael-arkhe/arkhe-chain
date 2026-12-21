@@ -1,0 +1,54 @@
+[template]
+cargo_generate_version = ">=0.20.0"
+ignore = ["hooks"]
+
+[hooks]
+post = ["hooks/post-gen.rhai"]
+
+[placeholders.layer]
+type = "string"
+prompt = "Camada arquitetural do crate no workspace raiz Cargo.toml?"
+choices = [
+    "kernel",
+    "barrier",
+    "state",
+    "probes",
+    "evidence",
+    "governance",
+    "work",
+    "cognition",
+    "orchestration",
+    "storage",
+    "verification",
+    "packaging",
+    "integration",
+    "p2p",
+    "cosmwasm",
+]
+default = "integration"
+
+[placeholders.description]
+type = "string"
+prompt = "Descrição objetiva do crate em português do Brasil (pt-BR)?"
+default = "Crate Rust canônico integrado ao workspace unificado do Arkhe Chain"
+
+[placeholders.registry_section]
+type = "string"
+prompt = "Seção alvo em architecture-registry.toml?"
+choices = ["domain_crates", "reserved_crates"]
+default = "domain_crates"
+
+[placeholders.register_in_workspace]
+type = "bool"
+prompt = "Registrar automaticamente o crate em [workspace].members do Cargo.toml raiz?"
+default = true
+
+[placeholders.add_workspace_dep]
+type = "bool"
+prompt = "Adicionar também o crate em [workspace.dependencies] do Cargo.toml raiz?"
+default = false
+
+[placeholders.register_in_architecture_registry]
+type = "bool"
+prompt = "Registrar automaticamente o crate em architecture-registry.toml?"
+default = true

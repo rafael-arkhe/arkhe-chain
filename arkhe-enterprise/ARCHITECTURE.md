@@ -19,7 +19,7 @@ Versão documental: 1.0. O manifesto da aplicação fixa Next.js **15.5.28** e R
 | [evidence/arkhe-wormgraph](../evidence/arkhe-wormgraph/) | WormGraph e binário arkhe-representation-anchor |
 | [verification/crates/arkhe-verify-core](../verification/crates/arkhe-verify-core/), [arkhe-verify-wasm](../verification/crates/arkhe-verify-wasm/) | Verificação nativa e WASM |
 | [storage/sql/migrations](../storage/sql/migrations/) | 17 migrações SQL imutáveis do workspace; distintas do schema SQLite do portal |
-| [specs/adr](specs/adr/), [validation](validation/) | Decisões locais e evidências por revisão |
+| [docs/adr](../docs/adr/README.md), [validation](validation/) | Decisões arquiteturais (ADRs) e evidências por revisão |
 
 O login atual usa contas/senhas e sessão existentes, sem integração gov.br/OIDC demonstrada. O estado da sessão chega à API; author/reviewer/owner continuam sendo os papéis. O código do kernel não depende do portal. A existência de ContainmentGate no workspace não significa que este onboarding faça admissão WER ou enforcement setorial: o recibo local da declaração explicitamente não faz isso.
 
@@ -65,7 +65,7 @@ flowchart LR
 
 - **008 — apresentação:** qualquer usuário pode escolher suas personas. A API continua autorizando cada leitura e ação pelo papel real. Trocar para Executivo ou Auditoria não concede governança. Não filtramos acesso por vocabulário ou departamento.
 - **009 — perfil imutável:** um perfil de setor/versionamento é vinculado uma única vez à organização local. Um segundo commit retorna conflito. O catálogo é dado curado de produto, identificado por SHA-256; não é um artefato assinado pelo Arkhe nem atestação regulatória. Alterações exigem nova versão. Não há multi-tenancy real, migração de setor ou isolamento por tenant nesta entrega.
-- **010 — preview antes do commit:** previews são por usuário. Um novo preview substitui somente o do mesmo usuário. A e B mantêm previews independentes; o primeiro commit válido vence, remove todos os previews e registra um evento. O segundo recebe 409. A consulta cadastral ocorre antes da transação, e o preview é revalidado após esse I/O. Hash é compromisso, não assinatura. Detalhes e cenário concorrente: [ADR-010](specs/adr/ADR-010-onboarding-preview-before-commit.md).
+- **010 — preview antes do commit:** previews são por usuário. Um novo preview substitui somente o do mesmo usuário. A e B mantêm previews independentes; o primeiro commit válido vence, remove todos os previews e registra um evento. O segundo recebe 409. A consulta cadastral ocorre antes da transação, e o preview é revalidado após esse I/O. Hash é compromisso, não assinatura. Detalhes e cenário concorrente: [ADR-009](../docs/adr/ADR-009-onboarding-preview-before-commit.md) *(legado: ADR-010)*.
 - **011 — múltiplas personas:** lista e persona ativa persistem por usuário no SQLite. Preferências não contêm papel, permissões, quota efetiva ou chave. O catálogo oferece oito departamentos, doze setores e fallback genérico.
 
 ## Contratos

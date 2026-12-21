@@ -478,3 +478,124 @@ fn incremental_mmr_matches_from_raw_leaves_root_parity() {
         );
     }
 }
+
+#[test]
+fn test_store_rejects_full_sqlite_rollback_against_external_witness() {
+    use arkhe_crm_bridge_cli::witness::{
+        ExternalCheckpointWitness, FileCheckpointWitness, InMemoryCheckpointWitness,
+        RollbackDetected, WitnessCheckpoint, ERR_ROLLBACK_DETECTED,
+    };
+
+    let (policy, bridge, producer, request_1) = setup();
+    let db = Database::new();
+    let snapshot = Database::new();
+    let witness_path = db.0.with_extension("witness.json");
+    let witness = Arc::new(FileCheckpointWitness::new(&witness_path));
+
+    // 1. Ancora evt-1 (época 1) e fecha o Store para descarregar o WAL no arquivo principal.
+    let first = {
+        let mut store = Store::open_with_witness(&db.0, witness.clone()).unwrap();
+        store
+            .anchor(request_1.clone(), &policy, &bridge, 1001)
+            .unwrap()
+    };
+    assert_eq!(first.checkpoint.leaf_count, 1);
+    assert_eq!(
+        witness.latest_checkpoint().unwrap(),
+        Some(WitnessCheckpoint::from_checkpoint(&first.checkpoint))
+    );
+
+    // Captura snapshot físico do SQLite na época 1 (antes de evt-2).
+    std::fs::copy(&db.0, &snapshot.0).unwrap();
+
+    // 2. Avança o banco vivo para evt-2 (época 2), atualizando a testemunha externa.
+    let mut evt_2 = request_1.event.clone();
+    evt_2.event_id = "evt-2".into();
+    let request_2 = Request::sign(evt_2, &producer).unwrap();
+    let second = {
+        let mut store = Store::open_with_witness(&db.0, witness.clone()).unwrap();
+        store
+            .anchor(request_2.clone(), &policy, &bridge, 1002)
+            .unwrap()
+    };
+    assert_eq!(second.checkpoint.leaf_count, 2);
+    assert_eq!(
+        witness.latest_checkpoint().unwrap(),
+        Some(WitnessCheckpoint::from_checkpoint(&second.checkpoint))
+    );
+
+    // 3. Simula rollback completo do SQLite restaurando o snapshot da época 1.
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.0.display()));
+    }
+    std::fs::copy(&snapshot.0, &db.0).unwrap();
+
+    // 4. Inicialização com testemunha externa DEVE falhar fechado com ERR_ROLLBACK_DETECTED.
+    let open_err = Store::open_with_witness(&db.0, witness.clone())
+        .err()
+        .expect("rollback completo do SQLite deve ser rejeitado na inicialização");
+    let rollback = open_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro deve ser RollbackDetected");
+    assert_eq!(rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(rollback.witnessed_epoch, 2);
+    assert_eq!(rollback.local_epoch, 1);
+    assert!(open_err.to_string().contains(ERR_ROLLBACK_DETECTED));
+
+    // 5. Ancoragem em um Store aberto cujo witness avançou externamente também DEVE falhar fechado.
+    let mut evt_3 = request_1.event.clone();
+    evt_3.event_id = "evt-3".into();
+    let request_3 = Request::sign(evt_3, &producer).unwrap();
+    let mem_witness = Arc::new(InMemoryCheckpointWitness::with_checkpoint(
+        WitnessCheckpoint::from_checkpoint(&first.checkpoint),
+    ));
+    let mut store_at_epoch_1 = Store::open_with_witness(&db.0, mem_witness.clone()).unwrap();
+    // Outra réplica ou testemunha externa avança para época 2.
+    mem_witness
+        .record_checkpoint(&WitnessCheckpoint::from_checkpoint(&second.checkpoint))
+        .unwrap();
+    let anchor_err = store_at_epoch_1
+        .anchor(request_3, &policy, &bridge, 1003)
+        .expect_err("ancoragem após rollback/defasagem deve falhar fechado");
+    let anchor_rollback = anchor_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de ancoragem deve ser RollbackDetected");
+    assert_eq!(anchor_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(anchor_rollback.witnessed_epoch, 2);
+    assert_eq!(anchor_rollback.local_epoch, 1);
+
+    // 6. Banco completamente zerado (vazio) contra testemunha na época 2 DEVE falhar fechado.
+    let wiped_db = Database::new();
+    let wipe_err = Store::open_with_witness(&wiped_db.0, witness.clone())
+        .err()
+        .expect("banco SQLite zerado deve ser rejeitado contra testemunha");
+    let wipe_rollback = wipe_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de wipe deve ser RollbackDetected");
+    assert_eq!(wipe_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(wipe_rollback.witnessed_epoch, 2);
+    assert_eq!(wipe_rollback.local_epoch, 0);
+    assert_eq!(wipe_rollback.local_root_hash, None);
+
+    // 7. Fork na mesma época (época 2 com root_hash divergente) DEVE falhar fechado.
+    let mut fork_evt_2 = request_1.event;
+    fork_evt_2.event_id = "evt-2-fork".into();
+    let fork_req_2 = Request::sign(fork_evt_2, &producer).unwrap();
+    {
+        let mut forked = Store::open(&snapshot.0).unwrap();
+        let forked_bundle = forked.anchor(fork_req_2, &policy, &bridge, 1002).unwrap();
+        assert_eq!(forked_bundle.checkpoint.leaf_count, 2);
+        assert_ne!(forked_bundle.checkpoint.root, second.checkpoint.root);
+    }
+    let fork_err = Store::open_with_witness(&snapshot.0, witness)
+        .err()
+        .expect("divergência de raiz na mesma época deve falhar fechado");
+    let fork_rollback = fork_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de fork deve ser RollbackDetected");
+    assert_eq!(fork_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(fork_rollback.witnessed_epoch, 2);
+    assert_eq!(fork_rollback.local_epoch, 2);
+
+    let _ = std::fs::remove_file(&witness_path);
+}

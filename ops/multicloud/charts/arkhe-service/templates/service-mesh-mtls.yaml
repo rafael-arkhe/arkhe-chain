@@ -1,0 +1,193 @@
+{{- $name := .Release.Name -}}
+{{- $sm := .Values.serviceMesh | default dict -}}
+{{- $enabled := false -}}
+{{- if hasKey $sm "enabled" -}}
+  {{- $enabled = $sm.enabled -}}
+{{- end -}}
+{{- $provider := default "istio" $sm.provider -}}
+{{- $mtlsMode := default "STRICT" $sm.mtlsMode -}}
+{{- $allowUnsafePermissive := false -}}
+{{- if hasKey $sm "allowUnsafePermissive" -}}
+  {{- $allowUnsafePermissive = $sm.allowUnsafePermissive -}}
+{{- end -}}
+{{- $trustDomain := default "cluster.local" $sm.trustDomain -}}
+{{- $allowedPrincipals := $sm.allowedPrincipals | default list -}}
+{{- $allowedMethods := $sm.allowedMethods | default list -}}
+{{- $allowedPaths := $sm.allowedPaths | default list -}}
+{{- if not (has $provider (list "istio" "cilium" "linkerd")) -}}
+  {{- fail (printf "serviceMesh.provider must be one of [istio, cilium, linkerd]; got %q" $provider) -}}
+{{- end -}}
+{{- if not (has $mtlsMode (list "STRICT" "PERMISSIVE")) -}}
+  {{- fail (printf "serviceMesh.mtlsMode must be STRICT or PERMISSIVE; got %q" $mtlsMode) -}}
+{{- end -}}
+{{- if and (eq $mtlsMode "PERMISSIVE") (not $allowUnsafePermissive) -}}
+  {{- fail "serviceMesh.mtlsMode=PERMISSIVE requires explicit serviceMesh.allowUnsafePermissive=true" -}}
+{{- end -}}
+{{- $principalPattern := "^(?:spiffe://)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?/ns/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/sa/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" -}}
+{{- range $idx, $principal := $allowedPrincipals -}}
+  {{- if or (contains "*" $principal) (not (regexMatch $principalPattern $principal)) -}}
+    {{- fail (printf "serviceMesh.allowedPrincipals[%d] must be a concrete SPIFFE/ServiceAccount principal without wildcards; got %q" $idx $principal) -}}
+  {{- end -}}
+{{- end -}}
+{{- if $enabled -}}
+{{- if eq $provider "istio" -}}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: {{ printf "%s-mtls" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: istio
+    security.arkhe.io/mtls-mode: {{ $mtlsMode | lower }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  mtls:
+    mode: {{ $mtlsMode }}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: {{ printf "%s-l7-default-deny" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: istio
+    security.arkhe.io/policy: l7-default-deny
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+{{- if gt (len $allowedPrincipals) 0 }}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: {{ printf "%s-l7-allow-explicit" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: istio
+    security.arkhe.io/policy: l7-allow-explicit
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              {{- range $principal := $allowedPrincipals }}
+              - {{ $principal | trimPrefix "spiffe://" | quote }}
+              {{- end }}
+      to:
+        - operation:
+            ports:
+              - {{ printf "%d" (int .Values.port) | quote }}
+            {{- if gt (len $allowedMethods) 0 }}
+            methods:
+              {{- range $method := $allowedMethods }}
+              - {{ $method | quote }}
+              {{- end }}
+            {{- end }}
+            {{- if gt (len $allowedPaths) 0 }}
+            paths:
+              {{- range $path := $allowedPaths }}
+              - {{ $path | quote }}
+              {{- end }}
+            {{- end }}
+{{- end }}
+{{- else if eq $provider "cilium" -}}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ printf "%s-mesh-mtls" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: cilium
+    security.arkhe.io/mtls-mode: {{ $mtlsMode | lower }}
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  {{- if eq (len $allowedPrincipals) 0 }}
+  ingress: []
+  {{- else }}
+  ingress:
+    {{- range $principal := $allowedPrincipals }}
+    {{- $trimmed := trimPrefix "spiffe://" $principal }}
+    {{- $parts := splitList "/" $trimmed }}
+    {{- $ns := index $parts 2 }}
+    {{- $sa := index $parts 4 }}
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: {{ $ns | quote }}
+            io.cilium.k8s.policy.serviceaccount: {{ $sa | quote }}
+      {{- if eq $mtlsMode "STRICT" }}
+      authentication:
+        mode: required
+      {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int $.Values.port) | quote }}
+              protocol: TCP
+    {{- end }}
+  {{- end }}
+{{- else if eq $provider "linkerd" -}}
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: {{ printf "%s-server" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: linkerd
+    security.arkhe.io/mtls-mode: {{ $mtlsMode | lower }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  port: {{ int .Values.port }}
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: MeshTLSAuthentication
+metadata:
+  name: {{ printf "%s-mtls-authn" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: linkerd
+spec:
+  identities:
+    {{- if eq (len $allowedPrincipals) 0 }}
+    []
+    {{- else }}
+    {{- range $principal := $allowedPrincipals }}
+    {{- $trimmed := trimPrefix "spiffe://" $principal }}
+    {{- $parts := splitList "/" $trimmed }}
+    {{- $ns := index $parts 2 }}
+    {{- $sa := index $parts 4 }}
+    - {{ printf "%s.%s.serviceaccount.identity.linkerd.%s" $sa $ns $trustDomain | quote }}
+    {{- end }}
+    {{- end }}
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: AuthorizationPolicy
+metadata:
+  name: {{ printf "%s-l7-authz" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/mesh-provider: linkerd
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: {{ printf "%s-server" $name }}
+  requiredAuthenticationRefs:
+    - name: {{ printf "%s-mtls-authn" $name }}
+      kind: MeshTLSAuthentication
+      group: policy.linkerd.io
+{{- end }}
+{{- end }}

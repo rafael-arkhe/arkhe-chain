@@ -9,6 +9,12 @@
 - [ ] Testes unitários / de integração relevantes executados e aprovados localmente
 - [ ] Lint e formatação (`ruff`, `cargo fmt`/`clippy`, `forge fmt`, etc.) verificados
 
+## Guardrails de Entrega
+
+- [ ] **Teste consumidor que falha:** se esta mudança for removida ou revertida, qual teste consumidor/negativo falha imediatamente? (Informe o caminho e o nome do teste: `...`)
+- [ ] **Orçamento de arquivos:** o diff está restrito ao escopo mínimo necessário (sem arquivos órfãos, código duplicado ou alterações fora do domínio da tarefa).
+- [ ] **Impacto em contratos ABI/Protobuf e ADRs:** verifiquei se há impacto em contratos ABI Solidity, schemas Protobuf, `architecture-registry.toml` ou ADRs canônicos, e atualizei os artefatos/verificadores correspondentes (ou confirmei ausência de impacto).
+
 ## Revisão Arquitetural de Segurança
 
 > **Obrigatório para todos os PRs.** Consulte a matriz canônica em [`docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md`](../docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md) e [`docs/SECURITY-MODEL.md`](../docs/SECURITY-MODEL.md). Caso um item não se aplique, marque como verificado e justifique objetivamente (sem deixar em branco).

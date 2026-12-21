@@ -1,6 +1,6 @@
 //! Shared BCB Pix API v2.10.0 settlement (`GET /pix/{e2eid}`) models and validators.
 //!
-//! Per `ADR-001-receipt-not-settlement.md`, `PixSettlementResponse` represents a
+//! Per `docs/adr/ADR-011-receipt-not-settlement.md`, `PixSettlementResponse` represents a
 //! PSP-confirmed settlement record fetched via `GET /pix/{e2eid}` over mTLS and is
 //! strictly distinct from synthetic Ed25519 receipts (`arkhe-pix-receipt`).
 

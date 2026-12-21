@@ -58,6 +58,7 @@ ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
 ADR_STATUS_LINE_RE = re.compile(r"^\s*(?:\*\*)?Status(?:\*\*)?\s*:\s*(.+?)\s*$", re.IGNORECASE)
 ADR_SCOPE_DIRS = {
+    "ADR": "docs/adr",
     "GLOBAL": "docs/adr",
     "SQL": "storage/sql/docs/adr",
     "P2P": "p2p/docs/adr",
@@ -93,38 +94,38 @@ REQUIRED_ADR_SECTION_MATCHERS = (
         ("validação", "validacao", "testes consumidores", "validation"),
     ),
 )
-# Historical and MANIFEST.sha256-sealed ADRs predating the federated MADR template (ADR-021).
-# These are still validated for catalog indexing, existence, and scoped ID uniqueness,
+# Historical and MANIFEST.sha256-sealed ADRs predating the MADR template (ADR-021).
+# These are still validated for catalog indexing, existence, and ID uniqueness,
 # but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
 LEGACY_EXEMPT_ADRS = frozenset(
     {
-        "arkhe-enterprise/specs/adr/ADR-010-onboarding-preview-before-commit.md",
+        "docs/adr/ADR-004-invariant-resolver.md",
+        "docs/adr/ADR-005-ontology-snapshot.md",
+        "docs/adr/ADR-006-resolution-bindings.md",
+        "docs/adr/ADR-007-verified-path.md",
+        "docs/adr/ADR-008-presentation-and-state.md",
+        "docs/adr/ADR-009-onboarding-preview-before-commit.md",
         "docs/adr/ADR-010-kya-brasil-consume-or-mirror.md",
+        "docs/adr/ADR-011-receipt-not-settlement.md",
+        "docs/adr/ADR-012-pix-txid-as-evidence.md",
+        "docs/adr/ADR-013-pinned-signer-poc.md",
+        "docs/adr/ADR-014-afir-as-default.md",
+        "docs/adr/ADR-015-omninode-for-weights.md",
+        "docs/adr/ADR-016-mobile-mmr-strongbox.md",
+        "docs/adr/ADR-017-bft-limits.md",
         "docs/adr/ADR-018-journal-persistence.md",
         "docs/adr/ADR-019-cloud-evidence-adapters.md",
         "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
         "docs/adr/ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md",
-        "governance/arkhe-governance/docs/ADR-0001-invariant-resolver.md",
-        "governance/arkhe-governance/docs/ADR-0002-ontology-snapshot.md",
-        "governance/arkhe-governance/docs/ADR-0003-resolution-bindings.md",
-        "integration/arkhe-kya/docs/adr/ADR-006-verified-path.md",
-        "integration/arkhe-kya/docs/adr/ADR-007-presentation-and-state.md",
-        "integration/arkhe-pix/docs/adr/ADR-001-receipt-not-settlement.md",
-        "integration/arkhe-pix/docs/adr/ADR-002-pix-txid-as-evidence.md",
-        "integration/arkhe-pix/docs/adr/ADR-003-pinned-signer-poc.md",
-        "p2p/docs/adr/ADR-001-afir-as-default.md",
-        "p2p/docs/adr/ADR-002-omninode-for-weights.md",
-        "p2p/docs/adr/ADR-003-mobile-mmr-strongbox.md",
-        "p2p/docs/adr/ADR-004-bft-limits.md",
-        "storage/sql/docs/adr/ADR-0001-append-only-via-revoke-and-trigger.md",
-        "storage/sql/docs/adr/ADR-0002-runtime-role-nosuperuser-nobypassrls.md",
-        "storage/sql/docs/adr/ADR-0003-partitioning-deferred.md",
-        "storage/sql/docs/adr/ADR-0004-mmr-checkpoint.md",
-        "storage/sql/docs/adr/ADR-0005-cqrs-materialized-views.md",
-        "verification/docs/ADR/ADR-0001-mcp-as-primary-surface.md",
-        "verification/docs/ADR/ADR-0002-cosign-as-container-bridge.md",
-        "verification/docs/ADR/ADR-0003-wormgraph-as-substrate.md",
-        "verification/docs/ADR/ADR-0004-golden-vectors-independence.md",
+        "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md",
+        "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md",
+        "docs/adr/ADR-024-partitioning-deferred.md",
+        "docs/adr/ADR-025-mmr-checkpoint.md",
+        "docs/adr/ADR-026-cqrs-materialized-views.md",
+        "docs/adr/ADR-027-mcp-as-primary-surface.md",
+        "docs/adr/ADR-028-cosign-as-container-bridge.md",
+        "docs/adr/ADR-029-wormgraph-as-substrate.md",
+        "docs/adr/ADR-030-golden-vectors-independence.md",
     }
 )
 
@@ -256,7 +257,9 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
         errors.append(f"adr_catalog: no ADR entries parsed from {ADR_CATALOG_REL_PATH}")
         return errors
 
-    dir_to_scope = {Path(rel_dir).as_posix(): scope for scope, rel_dir in ADR_SCOPE_DIRS.items()}
+    dir_to_scopes = {}
+    for scope, rel_dir in ADR_SCOPE_DIRS.items():
+        dir_to_scopes.setdefault(Path(rel_dir).as_posix(), set()).add(scope)
     seen_scoped_ids = {}
     seen_scope_nums = {}
     seen_paths = {}
@@ -349,11 +352,11 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
             )
 
         parent_dir = path_obj.parent.as_posix()
-        expected_scope = dir_to_scope.get(parent_dir)
-        if expected_scope is not None and scope != expected_scope:
+        allowed_scopes = dir_to_scopes.get(parent_dir)
+        if allowed_scopes is not None and scope not in allowed_scopes:
             errors.append(
                 f"adr_catalog: scope mismatch for {norm_path}: "
-                f"expected prefix {expected_scope}, got {scope}"
+                f"expected prefix in {sorted(allowed_scopes)}, got {scope}"
             )
 
     discovered = discover_adr_files(root_resolved)

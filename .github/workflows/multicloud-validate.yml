@@ -15,6 +15,9 @@ on:
       - 'docker-compose.yml'
       - 'testnet/docker-compose.yml'
       - 'scripts/check_sensitive_port_exposure.py'
+      - 'scripts/check_sql_migrations_zero_downtime.py'
+      - 'scripts/tests/test_sql_migrations_zero_downtime.py'
+      - 'apps/arkhe-ask/migrations/**'
       - 'scripts/security_recovery_drill.py'
       - 'tests/test_sensitive_port_exposure.py'
       - 'evidence/arkhe-wormgraph/**'
@@ -81,6 +84,10 @@ jobs:
         run: python ops/multicloud/scripts/check_cloud_security_soc.py
       - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure
         run: python scripts/check_sensitive_port_exposure.py
+      - name: Validate zero-downtime PostgreSQL SQL migrations
+        run: |
+          python scripts/check_sql_migrations_zero_downtime.py
+          python -m unittest scripts/tests/test_sql_migrations_zero_downtime.py -v
       - name: Validate Compose manifests, shell scripts, and Envoy config
         shell: bash
         run: |
@@ -158,6 +165,10 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
+            if grep -q -E "kind: (PeerAuthentication|AuthorizationPolicy)" "/tmp/arkhe-$cloud-deployment.yaml"; then
+              echo "FAIL: Service Mesh mTLS policies unexpectedly rendered when serviceMesh.enabled=false" >&2
+              exit 1
+            fi
             if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud-deployment.yaml"; then
               echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
               exit 1
@@ -182,6 +193,29 @@ jobs:
               echo "ERROR: duplicate Deployment rendered in blueGreen mode ($cloud)" >&2
               exit 1
             fi
+
+            # 3b) Service Mesh mTLS STRICT enabled
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway'
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway' \
+              > "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: PeerAuthentication" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "mode: STRICT" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: AuthorizationPolicy" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "cluster.local/ns/arkhe-edge/sa/envoy-gateway" "/tmp/arkhe-$cloud-mesh.yaml"
 
             # 4) GPU enabled (count=1 and count=2)
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
@@ -305,6 +339,16 @@ jobs:
           # Negative check: disabling NetworkPolicy without allowUnsafeDisable=true MUST fail helm template
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set networkPolicy.enabled=false >/dev/null 2>&1; then
             echo "FAIL: helm template unexpectedly accepted networkPolicy.enabled=false without allowUnsafeDisable=true" >&2
+            exit 1
+          fi
+          # Negative check: relaxing serviceMesh.mtlsMode to PERMISSIVE without allowUnsafePermissive=true MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set serviceMesh.mtlsMode=PERMISSIVE >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted serviceMesh.mtlsMode=PERMISSIVE without allowUnsafePermissive=true" >&2
+            exit 1
+          fi
+          # Negative check: wildcard principal in serviceMesh.allowedPrincipals MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-azure.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/default/sa/*' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted wildcard principal in serviceMesh.allowedPrincipals" >&2
             exit 1
           fi
       - name: Validate arkhe-ray-cluster GPU and CPU Helm chart profiles
