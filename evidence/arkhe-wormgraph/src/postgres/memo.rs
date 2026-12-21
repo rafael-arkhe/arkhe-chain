@@ -1,7 +1,7 @@
 //! Durable, tenant-scoped storage of memo observation packages. Consistency is
 //! verified locally; these records do not establish payment authority or truth.
 use super::PgWormGraph;
-use crate::regenerate::{rebuild, OrderedRecordSource};
+use crate::regenerate::{rebuild_with_proof, OrderedRecordSource};
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     Digest32,
@@ -9,8 +9,8 @@ use arkhe_core::{
 use arkhe_verify_core::{
     memo_reconciliation::{self, MemoBundle},
     mmr::{
-        profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked, InclusionProof,
-        Mmr,
+        profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, verify_inclusion_proof_bytes_checked,
+        InclusionProof,
     },
     reconciliation::{Decision, Trust},
 };
@@ -206,28 +206,25 @@ impl PgWormGraph {
             return Err("incomplete graph prefix".into());
         }
         let hashes: Vec<_> = records.iter().map(|r| r.record_hash).collect();
-        let snapshot = rebuild(&hashes).map_err(|e| format!("graph rebuild failed: {e:?}"))?;
-        if snapshot.root != checkpoint.root
-            || snapshot.peaks != checkpoint.peaks
-            || hashes.last() != Some(&checkpoint.covered_up_to)
-        {
+        if hashes.last() != Some(&checkpoint.covered_up_to) {
             return Err("graph prefix differs from retained checkpoint".into());
         }
         let index = hashes
             .iter()
             .position(|h| *h == hash)
             .ok_or("memo record not covered")?;
-        let leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
-        let mmr = Mmr::from_raw_leaves(&leaves);
-        let root = mmr.root();
-        let proof = mmr.generate_proof(index).map_err(|e| e.to_string())?;
+        let (snapshot, proof) = rebuild_with_proof(&hashes, index)
+            .map_err(|e| format!("graph rebuild failed: {e:?}"))?;
+        if snapshot.root != checkpoint.root || snapshot.peaks != checkpoint.peaks {
+            return Err("graph prefix differs from retained checkpoint".into());
+        }
         let export = DurableMemoExport {
             package_bytes: raw,
             record_hash: hash,
             graph: MemoGraphTrust {
                 tenant_id: self.tenant.clone(),
                 stream_id: self.stream_id.clone(),
-                root,
+                root: snapshot.root.0,
                 leaf_count: count as u64,
                 profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
             },
