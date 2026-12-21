@@ -1,16 +1,16 @@
 'use client';
 import Link from 'next/link';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
 import { AccountManagement, type RoleChangePrefill } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
 import { ConfirmDialog } from '@/components/confirm-dialog';
-import { useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
   CheckCircle2,
   Clock3,
-  Copy,
   Download,
   Eye,
   EyeOff,
@@ -22,9 +22,15 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { api, signLocally } from '@/lib/client';
+import {
+  api,
+  buildInviteRegistrationLink,
+  resolveCredentialsTab,
+  signLocally,
+  type CredentialsTab,
+} from '@/lib/client';
 import type { User } from '@/lib/types';
-import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 
 type RequestRow = {
   id: string;
@@ -48,9 +54,8 @@ type InvitationRow = {
   status: 'pending' | 'consumed' | 'revoked' | 'expired';
 };
 type Overview = { requests: RequestRow[]; invitations: InvitationRow[] };
-type Invitation = { token: string; email: string; role: string; expiresAt: string };
+type Invitation = { id?: string; token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
-type CredentialsTab = 'human' | 'api-keys';
 type CredentialsConfirmAction =
   | { kind: 'revoke-invitation'; id: string; email: string; role: string }
   | {
@@ -90,9 +95,14 @@ function inviteStatusClass(status: InvitationRow['status']) {
   return 'credential-status rejected';
 }
 
-export default function Credentials() {
+function CredentialsContent() {
   const client = useQueryClient();
-  const [activeTab, setActiveTab] = useState<CredentialsTab>('human');
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const [activeTab, setActiveTab] = useState<CredentialsTab>(() =>
+    resolveCredentialsTab(searchParams.get('tab')),
+  );
   const inviteFormRef = useRef<HTMLElement | null>(null);
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const current = useQuery({
@@ -106,10 +116,29 @@ export default function Credentials() {
     enabled: owner,
   });
   const [invite, setInvite] = useState<Invitation | null>(null),
+    [sessionInviteTokens, setSessionInviteTokens] = useState<Record<string, string>>({}),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
-    [success, setSuccess] = useState(''),
-    [copied, setCopied] = useState(false);
+    [success, setSuccess] = useState('');
+
+  useEffect(() => {
+    const nextTab = resolveCredentialsTab(searchParams.get('tab'));
+    setActiveTab(prev => (prev === nextTab ? prev : nextTab));
+  }, [searchParams]);
+
+  function handleTabChange(value: string) {
+    const nextTab = resolveCredentialsTab(value);
+    setActiveTab(nextTab);
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextTab === 'human') {
+      params.delete('tab');
+    } else {
+      params.set('tab', nextTab);
+    }
+    const query = params.toString();
+    const targetPath = pathname || '/credenciais';
+    router.replace(query ? `${targetPath}?${query}` : targetPath, { scroll: false });
+  }
   const [inviteEmail, setInviteEmail] = useState(''),
     [inviteRole, setInviteRole] = useState<'author' | 'reviewer'>('author');
   const [reinviteGuide, setReinviteGuide] = useState<RoleChangePrefill | null>(null);
@@ -164,6 +193,15 @@ export default function Credentials() {
     try {
       if (confirmAction.kind === 'revoke-invitation') {
         await api(`credentials/invitations/${confirmAction.id}`, undefined, 'DELETE');
+        setSessionInviteTokens(prev => {
+          if (!(confirmAction.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[confirmAction.id];
+          return next;
+        });
+        if (invite?.id === confirmAction.id) {
+          setInvite(null);
+        }
         setSuccess(
           `Convite para ${confirmAction.email} revogado. O código anterior foi invalidado.`,
         );
@@ -196,10 +234,7 @@ export default function Credentials() {
         ) : null}
       </PageTitle>
 
-      <Tabs.Root
-        value={activeTab}
-        onValueChange={value => setActiveTab(value as CredentialsTab)}
-      >
+      <Tabs.Root value={activeTab} onValueChange={handleTabChange}>
         <Tabs.List className="credential-tabs-bar" aria-label="Abas de credenciais">
           <Tabs.Trigger value="human" className="credential-tab">
             Identidade humana
@@ -309,47 +344,75 @@ export default function Credentials() {
                         </tr>
                       </thead>
                       <tbody>
-                        {invitations.map(row => (
-                          <tr key={row.id}>
-                            <td>
-                              <strong className="directory-member-name">{row.email}</strong>
-                            </td>
-                            <td className="directory-role-cell">
-                              {row.role === 'author' ? 'Autoria' : 'Revisão'}
-                            </td>
-                            <td>
-                              <span className={inviteStatusClass(row.status)}>
-                                {inviteStatusLabel(row.status)}
-                              </span>
-                            </td>
-                            <td className="directory-validity-cell">{formatInviteValidity(row)}</td>
-                            <td className="directory-actions-cell">
-                              {row.status === 'pending' ? (
-                                <button
-                                  type="button"
-                                  className="directory-action-btn danger-soft"
-                                  aria-haspopup="dialog"
-                                  disabled={busy}
-                                  onClick={event => {
-                                    confirmTriggerRef.current = event.currentTarget;
-                                    confirmFallbackRef.current = invitationsHeadingRef.current;
-                                    setConfirmError('');
-                                    setConfirmAction({
-                                      kind: 'revoke-invitation',
-                                      id: row.id,
-                                      email: row.email,
-                                      role: row.role,
-                                    });
-                                  }}
-                                >
-                                  Revogar
-                                </button>
-                              ) : (
-                                <span className="directory-muted">—</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                        {invitations.map(row => {
+                          const sessionToken = sessionInviteTokens[row.id];
+                          const rowInviteLink = sessionToken
+                            ? buildInviteRegistrationLink(
+                                typeof window !== 'undefined' ? window.location.origin : '',
+                                sessionToken,
+                              )
+                            : '';
+                          return (
+                            <tr key={row.id}>
+                              <td>
+                                <strong className="directory-member-name">{row.email}</strong>
+                              </td>
+                              <td className="directory-role-cell">
+                                {row.role === 'author' ? 'Autoria' : 'Revisão'}
+                              </td>
+                              <td>
+                                <span className={inviteStatusClass(row.status)}>
+                                  {inviteStatusLabel(row.status)}
+                                </span>
+                              </td>
+                              <td className="directory-validity-cell">
+                                {formatInviteValidity(row)}
+                              </td>
+                              <td className="directory-actions-cell">
+                                {row.status === 'pending' ? (
+                                  <div className="directory-actions-group">
+                                    {rowInviteLink ? (
+                                      <CopyButton
+                                        value={rowInviteLink}
+                                        label="Copiar link de convite"
+                                        copiedLabel="Link copiado"
+                                        copiedAnnouncement={`Link de convite para ${row.email} copiado para a área de transferência.`}
+                                        failedAnnouncement="Não foi possível copiar o link de convite. Confira a permissão do navegador."
+                                        className="directory-action-btn secondary"
+                                        onCopyError={() =>
+                                          setError(
+                                            'Não foi possível copiar o link de convite. Confira a permissão do navegador.',
+                                          )
+                                        }
+                                      />
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      className="directory-action-btn danger-soft"
+                                      aria-haspopup="dialog"
+                                      disabled={busy}
+                                      onClick={event => {
+                                        confirmTriggerRef.current = event.currentTarget;
+                                        confirmFallbackRef.current = invitationsHeadingRef.current;
+                                        setConfirmError('');
+                                        setConfirmAction({
+                                          kind: 'revoke-invitation',
+                                          id: row.id,
+                                          email: row.email,
+                                          role: row.role,
+                                        });
+                                      }}
+                                    >
+                                      Revogar
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="directory-muted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -393,7 +456,12 @@ export default function Credentials() {
                           role: inviteRole,
                         });
                         setInvite(result);
-                        setCopied(false);
+                        if (result.id) {
+                          setSessionInviteTokens(prev => ({
+                            ...prev,
+                            [result.id as string]: result.token,
+                          }));
+                        }
                         setShowInvite(false);
                         setInviteEmail('');
                         setReinviteGuide(null);
@@ -467,26 +535,27 @@ export default function Credentials() {
                           {showInvite ? <EyeOff size={17} /> : <Eye size={17} />}
                         </button>
                       </div>
-                      <button
+                      <CopyButton
+                        value={buildInviteRegistrationLink(
+                          typeof window !== 'undefined' ? window.location.origin : '',
+                          invite.token,
+                        )}
+                        label="Copiar link de convite"
+                        copiedLabel="Link de convite copiado"
+                        copiedAnnouncement={`Link de convite para ${invite.email} copiado para a área de transferência.`}
+                        failedAnnouncement="Não foi possível copiar o link de convite. Confira a permissão do navegador."
                         className="button secondary full"
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(invite.token);
-                            setCopied(true);
-                          } catch {
-                            setError(
-                              'Não foi possível copiar o código. Confira a permissão do navegador.',
-                            );
-                          }
-                        }}
-                      >
-                        <Copy size={15} />
-                        {copied ? 'Código copiado' : 'Copiar código do convite'}
-                      </button>
+                        iconSize={15}
+                        onCopyError={() =>
+                          setError(
+                            'Não foi possível copiar o link de convite. Confira a permissão do navegador.',
+                          )
+                        }
+                      />
                       <small>
-                        Entregue este código por canal confiável e oriente a pessoa a abrir{' '}
-                        <strong>/registro</strong>. O código só aparece nesta sessão.
+                        Compartilhe este link por canal confiável para abrir{' '}
+                        <strong>/registro</strong> com o código preenchido automaticamente. O
+                        código só aparece nesta sessão.
                       </small>
                     </div>
                   ) : null}
@@ -785,5 +854,13 @@ export default function Credentials() {
         onConfirm={executeConfirmAction}
       />
     </>
+  );
+}
+
+export default function Credentials() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <CredentialsContent />
+    </Suspense>
   );
 }

@@ -31,6 +31,14 @@ export async function signHexLocally(pem: string, hex: string) {
   return base64(await crypto.subtle.sign('Ed25519', key, payload));
 }
 
+export type CredentialsTab = 'human' | 'api-keys';
+
+export function resolveCredentialsTab(param: string | null | undefined): CredentialsTab {
+  if (typeof param !== 'string') return 'human';
+  const normalized = param.trim().toLowerCase();
+  return normalized === 'api-keys' ? 'api-keys' : 'human';
+}
+
 export function buildInviteRegistrationLink(origin: string, token: string): string {
   const normalizedToken = token.trim();
   if (!normalizedToken) return '';
