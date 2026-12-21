@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from arkhe_runtime.agi_def_01_harness import (
+    DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS,
     DEFAULT_MIN_SEEDS,
     DEFAULT_PREREG_SEEDS,
     AgiDef01Dimension,
@@ -27,7 +28,15 @@ from arkhe_runtime.agi_def_01_harness import (
     build_agi_def_01_prereg_contract,
     evaluate_agi_def_01_with_f1_to_f6,
     run_agi_def_01_prereg_harness,
+    run_htn_compositional_generalization_probe,
     verify_agi_def_01_receipt,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    COMPOSITIONAL_BELOW_THRESHOLD_REASON,
+    COMPOSITIONAL_PAIR_LEAKAGE_REASON,
+    COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
+    ProtocolVerdictStatus,
+    evaluate_compositional_generalization,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import PosthocMetricRedefinitionError
@@ -316,3 +325,82 @@ def test_agi_def_01_receipt_verifier_blocks_forged_demonstrated_and_confirmado(
     with pytest.raises(AgiDef01ReceiptVerificationError) as exc_global:
         verify_agi_def_01_receipt(forged_global, key_registry=registry)
     assert exc_global.value.reason == "forbidden_global_agi_claim"
+
+
+def test_def01_harness_evaluates_unseen_htn_composition(tmp_path: Path) -> None:
+    """Harness DEF-01 avalia recombinação inédita de primitivas HTN, reprova falhas e mantém global_agi_validated=False."""
+    # 1. Sonda HTN canônica: pares inéditos estritamente disjuntos do treino e zero reengenharia.
+    metric = run_htn_compositional_generalization_probe()
+    assert set(metric.seen_training_pairs).isdisjoint(set(metric.unseen_held_out_pairs))
+    assert metric.zero_reengineering_verified is True
+    assert metric.composition_success_rate == 1.0
+    assert set(metric.unseen_held_out_pairs) == set(DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS)
+
+    audit = evaluate_compositional_generalization(metric, min_composition_success_rate=0.80)
+    assert audit.passed is True
+    assert audit.leaked_pairs == ()
+
+    # 2. Controle negativo de ablação (sem propagação de estado + par com pré-condição dependente) -> reprova.
+    dependent_pairs = (
+        ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM"),
+        ("PROBE_NOVELTY", "EXPLOIT_OBSERVED_HEADROOM"),
+    )
+    failed_metric = run_htn_compositional_generalization_probe(
+        unseen_held_out_pairs=dependent_pairs,
+        disable_state_propagation=True,
+    )
+    assert failed_metric.composition_success_rate == 0.0
+    failed_audit = evaluate_compositional_generalization(
+        failed_metric, min_composition_success_rate=0.50
+    )
+    assert failed_audit.passed is False
+    assert COMPOSITIONAL_BELOW_THRESHOLD_REASON in failed_audit.reasons
+
+    # 3. Controle negativo de reengenharia ad-hoc no HTNRegistry -> reprova.
+    reeng_metric = run_htn_compositional_generalization_probe(simulate_reengineering=True)
+    assert reeng_metric.zero_reengineering_verified is False
+    reeng_audit = evaluate_compositional_generalization(
+        reeng_metric, min_composition_success_rate=0.50
+    )
+    assert reeng_audit.passed is False
+    assert COMPOSITIONAL_REENGINEERING_REQUIRED_REASON in reeng_audit.reasons
+
+    # 4. Integração ponta a ponta no harness DEF-01 (run_agi_def_01_prereg_harness + F2 AgiEvalReport):
+    #    - Execução limpa preserva global_agi_validated=False
+    #    - Vazamento de par visto no held-out reprova relatório e recibo fail-closed
+    spec = _make_default_spec("exp-agi-def-01-htn-comp", fast=True)
+    eval_priv, _ = generate_evaluator_keypair()
+
+    clean_res = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "htn_clean",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+    )
+    assert clean_res.compositional_metric is not None
+    assert clean_res.compositional_audit is not None
+    assert clean_res.compositional_audit.passed is True
+    assert clean_res.compositional_metric.zero_reengineering_verified is True
+    assert clean_res.receipt.global_agi_validated is False
+    if clean_res.f1_to_f6 is not None:
+        assert clean_res.f1_to_f6.f2_verdict.compositional_audit is not None
+        assert clean_res.f1_to_f6.f2_verdict.compositional_audit.passed is True
+        assert clean_res.f1_to_f6.f2_verdict.global_agi_validated is False
+
+    leaked_res = evaluate_agi_def_01_with_f1_to_f6(
+        spec,
+        storage_dir=tmp_path / "htn_leaked",
+        now=NOW,
+        evaluator_private_key_hex=eval_priv,
+        unseen_htn_pairs=(("HOLD_STABILITY", "OBSERVE"), ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM")),
+    )
+    assert leaked_res.compositional_audit is not None
+    assert leaked_res.compositional_audit.passed is False
+    assert ("HOLD_STABILITY", "OBSERVE") in leaked_res.compositional_audit.leaked_pairs
+    assert COMPOSITIONAL_PAIR_LEAKAGE_REASON in leaked_res.receipt.refuted_criteria
+    assert leaked_res.receipt.verdict is AgiDef01Verdict.NOT_DEMONSTRATED
+    assert leaked_res.receipt.tau_label is AgiDef01TauLabel.HIPOTESE
+    assert leaked_res.receipt.global_agi_validated is False
+    if leaked_res.f1_to_f6 is not None:
+        assert leaked_res.f1_to_f6.f2_verdict.status is ProtocolVerdictStatus.FAILED
+        assert leaked_res.f1_to_f6.f2_verdict.global_agi_validated is False

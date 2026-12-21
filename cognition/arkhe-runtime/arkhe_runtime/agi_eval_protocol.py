@@ -73,6 +73,7 @@ DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR = 0.50
 DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO = 0.85
 DEFAULT_MAX_INTER_DOMAIN_VARIANCE = 0.025
 DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO = 0.15
+DEFAULT_MIN_COMPOSITION_SUCCESS_RATE = 0.50
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -80,6 +81,19 @@ RULE_INVERSION_REFUTATION_REASONS: frozenset[str] = frozenset(
     {
         RULE_INVERSION_COLLAPSE_REASON,
         RULE_INVERSION_MISSING_PROBES_REASON,
+    }
+)
+
+COMPOSITIONAL_BELOW_THRESHOLD_REASON = "compositional_generalization_below_threshold"
+COMPOSITIONAL_PAIR_LEAKAGE_REASON = "compositional_pair_leakage_in_training"
+COMPOSITIONAL_REENGINEERING_REQUIRED_REASON = "compositional_zero_reengineering_not_verified"
+COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON = "compositional_untrained_primitive_in_held_out"
+COMPOSITIONAL_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        COMPOSITIONAL_BELOW_THRESHOLD_REASON,
+        COMPOSITIONAL_PAIR_LEAKAGE_REASON,
+        COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
+        COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON,
     }
 )
 
@@ -279,6 +293,10 @@ PTBR_METRIC_LABELS: Mapping[str, str] = MappingProxyType(
         "transfer_ratio": "Razão de transferência OOD",
         "long_horizon_completion": "Conclusão em horizonte longo",
         "retention_score": "Pontuação de retenção",
+        "composition_success_rate": "Taxa de sucesso de recombinação composicional inédita",
+        "compositional_zero_reengineering_verified": (
+            "Verificação de ausência de reengenharia composicional"
+        ),
     }
 )
 
@@ -303,6 +321,18 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         ),
         RULE_INVERSION_MISSING_PROBES_REASON: (
             "Ausência de sondas contrastivas de inversão de regra em bateria interativa"
+        ),
+        COMPOSITIONAL_BELOW_THRESHOLD_REASON: (
+            "Taxa de recombinação composicional inédita abaixo do limiar pré-registrado"
+        ),
+        COMPOSITIONAL_PAIR_LEAKAGE_REASON: (
+            "Vazamento de pares compostos do conjunto held-out no conjunto de treino"
+        ),
+        COMPOSITIONAL_REENGINEERING_REQUIRED_REASON: (
+            "Recombinação composicional sem verificação de zero reengenharia"
+        ),
+        COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON: (
+            "Par composto held-out referencia primitiva ausente no conjunto de treino"
         ),
     }
 )
@@ -955,6 +985,35 @@ class TransferMetric:
 
 
 @dataclass(frozen=True)
+class CompositionalGeneralizationMetric:
+    """Medição operacional de generalização composicional sobre pares inéditos (D3).
+
+    Avalia se primitivas treinadas separadamente podem ser recombinadas em pares compostos
+    inéditos no conjunto `held_out` sem vazamento no treino e sem reengenharia ad-hoc.
+    """
+
+    trained_primitives: tuple[str, ...]
+    seen_training_pairs: tuple[tuple[str, str], ...]
+    unseen_held_out_pairs: tuple[tuple[str, str], ...]
+    composition_success_rate: float
+    zero_reengineering_verified: bool
+
+
+@dataclass(frozen=True)
+class CompositionalGeneralizationAuditResult:
+    """Resultado determinístico fail-closed da auditoria de generalização composicional."""
+
+    passed: bool
+    composition_success_rate: float
+    threshold_applied: float
+    zero_reengineering_verified: bool
+    unseen_pairs_evaluated: int
+    leaked_pairs: tuple[tuple[str, str], ...] = ()
+    untrained_primitives: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LongHorizonMetric:
     """Medição operacional de execução em horizontes longos."""
 
@@ -1029,6 +1088,7 @@ class AgiCapabilityProfile:
     autonomy: BoundedAutonomyMetric
     calibration: CalibrationMetric
     retention_score: float
+    compositional: CompositionalGeneralizationMetric | None = None
 
 
 @dataclass(frozen=True)
@@ -1163,6 +1223,7 @@ class RefutationCriteria:
     min_human_relative_floor_ratio: float = DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO
     max_inter_domain_variance: float = DEFAULT_MAX_INTER_DOMAIN_VARIANCE
     max_adjacent_collapse_ratio: float = DEFAULT_MAX_ADJACENT_COLLAPSE_RATIO
+    min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE
 
 
 @dataclass(frozen=True)
@@ -1179,6 +1240,7 @@ class RefutationVetoDecision:
     compensated_by_aggregate: bool = False
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
+    compositional_audit: CompositionalGeneralizationAuditResult | None = None
 
 
 def _compute_population_variance(values: Sequence[float]) -> float:
@@ -1495,6 +1557,20 @@ class RefutationVetoRule:
                 if reason not in hard_refutations:
                     hard_refutations.append(reason)
 
+        compositional_audit: CompositionalGeneralizationAuditResult | None = None
+        if profile.compositional is not None:
+            compositional_audit = evaluate_compositional_generalization(
+                profile.compositional,
+                min_composition_success_rate=criteria.min_composition_success_rate,
+            )
+            if not compositional_audit.passed:
+                comp_reasons = compositional_audit.reasons or (
+                    COMPOSITIONAL_BELOW_THRESHOLD_REASON,
+                )
+                for reason in comp_reasons:
+                    if reason not in hard_refutations:
+                        hard_refutations.append(reason)
+
         stat_refutations: list[str] = []
         if effective_p > alpha_spent:
             stat_refutations.append("insufficient_paired_statistical_evidence")
@@ -1512,6 +1588,7 @@ class RefutationVetoRule:
             compensated_by_aggregate=False,
             rule_inversion_audit=rule_inversion_audit,
             jagged_frontier_report=jagged_report,
+            compositional_audit=compositional_audit,
         )
 
 
@@ -1577,11 +1654,13 @@ class BatteryVerdict:
     evaluated_at: int
     rule_inversion_audit: RuleInversionAuditResult | None = None
     jagged_frontier_report: JaggedFrontierReport | None = None
+    compositional_audit: CompositionalGeneralizationAuditResult | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
 
 PreregVerdict = BatteryVerdict
+AgiEvalReport = BatteryVerdict
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -2026,6 +2105,13 @@ def _validate_capability_profile(profile: AgiCapabilityProfile) -> None:
         max_value=1.0,
     )
     _require_finite(profile.retention_score, "retention_score", min_value=0.0, max_value=1.0)
+    if profile.compositional is not None:
+        if not isinstance(profile.compositional, CompositionalGeneralizationMetric):
+            raise AgiEvalProtocolError(
+                "profile.compositional deve ser CompositionalGeneralizationMetric válido.",
+                reason="invalid_compositional_metric",
+            )
+        _validate_compositional_metric(profile.compositional)
 
 
 def exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
@@ -2505,6 +2591,129 @@ def evaluate_rule_inversion_probes(
     )
 
 
+def _normalize_primitive_pair(pair: Any, field_name: str) -> tuple[str, str]:
+    if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) or len(pair) != 2:
+        raise AgiEvalProtocolError(
+            f"Par composicional '{field_name}' deve ser uma dupla de primitivas (a, b).",
+            reason="invalid_compositional_pair",
+            invariant="F0-I03",
+        )
+    first = _require_non_empty_str(pair[0], f"{field_name}[0]")
+    second = _require_non_empty_str(pair[1], f"{field_name}[1]")
+    return (first, second)
+
+
+def _validate_compositional_metric(
+    metric: CompositionalGeneralizationMetric,
+) -> tuple[frozenset[str], tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], float]:
+    if not isinstance(metric, CompositionalGeneralizationMetric):
+        raise AgiEvalProtocolError(
+            "CompositionalGeneralizationMetric válido é obrigatório.",
+            reason="invalid_compositional_metric",
+            invariant="F0-I03",
+        )
+    if (
+        isinstance(metric.trained_primitives, (str, bytes))
+        or not isinstance(metric.trained_primitives, Sequence)
+        or not metric.trained_primitives
+    ):
+        raise AgiEvalProtocolError(
+            "trained_primitives deve conter ao menos uma primitiva treinada.",
+            reason="empty_trained_primitives",
+            invariant="F0-I03",
+        )
+    trained_set = frozenset(
+        _require_non_empty_str(prim, f"trained_primitives[{idx}]")
+        for idx, prim in enumerate(metric.trained_primitives)
+    )
+    if isinstance(metric.seen_training_pairs, (str, bytes)) or not isinstance(
+        metric.seen_training_pairs, Sequence
+    ):
+        raise AgiEvalProtocolError(
+            "seen_training_pairs deve ser uma sequência de pares compostos (a, b).",
+            reason="invalid_seen_training_pairs",
+            invariant="F0-I03",
+        )
+    seen_pairs = tuple(
+        _normalize_primitive_pair(pair, f"seen_training_pairs[{idx}]")
+        for idx, pair in enumerate(metric.seen_training_pairs)
+    )
+    if (
+        isinstance(metric.unseen_held_out_pairs, (str, bytes))
+        or not isinstance(metric.unseen_held_out_pairs, Sequence)
+        or not metric.unseen_held_out_pairs
+    ):
+        raise AgiEvalProtocolError(
+            "unseen_held_out_pairs deve conter ao menos um par composto inédito.",
+            reason="empty_unseen_held_out_pairs",
+            invariant="F0-I03",
+        )
+    unseen_pairs = tuple(
+        _normalize_primitive_pair(pair, f"unseen_held_out_pairs[{idx}]")
+        for idx, pair in enumerate(metric.unseen_held_out_pairs)
+    )
+    rate = _require_finite(
+        metric.composition_success_rate,
+        "compositional.composition_success_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    if not isinstance(metric.zero_reengineering_verified, bool):
+        raise AgiEvalProtocolError(
+            "compositional.zero_reengineering_verified deve ser booleano.",
+            reason="invalid_zero_reengineering_verified",
+            invariant="F0-I03",
+        )
+    return trained_set, seen_pairs, unseen_pairs, rate
+
+
+def evaluate_compositional_generalization(
+    metric: CompositionalGeneralizationMetric,
+    *,
+    min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE,
+) -> CompositionalGeneralizationAuditResult:
+    """Audita generalização composicional sobre pares inéditos em modo fail-closed (D3).
+
+    Reprova automaticamente se houver vazamento de pares compostos entre treino e held-out,
+    primitiva não treinada em par held-out, ausência de verificação de zero reengenharia ou
+    taxa de sucesso abaixo do limiar pré-registrado.
+    """
+    trained_set, seen_pairs, unseen_pairs, rate = _validate_compositional_metric(metric)
+    threshold = _require_finite(
+        min_composition_success_rate,
+        "min_composition_success_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+
+    seen_set = set(seen_pairs)
+    leaked_pairs = tuple(sorted({pair for pair in unseen_pairs if pair in seen_set}))
+    untrained_primitives = tuple(
+        sorted({prim for pair in unseen_pairs for prim in pair if prim not in trained_set})
+    )
+
+    reasons: list[str] = []
+    if leaked_pairs:
+        reasons.append(COMPOSITIONAL_PAIR_LEAKAGE_REASON)
+    if untrained_primitives:
+        reasons.append(COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON)
+    if not metric.zero_reengineering_verified:
+        reasons.append(COMPOSITIONAL_REENGINEERING_REQUIRED_REASON)
+    if rate < threshold:
+        reasons.append(COMPOSITIONAL_BELOW_THRESHOLD_REASON)
+
+    return CompositionalGeneralizationAuditResult(
+        passed=len(reasons) == 0,
+        composition_success_rate=round(rate, 6),
+        threshold_applied=round(threshold, 6),
+        zero_reengineering_verified=metric.zero_reengineering_verified,
+        unseen_pairs_evaluated=len(unseen_pairs),
+        leaked_pairs=leaked_pairs,
+        untrained_primitives=untrained_primitives,
+        reasons=tuple(reasons),
+    )
+
+
 def _battery_includes_interactive_tasks(evaluation_input: BatteryEvaluationInput) -> bool:
     if not isinstance(evaluation_input.includes_interactive_tasks, bool):
         raise AgiEvalProtocolError(
@@ -2708,6 +2917,12 @@ def evaluate_agi_battery(
         )
         metrics_payload["jagged_inter_domain_variance"] = jagged.candidate_domain_variance
         metrics_payload["jagged_relative_floor_ratio"] = jagged.relative_floor_ratio
+    if veto_decision.compositional_audit is not None:
+        comp_audit = veto_decision.compositional_audit
+        metrics_payload["composition_success_rate"] = comp_audit.composition_success_rate
+        metrics_payload["compositional_zero_reengineering_verified"] = (
+            1.0 if comp_audit.zero_reengineering_verified else 0.0
+        )
     receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
@@ -2784,6 +2999,7 @@ def evaluate_agi_battery(
         evaluated_at=eval_ts,
         rule_inversion_audit=rule_inversion_audit,
         jagged_frontier_report=veto_decision.jagged_frontier_report,
+        compositional_audit=veto_decision.compositional_audit,
     )
 
 
@@ -3409,6 +3625,11 @@ def format_human_parity_report_ptbr(
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "COMPOSITIONAL_BELOW_THRESHOLD_REASON",
+    "COMPOSITIONAL_PAIR_LEAKAGE_REASON",
+    "COMPOSITIONAL_REENGINEERING_REQUIRED_REASON",
+    "COMPOSITIONAL_REFUTATION_REASONS",
+    "COMPOSITIONAL_UNTRAINED_PRIMITIVE_REASON",
     "DEFAULT_ALPHA_BUDGET",
     "DEFAULT_HUMAN_PARITY_RATIO",
     "DEFAULT_JAGGED_FRONTIER_MIN_DOMAIN_FLOOR",
@@ -3418,6 +3639,7 @@ __all__ = [
     "DEFAULT_MAX_ECE",
     "DEFAULT_MAX_INTER_DOMAIN_VARIANCE",
     "DEFAULT_MAX_INVERSION_DROP",
+    "DEFAULT_MIN_COMPOSITION_SUCCESS_RATE",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
     "DEFAULT_MIN_HUMAN_RELATIVE_FLOOR_RATIO",
@@ -3444,6 +3666,7 @@ __all__ = [
     "RULE_INVERSION_REFUTATION_REASONS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
+    "AgiEvalReport",
     "AgiEvaluationHarness",
     "BatteryEvaluationInput",
     "BatteryVerdict",
@@ -3453,6 +3676,8 @@ __all__ = [
     "BudgetUsage",
     "CalibrationMetric",
     "CheckpointRecord",
+    "CompositionalGeneralizationAuditResult",
+    "CompositionalGeneralizationMetric",
     "ContaminationAuditResult",
     "EvalSplit",
     "ExecutionBudget",
@@ -3489,6 +3714,7 @@ __all__ = [
     "compute_calibration_metrics",
     "enforce_execution_budget",
     "evaluate_agi_battery",
+    "evaluate_compositional_generalization",
     "evaluate_jagged_frontier",
     "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
