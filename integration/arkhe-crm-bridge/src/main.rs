@@ -64,6 +64,9 @@ enum Command {
         policy: PathBuf,
         #[arg(long)]
         secret: PathBuf,
+        /// Caminho do arquivo de testemunha externa contra rollback do SQLite.
+        #[arg(long, env = "ARKHE_CRM_WITNESS_PATH", value_name = "PATH")]
+        witness: Option<PathBuf>,
     },
     /// Offline verification using an independently distributed trust policy.
     Verify {
@@ -80,6 +83,9 @@ enum Command {
         database: PathBuf,
         #[arg(long)]
         policy: PathBuf,
+        /// Caminho do arquivo de testemunha externa contra rollback do SQLite.
+        #[arg(long, env = "ARKHE_CRM_WITNESS_PATH", value_name = "PATH")]
+        witness: Option<PathBuf>,
     },
 }
 fn read<T: DeserializeOwned>(path: PathBuf) -> Result<T> {
@@ -155,6 +161,7 @@ fn main() -> Result<()> {
             database,
             policy,
             secret,
+            witness: _,
         } => {
             let policy: Policy = read(policy)?;
             let now = std::time::SystemTime::now()
@@ -170,6 +177,7 @@ fn main() -> Result<()> {
             event_id,
             database,
             policy,
+            witness: _,
         } => print(&Store::open(&database)?.export(&event_id, &read::<Policy>(policy)?)?)?,
     }
     Ok(())
