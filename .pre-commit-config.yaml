@@ -67,6 +67,24 @@ repos:
         entry: python3 scripts/check_workflow_permissions.py
         language: system
         pass_filenames: false
+      - id: check-binary-hardening
+        name: Verificador de hardening de binários e configuração Cargo (Full RELRO, PIE, NX)
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        files: '^(\.cargo/config\.toml|scripts/check_binary_hardening\.py)$'
+        pass_filenames: false
+      - id: check-sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em Compose e Kubernetes/Helm
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        files: '^(deploy/|infra/|docker-compose|scripts/check_sensitive_port_exposure\.py)'
+        pass_filenames: false
+      - id: check-sql-migrations-zero-downtime
+        name: Verificador de migrações SQL zero-downtime PostgreSQL
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
+        language: system
+        files: '^(.*migrations/.*\.sql|scripts/check_sql_migrations_zero_downtime\.py)$'
+        pass_filenames: false
       - id: repo-hygiene
         name: Verificador de higiene do repositório
         entry: python3 tools/scripts/check_repo_hygiene.py
