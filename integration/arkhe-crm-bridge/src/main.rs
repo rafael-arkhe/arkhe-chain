@@ -3,13 +3,15 @@ use arkhe_crm_bridge_cli::{
     salesforce::WriteIntent,
     storage::Store,
     v2::{self, Bundle, Event, Policy, Request},
+    witness::FileCheckpointWitness,
 };
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Parser)]
@@ -98,6 +100,30 @@ fn print<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
+fn open_store(database: &Path, witness: Option<&Path>, command: &str) -> Result<Store> {
+    match witness {
+        Some(path) => {
+            anyhow::ensure!(
+                !path.as_os_str().is_empty(),
+                "caminho da testemunha externa (--witness) não pode ser vazio"
+            );
+            let witness = Arc::new(FileCheckpointWitness::new(path));
+            Store::open_with_witness(database, witness)
+        }
+        None => {
+            let warning = serde_json::json!({
+                "level": "WARN",
+                "code": "WARN_WITNESS_OMITTED",
+                "command": command,
+                "database": database.display().to_string(),
+                "env": "ARKHE_CRM_WITNESS_PATH",
+                "message": "Executando sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
+            });
+            eprintln!("{warning}");
+            Store::open(database)
+        }
+    }
+}
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::SignWrite {
@@ -161,13 +187,20 @@ fn main() -> Result<()> {
             database,
             policy,
             secret,
-            witness: _,
+            witness,
         } => {
             let policy: Policy = read(policy)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            print(&Store::open(&database)?.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
+            print(
+                &open_store(&database, witness.as_deref(), "anchor")?.anchor(
+                    read(input)?,
+                    &policy,
+                    &key(secret)?,
+                    now,
+                )?,
+            )?;
         }
         Command::Verify { proof, policy } => {
             v2::verify(&read::<Bundle>(proof)?, &read::<Policy>(policy)?)?;
@@ -177,8 +210,11 @@ fn main() -> Result<()> {
             event_id,
             database,
             policy,
-            witness: _,
-        } => print(&Store::open(&database)?.export(&event_id, &read::<Policy>(policy)?)?)?,
+            witness,
+        } => print(
+            &open_store(&database, witness.as_deref(), "export")?
+                .export(&event_id, &read::<Policy>(policy)?)?,
+        )?,
     }
     Ok(())
 }
