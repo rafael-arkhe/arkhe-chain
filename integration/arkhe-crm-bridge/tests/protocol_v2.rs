@@ -1,8 +1,9 @@
 use arkhe_crm_bridge_cli::{
-    storage::Store,
+    storage::{advance_and_verify_mmr, Store},
     v2::{self, Event, Policy, Producer, Request},
     ProvenanceRecord,
 };
+use arkhe_verify_core::mmr::Mmr;
 use ed25519_dalek::SigningKey;
 use std::{
     path::PathBuf,
@@ -359,4 +360,30 @@ fn policy_changes_and_corrupt_history_are_rejected() {
     sql.execute("UPDATE bridge_events SET event_hash=?1", ["00".repeat(32)])
         .unwrap();
     assert!(store.anchor(second, &policy, &bridge, 1002).is_err());
+}
+
+#[test]
+fn incremental_mmr_matches_from_raw_leaves_root_parity() {
+    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    let mut incremental = Mmr::new();
+    for index in 0u64..33 {
+        let leaf = *blake3::hash(&index.to_le_bytes()).as_bytes();
+        leaves.push(leaf.to_vec());
+        let expected = Mmr::from_raw_leaves(&leaves);
+        let expected_root = hex::encode(expected.root());
+
+        let mut wrong_mmr = incremental.clone();
+        let mut wrong_root_bytes = expected.root();
+        wrong_root_bytes[0] ^= 0xff;
+        assert!(
+            advance_and_verify_mmr(&mut wrong_mmr, &leaf, &hex::encode(wrong_root_bytes)).is_err()
+        );
+
+        advance_and_verify_mmr(&mut incremental, &leaf, &expected_root).unwrap();
+        assert_eq!(incremental.leaf_count(), leaves.len() as u64);
+        assert_eq!(
+            incremental.generate_proof(leaves.len() - 1).unwrap(),
+            expected.generate_proof(leaves.len() - 1).unwrap()
+        );
+    }
 }

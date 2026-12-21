@@ -5,6 +5,14 @@ use ed25519_dalek::SigningKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
+/// Avança a MMR incrementalmente com `hash` e verifica se a raiz corresponde a `expected_root`.
+pub fn advance_and_verify_mmr(mmr: &mut Mmr, hash: &[u8; 32], expected_root: &str) -> Result<()> {
+    mmr.append(*hash);
+    let root = mmr.root();
+    ensure!(hex::encode(root) == expected_root, "journal root mismatch");
+    Ok(())
+}
+
 pub struct Store {
     connection: Connection,
 }
@@ -56,12 +64,34 @@ impl Store {
         } else {
             tx.execute("INSERT INTO bridge_meta VALUES (1, ?1)", [&policy_hash])?;
         }
-        let mut leaves = Vec::new();
+        if let Some((json, hash)) = tx
+            .query_row(
+                "SELECT bundle, event_hash FROM bridge_events WHERE event_id = ?1",
+                [&request.event.event_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            let saved: Bundle = serde_json::from_str(&json)?;
+            v2::verify(&saved, policy)?;
+            ensure!(
+                saved.request.event.event_id == request.event.event_id && saved.record_hash == hash,
+                "journal identity mismatch"
+            );
+            ensure!(
+                hash == event_hash && saved.request.signature == request.signature,
+                "replay conflict: event_id already used"
+            );
+            tx.commit()?;
+            return Ok(saved);
+        }
+        let mut mmr = Mmr::new();
         let mut previous = "00".repeat(32);
         let mut last_time = 0;
-        let mut retry = None;
         {
-            let mut statement = tx.prepare("SELECT sequence, event_id, event_hash, bundle FROM bridge_events ORDER BY sequence")?;
+            let mut statement = tx.prepare(
+                "SELECT sequence, event_id, event_hash, bundle FROM bridge_events ORDER BY sequence",
+            )?;
             let rows = statement.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -76,7 +106,7 @@ impl Store {
                 let saved: Bundle = serde_json::from_str(&json)?;
                 v2::verify(&saved, policy)?;
                 ensure!(
-                    sequence == leaves.len() as u64 + 1 && saved.checkpoint.leaf_count == sequence,
+                    sequence == mmr.leaf_count() + 1 && saved.checkpoint.leaf_count == sequence,
                     "journal sequence mismatch"
                 );
                 ensure!(
@@ -88,38 +118,21 @@ impl Store {
                         && saved.checkpoint.issued_at >= last_time,
                     "broken checkpoint chain"
                 );
-                leaves.push(v2::bytes32(&hash)?.to_vec());
-                let root = Mmr::from_raw_leaves(&leaves).root();
-                ensure!(
-                    hex::encode(root) == saved.checkpoint.root,
-                    "journal root mismatch"
-                );
+                advance_and_verify_mmr(&mut mmr, &v2::bytes32(&hash)?, &saved.checkpoint.root)?;
                 previous = saved.checkpoint.hash()?;
                 last_time = saved.checkpoint.issued_at;
-                if id == request.event.event_id {
-                    ensure!(
-                        hash == event_hash && saved.request.signature == request.signature,
-                        "replay conflict: event_id already used"
-                    );
-                    retry = Some(saved);
-                }
             }
-        }
-        if let Some(bundle) = retry {
-            tx.commit()?;
-            return Ok(bundle);
         }
         request.fresh_at(policy, now)?;
         ensure!(now >= last_time, "bridge clock moved backwards");
-        leaves.push(v2::bytes32(&event_hash)?.to_vec());
-        let mmr = Mmr::from_raw_leaves(&leaves);
+        mmr.append(v2::bytes32(&event_hash)?);
         let root = mmr.root();
-        let proof = mmr.generate_proof(leaves.len() - 1)?;
+        let proof = mmr.generate_proof(mmr.len() - 1)?;
         let checkpoint = Checkpoint {
             schema: 2,
             log_id: policy.log_id.clone(),
             root: hex::encode(root),
-            leaf_count: leaves.len() as u64,
+            leaf_count: mmr.leaf_count(),
             previous_checkpoint_hash: previous,
             issued_at: now,
             policy_hash,
