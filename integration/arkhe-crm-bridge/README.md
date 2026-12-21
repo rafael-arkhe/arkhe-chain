@@ -62,8 +62,11 @@ documenta aprovação prévia e a matriz de validação necessária em sandbox.
 
 As provas autenticam declarações de chaves autorizadas; não demonstram que o
 valor seja verdadeiro. Um bundle isolado não garante completude, ausência de
-fork ou checkpoint mais recente. Rollback completo do banco exige uma
-testemunha externa para detecção e recuperação seguras; ainda não implementada.
+fork ou checkpoint mais recente. A proteção contra rollback completo do banco
+SQLite utiliza o contrato `ExternalCheckpointWitness` (`src/witness.rs`), integrado
+a `Store::open_with_witness` para validar monotonicidade `(epoch, root_hash)` na
+inicialização e a cada ancoragem, falhando fechado com `ERR_ROLLBACK_DETECTED`
+em caso de regressão ou divergência.
 Rotação/revogação e migração de políticas também exigem trabalho adicional.
 
 Histórico é revalidado por reconstrução dos prefixos MMR a cada inserção, com
