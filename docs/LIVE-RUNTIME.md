@@ -167,8 +167,9 @@ Esta matriz resume onde cada componente executa localmente e em CI para manter p
 make doctor
 make bootstrap
 
-# 2. Portões estáticos, Rust e testes Python do workspace
+# 2. Portões estáticos, contratos, Rust e testes Python do workspace
 make verify-static
+make check-contracts
 make fmt
 make test
 python3 -m unittest discover -s scripts/tests -v
