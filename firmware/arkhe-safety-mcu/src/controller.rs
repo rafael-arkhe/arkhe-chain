@@ -218,10 +218,170 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// Estado HMAC-SHA256 pré-inicializado para uma sessão autenticada da MCU.
+///
+/// Elimina o custo repetitivo de derivação de `ipad`/`opad` e prefixos de domínio
+/// no caminho quente de 1 kHz mantendo saída bit-a-bit idêntica a
+/// [`compute_mcu_session_request_mac`] e [`compute_mcu_session_receipt_mac`].
+#[derive(Clone)]
+pub struct McuSessionMacState {
+    session_id: u64,
+    req_base: HmacSha256,
+    rcpt_base: HmacSha256,
+}
+
+impl core::fmt::Debug for McuSessionMacState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("McuSessionMacState")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McuSessionMacState {
+    /// Constrói os estados HMAC-SHA256 pré-chaveados a partir de `session_id` e [`McuSessionKeys`].
+    pub fn new(session_id: u64, keys: &McuSessionKeys) -> Self {
+        let mut req_base = <HmacSha256 as Mac>::new_from_slice(&keys.req_key)
+            .expect("HMAC-SHA256 aceita chave de 32 bytes");
+        req_base.update(MCU_SESSION_REQ_KEY_DOMAIN);
+        req_base.update(&session_id.to_le_bytes());
+
+        let mut rcpt_base = <HmacSha256 as Mac>::new_from_slice(&keys.rcpt_key)
+            .expect("HMAC-SHA256 aceita chave de 32 bytes");
+        rcpt_base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+
+        Self {
+            session_id,
+            req_base,
+            rcpt_base,
+        }
+    }
+
+    /// Calcula o MAC HMAC-SHA256 de requisição de 33 DOF reaproveitando o estado `req_base`.
+    #[inline]
+    pub fn compute_request_mac(
+        &self,
+        seq: u64,
+        intent_digest: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+    ) -> [u8; 32] {
+        let mut mac = self.req_base.clone();
+        let mut tail = [0u8; 8 + 32];
+        tail[0..8].copy_from_slice(&seq.to_le_bytes());
+        tail[8..40].copy_from_slice(intent_digest);
+        mac.update(&tail);
+
+        let mut joints_buf = [0u8; DOF_COUNT * 25];
+        for (idx, joint) in requested_joints.iter().enumerate() {
+            let base = idx * 25;
+            joints_buf[base] = joint.joint_index;
+            joints_buf[base + 1..base + 9]
+                .copy_from_slice(&joint.torque_nm.to_bits().to_le_bytes());
+            joints_buf[base + 9..base + 17]
+                .copy_from_slice(&joint.velocity_radps.to_bits().to_le_bytes());
+            joints_buf[base + 17..base + 25]
+                .copy_from_slice(&joint.position_rad.to_bits().to_le_bytes());
+        }
+        mac.update(&joints_buf);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt`
+    /// reaproveitando o estado `rcpt_base`.
+    #[inline]
+    pub fn compute_receipt_mac(&self, receipt: &EtherCatMailboxReceipt) -> [u8; 64] {
+        let msg = receipt.signing_message();
+        let session_bytes = self.session_id.to_le_bytes();
+
+        let mut h1 = self.rcpt_base.clone();
+        h1.update(&[0x01u8]);
+        h1.update(&session_bytes);
+        h1.update(&msg);
+        let tag1: [u8; 32] = h1.finalize().into_bytes().into();
+
+        let mut h2 = self.rcpt_base.clone();
+        h2.update(&[0x02u8]);
+        h2.update(&session_bytes);
+        h2.update(&tag1);
+        let tag2: [u8; 32] = h2.finalize().into_bytes().into();
+
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&tag1);
+        out[32..].copy_from_slice(&tag2);
+        out
+    }
+}
+
+/// Instantâneo imutável de sessão ativa para pré-validação criptográfica paralela (`ADR-001`)
+/// sem contenção de `RwLock` sobre o estado mutável da MCU.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct FastSessionSnapshot {
+    session_id: u64,
+    expires_at_ms: u64,
+    mac_state: McuSessionMacState,
+}
+
+impl FastSessionSnapshot {
+    /// Retorna o `session_id` capturado neste instantâneo.
+    #[inline]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// Retorna o instante de expiração (`uptime_ms`) da sessão capturada.
+    #[inline]
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    /// Executa pré-verificação criptográfica `ADR-001` (33 juntas + SHA-256) e validação do
+    /// MAC HMAC-SHA256 fora do lock exclusivo da MCU, emitindo [`PrecomputedFastCycle`]
+    /// para posterior confirmação atômica em [`SafetyMcuController::commit_precomputed_fast_cycle`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn precompute_fast_cycle(
+        &self,
+        safety_layer: &SafetyLayer,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+    ) -> Option<PrecomputedFastCycle> {
+        if self.session_id != session_id {
+            return None;
+        }
+        let admit_receipt = safety_layer
+            .verify_dual_channel(
+                brake_state,
+                HardwareEStopState::Released,
+                torque_samples,
+                sample_now_us,
+            )
+            .ok()?;
+        let expected_mac =
+            self.mac_state
+                .compute_request_mac(seq, &intent_digest, requested_joints);
+        if !ct_eq_32_bytes(&expected_mac, request_mac) {
+            return None;
+        }
+        Some(PrecomputedFastCycle {
+            session_id,
+            seq,
+            intent_digest,
+            admit_receipt,
+        })
+    }
+}
+
 /// Resultado opaco da pré-verificação somente-leitura (`&self`) de um ciclo rápido `ADR-001`.
 ///
-/// Somente pode ser construído por [`SafetyMcuController::precompute_fast_cycle_crypto`]
-/// após validação completa de `SafetyLayer::verify_dual_channel` e do MAC HMAC-SHA256 da requisição.
+/// Somente pode ser construído por [`SafetyMcuController::precompute_fast_cycle_crypto`] ou
+/// [`FastSessionSnapshot::precompute_fast_cycle`] após validação completa de
+/// `SafetyLayer::verify_dual_channel` e do MAC HMAC-SHA256 da requisição.
 #[doc(hidden)]
 pub struct PrecomputedFastCycle {
     session_id: u64,
@@ -234,23 +394,21 @@ pub struct PrecomputedFastCycle {
 /// para computar `mcu_signature` fora do lock exclusivo sem expor `rcpt_key`.
 #[doc(hidden)]
 pub struct FastCycleReceiptSigner {
-    rcpt_key: [u8; 32],
-    session_id: u64,
+    mac_state: McuSessionMacState,
 }
 
 impl FastCycleReceiptSigner {
-    /// Assina o `EtherCatMailboxReceipt` in-place com `compute_mcu_session_receipt_mac`.
+    /// Assina o `EtherCatMailboxReceipt` in-place usando o estado HMAC-SHA256 pré-chaveado.
     pub fn sign_in_place(self, receipt: &mut EtherCatMailboxReceipt) {
-        receipt.mcu_signature =
-            compute_mcu_session_receipt_mac(&self.rcpt_key, self.session_id, receipt);
+        receipt.mcu_signature = self.mac_state.compute_receipt_mac(receipt);
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct McuAuthSession {
     session_id: u64,
-    keys: McuSessionKeys,
     expires_at_ms: u64,
+    mac_state: McuSessionMacState,
 }
 
 /// Default fixed capacity of the MCU RAM audit ring buffer (zero heap allocation).
@@ -730,7 +888,7 @@ impl<
         {
             return None;
         }
-        let session = self.active_session?;
+        let session = self.active_session.as_ref()?;
         if session.session_id != session_id || self.timer.uptime_ms() >= session.expires_at_ms {
             return None;
         }
@@ -738,13 +896,10 @@ impl<
             .safety_layer
             .verify_dual_channel(brake_state, estop_state, torque_samples, sample_now_us)
             .ok()?;
-        let expected_mac = compute_mcu_session_request_mac(
-            &session.keys.req_key,
-            session_id,
-            seq,
-            &intent_digest,
-            requested_joints,
-        );
+        let expected_mac =
+            session
+                .mac_state
+                .compute_request_mac(seq, &intent_digest, requested_joints);
         if !ct_eq_32_bytes(&expected_mac, request_mac) {
             return None;
         }
@@ -753,6 +908,17 @@ impl<
             seq,
             intent_digest,
             admit_receipt,
+        })
+    }
+
+    /// Captura um instantâneo imutável [`FastSessionSnapshot`] da sessão autenticada ativa.
+    #[doc(hidden)]
+    pub fn fast_session_snapshot(&self) -> Option<FastSessionSnapshot> {
+        let session = self.active_session.as_ref()?;
+        Some(FastSessionSnapshot {
+            session_id: session.session_id,
+            expires_at_ms: session.expires_at_ms,
+            mac_state: session.mac_state.clone(),
         })
     }
 
@@ -795,7 +961,7 @@ impl<
             ));
         }
 
-        let Some(session) = self.active_session else {
+        let Some(session) = self.active_session.as_ref() else {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         };
@@ -804,6 +970,7 @@ impl<
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         }
+        let session_mac_state = session.mac_state.clone();
         if session.session_id != precomputed.session_id
             || !self.nonce_guard.check_and_record(precomputed.seq)
         {
@@ -867,8 +1034,7 @@ impl<
             receipt,
         };
         let signer = FastCycleReceiptSigner {
-            rcpt_key: session.keys.rcpt_key,
-            session_id: precomputed.session_id,
+            mac_state: session_mac_state,
         };
         Ok((outcome, precomputed.admit_receipt, signer))
     }
@@ -1093,10 +1259,11 @@ impl<
             return Err(McuCommandError::InvalidProceedToken);
         };
 
+        let mac_state = McuSessionMacState::new(session_id, &keys);
         self.active_session = Some(McuAuthSession {
             session_id,
-            keys,
             expires_at_ms,
+            mac_state,
         });
 
         let receipt_digest = compute_mcu_session_receipt_digest(
@@ -1161,7 +1328,7 @@ impl<
             ));
         }
 
-        let Some(session) = self.active_session else {
+        let Some(session) = self.active_session.as_ref() else {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         };
@@ -1175,13 +1342,11 @@ impl<
             return Err(McuCommandError::InvalidProceedToken);
         }
 
-        let expected_mac = compute_mcu_session_request_mac(
-            &session.keys.req_key,
-            session_id,
-            seq,
-            &intent_digest,
-            requested_joints,
-        );
+        let expected_mac =
+            session
+                .mac_state
+                .compute_request_mac(seq, &intent_digest, requested_joints);
+        let session_mac_state = session.mac_state.clone();
         if !ct_eq_32_bytes(&expected_mac, request_mac) || !self.nonce_guard.check_and_record(seq) {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
@@ -1232,8 +1397,7 @@ impl<
             actuation_permitted,
             mcu_signature: [0u8; 64],
         };
-        receipt.mcu_signature =
-            compute_mcu_session_receipt_mac(&session.keys.rcpt_key, session_id, &receipt);
+        receipt.mcu_signature = session_mac_state.compute_receipt_mac(&receipt);
 
         Ok(CycleOutcome {
             cycle_seq: self.cycle_seq,
