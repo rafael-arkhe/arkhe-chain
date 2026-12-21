@@ -1517,3 +1517,154 @@ def test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback(mon
     assert report_t1["plan"]["selected_action"] != vetoed_action_t
     assert sum(cycle.meta.gate_rejection_penalties.values()) >= 2.0
     assert len(memory.recall_for_planning()) == 2
+
+
+def test_social_act_alters_planner_action_and_peer_topology_under_gate():
+    """Guardrail 1: social_act altera decide()/HierarchicalPlanner e valida topologia sob ActionGate."""
+    from arkhe_runtime.social import TopologySelectionDecision, verify_topology_receipt
+
+    idle = {
+        "cpu_usage": 5.0,
+        "network_latency": 10.0,
+        "active_connections": 2,
+        "memory_usage": 10.0,
+    }
+
+    # 1. Baseline sem pares: NOMINAL escolhe OPTIMIZE_CONGESTION; NOMINAL_IDLE escolhe MAINTAIN_STEADY_STATE.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    baseline_nominal = cycle.decide(NOMINAL, mutate=False)
+    assert baseline_nominal["action"] == "OPTIMIZE_CONGESTION"
+    baseline_idle = cycle.decide(idle, mutate=False)
+    assert baseline_idle["action"] == "MAINTAIN_STEADY_STATE"
+
+    # 2. Contenção/falha (ISOLATE_PEER) altera a ação em decide()/HierarchicalPlanner e o par de delegação
+    #    sem mutar estado quando mutate=False.
+    contending_peers = [
+        {"id": "peer-good", "load": 0.25, "action": "COOPERATE", "outcome": "SUCCESS"},
+        {"id": "peer-bad", "load": 0.95, "action": "CONSUME", "outcome": "FAILURE"},
+    ]
+    dec_isolate = cycle.decide(NOMINAL, peers=contending_peers, mutate=False)
+    assert dec_isolate["social_act"] == "ISOLATE_PEER"
+    assert dec_isolate["action"] == "MAINTAIN_STEADY_STATE"
+    assert dec_isolate["action"] != baseline_nominal["action"]
+    assert dec_isolate["plan"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.beliefs == {}
+    assert cycle.social.topology_edges == {}
+
+    # 3. Par em sobrecarga (OFFER_CAPACITY) em NOMINAL_IDLE altera a ação para OPTIMIZE_CONGESTION.
+    distressed_peers = [
+        {"id": "peer-distress", "load": 0.92, "action": "DISTRESS_SIGNAL"},
+    ]
+    dec_offer = cycle.decide(idle, peers=distressed_peers, mutate=False)
+    assert dec_offer["social_act"] == "OFFER_CAPACITY"
+    assert dec_offer["action"] == "OPTIMIZE_CONGESTION"
+    assert dec_offer["action"] != baseline_idle["action"]
+
+    # 4. Em step() sob ActionGate aprovado, ISOLATE_PEER e OFFER_CAPACITY geram recibos verificáveis
+    #    e atualizam cycle.social.topology_edges.
+    isolate_report = cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert isolate_report["halted"] is False
+    assert isolate_report["actuation_allowed"] is True
+    assert isolate_report["plan"]["selected_action"] == "MAINTAIN_STEADY_STATE"
+    assert isolate_report["social"]["act"] == "ISOLATE_PEER"
+    assert isolate_report["social"]["topology_applied"] is True
+    assert isolate_report["social"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.topology_edges["peer-bad"].isolated is True
+    assert cycle.social.topology_edges["peer-bad"].cooperation_weight == 0.0
+    assert cycle.social.topology_edges["peer-good"].isolated is False
+    iso_dec_dict = isolate_report["social"]["topology_decision"]
+    assert iso_dec_dict["terminal_state"] == "E_EXEC"
+    assert iso_dec_dict["gate_approved"] is True
+    assert iso_dec_dict["receipt_hash"] is not None
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=iso_dec_dict["action"],
+            target_peers=tuple(iso_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=iso_dec_dict["proposal_digest"],
+            receipt_hash=iso_dec_dict["receipt_hash"],
+        ),
+        isolate_report["social"]["topology_action_gate"],
+    )
+
+    offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    offer_report = offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert offer_report["actuation_allowed"] is True
+    assert offer_report["plan"]["selected_action"] == "OPTIMIZE_CONGESTION"
+    assert offer_report["social"]["act"] == "OFFER_CAPACITY"
+    assert offer_report["social"]["topology_applied"] is True
+    assert offer_cycle.social.topology_edges["peer-distress"].offering_capacity is True
+    offer_dec_dict = offer_report["social"]["topology_decision"]
+    assert offer_dec_dict["terminal_state"] == "E_EXEC"
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=offer_dec_dict["action"],
+            target_peers=tuple(offer_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=offer_dec_dict["proposal_digest"],
+            receipt_hash=offer_dec_dict["receipt_hash"],
+        ),
+        offer_report["social"]["topology_action_gate"],
+    )
+
+    # 5. Fail-closed: quando o ActionGate rejeita ISOLATE_PEER ou OFFER_CAPACITY, a topologia é bloqueada
+    #    e cycle.social.topology_edges permanece inalterado.
+    blocked_iso_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"ISOLATE_PEER"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_iso = blocked_iso_cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_iso["social"]["topology_applied"] is False
+    assert blocked_iso["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_iso["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_iso["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_iso_cycle.social.topology_edges == {}
+
+    blocked_offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"OFFER_CAPACITY"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_offer = blocked_offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_offer["social"]["topology_applied"] is False
+    assert blocked_offer["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_offer["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_offer["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_offer_cycle.social.topology_edges == {}

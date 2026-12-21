@@ -34,6 +34,9 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     PipelineActor,
     PipelineRole,
     RoleSeparationRoster,
+    ThirdPartyReplicationEvidence,
+    compute_replication_cost_hash,
+    compute_replication_seeds_hash,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -52,6 +55,13 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     sign_cognitive_prereg_contract,
     verify_cognitive_prereg_contract,
+)
+from arkhe_runtime.independent_assurance import (
+    AssuranceGateStatus,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ReplicationMode,
+    sign_blind_replication_attestation,
 )
 
 
@@ -504,12 +514,49 @@ def test_candidate_pipeline_rejects_posthoc_metric_redefinition() -> None:
         )
     assert exc_dec_manifest.value.reason == "posthoc_metric_redefinition_rejected"
 
-    # 10. Promoção técnica válida quando o pré-registro congelado permanece íntegro
+    # 10. Promoção técnica válida quando o pré-registro congelado permanece íntegro e há replicação externa limpa
+    rep_priv, rep_pub = generate_evaluator_keypair()
+    ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    ext_eval = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-replicator-prereg",
+        organization="Independent Verification Lab",
+        credential_id="ext-cred-rep-prereg",
+        process_id="ext-proc-rep-prereg",
+        pubkey_hex=rep_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    attestation = sign_blind_replication_attestation(
+        replication_id="rep-prereg-clean-001",
+        evaluator=ext_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=_hex64("8"),
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.78, "retention_score": 0.98, "ece": 0.04},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=1_700_000_090,
+        expires_at=1_700_003_600,
+        evaluator_private_key_hex=rep_priv,
+    )
+    replication_evidence = ThirdPartyReplicationEvidence(
+        attestation=attestation,
+        external_key_registry=ext_registry,
+        coi_zero_certified=True,
+        coi_disclosures=(),
+        isolated_environment=True,
+        model_hash=manifest.model.model_digest,
+        harness_hash=manifest.code.code_digest,
+        seeds_hash=compute_replication_seeds_hash(manifest),
+        cost_hash=compute_replication_cost_hash(valid_verdict.budget_result.usage),
+    )
     decision = pipeline.decide_promotion(
         intake,
         valid_verdict,
         checkpoint=ckpt,
         decided_at=1_700_000_200,
+        replication_evidence=replication_evidence,
     )
     assert decision.promoted is True
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE

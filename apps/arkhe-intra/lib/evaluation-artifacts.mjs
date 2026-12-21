@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { local } from './paths.mjs';
 import { db } from './store.mjs';
 import { demand } from './documents.mjs';
-import { hash, canonical, ComputeCostSummary, COMPUTE_COST_NOT_INFORMED, f3CycleBudgetPolicy } from './evaluation-core.mjs';
+import { hash, canonical, preregisteredManifestVersion, validatePreregisteredManifest, ComputeCostSummary, COMPUTE_COST_NOT_INFORMED, f3CycleBudgetPolicy } from './evaluation-core.mjs';
 const directory=join(local,'evaluation-artifacts');
 export function evaluationTables() {
   db().exec(`CREATE TABLE IF NOT EXISTS evaluation_artifacts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -35,8 +35,11 @@ export function evaluationTables() {
     CREATE TRIGGER IF NOT EXISTS no_evaluation_history_delete BEFORE DELETE ON evaluation_history BEGIN SELECT RAISE(ABORT,'append only'); END;`);
 }
 function safePath(path) {return typeof path==='string' && /^(Cargo\.(toml|lock)|(kernel|cognition|governance|work|evidence|orchestration|storage\/sql|verification\/crates|integration)\/[A-Za-z0-9_./-]+)$/.test(path) && !path.split('/').some(part=>part==='..'||part==='.'||part==='');}
-export function freezeArtifact(snapshot,manifest) {
+export function freezeArtifact(snapshot,manifest,preregisteredManifest) {
   evaluationTables(); mkdirSync(directory,{recursive:true});
+  const verifiedPrereg=validatePreregisteredManifest(preregisteredManifest);
+  demand(verifiedPrereg.valid,verifiedPrereg.status,verifiedPrereg.reason);
+  demand(manifest&&typeof manifest==='object'&&!Array.isArray(manifest),422,'Manifesto inválido.');
   const normalized=Object.fromEntries(Object.entries(manifest).sort(([a],[b])=>a.localeCompare(b,'en')));
   demand(Object.keys(normalized).length>0&&Object.keys(normalized).length<=5000,422,'Manifesto inválido.');
   let total=0;
@@ -47,14 +50,48 @@ export function freezeArtifact(snapshot,manifest) {
     const blob=join(directory,digest);
     try{writeFileSync(blob,bytes,{flag:'wx',mode:0o400});}catch(error){if(error.code!=='EEXIST')throw error;demand(hash(readFileSync(blob))===digest,409,'Artefato congelado corrompido.');}
   }
-  const id=hash(normalized);
-  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(id,canonical(normalized));
+  const filesDigest=hash(normalized);
+  const sealed={
+    schemaVersion:preregisteredManifestVersion,
+    files:normalized,
+    filesDigest,
+    preregisteredManifest:verifiedPrereg.manifest,
+    preregDigest:verifiedPrereg.preregDigest,
+    cryptographicSeal:{
+      algorithm:'ed25519',
+      preregDigest:verifiedPrereg.preregDigest,
+      filesDigest,
+      signerPublicKey:verifiedPrereg.manifest.signerPublicKey,
+      signedAt:verifiedPrereg.manifest.signedAt,
+      signature:verifiedPrereg.manifest.signature,
+    },
+  };
+  const id=hash(sealed);
+  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(id,canonical(sealed));
   return id;
 }
-export function artifactManifest(id) {
+export function exportArtifact(id) {
   evaluationTables();demand(/^[a-f0-9]{64}$/.test(id||''),400,'Artefato inválido.');
   const row=db().prepare('SELECT value FROM evaluation_artifacts WHERE id=?').get(id);demand(row,404,'Artefato não encontrado.');
-  const manifest=JSON.parse(row.value);demand(hash(manifest)===id,409,'Manifesto congelado alterado.');return manifest;
+  const record=JSON.parse(row.value);
+  demand(record&&typeof record==='object'&&!Array.isArray(record),409,'Manifesto congelado inválido.');
+  demand(hash(record)===id,409,'Manifesto congelado alterado.');
+  const verifiedPrereg=validatePreregisteredManifest(record.preregisteredManifest);
+  demand(verifiedPrereg.valid,verifiedPrereg.status,verifiedPrereg.reason);
+  demand(record.preregDigest===verifiedPrereg.preregDigest,409,'preregDigest diverge do manifesto pré-registrado.');
+  demand(record.files&&typeof record.files==='object'&&!Array.isArray(record.files)&&Object.keys(record.files).length>0,409,'Manifesto de arquivos inválido.');
+  const filesDigest=hash(record.files);
+  demand(record.filesDigest===filesDigest,409,'Digest dos arquivos diverge do selo congelado.');
+  const seal=record.cryptographicSeal;
+  demand(
+    seal&&typeof seal==='object'&&seal.algorithm==='ed25519'&&seal.preregDigest===verifiedPrereg.preregDigest&&seal.filesDigest===filesDigest&&seal.signerPublicKey===verifiedPrereg.manifest.signerPublicKey&&seal.signedAt===verifiedPrereg.manifest.signedAt&&seal.signature===verifiedPrereg.manifest.signature,
+    409,
+    'Selo criptográfico do artefato inválido ou divergente.',
+  );
+  return {artifactId:id,...record};
+}
+export function artifactManifest(id) {
+  return exportArtifact(id).files;
 }
 export function checkoutArtifact(id,destination) {
   const manifest=artifactManifest(id);

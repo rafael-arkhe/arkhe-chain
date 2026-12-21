@@ -269,12 +269,51 @@
         },
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "modelId",
           "type": "bytes32"
         },
         {
           "internalType": "bytes32",
           "name": "workloadId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeExpectedProofPublicInputs",
+      "outputs": [
+        {
+          "internalType": "bytes32[]",
+          "name": "expectedInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "workloadId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregManifestDigest",
           "type": "bytes32"
         }
       ],
@@ -478,6 +517,11 @@
               "internalType": "uint64",
               "name": "policyEpoch",
               "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1093,6 +1137,11 @@
               "internalType": "uint64",
               "name": "policyEpoch",
               "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1293,6 +1342,11 @@
               "internalType": "uint64",
               "name": "policyEpoch",
               "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "preregManifestDigest",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -1427,6 +1481,19 @@
     {
       "inputs": [],
       "name": "expectedConstitutionalRoot",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "expectedPreregManifestDigest",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -1935,6 +2002,19 @@
         }
       ],
       "name": "setExpectedConstitutionalRoot",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "digest_",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setExpectedPreregManifestDigest",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -2567,6 +2647,25 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "previousDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ExpectedPreregManifestDigestUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "terminalState",
           "type": "bytes32"
         },
@@ -2636,6 +2735,12 @@
           "indexed": false,
           "internalType": "bytes32",
           "name": "proofDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "preregManifestDigest",
           "type": "bytes32"
         }
       ],
@@ -3085,6 +3190,22 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "expected",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actual",
+          "type": "bytes32"
+        }
+      ],
+      "name": "InvalidPreregManifestDigest",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidScheme",
       "type": "error"
@@ -3120,7 +3241,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "2146aa33fe56fbe1f83e8816c06e507bbf729e9e4dba78f59baa205d6c8b6f0d",
+  "abi_sha256": "30dcf9882c39e10821da0f7c721e03aedf89e41c0f7c377da25fecff2d39f2e0",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

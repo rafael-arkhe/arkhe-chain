@@ -52,6 +52,7 @@ contract ProofSchemeMigrationTest is Test {
 
     bytes32 private constant BLS_IMAGE_ID = 0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
+    bytes32 private constant PQ_PREREG_MANIFEST_DIGEST = keccak256("arkhe-pq-stark-prereg-manifest-v1");
 
     uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
     uint256 private constant INV_17_BN = 0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
@@ -503,7 +504,7 @@ contract ProofSchemeMigrationTest is Test {
         bytes32 workloadId = keccak256("agievm-migration-workload-v1");
         (proofEnvelope,) = _loadRealPqStarkProof();
         publicInputs = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId, workloadId
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId, workloadId, PQ_PREREG_MANIFEST_DIGEST
         );
         winterfellExternalVerifier.registerCanonicalProof(proofEnvelope, publicInputs);
     }
@@ -528,6 +529,9 @@ contract ProofSchemeMigrationTest is Test {
         req.skillHash = skillHash;
         req.proofSchemeId = proofSchemeId;
         req.workloadId = keccak256("agievm-migration-workload-v1");
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            req.preregManifestDigest = PQ_PREREG_MANIFEST_DIGEST;
+        }
 
         messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
@@ -1216,7 +1220,11 @@ contract ProofSchemeMigrationTest is Test {
             MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
         bytes32[] memory expectedPqUnroutedInputs = gate.computeExpectedProofPublicInputs(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, MODEL_PQ, keccak256("agievm-migration-workload-v1")
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgPqUnrouted,
+            MODEL_PQ,
+            keccak256("agievm-migration-workload-v1"),
+            PQ_PREREG_MANIFEST_DIGEST
         );
         pqReqUnrouted.proofEnvelope = pqEnvelope;
         pqReqUnrouted.proofPublicInputs = expectedPqUnroutedInputs;
@@ -1318,12 +1326,20 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(expBls[0], bytes32(uint256(sampleMsg) % BLS12_381_R));
         assertEq(expBls[1], bytes32(uint256(sampleWorkload) % BLS12_381_R));
 
-        bytes32[] memory expPq = gate.computeExpectedProofPublicInputs(
+        vm.expectRevert(abi.encodeWithSelector(ActionGate.InvalidPreregManifestDigest.selector, bytes32(0), bytes32(0)));
+        gate.computeExpectedProofPublicInputs(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, sampleWorkload
         );
+
+        bytes32[] memory expPq = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, sampleWorkload, PQ_PREREG_MANIFEST_DIGEST
+        );
         assertEq(expPq.length, 2);
-        assertEq(expPq[0], bytes32(uint256(sampleMsg) % STARK_P));
-        assertEq(expPq[1], bytes32(uint256(sampleWorkload) % STARK_P));
+        assertLt(uint256(expPq[0]), STARK_P);
+        assertLt(uint256(expPq[1]), STARK_P);
+        assertTrue(
+            expPq[0] != bytes32(uint256(sampleMsg) % STARK_P), "PQ-STARK nao pode usar caminho legado sem prereg"
+        );
 
         vm.expectRevert(ActionGate.InvalidScheme.selector);
         gate.computeExpectedProofPublicInputs(keccak256("UNSUPPORTED_SCHEME"), sampleMsg, MODEL_PQ, sampleWorkload);

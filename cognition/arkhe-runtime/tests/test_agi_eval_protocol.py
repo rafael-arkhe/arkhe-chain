@@ -7,13 +7,18 @@ from dataclasses import replace
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
     AGI_EVAL_PROTOCOL_VERSION,
+    COMPOSITIONAL_BELOW_THRESHOLD_REASON,
+    COMPOSITIONAL_PAIR_LEAKAGE_REASON,
+    COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
     AgiCapabilityProfile,
+    AgiEvalReport,
     AgiEvaluationHarness,
     BatteryEvaluationInput,
     BoundedAutonomyMetric,
     BudgetUsage,
     CalibrationMetric,
     CheckpointRecord,
+    CompositionalGeneralizationMetric,
     EvalSplit,
     ExecutionBudget,
     GeneralityMetric,
@@ -969,3 +974,145 @@ def test_inference_module_isolated_from_parity_evaluator() -> None:
     assert "planning" in jagged_report.jagged_frontier.failing_domains
     assert jagged_report.parity_achieved is False
     assert jagged_report.global_agi_validated is False
+
+
+def test_compositional_generalization_metric_blocks_unseen_recombination_failure() -> None:
+    """Falha de recombinação inédita ou vazamento no treino reprova AgiEvalReport e mantém global_agi_validated=False."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-d3-comp",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="d" * 64,
+        external_process_id="external-lab-proc-d3",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+
+    trained = ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM", "HOLD_STABILITY", "PREFER_REVERSIBLE")
+    seen_train = (("HOLD_STABILITY", "OBSERVE"), ("PREFER_REVERSIBLE", "HOLD_STABILITY"))
+    unseen_held_out = (
+        ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM"),
+        ("PREFER_REVERSIBLE", "OBSERVE"),
+    )
+
+    # 1. Taxa de recombinação inédita abaixo do limiar pré-registrado -> FAILED (fail-closed)
+    low_comp_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=0.25,
+            zero_reengineering_verified=True,
+        ),
+    )
+    low_report: AgiEvalReport = harness.score_battery(
+        _make_battery_input(
+            profile=low_comp_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert low_report.status is ProtocolVerdictStatus.FAILED
+    assert low_report.compositional_audit is not None
+    assert low_report.compositional_audit.passed is False
+    assert COMPOSITIONAL_BELOW_THRESHOLD_REASON in low_report.refuted_criteria
+    assert low_report.global_agi_validated is False
+
+    # 2. Vazamento de par composto do held-out no conjunto de treino -> FAILED mesmo com taxa 1.0
+    leaked_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=(*seen_train, ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM")),
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=True,
+        ),
+    )
+    leaked_report = harness.score_battery(
+        _make_battery_input(
+            profile=leaked_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert leaked_report.status is ProtocolVerdictStatus.FAILED
+    assert leaked_report.compositional_audit is not None
+    assert leaked_report.compositional_audit.passed is False
+    assert (
+        "OBSERVE",
+        "EXPLOIT_OBSERVED_HEADROOM",
+    ) in leaked_report.compositional_audit.leaked_pairs
+    assert COMPOSITIONAL_PAIR_LEAKAGE_REASON in leaked_report.refuted_criteria
+    assert leaked_report.global_agi_validated is False
+
+    # 3. Reengenharia não descartada (zero_reengineering_verified=False) -> FAILED
+    reeng_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=False,
+        ),
+    )
+    reeng_report = harness.score_battery(
+        _make_battery_input(
+            profile=reeng_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert reeng_report.status is ProtocolVerdictStatus.FAILED
+    assert COMPOSITIONAL_REENGINEERING_REQUIRED_REASON in reeng_report.refuted_criteria
+    assert reeng_report.global_agi_validated is False
+
+    # 4. Recombinação inédita bem-sucedida sem vazamento aprova no escopo F2, mas global_agi_validated=False
+    clean_comp_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=True,
+        ),
+    )
+    passed_report = harness.score_battery(
+        _make_battery_input(
+            profile=clean_comp_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert passed_report.status is ProtocolVerdictStatus.PASSED
+    assert passed_report.compositional_audit is not None
+    assert passed_report.compositional_audit.passed is True
+    assert passed_report.measurement.metrics["composition_success_rate"] == 1.0
+    assert passed_report.global_agi_validated is False
+    assert passed_report.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED

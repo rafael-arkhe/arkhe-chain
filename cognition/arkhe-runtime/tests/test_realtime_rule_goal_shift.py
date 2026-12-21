@@ -39,6 +39,9 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     PipelineActor,
     PipelineRole,
     RoleSeparationRoster,
+    ThirdPartyReplicationEvidence,
+    compute_replication_cost_hash,
+    compute_replication_seeds_hash,
     evaluate_live_context_shift_parity,
     verify_atomic_rollback_receipt,
 )
@@ -58,6 +61,13 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
     sign_cognitive_prereg_contract,
+)
+from arkhe_runtime.independent_assurance import (
+    AssuranceGateStatus,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ReplicationMode,
+    sign_blind_replication_attestation,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -81,6 +91,51 @@ def _make_keypair() -> tuple[str, str]:
     ).hex()
     pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
     return priv_hex, pub_hex
+
+
+def _make_clean_third_party_replication(
+    manifest: ExperimentManifest,
+    usage: BudgetUsage,
+    *,
+    replicated_at: int = 1_700_000_090,
+    expires_at: int = 1_700_003_600,
+) -> ThirdPartyReplicationEvidence:
+    rep_priv, rep_pub = _make_keypair()
+    ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    ext_eval = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-replicator-live-shift",
+        organization="Independent Verification Lab",
+        credential_id="ext-cred-live-shift",
+        process_id="ext-proc-live-shift",
+        pubkey_hex=rep_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    attestation = sign_blind_replication_attestation(
+        replication_id="rep-f3-live-shift-clean-001",
+        evaluator=ext_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=_hex64("8"),
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.78, "retention_score": 0.98, "ece": 0.04},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=replicated_at,
+        expires_at=expires_at,
+        evaluator_private_key_hex=rep_priv,
+    )
+    return ThirdPartyReplicationEvidence(
+        attestation=attestation,
+        external_key_registry=ext_registry,
+        coi_zero_certified=True,
+        coi_disclosures=(),
+        isolated_environment=True,
+        model_hash=manifest.model.model_digest,
+        harness_hash=manifest.code.code_digest,
+        seeds_hash=compute_replication_seeds_hash(manifest),
+        cost_hash=compute_replication_cost_hash(usage),
+    )
 
 
 def _make_manifest() -> ExperimentManifest:
@@ -493,11 +548,16 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
     assert adaptive_result.failure_reasons == ()
     assert adaptive_result.parity_ratio == round(0.87 / 0.90, 6)
 
+    clean_replication = _make_clean_third_party_replication(
+        manifest,
+        valid_verdict.budget_result.usage,
+    )
     promoted_decision = pipeline.decide_promotion(
         intake,
         valid_verdict,
         checkpoint=ckpt,
         decided_at=1_700_000_200,
+        replication_evidence=clean_replication,
         live_shift_results=(adaptive_result,),
     )
     assert promoted_decision.promoted is True
@@ -546,6 +606,7 @@ def test_candidate_maintains_parity_when_rules_and_goals_shift_live() -> None:
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        replication_evidence=clean_replication,
         live_shift_scenarios=(scenario,),
         require_live_context_shift=True,
         live_shift_evaluator=_live_shift_runner,
