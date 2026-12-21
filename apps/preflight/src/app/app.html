@@ -52,7 +52,7 @@
   </header>
 
   <!-- Main Content Area -->
-  <main id="preflight-main" class="flex-1 min-h-0 overflow-y-auto w-full">
+  <main id="preflight-main" tabindex="-1" class="flex-1 min-h-0 overflow-y-auto w-full">
     <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
       <!-- Dismissible Verification Error Alert Banner -->
       @if (verificationError(); as err) {
@@ -97,14 +97,14 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Verificação" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" [arkheCurrentPage]="activeTab() === 'cockpit'" (click)="setTab('cockpit')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'cockpit' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'cockpit'" (click)="setTab('cockpit')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'cockpit' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="dashboard"></mat-icon><span>Cockpit Geral</span>
                 </button>
-                <button type="button" data-testid="subtab-matrix" [arkheCurrentPage]="activeTab() === 'matrix'" (click)="setTab('matrix')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" data-testid="subtab-matrix" [arkheCurrentPage]="activeTab() === 'matrix'" (click)="setTab('matrix')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="checklist"></mat-icon><span>Matriz I1–I15b</span>
                   <span class="craft-tabular text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-200" data-testid="matrix-subtab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
                 </button>
-                <button type="button" [arkheCurrentPage]="activeTab() === 'audio'" (click)="setTab('audio')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'audio'" (click)="setTab('audio')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="graphic_eq"></mat-icon><span>Laboratório de Áudio</span>
                 </button>
               </nav>
@@ -174,10 +174,10 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Provas e MMR" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" [arkheCurrentPage]="activeTab() === 'mmr'" (click)="setTab('mmr')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'mmr' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'mmr'" (click)="setTab('mmr')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'mmr' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="terrain"></mat-icon><span>Árvore &amp; MMR</span>
                 </button>
-                <button type="button" [arkheCurrentPage]="activeTab() === 'c2pa'" (click)="setTab('c2pa')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'c2pa' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'c2pa'" (click)="setTab('c2pa')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'c2pa' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="fingerprint"></mat-icon><span>Manifesto C2PA (P0-1)</span>
                 </button>
               </nav>
@@ -233,13 +233,13 @@
           <ng-template matTabContent>
             <div class="pt-5">
               <nav aria-label="Subseções de Ferramentas" class="mb-5 flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" [arkheCurrentPage]="activeTab() === 'editor'" (click)="setTab('editor')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'editor' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'editor'" (click)="setTab('editor')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'editor' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="terminal"></mat-icon><span>Estúdio JSON &amp; CLI</span>
                 </button>
-                <button type="button" [arkheCurrentPage]="activeTab() === 'calibration'" (click)="setTab('calibration')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'calibration' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'calibration'" (click)="setTab('calibration')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'calibration' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="query_stats"></mat-icon><span>Calibração &amp; Clopper-Pearson</span>
                 </button>
-                <button type="button" [arkheCurrentPage]="activeTab() === 'selftest'" (click)="setTab('selftest')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'selftest' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
+                <button type="button" [arkheCurrentPage]="activeTab() === 'selftest'" (click)="setTab('selftest')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'selftest' ? 'bg-cyan-500/15 border-cyan-400 text-cyan-300' : 'bg-slate-900/60 preflight-control-border text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="science"></mat-icon><span>Vetores Dourados</span>
                 </button>
               </nav>
