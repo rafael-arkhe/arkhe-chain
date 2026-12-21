@@ -140,6 +140,295 @@ pub enum AskError {
     UnsupportedClaim(CitationError),
 }
 
+/// Evento emitido pelo endpoint SSE `POST /v1/ask/stream`.
+///
+/// O evento [`AskStreamEvent::Verified`] só é liberado após aprovação integral
+/// no `CitationVerifier`; qualquer alegação não suportada emite
+/// [`AskStreamEvent::Refused`] e encerra o fluxo sem jamais emitir `verified`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum AskStreamEvent {
+    Delta(String),
+    Verified(AskResponse),
+    Refused(CitationError),
+}
+
+impl AskStreamEvent {
+    /// Nome canônico do evento SSE (`delta`, `verified` ou `refused`).
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::Delta(_) => "delta",
+            Self::Verified(_) => "verified",
+            Self::Refused(_) => "refused",
+        }
+    }
+
+    /// Serializa o payload JSON enviado no campo `data:` do frame SSE.
+    pub fn to_sse_json(&self) -> serde_json::Value {
+        match self {
+            Self::Delta(text) => serde_json::json!({ "text": text }),
+            Self::Verified(response) => {
+                serde_json::to_value(response).unwrap_or_else(|_| serde_json::json!({}))
+            }
+            Self::Refused(err) => citation_error_json(err),
+        }
+    }
+}
+
+/// Serialização JSON canônica e *fail-closed* de [`CitationError`], compartilhada
+/// entre `POST /v1/ask` (HTTP 422) e `POST /v1/ask/stream` (evento SSE `refused`).
+pub fn citation_error_json(err: &CitationError) -> serde_json::Value {
+    match err {
+        CitationError::EntityNotInEvidence { entity, chunk } => serde_json::json!({
+            "error": "unsupported_claim",
+            "entity": entity,
+            "chunk": chunk,
+        }),
+        CitationError::InsufficientSupport { claim, score } => serde_json::json!({
+            "error": "insufficient_support",
+            "claim": claim,
+            "score": score,
+        }),
+        CitationError::UnknownEvidence(id) => serde_json::json!({
+            "error": "unknown_evidence",
+            "evidence_id": id,
+        }),
+        CitationError::SemanticContradiction {
+            claim,
+            chunk,
+            verdict,
+            entailment_score,
+            contradiction_score,
+        } => serde_json::json!({
+            "error": "semantic_contradiction",
+            "claim": claim,
+            "chunk": chunk,
+            "verdict": verdict.as_str(),
+            "entailment_score": entailment_score,
+            "contradiction_score": contradiction_score,
+        }),
+    }
+}
+
+/// Configuração canônica do backend de inferência LLM do `arkhe-ask`.
+///
+/// Unifica Azure OpenAI, Ollama local com pin de `model_digest` e servidores
+/// compatíveis com a API OpenAI (como vLLM) sob o mesmo contrato `LlmProvider`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServingBackendConfig {
+    Azure {
+        endpoint: String,
+        deployment: String,
+        embedding_deployment: String,
+        api_version: String,
+        api_key: String,
+    },
+    Ollama {
+        base_url: String,
+        model: String,
+        model_digest: String,
+        timeout_seconds: u64,
+        context_tokens: u32,
+        max_output_tokens: u32,
+    },
+    VllmOpenAiCompatible {
+        base_url: String,
+        api_key: String,
+        model_id: String,
+        model_family: String,
+        snapshot_id: String,
+        timeout_seconds: u64,
+        max_output_tokens: u32,
+    },
+}
+
+impl ServingBackendConfig {
+    /// Carrega a configuração do backend LLM a partir das variáveis de ambiente do processo.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Carrega a configuração do backend LLM usando uma função de leitura de ambiente
+    /// injetável (determinística para testes sem mutação global de ambiente).
+    pub fn from_env_with<F>(get_var: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| {
+            get_var(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let required = |key: &str| non_empty(key).ok_or_else(|| format!("{key} ausente ou vazia"));
+
+        let explicit = non_empty("ARKHE_LLM_BACKEND").map(|v| v.to_ascii_lowercase());
+        let selected = match explicit.as_deref() {
+            Some("ollama") => "ollama",
+            Some("vllm" | "openai-compatible" | "vllm-openai-compatible") => "vllm",
+            Some("azure" | "azure-openai") => "azure",
+            Some(other) => {
+                return Err(format!(
+                    "ARKHE_LLM_BACKEND inválido: {other} (esperado: azure, ollama ou vllm)"
+                ))
+            }
+            None => {
+                if non_empty("ARKHE_OLLAMA_MODEL").is_some()
+                    || non_empty("ARKHE_OLLAMA_BASE_URL").is_some()
+                {
+                    "ollama"
+                } else if non_empty("ARKHE_VLLM_BASE_URL").is_some()
+                    || non_empty("ARKHE_VLLM_MODEL").is_some()
+                {
+                    "vllm"
+                } else if non_empty("AZURE_OPENAI_ENDPOINT").is_some() {
+                    "azure"
+                } else {
+                    return Err(
+                        "nenhum backend LLM configurado (defina ARKHE_OLLAMA_*, ARKHE_VLLM_* ou AZURE_OPENAI_*)"
+                            .into(),
+                    );
+                }
+            }
+        };
+
+        match selected {
+            "ollama" => {
+                let base_url = non_empty("ARKHE_OLLAMA_BASE_URL")
+                    .unwrap_or_else(|| "http://127.0.0.1:11434".into());
+                let model = required("ARKHE_OLLAMA_MODEL")?;
+                let model_digest = required("ARKHE_OLLAMA_MODEL_DIGEST")?;
+                let timeout_seconds =
+                    parse_env_u64(&non_empty, "ARKHE_OLLAMA_TIMEOUT_SECONDS", 30)?;
+                let context_tokens =
+                    parse_env_u32(&non_empty, "ARKHE_OLLAMA_CONTEXT_TOKENS", 4096)?;
+                let max_output_tokens =
+                    parse_env_u32(&non_empty, "ARKHE_OLLAMA_MAX_OUTPUT_TOKENS", 512)?;
+                Ok(Self::Ollama {
+                    base_url,
+                    model,
+                    model_digest,
+                    timeout_seconds,
+                    context_tokens,
+                    max_output_tokens,
+                })
+            }
+            "vllm" => {
+                let base_url = required("ARKHE_VLLM_BASE_URL")?;
+                let api_key = non_empty("ARKHE_VLLM_API_KEY")
+                    .or_else(|| non_empty("OPENAI_API_KEY"))
+                    .ok_or_else(|| {
+                        "ARKHE_VLLM_API_KEY (ou OPENAI_API_KEY) ausente ou vazia".to_string()
+                    })?;
+                let model_id = required("ARKHE_VLLM_MODEL")?;
+                let model_family = non_empty("ARKHE_VLLM_MODEL_FAMILY")
+                    .unwrap_or_else(|| "vllm-openai-compatible".into());
+                let snapshot_id =
+                    non_empty("ARKHE_VLLM_SNAPSHOT_ID").unwrap_or_else(|| model_id.clone());
+                let timeout_seconds = parse_env_u64(&non_empty, "ARKHE_VLLM_TIMEOUT_SECONDS", 30)?;
+                let max_output_tokens =
+                    parse_env_u32(&non_empty, "ARKHE_VLLM_MAX_OUTPUT_TOKENS", 512)?;
+                Ok(Self::VllmOpenAiCompatible {
+                    base_url,
+                    api_key,
+                    model_id,
+                    model_family,
+                    snapshot_id,
+                    timeout_seconds,
+                    max_output_tokens,
+                })
+            }
+            _ => {
+                let endpoint = required("AZURE_OPENAI_ENDPOINT")?;
+                let deployment = required("AZURE_OPENAI_DEPLOYMENT")?;
+                let api_key = required("AZURE_OPENAI_API_KEY")?;
+                let api_version =
+                    non_empty("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".into());
+                let embedding_deployment = required("AZURE_OPENAI_EMBEDDING_DEPLOYMENT")?;
+                Ok(Self::Azure {
+                    endpoint,
+                    deployment,
+                    embedding_deployment,
+                    api_version,
+                    api_key,
+                })
+            }
+        }
+    }
+}
+
+fn parse_env_u64<F>(non_empty: &F, key: &str, default: u64) -> Result<u64, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(key) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("{key} deve ser um inteiro positivo válido: {raw}")),
+        None => Ok(default),
+    }
+}
+
+fn parse_env_u32<F>(non_empty: &F, key: &str, default: u32) -> Result<u32, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(key) {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| format!("{key} deve ser um inteiro positivo válido: {raw}")),
+        None => Ok(default),
+    }
+}
+
+/// Limite padrão de fluxos SSE concorrentes em `POST /v1/ask/stream`.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 16;
+
+/// Tempo máximo padrão de espera por um slot na fila bounded de `POST /v1/ask/stream`.
+pub const DEFAULT_STREAM_QUEUE_TIMEOUT_MS: u64 = 5_000;
+
+/// Configuração da fila bounded (`tokio::sync::Semaphore`) do endpoint `POST /v1/ask/stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamQueueConfig {
+    pub max_concurrent_streams: usize,
+    pub acquire_timeout: std::time::Duration,
+}
+
+impl Default for StreamQueueConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            acquire_timeout: std::time::Duration::from_millis(DEFAULT_STREAM_QUEUE_TIMEOUT_MS),
+        }
+    }
+}
+
+impl StreamQueueConfig {
+    /// Cria uma configuração de fila bounded garantindo ao menos 1 slot de concorrência.
+    pub fn new(max_concurrent_streams: usize, acquire_timeout: std::time::Duration) -> Self {
+        Self {
+            max_concurrent_streams: max_concurrent_streams.max(1),
+            acquire_timeout,
+        }
+    }
+
+    /// Carrega a configuração de fila bounded a partir do ambiente.
+    pub fn from_env() -> Self {
+        let max_concurrent_streams = std::env::var("ARKHE_ASK_MAX_CONCURRENT_STREAMS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
+        let timeout_ms = std::env::var("ARKHE_ASK_STREAM_QUEUE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_STREAM_QUEUE_TIMEOUT_MS);
+        Self::new(
+            max_concurrent_streams,
+            std::time::Duration::from_millis(timeout_ms),
+        )
+    }
+}
+
 pub struct AskPipeline<S, L> {
     store: S,
     llm: L,
