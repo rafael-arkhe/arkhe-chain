@@ -724,4 +724,117 @@ mod tests {
         .expect("política sem sunset válida");
         assert_eq!(active_no_sunset.evaluate(now), (true, APPROVED));
     }
+
+    const CROSS_VM_VECTORS_JSON: &str =
+        include_str!("../../../../../contracts/golden-vectors/cross-vm-vectors.json");
+
+    #[derive(Deserialize)]
+    struct CrossVmVectorsFile {
+        proof_scheme_router: CrossVmProofSchemeRouterSection,
+    }
+
+    #[derive(Deserialize)]
+    struct CrossVmProofSchemeRouterSection {
+        tee_co_attestation_v2_vectors: Vec<CrossVmTeeV2Vector>,
+    }
+
+    #[derive(Deserialize)]
+    struct CrossVmTeeV2Vector {
+        name: String,
+        domain: String,
+        scheme_name: String,
+        action_digest_hex: String,
+        proof_digest_hex: String,
+        workload_id_hex: String,
+        expected_report_data_digest_sha256: String,
+        expected_report_data_hex: String,
+    }
+
+    fn decode_prefixed_hex32(raw: &str) -> [u8; 32] {
+        let stripped = raw.strip_prefix("0x").unwrap_or(raw);
+        hex::decode(stripped)
+            .expect("hex32 válido")
+            .try_into()
+            .expect("comprimento exato de 32 bytes")
+    }
+
+    #[test]
+    fn test_co_attestation_v2_workload_binding_matches_cross_vm_golden_vector() {
+        let parsed: CrossVmVectorsFile = serde_json::from_str(CROSS_VM_VECTORS_JSON)
+            .expect("cross-vm-vectors.json deve ser válido");
+        let vectors = &parsed.proof_scheme_router.tee_co_attestation_v2_vectors;
+        assert!(
+            vectors.len() >= 2,
+            "cross-vm-vectors.json deve conter ao menos 2 vetores tee_co_attestation_v2_vectors"
+        );
+
+        for vec in vectors {
+            assert_eq!(
+                vec.domain.as_bytes(),
+                CO_ATTESTATION_DOMAIN_V2,
+                "domínio divergente em {}",
+                vec.name
+            );
+            let scheme = ProofSchemeId::from_str(&vec.scheme_name)
+                .unwrap_or_else(|e| panic!("esquema inválido em {}: {e}", vec.name));
+            let action_digest = decode_prefixed_hex32(&vec.action_digest_hex);
+            let proof_digest = decode_prefixed_hex32(&vec.proof_digest_hex);
+            let workload_id = decode_prefixed_hex32(&vec.workload_id_hex);
+            let expected_digest = decode_prefixed_hex32(&vec.expected_report_data_digest_sha256);
+            let expected_full = hex::decode(
+                vec.expected_report_data_hex
+                    .strip_prefix("0x")
+                    .unwrap_or(&vec.expected_report_data_hex),
+            )
+            .expect("expected_report_data_hex válido");
+
+            let actual_bytes = derive_co_attestation_report_data_with_workload_bytes(
+                vec.scheme_name.as_bytes(),
+                &action_digest,
+                &proof_digest,
+                &workload_id,
+            );
+            let actual_typed = derive_co_attestation_report_data_with_workload(
+                scheme,
+                &Digest32::from(action_digest),
+                &Digest32::from(proof_digest),
+                &Digest32::from(workload_id),
+            );
+
+            assert_eq!(
+                actual_bytes, actual_typed,
+                "wrapper tipado divergente em {}",
+                vec.name
+            );
+            assert_eq!(
+                &actual_bytes[..32],
+                &expected_digest,
+                "digest report_data V2 divergente em {}",
+                vec.name
+            );
+            assert_eq!(&actual_bytes[32..], &[0u8; 32]);
+            assert_eq!(
+                actual_bytes.as_slice(),
+                expected_full.as_slice(),
+                "report_data completo de 64 bytes divergente em {}",
+                vec.name
+            );
+
+            // A variante sem workload_id e a ordem invertida não devem coincidir com o vetor canônico.
+            let without_workload = derive_co_attestation_report_data_bytes(
+                vec.scheme_name.as_bytes(),
+                &action_digest,
+                &proof_digest,
+            );
+            assert_ne!(&without_workload[..32], &expected_digest);
+
+            let swapped = derive_co_attestation_report_data_with_workload_bytes(
+                vec.scheme_name.as_bytes(),
+                &action_digest,
+                &workload_id,
+                &proof_digest,
+            );
+            assert_ne!(&swapped[..32], &expected_digest);
+        }
+    }
 }
