@@ -5,6 +5,14 @@ use ed25519_dalek::SigningKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
+/// Avança a MMR incrementalmente com `hash` e verifica se a raiz corresponde a `expected_root`.
+pub fn advance_and_verify_mmr(mmr: &mut Mmr, hash: &[u8; 32], expected_root: &str) -> Result<()> {
+    mmr.append(*hash);
+    let root = mmr.root();
+    ensure!(hex::encode(root) == expected_root, "journal root mismatch");
+    Ok(())
+}
+
 pub struct Store {
     connection: Connection,
 }
