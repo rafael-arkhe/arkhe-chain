@@ -360,3 +360,94 @@ fn policy_changes_and_corrupt_history_are_rejected() {
         .unwrap();
     assert!(store.anchor(second, &policy, &bridge, 1002).is_err());
 }
+
+#[test]
+fn anchors_over_200_events_with_reopen_proofs_and_corruption_detection() {
+    let (policy, bridge, producer, base_request) = setup();
+    let db = Database::new();
+    let mut store = db.open();
+
+    let mut previous_hash = "00".repeat(32);
+    let mut saved_bundles = Vec::new();
+    let mut req_42 = None;
+
+    for i in 0u64..205 {
+        let mut event = base_request.event.clone();
+        event.event_id = format!("evt-bulk-{i}");
+        event.record.record_id = format!("00Q000000000{i:06}");
+        event.record.value = serde_json::json!(format!("val-{i}"));
+        let req = Request::sign(event, &producer).unwrap();
+        if i == 42 {
+            req_42 = Some(req.clone());
+        }
+        let bundle = store.anchor(req, &policy, &bridge, 1001 + i).unwrap();
+        v2::verify(&bundle, &policy).unwrap();
+        assert_eq!(bundle.checkpoint.leaf_count, i + 1);
+        assert_eq!(bundle.checkpoint.previous_checkpoint_hash, previous_hash);
+        previous_hash = bundle.checkpoint.hash().unwrap();
+        saved_bundles.push(bundle);
+    }
+
+    // Reabre o store em nova conexão e ancora mais eventos verificando continuidade da cadeia e provas.
+    let mut reopened = db.open();
+    for i in 205u64..210 {
+        let mut event = base_request.event.clone();
+        event.event_id = format!("evt-bulk-{i}");
+        event.record.record_id = format!("00Q000000000{i:06}");
+        event.record.value = serde_json::json!(format!("val-{i}"));
+        let req = Request::sign(event, &producer).unwrap();
+        let bundle = reopened.anchor(req, &policy, &bridge, 1001 + i).unwrap();
+        v2::verify(&bundle, &policy).unwrap();
+        assert_eq!(bundle.checkpoint.leaf_count, i + 1);
+        assert_eq!(bundle.checkpoint.previous_checkpoint_hash, previous_hash);
+        previous_hash = bundle.checkpoint.hash().unwrap();
+        saved_bundles.push(bundle);
+    }
+
+    // Verifica exportação e integridade das provas históricas após reabertura.
+    for idx in [0usize, 42, 100, 204, 209] {
+        let exported = reopened
+            .export(&format!("evt-bulk-{idx}"), &policy)
+            .unwrap();
+        v2::verify(&exported, &policy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&exported).unwrap(),
+            serde_json::to_value(&saved_bundles[idx]).unwrap()
+        );
+    }
+
+    // Retry idempotente e conflito de replay sobre evento histórico.
+    let retry_42 = reopened
+        .anchor(req_42.unwrap(), &policy, &bridge, 9999)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&retry_42).unwrap(),
+        serde_json::to_value(&saved_bundles[42]).unwrap()
+    );
+    let mut conflicting = base_request.event.clone();
+    conflicting.event_id = "evt-bulk-42".into();
+    conflicting.record.value = serde_json::json!("forged-replay");
+    assert!(reopened
+        .anchor(
+            Request::sign(conflicting, &producer).unwrap(),
+            &policy,
+            &bridge,
+            1250
+        )
+        .is_err());
+
+    // Corrupção em linha histórica intermediária por conexão externa deve ser rejeitada (fail-closed).
+    let external = rusqlite::Connection::open(&db.0).unwrap();
+    external
+        .execute(
+            "UPDATE bridge_events SET event_hash = ?1 WHERE sequence = 100",
+            ["ff".repeat(32)],
+        )
+        .unwrap();
+
+    let mut next_event = base_request.event;
+    next_event.event_id = "evt-bulk-210".into();
+    next_event.record.value = serde_json::json!("val-210");
+    let next_req = Request::sign(next_event, &producer).unwrap();
+    assert!(reopened.anchor(next_req, &policy, &bridge, 1251).is_err());
+}

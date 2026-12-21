@@ -2,8 +2,84 @@ use crate::v2::{self, Bundle, Checkpoint, Policy, Request};
 use anyhow::{ensure, Context, Result};
 use arkhe_verify_core::mmr::Mmr;
 use ed25519_dalek::SigningKey;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct VerifiedJournalState {
+    pub(crate) mmr: Mmr,
+    pub(crate) leaf_count: u64,
+    pub(crate) last_checkpoint_hash: String,
+    pub(crate) last_issued_at: u64,
+    pub(crate) policy_hash: String,
+    pub(crate) data_version: i64,
+}
+
+/// Valida integralmente o journal persistido em `O(N)` incremental via `mmr.append`.
+#[allow(dead_code)]
+pub(crate) fn verify_full_journal(
+    tx: &Transaction<'_>,
+    policy: &Policy,
+) -> Result<VerifiedJournalState> {
+    let policy_hash = policy.hash()?;
+    let data_version: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    let mut mmr = Mmr::new();
+    let mut leaf_count = 0u64;
+    let mut last_checkpoint_hash = "00".repeat(32);
+    let mut last_issued_at = 0u64;
+
+    {
+        let mut statement = tx.prepare(
+            "SELECT sequence, event_id, event_hash, bundle FROM bridge_events ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (sequence, id, hash, json) = row?;
+            let sequence = u64::try_from(sequence).context("negative journal sequence")?;
+            let saved: Bundle = serde_json::from_str(&json)?;
+            v2::verify(&saved, policy)?;
+            ensure!(
+                sequence == leaf_count + 1 && saved.checkpoint.leaf_count == sequence,
+                "journal sequence mismatch"
+            );
+            ensure!(
+                saved.request.event.event_id == id && saved.record_hash == hash,
+                "journal identity mismatch"
+            );
+            ensure!(
+                saved.checkpoint.previous_checkpoint_hash == last_checkpoint_hash
+                    && saved.checkpoint.issued_at >= last_issued_at,
+                "broken checkpoint chain"
+            );
+            mmr.append(v2::bytes32(&hash)?);
+            let root = mmr.root();
+            ensure!(
+                hex::encode(root) == saved.checkpoint.root,
+                "journal root mismatch"
+            );
+            leaf_count = sequence;
+            last_checkpoint_hash = saved.checkpoint.hash()?;
+            last_issued_at = saved.checkpoint.issued_at;
+        }
+    }
+
+    Ok(VerifiedJournalState {
+        mmr,
+        leaf_count,
+        last_checkpoint_hash,
+        last_issued_at,
+        policy_hash,
+        data_version,
+    })
+}
 
 pub struct Store {
     connection: Connection,
