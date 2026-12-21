@@ -3,7 +3,7 @@
 //! not authenticated ontology versions or externally anchored checkpoints.
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever, OverlapReranker, Reranker};
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
 };
@@ -80,6 +80,50 @@ impl ChunkEvidence {
         }
         Ok(())
     }
+}
+
+fn build_chunk_evidence(
+    snapshot: &TenantSnapshot,
+    mmr: &Mmr,
+    tenant: &str,
+    hit: Hit,
+) -> Result<(StoredChunk, ChunkEvidence), String> {
+    let document = snapshot
+        .retriever
+        .lexical
+        .document(&hit.id)
+        .ok_or("unknown fused document")?;
+    let position = snapshot
+        .positions
+        .get(&hit.id)
+        .copied()
+        .ok_or("unknown fused document")?;
+    let root = mmr.root();
+    let proof = mmr
+        .generate_proof(position)
+        .map_err(|e| format!("inclusion: {e:?}"))?;
+    let chunk = StoredChunk {
+        tenant_id: tenant.into(),
+        id: hit.id.clone(),
+        text: document.text.clone(),
+    };
+    let evidence = ChunkEvidence {
+        tenant_id: tenant.into(),
+        id: hit.id,
+        text: document.text.clone(),
+        content_digest: Digest32::blake3(
+            b"AKG:INVARIANT:CHUNK-DIGEST:v1\0",
+            &snapshot.leaves[position],
+        ),
+        inclusion_proof: InclusionProof {
+            root,
+            leaf_index: position,
+            leaf_count: snapshot.leaves.len(),
+            proof,
+        },
+        snapshot_checkpoint: snapshot.checkpoint.clone(),
+    };
+    Ok((chunk, evidence))
 }
 
 struct TenantSnapshot {
@@ -224,38 +268,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         let mut ranked = OverlapReranker.rerank(query, fused, &snapshot.retriever.lexical)?;
         ranked.truncate(k);
         for hit in ranked {
-            let document = snapshot
-                .retriever
-                .lexical
-                .document(&hit.id)
-                .ok_or("unknown fused document")?;
-            let position = snapshot.positions[&hit.id];
             let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
-            let root = mmr.root();
-            let proof = mmr
-                .generate_proof(position)
-                .map_err(|e| format!("inclusion: {e:?}"))?;
-            batch.chunks.push(StoredChunk {
-                tenant_id: tenant.into(),
-                id: hit.id.clone(),
-                text: document.text.clone(),
-            });
-            batch.evidence.push(ChunkEvidence {
-                tenant_id: tenant.into(),
-                id: hit.id,
-                text: document.text.clone(),
-                content_digest: Digest32::blake3(
-                    b"AKG:INVARIANT:CHUNK-DIGEST:v1\0",
-                    &snapshot.leaves[position],
-                ),
-                inclusion_proof: InclusionProof {
-                    root,
-                    leaf_index: position,
-                    leaf_count: snapshot.leaves.len(),
-                    proof,
-                },
-                snapshot_checkpoint: snapshot.checkpoint.clone(),
-            });
+            let (chunk, evidence) = build_chunk_evidence(snapshot, &mmr, tenant, hit)?;
+            batch.chunks.push(chunk);
+            batch.evidence.push(evidence);
         }
         Ok(batch)
     }
