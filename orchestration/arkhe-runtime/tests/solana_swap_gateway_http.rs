@@ -2066,7 +2066,7 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
         "exactly 15 parallel 0x evaluates must be blocked as replay"
     );
     let win = winning_resp.expect("winning eligible response");
-    let auth = win.authorization.expect("winning authorization");
+    let auth = win.authorization.clone().expect("winning authorization");
 
     // 2. 16-way parallel signing-boundary single-use race: exactly 1 accepted, 15 rejected
     let boundary_payload = json!({
@@ -2224,11 +2224,154 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
     assert!(metrics_text.contains("arkhe_solana_swap_real_signatures_produced_total 0\n"));
     assert!(metrics_text.contains("arkhe_solana_swap_broadcast_calls_total 0\n"));
 
+    let openapi_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("solana-swap-openapi.json");
+    let openapi_raw_bytes = std::fs::read(&openapi_path).expect("read solana-swap-openapi.json");
+    assert!(
+        !openapi_raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "solana-swap-openapi.json must not contain UTF-8 BOM"
+    );
+    assert!(
+        !openapi_raw_bytes.contains(&b'\r'),
+        "solana-swap-openapi.json must use LF line endings without CRLF"
+    );
+    let openapi_file_json: Value =
+        serde_json::from_slice(&openapi_raw_bytes).expect("parse solana-swap-openapi.json");
+
     let (oa_st, oa_json) = get_json(&app, "/v1/solana/swap/openapi.json", Some(TOKEN)).await;
     assert_eq!(oa_st, StatusCode::OK);
-    assert_eq!(oa_json["openapi"], "3.1.0");
+    assert_eq!(
+        oa_json, openapi_file_json,
+        "GET /v1/solana/swap/openapi.json must match config/solana-swap-openapi.json"
+    );
+    assert_openapi_3_1_document_valid(&oa_json, 20, 9);
     assert!(oa_json["paths"]["/v1/solana/swap/shadow-quote-and-evaluate"].is_object());
     assert!(oa_json["paths"]["/v1/solana/swap/receipts/{receipt_id}/reconcile-rpc"].is_object());
+
+    // Validate real HTTP endpoint payloads against their published OpenAPI 3.1 response schemas.
+    let (health_st, health_json) = get_json(&app, "/v1/solana/swap/health", Some(TOKEN)).await;
+    assert_eq!(health_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/health",
+        "get",
+        "200",
+        &health_json,
+    );
+
+    let (unauth_st, unauth_json) = get_json(&app, "/v1/solana/swap/health", None).await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/health",
+        "get",
+        "401",
+        &unauth_json,
+    );
+
+    let (pk_st, pk_json) = get_json(&app, "/v1/solana/swap/public-keys", Some(TOKEN)).await;
+    assert_eq!(pk_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/public-keys",
+        "get",
+        "200",
+        &pk_json,
+    );
+
+    let (pol_st, pol_json) = get_json(&app, "/v1/solana/swap/policy", Some(TOKEN)).await;
+    assert_eq!(pol_st, StatusCode::OK);
+    assert_response_matches_openapi(&oa_json, "/v1/solana/swap/policy", "get", "200", &pol_json);
+
+    let (cp_st, cp_json) = get_json(&app, "/v1/solana/swap/checkpoint", Some(TOKEN)).await;
+    assert_eq!(cp_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/checkpoint",
+        "get",
+        "200",
+        &cp_json,
+    );
+
+    let (rcpt_st, rcpt_json) = get_json(&app, "/v1/solana/swap/receipts", Some(TOKEN)).await;
+    assert_eq!(rcpt_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/receipts",
+        "get",
+        "200",
+        &rcpt_json,
+    );
+
+    let (ev_st, ev_json) =
+        get_json(&app, "/v1/solana/swap/signing-boundary/events", Some(TOKEN)).await;
+    assert_eq!(ev_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/signing-boundary/events",
+        "get",
+        "200",
+        &ev_json,
+    );
+
+    let (pend_st, pend_json) =
+        get_json(&app, "/v1/solana/swap/reconciliations/pending", Some(TOKEN)).await;
+    assert_eq!(pend_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/reconciliations/pending",
+        "get",
+        "200",
+        &pend_json,
+    );
+
+    let bundle_uri = format!("/v1/solana/swap/receipts/{}/bundle", win.receipt_id);
+    let (bundle_st, bundle_json) = get_json(&app, &bundle_uri, Some(TOKEN)).await;
+    assert_eq!(bundle_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/receipts/{receipt_id}/bundle",
+        "get",
+        "200",
+        &bundle_json,
+    );
+
+    let (verify_st, verify_json) = post_json(
+        &app,
+        "/v1/solana/swap/verify-bundle",
+        &bundle_json,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(verify_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/verify-bundle",
+        "post",
+        "200",
+        &verify_json,
+    );
+
+    let conf_uri = format!("/v1/solana/swap/receipts/{}/confirmation", win.receipt_id);
+    let (conf_st, conf_json) = get_json(&app, &conf_uri, Some(TOKEN)).await;
+    assert_eq!(conf_st, StatusCode::OK);
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/receipts/{receipt_id}/confirmation",
+        "get",
+        "200",
+        &conf_json,
+    );
+
+    let win_json = serde_json::to_value(&win).expect("serialize EvaluateSwapResponse");
+    assert_response_matches_openapi(
+        &oa_json,
+        "/v1/solana/swap/evaluate",
+        "post",
+        "200",
+        &win_json,
+    );
 
     // 5. CLI validate-policy (example policy passes; wSOL policy missing maxTotalSolDebit fails) & print-openapi
     let bin = env!("CARGO_BIN_EXE_arkhe-solana-swap-gateway");
@@ -2278,7 +2421,256 @@ async fn test_parallel_replay_races_sqlite_wal_atomicity_and_operational_hardeni
         .expect("run print-openapi");
     assert!(po_out.status.success());
     let po_json: Value = serde_json::from_slice(&po_out.stdout).unwrap();
-    assert_eq!(po_json["openapi"], "3.1.0");
+    assert_eq!(po_json, openapi_file_json);
+}
+
+fn collect_openapi_refs(node: &Value, refs: &mut Vec<String>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get("$ref") {
+                refs.push(r.clone());
+            }
+            for v in map.values() {
+                collect_openapi_refs(v, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_openapi_refs(item, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_openapi_schema<'a>(doc: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let name = ref_str
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unsupported $ref target: {ref_str}"));
+        doc.pointer(&format!("/components/schemas/{name}"))
+            .unwrap_or_else(|| panic!("unresolved $ref: {ref_str}"))
+    } else {
+        schema
+    }
+}
+
+fn assert_openapi_3_1_document_valid(
+    doc: &Value,
+    expected_operations: usize,
+    expected_body_methods: usize,
+) {
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert!(doc["info"]["title"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["info"]["version"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let schemas = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas must be an object");
+    assert!(
+        !schemas.is_empty(),
+        "components.schemas must define DTO schemas"
+    );
+
+    let paths = doc["paths"]
+        .as_object()
+        .expect("paths must be a JSON object");
+    let mut op_count = 0usize;
+    let mut body_method_count = 0usize;
+
+    for (path, path_item) in paths {
+        let methods = path_item
+            .as_object()
+            .unwrap_or_else(|| panic!("path item {path} must be an object"));
+        for (method, op) in methods {
+            if !matches!(
+                method.as_str(),
+                "get" | "post" | "put" | "patch" | "delete" | "head" | "options"
+            ) {
+                continue;
+            }
+            op_count += 1;
+            let responses = op
+                .get("responses")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "operation {} {} missing required 'responses'",
+                        method.to_uppercase(),
+                        path
+                    )
+                });
+            assert!(
+                !responses.is_empty(),
+                "operation {} {} must define at least one response",
+                method.to_uppercase(),
+                path
+            );
+            for (status, resp) in responses {
+                assert!(
+                    resp.get("description")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| !d.is_empty()),
+                    "response {status} on {} {path} must have a description",
+                    method.to_uppercase()
+                );
+            }
+            if matches!(method.as_str(), "post" | "put" | "patch") {
+                body_method_count += 1;
+                let req_body = op
+                    .get("requestBody")
+                    .and_then(Value::as_object)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "operation {} {} missing required 'requestBody'",
+                            method.to_uppercase(),
+                            path
+                        )
+                    });
+                let schema = req_body
+                    .get("content")
+                    .and_then(|c| c.get("application/json"))
+                    .and_then(|ct| ct.get("schema"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "operation {} {} requestBody missing application/json schema",
+                            method.to_uppercase(),
+                            path
+                        )
+                    });
+                let _ = resolve_openapi_schema(doc, schema);
+            }
+        }
+    }
+
+    assert_eq!(
+        op_count, expected_operations,
+        "unexpected OpenAPI operation count"
+    );
+    assert_eq!(
+        body_method_count, expected_body_methods,
+        "unexpected POST/PUT/PATCH operation count"
+    );
+
+    let mut refs = Vec::new();
+    collect_openapi_refs(doc, &mut refs);
+    assert!(!refs.is_empty(), "OpenAPI document must use $ref schemas");
+    for r in refs {
+        let name = r
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("invalid $ref format: {r}"));
+        assert!(
+            schemas.contains_key(name),
+            "broken $ref '{r}' not found in components.schemas"
+        );
+    }
+}
+
+fn value_matches_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "number" => val.is_number(),
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "null" => val.is_null(),
+        _ => false,
+    }
+}
+
+fn validate_value_against_schema(
+    doc: &Value,
+    schema: &Value,
+    val: &Value,
+    ctx: &str,
+) -> Result<(), String> {
+    let resolved = resolve_openapi_schema(doc, schema);
+    if let Some(any_of) = resolved.get("anyOf").and_then(Value::as_array) {
+        if any_of
+            .iter()
+            .any(|branch| validate_value_against_schema(doc, branch, val, ctx).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(format!("{ctx}: value did not match any branch of anyOf"));
+    }
+
+    if let Some(ty) = resolved.get("type") {
+        let type_ok = match ty {
+            Value::String(s) => value_matches_type(val, s),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| value_matches_type(val, s)),
+            _ => true,
+        };
+        if !type_ok {
+            return Err(format!(
+                "{ctx}: expected type {ty}, got {}",
+                serde_json::to_string(val).unwrap_or_default()
+            ));
+        }
+    }
+
+    if let Some(obj) = val.as_object() {
+        if let Some(req) = resolved.get("required").and_then(Value::as_array) {
+            for r in req.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(r) {
+                    return Err(format!("{ctx}: missing required property '{r}'"));
+                }
+            }
+        }
+        let props = resolved.get("properties").and_then(Value::as_object);
+        let add_props = resolved.get("additionalProperties");
+        for (k, v) in obj {
+            let child_ctx = format!("{ctx}.{k}");
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_value_against_schema(doc, prop_schema, v, &child_ctx)?;
+            } else if let Some(ap) = add_props {
+                if ap == &Value::Bool(false) {
+                    return Err(format!("{child_ctx}: unexpected additional property"));
+                } else if ap.is_object() {
+                    validate_value_against_schema(doc, ap, v, &child_ctx)?;
+                }
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        if let Some(item_schema) = resolved.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_value_against_schema(doc, item_schema, item, &format!("{ctx}[{idx}]"))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_response_matches_openapi(
+    doc: &Value,
+    path: &str,
+    method: &str,
+    status: &str,
+    payload: &Value,
+) {
+    let schema = doc["paths"][path][method]["responses"][status]["content"]["application/json"]
+        ["schema"]
+        .clone();
+    assert!(
+        !schema.is_null(),
+        "missing OpenAPI response schema for {method} {path} ({status})"
+    );
+    if let Err(err) = validate_value_against_schema(
+        doc,
+        &schema,
+        payload,
+        &format!("{method} {path} [{status}]"),
+    ) {
+        panic!("OpenAPI contract parity failure: {err}");
+    }
 }
 
 #[tokio::test]

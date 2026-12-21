@@ -1636,3 +1636,449 @@ async fn revoked_tsa_leaf_in_ocsp_is_rejected_at_seal_and_offline() {
         "expected offline OCSP revocation error, got: {offline_err}"
     );
 }
+
+fn collect_custody_openapi_refs(node: &Value, refs: &mut Vec<String>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get("$ref") {
+                refs.push(r.clone());
+            }
+            for v in map.values() {
+                collect_custody_openapi_refs(v, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_custody_openapi_refs(item, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_custody_schema<'a>(doc: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let name = ref_str
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unsupported $ref target: {ref_str}"));
+        doc.pointer(&format!("/components/schemas/{name}"))
+            .unwrap_or_else(|| panic!("unresolved $ref: {ref_str}"))
+    } else {
+        schema
+    }
+}
+
+fn custody_value_matches_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "number" => val.is_number(),
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "null" => val.is_null(),
+        _ => false,
+    }
+}
+
+fn validate_custody_value(
+    doc: &Value,
+    schema: &Value,
+    val: &Value,
+    ctx: &str,
+) -> Result<(), String> {
+    let resolved = resolve_custody_schema(doc, schema);
+    if let Some(any_of) = resolved.get("anyOf").and_then(Value::as_array) {
+        if any_of
+            .iter()
+            .any(|branch| validate_custody_value(doc, branch, val, ctx).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(format!("{ctx}: value did not match any branch of anyOf"));
+    }
+    if let Some(ty) = resolved.get("type") {
+        let ok = match ty {
+            Value::String(s) => custody_value_matches_type(val, s),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| custody_value_matches_type(val, s)),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("{ctx}: expected type {ty}, got {val}"));
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(req) = resolved.get("required").and_then(Value::as_array) {
+            for r in req.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(r) {
+                    return Err(format!("{ctx}: missing required property '{r}'"));
+                }
+            }
+        }
+        let props = resolved.get("properties").and_then(Value::as_object);
+        let add_props = resolved.get("additionalProperties");
+        for (k, v) in obj {
+            let child_ctx = format!("{ctx}.{k}");
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_custody_value(doc, prop_schema, v, &child_ctx)?;
+            } else if let Some(ap) = add_props {
+                if ap == &Value::Bool(false) {
+                    return Err(format!("{child_ctx}: unexpected additional property"));
+                } else if ap.is_object() {
+                    validate_custody_value(doc, ap, v, &child_ctx)?;
+                }
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        if let Some(item_schema) = resolved.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_custody_value(doc, item_schema, item, &format!("{ctx}[{idx}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_custody_response_schema(
+    doc: &Value,
+    path: &str,
+    method: &str,
+    status: &str,
+    payload: &Value,
+) {
+    let schema =
+        &doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"];
+    assert!(
+        !schema.is_null(),
+        "missing OpenAPI response schema for {method} {path} ({status})"
+    );
+    if let Err(err) =
+        validate_custody_value(doc, schema, payload, &format!("{method} {path} [{status}]"))
+    {
+        panic!("OpenAPI contract parity failure: {err}");
+    }
+}
+
+#[tokio::test]
+async fn contract_openapi_parity() {
+    let openapi_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
+    let raw_bytes = std::fs::read(&openapi_path).expect("read apps/arkhe-custody/openapi.json");
+    assert!(
+        !raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "apps/arkhe-custody/openapi.json must not contain UTF-8 BOM"
+    );
+    assert!(
+        !raw_bytes.contains(&b'\r'),
+        "apps/arkhe-custody/openapi.json must use LF line endings without CRLF"
+    );
+    let doc: Value =
+        serde_json::from_slice(&raw_bytes).expect("parse apps/arkhe-custody/openapi.json");
+    assert_eq!(doc["openapi"], "3.1.0");
+
+    let schemas = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas must be an object");
+    let paths = doc["paths"].as_object().expect("paths must be an object");
+    for required_path in [
+        "/v1/custody/commit",
+        "/v1/custody/proofs/{receipt_id}",
+        "/v1/custody/proofs/{receipt_id}/anchor",
+        "/v1/custody/proofs/{receipt_id}/compensate",
+    ] {
+        assert!(
+            paths.contains_key(required_path),
+            "OpenAPI spec missing registered Axum route {required_path}"
+        );
+    }
+
+    let mut op_count = 0usize;
+    let mut post_count = 0usize;
+    for (path, item) in paths {
+        for (method, op) in item.as_object().unwrap() {
+            if !matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                continue;
+            }
+            op_count += 1;
+            let responses = op
+                .get("responses")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("missing responses on {method} {path}"));
+            assert!(!responses.is_empty());
+            if matches!(method.as_str(), "post" | "put" | "patch") {
+                post_count += 1;
+                let schema = op
+                    .pointer("/requestBody/content/application~1json/schema")
+                    .unwrap_or_else(|| panic!("missing requestBody schema on {method} {path}"));
+                let _ = resolve_custody_schema(&doc, schema);
+            }
+        }
+    }
+    assert_eq!(op_count, 4);
+    assert_eq!(post_count, 3);
+
+    let mut refs = Vec::new();
+    collect_custody_openapi_refs(&doc, &mut refs);
+    assert!(!refs.is_empty());
+    for r in refs {
+        let name = r
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("invalid $ref {r}"));
+        assert!(schemas.contains_key(name), "unresolved $ref {r}");
+    }
+
+    // Exercise live Axum router with KMS + TSA + CRL doubles and validate real JSON payloads.
+    let kms_sk = SigningKey::from_bytes(&[0x31; 32]);
+    let snapshot_sk = SigningKey::from_bytes(&[0x42; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let root_seed = [0x51; 32];
+    let leaf_seed = [0x52; 32];
+    let gen_time = 1_770_000_000u64;
+
+    let crl_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let crl_router = Router::new()
+        .route(
+            "/tsa.crl",
+            get(|State(buf): State<Arc<Mutex<Vec<u8>>>>| async move {
+                (
+                    [(header::CONTENT_TYPE, "application/pkix-crl")],
+                    buf.lock().unwrap().clone(),
+                )
+            }),
+        )
+        .with_state(Arc::clone(&crl_holder));
+    let (crl_url, crl_handle) = spawn_axum(crl_router).await;
+    let cdp_url = format!("{crl_url}/tsa.crl");
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        gen_time - 3_600,
+        gen_time + 86_400,
+        Some(&cdp_url),
+    )
+    .unwrap();
+    let crl_der = build_p256_crl_der(
+        &root_cert_der,
+        &root_seed,
+        gen_time - 60,
+        gen_time + 86_400,
+        &[],
+    )
+    .unwrap();
+    *crl_holder.lock().unwrap() = crl_der;
+
+    let kms_sk_clone = kms_sk.clone();
+    let kms_router = Router::new().route(
+        "/v1/sign",
+        post(move |Json(body): Json<Value>| {
+            let sk = kms_sk_clone.clone();
+            async move {
+                let digest_bytes = STANDARD
+                    .decode(body["digest_b64"].as_str().unwrap())
+                    .unwrap();
+                let sig = sk.sign(&digest_bytes);
+                Json(json!({
+                    "signature_b64": STANDARD.encode(sig.to_bytes()),
+                    "key_id": "kms-contract-key-1",
+                }))
+            }
+        }),
+    );
+    let (kms_url, kms_handle) = spawn_axum(kms_router).await;
+
+    let leaf_der_clone = leaf_cert_der.clone();
+    let root_der_clone = root_cert_der.clone();
+    let tsa_router = Router::new().route(
+        "/tsa",
+        post(move |body: Bytes| {
+            let chain = vec![leaf_der_clone.clone(), root_der_clone.clone()];
+            async move {
+                let imprint = extract_tsq_imprint(&body);
+                let token_der =
+                    build_rfc3161_cms_token_from_seed(&imprint, 7, gen_time, &leaf_seed, &chain)
+                        .unwrap();
+                let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                (
+                    [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                    resp_der,
+                )
+            }
+        }),
+    );
+    let (tsa_url, tsa_handle) = spawn_axum(tsa_router).await;
+
+    let service = Arc::new(CustodyService::new(
+        Arc::new(InMemoryCustodyStore::new()),
+        snapshot_trust,
+        Arc::new(
+            HttpKmsCheckpointSigner::new(
+                format!("{kms_url}/v1/sign"),
+                "kms-secret",
+                "kms-contract-key-1",
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            HttpTsaClient::new(format!("{tsa_url}/tsa"), None, Duration::from_secs(5)).unwrap(),
+        ),
+        vec![root_cert_der],
+        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        None,
+        None,
+    ));
+    let app = build_router(Arc::new(CustodyAppState {
+        service,
+        bearer_token: "custody-contract-token".into(),
+    }));
+
+    let commit_req = make_signed_commit_request(&snapshot_sk);
+    let commit_req_json = serde_json::to_value(&commit_req).unwrap();
+    validate_custody_value(
+        &doc,
+        &doc["paths"]["/v1/custody/commit"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"],
+        &commit_req_json,
+        "POST /v1/custody/commit requestBody",
+    )
+    .expect("CustodyCommitRequest must match OpenAPI requestBody schema");
+
+    // 1. Unauthorized commit -> 401 ErrorBody
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(commit_req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    let unauth_json: Value =
+        serde_json::from_slice(&unauth_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_custody_response_schema(&doc, "/v1/custody/commit", "post", "401", &unauth_json);
+
+    // 2. Authorized commit -> 201 CustodyCommitResponse
+    let commit_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-contract-token")
+                .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
+                .body(axum::body::Body::from(commit_req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_resp.status(), StatusCode::CREATED);
+    let commit_body_json: Value =
+        serde_json::from_slice(&commit_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_custody_response_schema(&doc, "/v1/custody/commit", "post", "201", &commit_body_json);
+    let parsed_commit: CustodyCommitResponse = serde_json::from_value(commit_body_json)
+        .expect("consumer CustodyCommitResponse deserialization");
+
+    // 3. GET /v1/custody/proofs/{receipt_id} -> 200 MultiRailCustodyBundle
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/custody/proofs/{}", parsed_commit.receipt_id))
+                .header(header::AUTHORIZATION, "Bearer custody-contract-token")
+                .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let proof_json: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_custody_response_schema(
+        &doc,
+        "/v1/custody/proofs/{receipt_id}",
+        "get",
+        "200",
+        &proof_json,
+    );
+    let parsed_bundle: MultiRailCustodyBundle = serde_json::from_value(proof_json)
+        .expect("consumer MultiRailCustodyBundle deserialization");
+    assert_eq!(parsed_bundle.receipt_id, parsed_commit.receipt_id);
+
+    // 4. GET /v1/custody/proofs/missing -> 404 ErrorBody
+    let miss_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/custody/proofs/does-not-exist")
+                .header(header::AUTHORIZATION, "Bearer custody-contract-token")
+                .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
+    let miss_json: Value =
+        serde_json::from_slice(&miss_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_custody_response_schema(
+        &doc,
+        "/v1/custody/proofs/{receipt_id}",
+        "get",
+        "404",
+        &miss_json,
+    );
+
+    // 5. POST /v1/custody/proofs/{receipt_id}/compensate -> 200 CustodyCompensateResponse
+    let comp_req = arkhe_custody::bundle::CustodyCompensateRequest {
+        saga_id: parsed_commit.commitment_digest_hex.clone(),
+        stage: "ask_outbox_reconcile".into(),
+        reason: "contract_parity_check".into(),
+    };
+    let comp_req_json = serde_json::to_value(&comp_req).unwrap();
+    validate_custody_value(
+        &doc,
+        &doc["paths"]["/v1/custody/proofs/{receipt_id}/compensate"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"],
+        &comp_req_json,
+        "POST /v1/custody/proofs/{receipt_id}/compensate requestBody",
+    )
+    .expect("CustodyCompensateRequest must match OpenAPI requestBody schema");
+    let comp_resp = app
+        .oneshot(
+            Request::post(format!(
+                "/v1/custody/proofs/{}/compensate",
+                parsed_commit.receipt_id
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer custody-contract-token")
+            .header("x-tenant-id", &commit_req.snapshot_checkpoint.tenant_id)
+            .body(axum::body::Body::from(comp_req_json.to_string()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp_json: Value =
+        serde_json::from_slice(&comp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_custody_response_schema(
+        &doc,
+        "/v1/custody/proofs/{receipt_id}/compensate",
+        "post",
+        "200",
+        &comp_json,
+    );
+    let parsed_comp: arkhe_custody::bundle::CustodyCompensateResponse =
+        serde_json::from_value(comp_json)
+            .expect("consumer CustodyCompensateResponse deserialization");
+    assert_eq!(parsed_comp.receipt_id, parsed_commit.receipt_id);
+
+    kms_handle.abort();
+    crl_handle.abort();
+    tsa_handle.abort();
+}
