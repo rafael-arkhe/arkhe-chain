@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -9,8 +10,11 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = ROOT / "docker-compose.yml"
+MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
 
 MIN_RUST_VERSION = (1, 99, 1)
 
@@ -252,6 +256,7 @@ class ContainerHardeningTests(unittest.TestCase):
             self.skipTest("plugin docker compose não disponível no ambiente local")
 
         env = os.environ.copy()
+        env.pop("ARKHE_MINIO_ROOT_PASSWORD", None)
         env.setdefault("ARKHE_POSTGRES_PASSWORD", "test")
         env.setdefault("ARKHE_RUNTIME_DATABASE_URL", "postgres://test:test@postgres:5432/arkhe")
         env.setdefault("ARKHE_API_TOKEN", "test-token")
@@ -266,6 +271,156 @@ class ContainerHardeningTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_mlops_profile_hardening_and_fail_closed_minio_password(self) -> None:
+        compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "ARKHE_MINIO_ROOT_PASSWORD",
+            compose_text,
+            "docker-compose.yml raiz não deve exigir `ARKHE_MINIO_ROOT_PASSWORD`, "
+            "mantendo a stack MLOps isolada em ops/mlops/docker-compose.yml.",
+        )
+
+        self.assertTrue(
+            MLOPS_COMPOSE_FILE.is_file(),
+            "Manifesto dedicado ops/mlops/docker-compose.yml deve existir.",
+        )
+        mlops_text = MLOPS_COMPOSE_FILE.read_text(encoding="utf-8")
+        parsed = yaml.safe_load(mlops_text)
+        services = parsed.get("services", {})
+        expected_env_vars = {
+            "minio": "MINIO_ROOT_PASSWORD",
+            "mlflow": "AWS_SECRET_ACCESS_KEY",
+        }
+
+        for service_name, secret_env_var in expected_env_vars.items():
+            with self.subTest(service=service_name):
+                svc = services.get(service_name)
+                self.assertIsInstance(
+                    svc, dict, f"Serviço '{service_name}' ausente em ops/mlops/docker-compose.yml"
+                )
+                assert isinstance(svc, dict)
+
+                self.assertIn(
+                    "mlops",
+                    svc.get("profiles", []),
+                    f"Serviço '{service_name}' deve pertencer ao perfil `mlops`.",
+                )
+
+                security_opt = svc.get("security_opt", [])
+                self.assertIn(
+                    "no-new-privileges:true",
+                    security_opt,
+                    f"Serviço '{service_name}' deve declarar `security_opt: [\"no-new-privileges:true\"]`.",
+                )
+
+                env_map = svc.get("environment", {})
+                secret_expr = str(env_map.get(secret_env_var, ""))
+                self.assertTrue(
+                    secret_expr.startswith("${ARKHE_MINIO_ROOT_PASSWORD:?"),
+                    f"Serviço '{service_name}' deve exigir `{secret_env_var}` em modo fail-closed "
+                    f"via `${{ARKHE_MINIO_ROOT_PASSWORD:?...}}` (encontrado: {secret_expr!r}).",
+                )
+
+        docker = shutil.which("docker")
+        if not docker:
+            return
+
+        compose_check = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_check.returncode != 0:
+            return
+
+        env = os.environ.copy()
+        env.pop("ARKHE_MINIO_ROOT_PASSWORD", None)
+        env.setdefault("ARKHE_POSTGRES_PASSWORD", "test")
+        env.setdefault("ARKHE_RUNTIME_DATABASE_URL", "postgres://test:test@postgres:5432/arkhe")
+        env.setdefault("ARKHE_API_TOKEN", "test-token")
+        env.setdefault("ARKHE_GRAFANA_PASSWORD", "test")
+
+        default_res = subprocess.run(
+            [docker, "compose", "-f", str(COMPOSE_FILE), "config", "-q"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            default_res.returncode,
+            0,
+            f"`docker compose -f docker-compose.yml config -q` deve passar sem ARKHE_MINIO_ROOT_PASSWORD: {default_res.stderr}",
+        )
+
+        for empty_value in (None, ""):
+            with self.subTest(mlops_password=empty_value):
+                missing_env = env.copy()
+                if empty_value is None:
+                    missing_env.pop("ARKHE_MINIO_ROOT_PASSWORD", None)
+                else:
+                    missing_env["ARKHE_MINIO_ROOT_PASSWORD"] = empty_value
+                fail_res = subprocess.run(
+                    [
+                        docker,
+                        "compose",
+                        "--profile",
+                        "mlops",
+                        "-f",
+                        str(MLOPS_COMPOSE_FILE),
+                        "config",
+                        "-q",
+                    ],
+                    cwd=str(ROOT),
+                    env=missing_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    fail_res.returncode,
+                    0,
+                    f"ops/mlops/docker-compose.yml deve falhar (fail-closed) quando "
+                    f"ARKHE_MINIO_ROOT_PASSWORD={empty_value!r}.",
+                )
+                self.assertIn(
+                    "ARKHE_MINIO_ROOT_PASSWORD",
+                    fail_res.stderr,
+                    "Mensagem de erro fail-closed de ops/mlops/docker-compose.yml deve orientar "
+                    "sobre ARKHE_MINIO_ROOT_PASSWORD.",
+                )
+
+        mlops_env = env.copy()
+        mlops_env["ARKHE_MINIO_ROOT_PASSWORD"] = "ci-minio-secret"
+        mlops_res = subprocess.run(
+            [
+                docker,
+                "compose",
+                "--profile",
+                "mlops",
+                "-f",
+                str(MLOPS_COMPOSE_FILE),
+                "config",
+                "--format",
+                "json",
+            ],
+            cwd=str(ROOT),
+            env=mlops_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(mlops_res.returncode, 0, mlops_res.stderr)
+
+        rendered = json.loads(mlops_res.stdout)
+        rendered_services = rendered.get("services", {})
+        for service_name in expected_env_vars:
+            with self.subTest(rendered_service=service_name):
+                svc = rendered_services[service_name]
+                self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
 
 
 if __name__ == "__main__":

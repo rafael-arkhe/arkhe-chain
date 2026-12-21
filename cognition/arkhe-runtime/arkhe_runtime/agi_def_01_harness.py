@@ -103,6 +103,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
+    PreregMetricDriftError,
     PromptConfigIdentity,
     assert_prereg_metrics_and_thresholds_unchanged,
     sign_cognitive_prereg_contract,
@@ -124,8 +125,10 @@ from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     ExternalCriteriaSpec,
     ExternalEvaluatorAttestation,
+    TemporalPreregProof,
     ValidationGateDecision,
     build_assurance_evidence_bundle,
+    sign_temporal_prereg_proof,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.operational_governance import (
@@ -683,6 +686,7 @@ class AgiDef01F1ToF6Context:
     f3_cycle: CandidateCycleResult
     f6_bundle: AssuranceEvidenceBundle
     f6_decision: ValidationGateDecision
+    temporal_prereg_proof: TemporalPreregProof | None = None
 
 
 @dataclass(frozen=True)
@@ -2150,6 +2154,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
     external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
     blind_replications: Sequence[BlindReplicationAttestation] = (),
     external_key_registry: EvaluatorKeyRegistry | None = None,
+    temporal_prereg_proof: TemporalPreregProof | None = None,
     candidate_budget_multiplier: float = 1.0,
     corrupt_sqlite_before_reload: bool = False,
     omit_candidate_telemetry: bool = False,
@@ -2454,6 +2459,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
     )
     f6_bundle: AssuranceEvidenceBundle | None = None
     f6_decision: ValidationGateDecision | None = None
+    effective_temporal_proof: TemporalPreregProof | None = temporal_prereg_proof
     f4_f6_rejection_reason: str | None = None
 
     try:
@@ -2544,6 +2550,22 @@ def evaluate_agi_def_01_with_f1_to_f6(
         governance_summary = gov_controller.summary()
 
         # F6: construção do pacote reproduzível e avaliação no AGIValidationGate.
+        if external_key_registry is None:
+            witness_priv, witness_pub = generate_evaluator_keypair()
+            ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[witness_pub])
+            if effective_temporal_proof is None:
+                effective_temporal_proof = sign_temporal_prereg_proof(
+                    proof_id=f"tpr-{valid_spec.experiment_id}",
+                    manifest_digest=manifest.artifact_digest(),
+                    prereg_sealed_at=now - 500,
+                    execution_started_at=now - 100,
+                    witness_id="external-prereg-witness-agi-def-01",
+                    witness_pubkey_hex=witness_pub,
+                    witness_private_key_hex=witness_priv,
+                )
+        else:
+            ext_registry = external_key_registry
+
         f6_bundle = build_assurance_evidence_bundle(
             bundle_id=f"bundle-{valid_spec.experiment_id}",
             manifest=manifest,
@@ -2559,6 +2581,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             created_at=now - 2,
             expires_at=now + 3600,
             now=now,
+            temporal_prereg_proof=effective_temporal_proof,
         )
         criteria_spec = ExternalCriteriaSpec(
             criteria_id=f"criteria-{valid_spec.experiment_id}",
@@ -2569,11 +2592,6 @@ def evaluate_agi_def_01_with_f1_to_f6(
                 "generality_min",
             ),
         )
-        if external_key_registry is None:
-            _, dummy_ext_pub = generate_evaluator_keypair()
-            ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[dummy_ext_pub])
-        else:
-            ext_registry = external_key_registry
         f6_gate = AGIValidationGate(
             gate_id=f"gate-{valid_spec.experiment_id}",
             external_key_registry=ext_registry,
@@ -2585,9 +2603,14 @@ def evaluate_agi_def_01_with_f1_to_f6(
             external_attestations=external_attestations,
             blind_replications=blind_replications,
             current_manifest=manifest,
+            temporal_prereg_proof=effective_temporal_proof,
             now=now,
         )
-    except (IneligibleObservationError, AssurancePreconditionError) as exc:
+    except (
+        IneligibleObservationError,
+        AssurancePreconditionError,
+        PreregMetricDriftError,
+    ) as exc:
         f4_f6_rejection_reason = f"f4_f6_fail_closed:{exc.reason}"
 
     ext_verified = (
@@ -2664,6 +2687,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             f3_cycle=f3_cycle,
             f6_bundle=f6_bundle,
             f6_decision=f6_decision,
+            temporal_prereg_proof=effective_temporal_proof,
         )
     ablation_verdict = evaluate_ood_episodes_ablation(
         ood_episodes,

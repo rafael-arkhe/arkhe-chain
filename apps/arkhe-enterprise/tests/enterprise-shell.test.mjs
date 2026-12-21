@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   PROFILE_PREFERENCE_STORAGE_KEY,
   filterEnterpriseProfiles,
+  formatProfileStatusNote,
   persistProfilePreference,
 } from '../lib/onboarding-draft.ts';
 
@@ -357,5 +358,58 @@ test('perfis save feedback status', () => {
     perfisSource,
     /Perfil aplicado nesta sessão, mas não foi possível salvar no navegador\./,
     'app/perfis/page.tsx must display an actionable fallback notice when browser storage fails',
+  );
+});
+
+test('test_enterprise_dashboard_reflects_verified_representation_basis', () => {
+  assert.equal(
+    formatProfileStatusNote({ kind: 'ECnpj', powers_verified: true }),
+    'Perfil local registrado. Representação legal verificada (ECnpj). Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote({ kind: 'PowerOfAttorney', powers_verified: true }),
+    'Perfil local registrado. Representação legal verificada (PowerOfAttorney). Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote({ kind: 'Qsa', powers_verified: true }),
+    'Perfil local registrado. Representação legal verificada (Qsa). Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote({ kind: '   ', powers_verified: true }),
+    'Perfil local registrado. Representação legal verificada. Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote({ kind: 'ECnpj', powers_verified: false }),
+    'Perfil local registrado. Representação legal não verificada. Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote(undefined),
+    'Perfil local registrado. Representação legal não verificada. Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+  assert.equal(
+    formatProfileStatusNote(null),
+    'Perfil local registrado. Representação legal não verificada. Políticas e âncoras do preset ainda não são executadas pelo runtime.',
+  );
+
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.equal(
+    dashboardSource.includes('Perfil local registrado. Representação legal não verificada.'),
+    false,
+    'enterprise-dashboard.tsx must not render the static contradictory unverified representation note',
+  );
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*formatProfileStatusNote[\s\S]*\}/,
+    'enterprise-dashboard.tsx must export formatProfileStatusNote',
+  );
+  assert.match(
+    dashboardSource,
+    /formatProfileStatusNote\(data\.profile\?\.representation_basis\)/,
+    'enterprise-dashboard.tsx must derive the profile status note from data.profile?.representation_basis',
+  );
+  assert.match(
+    dashboardSource,
+    /data\.profile\?\.representation_basis\?\.powers_verified/,
+    'enterprise-dashboard.tsx must preserve conditional derivation on representation_basis?.powers_verified',
   );
 });

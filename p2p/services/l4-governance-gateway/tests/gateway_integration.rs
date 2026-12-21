@@ -8,8 +8,9 @@ use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, GatewayKeyProvider, HttpGatewayState, IngestRsiRequest,
-    IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, ReplayError,
-    SlhDsaContingencyRequest, SlhDsaContingencyResponse, WeightArtifactManifest,
+    IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, PersistentReplayStore,
+    ReplayError, SlhDsaContingencyCanonicalPayload, SlhDsaContingencyRequest,
+    SlhDsaContingencyResponse, SlhDsaContingencyTrustPolicy, WeightArtifactManifest,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1187,6 +1188,28 @@ async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
     let store_path = temp_store_path("slh_dsa_contingency_http").with_extension("sqlite");
     let _ = std::fs::remove_file(&store_path);
 
+    let seed = [0x42u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
+    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
+        .expect("derivação determinística SLH-DSA-128s");
+    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let commitment = hash_blake3(b"slh-dsa-quorum-root-epoch-2");
+    let valset_hash = hash_blake3(b"emergency-valset-epoch-2").to_hex();
+    let payload = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 2,
+        quorum_root_commitment: *commitment.as_bytes(),
+        new_validator_set_hash: Some(valset_hash.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig = kp
+        .sign_deterministic_with_context(&payload, ctx)
+        .expect("assinatura SLH-DSA-128s válida");
+
+    let trust_policy = SlhDsaContingencyTrustPolicy::with_trusted_signers_and_roots(
+        [hex::encode(&kp.public.key_bytes)],
+        [commitment.to_hex()],
+    );
     let policy =
         RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
     let service = Arc::new(
@@ -1195,7 +1218,8 @@ async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
             policy,
             &store_path,
         )
-        .unwrap(),
+        .unwrap()
+        .with_slh_dsa_trust_policy(trust_policy),
     );
     let app = build_router(HttpGatewayState::new(
         Arc::clone(&service),
@@ -1208,25 +1232,15 @@ async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let seed = [0x42u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
-    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
-        .expect("derivação determinística SLH-DSA-128s");
-    let payload = b"arkhe-l4-slh-dsa-contingency-rotation-epoch-2";
-    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
-    let sig = kp
-        .sign_deterministic_with_context(payload, ctx)
-        .expect("assinatura SLH-DSA-128s válida");
-    let commitment = hash_blake3(b"slh-dsa-quorum-root-epoch-2");
-
     let valid_req = SlhDsaContingencyRequest {
         chain_id: "arkhe-mainnet".to_string(),
         rotation_epoch: 2,
-        payload_hex: hex::encode(payload),
+        payload_hex: hex::encode(&payload),
         public_key_hex: hex::encode(&kp.public.key_bytes),
         signature_hex: hex::encode(&sig.sig_bytes),
         fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
         quorum_root_commitment_hex: commitment.to_hex(),
-        new_validator_set_hash: Some(hash_blake3(b"emergency-valset-epoch-2").to_hex()),
+        new_validator_set_hash: Some(valset_hash),
         issuer: Some("constitutional-quorum-l4".to_string()),
     };
     let valid_body = serde_json::to_string(&valid_req).unwrap();
@@ -1267,7 +1281,7 @@ async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
 
-    // 4. Envelope SLH-DSA-SHA2-128s válido -> 200 OK com persistência WAL e registro de rotação
+    // 4. Envelope SLH-DSA-SHA2-128s válido -> 200 OK com persistência WAL atômica em ambas as tabelas
     let (status, body) = send_raw_http_post(
         addr,
         "/v2/governance/slh-dsa/contingency",
@@ -1311,6 +1325,237 @@ async fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
 
+#[tokio::test]
+async fn test_gateway_rejects_untrusted_slh_dsa_signer_and_unbound_payload() {
+    use tokio::net::TcpListener;
+
+    let fail_closed_store = temp_store_path("slh_dsa_fail_closed_default").with_extension("sqlite");
+    let _ = std::fs::remove_file(&fail_closed_store);
+
+    let trusted_kp =
+        arkhe_crypto::SlhDsa128sKeyPair::from_seed(&[0x61u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN])
+            .expect("derivação determinística SLH-DSA-128s confiável");
+    let untrusted_kp =
+        arkhe_crypto::SlhDsa128sKeyPair::from_seed(&[0x62u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN])
+            .expect("derivação determinística SLH-DSA-128s não autorizada");
+    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let commitment_ep5 = hash_blake3(b"slh-dsa-quorum-root-epoch-5");
+    let valset_ep5 = hash_blake3(b"emergency-valset-epoch-5").to_hex();
+
+    let canonical_ep5 = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 5,
+        quorum_root_commitment: *commitment_ep5.as_bytes(),
+        new_validator_set_hash: Some(valset_ep5.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig_ep5 = trusted_kp
+        .sign_deterministic_with_context(&canonical_ep5, ctx)
+        .expect("assinatura SLH-DSA-128s válida época 5");
+
+    let valid_ep5_req = SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 5,
+        payload_hex: hex::encode(&canonical_ep5),
+        public_key_hex: hex::encode(&trusted_kp.public.key_bytes),
+        signature_hex: hex::encode(&sig_ep5.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment_ep5.to_hex(),
+        new_validator_set_hash: Some(valset_ep5.clone()),
+        issuer: Some("constitutional-quorum-l4".to_string()),
+    };
+
+    // 1. Gateway padrão (política SLH-DSA vazia -> fail-closed) deve rejeitar com 403 sem persistir.
+    {
+        let default_service = Arc::new(
+            L4GatewayService::new(
+                IsolatedGatewayKeystore::generate("gw-slh-fail-closed"),
+                RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]),
+                &fail_closed_store,
+            )
+            .unwrap(),
+        );
+        let app = build_router(HttpGatewayState::new(
+            Arc::clone(&default_service),
+            "slh-hardening-token".to_string(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, body) = send_raw_http_post(
+            addr,
+            "/v2/governance/slh-dsa/contingency",
+            Some("slh-hardening-token"),
+            &serde_json::to_string(&valid_ep5_req).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN.as_u16(),
+            "política SLH-DSA vazia deve falhar fechada com 403 FORBIDDEN: {body}"
+        );
+
+        let inspect = PersistentReplayStore::open(&fail_closed_store).unwrap();
+        assert_eq!(inspect.slh_dsa_contingency_count(), 0);
+        assert_eq!(inspect.slh_dsa_emergency_rotation_count(), 0);
+        server_task.abort();
+    }
+
+    // 2. Gateway com política explícita de signatário confiável.
+    let store_path = temp_store_path("slh_dsa_hardening_http").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+    let trust_policy = SlhDsaContingencyTrustPolicy::with_trusted_signers([hex::encode(
+        &trusted_kp.public.key_bytes,
+    )]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-hardening"),
+            RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]),
+            &store_path,
+        )
+        .unwrap()
+        .with_slh_dsa_trust_policy(trust_policy),
+    );
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        "slh-hardening-token".to_string(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 2a. Chave SLH-DSA não autorizada -> 403 FORBIDDEN sem persistir em nenhuma tabela WAL.
+    let mut untrusted_req = valid_ep5_req.clone();
+    untrusted_req.public_key_hex = hex::encode(&untrusted_kp.public.key_bytes);
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-hardening-token"),
+        &serde_json::to_string(&untrusted_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN.as_u16(),
+        "signatário SLH-DSA não autorizado deve retornar 403 FORBIDDEN: {body}"
+    );
+
+    // 2b. Payload arbitrário sem vínculo canônico de (chain_id, rotation_epoch, quorum_root_commitment, new_validator_set_hash) -> 422.
+    let mut raw_unbound_req = valid_ep5_req.clone();
+    raw_unbound_req.payload_hex = hex::encode(b"payload-arbitrario-nao-vinculado");
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-hardening-token"),
+        &serde_json::to_string(&raw_unbound_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        "payload sem vínculo canônico deve retornar 422 UNPROCESSABLE_ENTITY: {body}"
+    );
+
+    // 2c. Payload assinado válido para época 5, porém adulterando new_validator_set_hash na requisição -> 422.
+    let mut mismatched_valset_req = valid_ep5_req.clone();
+    mismatched_valset_req.new_validator_set_hash =
+        Some(hash_blake3(b"attacker-injected-valset").to_hex());
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-hardening-token"),
+        &serde_json::to_string(&mismatched_valset_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        "divergência de new_validator_set_hash deve retornar 422 UNPROCESSABLE_ENTITY: {body}"
+    );
+
+    let inspect_before = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(inspect_before.slh_dsa_contingency_count(), 0);
+    assert_eq!(inspect_before.slh_dsa_emergency_rotation_count(), 0);
+
+    // 2d. Submissão legítima na época 5 -> 200 OK e gravação atômica nas duas tabelas WAL.
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-hardening-token"),
+        &serde_json::to_string(&valid_ep5_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK.as_u16(),
+        "envelope canônico legítimo na época 5 deve retornar 200 OK: {body}"
+    );
+    let resp_ep5: SlhDsaContingencyResponse = serde_json::from_str(&body).unwrap();
+    assert!(resp_ep5.emergency_rotation_recorded);
+    assert_eq!(resp_ep5.entry.rotation_epoch, 5);
+
+    let inspect_after_ep5 = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(inspect_after_ep5.slh_dsa_contingency_count(), 1);
+    assert_eq!(inspect_after_ep5.slh_dsa_emergency_rotation_count(), 1);
+
+    // 2e. Submissão com rotation_epoch regressiva (época 4 após época 5), mesmo com assinatura válida
+    //     e payload canônico válido -> 409 CONFLICT sem persistir em nenhuma tabela WAL.
+    let commitment_ep4 = hash_blake3(b"slh-dsa-quorum-root-epoch-4");
+    let valset_ep4 = hash_blake3(b"emergency-valset-epoch-4").to_hex();
+    let canonical_ep4 = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 4,
+        quorum_root_commitment: *commitment_ep4.as_bytes(),
+        new_validator_set_hash: Some(valset_ep4.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig_ep4 = trusted_kp
+        .sign_deterministic_with_context(&canonical_ep4, ctx)
+        .expect("assinatura SLH-DSA-128s válida época 4");
+    let regressive_ep4_req = SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 4,
+        payload_hex: hex::encode(&canonical_ep4),
+        public_key_hex: hex::encode(&trusted_kp.public.key_bytes),
+        signature_hex: hex::encode(&sig_ep4.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment_ep4.to_hex(),
+        new_validator_set_hash: Some(valset_ep4),
+        issuer: Some("constitutional-quorum-l4".to_string()),
+    };
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some("slh-hardening-token"),
+        &serde_json::to_string(&regressive_ep4_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT.as_u16(),
+        "rotation_epoch regressiva após época 5 deve retornar 409 CONFLICT: {body}"
+    );
+
+    let inspect_final = PersistentReplayStore::open(&store_path).unwrap();
+    assert_eq!(inspect_final.slh_dsa_contingency_count(), 1);
+    assert_eq!(inspect_final.slh_dsa_emergency_rotation_count(), 1);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&fail_closed_store);
+    let _ = std::fs::remove_file(fail_closed_store.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(fail_closed_store.with_extension("sqlite-shm"));
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
 #[test]
 fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
     let store_path = temp_store_path("slh_dsa_restart_replay").with_extension("sqlite");
@@ -1321,22 +1566,32 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
     let seed = [0x55u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
     let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
         .expect("derivação determinística SLH-DSA-128s");
+    let trust_policy =
+        SlhDsaContingencyTrustPolicy::with_trusted_signers([hex::encode(&kp.public.key_bytes)]);
     let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
-    let payload_ep1 = b"arkhe-l4-contingency-restart-epoch-1";
-    let sig_ep1 = kp
-        .sign_deterministic_with_context(payload_ep1, ctx)
-        .expect("assinatura SLH-DSA-128s época 1");
     let commitment_ep1 = hash_blake3(b"slh-dsa-restart-quorum-root-1");
+    let valset_ep1 = hash_blake3(b"emergency-valset-restart-1").to_hex();
+    let payload_ep1 = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        quorum_root_commitment: *commitment_ep1.as_bytes(),
+        new_validator_set_hash: Some(valset_ep1.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig_ep1 = kp
+        .sign_deterministic_with_context(&payload_ep1, ctx)
+        .expect("assinatura SLH-DSA-128s época 1");
 
     let req_ep1 = SlhDsaContingencyRequest {
         chain_id: "arkhe-mainnet".to_string(),
         rotation_epoch: 1,
-        payload_hex: hex::encode(payload_ep1),
+        payload_hex: hex::encode(&payload_ep1),
         public_key_hex: hex::encode(&kp.public.key_bytes),
         signature_hex: hex::encode(&sig_ep1.sig_bytes),
         fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
         quorum_root_commitment_hex: commitment_ep1.to_hex(),
-        new_validator_set_hash: Some(hash_blake3(b"emergency-valset-restart-1").to_hex()),
+        new_validator_set_hash: Some(valset_ep1),
         issuer: Some("constitutional-quorum-restart".to_string()),
     };
 
@@ -1347,7 +1602,8 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
             policy.clone(),
             &store_path,
         )
-        .unwrap();
+        .unwrap()
+        .with_slh_dsa_trust_policy(trust_policy.clone());
         let resp = gw1
             .submit_slh_dsa_contingency(req_ep1.clone())
             .expect("primeiro envelope SLH-DSA deve ser aceito");
@@ -1361,7 +1617,8 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
         policy,
         &store_path,
     )
-    .unwrap();
+    .unwrap()
+    .with_slh_dsa_trust_policy(trust_policy);
 
     // 1. Replay exato do mesmo envelope após reinício deve falhar explicitamente.
     let exact_replay_err = gw2.submit_slh_dsa_contingency(req_ep1);
@@ -1377,14 +1634,21 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
     );
 
     // 2. Envelope distinto para a mesma (chain_id, rotation_epoch) também deve falhar.
-    let payload_ep1_alt = b"arkhe-l4-contingency-restart-epoch-1-alt";
+    let payload_ep1_alt = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        quorum_root_commitment: *commitment_ep1.as_bytes(),
+        new_validator_set_hash: None,
+    }
+    .to_canonical_bytes()
+    .unwrap();
     let sig_ep1_alt = kp
-        .sign_deterministic_with_context(payload_ep1_alt, ctx)
+        .sign_deterministic_with_context(&payload_ep1_alt, ctx)
         .expect("assinatura SLH-DSA-128s alternativa época 1");
     let same_epoch_err = gw2.submit_slh_dsa_contingency(SlhDsaContingencyRequest {
         chain_id: "arkhe-mainnet".to_string(),
         rotation_epoch: 1,
-        payload_hex: hex::encode(payload_ep1_alt),
+        payload_hex: hex::encode(&payload_ep1_alt),
         public_key_hex: hex::encode(&kp.public.key_bytes),
         signature_hex: hex::encode(&sig_ep1_alt.sig_bytes),
         fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
@@ -1405,22 +1669,30 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
         "mesma (chain_id, rotation_epoch) após reinício deve falhar, obtido: {same_epoch_err:?}"
     );
 
-    // 3. Nova época (rotation_epoch = 2) com envelope distinto deve ser aceita normalmente.
-    let payload_ep2 = b"arkhe-l4-contingency-restart-epoch-2";
-    let sig_ep2 = kp
-        .sign_deterministic_with_context(payload_ep2, ctx)
-        .expect("assinatura SLH-DSA-128s época 2");
+    // 3. Nova época (rotation_epoch = 2) com envelope canônico distinto deve ser aceita normalmente.
     let commitment_ep2 = hash_blake3(b"slh-dsa-restart-quorum-root-2");
+    let valset_ep2 = hash_blake3(b"emergency-valset-restart-2").to_hex();
+    let payload_ep2 = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 2,
+        quorum_root_commitment: *commitment_ep2.as_bytes(),
+        new_validator_set_hash: Some(valset_ep2.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig_ep2 = kp
+        .sign_deterministic_with_context(&payload_ep2, ctx)
+        .expect("assinatura SLH-DSA-128s época 2");
     let resp_ep2 = gw2
         .submit_slh_dsa_contingency(SlhDsaContingencyRequest {
             chain_id: "arkhe-mainnet".to_string(),
             rotation_epoch: 2,
-            payload_hex: hex::encode(payload_ep2),
+            payload_hex: hex::encode(&payload_ep2),
             public_key_hex: hex::encode(&kp.public.key_bytes),
             signature_hex: hex::encode(&sig_ep2.sig_bytes),
             fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
             quorum_root_commitment_hex: commitment_ep2.to_hex(),
-            new_validator_set_hash: Some(hash_blake3(b"emergency-valset-restart-2").to_hex()),
+            new_validator_set_hash: Some(valset_ep2),
             issuer: Some("constitutional-quorum-restart".to_string()),
         })
         .expect("nova época SLH-DSA após reinício deve ser aceita");

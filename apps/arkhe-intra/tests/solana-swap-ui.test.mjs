@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -190,3 +191,82 @@ test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+function loadReadGatewayResponse(compSource) {
+  const start = compSource.indexOf('export type GatewayResponseResult');
+  const end = compSource.indexOf('\nexport function SolanaSwapVerifier');
+  assert.ok(start !== -1 && end !== -1 && end > start, 'solana-swap-verifier.tsx must export readGatewayResponse before SolanaSwapVerifier');
+  const tsSlice = compSource.slice(start, end);
+  const jsSlice = stripTypeScriptTypes(tsSlice).replace(/\bexport\s+/g, '');
+  return new Function(`${jsSlice}\nreturn readGatewayResponse;`)();
+}
+
+test('test_solana_swap_verifier_handles_non_json_error_and_stale_tab_race', async () => {
+  const compPath = resolve(ROOT, 'components/solana-swap-verifier.tsx');
+  const comp = readFileSync(compPath, 'utf8');
+  const readGatewayResponse = loadReadGatewayResponse(comp);
+
+  // 1. Parsing seguro de corpo HTML 502 (sem lançar SyntaxError e sanitizando tags)
+  const html502 = new Response('<html><body><h1>502 Bad Gateway</h1><p>nginx/1.25</p></body></html>', {
+    status: 502,
+    headers: { 'Content-Type': 'text/html' },
+  });
+  const parsedHtml = await readGatewayResponse(html502);
+  assert.equal(parsedHtml.nonJson, true);
+  assert.equal(parsedHtml.data.status, 502);
+  assert.equal(parsedHtml.data.nonJson, true);
+  assert.match(parsedHtml.data.error, /^HTTP 502:/);
+  assert.ok(parsedHtml.data.error.includes('502 Bad Gateway'), '502 fallback must include sanitized snippet');
+  assert.equal(parsedHtml.data.error.includes('<html'), false, '502 fallback must strip HTML tags');
+  assert.equal(parsedHtml.data.error.includes('<h1>'), false, '502 fallback must strip HTML tags');
+
+  // 2. Parsing seguro de corpo texto puro 504 e corpo vazio 502
+  const text504 = new Response('Gateway Timeout upstream', {
+    status: 504,
+    headers: { 'Content-Type': 'text/plain' },
+  });
+  const parsedText = await readGatewayResponse(text504);
+  assert.equal(parsedText.nonJson, true);
+  assert.match(parsedText.data.error, /^HTTP 504:/);
+  assert.ok(parsedText.data.error.includes('Gateway Timeout upstream'));
+
+  const empty502 = new Response('', { status: 502 });
+  const parsedEmpty = await readGatewayResponse(empty502);
+  assert.equal(parsedEmpty.nonJson, true);
+  assert.match(parsedEmpty.data.error, /^HTTP 502:/);
+
+  // 3. Preserva parsing JSON válido (200 e erro JSON 403)
+  const okJson = new Response(JSON.stringify({ ok: true, count: 3 }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  assert.deepEqual(await readGatewayResponse(okJson), { data: { ok: true, count: 3 }, nonJson: false });
+
+  const errJson = new Response(JSON.stringify({ error: 'Origem inválida.' }), {
+    status: 403,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  assert.deepEqual(await readGatewayResponse(errJson), { data: { error: 'Origem inválida.' }, nonJson: false });
+
+  // 4. callGateway usa readGatewayResponse(resp) em vez de await resp.json()
+  assert.equal(comp.includes('await resp.json()'), false, 'callGateway must not call await resp.json() directly');
+  assert.ok(comp.includes('await readGatewayResponse(resp)'), 'callGateway must parse gateway responses via readGatewayResponse(resp)');
+
+  // 5. AbortController + contador de geração (requestSeqRef) contra corrida ao trocar aba ou desmontar
+  assert.ok(comp.includes('abortControllerRef'), 'SolanaSwapVerifier must keep an AbortController ref');
+  assert.ok(comp.includes('requestSeqRef'), 'SolanaSwapVerifier must track request generation via requestSeqRef');
+  assert.ok(comp.includes('new AbortController()'), 'callGateway must create an AbortController per request');
+  assert.ok(comp.includes('signal: controller.signal'), 'fetch must receive controller.signal');
+  assert.match(comp, /abortControllerRef\.current\??\.abort\(\)/, 'in-flight requests must be aborted on tab switch / new request / unmount');
+  assert.match(comp, /useEffect\(\(\) =>[\s\S]*?abort\(\)/, 'unmount cleanup must abort in-flight requests');
+  assert.match(comp, /seq !== requestSeqRef\.current/, 'stale responses from previous tab/request must be ignored');
+  assert.ok(comp.includes("'AbortError'"), 'aborted fetch errors must be ignored cleanly');
+
+  // 6. Semântica acessível WAI-ARIA tablist / tab / aria-selected nos 3 botões de aba
+  assert.ok(comp.includes('role="tablist"'), 'tab container must expose role="tablist"');
+  assert.equal((comp.match(/role="tab"/g) || []).length, 3, 'all 3 tab buttons must expose role="tab"');
+  assert.ok(comp.includes("aria-selected={tab === 'evaluate'}"), 'evaluate tab must expose aria-selected');
+  assert.ok(comp.includes("aria-selected={tab === 'reconcile'}"), 'reconcile tab must expose aria-selected');
+  assert.ok(comp.includes("aria-selected={tab === 'gateway'}"), 'gateway tab must expose aria-selected');
+});
+

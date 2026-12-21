@@ -1,9 +1,9 @@
 'use client';
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, StopCircle } from 'lucide-react';
-import { api, signLocally, signHexLocally } from '@/lib/client';
+import { api, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
   type DevelopmentOverview as Overview,
@@ -171,6 +171,22 @@ function DevelopmentWorkbench() {
       setError(e instanceof Error ? e.message : 'Operação indisponível.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handlePemFileChange(
+    event: ChangeEvent<HTMLInputElement>,
+    onLoaded: (pem: string) => void,
+  ) {
+    try {
+      const pem = await readValidatedPemFile(event.target.files?.[0]);
+      onLoaded(pem);
+      setError('');
+    } catch {
+      onLoaded('');
+      setError('Selecione uma chave PEM de até 2 KiB.');
+    } finally {
+      event.target.value = '';
     }
   }
 
@@ -420,14 +436,7 @@ function DevelopmentWorkbench() {
                           id="development-key"
                           type="file"
                           accept=".pem"
-                          onChange={event => {
-                            const file = event.target.files?.[0];
-                            if (file && file.size <= 2048) void file.text().then(setGovernancePem);
-                            else {
-                              setGovernancePem('');
-                              setError('Selecione uma chave PEM de até 2 KiB.');
-                            }
-                          }}
+                          onChange={event => void handlePemFileChange(event, setGovernancePem)}
                         />
                         <button
                           className="button"
@@ -634,11 +643,7 @@ function DevelopmentWorkbench() {
                       id="native-preview-key"
                       type="file"
                       accept=".pem"
-                      onChange={event => {
-                        const file = event.target.files?.[0];
-                        if (file && file.size <= 2048) void file.text().then(setReviewerPem);
-                        else setReviewerPem('');
-                      }}
+                      onChange={event => void handlePemFileChange(event, setReviewerPem)}
                     />
                     <button
                       className="button"

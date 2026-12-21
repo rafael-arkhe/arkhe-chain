@@ -23,6 +23,7 @@ agi-n1 = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
+    "tokenizers>=0.20,<1.0",
 ]
 pretrain = [
     "torch>=2.2",

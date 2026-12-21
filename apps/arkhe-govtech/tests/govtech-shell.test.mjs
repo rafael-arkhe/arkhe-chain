@@ -351,3 +351,63 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
     'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
   );
 });
+
+test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{[\s\S]*?\};/);
+  assert.ok(changeTabMatch, 'changeTab deve existir em components/govtech-app.tsx');
+  const changeTabSrc = changeTabMatch[0];
+
+  assert.match(
+    changeTabSrc,
+    /setError\(\s*['"]['"]\s*\)/,
+    'changeTab deve limpar error ao trocar de aba',
+  );
+  assert.match(
+    changeTabSrc,
+    /setSuccess\(\s*['"]['"]\s*\)/,
+    'changeTab deve limpar success ao trocar de aba',
+  );
+
+  const fileInputMatch = appSrc.match(
+    /<input type="file"[^>]*onChange=\{async e => \{([\s\S]*?)\s*\}\}\s*\/>/,
+  );
+  assert.ok(
+    fileInputMatch,
+    'seletor de arquivo JSON deve existir na aba verify de components/govtech-app.tsx',
+  );
+  const onChangeBody = fileInputMatch[1];
+
+  const setErrorMatch = onChangeBody.match(/setError\(\s*['"]['"]\s*\)/);
+  const setSuccessClearMatch = onChangeBody.match(/setSuccess\(\s*['"]['"]\s*\)/);
+  const filesIdx = onChangeBody.indexOf('e.target.files');
+  const readFileIdx = onChangeBody.indexOf('f.text()');
+
+  assert.ok(
+    setErrorMatch,
+    "onChange do <input type=\"file\"> deve chamar setError('') antes da leitura do arquivo",
+  );
+  assert.ok(
+    setSuccessClearMatch,
+    "onChange do <input type=\"file\"> deve chamar setSuccess('') antes da leitura do arquivo",
+  );
+  assert.ok(
+    filesIdx !== -1 && readFileIdx !== -1,
+    'onChange do <input type="file"> deve ler o arquivo selecionado',
+  );
+  assert.ok(
+    setErrorMatch.index < filesIdx && setErrorMatch.index < readFileIdx,
+    'onChange do <input type="file"> deve limpar error antes da leitura do arquivo',
+  );
+  assert.ok(
+    setSuccessClearMatch.index < filesIdx && setSuccessClearMatch.index < readFileIdx,
+    'onChange do <input type="file"> deve limpar success antes da leitura do arquivo',
+  );
+  assert.match(
+    onChangeBody,
+    /finally\s*\{[^}]*e\.target\.value\s*=\s*['"]['"]\s*;?[^}]*\}/,
+    "onChange do <input type=\"file\"> deve executar e.target.value = '' no bloco finally",
+  );
+});
+

@@ -2,6 +2,7 @@ use arkhe_ann_spec::RsiVerificationPolicy;
 use l4_governance_gateway::http::{default_max_concurrent_ingest, DEFAULT_INGEST_PERMIT_TIMEOUT};
 use l4_governance_gateway::{
     build_router, HttpGatewayState, IsolatedGatewayKeystore, L4GatewayService,
+    SlhDsaContingencyTrustPolicy,
 };
 use std::env;
 use std::net::SocketAddr;
@@ -110,6 +111,24 @@ async fn main() {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
+    let trusted_slh_dsa_pubkeys: Vec<String> = env::var("ARKHE_TRUSTED_SLH_DSA_PUBKEYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let trusted_slh_dsa_quorum_roots: Vec<String> = env::var("ARKHE_TRUSTED_SLH_DSA_QUORUM_ROOTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let slh_dsa_trust_policy = SlhDsaContingencyTrustPolicy::with_trusted_signers_and_roots(
+        trusted_slh_dsa_pubkeys,
+        trusted_slh_dsa_quorum_roots,
+    );
 
     if bearer_token.is_empty() {
         tracing::warn!(
@@ -118,6 +137,11 @@ async fn main() {
     }
     if trusted_pubkeys.is_empty() {
         tracing::warn!("ARKHE_TRUSTED_NOSTR_PUBKEYS vazio; eventos Nostr falharão fechados (403)");
+    }
+    if slh_dsa_trust_policy.is_empty() {
+        tracing::warn!(
+            "ARKHE_TRUSTED_SLH_DSA_PUBKEYS vazio; contingência SLH-DSA falhará fechada (403)"
+        );
     }
 
     let keystore = if ephemeral_dev {
@@ -178,7 +202,7 @@ async fn main() {
 
     let policy = RsiVerificationPolicy::with_training_defaults(trusted_pubkeys);
     let service = match L4GatewayService::new(keystore, policy, &replay_store_path) {
-        Ok(svc) => Arc::new(svc),
+        Ok(svc) => Arc::new(svc.with_slh_dsa_trust_policy(slh_dsa_trust_policy)),
         Err(err) => {
             tracing::error!(
                 service = "l4-governance-gateway",

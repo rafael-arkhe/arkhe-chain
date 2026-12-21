@@ -1392,6 +1392,7 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
     assert spec_loader is not None and spec_loader.loader is not None
     bench_mod = importlib.util.module_from_spec(spec_loader)
     spec_loader.loader.exec_module(bench_mod)
+    assert not hasattr(bench_mod, "compute_fertility")
 
     # Constrói dois shards F1 sintéticos (JSONL pt-BR e TXT código) a partir do corpus congelado
     corpus_records = [
@@ -1435,6 +1436,9 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
         assert entry["pt_br_fertility"] > 0.0
         assert entry["code_fertility"] > 0.0
         assert len(entry["frozen_sha256"]) == 64
+        assert len(entry["fertility_report_digest"]) == 64
+        assert entry["corpus_sha256"] == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+        assert entry["single_digit_split_rate"] == 1.0
         tok_file = artifacts_64k[label]
         assert tok_file.is_file()
         assert hashlib.sha256(tok_file.read_bytes()).hexdigest() == entry["frozen_sha256"]
@@ -1463,10 +1467,14 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
     )
     validate_pretraining_data_contract(f1_contract_3b)
 
-    # 32k emite spec F1 válido para escala <1B (0.5B), mas é rejeitado fail-closed em escala 3B
+    # 32k emite spec F1 medido válido para escala <1B (0.5B), mas é rejeitado fail-closed em escala 3B
     report_32k_sub1b = replace(report_64k, model_scale_billions=0.5, selected_vocab_size=32_000)
-    spec_32k = report_32k_sub1b.selected_tokenizer_spec()
+    spec_32k = report_32k_sub1b.selected_tokenizer_spec(require_measured=True)
     assert spec_32k.vocab_size == 32_000
+    assert spec_32k.measured_from_report is True
+    assert spec_32k.fertility_report_digest is not None
+    assert spec_32k.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert spec_32k.single_digit_split_rate == 1.0
     validate_pretraining_data_contract(
         replace(f1_contract_3b, model_scale_billions=0.5, tokenizer=spec_32k)
     )
@@ -1755,23 +1763,34 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
         min_frequency=2,
     )
 
-    assert measured_spec.measured_from_report is True
-    assert measured_spec.fertility_report_digest is not None
-    assert measured_spec.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
-    assert measured_spec.code_fertility is not None and measured_spec.code_fertility > 0.0
-    assert measured_spec.single_digit_split_rate == 1.0
+    assert not hasattr(bench_mod, "compute_fertility")
+    assert all(
+        entry.fertility_report_digest is not None
+        and entry.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+        and entry.single_digit_split_rate == 1.0
+        for entry in report.results
+    )
+
+    # report.selected_tokenizer_spec() emite diretamente FrozenBpeTokenizerSpec medido via from_measured_report()
+    direct_spec = report.selected_tokenizer_spec()
+    assert direct_spec == measured_spec
+    assert direct_spec.measured_from_report is True
+    assert direct_spec.fertility_report_digest is not None
+    assert direct_spec.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert direct_spec.code_fertility is not None and direct_spec.code_fertility > 0.0
+    assert direct_spec.single_digit_split_rate == 1.0
 
     report_json = json.loads(artifacts["report"].read_text(encoding="utf-8"))
     assert (
         report_json["selected_tokenizer_spec"]["fertility_report_digest"]
-        == measured_spec.fertility_report_digest
+        == direct_spec.fertility_report_digest
     )
     assert (
         report_json["measured_fertility_report"]["report_digest"]
-        == measured_spec.fertility_report_digest
+        == direct_spec.fertility_report_digest
     )
 
-    # Verifica falhas fail-closed do adaptador to_measured_frozen_spec()
+    # Verifica falhas fail-closed de to_frozen_spec() e to_measured_frozen_spec()
     selected_entry = report.selected_entry()
     with pytest.raises(ExperimentContractError) as exc_wrong_type:
         selected_entry.to_measured_frozen_spec("not-a-report")  # type: ignore[arg-type]
@@ -1793,7 +1812,7 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
         selected_entry.to_measured_frozen_spec(mismatched_report)
     assert exc_vocab.value.reason == "fertility_report_vocab_size_mismatch"
 
-    # Consumidor real: PretrainingPromotionGate.evaluate()
+    # Consumidor real: PretrainingPromotionGate.evaluate() alimentado com report.selected_tokenizer_spec()
     _, eval_pub = generate_evaluator_keypair()
     _, exec_pub = generate_evaluator_keypair()
     base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
@@ -1811,7 +1830,7 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             observed_overlap_ratio=0.0,
             max_overlap_ratio=0.0,
         ),
-        tokenizer=measured_spec,
+        tokenizer=direct_spec,
     )
     measured_manifest = replace(
         base_manifest,
@@ -1845,8 +1864,18 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     assert "unmeasured_tokenizer_fertility" not in decision_ok.reasons
     assert decision_ok.global_agi_validated is False
 
-    # Controle negativo: spec sem to_measured_frozen_spec() falha com unmeasured_tokenizer_fertility
-    unmeasured_spec = selected_entry.to_frozen_spec()
+    # Controle negativo 1: entrada sem campos medidos falha em require_measured=True e no gate
+    unmeasured_entry = replace(
+        selected_entry,
+        fertility_report_digest=None,
+        corpus_sha256=None,
+        single_digit_split_rate=None,
+    )
+    with pytest.raises(ExperimentContractError) as exc_req_measured:
+        unmeasured_entry.to_frozen_spec(require_measured=True)
+    assert exc_req_measured.value.reason == "unmeasured_tokenizer_fertility"
+
+    unmeasured_spec = unmeasured_entry.to_frozen_spec()
     unmeasured_manifest = replace(
         measured_manifest,
         pretraining_data_contract=replace(measured_data_contract, tokenizer=unmeasured_spec),
@@ -1863,3 +1892,62 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     )
     assert decision_rejected.eligible is False
     assert "unmeasured_tokenizer_fertility" in decision_rejected.reasons
+
+    # Controle negativo 2: digest adulterado é rejeitado fail-closed em to_frozen_spec() e no gate
+    tampered_digest = "f" * 64 if direct_spec.fertility_report_digest != "f" * 64 else "e" * 64
+    with pytest.raises(ExperimentContractError) as exc_tampered_entry:
+        replace(selected_entry, fertility_report_digest=tampered_digest).to_frozen_spec()
+    assert exc_tampered_entry.value.reason == "fertility_report_digest_mismatch"
+
+    tampered_digest_spec = replace(direct_spec, fertility_report_digest=tampered_digest)
+    tampered_digest_manifest = replace(
+        measured_manifest,
+        pretraining_data_contract=replace(measured_data_contract, tokenizer=tampered_digest_spec),
+    )
+    decision_tampered_digest = gate.evaluate(
+        measured_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=tampered_digest_manifest,
+        now=1_760_000_200,
+    )
+    assert decision_tampered_digest.eligible is False
+    assert "fertility_report_digest_mismatch" in decision_tampered_digest.reasons
+
+    # Controle negativo 3: single_digit_split_rate adulterado (< 1.0) é rejeitado fail-closed no gate
+    bad_digit_report = TokenizerFertilityReport(
+        corpus_sha256=DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        pt_br_fertility=direct_spec.pt_br_fertility,
+        code_fertility=direct_spec.code_fertility,
+        single_digit_split_rate=0.5,
+        vocab_size=direct_spec.vocab_size,
+        report_digest="0" * 64,
+    )
+    bad_digit_digest = bad_digit_report.expected_report_digest()
+    with pytest.raises(ExperimentContractError) as exc_bad_digit_entry:
+        replace(
+            selected_entry,
+            single_digit_split_rate=0.5,
+            fertility_report_digest=bad_digit_digest,
+        ).to_frozen_spec()
+    assert exc_bad_digit_entry.value.reason == "multi_digit_grouping_rejected"
+
+    tampered_digit_spec = replace(
+        direct_spec,
+        single_digit_split_rate=0.5,
+        fertility_report_digest=bad_digit_digest,
+    )
+    tampered_digit_manifest = replace(
+        measured_manifest,
+        pretraining_data_contract=replace(measured_data_contract, tokenizer=tampered_digit_spec),
+    )
+    decision_tampered_digit = gate.evaluate(
+        measured_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=tampered_digit_manifest,
+        now=1_760_000_200,
+    )
+    assert decision_tampered_digit.eligible is False
+    assert "multi_digit_grouping_rejected" in decision_tampered_digit.reasons
+
+    # Modo CLI --ci-check executa verificação autocontida sem --output-dir
+    assert bench_mod.main(["--ci-check"]) == 0
