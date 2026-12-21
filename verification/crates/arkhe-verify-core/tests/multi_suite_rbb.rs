@@ -1,10 +1,10 @@
 #![cfg(feature = "rbb-pqc")]
-//! Cross-suite golden vector and downgrade rejection tests for `arkhe-verify-core`
-//! RBB checkpoints (`profile_id == 1` ML-DSA-44 and `profile_id == 2` ML-DSA-65).
+//! Testes de rejeição fail-closed de `profile_id == 1` (ML-DSA-44 aposentado)
+//! e aceitação de `profile_id == 2` (ML-DSA-65) em checkpoints RBB de `arkhe-verify-core`.
 
 use arkhe_pqc_core::{keygen_ml_dsa_44_from_seed, keygen_ml_dsa_65_from_seed};
 use arkhe_verify_core::rbb::{
-    trust::{verify_hybrid_with_policy, HybridKey},
+    trust::{verify_hybrid_for_profile, verify_hybrid_with_policy, HybridKey},
     Envelope, Error, Header, MLDSA_CONTEXT, PROFILE_ML_DSA_44, PROFILE_ML_DSA_65,
 };
 use arkhe_verify_primitives::{
@@ -73,7 +73,8 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
         ed25519: ed_pk,
         mldsa: pk44_bytes,
     };
-    // Accepted under RBB compatibility policy, rejected under mldsa65_only (downgrade protection).
+    // Perfil 1 (ML-DSA-44) está formalmente aposentado: deve ser rejeitado de forma
+    // fail-closed com Err(Error::Profile) sob qualquer política (inclusive rbb_compat).
     assert_eq!(
         verify_hybrid_with_policy(
             &key44,
@@ -84,7 +85,7 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
             SuiteId::MlDsa44,
             &SuitePolicy::rbb_compat(),
         ),
-        Ok(())
+        Err(Error::Profile)
     );
     assert_eq!(
         verify_hybrid_with_policy(
@@ -95,6 +96,17 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
             MLDSA_CONTEXT,
             SuiteId::MlDsa44,
             &SuitePolicy::mldsa65_only(),
+        ),
+        Err(Error::Profile)
+    );
+    assert_eq!(
+        verify_hybrid_for_profile(
+            PROFILE_ML_DSA_44,
+            &key44,
+            &id44,
+            &ed_sig44,
+            &ml_sig44,
+            MLDSA_CONTEXT,
         ),
         Err(Error::Profile)
     );
@@ -131,6 +143,17 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
             MLDSA_CONTEXT,
             SuiteId::MlDsa65,
             &SuitePolicy::mldsa65_only(),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        verify_hybrid_for_profile(
+            PROFILE_ML_DSA_65,
+            &key65,
+            &id65,
+            &ed_sig65,
+            &ml_sig65,
+            MLDSA_CONTEXT,
         ),
         Ok(())
     );

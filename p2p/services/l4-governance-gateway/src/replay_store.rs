@@ -1,5 +1,6 @@
 use arkhe_governance_journal::{
     GovernanceReplayJournal, ReplayJournalError, SlhDsaContingencyEntry,
+    SlhDsaContingencyTrustPolicy, SlhDsaEmergencyRotationParams,
 };
 use std::path::Path;
 use thiserror::Error;
@@ -30,6 +31,18 @@ pub enum ReplayError {
         chain_id: String,
         rotation_epoch: u64,
     },
+    #[error(
+        "época de rotação SLH-DSA não monotônica para chain_id='{chain_id}': rotation_epoch ({rotation_epoch}) <= max_recorded_epoch ({max_recorded_epoch})"
+    )]
+    NonMonotonicRotationEpoch {
+        chain_id: String,
+        rotation_epoch: u64,
+        max_recorded_epoch: u64,
+    },
+    #[error("signatário ou raiz de quórum SLH-DSA não confiável (fail-closed): {0}")]
+    UntrustedSlhDsaSigner(String),
+    #[error("payload de contingência SLH-DSA sem vínculo criptográfico canônico: {0}")]
+    UnboundSlhDsaPayload(String),
     #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
     InvalidSlhDsaEnvelope(String),
     #[error("campo obrigatório inválido ou vazio no diário de repetição: {0}")]
@@ -69,6 +82,17 @@ impl From<ReplayJournalError> for ReplayError {
                 chain_id,
                 rotation_epoch,
             },
+            ReplayJournalError::NonMonotonicRotationEpoch {
+                chain_id,
+                rotation_epoch,
+                max_recorded_epoch,
+            } => Self::NonMonotonicRotationEpoch {
+                chain_id,
+                rotation_epoch,
+                max_recorded_epoch,
+            },
+            ReplayJournalError::UntrustedSlhDsaSigner(msg) => Self::UntrustedSlhDsaSigner(msg),
+            ReplayJournalError::UnboundSlhDsaPayload(msg) => Self::UnboundSlhDsaPayload(msg),
             ReplayJournalError::DuplicateConstitutionalEvidence(digest) => Self::Persistence(
                 format!("INV-ARKHE-07 violado: replay de evidência constitucional ({digest})"),
             ),
@@ -196,36 +220,6 @@ impl PersistentReplayStore {
         Ok(())
     }
 
-    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
-    /// `SLH-DSA-SHA2-128s` no diário SQLite WAL com proteção anti-replay por
-    /// `envelope_hash` e `(chain_id, rotation_epoch)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_record_slh_dsa_contingency_envelope(
-        &mut self,
-        chain_id: &str,
-        rotation_epoch: u64,
-        payload: &[u8],
-        public_key: &[u8],
-        signature: &[u8],
-        fips205_context: &[u8],
-        quorum_root_commitment: [u8; 32],
-        recorded_at: u64,
-    ) -> Result<SlhDsaContingencyEntry, ReplayError> {
-        let entry = self
-            .journal
-            .verify_and_record_slh_dsa_contingency_envelope(
-                chain_id,
-                rotation_epoch,
-                payload,
-                public_key,
-                signature,
-                fips205_context,
-                quorum_root_commitment,
-                recorded_at,
-            )?;
-        Ok(entry)
-    }
-
     /// Registra atomicamente uma rotação emergencial constitucional SLH-DSA (I-WG-06)
     /// impondo unicidade por `envelope_hash` e `(chain_id, rotation_epoch)`.
     #[allow(clippy::too_many_arguments)]
@@ -249,6 +243,38 @@ impl PersistentReplayStore {
             issuer,
         )?;
         Ok(())
+    }
+
+    /// Verifica off-chain (FIPS 205), valida política de confiança/payload canônico/monotonicidade
+    /// e persiste atomicamente o envelope de contingência e eventual rotação emergencial sob
+    /// uma única transação SQLite `BEGIN IMMEDIATE`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_record_slh_dsa_contingency_atomic(
+        &mut self,
+        chain_id: &str,
+        rotation_epoch: u64,
+        payload: &[u8],
+        public_key: &[u8],
+        signature: &[u8],
+        fips205_context: &[u8],
+        quorum_root_commitment: [u8; 32],
+        recorded_at: u64,
+        trust_policy: &SlhDsaContingencyTrustPolicy,
+        emergency_rotation: Option<&SlhDsaEmergencyRotationParams>,
+    ) -> Result<(SlhDsaContingencyEntry, bool), ReplayError> {
+        let outcome = self.journal.verify_and_record_slh_dsa_contingency_atomic(
+            chain_id,
+            rotation_epoch,
+            payload,
+            public_key,
+            signature,
+            fips205_context,
+            quorum_root_commitment,
+            recorded_at,
+            trust_policy,
+            emergency_rotation,
+        )?;
+        Ok(outcome)
     }
 
     pub fn slh_dsa_contingency_count(&self) -> usize {

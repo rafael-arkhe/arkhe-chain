@@ -385,9 +385,12 @@ async fn slh_dsa_contingency_handler<K: GatewayKeyProvider + 'static>(
             let status = match &err {
                 GatewayError::InvalidRequest(_)
                 | GatewayError::Replay(ReplayError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
-                GatewayError::Replay(ReplayError::InvalidSlhDsaEnvelope(_)) => {
-                    StatusCode::UNPROCESSABLE_ENTITY
+                GatewayError::Replay(ReplayError::UntrustedSlhDsaSigner(_)) => {
+                    StatusCode::FORBIDDEN
                 }
+                GatewayError::Replay(
+                    ReplayError::InvalidSlhDsaEnvelope(_) | ReplayError::UnboundSlhDsaPayload(_),
+                ) => StatusCode::UNPROCESSABLE_ENTITY,
                 GatewayError::Replay(ReplayError::Persistence(_)) => {
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
