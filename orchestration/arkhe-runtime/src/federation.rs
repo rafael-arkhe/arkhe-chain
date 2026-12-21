@@ -1059,6 +1059,7 @@ impl Drop for WalQuarantineLedgerStore {
     }
 }
 
+#[async_trait::async_trait]
 impl QuarantineLedgerStore for WalQuarantineLedgerStore {
     fn prepare(
         &self,
