@@ -13,6 +13,7 @@ type AssistantResponse = {
   degraded?: boolean;
 };
 type AssistantMessage = {
+  id: string;
   role: 'user' | 'assistant';
   text: string;
   status?: string;
@@ -21,6 +22,9 @@ type AssistantMessage = {
   metacognitionStatus?: string;
   degraded?: boolean;
 };
+function rollbackFailedUserTurn(messages: AssistantMessage[], turnId: string): AssistantMessage[] {
+  return messages.filter(message => !(message.role === 'user' && message.id === turnId));
+}
 function resolveAssistantTau(result: AssistantResponse): { tauStatus: Tau; degraded: boolean } {
   const degraded = Boolean(result.degraded) || result.metacognitionStatus === 'unavailable';
   if (!result.answer?.trim()) {
