@@ -185,6 +185,12 @@ jobs:
           cargo test --locked -p arkhe-chain --test halt -- --nocapture
           cargo test --locked -p arkhe-chain --test verifier_absent -- --nocapture
           cargo test --locked -p arkhe-chain --test contingency -- --nocapture
+      - name: HTTP DAST & sandbox containment integrity gates (arkhe-ask, arkhe-intra, arkhe-barrier, Podman/gVisor)
+        run: |
+          cargo test --locked -p arkhe-ask --test auth -- --nocapture
+          cargo test --locked -p arkhe-barrier --test host_isolation_containment -- --nocapture
+          node --test apps/arkhe-intra/tests/security-boundaries.test.mjs apps/arkhe-intra/tests/sandbox-policy.test.mjs
+          python3 -m unittest scripts/tests/test_runtime_containment.py -v
 
   billing-migration:
     if: github.repository == 'rafael-arkhe/arkhe' # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.

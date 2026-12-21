@@ -40,6 +40,8 @@ impl HttpCustodyClient {
         if base_url.is_empty() {
             return Err("ARKHE_CUSTODY_URL must not be empty".into());
         }
+        crate::validate_outbound_url(&base_url, true)
+            .map_err(|e| format!("ARKHE_CUSTODY_URL rejected: {e}"))?;
         if bearer_token.is_empty() {
             return Err("ARKHE_CUSTODY_TOKEN must not be empty".into());
         }
@@ -59,6 +61,8 @@ impl HttpCustodyClient {
         if url.trim().is_empty() {
             return Ok(None);
         }
+        crate::validate_outbound_url(&url, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("ARKHE_CUSTODY_URL rejected: {e}"))?;
         let token = std::env::var("ARKHE_CUSTODY_TOKEN").unwrap_or_default();
         Self::new(url, token, Duration::from_secs(30)).map(Some)
     }
