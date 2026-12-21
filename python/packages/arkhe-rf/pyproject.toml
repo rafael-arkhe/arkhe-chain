@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
     "matplotlib>=3.7",
+    "duckdb>=1.1",
 ]
 [project.optional-dependencies]
 serial = ["pyserial>=3.5"]
@@ -26,8 +27,8 @@ package-dir = { "arkhe_rf" = "." }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
-addopts = "-q"
+addopts = "-q --import-mode=importlib"
+norecursedirs = [".*", "build", "dist", "notebooks", "scripts", "*.egg-info"]
 
 [tool.ruff]
 line-length = 110
