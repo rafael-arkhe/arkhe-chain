@@ -65,6 +65,11 @@ spec:
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
+    matchExpressions:
+      - key: arkhe.io/quarantine
+        operator: NotIn
+        values:
+          - "true"
   ingress:
     - fromEndpoints:
         - matchLabels:

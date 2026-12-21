@@ -53,7 +53,7 @@ def _extract_k8s_selector_from_template(
     docs = re.split(r"(?m)^---\s*$", raw)
     target_doc: str | None = None
     for doc in docs:
-        if resource_marker in doc:
+        if re.search(rf"(?m)^\s*{re.escape(resource_marker)}\s*$", doc):
             target_doc = doc
             break
     assert target_doc is not None, (

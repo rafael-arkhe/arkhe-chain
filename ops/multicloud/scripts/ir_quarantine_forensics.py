@@ -380,6 +380,42 @@ def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFin
                 )
             )
 
+        if (
+            not isinstance(labels, dict)
+            or SERVICE_SELECTOR_LABEL_KEY not in labels
+            or labels.get(SERVICE_SELECTOR_LABEL_KEY) is not None
+        ):
+            findings.append(
+                VerificationFinding(
+                    code="SERVICE_SELECTOR_NOT_REMOVED",
+                    path=rel,
+                    message=(
+                        f"Patch de quarentena deve remover o seletor de Service "
+                        f"({SERVICE_SELECTOR_LABEL_KEY}: null)."
+                    ),
+                )
+            )
+
+        containment_actions = plan.get("containment_actions")
+        has_disconnect = isinstance(containment_actions, list) and any(
+            isinstance(item, dict)
+            and item.get("action") == "disconnect_service_endpoints"
+            and isinstance(item.get("command"), list)
+            and f"{SERVICE_SELECTOR_LABEL_KEY}-" in item["command"]
+            for item in containment_actions
+        )
+        if not has_disconnect:
+            findings.append(
+                VerificationFinding(
+                    code="SERVICE_DISCONNECT_ACTION_MISSING",
+                    path=rel,
+                    message=(
+                        "containment_actions deve registrar ação disconnect_service_endpoints "
+                        f"removendo {SERVICE_SELECTOR_LABEL_KEY}-."
+                    ),
+                )
+            )
+
         netpol = plan.get("network_policy")
         if not isinstance(netpol, dict) or netpol.get("kind") != "NetworkPolicy":
             findings.append(
@@ -808,6 +844,18 @@ def build_quarantine_network_policy(alert: AlertContext) -> dict[str, Any]:
     }
 
 
+def _infer_quarantined_app_name(alert: AlertContext) -> str:
+    """Infere o nome do serviço/aplicação a preservar em ``arkhe.io/quarantined-app``."""
+    pod_name = alert.k8s_pod_name
+    # Remove sufixo padrão de Deployment (<app>-<rs-hash>-<pod-suffix>) ou StatefulSet (<app>-<ordinal>)
+    candidate = re.sub(r"-[a-f0-9]{7,10}-[a-z0-9]{5}$", "", pod_name)
+    if candidate == pod_name:
+        candidate = re.sub(r"-\d+$", "", pod_name)
+    if candidate and _K8S_DNS1123_RE.match(candidate):
+        return candidate
+    return pod_name
+
+
 def _execute_kubernetes_containment(
     alert: AlertContext,
     network_policy: dict[str, Any],
@@ -817,25 +865,21 @@ def _execute_kubernetes_containment(
     if not kubectl:
         raise RuntimeError("Binário 'kubectl' não encontrado para contenção em modo kubernetes.")
 
-    label_cmd = [kubectl, *commands[0][1:]]
-    res_label = subprocess.run(label_cmd, capture_output=True, text=True, check=False)
-    if res_label.returncode != 0:
-        raise RuntimeError(
-            f"Falha ao aplicar label de quarentena via kubectl: {res_label.stderr.strip()}"
+    for cmd in commands:
+        exec_cmd = [kubectl, *cmd[1:]]
+        stdin_payload = json.dumps(network_policy) if "-f" in cmd and "-" in cmd else None
+        res = subprocess.run(
+            exec_cmd,
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            check=False,
         )
-
-    apply_cmd = [kubectl, *commands[1][1:]]
-    res_apply = subprocess.run(
-        apply_cmd,
-        input=json.dumps(network_policy),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res_apply.returncode != 0:
-        raise RuntimeError(
-            f"Falha ao aplicar NetworkPolicy de quarentena via kubectl: {res_apply.stderr.strip()}"
-        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Falha ao executar ação de contenção via kubectl ({' '.join(cmd)}): "
+                f"{res.stderr.strip()}"
+            )
 
 
 def _execute_runtime_containment(
@@ -1002,16 +1046,27 @@ def execute_incident_response(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     network_policy = build_quarantine_network_policy(alert)
+    quarantined_app = _infer_quarantined_app_name(alert)
     label_patch = {
         "metadata": {
             "name": alert.k8s_pod_name,
             "namespace": alert.k8s_ns_name,
             "labels": {
                 QUARANTINE_LABEL_KEY: QUARANTINE_LABEL_VALUE,
+                SERVICE_SELECTOR_LABEL_KEY: None,
+                QUARANTINED_APP_LABEL_KEY: quarantined_app,
             },
         }
     }
     commands: list[list[str]] = [
+        [
+            "kubectl",
+            "apply",
+            "-n",
+            alert.k8s_ns_name,
+            "-f",
+            "-",
+        ],
         [
             "kubectl",
             "label",
@@ -1024,12 +1079,33 @@ def execute_incident_response(
         ],
         [
             "kubectl",
-            "apply",
+            "label",
+            "pod",
+            alert.k8s_pod_name,
             "-n",
             alert.k8s_ns_name,
-            "-f",
-            "-",
+            f"{SERVICE_SELECTOR_LABEL_KEY}-",
+            f"{QUARANTINED_APP_LABEL_KEY}={quarantined_app}",
+            "--overwrite",
         ],
+    ]
+    containment_actions: list[dict[str, Any]] = [
+        {
+            "action": "apply_quarantine_network_policy",
+            "policy_name": network_policy["metadata"]["name"],
+            "command": commands[0],
+        },
+        {
+            "action": "label_pod_quarantine",
+            "label": f"{QUARANTINE_LABEL_KEY}={QUARANTINE_LABEL_VALUE}",
+            "command": commands[1],
+        },
+        {
+            "action": "disconnect_service_endpoints",
+            "removed_label": SERVICE_SELECTOR_LABEL_KEY,
+            "quarantined_app_label": f"{QUARANTINED_APP_LABEL_KEY}={quarantined_app}",
+            "command": commands[2],
+        },
     ]
 
     applied = False
@@ -1101,6 +1177,9 @@ def execute_incident_response(
             "label_patch": label_patch,
             "network_policy": network_policy,
             "commands": commands if mode in {"dry-run", "kubernetes"} else [],
+            "containment_actions": (
+                containment_actions if mode in {"dry-run", "kubernetes"} else []
+            ),
             "runtime_halt": runtime_halt,
         }
     )
