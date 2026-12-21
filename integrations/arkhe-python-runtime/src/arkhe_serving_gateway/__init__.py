@@ -22,8 +22,19 @@ from .contracts import (
     StreamEventType,
     UpstreamServingError,
 )
+from .gateway import (
+    ArkheAskCitationVerifier,
+    ArkheNativeCitationVerifier,
+    GatewayConfig,
+    InMemoryJobQueue,
+    RedisJobQueue,
+    UpstreamInferenceProxy,
+    create_serving_gateway_app,
+)
 
 __all__ = [
+    "ArkheAskCitationVerifier",
+    "ArkheNativeCitationVerifier",
     "AsyncInferenceJobRequest",
     "AsyncJobEnqueueResponse",
     "AsyncJobQueueProtocol",
@@ -36,12 +47,17 @@ __all__ = [
     "CitationVerificationResult",
     "CitationVerifierProtocol",
     "EvidenceChunk",
+    "GatewayConfig",
+    "InMemoryJobQueue",
     "JobStatus",
     "QueueUnavailableError",
+    "RedisJobQueue",
     "ServingBackend",
     "ServingGatewayError",
     "ServingStreamRequest",
     "StreamEvent",
     "StreamEventType",
+    "UpstreamInferenceProxy",
     "UpstreamServingError",
+    "create_serving_gateway_app",
 ]
