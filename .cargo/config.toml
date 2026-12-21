@@ -1,2 +1,16 @@
 [build]
 rustflags = ["-Dwarnings"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+  "-Dwarnings",
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+  "-C", "relocation-model=pic",
+]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+  "-Dwarnings",
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+  "-C", "relocation-model=pic",
+]
