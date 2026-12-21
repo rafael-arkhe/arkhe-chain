@@ -18,18 +18,24 @@ pub mod telemetry;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Extension};
 use axum::{Json, Router};
-use pipeline::{AskError, AskPipeline, ChunkStore, LlmProvider};
+use pipeline::{
+    citation_error_json, AskError, AskPipeline, AskStreamEvent, ChunkStore, LlmProvider,
+    StreamQueueConfig,
+};
 use serde::Deserialize;
 use serde_json::json;
+use std::convert::Infallible;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Duration;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::Instrument;
 
 /// Timeout padrão aplicado às sondas de prontidão (`/readyz`).
@@ -70,6 +76,8 @@ struct AppState {
     receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
     pipeline: Arc<AskPipeline<Box<dyn ChunkStore>, Box<dyn LlmProvider>>>,
+    stream_concurrency: Arc<Semaphore>,
+    stream_queue_timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -164,38 +172,173 @@ impl IntoResponse for AskError {
                 StatusCode::BAD_GATEWAY,
                 json!({"error": "llm", "detail": detail}),
             ),
-            UnsupportedClaim(pipeline::CitationError::EntityNotInEvidence { entity, chunk }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "unsupported_claim", "entity": entity, "chunk": chunk}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::InsufficientSupport { claim, score }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "insufficient_support", "claim": claim, "score": score}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::UnknownEvidence(id)) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "unknown_evidence", "evidence_id": id}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::SemanticContradiction {
-                claim,
-                chunk,
-                verdict,
-                entailment_score,
-                contradiction_score,
-            }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "error": "semantic_contradiction",
-                    "claim": claim,
-                    "chunk": chunk,
-                    "verdict": verdict.as_str(),
-                    "entailment_score": entailment_score,
-                    "contradiction_score": contradiction_score,
-                }),
-            ),
+            UnsupportedClaim(err) => (StatusCode::UNPROCESSABLE_ENTITY, citation_error_json(&err)),
         };
         (status, Json(body)).into_response()
     }
+}
+
+fn split_verified_deltas(answer: &str) -> Vec<String> {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    words
+        .chunks(4)
+        .enumerate()
+        .map(|(idx, group)| {
+            let chunk = group.join(" ");
+            if idx == 0 {
+                chunk
+            } else {
+                format!(" {chunk}")
+            }
+        })
+        .collect()
+}
+
+fn sse_frame(event: &AskStreamEvent) -> Event {
+    Event::default()
+        .event(event.event_name())
+        .data(event.to_sse_json().to_string())
+}
+
+fn sse_error_frame(error: &str, detail: Option<&str>) -> Event {
+    let payload = match detail {
+        Some(d) => json!({ "error": error, "detail": d }),
+        None => json!({ "error": error }),
+    };
+    Event::default().event("error").data(payload.to_string())
+}
+
+async fn ask_stream(
+    State(state): State<AppState>,
+    Extension(Tenant(tenant)): Extension<Tenant>,
+    Json(req): Json<AskRequest>,
+) -> Response {
+    if req.query.trim().is_empty() {
+        return AskError::EmptyQuery.into_response();
+    }
+
+    let permit = match tokio::time::timeout(
+        state.stream_queue_timeout,
+        Arc::clone(&state.stream_concurrency).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) | Err(_) => {
+            metrics::counter!("arkhe_ask_stream_rejected_total", "reason" => "queue_saturated")
+                .increment(1);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "stream_queue_saturated" })),
+            )
+                .into_response();
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let result = tokio::select! {
+            _ = tx.closed() => return,
+            res = state.pipeline.ask(&tenant, &req.query) => res,
+        };
+
+        match result {
+            Ok(mut response) => {
+                metrics::counter!("arkhe_gate_decisions_total", "decision" => "accepted")
+                    .increment(1);
+                if let Some(custody) = &state.custody {
+                    let commit_req = match custody_client::build_custody_commit_request(
+                        &tenant, &req.query, &response,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            tracing::error!(error = %err, "custody commit request rejected");
+                            let _ = tx
+                                .send(Ok(sse_error_frame("custody_commit_invalid", Some(&err))))
+                                .await;
+                            return;
+                        }
+                    };
+                    match custody
+                        .commit(&commit_req)
+                        .instrument(tracing::info_span!("arkhe.ask.custody.commit"))
+                        .await
+                    {
+                        Ok(receipt) => {
+                            response.custody_receipt = Some(receipt);
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "arkhe-custody commit failed");
+                            let _ = tx
+                                .send(Ok(sse_error_frame("custody_service_unavailable", None)))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                if let Some(journal) = &state.journal {
+                    match journal
+                        .record_with_receipt_and_custody(&response.citation_proof)
+                        .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
+                        .await
+                    {
+                        Ok((receipt_id, proof)) => {
+                            if !receipt_id.is_empty() {
+                                response.custody_receipt_id = Some(receipt_id);
+                            }
+                            response.custody_proof = proof;
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "verified outbox persistence failed");
+                            let _ = tx
+                                .send(Ok(sse_error_frame("proof_journal_unavailable", None)))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+
+                for chunk in split_verified_deltas(&response.answer) {
+                    let delta = AskStreamEvent::Delta(chunk);
+                    if tx.send(Ok(sse_frame(&delta))).await.is_err() {
+                        return;
+                    }
+                }
+                let verified = AskStreamEvent::Verified(response);
+                let _ = tx.send(Ok(sse_frame(&verified))).await;
+            }
+            Err(AskError::UnsupportedClaim(citation_err)) => {
+                metrics::counter!("arkhe_gate_decisions_total", "decision" => "refused")
+                    .increment(1);
+                let refused = AskStreamEvent::Refused(citation_err);
+                let _ = tx.send(Ok(sse_frame(&refused))).await;
+            }
+            Err(AskError::EmptyQuery) => {
+                let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
+            }
+            Err(AskError::Unauthorized) => {
+                let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
+            }
+            Err(AskError::Store(detail)) => {
+                let _ = tx.send(Ok(sse_error_frame("store", Some(&detail)))).await;
+            }
+            Err(AskError::Llm(detail)) => {
+                let _ = tx.send(Ok(sse_error_frame("llm", Some(&detail)))).await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn get_receipt(
@@ -273,8 +416,17 @@ async fn get_proof(
 
 /// Explicit development/test router using the X-Tenant-Id placeholder.
 pub fn router(store: Box<dyn ChunkStore>, llm: Box<dyn LlmProvider>) -> Router {
+    router_with_stream_queue(store, llm, StreamQueueConfig::from_env())
+}
+
+/// Development/test router com limite explícito de fila bounded para `POST /v1/ask/stream`.
+pub fn router_with_stream_queue(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    queue: StreamQueueConfig,
+) -> Router {
     telemetry::instrument(
-        routes(store, llm, None, None, None, None)
+        routes_with_queue(store, llm, None, None, None, None, queue)
             .route_layer(middleware::from_fn(auth::dev_identity))
             .merge(public_routes(ReadinessState::default())),
     )
@@ -539,12 +691,34 @@ fn routes(
     custody: Option<Arc<dyn custody_client::CustodyClient>>,
     snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
 ) -> Router {
+    routes_with_queue(
+        store,
+        llm,
+        journal,
+        receipt_store,
+        custody,
+        snapshot_trust,
+        StreamQueueConfig::from_env(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routes_with_queue(
+    store: Box<dyn ChunkStore>,
+    llm: Box<dyn LlmProvider>,
+    journal: Option<Arc<dyn events::ProofJournal>>,
+    receipt_store: Option<Arc<dyn custody::CustodyReceiptStore>>,
+    custody: Option<Arc<dyn custody_client::CustodyClient>>,
+    snapshot_trust: Option<providers::invariant::SnapshotCheckpointTrust>,
+    queue: StreamQueueConfig,
+) -> Router {
     let mut pipeline = AskPipeline::new(store, llm);
     if let Some(trust) = snapshot_trust {
         pipeline = pipeline.with_snapshot_trust(trust);
     }
     Router::new()
         .route("/v1/ask", post(ask))
+        .route("/v1/ask/stream", post(ask_stream))
         .route("/v1/ask/receipts/{receipt_id}", get(get_receipt))
         .route("/v1/proofs/{receipt_id}", get(get_proof))
         .with_state(AppState {
@@ -552,6 +726,8 @@ fn routes(
             receipt_store,
             custody,
             pipeline: Arc::new(pipeline),
+            stream_concurrency: Arc::new(Semaphore::new(queue.max_concurrent_streams.max(1))),
+            stream_queue_timeout: queue.acquire_timeout,
         })
 }
 
