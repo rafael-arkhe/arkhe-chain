@@ -1,10 +1,15 @@
-.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor
+.PHONY: doctor bootstrap verify-static check-contracts verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit
 BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
+PR_QUEUE_ARGS ?=
 
 doctor:
 	python3 scripts/dev_doctor.py
+
+# Auditoria local-first da fila de PRs (lê GITHUB_TOKEN com fallback para GH_TOKEN).
+pr-queue-audit:
+	python3 scripts/pr_queue_bottlenecks.py $(PR_QUEUE_ARGS)
 
 scaffold-doctor:
 	python3 scripts/scaffold.py doctor

@@ -70,7 +70,7 @@ enum Command {
         #[arg(long)]
         secret: PathBuf,
         /// Caminho do arquivo de testemunha externa de checkpoint (ou variável ARKHE_CRM_WITNESS_PATH).
-        #[arg(long)]
+        #[arg(long, env = WITNESS_ENV_VAR, value_name = "PATH")]
         witness: Option<PathBuf>,
         /// Permite abrir o SQLite sem testemunha externa apenas em desenvolvimento local.
         #[arg(long)]
@@ -92,7 +92,7 @@ enum Command {
         #[arg(long)]
         policy: PathBuf,
         /// Caminho do arquivo de testemunha externa de checkpoint (ou variável ARKHE_CRM_WITNESS_PATH).
-        #[arg(long)]
+        #[arg(long, env = WITNESS_ENV_VAR, value_name = "PATH")]
         witness: Option<PathBuf>,
         /// Permite abrir o SQLite sem testemunha externa apenas em desenvolvimento local.
         #[arg(long)]
@@ -132,6 +132,7 @@ fn open_store_with_policy(
     database: &Path,
     witness_path: Option<PathBuf>,
     allow_unwitnessed: bool,
+    command: &str,
 ) -> Result<Store> {
     if let Some(path) = resolve_witness_path(witness_path)? {
         let witness = Arc::new(FileCheckpointWitness::new(path));
@@ -141,6 +142,15 @@ fn open_store_with_policy(
         allow_unwitnessed,
         "{ERR_WITNESS_REQUIRED}: --witness ou {WITNESS_ENV_VAR} é obrigatório em modo fail-closed (use --allow-unwitnessed-dev apenas em desenvolvimento local)"
     );
+    let warning = serde_json::json!({
+        "level": "WARN",
+        "code": "WARN_WITNESS_OMITTED",
+        "command": command,
+        "database": database.display().to_string(),
+        "env": WITNESS_ENV_VAR,
+        "message": "Executando em modo --allow-unwitnessed-dev sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
+    });
+    eprintln!("{warning}");
     Store::open(database)
 }
 fn main() -> Result<()> {
@@ -213,7 +223,8 @@ fn main() -> Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let mut store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            let mut store =
+                open_store_with_policy(&database, witness, allow_unwitnessed_dev, "anchor")?;
             print(&store.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
         }
         Command::Verify { proof, policy } => {
@@ -227,7 +238,8 @@ fn main() -> Result<()> {
             witness,
             allow_unwitnessed_dev,
         } => {
-            let store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            let store =
+                open_store_with_policy(&database, witness, allow_unwitnessed_dev, "export")?;
             print(&store.export(&event_id, &read::<Policy>(policy)?)?)?;
         }
     }

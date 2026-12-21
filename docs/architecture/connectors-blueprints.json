@@ -29,10 +29,15 @@
       "sla": {
         "p95_ms": 1500,
         "p99_ms": 3000,
-        "timeout_ms": 10000,
+        "timeout_ms": 30000,
         "rpo_seconds": 60,
         "rto_seconds": 300,
         "max_retries": 3
+      },
+      "multi_endpoint_failover": {
+        "supported": false,
+        "status": "deferred_to_dedicated_pr",
+        "note": "Failover multi-endpoint ainda não implementado no cliente Juno; previsto para PR dedicado."
       },
       "fail_closed_modes": [
         "REJECTED_UNAUTHORIZED_RELAYER",
@@ -56,7 +61,7 @@
       "sla": {
         "p95_ms": 80,
         "p99_ms": 100,
-        "timeout_ms": 5000,
+        "timeout_ms": 15000,
         "rpo_seconds": 0,
         "rto_seconds": 120,
         "max_retries": 3

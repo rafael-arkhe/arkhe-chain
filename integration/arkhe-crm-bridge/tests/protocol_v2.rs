@@ -602,7 +602,10 @@ fn test_store_rejects_full_sqlite_rollback_against_external_witness() {
 
 #[test]
 fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
-    use arkhe_crm_bridge_cli::{v2::Bundle, witness::ERR_ROLLBACK_DETECTED};
+    use arkhe_crm_bridge_cli::{
+        v2::Bundle,
+        witness::{WitnessCheckpoint, ERR_ROLLBACK_DETECTED},
+    };
     use std::{
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
@@ -713,8 +716,17 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "anchor evt-cli-1 falhou: {}",
         String::from_utf8_lossy(&anchor_1.stderr)
     );
+    assert!(
+        anchor_1.stderr.is_empty(),
+        "não deve emitir aviso quando --witness é fornecido: {}",
+        String::from_utf8_lossy(&anchor_1.stderr)
+    );
     let bundle_1: Bundle = serde_json::from_slice(&anchor_1.stdout).unwrap();
     assert_eq!(bundle_1.checkpoint.leaf_count, 1);
+
+    let w1: WitnessCheckpoint =
+        serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
+    assert_eq!(w1.epoch, 1);
 
     // Captura snapshot físico do SQLite na época 1.
     std::fs::copy(&db_path, &snapshot_path).unwrap();
@@ -737,8 +749,17 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "anchor evt-cli-2 via ARKHE_CRM_WITNESS_PATH falhou: {}",
         String::from_utf8_lossy(&anchor_2.stderr)
     );
+    assert!(
+        anchor_2.stderr.is_empty(),
+        "não deve emitir aviso quando ARKHE_CRM_WITNESS_PATH é fornecido: {}",
+        String::from_utf8_lossy(&anchor_2.stderr)
+    );
     let bundle_2: Bundle = serde_json::from_slice(&anchor_2.stdout).unwrap();
     assert_eq!(bundle_2.checkpoint.leaf_count, 2);
+
+    let w2: WitnessCheckpoint =
+        serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
+    assert_eq!(w2.epoch, 2);
 
     // Export íntegro na época 2 deve funcionar.
     let export_ok = Command::new(bin)
@@ -830,7 +851,8 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "esperado {ERR_ROLLBACK_DETECTED} em stderr do export via env, obtido: {export_env_stderr}"
     );
 
-    // 8. Opt-in explícito --allow-unwitnessed-dev sem testemunha funciona apenas em dev local.
+    // 8. Opt-in explícito --allow-unwitnessed-dev sem testemunha funciona apenas em dev local
+    //    e emite aviso estruturado em stderr.
     let dev_db_path = dir.0.join("dev.db");
     let dev_anchor = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
@@ -850,6 +872,13 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "anchor com --allow-unwitnessed-dev falhou: {}",
         String::from_utf8_lossy(&dev_anchor.stderr)
     );
+    let dev_anchor_warn: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&dev_anchor.stderr).unwrap().trim())
+            .expect("stderr de anchor --allow-unwitnessed-dev deve conter JSON estruturado");
+    assert_eq!(dev_anchor_warn["level"], "WARN");
+    assert_eq!(dev_anchor_warn["code"], "WARN_WITNESS_OMITTED");
+    assert_eq!(dev_anchor_warn["command"], "anchor");
+
     let dev_export = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
         .args(["export", "--event-id", "evt-cli-1", "--database"])
@@ -864,4 +893,10 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "export com --allow-unwitnessed-dev falhou: {}",
         String::from_utf8_lossy(&dev_export.stderr)
     );
+    let dev_export_warn: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&dev_export.stderr).unwrap().trim())
+            .expect("stderr de export --allow-unwitnessed-dev deve conter JSON estruturado");
+    assert_eq!(dev_export_warn["level"], "WARN");
+    assert_eq!(dev_export_warn["code"], "WARN_WITNESS_OMITTED");
+    assert_eq!(dev_export_warn["command"], "export");
 }
