@@ -89,6 +89,44 @@ promova com epoch/lease do mecanismo real, teste escrita/append e retorno da AWS
 como réplica. Em partição sem fencing verificável, o Evidence Plane recusa promoção.
 CometBFT/consenso fica adiado até validar esse fluxo em ambiente real.
 
+## ADR-005 — escopo multi-cloud (AWS + Azure ativos; GCP sob gatilho de demanda)
+
+O escopo ativo de infraestrutura em `ops/multicloud/infra/` cobre exclusivamente
+dois provedores em produção/validação contínua: **AWS (`modules/aws-eks`)** e
+**Azure (`modules/azure-aks`)**, complementados por `modules/evidence-storage`
+(S3 Object Lock + Azure Blob immutability) e `modules/global-lb` (Cloudflare LB).
+Os charts Helm (`ops/multicloud/charts/arkhe-service/values-{aws,azure}.yaml`),
+os fluxos de replicação/fencing do Evidence Plane e o workflow
+`.github/workflows/multicloud-validate.yml` refletem esse par ativo.
+
+O suporte a **Google Cloud Platform (`gcp-gke`)** permanece **explicitamente fora
+de escopo nesta fase** e adiado sob gatilho objetivo de demanda, para evitar
+código IaC morto, sem testes em ambiente real, sem revisão de segurança contínua
+e sujeito a deriva de schema.
+
+A introdução futura de um módulo `ops/multicloud/infra/modules/gcp-gke` só será
+aprovada quando **todos** os critérios objetivos abaixo forem atendidos:
+
+1. **Demanda contratual ou regulatória verificável:** cliente ou requisito de
+   residência/soberania de dados exigindo operação nativa em GCP com escopo e
+   SLA formalizados.
+2. **Paridade de CI e IaC:** pipeline dedicado executando `terraform fmt -check`,
+   `terraform validate`, `helm lint`/`helm template` com `values-gcp.yaml` e
+   testes de contrato equivalentes aos de AWS e Azure, sem credenciais hardcoded.
+3. **Paridade de admissão e identidade:** integração com Workload Identity
+   Federation (GKE) e Sigstore Policy Controller com identidades OIDC exatas
+   (sem wildcards/regex), preservando o contrato fail-closed do ADR-001/ADR-002.
+4. **Paridade do Evidence Plane:** adaptador verificado para Cloud Storage com
+   escritas condicionais, retenção imutável (Bucket Lock), verificação SHA-256
+   em leitura de retorno e ensaio de failover com fencing do escritor ativo
+   (ADR-003 e ADR-004).
+
+Enquanto esses gatilhos não forem satisfeitos, a superfície de borda ativa
+(incluindo `ops/enterprise/Caddyfile` e `ops/otel/envoy.yaml`) mantém políticas
+defensivas explícitas de `Cache-Control`, cabeçalhos de segurança, limites de
+corpo/cabeçalhos, timeouts de rota e bloqueio de endpoints internos de métricas
+verificados pela suíte de contratos em `ops/multicloud/tests/`.
+
 ## Referências primárias consultadas em 26/10/2026
 
 * [Argo CD Cluster Generator](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/)
