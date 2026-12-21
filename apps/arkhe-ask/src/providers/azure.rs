@@ -91,6 +91,8 @@ impl AzureOpenAiProvider {
         api_version: &str,
         api_key: &str,
     ) -> Result<Self, String> {
+        crate::validate_outbound_url(endpoint, true)
+            .map_err(|e| format!("AZURE_OPENAI_ENDPOINT rejected: {e}"))?;
         Ok(Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -115,6 +117,8 @@ impl AzureOpenAiProvider {
                 .ok_or_else(|| missing(var))
         };
         let endpoint = required("AZURE_OPENAI_ENDPOINT")?;
+        crate::validate_outbound_url(&endpoint, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("AZURE_OPENAI_ENDPOINT rejected: {e}"))?;
         let deployment = required("AZURE_OPENAI_DEPLOYMENT")?;
         let api_key = required("AZURE_OPENAI_API_KEY")?;
         let api_version =

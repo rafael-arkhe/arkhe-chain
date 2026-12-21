@@ -275,7 +275,7 @@ pub struct ValidatorSet {
 impl ValidatorSet {
     /// Creates a validated, domain-bound `ValidatorSet`.
     ///
-    /// Enforces ADR-004 and BFT safety invariants:
+    /// Enforces ADR-017 (`docs/adr/ADR-017-bft-limits.md`) and BFT safety invariants:
     /// - `total_nodes > 0`
     /// - `3 * byzantine_nodes < total_nodes`
     /// - unique `voter_id` entries

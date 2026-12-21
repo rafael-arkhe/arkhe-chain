@@ -502,3 +502,77 @@ async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
     let _estimate = store.sample_chunks_row_estimate().await.unwrap();
     support::cleanup(&journal, admin, schema).await;
 }
+
+#[tokio::test]
+async fn large_snapshot_multi_hit_evidence_verifies_with_and_without_checkpoint() {
+    use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
+    use ed25519_dalek::SigningKey;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const TOTAL_CHUNKS: usize = 1_024;
+    const TOP_K: usize = 8;
+
+    let mut large_corpus = Vec::with_capacity(TOTAL_CHUNKS);
+    for i in 0..TOTAL_CHUNKS {
+        let text = if i % 64 == 0 {
+            format!("Invariante fiscal #{i}: pagamentos exigem aprovação humana auditável.")
+        } else {
+            format!("Registro operacional #{i}: telemetria rotineira sem impacto financeiro.")
+        };
+        large_corpus.push(chunk("tenant-large", &format!("doc-{i:04}"), &text));
+    }
+
+    let base = InvariantRetriever::new(
+        Dense(Err("offline".into())),
+        large_corpus,
+        1.2,
+        0.75,
+        60,
+        32,
+    )
+    .unwrap();
+    let root = base.snapshot_root("tenant-large").unwrap();
+    assert_eq!(base.snapshot_leaf_count("tenant-large"), Some(TOTAL_CHUNKS));
+
+    let sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let trust =
+        SnapshotCheckpointTrust::single_key("corpus-large-k1", sk.verifying_key().to_bytes());
+    let checkpoint = SignedSnapshotCheckpoint::sign(
+        "tenant-large",
+        "snap-large-v1",
+        root,
+        TOTAL_CHUNKS,
+        1_760_000_000,
+        "corpus-large-k1",
+        &sk,
+    )
+    .unwrap();
+    let checkpoints = BTreeMap::from([("tenant-large".to_string(), checkpoint)]);
+    let retriever = base.with_signed_checkpoints(checkpoints, &trust).unwrap();
+
+    let batch = retriever
+        .retrieve_evidenced("tenant-large", "pagamentos aprovação humana", TOP_K)
+        .await
+        .unwrap();
+    assert_eq!(batch.chunks.len(), TOP_K);
+    assert_eq!(batch.evidence.len(), TOP_K);
+
+    let mut seen_indices = BTreeSet::new();
+    for (stored, ev) in batch.chunks.iter().zip(batch.evidence.iter()) {
+        assert_eq!(ev.id, stored.id);
+        assert_eq!(ev.text, stored.text);
+        assert_eq!(ev.inclusion_proof.leaf_count, TOTAL_CHUNKS);
+        assert!(seen_indices.insert(ev.inclusion_proof.leaf_index));
+        assert!(ev.verify("tenant-large", &root));
+        ev.verify_with_checkpoint("tenant-large", &trust).unwrap();
+    }
+    assert_eq!(seen_indices.len(), TOP_K);
+
+    // Ensure digest tampering is rejected on multi-hit evidence.
+    let mut tampered = batch.evidence[TOP_K - 1].clone();
+    tampered.content_digest.0[0] ^= 1;
+    assert!(!tampered.verify("tenant-large", &root));
+    assert!(tampered
+        .verify_with_checkpoint("tenant-large", &trust)
+        .is_err());
+}

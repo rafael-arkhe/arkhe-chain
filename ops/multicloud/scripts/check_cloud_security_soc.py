@@ -12,10 +12,12 @@ Audita de forma fail-closed:
    - Security Groups (AWS) e NSGs (Azure) (rejeita ingress `0.0.0.0/0`, `::/0`, `*` ou `Internet`
      em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
    - postura privada de clusters EKS/AKS.
-3. Stack Falco/SIEM e Prometheus em `ops/prometheus/`:
+3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
    - validade sintática e cobertura das 5 regras de detecção em runtime Falco;
-   - alertas Prometheus correspondentes em `soc-security-rules.yml`;
-   - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`.
+   - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
+     apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
+   - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
+   - rota dedicada `soc="true"` / `pager="oncall-soc"` e receivers `soc-webhook-*` em `alertmanager.yml`.
 """
 
 from __future__ import annotations
@@ -30,7 +32,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml  # type: ignore[import-untyped]
+except ModuleNotFoundError:  # pragma: no cover - fallback when running markdown-only audits
+    yaml = None
 
 ROOT = Path(__file__).resolve().parents[3]
 ALLOWLIST_MARKER = "soc-allowlist:"
@@ -77,6 +82,52 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Write Below System Binary Dir",
     "Arkhe Unexpected Egress Connection",
     "Arkhe Container Privilege Escalation",
+)
+
+ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
+SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
+PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+
+REQUIRED_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
+    "Ingress Edge",
+    "Data Plane HTTP/API",
+    "IPC/Unix Socket & MCP",
+    "RAG & Cognition Boundary",
+    "Evidence Plane & WormGraph",
+    "P2P/Consensus & Signers",
+    "On-Chain EVM/CosmWasm & Relayers",
+)
+
+REQUIRED_ZERO_TRUST_COLUMNS: tuple[str, ...] = (
+    "Fronteira",
+    "Identidade de Workload",
+    "Custódia e Ciclo de Vida de Chaves",
+    "Domínios Criptográficos PQC",
+    "Estado Atual Comprovado",
+    "Lacuna Aberta",
+)
+
+REQUIRED_ZERO_TRUST_REFERENCES: tuple[str, ...] = (
+    "ExternalSecret",
+    "FIPS 204",
+    "KMS/HSM",
+    "mTLS",
+    "ContextPolicy::Strict",
+    "fips-204-contexts-v1.md",
+)
+
+REQUIRED_PR_TEMPLATE_SECTION = "Revisão Arquitetural de Segurança"
+
+REQUIRED_PR_TEMPLATE_ITEMS: tuple[tuple[str, str], ...] = (
+    ("STRIDE", "impacto no Threat Model STRIDE"),
+    ("Zero-Trust", "alteração de fronteira Zero-Trust"),
+    ("PKI", "alteração de PKI/identidade"),
+    ("KMS", "alteração de custódia KMS/HSM"),
+    ("FIPS 204", "alteração de contexto FIPS 204"),
+    ("Falco", "impacto em regras Falco"),
+    ("Prometheus", "impacto em alertas Prometheus"),
+    ("IR", "impacto em playbooks IR"),
+    ("teste negativo", "teste negativo/consumidor que falha se o controle for removido"),
 )
 
 
@@ -215,6 +266,8 @@ def audit_network_policy(
     chart_dir: Path, *, base: Path = ROOT, run_helm: bool = True
 ) -> list[Finding]:
     """Audita NetworkPolicy default-deny no Helm chart arkhe-service."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar NetworkPolicy do Helm chart.")
     findings: list[Finding] = []
     values_path = chart_dir / "values.yaml"
     schema_path = chart_dir / "values.schema.json"
@@ -773,12 +826,71 @@ def audit_terraform_iam_and_sg(infra_dir: Path, *, base: Path = ROOT) -> list[Fi
     return findings
 
 
-def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -> list[Finding]:
-    """Audita regras Falco/SIEM, alertas Prometheus SOC e wiring em prometheus.yml."""
+IR_PLAYBOOK_REL_PATH = "ops/runbooks/ir-playbooks.md"
+
+
+def _normalize_matcher(matcher: Any) -> str:
+    return re.sub(r"\s+", "", str(matcher).strip())
+
+
+def _collect_route_receivers(route_obj: dict[str, Any]) -> list[str]:
+    receivers: list[str] = []
+    rec = route_obj.get("receiver")
+    if isinstance(rec, str) and rec.strip():
+        receivers.append(rec.strip())
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            receivers.extend(_collect_route_receivers(sub))
+    return receivers
+
+
+def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    raw_matchers = route_obj.get("matchers") or []
+    norm_matchers = (
+        {_normalize_matcher(m) for m in raw_matchers} if isinstance(raw_matchers, list) else set()
+    )
+    if 'soc="true"' in norm_matchers and 'pager="oncall-soc"' in norm_matchers:
+        matched.append(route_obj)
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            matched.extend(_find_soc_routes(sub))
+    return matched
+
+
+def audit_falco_and_prometheus_soc(
+    prometheus_dir: Path,
+    *,
+    base: Path = ROOT,
+    runbooks_dir: Path | None = None,
+) -> list[Finding]:
+    """Audita regras Falco/SIEM, alertas Prometheus SOC, playbooks IR e Alertmanager SOC."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar regras Falco/Prometheus SOC.")
     findings: list[Finding] = []
     falco_path = prometheus_dir / "falco/arkhe-runtime-rules.yaml"
     soc_rules_path = prometheus_dir / "soc-security-rules.yml"
     prom_path = prometheus_dir / "prometheus.yml"
+    am_path = prometheus_dir / "alertmanager.yml"
+    resolved_runbooks_dir = (
+        runbooks_dir if runbooks_dir is not None else prometheus_dir.parent / "runbooks"
+    )
+    ir_playbook_path = resolved_runbooks_dir / "ir-playbooks.md"
+
+    ir_playbook_sections: set[str] | None = None
+    if not ir_playbook_path.is_file():
+        findings.append(
+            Finding(
+                "IR_PLAYBOOK_MISSING",
+                _rel(ir_playbook_path, base),
+                "Playbook IR versionado (`ops/runbooks/ir-playbooks.md`) ausente.",
+            )
+        )
+    else:
+        playbook_text = ir_playbook_path.read_text(encoding="utf-8")
+        ir_playbook_sections = set(
+            re.findall(r"^##\s+([A-Za-z0-9_.-]+)\s*$", playbook_text, flags=re.MULTILINE)
+        )
 
     # 1. Regras Falco
     found_falco_rules: set[str] = set()
@@ -949,6 +1061,52 @@ def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -
                                 f"Alerta `{alert_name}` deve definir `summary` e `description`.",
                             )
                         )
+                    runbook_url = str(annotations.get("runbook_url", "")).strip()
+                    if not runbook_url:
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_RUNBOOK_URL_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.runbook_url`.",
+                            )
+                        )
+                    else:
+                        prefix = f"{IR_PLAYBOOK_REL_PATH}#"
+                        if not runbook_url.startswith(prefix) or len(runbook_url) == len(prefix):
+                            findings.append(
+                                Finding(
+                                    "PROM_SOC_RUNBOOK_URL_INVALID",
+                                    _rel(soc_rules_path, base),
+                                    (
+                                        f"Alerta `{alert_name}` possui `runbook_url` inválido (`{runbook_url}`); "
+                                        f"esperado `{prefix}<AlertName>`."
+                                    ),
+                                )
+                            )
+                        elif ir_playbook_sections is not None:
+                            anchor = runbook_url[len(prefix) :]
+                            if anchor not in ir_playbook_sections:
+                                findings.append(
+                                    Finding(
+                                        "PROM_SOC_RUNBOOK_SECTION_MISSING",
+                                        _rel(ir_playbook_path, base),
+                                        (
+                                            f"Seção `## {anchor}` referenciada por `{alert_name}` "
+                                            "não encontrada em `ops/runbooks/ir-playbooks.md`."
+                                        ),
+                                    )
+                                )
+                    if (
+                        not str(annotations.get("mttd_target", "")).strip()
+                        or not str(annotations.get("mttr_target", "")).strip()
+                    ):
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_SLA_TARGET_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.mttd_target` e `annotations.mttr_target`.",
+                            )
+                        )
 
             joined_exprs = "\n".join(all_exprs)
             for req_rule in REQUIRED_FALCO_RULES:
@@ -1032,11 +1190,242 @@ def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -
                         )
                     )
 
+    # 4. Rota dedicada SOC e receivers no alertmanager.yml
+    if not am_path.is_file():
+        findings.append(
+            Finding(
+                "AM_CONFIG_MISSING",
+                _rel(am_path, base),
+                "ops/prometheus/alertmanager.yml ausente.",
+            )
+        )
+    else:
+        try:
+            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "AM_CONFIG_INVALID_YAML",
+                    _rel(am_path, base),
+                    f"YAML inválido em alertmanager.yml: {exc}",
+                )
+            )
+            am_cfg = None
+
+        if isinstance(am_cfg, dict):
+            top_route = am_cfg.get("route")
+            soc_routes = _find_soc_routes(top_route) if isinstance(top_route, dict) else []
+            if not soc_routes:
+                findings.append(
+                    Finding(
+                        "AM_SOC_ROUTE_MISSING",
+                        _rel(am_path, base),
+                        (
+                            "ops/prometheus/alertmanager.yml deve definir rota dedicada com matchers "
+                            '`soc="true"` e `pager="oncall-soc"`.'
+                        ),
+                    )
+                )
+
+            receivers_list = am_cfg.get("receivers") or []
+            receivers_by_name: dict[str, dict[str, Any]] = {
+                str(r.get("name", "")).strip(): r
+                for r in receivers_list
+                if isinstance(r, dict) and str(r.get("name", "")).strip()
+            }
+
+            routed_soc_receivers = sorted(
+                {
+                    rec
+                    for r in soc_routes
+                    for rec in _collect_route_receivers(r)
+                    if rec.startswith("soc-webhook-")
+                }
+            )
+            defined_soc_receivers = sorted(
+                name for name in receivers_by_name if name.startswith("soc-webhook-")
+            )
+            if not routed_soc_receivers or not defined_soc_receivers:
+                findings.append(
+                    Finding(
+                        "AM_SOC_RECEIVER_MISSING",
+                        _rel(am_path, base),
+                        (
+                            "ops/prometheus/alertmanager.yml deve rotear alertas SOC para receivers "
+                            "dedicados `soc-webhook-*` definidos em `receivers`."
+                        ),
+                    )
+                )
+            else:
+                for rec_name in routed_soc_receivers:
+                    rec_cfg = receivers_by_name.get(rec_name)
+                    if not rec_cfg:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_MISSING",
+                                _rel(am_path, base),
+                                f"Receiver SOC roteado `{rec_name}` não está definido em `receivers`.",
+                            )
+                        )
+                        continue
+                    webhooks = rec_cfg.get("webhook_configs") or []
+                    has_http_url = any(
+                        isinstance(wh, dict)
+                        and isinstance(wh.get("url"), str)
+                        and wh["url"].startswith(("http://", "https://"))
+                        for wh in webhooks
+                    )
+                    if not has_http_url:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_INVALID",
+                                _rel(am_path, base),
+                                f"Receiver SOC `{rec_name}` deve configurar `webhook_configs` com URL HTTP(S).",
+                            )
+                        )
+
+    return findings
+
+
+def audit_zero_trust_matrix(root: Path, *, base: Path | None = None) -> list[Finding]:
+    """Audita a matriz canônica Zero-Trust/PKI/KMS/PQC e o vínculo em docs/SECURITY-MODEL.md."""
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    matrix_path = root / ZERO_TRUST_MATRIX_REL_PATH
+    security_model_path = root / SECURITY_MODEL_REL_PATH
+
+    if not matrix_path.is_file():
+        findings.append(
+            Finding(
+                "ZERO_TRUST_MATRIX_MISSING",
+                _rel(matrix_path, base_dir),
+                "Matriz canônica Zero-Trust/PKI/KMS/PQC ausente em docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md.",
+            )
+        )
+    else:
+        content = matrix_path.read_text(encoding="utf-8")
+        content_lower = content.lower()
+        table_header_lines = [
+            line
+            for line in content.splitlines()
+            if line.strip().startswith("|") and line.strip().endswith("|")
+        ]
+        joined_headers = "\n".join(table_header_lines).lower()
+
+        for col in REQUIRED_ZERO_TRUST_COLUMNS:
+            if col.lower() not in joined_headers:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_COLUMN_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Coluna obrigatória ausente na tabela da matriz Zero-Trust/PKI/PQC: `{col}`.",
+                    )
+                )
+
+        for boundary in REQUIRED_ZERO_TRUST_BOUNDARIES:
+            if boundary.lower() not in content_lower:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_BOUNDARY_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Fronteira crítica obrigatória ausente na matriz Zero-Trust/PKI/PQC: `{boundary}`.",
+                    )
+                )
+
+        for ref in REQUIRED_ZERO_TRUST_REFERENCES:
+            if ref.lower() not in content_lower:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_REFERENCE_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Referência obrigatória ausente na matriz Zero-Trust/PKI/PQC: `{ref}`.",
+                    )
+                )
+
+    if not security_model_path.is_file():
+        findings.append(
+            Finding(
+                "SECURITY_MODEL_MISSING",
+                _rel(security_model_path, base_dir),
+                "docs/SECURITY-MODEL.md ausente.",
+            )
+        )
+    else:
+        sm_content = security_model_path.read_text(encoding="utf-8")
+        if "ZERO-TRUST-PKI-PQC-MATRIX.md" not in sm_content:
+            findings.append(
+                Finding(
+                    "SECURITY_MODEL_MATRIX_LINK_MISSING",
+                    _rel(security_model_path, base_dir),
+                    "docs/SECURITY-MODEL.md deve referenciar a matriz canônica `docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md`.",
+                )
+            )
+
+    return findings
+
+
+def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[Finding]:
+    """Audita a presença do .github/PULL_REQUEST_TEMPLATE.md com checklist de revisão arquitetural."""
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    template_path = root / PR_TEMPLATE_REL_PATH
+
+    if not template_path.is_file():
+        return [
+            Finding(
+                "PR_TEMPLATE_MISSING",
+                _rel(template_path, base_dir),
+                "Template obrigatório de PR ausente em .github/PULL_REQUEST_TEMPLATE.md.",
+            )
+        ]
+
+    content = template_path.read_text(encoding="utf-8")
+    section_pattern = re.compile(
+        rf"^#{{2,3}}\s+.*{re.escape(REQUIRED_PR_TEMPLATE_SECTION)}",
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    match = section_pattern.search(content)
+    if not match:
+        findings.append(
+            Finding(
+                "PR_TEMPLATE_SECURITY_SECTION_MISSING",
+                _rel(template_path, base_dir),
+                f"Seção obrigatória `{REQUIRED_PR_TEMPLATE_SECTION}` ausente em .github/PULL_REQUEST_TEMPLATE.md.",
+            )
+        )
+        return findings
+
+    section_tail = content[match.start() :]
+    next_heading = re.search(r"^##\s+", section_tail[len(match.group(0)) :], flags=re.MULTILINE)
+    section_body = (
+        section_tail[: len(match.group(0)) + next_heading.start()] if next_heading else section_tail
+    )
+    section_lower = section_body.lower()
+
+    if "- [ ]" not in section_body:
+        findings.append(
+            Finding(
+                "PR_TEMPLATE_CHECKBOXES_MISSING",
+                _rel(template_path, base_dir),
+                f"Seção `{REQUIRED_PR_TEMPLATE_SECTION}` deve conter itens de checklist (`- [ ]`).",
+            )
+        )
+
+    for marker, description in REQUIRED_PR_TEMPLATE_ITEMS:
+        if marker.lower() not in section_lower:
+            findings.append(
+                Finding(
+                    "PR_TEMPLATE_SECURITY_ITEM_MISSING",
+                    _rel(template_path, base_dir),
+                    f"Checklist de `{REQUIRED_PR_TEMPLATE_SECTION}` sem referência obrigatória a `{marker}` ({description}).",
+                )
+            )
+
     return findings
 
 
 def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]:
-    """Executa todas as auditorias Cloud Security & SOC contra o diretório raiz informado."""
+    """Executa todas as auditorias Cloud Security, SOC e Arquitetura de Segurança contra o diretório raiz informado."""
     findings: list[Finding] = []
     findings.extend(
         audit_network_policy(
@@ -1057,6 +1446,8 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
             base=root,
         )
     )
+    findings.extend(audit_zero_trust_matrix(root, base=root))
+    findings.extend(audit_pr_security_template(root, base=root))
     return findings
 
 
@@ -1098,8 +1489,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL [{f.code}] {f.path}: {f.message}", file=sys.stderr)
     else:
         print(
-            "OK: Cloud Security & SOC verificado (NetworkPolicy default-deny, "
-            "IAM/SG least-privilege, Falco/SIEM e Prometheus SOC)."
+            "OK: Cloud Security, SOC e Arquitetura de Segurança verificados "
+            "(NetworkPolicy default-deny, IAM/SG least-privilege, Falco/SIEM, "
+            "Prometheus SOC, Matriz Zero-Trust/PKI/PQC e template de PR)."
         )
     return 1 if findings else 0
 

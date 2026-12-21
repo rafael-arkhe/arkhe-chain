@@ -169,6 +169,7 @@ fn build_request(
             max_staleness_secs: DEFAULT_WINDOW_SECS,
             revocation_status: OcspRevocationStatus::Good,
         }),
+        model_attestation: None,
     }
 }
 

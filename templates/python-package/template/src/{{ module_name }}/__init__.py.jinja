@@ -1,0 +1,12 @@
+"""{{ description }}"""
+
+from __future__ import annotations
+
+__all__ = ["PACKAGE_NAME", "healthcheck"]
+
+PACKAGE_NAME = "{{ package_name }}"
+
+
+def healthcheck() -> dict[str, str]:
+    """Retorna metadados determinísticos do pacote para verificação básica."""
+    return {"package": PACKAGE_NAME, "status": "ok"}

@@ -51,6 +51,32 @@ healthSidecar:
   resources:
     requests: { cpu: 10m, memory: 16Mi }
     limits: { cpu: 50m, memory: 32Mi }
+rollout:
+  strategy: "deployment"
+  analysis:
+    prometheusAddress: ""
+    interval: "1m"
+    count: 5
+    failureLimit: 1
+    # Alinhado a ops/prometheus/slo-rules.yml:
+    # - Disponibilidade 99.9% (error budget 0.001, fast burn 14.4x -> 0.0144)
+    # - Latência p99 <= 250ms (0.25s) e slow ratio 250ms (fast burn 14.4x -> 0.144)
+    errorRatioThreshold: 0.0144
+    slowRatio250msThreshold: 0.144
+    p99LatencySecondsThreshold: 0.25
+  canary:
+    maxSurge: "25%"
+    maxUnavailable: 0
+    steps:
+      - setWeight: 10
+      - pause: { duration: 5m }
+      - setWeight: 50
+      - pause: { duration: 10m }
+      - setWeight: 100
+  blueGreen:
+    autoPromotionEnabled: false
+    previewReplicaCount: 1
+    scaleDownDelaySeconds: 30
 externalSecrets:
   enabled: false
   refreshInterval: "1h"
@@ -85,4 +111,21 @@ networkPolicy:
     dnsPodSelector:
       k8s-app: kube-dns
     extraRules: []
+ciliumL7:
+  enabled: false
+  encryptionMode: wireguard
+  ingress:
+    fromEndpoints:
+      io.kubernetes.pod.namespace: ingress-nginx
+    httpRules:
+      - method: GET
+        path: /healthz
+      - method: GET
+        path: /readyz
+  egress:
+    allowDns: true
+    dnsNamespace: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    toFQDNs: []
 

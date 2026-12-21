@@ -4,7 +4,7 @@
 //! excluded: under blocking by action, every training pair agrees on action.
 //! A constant attribute carries no intra-block information; smoothing can
 //! introduce artificial differences between component estimates.
-//! See ADR-0001.
+//! See `docs/adr/ADR-004-invariant-resolver.md`.
 
 use crate::er_backend::{ComparisonVector, FS_ATTRIBUTES};
 
