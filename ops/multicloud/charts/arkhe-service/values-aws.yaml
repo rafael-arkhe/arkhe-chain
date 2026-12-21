@@ -6,6 +6,11 @@ serviceAccount:
   annotations: {}
 ingress:
   className: alb
+serviceMesh:
+  enabled: true
+  mtlsMode: STRICT
+ciliumL7:
+  enabled: true
 admissionPolicy:
   enabled: true
   name: arkhe-signed-images

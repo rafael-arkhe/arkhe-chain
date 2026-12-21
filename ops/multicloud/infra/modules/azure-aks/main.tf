@@ -247,6 +247,16 @@ resource "azurerm_network_security_group" "data_plane" {
   }
 }
 
+resource "azurerm_subnet_network_security_group_association" "workload_plane" {
+  subnet_id                 = var.subnet_id
+  network_security_group_id = azurerm_network_security_group.workload_plane.id
+}
+
+resource "azurerm_subnet_network_security_group_association" "data_plane" {
+  subnet_id                 = var.data_subnet_id
+  network_security_group_id = azurerm_network_security_group.data_plane.id
+}
+
 resource "azurerm_network_watcher_flow_log" "workload_plane" {
   count                = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0
   name                 = "${var.name}-workload-flow-log"
@@ -290,12 +300,14 @@ output "workload_flow_log_id" { value = length(azurerm_network_watcher_flow_log.
 output "data_flow_log_id" { value = length(azurerm_network_watcher_flow_log.data_plane) > 0 ? azurerm_network_watcher_flow_log.data_plane[0].id : null }
 output "network_segmentation" {
   value = {
-    public_subnet_cidrs  = var.public_subnet_cidrs
-    private_subnet_cidrs = var.private_subnet_cidrs
-    data_subnet_cidrs    = var.data_subnet_cidrs
-    enable_flow_logs     = var.enable_flow_logs
-    workload_nsg_id      = azurerm_network_security_group.workload_plane.id
-    data_nsg_id          = azurerm_network_security_group.data_plane.id
+    public_subnet_cidrs         = var.public_subnet_cidrs
+    private_subnet_cidrs        = var.private_subnet_cidrs
+    data_subnet_cidrs           = var.data_subnet_cidrs
+    enable_flow_logs            = var.enable_flow_logs
+    workload_nsg_id             = azurerm_network_security_group.workload_plane.id
+    data_nsg_id                 = azurerm_network_security_group.data_plane.id
+    workload_nsg_association_id = azurerm_subnet_network_security_group_association.workload_plane.id
+    data_nsg_association_id     = azurerm_subnet_network_security_group_association.data_plane.id
   }
 }
 output "network_layer" {
