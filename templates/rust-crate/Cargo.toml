@@ -5,4 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "{{description}}"
 
+[package.metadata.arkhe]
+owner_repo = "rafael-arkhe/arkhe-chain"
+layer = "{{layer}}"
+registry_section = "{{registry_section}}"
+
+[features]
+default = []
+
 [dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

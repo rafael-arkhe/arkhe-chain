@@ -72,6 +72,51 @@ processors:
           - delete_key(attributes, "request_id")
           - delete_key(attributes, "correlation_id")
 
+  redaction/lgpd_pii:
+    allow_all_keys: true
+    summary: debug
+    blocked_key_patterns:
+      - '(?i)^http\.request\.header\.authorization$'
+      - '(?i)^http\.response\.header\.set[-_]cookie$'
+      - '(?i)(^|[._-])(authorization|bearer|cookie|password|passwd|secret|token|api[_-]?key|cpf|cnpj)($|[._-])'
+    blocked_values:
+      # CPF (000.000.000-00)
+      - '\b\d{3}\.\d{3}\.\d{3}-\d{2}\b'
+      # CNPJ (00.000.000/0000-00)
+      - '\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b'
+      # E-mail
+      - '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+      # Telefone brasileiro (com +55, DDD entre parênteses ou separado por espaço/hífen)
+      - '(?:(?:\+55\s?)?\(\d{2}\)\s?9?\d{4}[-.\s]?\d{4}|\+55\s?\d{2}\s?9?\d{4}[-.\s]?\d{4}|\b[1-9]{2}\s+9?\d{4}[-.\s]\d{4})\b'
+      # Cartão de crédito (PAN Visa/Mastercard/Amex/Discover ou blocos 4x4)
+      - '\b(?:(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6(?:011|5\d{2}))[- ]?\d{4}[- ]?\d{4}[- ]?\d{3,4}|\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4})\b'
+      # Cabeçalhos e tokens Authorization / Bearer
+      - '(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*'
+      - '(?i)\bAuthorization\s*[:=]\s*[^\s,;]+(?:\s+[^\s,;]+)?'
+
+  transform/redact_log_pii:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # Redação LGPD em body de logs
+          - 'replace_pattern(body, "\\b\\d{3}\\.\\d{3}\\.\\d{3}-\\d{2}\\b", "[REDACTED_CPF]") where IsString(body)'
+          - 'replace_pattern(body, "\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b", "[REDACTED_CNPJ]") where IsString(body)'
+          - 'replace_pattern(body, "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[REDACTED_EMAIL]") where IsString(body)'
+          - 'replace_pattern(body, "(?:(?:\\+55\\s?)?\\(\\d{2}\\)\\s?9?\\d{4}[-.\\s]?\\d{4}|\\+55\\s?\\d{2}\\s?9?\\d{4}[-.\\s]?\\d{4}|\\b[1-9]{2}\\s+9?\\d{4}[-.\\s]\\d{4})\\b", "[REDACTED_PHONE]") where IsString(body)'
+          - 'replace_pattern(body, "\\b(?:(?:4\\d{3}|5[1-5]\\d{2}|3[47]\\d{2}|6(?:011|5\\d{2}))[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{3,4}|\\d{4}[- ]\\d{4}[- ]\\d{4}[- ]\\d{4})\\b", "[REDACTED_CARD]") where IsString(body)'
+          - 'replace_pattern(body, "(?i)\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*", "Bearer [REDACTED]") where IsString(body)'
+          - 'replace_pattern(body, "(?i)\\bAuthorization\\s*[:=]\\s*[^\\s,;]+(?:\\s+[^\\s,;]+)?", "Authorization: [REDACTED]") where IsString(body)'
+          # Redação LGPD em atributos de logs e remoção de cabeçalhos sensíveis
+          - 'delete_matching_keys(attributes, "(?i)^(http\\.request\\.header\\.)?(authorization|cookie|set[-_]cookie)$")'
+          - 'replace_all_patterns(attributes, "value", "\\b\\d{3}\\.\\d{3}\\.\\d{3}-\\d{2}\\b", "[REDACTED_CPF]")'
+          - 'replace_all_patterns(attributes, "value", "\\b\\d{2}\\.\\d{3}\\.\\d{3}/\\d{4}-\\d{2}\\b", "[REDACTED_CNPJ]")'
+          - 'replace_all_patterns(attributes, "value", "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[REDACTED_EMAIL]")'
+          - 'replace_all_patterns(attributes, "value", "(?:(?:\\+55\\s?)?\\(\\d{2}\\)\\s?9?\\d{4}[-.\\s]?\\d{4}|\\+55\\s?\\d{2}\\s?9?\\d{4}[-.\\s]?\\d{4}|\\b[1-9]{2}\\s+9?\\d{4}[-.\\s]\\d{4})\\b", "[REDACTED_PHONE]")'
+          - 'replace_all_patterns(attributes, "value", "\\b(?:(?:4\\d{3}|5[1-5]\\d{2}|3[47]\\d{2}|6(?:011|5\\d{2}))[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{3,4}|\\d{4}[- ]\\d{4}[- ]\\d{4}[- ]\\d{4})\\b", "[REDACTED_CARD]")'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*", "Bearer [REDACTED]")'
+          - 'replace_all_patterns(attributes, "value", "(?i)\\bAuthorization\\s*[:=]\\s*[^\\s,;]+(?:\\s+[^\\s,;]+)?", "Authorization: [REDACTED]")'
+
   batch:
     send_batch_size: 1024
     send_batch_max_size: 2048
@@ -107,7 +152,7 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/drop_high_cardinality, batch]
+      processors: [memory_limiter, attributes/drop_high_cardinality, redaction/lgpd_pii, batch]
       exporters: [otlp/backend]
     metrics:
       receivers: [otlp]
@@ -115,5 +160,5 @@ service:
       exporters: [prometheus]
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/drop_high_cardinality, batch]
+      processors: [memory_limiter, attributes/drop_high_cardinality, transform/redact_log_pii, batch]
       exporters: [otlphttp/loki]

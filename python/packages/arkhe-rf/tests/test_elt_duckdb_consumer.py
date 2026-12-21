@@ -5,16 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pytest
 
 from arkhe_rf.elt_contract import (
     ELT_MANIFEST_SCHEMA_VERSION,
+    ColumnContract,
     ELTContractError,
+    QualityInvariant,
     TabularFeatureExtractor,
     TabularFeatureSpec,
     compute_file_sha256,
 )
 from arkhe_rf.elt_duckdb import DuckDBTabularFeatureExtractor
+from arkhe_rf.etl_pipeline import FeatureValidationStage, build_default_rf_etl_pipeline
 
 
 def _write_rf_fixture_parquet(path: Path) -> None:
@@ -165,3 +169,299 @@ def test_duckdb_elt_rejects_missing_column_and_nan_fail_closed(tmp_path: Path) -
             tmp_path / "out_nan.parquet",
             TabularFeatureSpec(feature_columns=("snr_db",)),
         )
+
+
+def _write_etl_records_to_parquet(records: tuple[dict[str, object], ...], path: Path) -> None:
+    """Materializa colunas escalares emitidas pelo pipeline ETL em Parquet via DuckDB."""
+    conn = duckdb.connect(database=":memory:")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE etl_features (
+                record_id VARCHAR,
+                center_freq_hz DOUBLE,
+                sample_rate_hz DOUBLE,
+                snr_db DOUBLE,
+                noise_floor_db DOUBLE,
+                num_peaks BIGINT
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO etl_features VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    str(row["record_id"]),
+                    float(row["center_freq_hz"]),  # type: ignore[arg-type]
+                    float(row["sample_rate_hz"]),  # type: ignore[arg-type]
+                    float(row["snr_db"]),  # type: ignore[arg-type]
+                    float(row["noise_floor_db"]),  # type: ignore[arg-type]
+                    int(row["num_peaks"]),  # type: ignore[arg-type]
+                )
+                for row in records
+            ],
+        )
+        escaped = str(path.resolve()).replace("'", "''")
+        conn.execute(f"COPY etl_features TO '{escaped}' (FORMAT PARQUET)")
+    finally:
+        conn.close()
+
+
+def test_elt_rejects_schema_drift_and_preserves_upstream_lineage(tmp_path: Path) -> None:
+    """Garante rejeição fail-closed de schema drift/invariantes e preservação da linhagem ETL -> ELT."""
+    # 1) Executa pipeline ETL upstream real e vincula ao ELT downstream.
+    sample_rate = 4e6
+    n = int(sample_rate * 0.005)
+    t = np.arange(n) / sample_rate
+    rng = np.random.default_rng(77)
+    iq_1 = 0.5 * np.exp(2j * np.pi * 200e3 * t) + 0.01 * (
+        rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    )
+    iq_2 = 0.3 * np.exp(2j * np.pi * (-300e3) * t) + 0.01 * (
+        rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    )
+
+    etl_dir = tmp_path / "etl_upstream"
+    etl_result = build_default_rf_etl_pipeline().run_and_write_manifest(
+        [
+            {
+                "record_id": "rf-002",
+                "iq": iq_2,
+                "sample_rate": sample_rate,
+                "center_freq": 1992.5e6,
+                "fft_size": 512,
+            },
+            {
+                "record_id": "rf-001",
+                "iq": iq_1,
+                "sample_rate": sample_rate,
+                "center_freq": 1992.5e6,
+                "fft_size": 512,
+            },
+        ],
+        etl_dir,
+    )
+    upstream_parquet = tmp_path / "etl_features.parquet"
+    _write_etl_records_to_parquet(etl_result.records, upstream_parquet)
+
+    extractor = DuckDBTabularFeatureExtractor(threads=1)
+    valid_spec = TabularFeatureSpec(
+        feature_columns=("snr_db", "noise_floor_db", "num_peaks"),
+        order_by=("record_id",),
+        normalization="zscore",
+        column_contracts=(
+            ColumnContract(name="record_id", dtype="string", nullable=False),
+            ColumnContract(name="center_freq_hz", dtype="float", nullable=False, min_value=0.0),
+            ColumnContract(name="sample_rate_hz", dtype="float", nullable=False, min_value=1.0),
+            ColumnContract(name="snr_db", dtype="float", nullable=False, min_value=-50.0, max_value=150.0),
+            ColumnContract(
+                name="noise_floor_db", dtype="float", nullable=False, min_value=-200.0, max_value=50.0
+            ),
+            ColumnContract(name="num_peaks", dtype="int", nullable=False, min_value=0, max_value=1024),
+        ),
+        quality_invariant=QualityInvariant(
+            primary_key=("record_id",),
+            unique_columns=("record_id",),
+            allow_extra_columns=False,
+            min_row_count=2,
+        ),
+    )
+
+    output_parquet = tmp_path / "elt_curated.parquet"
+    manifest = extractor.extract_parquet(
+        upstream_parquet,
+        output_parquet,
+        valid_spec,
+        upstream_manifest=etl_result.manifest,
+    )
+
+    expected_parent_sha = etl_result.manifest.manifest_sha256()
+    assert expected_parent_sha == compute_file_sha256(etl_dir / "manifest.json")
+    assert manifest.parent_manifest_sha256 == expected_parent_sha
+    assert manifest.upstream_stage == FeatureValidationStage.name
+    assert manifest.to_dict()["parent_manifest_sha256"] == expected_parent_sha
+    assert manifest.to_dict()["upstream_stage"] == FeatureValidationStage.name
+    assert extractor.verify_manifest(manifest, expected_parent_manifest_sha256=expected_parent_sha) is True
+    assert extractor.verify_manifest(manifest, expected_parent_manifest_sha256="0" * 64) is False
+
+    # 2) Divergência de linhagem entre spec e upstream_manifest deve falhar (fail-closed).
+    mismatched_lineage_spec = TabularFeatureSpec(
+        feature_columns=("snr_db",),
+        parent_manifest_sha256="a" * 64,
+        upstream_stage="outra_etapa",
+    )
+    with pytest.raises(ELTContractError, match="Divergência de linhagem"):
+        extractor.extract_parquet(
+            upstream_parquet,
+            tmp_path / "out_mismatch.parquet",
+            mismatched_lineage_spec,
+            upstream_manifest=etl_result.manifest,
+        )
+
+    # 3) Schema drift de tipo: coluna numérica recebida como VARCHAR ('22.0') deve ser rejeitada
+    # em vez de sofrer CAST(col AS DOUBLE) cego.
+    drift_type_parquet = tmp_path / "drift_type.parquet"
+    conn = duckdb.connect(database=":memory:")
+    try:
+        escaped = str(drift_type_parquet.resolve()).replace("'", "''")
+        conn.execute(
+            f"""
+            COPY (
+                SELECT 'rf-001' AS record_id, '22.0' AS snr_db
+            ) TO '{escaped}' (FORMAT PARQUET)
+            """
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(ELTContractError, match="Schema drift de tipo"):
+        extractor.extract_parquet(
+            drift_type_parquet,
+            tmp_path / "out_drift_type.parquet",
+            TabularFeatureSpec(
+                feature_columns=("snr_db",),
+                column_contracts=(ColumnContract(name="snr_db", dtype="float", nullable=False),),
+            ),
+        )
+
+    # Mesmo sem ColumnContract explícito, feature_columns não numéricas devem ser rejeitadas.
+    with pytest.raises(ELTContractError, match="Schema drift de tipo"):
+        extractor.extract_parquet(
+            drift_type_parquet,
+            tmp_path / "out_drift_type_implicit.parquet",
+            TabularFeatureSpec(feature_columns=("snr_db",)),
+        )
+
+    # 4) Schema drift de coluna extra quando allow_extra_columns=False.
+    with pytest.raises(ELTContractError, match="colunas extras"):
+        extractor.extract_parquet(
+            upstream_parquet,
+            tmp_path / "out_extra.parquet",
+            TabularFeatureSpec(
+                feature_columns=("snr_db",),
+                quality_invariant=QualityInvariant(allow_extra_columns=False),
+            ),
+        )
+
+    # 5) Violação de nulidade em coluna contratada (nullable=False).
+    null_col_parquet = tmp_path / "null_col.parquet"
+    conn = duckdb.connect(database=":memory:")
+    try:
+        escaped = str(null_col_parquet.resolve()).replace("'", "''")
+        conn.execute(
+            f"""
+            COPY (
+                SELECT * FROM (VALUES
+                    ('rf-001', 15.0::DOUBLE),
+                    (CAST(NULL AS VARCHAR), 18.0::DOUBLE)
+                ) AS t(record_id, snr_db)
+            ) TO '{escaped}' (FORMAT PARQUET)
+            """
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(ELTContractError, match="nulidade"):
+        extractor.extract_parquet(
+            null_col_parquet,
+            tmp_path / "out_null.parquet",
+            TabularFeatureSpec(
+                feature_columns=("snr_db",),
+                column_contracts=(ColumnContract(name="record_id", dtype="string", nullable=False),),
+            ),
+        )
+
+    # 6) Violação de faixa (min_value / max_value).
+    with pytest.raises(ELTContractError, match="acima de max_value"):
+        extractor.extract_parquet(
+            upstream_parquet,
+            tmp_path / "out_range.parquet",
+            TabularFeatureSpec(
+                feature_columns=("snr_db",),
+                column_contracts=(
+                    ColumnContract(name="snr_db", dtype="float", nullable=False, max_value=-100.0),
+                ),
+            ),
+        )
+
+    # 7) Violação de unicidade em primary_key.
+    dup_pk_parquet = tmp_path / "dup_pk.parquet"
+    conn = duckdb.connect(database=":memory:")
+    try:
+        escaped = str(dup_pk_parquet.resolve()).replace("'", "''")
+        conn.execute(
+            f"""
+            COPY (
+                SELECT * FROM (VALUES
+                    ('rf-001', 15.0::DOUBLE),
+                    ('rf-001', 18.0::DOUBLE)
+                ) AS t(record_id, snr_db)
+            ) TO '{escaped}' (FORMAT PARQUET)
+            """
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(ELTContractError, match="unicidade em primary_key"):
+        extractor.extract_parquet(
+            dup_pk_parquet,
+            tmp_path / "out_dup_pk.parquet",
+            TabularFeatureSpec(
+                feature_columns=("snr_db",),
+                quality_invariant=QualityInvariant(primary_key=("record_id",)),
+            ),
+        )
+
+
+def test_elt_arrow_polars_roundtrip_consumer(tmp_path: Path) -> None:
+    """Valida interoperabilidade real zero-copy Arrow (`rel.arrow()`) e Polars DataFrame."""
+    pa = pytest.importorskip("pyarrow")
+    pl = pytest.importorskip("polars")
+
+    input_parquet = tmp_path / "rf_frames.parquet"
+    output_parquet = tmp_path / "rf_features_arrow_polars.parquet"
+    _write_rf_fixture_parquet(input_parquet)
+
+    extractor = DuckDBTabularFeatureExtractor(threads=1)
+    spec = TabularFeatureSpec(
+        feature_columns=("snr_db", "noise_floor_db"),
+        order_by=("frame_id",),
+        normalization="minmax",
+        column_contracts=(
+            ColumnContract(name="frame_id", dtype="int", nullable=False, min_value=1),
+            ColumnContract(name="snr_db", dtype="float", nullable=False, min_value=0.0, max_value=100.0),
+            ColumnContract(
+                name="noise_floor_db", dtype="float", nullable=False, min_value=-150.0, max_value=0.0
+            ),
+        ),
+        quality_invariant=QualityInvariant(primary_key=("frame_id",), min_row_count=4),
+    )
+
+    manifest = extractor.extract_parquet(input_parquet, output_parquet, spec)
+    assert extractor.verify_manifest(manifest) is True
+
+    arrow_table = extractor.to_arrow_table(output_parquet)
+    polars_df = extractor.to_polars_dataframe(output_parquet)
+
+    assert isinstance(arrow_table, pa.Table)
+    assert isinstance(polars_df, pl.DataFrame)
+    assert arrow_table.num_rows == manifest.row_count == polars_df.height == 4
+    assert arrow_table.column_names == polars_df.columns
+    assert "norm_snr_db" in arrow_table.column_names
+    assert "norm_noise_floor_db" in polars_df.columns
+
+    # Paridade de valores entre Arrow -> Polars zero-copy e Polars read_parquet direto.
+    from_arrow_df = pl.from_arrow(arrow_table)
+    assert isinstance(from_arrow_df, pl.DataFrame)
+    assert from_arrow_df["frame_id"].to_list() == [1, 2, 3, 4]
+    assert polars_df["frame_id"].to_list() == [1, 2, 3, 4]
+    assert from_arrow_df["norm_snr_db"].to_list() == pytest.approx(
+        polars_df["norm_snr_db"].to_list(), abs=1e-12
+    )
+    assert polars_df["norm_snr_db"].to_list()[0] == pytest.approx(0.0, abs=1e-12)
+    assert polars_df["norm_snr_db"].to_list()[-1] == pytest.approx(1.0, abs=1e-12)
+
+    with pytest.raises(ELTContractError, match="inexistente"):
+        extractor.to_arrow_table(tmp_path / "nao_existe.parquet")
+    with pytest.raises(ELTContractError, match="inexistente"):
+        extractor.to_polars_dataframe(tmp_path / "nao_existe.parquet")

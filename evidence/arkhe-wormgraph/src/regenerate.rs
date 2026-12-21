@@ -1,6 +1,6 @@
 use arkhe_core::Digest32;
-use arkhe_mmr::Mmr;
 pub use arkhe_mmr::PROFILE_DIGEST_HEX;
+use arkhe_mmr::{InclusionProof, Mmr};
 use async_trait::async_trait;
 use std::collections::HashSet;
 
@@ -148,6 +148,7 @@ pub enum RefusalReason {
     MmrSizeMismatch,
     PeakCountMismatch,
     LimitExceeded,
+    LeafIndexOutOfBounds { index: usize, len: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +235,48 @@ pub fn rebuild(record_hashes: &[Digest32]) -> Result<MmrSnapshot, RegenerationSt
         root,
         peaks,
     })
+}
+
+/// Reconstrói o snapshot `AKG-MMR-v2` e gera a prova de inclusão da folha `leaf_index`
+/// em uma única passagem sobre `record_hashes`, sem alocar `Vec<u8>` por folha.
+///
+/// Produz `(MmrSnapshot, InclusionProof)` idênticos bit-a-bit à sequência
+/// `rebuild(record_hashes)` + `Mmr::from_raw_leaves(&leaves).generate_proof(leaf_index)`.
+pub fn rebuild_with_proof(
+    record_hashes: &[Digest32],
+    leaf_index: usize,
+) -> Result<(MmrSnapshot, InclusionProof), RegenerationStatus> {
+    if record_hashes.is_empty() {
+        return Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint));
+    }
+    if leaf_index >= record_hashes.len() {
+        return Err(RegenerationStatus::Refused(
+            RefusalReason::LeafIndexOutOfBounds {
+                index: leaf_index,
+                len: record_hashes.len(),
+            },
+        ));
+    }
+
+    let mut mmr = Mmr::new();
+    for hash in record_hashes {
+        mmr.append_bytes(&hash.0);
+    }
+
+    let proof = mmr.generate_proof(leaf_index).map_err(|_| {
+        RegenerationStatus::Refused(RefusalReason::LeafIndexOutOfBounds {
+            index: leaf_index,
+            len: record_hashes.len(),
+        })
+    })?;
+    let snapshot = MmrSnapshot {
+        leaf_count: record_hashes.len() as u64,
+        mmr_size: mmr.node_count() as u64,
+        root: Digest32(mmr.root()),
+        peaks: mmr.peaks().into_iter().map(Digest32).collect(),
+    };
+
+    Ok((snapshot, proof))
 }
 
 /// Advances a validated `(prev_leaf_count, prev_peaks)` MMR state incrementally
@@ -796,6 +839,71 @@ mod tests {
         assert_eq!(
             advance_peaks(3, &[leaf(1)], leaf(2)).unwrap_err(),
             RegenerationStatus::Refused(RefusalReason::PeakCountMismatch)
+        );
+    }
+
+    #[test]
+    fn rebuild_with_proof_matches_rebuild_and_from_raw_leaves_bit_for_bit() {
+        for &leaf_count in &[1usize, 2, 3, 4, 5, 7, 8, 15, 16, 31, 64, 127] {
+            let hashes: Vec<Digest32> = (0..leaf_count as u64).map(deterministic_leaf).collect();
+            let expected_snapshot = rebuild(&hashes).expect("rebuild deve suceder");
+
+            let raw_leaves: Vec<Vec<u8>> = hashes.iter().map(|h| h.0.to_vec()).collect();
+            let expected_mmr = Mmr::from_raw_leaves(&raw_leaves);
+            let expected_root = expected_mmr.root();
+
+            let indices = [0usize, leaf_count / 2, leaf_count - 1];
+            for &idx in &indices {
+                let (snapshot, proof) =
+                    rebuild_with_proof(&hashes, idx).expect("rebuild_with_proof deve suceder");
+                let expected_proof = expected_mmr
+                    .generate_proof(idx)
+                    .expect("generate_proof de referência deve suceder");
+
+                assert_eq!(
+                    snapshot, expected_snapshot,
+                    "snapshot divergiu em leaf_count={leaf_count}, idx={idx}"
+                );
+                assert_eq!(
+                    snapshot.root.0, expected_root,
+                    "root divergiu em leaf_count={leaf_count}, idx={idx}"
+                );
+                assert_eq!(
+                    proof, expected_proof,
+                    "proof divergiu em leaf_count={leaf_count}, idx={idx}"
+                );
+                arkhe_mmr::verify_inclusion_proof_bytes_checked(
+                    &hashes[idx].0,
+                    &proof,
+                    &snapshot.root.0,
+                )
+                .expect("prova gerada por rebuild_with_proof deve verificar offline");
+            }
+        }
+    }
+
+    #[test]
+    fn rebuild_with_proof_refuses_empty_and_out_of_bounds() {
+        assert_eq!(
+            rebuild_with_proof(&[], 0),
+            Err(RegenerationStatus::Refused(RefusalReason::EmptyCheckpoint))
+        );
+
+        let hashes: Vec<Digest32> = (1..=5).map(leaf).collect();
+        assert_eq!(
+            rebuild_with_proof(&hashes, 5),
+            Err(RegenerationStatus::Refused(
+                RefusalReason::LeafIndexOutOfBounds { index: 5, len: 5 }
+            ))
+        );
+        assert_eq!(
+            rebuild_with_proof(&hashes, usize::MAX),
+            Err(RegenerationStatus::Refused(
+                RefusalReason::LeafIndexOutOfBounds {
+                    index: usize::MAX,
+                    len: 5,
+                }
+            ))
         );
     }
 }

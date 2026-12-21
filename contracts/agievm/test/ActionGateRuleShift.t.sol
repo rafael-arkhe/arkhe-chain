@@ -36,6 +36,10 @@ contract RevertingEpochSafetyPlane is ISafetyPlane {
         return false;
     }
 
+    function canPerformContainment(address, ContainmentDomain) external pure override returns (bool) {
+        return false;
+    }
+
     function getProposalHoldState(bytes32) external pure override returns (ProposalHoldState) {
         return ProposalHoldState.NONE;
     }

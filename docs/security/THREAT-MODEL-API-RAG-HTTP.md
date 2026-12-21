@@ -19,7 +19,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
   2. Cliente HTTP / gateway -> `apps/arkhe-ask` e `packaging/core/crates/arkhe-provenance-mcp` (autenticação, RLS e envelopes de recibo).
   3. Identidade autenticada -> `cognition/arkhe-rag` (`authorized_retrieval`) -> montagem de prompt e inferência local (`askOllama`).
   4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado e `gate.py`) -> portão `ContainmentGate`.
-  5. Consumidores IPC/HTTP em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`) -> runtime e política fail-closed.
+  5. Consumidores IPC/HTTP em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`) -> política fail-closed, quarentena de rede L10 (`L10QuarantineGuard`) e fronteira loopback CG-7 para OTLP/`/metrics` (`LoopbackOtlpEndpoint`, `LoopbackMetricsBind`, `serve_loopback_metrics`).
 
 ## 2. Matriz STRIDE Verificável
 
@@ -30,8 +30,8 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
 | `API-T-01` | `Tampering` | Pipeline `cognition/arkhe-rag` -> prompt -> `askOllama` (`apps/arkhe-intra`) | `authorized_retrieval` com verificação de hash/ACL, `askOllama` com `chat-stdin`, allowlist de ambiente, digest fixado e saída marcada como não confiável | `cognition/arkhe-rag/tests/adversarial.rs`, `cognition/arkhe-rag/tests/behavioral_adversarial.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de IA / Dados |
 | `API-R-01` | `Repudiation` | Exportação de auditoria (`arkhe-intra`), eventos de inferência (`askOllama`) e recibos HTTP (`arkhe-provenance-mcp`) | Trilha append-only de auditoria por documento autorizado, envelope criptográfico de recibos HTTP e telemetria `ai.inference` sem dados sensíveis | `apps/arkhe-intra/tests/audit-api.test.mjs`, `apps/arkhe-intra/tests/audit-exports.test.mjs`, `packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs` | Segurança / Plataforma |
 | `API-I-01` | `Information Disclosure` | Consultas RAG multi-tenant (`apps/arkhe-ask`, `cognition/arkhe-rag`) e leitura de rascunhos (`apps/arkhe-intra`) | `authorized_retrieval` filtrando `subject`/`tenant`/`readers` antes da montagem de prompt, `FORCE RLS` no `arkhe-ask` e política explícita de leitura de rascunhos | `cognition/arkhe-rag/tests/adversarial.rs`, `apps/arkhe-ask/tests/rls_isolation.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de Dados / Web |
-| `API-D-01` | `Denial of Service` | Endpoint `POST /api/csp-report` (`apps/arkhe-intra`) e saturação de rotas HTTP/IPC | Limite estrito de payload (`MAX_CSP_REPORT_BYTES`, retorno `413`), teto de lote (`MAX_REPORTS_PER_BATCH`), rate-limit e limites de saída/timeout em `askOllama` | `apps/arkhe-intra/tests/csp-report.test.mjs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia Web / SRE |
-| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva e overrides de objetivo (`cognition/arkhe-runtime`, `ContainmentGate` em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar`) | Portões determinísticos fail-closed (`gate.py`, atestado HMAC-SHA256 de esquecimento e `ContainmentGate` no kernel `quadratic-agi` sem confiança em auto-relato) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_broker_service.py` | Segurança de IA / Kernel |
+| `API-D-01` | `Denial of Service` | Endpoint `POST /api/csp-report` (`apps/arkhe-intra`), saturação de rotas HTTP/IPC e endpoint `/metrics` loopback do `arkhe-jules-safety-sidecar` (CG-7) | Limite estrito de payload (`MAX_CSP_REPORT_BYTES`, retorno `413`), teto de lote (`MAX_REPORTS_PER_BATCH`), rate-limit, limites de saída/timeout em `askOllama`, bind loopback obrigatório (`LoopbackMetricsBind`) e limite de concorrência em `serve_loopback_metrics` | `apps/arkhe-intra/tests/csp-report.test.mjs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `quadratic-agi/.../arkhe-jules-safety-sidecar/tests/observability.rs` | Engenharia Web / SRE |
+| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva, overrides de objetivo (`cognition/arkhe-runtime`), bypass de `ContainmentGate`/quarentena L10 e exfiltração OTLP (CG-7) em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar` | Portões determinísticos fail-closed (`gate.py`, atestado HMAC-SHA256 de esquecimento, `ContainmentGate`, `L10QuarantineGuard` e `LoopbackOtlpEndpoint`/`validate_loopback_otlp_endpoint` no `quadratic-agi`) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_broker_service.py`, `quadratic-agi/.../arkhe-jules-daemon/tests/l10_quarantine_e2e.rs` | Segurança de IA / Kernel |
 
 ## 3. Contrato Estruturado (Auditado em CI)
 
@@ -51,12 +51,18 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "Cliente HTTP -> apps/arkhe-ask e packaging/core/crates/arkhe-provenance-mcp (auth, RLS e recibos)",
     "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval) -> prompt -> askOllama",
     "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py) -> ContainmentGate",
-    "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed"
+    "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed, quarentena L10 e fronteira loopback CG-7 (OTLP e /metrics)"
   ],
   "external_refs": [
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-core/src/ipc.rs::LoopbackOtlpEndpoint",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-core/src/ipc.rs::LoopbackMetricsBind",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/ipc.rs",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/safety_plane.rs",
-    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_quarantine.rs::L10QuarantineGuard",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/tests/l10_quarantine_e2e.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::validate_loopback_otlp_endpoint",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::serve_loopback_metrics",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/observability.rs",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs::ContainmentGate",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/out_of_process_sidecar.rs"
@@ -97,7 +103,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "stride_category": "Tampering",
       "entry_point": "Injeção indireta no corpus RAG (cognition/arkhe-rag) e adulteração de resposta ou argumentos de processo em askOllama (apps/arkhe-intra)",
       "mitigation_ref": [
-        "cognition/arkhe-rag/src/retrieval.rs::authorized_retrieval",
+        "cognition/arkhe-rag/src/lib.rs::authorized_retrieval",
         "apps/arkhe-intra/lib/ollama.mjs::askOllama"
       ],
       "verification_test": [
@@ -130,7 +136,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
       "stride_category": "Information Disclosure",
       "entry_point": "Consultas RAG multi-tenant em apps/arkhe-ask e cognition/arkhe-rag, e leitura/exportação de rascunhos em apps/arkhe-intra",
       "mitigation_ref": [
-        "cognition/arkhe-rag/src/retrieval.rs::authorized_retrieval",
+        "cognition/arkhe-rag/src/lib.rs::authorized_retrieval",
         "apps/arkhe-ask/src/rls.rs",
         "apps/arkhe-intra/lib/documents.mjs"
       ],

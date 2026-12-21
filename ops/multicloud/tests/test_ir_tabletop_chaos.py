@@ -22,6 +22,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = str(ROOT / "ops/multicloud/scripts")
@@ -32,6 +35,282 @@ import ir_quarantine_forensics as ir  # noqa: E402
 
 SOC_RULES_PATH = ROOT / "ops/prometheus/soc-security-rules.yml"
 IR_CLI_PATH = ROOT / "ops/multicloud/scripts/ir_quarantine_forensics.py"
+ARKHE_SERVICE_TEMPLATES = ROOT / "ops/multicloud/charts/arkhe-service/templates"
+NETPOL_TEMPLATE_PATH = ARKHE_SERVICE_TEMPLATES / "network-policy.yaml"
+CILIUM_TEMPLATE_PATH = ARKHE_SERVICE_TEMPLATES / "cilium-network-policy.yaml"
+MESH_TEMPLATE_PATH = ARKHE_SERVICE_TEMPLATES / "service-mesh-mtls.yaml"
+WORKLOAD_TEMPLATE_PATH = ARKHE_SERVICE_TEMPLATES / "workload.yaml"
+
+
+def _extract_k8s_selector_from_template(
+    template_path: Path,
+    resource_marker: str,
+    selector_key: str,
+    service_name: str,
+) -> dict[str, Any]:
+    """Extrai e analisa o bloco de seletor Kubernetes de um recurso específico em template Helm."""
+    raw = template_path.read_text(encoding="utf-8")
+    docs = re.split(r"(?m)^---\s*$", raw)
+    target_doc: str | None = None
+    for doc in docs:
+        if re.search(rf"(?m)^\s*{re.escape(resource_marker)}\s*$", doc):
+            target_doc = doc
+            break
+    assert target_doc is not None, (
+        f"Recurso '{resource_marker}' não encontrado em {template_path.name}."
+    )
+
+    lines = target_doc.splitlines()
+    start_idx: int | None = None
+    base_indent = 0
+    for idx, line in enumerate(lines):
+        if re.match(rf"^\s*{re.escape(selector_key)}:\s*", line):
+            start_idx = idx
+            base_indent = len(line) - len(line.lstrip(" "))
+            break
+    assert start_idx is not None, (
+        f"Seletor '{selector_key}' não encontrado em '{resource_marker}' ({template_path.name})."
+    )
+
+    block_lines = [lines[start_idx]]
+    for line in lines[start_idx + 1 :]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{{-") or stripped.startswith("{{"):
+            break
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= base_indent:
+            break
+        block_lines.append(line)
+
+    rendered = "\n".join(block_lines).replace("{{ $name }}", service_name)
+    parsed = yaml.safe_load(rendered)
+    assert isinstance(parsed, dict) and selector_key in parsed, (
+        f"Falha ao analisar seletor '{selector_key}' em '{resource_marker}' ({template_path.name})."
+    )
+    selector = parsed[selector_key]
+    assert isinstance(selector, dict), (
+        f"Seletor '{selector_key}' em '{resource_marker}' deve ser um mapeamento YAML."
+    )
+    return selector
+
+
+def _k8s_selector_matches(selector: dict[str, Any], pod_labels: dict[str, str]) -> bool:
+    """Avalia semântica real de LabelSelector do Kubernetes (matchLabels + matchExpressions)."""
+    match_labels = selector.get("matchLabels")
+    if isinstance(match_labels, dict):
+        for key, value in match_labels.items():
+            if pod_labels.get(key) != str(value):
+                return False
+    elif "matchLabels" not in selector and "matchExpressions" not in selector:
+        # Formato plano de Service.spec.selector ({ key: value })
+        for key, value in selector.items():
+            if pod_labels.get(key) != str(value):
+                return False
+
+    match_expressions = selector.get("matchExpressions") or []
+    for expr in match_expressions:
+        key = expr["key"]
+        operator = expr["operator"]
+        values = [str(v) for v in (expr.get("values") or [])]
+        present = key in pod_labels
+        val = pod_labels.get(key)
+        if operator == "In":
+            if not present or val not in values:
+                return False
+        elif operator == "NotIn":
+            if present and val in values:
+                return False
+        elif operator == "Exists":
+            if not present:
+                return False
+        elif operator == "DoesNotExist":
+            if present:
+                return False
+        else:
+            raise AssertionError(f"Operador matchExpressions desconhecido: {operator!r}")
+    return True
+
+
+def _apply_kubectl_label_commands(
+    pod_labels: dict[str, str],
+    commands: list[list[str]],
+) -> dict[str, str]:
+    """Simula a aplicação sequencial de comandos ``kubectl label pod`` sobre os labels do pod."""
+    updated = dict(pod_labels)
+    for cmd in commands:
+        if len(cmd) < 4 or cmd[0] != "kubectl" or cmd[1] != "label" or cmd[2] != "pod":
+            continue
+        idx = 4
+        while idx < len(cmd):
+            token = cmd[idx]
+            if token in {"-n", "--namespace"}:
+                idx += 2
+                continue
+            if token.startswith("-"):
+                idx += 1
+                continue
+            if "=" in token:
+                key, value = token.split("=", 1)
+                updated[key] = value
+            elif token.endswith("-"):
+                updated.pop(token[:-1], None)
+            idx += 1
+    return updated
+
+
+def _verify_quarantined_pod_excluded_from_allow_policies_and_service_endpoints() -> None:
+    """Valida semântica fail-closed na composição aditiva de políticas e desconexão de Service."""
+    service_name = "arkhe-api"
+    healthy_pod = {"app.kubernetes.io/name": service_name}
+    quarantined_pod = {
+        "app.kubernetes.io/name": service_name,
+        ir.QUARANTINE_LABEL_KEY: ir.QUARANTINE_LABEL_VALUE,
+    }
+
+    # 1. NetworkPolicy: default-deny continua selecionando pod quarentenado; allow-explicit exclui
+    netpol_deny_sel = _extract_k8s_selector_from_template(
+        NETPOL_TEMPLATE_PATH,
+        "security.arkhe.io/policy: default-deny",
+        "podSelector",
+        service_name,
+    )
+    netpol_allow_sel = _extract_k8s_selector_from_template(
+        NETPOL_TEMPLATE_PATH,
+        "security.arkhe.io/policy: allow-explicit",
+        "podSelector",
+        service_name,
+    )
+    assert _k8s_selector_matches(netpol_deny_sel, healthy_pod)
+    assert _k8s_selector_matches(netpol_deny_sel, quarantined_pod), (
+        "<name>-default-deny deve continuar selecionando pods com arkhe.io/quarantine=true."
+    )
+    assert _k8s_selector_matches(netpol_allow_sel, healthy_pod), (
+        "<name>-allow-explicit deve selecionar pods saudáveis."
+    )
+    assert not _k8s_selector_matches(netpol_allow_sel, quarantined_pod), (
+        "<name>-allow-explicit não pode selecionar pods com arkhe.io/quarantine=true "
+        "(composição aditiva causaria fail-open)."
+    )
+
+    # 2. CiliumNetworkPolicy L7: exclui pods quarentenados
+    cilium_l7_sel = _extract_k8s_selector_from_template(
+        CILIUM_TEMPLATE_PATH,
+        "security.arkhe.io/policy: cilium-l7",
+        "endpointSelector",
+        service_name,
+    )
+    assert _k8s_selector_matches(cilium_l7_sel, healthy_pod)
+    assert not _k8s_selector_matches(cilium_l7_sel, quarantined_pod), (
+        "cilium-network-policy.yaml deve excluir pods com arkhe.io/quarantine=true."
+    )
+
+    # 3. Service Mesh mTLS / L7: default-deny seleciona; allow policies (Istio/Cilium/Linkerd) excluem
+    istio_deny_sel = _extract_k8s_selector_from_template(
+        MESH_TEMPLATE_PATH,
+        "security.arkhe.io/policy: l7-default-deny",
+        "selector",
+        service_name,
+    )
+    istio_allow_sel = _extract_k8s_selector_from_template(
+        MESH_TEMPLATE_PATH,
+        "security.arkhe.io/policy: l7-allow-explicit",
+        "selector",
+        service_name,
+    )
+    cilium_mesh_sel = _extract_k8s_selector_from_template(
+        MESH_TEMPLATE_PATH,
+        "security.arkhe.io/mesh-provider: cilium",
+        "endpointSelector",
+        service_name,
+    )
+    linkerd_server_sel = _extract_k8s_selector_from_template(
+        MESH_TEMPLATE_PATH,
+        "kind: Server",
+        "podSelector",
+        service_name,
+    )
+    assert _k8s_selector_matches(istio_deny_sel, quarantined_pod), (
+        "Istio l7-default-deny deve continuar selecionando pods quarentenados."
+    )
+    assert _k8s_selector_matches(istio_allow_sel, healthy_pod)
+    assert not _k8s_selector_matches(istio_allow_sel, quarantined_pod), (
+        "Istio l7-allow-explicit deve excluir pods com arkhe.io/quarantine=true."
+    )
+    assert _k8s_selector_matches(cilium_mesh_sel, healthy_pod)
+    assert not _k8s_selector_matches(cilium_mesh_sel, quarantined_pod), (
+        "Cilium mesh-mtls deve excluir pods com arkhe.io/quarantine=true."
+    )
+    assert _k8s_selector_matches(linkerd_server_sel, healthy_pod)
+    assert not _k8s_selector_matches(linkerd_server_sel, quarantined_pod), (
+        "Linkerd Server deve excluir pods com arkhe.io/quarantine=true."
+    )
+
+    # 4. execute_incident_response desconecta o pod dos endpoints de Service e registra containment_actions
+    service_selector = _extract_k8s_selector_from_template(
+        WORKLOAD_TEMPLATE_PATH,
+        "kind: Service",
+        "selector",
+        service_name,
+    )
+    assert _k8s_selector_matches(service_selector, healthy_pod)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod=f"{service_name}-7d9f8c6b4-x9k2p",
+        starts_at="2026-12-20T18:00:15Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-quarantine-compose-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, verification = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-20T18:00:00Z",
+            contained_at="2026-12-20T18:00:30Z",
+        )
+        assert verification.ok, f"Verificação do bundle falhou: {verification.findings}"
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        containment_actions = plan.get("containment_actions")
+        assert isinstance(containment_actions, list) and containment_actions, (
+            "quarantine-plan.json deve registrar containment_actions estruturadas."
+        )
+        disconnect_actions = [
+            item
+            for item in containment_actions
+            if isinstance(item, dict) and item.get("action") == "disconnect_service_endpoints"
+        ]
+        assert disconnect_actions, (
+            "containment_actions deve registrar a ação disconnect_service_endpoints."
+        )
+
+        # Simula aplicação real dos comandos kubectl label gerados sobre o pod saudável
+        resulting_labels = _apply_kubectl_label_commands(healthy_pod, plan["commands"])
+        assert resulting_labels.get(ir.QUARANTINE_LABEL_KEY) == ir.QUARANTINE_LABEL_VALUE
+        assert not _k8s_selector_matches(service_selector, resulting_labels), (
+            "Comandos de execute_incident_response devem desconectar o pod do seletor de Service "
+            f"(labels resultantes: {resulting_labels!r}, seletor Service: {service_selector!r})."
+        )
+        assert resulting_labels.get("arkhe.io/quarantined-app") == service_name, (
+            "Rastreabilidade forense deve preservar arkhe.io/quarantined-app=<service>."
+        )
+
+        # NetworkPolicy de quarentena continua selecionando o pod após desconexão do Service
+        quarantine_netpol_sel = plan["network_policy"]["spec"]["podSelector"]
+        assert _k8s_selector_matches(quarantine_netpol_sel, resulting_labels), (
+            "NetworkPolicy de quarentena deve continuar isolando o pod após remoção do seletor de Service."
+        )
+
+
+def test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints() -> None:
+    """Ponto de entrada direto para pytest."""
+    _verify_quarantined_pod_excluded_from_allow_policies_and_service_endpoints()
 
 
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
@@ -475,6 +754,25 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
             self.assertNotEqual(verify.returncode, 0)
             codes = {item["code"] for item in json.loads(verify.stdout)["findings"]}
             self.assertIn("MTTR_SLA_EXCEEDED", codes)
+
+    def test_quarantined_pod_excluded_from_allow_policies_and_service_endpoints(self) -> None:
+        """Composição aditiva fail-closed: allow policies excluem quarentena e Service é desconectado."""
+        _verify_quarantined_pod_excluded_from_allow_policies_and_service_endpoints()
+
+    def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
+        """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
+        self.assertEqual(
+            ir.PLAYBOOK_CONTAINMENT_CEILING_SECONDS,
+            {"SEV-1": 300.0, "SEV-2": 900.0, "SEV-3": 1800.0},
+        )
+        self.assertIs(ir.PLAYBOOK_MTTR_CEILING_SECONDS, ir.PLAYBOOK_CONTAINMENT_CEILING_SECONDS)
+        self.assertEqual(ir.validate_playbook_containment_alignment(), [])
+
+        with tempfile.TemporaryDirectory(prefix="arkhe-ir-align-") as tmp:
+            drifted = Path(tmp) / "ir-playbooks.md"
+            drifted.write_text("# Playbook sem tabela alinhada\n", encoding="utf-8")
+            errors = ir.validate_playbook_containment_alignment(drifted)
+            self.assertGreaterEqual(len(errors), 3)
 
 
 if __name__ == "__main__":

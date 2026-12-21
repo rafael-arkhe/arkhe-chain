@@ -8,11 +8,13 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 
 ## Matriz de Severidade, Metas de MTTD/MTTR e Papéis
 
-| Severidade | Classificação | Exemplos de Eventos | Meta MTTD | Meta MTTR (Contenção) | Canal / Receiver Alertmanager |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, queda de `falco-exporter` | `<= 5m` | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
-| **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
-| **SEV-3** | Médio | Tentativas bloqueadas por NetworkPolicy/admissão sem impacto operacional, ajustes de baseline Falco | `<= 60m` | `<= 24h` | `oncall-soc` (`soc-webhook-warning`) |
+| Severidade | Classificação | Exemplos de Eventos | Meta MTTD | Contenção Automática (`ir_quarantine_forensics.py`) | MTTR Completo | Canal / Receiver Alertmanager |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **SEV-1** | Crítico | Shell em container, leitura de segredos, escrita em binários de sistema, escalação de privilégio, queda de `falco-exporter`, quarentena L10 ativa (`PB-IR-05`), falha de prontidão do Safety Sidecar (`PB-IR-05`) | `<= 5m` | `<= 5m` (`300s`) | `<= 30m` | `oncall-soc` (`soc-webhook-critical`) |
+| **SEV-2** | Alto | Conexões egress inesperadas (`>= 3` em 5m), pico de vetos/erros do Safety Sidecar (`>= 5` em 5m, `PB-IR-05`), anomalia de rede sem evidência de comprometimento de credenciais | `<= 15m` | `<= 15m` (`900s`) | `<= 2h` | `oncall-soc` (`soc-webhook-warning`) |
+| **SEV-3** | Médio | Tentativas bloqueadas por NetworkPolicy/admissão sem impacto operacional, ajustes de baseline Falco | `<= 60m` | `<= 30m` (`1800s`) | `<= 24h` | `oncall-soc` (`soc-webhook-warning`) |
+
+> **Contenção Automática vs MTTR Completo:** O teto `PLAYBOOK_CONTAINMENT_CEILING_SECONDS` em `ops/multicloud/scripts/ir_quarantine_forensics.py` (`SEV-1: 300s / 5m`, `SEV-2: 900s / 15m`, `SEV-3: 1800s / 30m`) governa exclusivamente a janela de **contenção automática fail-closed** (isolamento de rede / `emergency.halt=true` / quarentena L10). O **MTTR Completo** (`SEV-1: 30m`, `SEV-2: 2h`, `SEV-3: 24h`) cobre o ciclo integral até erradicação, rotação de credenciais e restauração validada do serviço.
 
 ### Papéis e Responsabilidades
 
@@ -25,10 +27,18 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 ## Ciclo Completo de Resposta a Incidentes
 
 1. **Triagem:** Confirmar alerta, identificar `k8s_ns_name`, `k8s_pod_name`, `rule`, `category`, `cmdline` e correlacionar com deploys ou manutenções autorizadas. Nunca silenciar alertas críticos antes da confirmação documental.
-2. **Contenção / Quarentena:** Isolar o pod suspeito sem destruí-lo imediatamente (aplicar label de quarentena / NetworkPolicy *deny-all* para cortar ingress e egress; impedir tráfego de serviço removendo o pod dos endpoints).
+2. **Contenção / Quarentena:** Isolar o pod suspeito sem destruí-lo imediatamente (aplicar `NetworkPolicy` *deny-all* de quarentena, rotular o pod com `arkhe.io/quarantine=true` para exclusão imediata de todas as políticas de permissão via `matchExpressions` e remover o pod dos endpoints de `Service` via `app.kubernetes.io/name-`).
 3. **Coleta Forense:** Preservar logs do container e do Falco, árvore de processos, conexões abertas, digest da imagem e snapshot do filesystem/volumes antes de encerrar o pod. Registrar hashes SHA-256 dos artefatos coletados.
 4. **Erradicação / Rotação:** Encerrar o pod comprometido, reconstruir a carga apenas a partir de imagem assinada com digest imutável verificado, revogar e rotacionar tokens de ServiceAccount, segredos de aplicação e chaves potencialmente expostas.
 5. **Pós-Incidente:** Conduzir revisão *blameless* em até 48h úteis para SEV-1 (ou 5 dias úteis para SEV-2), medir MTTD/MTTR reais, atualizar regras Falco/NetworkPolicy e registrar ações preventivas rastreáveis.
+
+### Contrato de Labels de Quarentena Fail-Closed
+
+Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` e `AuthorizationPolicy`) compõem-se de forma **aditiva** (união das regras). Para evitar semântica *fail-open* durante a quarentena:
+
+- **Exclusão obrigatória em políticas de permissão (`arkhe.io/quarantine != "true"`):** todos os templates de permissão L3/L4/L7 do chart `arkhe-service` (`<name>-allow-explicit`, `<name>-cilium-l7`, `<name>-l7-allow-explicit`, `<name>-mesh-mtls` e `<name>-server`) devem declarar `matchExpressions: [{ key: arkhe.io/quarantine, operator: NotIn, values: ["true"] }]`.
+- **Retenção em políticas *default-deny*:** `<name>-default-deny` e `<name>-l7-default-deny` permanecem selecionando `app.kubernetes.io/name: <name>` sem exclusão, garantindo bloqueio integral enquanto o pod mantiver o label da aplicação.
+- **Desconexão de endpoints de `Service`:** `ops/multicloud/scripts/ir_quarantine_forensics.py` aplica a `NetworkPolicy` *deny-all* (`arkhe.io/quarantine=true`), rotula o pod com `arkhe.io/quarantine=true` e remove o seletor de roteamento (`kubectl label pod <pod> -n <ns> app.kubernetes.io/name- arkhe.io/quarantined-app=<service> --overwrite`), preservando a rastreabilidade forense em `arkhe.io/quarantined-app` e registrando o passo em `containment_actions`.
 
 ---
 
@@ -162,3 +172,33 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
   2. Valide emissão de evento sintético de teste ou métrica `falco_events_total` confirmando retomada da visibilidade.
 - **5. Pós-Incidente:**
   1. Documente a duração exata do ponto cego, audite eventos da janela sem cobertura nos logs de infraestrutura e ajuste limites de recursos/alertas preventivos do DaemonSet.
+
+---
+
+## PB-IR-05: Quarentena L10 e Safety Sidecar
+
+- **Alertas Cobertos (`ops/prometheus/soc-security-rules.yml`, grupo `arkhe-soc-security`):**
+  - `ArkheSocL10QuarantineActive` (`arkhe_jules_daemon_l10_quarantine_active == 1`, `for: 1m`, `SEV-1` / `critical`)
+  - `ArkheSocSafetySidecarUnhealthy` (`arkhe_safety_sidecar_health_ready == 0`, `for: 1m`, `SEV-1` / `critical`)
+  - `ArkheSocSafetySidecarVetoSpike` (`increase(arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}[5m]) >= 5`, `for: 1m`, `SEV-2` / `warning`)
+- **Metas:**
+  - `SEV-1` (`ArkheSocL10QuarantineActive`, `ArkheSocSafetySidecarUnhealthy`): `MTTD <= 5m` | `Contenção Automática <= 5m (300s)` | `MTTR Completo <= 30m`
+  - `SEV-2` (`ArkheSocSafetySidecarVetoSpike`): `MTTD <= 15m` | `Contenção Automática <= 15m (900s)` | `MTTR Completo <= 2h`
+- **Categoria:** `l10-quarantine` / `safety-sidecar-availability` / `safety-sidecar-veto` (governança fail-closed `arkhe-jules-daemon` + Safety Sidecar em `quadratic-agi`)
+- **1. Triagem:**
+  1. Confirme qual métrica disparou (`arkhe_jules_daemon_l10_quarantine_active`, `arkhe_safety_sidecar_health_ready` ou `arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}`) e identifique `instance`, `k8s_ns_name`, `k8s_pod_name` e `decision`.
+  2. Verifique se a quarentena L10 foi acionada por violação de política/invariante, veto consecutivo do Safety Sidecar ou degradação de prontidão do sidecar.
+  3. Caso `ArkheSocSafetySidecarVetoSpike` ocorra em conjunto com `ArkheSocL10QuarantineActive` ou `ArkheSocSafetySidecarUnhealthy`, promova imediatamente o incidente para **SEV-1**.
+- **2. Contenção / Quarentena (Fail-Closed):**
+  1. Confirme que o `arkhe-jules-daemon` permanece em modo *fail-closed* (nenhuma ação autônoma ou promoção de modelo executada enquanto `arkhe_jules_daemon_l10_quarantine_active == 1` ou `arkhe_safety_sidecar_health_ready == 0`).
+  2. Não desabilite nem contorne o Safety Sidecar para restaurar disponibilidade; se necessário, isole o pod com NetworkPolicy *deny-all* ou acione `ir_quarantine_forensics.py --mode runtime` (`emergency.halt=true`).
+- **3. Preservação de Recibos e Logs Forenses:**
+  1. Preserve os logs completos do `arkhe-jules-daemon` e do Safety Sidecar (com timestamps UTC), recibos epistêmicos/AFiR recentes, decisões `veto`/`error` e estado da quarentena L10 antes de qualquer reinício de container.
+  2. Gere o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py` garantindo sanitização de segredos e validação via `--verify-bundle`.
+- **4. Validação de Quarentena L10 e Reabilitação Controlada:**
+  1. Identifique e corrija a causa raiz (política/entrada malformada, falha de dependência do sidecar ou tentativa de contorno).
+  2. Restaure o Safety Sidecar a partir de artefato assinado e verifique `arkhe_safety_sidecar_health_ready == 1` estável antes de autorizar a saída da quarentena L10.
+  3. A reabilitação do `arkhe-jules-daemon` (retorno de `arkhe_jules_daemon_l10_quarantine_active == 0`) exige aprovação explícita do Incident Commander e validação de que o portão fail-closed continua rejeitando entradas inválidas.
+- **5. Pós-Incidente:**
+  1. Registre MTTD, tempo de contenção automática e MTTR completo na revisão *blameless*.
+  2. Adicione regressão correspondente na suíte de contenção/telemetria caso o gatilho decorra de falha de validação ou falso positivo.

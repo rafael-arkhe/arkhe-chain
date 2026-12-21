@@ -1,18 +1,28 @@
-# Template Mínimo de Pacote Python (`templates/python-package`)
+# Template Canônico de Pacote Python (`templates/python-package`)
 
-Este diretório fornece o caminho canônico (*golden path*) para criar novos pacotes Python gerenciados com `uv` em `rafael-arkhe/arkhe-chain` e `rafael-arkhe/quadratic-agi`.
+Este diretório fornece a única fonte canônica (*golden path*) baseada em **Copier** (`copier.yml` + `template/`) para criar e atualizar pacotes Python gerenciados com `uv` em `rafael-arkhe/arkhe-chain`.
 
 ## Conteúdo
 
-- `pyproject.toml`: manifesto padrão compatível com workspace `uv` (`requires-python = ">=3.11,<3.14"`, layout `src/`).
-- `src/arkhe_service_template/__init__.py`: módulo inicial *fail-closed* pronto para renomeação.
-- `tests/test_contract.py`: teste consumidor em `pytest` cobrindo o caminho feliz e a rejeição *fail-closed*.
+- `copier.yml`: perguntas, validações *fail-closed* e hook pós-geração (`scripts/scaffold_register.py python`).
+- `template/pyproject.toml.jinja`: manifesto padrão compatível com workspace `uv` (`requires-python`, `pytest>=8.0`, `ruff>=0.4` e layout `src/`).
+- `template/src/{{ module_name }}/__init__.py.jinja`: módulo inicial com `PACKAGE_NAME` e `healthcheck()`.
+- `template/tests/test_{{ module_name }}.py.jinja`: teste consumidor inicial em `pytest`.
+- `template/.copier-answers.yml.jinja`: registro de respostas para atualizações futuras via `copier update`.
 
 ## Como instanciar
 
-1. Copie `templates/python-package/` para o destino desejado (ex.: `python/packages/meu-pacote/` em `arkhe-chain` ou `packages/meu-pacote/` em `quadratic-agi`).
-2. Substitua `{{package_name}}` e `{{package_description}}` em `pyproject.toml` e renomeie `src/arkhe_service_template/` para o nome do módulo Python correspondente.
-3. Registre o pacote em `[tool.uv.workspace].members` no `pyproject.toml` raiz e atualize `uv.lock` com `uv lock`.
+1. Execute a CLI unificada de scaffolding na raiz do repositório:
+
+```bash
+python3 scripts/scaffold.py python python/packages/meu-pacote \
+  --data package_name=meu-pacote \
+  --data "description=Pacote Python canônico do Arkhe Chain" \
+  --defaults
+```
+
+2. Atualize `uv.lock` com `uv lock` e execute os testes do pacote gerado.
+3. Para propagar atualizações futuras do template base, execute `python3 scripts/scaffold.py update python/packages/meu-pacote`.
 4. Acione o workflow reutilizável `.github/workflows/reusable-python-package-ci.yml` fixado por SHA de commit de 40 caracteres:
 
 ```yaml
@@ -20,7 +30,7 @@ jobs:
   meu-pacote-ci:
     uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-python-package-ci.yml@<SHA-40-CARACTERES>
     with:
-      package_dir: packages/meu-pacote
+      package_dir: python/packages/meu-pacote
       tests_path: tests
       python_version: "3.12"
 ```

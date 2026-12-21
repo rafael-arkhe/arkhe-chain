@@ -8,7 +8,8 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/`` e
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
 3. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
 4. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
-5. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``).
+5. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
+6. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -117,6 +118,7 @@ RULE_BLOCKING_CREATE_INDEX = RULE_NON_CONCURRENT_INDEX
 RULE_BLOCKING_ADD_CONSTRAINT = "BLOCKING_ADD_CONSTRAINT"
 RULE_UNSAFE_ADD_NOT_NULL = "UNSAFE_ADD_NOT_NULL"
 RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
+RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
 
 ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([A-Z0-9_]+)", re.IGNORECASE)
 SET_LOCK_TIMEOUT_RE = re.compile(
@@ -130,6 +132,21 @@ DDL_STATEMENT_RE = re.compile(
 CREATE_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
 CREATE_INDEX_CONCURRENTLY_RE = re.compile(
     r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b",
+    re.IGNORECASE,
+)
+CREATE_INDEX_NAME_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?!ON\b)(?P<name>(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)?\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s+"
+    r"ON\b",
+    re.IGNORECASE,
+)
+DROP_INDEX_RE = re.compile(
+    r"\bDROP\s+INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+EXISTS\s+)?"
+    r"(?P<names>[^;]+?)(?:\s+(?:CASCADE|RESTRICT))?\s*$",
     re.IGNORECASE,
 )
 ALTER_TABLE_RE = re.compile(r"^\s*ALTER\s+TABLE\b", re.IGNORECASE)
@@ -308,11 +325,59 @@ def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
     return statements
 
 
-def lint_migration_text(filename: str, raw_sql: str) -> list[LintFinding]:
+def _normalize_index_name(raw_name: str) -> str:
+    """Normaliza nome de índice PostgreSQL (remove qualificação de schema e aspas)."""
+    unqualified = raw_name.strip().split(".")[-1]
+    return unqualified.strip().strip('"').lower()
+
+
+def _extract_created_index_name(stmt_text: str) -> str | None:
+    match = CREATE_INDEX_NAME_RE.search(stmt_text)
+    if not match:
+        return None
+    return _normalize_index_name(match.group("name"))
+
+
+def _extract_dropped_index_names(stmt_text: str) -> list[str]:
+    match = DROP_INDEX_RE.search(stmt_text.strip())
+    if not match:
+        return []
+    names: list[str] = []
+    for part in match.group("names").split(","):
+        cleaned = _normalize_index_name(part)
+        if cleaned:
+            names.append(cleaned)
+    return names
+
+
+def _update_active_indexes(
+    filename: str,
+    raw_sql: str,
+    active_indexes: dict[str, str],
+) -> None:
+    """Atualiza o mapa de índices ativos com base nas sentenças DDL de uma migração."""
+    for stmt in _strip_comments_and_split_statements(raw_sql):
+        text = stmt.text
+        if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
+            continue
+        created = _extract_created_index_name(text)
+        if created:
+            active_indexes.setdefault(created, filename)
+        for dropped in _extract_dropped_index_names(text):
+            active_indexes.pop(dropped, None)
+
+
+def lint_migration_text(
+    filename: str,
+    raw_sql: str,
+    *,
+    prior_indexes: dict[str, str] | None = None,
+) -> list[LintFinding]:
     """Audita o conteúdo SQL de uma única migração contra regras zero-downtime."""
     statements = _strip_comments_and_split_statements(raw_sql)
     allowed = _allowed_rules(raw_sql)
     findings: list[LintFinding] = []
+    active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
     has_lock_timeout = any(SET_LOCK_TIMEOUT_RE.search(stmt.text) for stmt in statements)
     first_ddl_stmt = next(
@@ -367,6 +432,31 @@ def lint_migration_text(filename: str, raw_sql: str) -> list[LintFinding]:
                     ),
                 )
             )
+
+        created_index = _extract_created_index_name(text)
+        if created_index is not None:
+            previous_origin = active_indexes.get(created_index)
+            if (
+                previous_origin is not None
+                and RULE_DUPLICATE_INDEX_DEFINITION not in allowed
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=stmt.start_line,
+                        rule=RULE_DUPLICATE_INDEX_DEFINITION,
+                        message=(
+                            f"Índice `{created_index}` já está ativo (definido anteriormente em "
+                            f"`{previous_origin}`); remova a declaração duplicada ou execute "
+                            f"`DROP INDEX CONCURRENTLY` antes de recriá-lo."
+                        ),
+                    )
+                )
+            else:
+                active_indexes[created_index] = filename
+
+        for dropped_index in _extract_dropped_index_names(text):
+            active_indexes.pop(dropped_index, None)
 
         if (
             RULE_BLOCKING_ADD_CONSTRAINT not in allowed
@@ -441,10 +531,16 @@ def lint_migrations_dir(
         raise FileNotFoundError(f"Diretório de migrações ausente: {migrations_dir}")
 
     findings: list[LintFinding] = []
+    active_indexes: dict[str, str] = {}
     for sql_file in sorted(migrations_dir.glob("*.sql")):
+        content = sql_file.read_text(encoding="utf-8")
         if use_baseline and sql_file.name in frozen_baseline:
+            _update_active_indexes(sql_file.name, content, active_indexes)
             continue
-        findings.extend(lint_migration_text(sql_file.name, sql_file.read_text(encoding="utf-8")))
+        findings.extend(
+            lint_migration_text(sql_file.name, content, prior_indexes=active_indexes)
+        )
+        _update_active_indexes(sql_file.name, content, active_indexes)
     return findings
 
 
@@ -463,17 +559,22 @@ def run_lint(
         dir_path = candidate if candidate.is_absolute() else (repo_root / candidate)
         if not dir_path.is_dir():
             continue
+        active_indexes: dict[str, str] = {}
         for sql_file in sorted(dir_path.glob("*.sql")):
             try:
                 rel_path = sql_file.relative_to(repo_root).as_posix()
             except ValueError:
                 rel_path = sql_file.name
+            content = sql_file.read_text(encoding="utf-8")
             if rel_path in allowlist or sql_file.name in allowlist:
                 allowlisted_files.append(rel_path)
+                _update_active_indexes(rel_path, content, active_indexes)
                 continue
             checked_files.append(rel_path)
-            content = sql_file.read_text(encoding="utf-8")
-            violations.extend(lint_migration_text(rel_path, content))
+            violations.extend(
+                lint_migration_text(rel_path, content, prior_indexes=active_indexes)
+            )
+            _update_active_indexes(rel_path, content, active_indexes)
 
     status = "ok" if not violations else "failed"
     return LintReport(

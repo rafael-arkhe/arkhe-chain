@@ -65,6 +65,18 @@ pub trait XClockObserver: Send + Sync {
     async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError>;
 }
 
+/// Prova verificável e assinada de retorno ao envelope operacional saudável
+/// (`IGuardianHierarchy.EnvelopeRecoveryProof`) exigida na desescalada L7.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainEnvelopeRecoveryProof {
+    pub envelope_digest: [u8; 32],
+    pub recovery_evidence_digest: [u8; 32],
+    pub measured_at: u64,
+    pub signature: Vec<u8>,
+    pub pubkey: Vec<u8>,
+    pub signature_scheme: [u8; 32],
+}
+
 /// Observer and relayer interface for EVM `SafetyPlane.sol`.
 #[async_trait]
 pub trait SafetyPlaneEvmClient: Send + Sync {
@@ -76,6 +88,32 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
         juno_height: u64,
         juno_timestamp: u64,
         proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::placeProposalHold(bytes32 proposalHash, bytes32 reasonCode)`.
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::approveRecoveryAction(bytes32 actionHash)`.
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof proof)`.
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::disarmCircuitBreaker(EnvelopeRecoveryProof proof)`.
+    async fn disarm_circuit_breaker(
+        &self,
+        proof: &OnChainEnvelopeRecoveryProof,
     ) -> Result<String, DistributorError>;
 }
 
@@ -176,6 +214,37 @@ fn encode_u64_abi_word(value: u64) -> [u8; 32] {
     word
 }
 
+fn encode_usize_abi_word(value: usize) -> [u8; 32] {
+    encode_u64_abi_word(value as u64)
+}
+
+fn append_abi_dynamic_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&encode_usize_abi_word(data.len()));
+    out.extend_from_slice(data);
+    let rem = data.len() % 32;
+    if rem != 0 {
+        out.resize(out.len() + (32 - rem), 0u8);
+    }
+}
+
+fn encode_envelope_recovery_proof_tuple(proof: &OnChainEnvelopeRecoveryProof) -> Vec<u8> {
+    let sig_padded_len = proof.signature.len().div_ceil(32) * 32;
+    let sig_offset: usize = 32 * 6;
+    let pubkey_offset: usize = sig_offset + 32 + sig_padded_len;
+    let pubkey_padded_len = proof.pubkey.len().div_ceil(32) * 32;
+
+    let mut tuple = Vec::with_capacity(pubkey_offset + 32 + pubkey_padded_len);
+    tuple.extend_from_slice(&proof.envelope_digest);
+    tuple.extend_from_slice(&proof.recovery_evidence_digest);
+    tuple.extend_from_slice(&encode_u64_abi_word(proof.measured_at));
+    tuple.extend_from_slice(&encode_usize_abi_word(sig_offset));
+    tuple.extend_from_slice(&encode_usize_abi_word(pubkey_offset));
+    tuple.extend_from_slice(&proof.signature_scheme);
+    append_abi_dynamic_bytes(&mut tuple, &proof.signature);
+    append_abi_dynamic_bytes(&mut tuple, &proof.pubkey);
+    tuple
+}
+
 /// Calcula o digest determinístico de [`OnChainOperationalEnvelope`] idêntico a
 /// `SeamS7AuthorityVerifier.sol::computeEnvelopeDigest`.
 pub fn compute_operational_envelope_digest(envelope: &OnChainOperationalEnvelope) -> [u8; 32] {
@@ -265,6 +334,20 @@ pub fn encode_revoke_authority_token_calldata(
     out
 }
 
+/// Assinatura canônica Solidity de `SafetyPlane.placeProposalHold`.
+pub const PLACE_PROPOSAL_HOLD_SIG: &str = "placeProposalHold(bytes32,bytes32)";
+
+/// Assinatura canônica Solidity de `SafetyPlane.approveRecoveryAction`.
+pub const APPROVE_RECOVERY_ACTION_SIG: &str = "approveRecoveryAction(bytes32)";
+
+/// Assinatura canônica Solidity de `SafetyPlane.releaseProposalHold`.
+pub const RELEASE_PROPOSAL_HOLD_SIG: &str =
+    "releaseProposalHold(bytes32,(bytes32,bytes32,uint64,bytes,bytes,bytes32))";
+
+/// Assinatura canônica Solidity de `SafetyPlane.disarmCircuitBreaker`.
+pub const DISARM_CIRCUIT_BREAKER_SIG: &str =
+    "disarmCircuitBreaker((bytes32,bytes32,uint64,bytes,bytes,bytes32))";
+
 /// ABI-encodes `SafetyPlane.sol::recordHeartbeat(uint64,uint64,bytes32)`.
 pub fn encode_record_heartbeat_calldata(
     juno_height: u64,
@@ -280,6 +363,50 @@ pub fn encode_record_heartbeat_calldata(
     word2[24..32].copy_from_slice(&juno_timestamp.to_be_bytes());
     out.extend_from_slice(&word2);
     out.extend_from_slice(&proof_hash);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de `SafetyPlane.sol::placeProposalHold(bytes32,bytes32)`.
+pub fn encode_place_proposal_hold_calldata(
+    proposal_hash: [u8; 32],
+    reason_code: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 2);
+    out.extend_from_slice(&solidity_selector(PLACE_PROPOSAL_HOLD_SIG));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&reason_code);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de `SafetyPlane.sol::approveRecoveryAction(bytes32)`.
+pub fn encode_approve_recovery_action_calldata(action_hash: [u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&solidity_selector(APPROVE_RECOVERY_ACTION_SIG));
+    out.extend_from_slice(&action_hash);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de `SafetyPlane.sol::releaseProposalHold(bytes32,EnvelopeRecoveryProof)`.
+pub fn encode_release_proposal_hold_calldata(
+    proposal_hash: [u8; 32],
+    proof: &OnChainEnvelopeRecoveryProof,
+) -> Vec<u8> {
+    let tuple = encode_envelope_recovery_proof_tuple(proof);
+    let mut out = Vec::with_capacity(4 + 64 + tuple.len());
+    out.extend_from_slice(&solidity_selector(RELEASE_PROPOSAL_HOLD_SIG));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&encode_usize_abi_word(64));
+    out.extend_from_slice(&tuple);
+    out
+}
+
+/// Codifica em ABI determinístico o calldata de `SafetyPlane.sol::disarmCircuitBreaker(EnvelopeRecoveryProof)`.
+pub fn encode_disarm_circuit_breaker_calldata(proof: &OnChainEnvelopeRecoveryProof) -> Vec<u8> {
+    let tuple = encode_envelope_recovery_proof_tuple(proof);
+    let mut out = Vec::with_capacity(4 + 32 + tuple.len());
+    out.extend_from_slice(&solidity_selector(DISARM_CIRCUIT_BREAKER_SIG));
+    out.extend_from_slice(&encode_usize_abi_word(32));
+    out.extend_from_slice(&tuple);
     out
 }
 
@@ -415,6 +542,39 @@ impl EvmJsonRpcSafetyPlaneClient {
         arr.copy_from_slice(&bytes[24..32]);
         Ok(u64::from_be_bytes(arr))
     }
+    async fn send_tx(&self, action: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendTransaction",
+            "params": [
+                {
+                    "from": self.relayer_from,
+                    "to": self.contract_address,
+                    "data": format!("0x{}", hex::encode(calldata)),
+                }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!("{action} tx failed: {err}")));
+        }
+        Ok(val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x")
+            .to_string())
+    }
 }
 
 #[async_trait]
@@ -454,39 +614,41 @@ impl SafetyPlaneEvmClient for EvmJsonRpcSafetyPlaneClient {
         proof_hash: [u8; 32],
     ) -> Result<String, DistributorError> {
         let calldata = encode_record_heartbeat_calldata(juno_height, juno_timestamp, proof_hash);
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_sendTransaction",
-            "params": [
-                {
-                    "from": self.relayer_from,
-                    "to": self.contract_address,
-                    "data": format!("0x{}", hex::encode(calldata)),
-                }
-            ]
-        });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        if let Some(err) = val.get("error") {
-            return Err(DistributorError::Evm(format!(
-                "recordHeartbeat tx failed: {err}"
-            )));
-        }
-        Ok(val
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x")
-            .to_string())
+        self.send_tx("recordHeartbeat", calldata).await
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_place_proposal_hold_calldata(proposal_hash, reason_code);
+        self.send_tx("placeProposalHold", calldata).await
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_approve_recovery_action_calldata(action_hash);
+        self.send_tx("approveRecoveryAction", calldata).await
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_release_proposal_hold_calldata(proposal_hash, proof);
+        self.send_tx("releaseProposalHold", calldata).await
+    }
+
+    async fn disarm_circuit_breaker(
+        &self,
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_disarm_circuit_breaker_calldata(proof);
+        self.send_tx("disarmCircuitBreaker", calldata).await
     }
 }
 
@@ -957,6 +1119,36 @@ mod tests {
                 .push((juno_height, juno_timestamp, proof_hash));
             self.state.lock().unwrap().last_heartbeat_block_height = juno_height;
             Ok("0xdeadbeef".into())
+        }
+
+        async fn place_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _reason_code: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xhold".into())
+        }
+
+        async fn approve_recovery_action(
+            &self,
+            _action_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xapprove".into())
+        }
+
+        async fn release_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _proof: &OnChainEnvelopeRecoveryProof,
+        ) -> Result<String, DistributorError> {
+            Ok("0xrelease".into())
+        }
+
+        async fn disarm_circuit_breaker(
+            &self,
+            _proof: &OnChainEnvelopeRecoveryProof,
+        ) -> Result<String, DistributorError> {
+            Ok("0xdisarm".into())
         }
     }
 
@@ -1615,5 +1807,84 @@ mod tests {
             "calldata deve conter exatamente 356 bytes (4 + 32 * 11)"
         );
         assert_eq!(&calldata[196..228], &grant.prereg_refutation_hash);
+    }
+
+    #[test]
+    fn test_safety_plane_l7_selectors_and_calldata_match_canonical_abi() {
+        let abi_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agievm/abi/SafetyPlane.json");
+        let abi_raw = std::fs::read_to_string(&abi_path)
+            .unwrap_or_else(|e| panic!("falha ao ler ABI canônico em {}: {e}", abi_path.display()));
+        let abi_json: serde_json::Value =
+            serde_json::from_str(&abi_raw).expect("JSON válido em SafetyPlane.json");
+        let entries = abi_json["abi"]
+            .as_array()
+            .expect("campo 'abi' deve ser um array JSON");
+
+        let canonical_sig_for = |name: &str| -> String {
+            let fn_entry = entries
+                .iter()
+                .find(|item| {
+                    item["type"].as_str() == Some("function") && item["name"].as_str() == Some(name)
+                })
+                .unwrap_or_else(|| {
+                    panic!("função {name} ausente no ABI canônico SafetyPlane.json")
+                });
+            let inputs = fn_entry["inputs"]
+                .as_array()
+                .expect("campo 'inputs' deve ser um array JSON");
+            let input_types: Vec<String> = inputs.iter().map(format_canonical_abi_param).collect();
+            format!("{name}({})", input_types.join(","))
+        };
+
+        let hold_sig = canonical_sig_for("placeProposalHold");
+        let approve_sig = canonical_sig_for("approveRecoveryAction");
+        let release_sig = canonical_sig_for("releaseProposalHold");
+        let disarm_sig = canonical_sig_for("disarmCircuitBreaker");
+
+        assert_eq!(hold_sig, "placeProposalHold(bytes32,bytes32)");
+        assert_eq!(approve_sig, "approveRecoveryAction(bytes32)");
+        assert_eq!(
+            release_sig,
+            "releaseProposalHold(bytes32,(bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+        );
+        assert_eq!(
+            disarm_sig,
+            "disarmCircuitBreaker((bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+        );
+
+        let proposal = [0x11u8; 32];
+        let reason = [0x22u8; 32];
+        let action_hash = [0x33u8; 32];
+        let proof = OnChainEnvelopeRecoveryProof {
+            envelope_digest: [0x44u8; 32],
+            recovery_evidence_digest: [0x55u8; 32],
+            measured_at: 1_700_000_123,
+            signature: vec![0xAA; 65],
+            pubkey: vec![0xBB; 20],
+            signature_scheme: [0x66u8; 32],
+        };
+
+        let hold_cd = encode_place_proposal_hold_calldata(proposal, reason);
+        assert_eq!(&hold_cd[0..4], &solidity_selector(&hold_sig));
+        assert_eq!(hold_cd.len(), 68);
+        assert_eq!(&hold_cd[4..36], &proposal);
+        assert_eq!(&hold_cd[36..68], &reason);
+
+        let approve_cd = encode_approve_recovery_action_calldata(action_hash);
+        assert_eq!(&approve_cd[0..4], &solidity_selector(&approve_sig));
+        assert_eq!(approve_cd.len(), 36);
+        assert_eq!(&approve_cd[4..36], &action_hash);
+
+        let release_cd = encode_release_proposal_hold_calldata(proposal, &proof);
+        assert_eq!(&release_cd[0..4], &solidity_selector(&release_sig));
+        assert_eq!(&release_cd[4..36], &proposal);
+        // Offset da tupla dinâmica no 2º parâmetro: 0x40 (64 bytes).
+        assert_eq!(release_cd[67], 64);
+
+        let disarm_cd = encode_disarm_circuit_breaker_calldata(&proof);
+        assert_eq!(&disarm_cd[0..4], &solidity_selector(&disarm_sig));
+        // Offset da tupla dinâmica no 1º parâmetro: 0x20 (32 bytes).
+        assert_eq!(disarm_cd[35], 32);
     }
 }

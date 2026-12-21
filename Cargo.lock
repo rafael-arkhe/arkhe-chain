@@ -1593,6 +1593,7 @@ dependencies = [
  "arkhe-chain",
  "arkhe-health",
  "arkhe-observability",
+ "arkhe-sql",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",

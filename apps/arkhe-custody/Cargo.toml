@@ -8,6 +8,7 @@ license.workspace = true
 arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-observability = { workspace = true }
+arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 

@@ -73,6 +73,11 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
+    matchExpressions:
+      - key: arkhe.io/quarantine
+        operator: NotIn
+        values:
+          - "true"
   policyTypes:
     - Ingress
     - Egress

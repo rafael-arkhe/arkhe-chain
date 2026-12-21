@@ -87,7 +87,6 @@ contract SafetyPlaneOodFuzzTest is Test {
                 activatedAt: 0
             })
         );
-        safetyPlane.configureWardenTriumvirate(vm.addr(WARDEN1_PK), vm.addr(WARDEN2_PK), vm.addr(WARDEN3_PK));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(60, 10);
         safetyPlane.setModelWindowBudget(MODEL_ID, 5);
@@ -103,6 +102,7 @@ contract SafetyPlaneOodFuzzTest is Test {
         gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(vm.addr(WARDEN1_PK), vm.addr(WARDEN2_PK), vm.addr(WARDEN3_PK));
     }
 
     function _nominalStrictContext() internal view returns (ISafetyPlane.StrictSafetyContext memory) {
@@ -271,9 +271,23 @@ contract SafetyPlaneOodFuzzTest is Test {
     }
 
     /// @notice Verifica remoção dos ramos de aprovação por omissão nas funções diretas do `SafetyPlane`.
+    function _commitEpochWithQuorum(ISafetyPlane.AtomicPolicyEpoch memory nextEpoch) internal {
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(nextEpoch)), safetyPlane.recoveryNonce()
+        );
+        address w1 = vm.addr(WARDEN1_PK);
+        address w2 = vm.addr(WARDEN2_PK);
+        vm.prank(w1);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(w2);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(w2);
+        safetyPlane.commitAtomicPolicyEpoch(nextEpoch);
+    }
+
     function testOmissionBranchesAreRejectedFailClosed() public {
         // 1. proposalHash ou modelId zerados nunca aprovam mesmo com requireRegisteredClaim = false.
-        safetyPlane.commitAtomicPolicyEpoch(
+        _commitEpochWithQuorum(
             ISafetyPlane.AtomicPolicyEpoch({
                 epochId: 2,
                 policyId: POLICY_ID,
@@ -299,7 +313,7 @@ contract SafetyPlaneOodFuzzTest is Test {
         assertEq(zeroSignerReason, ReasonCodes.REJECTED_POLICY_VIOLATION);
 
         // 3. actionScope == bytes32(0) falha fechado em isActionAllowed com escopo e quando requireActionScope == true.
-        safetyPlane.commitAtomicPolicyEpoch(
+        _commitEpochWithQuorum(
             ISafetyPlane.AtomicPolicyEpoch({
                 epochId: 3,
                 policyId: POLICY_ID,
@@ -320,7 +334,7 @@ contract SafetyPlaneOodFuzzTest is Test {
         assertEq(omittedScopeReason, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
 
         // 4. actionType == bytes32(0) nao pode contornar policy.purposeHash em evaluateCompliance.
-        safetyPlane.commitAtomicPolicyEpoch(
+        _commitEpochWithQuorum(
             ISafetyPlane.AtomicPolicyEpoch({
                 epochId: 4,
                 policyId: POLICY_ID,

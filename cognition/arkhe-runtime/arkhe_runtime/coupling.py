@@ -85,7 +85,7 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
     counterfactuals on the baseline state.
     """
     rng = np.random.RandomState(seed)
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(require_authority_token=False)
     past: list[np.ndarray] = []
     counts = {
         anchor: {

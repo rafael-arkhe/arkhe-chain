@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import py_compile
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,24 +20,53 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_workflow_permissions as cwp  # noqa: E402
 
 TEMPLATES_DIR = REPO_ROOT / "templates"
-RUST_TEMPLATE_DIR = TEMPLATES_DIR / "rust-service"
-PYTHON_TEMPLATE_DIR = TEMPLATES_DIR / "python-package"
+RUST_TEMPLATE_DIR = TEMPLATES_DIR / "rust-crate"
+PYTHON_PACKAGE_DIR = TEMPLATES_DIR / "python-package"
+PYTHON_TEMPLATE_DIR = PYTHON_PACKAGE_DIR / "template"
+LEGACY_RUST_TEMPLATE_DIR = TEMPLATES_DIR / "rust-service"
+LEGACY_PYTHON_STATIC_PATHS = (
+    PYTHON_PACKAGE_DIR / "pyproject.toml",
+    PYTHON_PACKAGE_DIR / "src",
+    PYTHON_PACKAGE_DIR / "tests",
+)
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 PR_TEMPLATE_PATH = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 
 SHA40_USES_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s@#]+)?@[0-9a-f]{40}$")
 
 
-def _render_tree(src_dir: Path, dst_dir: Path, replacements: dict[str, str]) -> None:
-    """Copia um diretório de template e aplica substituições de marcadores em arquivos texto."""
-    shutil.copytree(src_dir, dst_dir)
-    for path in sorted(dst_dir.rglob("*")):
-        if not path.is_file():
+def _render_tree(
+    src_dir: Path,
+    dst_dir: Path,
+    replacements: dict[str, str],
+    *,
+    strip_jinja_suffix: bool = False,
+    skip_names: frozenset[str] = frozenset(),
+) -> None:
+    """Copia um diretório de template aplicando substituições em caminhos e arquivos texto."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src_path in sorted(src_dir.rglob("*")):
+        if src_path.name in skip_names:
             continue
-        content = path.read_text(encoding="utf-8")
+        rel_parts = []
+        for part in src_path.relative_to(src_dir).parts:
+            rendered_part = part
+            for needle, value in replacements.items():
+                rendered_part = rendered_part.replace(needle, value)
+            rel_parts.append(rendered_part)
+        if strip_jinja_suffix and src_path.is_file() and rel_parts[-1].endswith(".jinja"):
+            rel_parts[-1] = rel_parts[-1].removesuffix(".jinja")
+
+        target_path = dst_dir.joinpath(*rel_parts)
+        if src_path.is_dir():
+            target_path.mkdir(parents=True, exist_ok=True)
+            continue
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        content = src_path.read_text(encoding="utf-8")
         for needle, value in replacements.items():
             content = content.replace(needle, value)
-        path.write_text(content, encoding="utf-8")
+        target_path.write_text(content, encoding="utf-8")
 
 
 def _load_workflow(path: Path) -> dict:
@@ -53,25 +81,37 @@ def _load_workflow(path: Path) -> dict:
 
 class ServiceTemplatesTests(unittest.TestCase):
     def test_rust_and_python_templates_render_valid_manifests(self) -> None:
-        """Instancia os templates Rust e Python em diretório temporário e valida os manifestos."""
-        self.assertTrue(RUST_TEMPLATE_DIR.is_dir(), "templates/rust-service deve existir")
-        self.assertTrue(PYTHON_TEMPLATE_DIR.is_dir(), "templates/python-package deve existir")
+        """Instancia os templates canônicos Rust e Python e rejeita cópias duplicadas legadas."""
+        self.assertTrue(RUST_TEMPLATE_DIR.is_dir(), "templates/rust-crate deve existir")
+        self.assertTrue(
+            PYTHON_TEMPLATE_DIR.is_dir(),
+            "templates/python-package/template deve existir",
+        )
+        self.assertFalse(
+            LEGACY_RUST_TEMPLATE_DIR.exists(),
+            "templates/rust-service não deve reaparecer como cópia duplicada; use templates/rust-crate",
+        )
+        for legacy_path in LEGACY_PYTHON_STATIC_PATHS:
+            self.assertFalse(
+                legacy_path.exists(),
+                f"{legacy_path.relative_to(REPO_ROOT)} não deve reaparecer como cópia estática "
+                "duplicada; use templates/python-package/template",
+            )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
 
-            # 1. Instanciar e validar template Rust
+            # 1. Instanciar e validar template canônico Rust (`templates/rust-crate`)
             rust_dst = tmp_root / "arkhe-demo-service"
             _render_tree(
                 RUST_TEMPLATE_DIR,
                 rust_dst,
                 {
-                    "{{service_name}}": "arkhe-demo-service",
-                    "{{service_crate}}": "arkhe_demo_service",
-                    "{{service_description}}": "Serviço de demonstração gerado pelo template canônico",
-                    "{{canonical_path}}": "orchestration/arkhe-demo-service",
-                    "{{min_rev}}": "0123456789abcdef0123456789abcdef01234567",
+                    "{{project-name}}": "arkhe-demo-service",
+                    "{{crate_name}}": "arkhe_demo_service",
+                    "{{description}}": "Serviço de demonstração gerado pelo template canônico",
                     "{{layer}}": "orchestration",
+                    "{{registry_section}}": "domain_crates",
                 },
             )
 
@@ -88,44 +128,62 @@ class ServiceTemplatesTests(unittest.TestCase):
             self.assertEqual(pkg["version"], {"workspace": True})
             self.assertEqual(pkg["edition"], {"workspace": True})
             self.assertEqual(pkg["license"], {"workspace": True})
+            self.assertEqual(
+                pkg["description"],
+                "Serviço de demonstração gerado pelo template canônico",
+            )
 
-            self.assertTrue((rust_dst / "src" / "lib.rs").is_file())
+            arkhe_meta = pkg.get("metadata", {}).get("arkhe", {})
+            self.assertEqual(arkhe_meta.get("owner_repo"), "rafael-arkhe/arkhe-chain")
+            self.assertEqual(arkhe_meta.get("layer"), "orchestration")
+            self.assertEqual(arkhe_meta.get("registry_section"), "domain_crates")
+
+            self.assertIn("features", cargo_data)
+            self.assertEqual(cargo_data["dependencies"].get("serde"), {"workspace": True})
+            self.assertEqual(cargo_data["dependencies"].get("thiserror"), {"workspace": True})
+            self.assertEqual(cargo_data["dev-dependencies"].get("serde_json"), {"workspace": True})
+
+            lib_rs = rust_dst / "src" / "lib.rs"
+            self.assertTrue(lib_rs.is_file())
+            self.assertNotIn("{{", lib_rs.read_text(encoding="utf-8"))
+
             contract_rs = rust_dst / "tests" / "contract.rs"
             self.assertTrue(contract_rs.is_file())
             contract_text = contract_rs.read_text(encoding="utf-8")
             self.assertIn("use arkhe_demo_service::", contract_text)
             self.assertNotIn("{{", contract_text)
 
-            reg_entry = rust_dst / "architecture-registry.entry.toml"
-            self.assertTrue(reg_entry.is_file())
-            reg_data = tomllib.loads(reg_entry.read_text(encoding="utf-8"))
-            crate_entry = reg_data["reserved_crates"]["arkhe-demo-service"]
-            self.assertEqual(crate_entry["owner_repo"], "rafael-arkhe/arkhe-chain")
-            self.assertEqual(crate_entry["canonical_path"], "orchestration/arkhe-demo-service")
-            self.assertEqual(crate_entry["layer"], "orchestration")
-
-            # 2. Instanciar e validar template Python
+            # 2. Instanciar e validar template canônico Python (`templates/python-package/template`)
             py_dst = tmp_root / "arkhe-demo-pkg"
             _render_tree(
                 PYTHON_TEMPLATE_DIR,
                 py_dst,
                 {
-                    "{{package_name}}": "arkhe-demo-pkg",
-                    "{{package_description}}": "Pacote Python de demonstração gerado pelo template canônico",
+                    "{{ package_name }}": "arkhe-demo-pkg",
+                    "{{ module_name }}": "arkhe_demo_pkg",
+                    "{{ description }}": "Pacote Python de demonstração gerado pelo template canônico",
+                    "{{ min_python }}": ">=3.11,<3.14",
                 },
+                strip_jinja_suffix=True,
+                skip_names=frozenset({".copier-answers.yml.jinja"}),
             )
 
             pyproject = py_dst / "pyproject.toml"
             self.assertTrue(pyproject.is_file())
             py_data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
             self.assertEqual(py_data["project"]["name"], "arkhe-demo-pkg")
-            self.assertIn("requires-python", py_data["project"])
+            self.assertEqual(py_data["project"]["requires-python"], ">=3.11,<3.14")
+            dev_deps = py_data["project"]["optional-dependencies"]["dev"]
+            self.assertIn("pytest>=8.0", dev_deps)
+            self.assertIn("ruff>=0.4", dev_deps)
             self.assertEqual(py_data["tool"]["setuptools"]["packages"]["find"]["where"], ["src"])
 
-            module_file = py_dst / "src" / "arkhe_service_template" / "__init__.py"
-            test_file = py_dst / "tests" / "test_contract.py"
+            module_file = py_dst / "src" / "arkhe_demo_pkg" / "__init__.py"
+            test_file = py_dst / "tests" / "test_arkhe_demo_pkg.py"
             self.assertTrue(module_file.is_file())
             self.assertTrue(test_file.is_file())
+            self.assertNotIn("{{", module_file.read_text(encoding="utf-8"))
+            self.assertNotIn("{{", test_file.read_text(encoding="utf-8"))
             py_compile.compile(str(module_file), doraise=True)
             py_compile.compile(str(test_file), doraise=True)
 
@@ -134,15 +192,11 @@ class ServiceTemplatesTests(unittest.TestCase):
                 """\
                 import sys
                 sys.path.insert(0, "src")
-                from arkhe_service_template import ServiceContractError, validate_request_id
+                from arkhe_demo_pkg import PACKAGE_NAME, healthcheck
 
-                assert validate_request_id(" ok ") == "ok"
-                try:
-                    validate_request_id("   ")
-                except ServiceContractError:
-                    pass
-                else:
-                    raise AssertionError("deveria falhar fechado")
+                assert PACKAGE_NAME == "arkhe-demo-pkg"
+                payload = healthcheck()
+                assert payload == {"package": "arkhe-demo-pkg", "status": "ok"}
                 """
             )
             run_check = subprocess.run(

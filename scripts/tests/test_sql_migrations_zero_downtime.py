@@ -312,10 +312,95 @@ $$ LANGUAGE plpgsql;
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
 
+    def test_rejects_duplicate_index_definition(self) -> None:
+        # 1. Duplicação dentro de uma única migração falha fechado.
+        inline_dup_sql = """
+SET lock_timeout = '5s';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
+    ON public.calibration_pairs (tenant_id, cohort_digest, pair_sequence ASC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
+    ON public.calibration_pairs (tenant_id, cohort_digest, pair_sequence ASC);
+"""
+        inline_findings = linter.lint_migration_text("20261221000099_dup_inline.sql", inline_dup_sql)
+        self.assertEqual(
+            [f.rule for f in inline_findings],
+            [linter.RULE_DUPLICATE_INDEX_DEFINITION],
+        )
+
+        # 2. Duplicação entre migrações consecutivas (padrão idx_calibration_pairs_tenant_cohort_seq) falha fechado,
+        #    enquanto recriação após DROP INDEX CONCURRENTLY intermediário é permitida.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "storage/sql/migrations"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "20261213000029_calibration_pairs_sequence.sql").write_text(
+                (
+                    "SET lock_timeout = '5s';\n"
+                    "CREATE INDEX CONCURRENTLY idx_calibration_pairs_tenant_cohort_seq "
+                    "ON public.calibration_pairs (tenant_id, cohort_digest, pair_sequence ASC);\n"
+                ),
+                encoding="utf-8",
+            )
+            (mig_dir / "20261221000036_duplicate_calibration_idx.sql").write_text(
+                (
+                    "SET lock_timeout = '5s';\n"
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq "
+                    "ON public.calibration_pairs (tenant_id, cohort_digest, pair_sequence ASC);\n"
+                ),
+                encoding="utf-8",
+            )
+
+            report = linter.run_lint(repo, migration_dirs=("storage/sql/migrations",), allowlist=frozenset())
+            self.assertEqual(report.status, "failed")
+            dup_violations = [
+                v for v in report.violations if v.rule == linter.RULE_DUPLICATE_INDEX_DEFINITION
+            ]
+            self.assertEqual(len(dup_violations), 1)
+            self.assertIn("idx_calibration_pairs_tenant_cohort_seq", dup_violations[0].message)
+            self.assertEqual(
+                dup_violations[0].file,
+                "storage/sql/migrations/20261221000036_duplicate_calibration_idx.sql",
+            )
+
+            # Inserir DROP INDEX CONCURRENTLY intermediário limpa o conflito.
+            (mig_dir / "20261221000035_drop_calibration_idx.sql").write_text(
+                (
+                    "SET lock_timeout = '5s';\n"
+                    "DROP INDEX CONCURRENTLY IF EXISTS idx_calibration_pairs_tenant_cohort_seq;\n"
+                ),
+                encoding="utf-8",
+            )
+            clean_report = linter.run_lint(
+                repo, migration_dirs=("storage/sql/migrations",), allowlist=frozenset()
+            )
+            self.assertEqual(clean_report.status, "ok", clean_report.violations)
+
+        # 3. Confirma que o linter sem baseline detecta o débito histórico real em
+        #    storage/sql/migrations/20261213000030_incremental_calibration_accumulator.sql.
+        storage_findings = linter.lint_migrations_dir(
+            ROOT / "storage/sql/migrations", use_baseline=False
+        )
+        dup_storage = [
+            f for f in storage_findings if f.rule == linter.RULE_DUPLICATE_INDEX_DEFINITION
+        ]
+        self.assertTrue(
+            any(
+                f.file == "20261213000030_incremental_calibration_accumulator.sql"
+                and "idx_calibration_pairs_tenant_cohort_seq" in f.message
+                for f in dup_storage
+            ),
+            f"expected historical duplicate idx_calibration_pairs_tenant_cohort_seq in {dup_storage}",
+        )
+
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
     """Ponto de entrada compatível com pytest (::test_rejects_blocking_index_and_missing_lock_timeout)."""
     SqlMigrationsZeroDowntimeTests().test_rejects_blocking_index_and_missing_lock_timeout()
+
+
+def test_rejects_duplicate_index_definition() -> None:
+    """Ponto de entrada compatível com pytest (::test_rejects_duplicate_index_definition)."""
+    SqlMigrationsZeroDowntimeTests().test_rejects_duplicate_index_definition()
 
 
 if __name__ == "__main__":
