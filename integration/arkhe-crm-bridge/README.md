@@ -64,14 +64,16 @@ As provas autenticam declarações de chaves autorizadas; não demonstram que o
 valor seja verdadeiro. Um bundle isolado não garante completude, ausência de
 fork ou checkpoint mais recente. A proteção contra rollback completo do banco
 SQLite utiliza o contrato `ExternalCheckpointWitness` (`src/witness.rs`), integrado
-a `Store::open_with_witness` e diretamente ao binário `arkhe-crm-bridge-cli` nos
-subcomandos `anchor` e `export` via `FileCheckpointWitness`. Por padrão o CLI opera
-em modo fail-closed exigindo `--witness <caminho>` ou a variável de ambiente
+a `Store::open_with_witness` e diretamente ao binário `arkhe-crm-bridge-cli` (`anchor` e
+`export`) via `FileCheckpointWitness` para validar monotonicidade `(epoch, root_hash)` na
+inicialização e a cada ancoragem. Por padrão, os subcomandos `anchor` e `export` operam em
+modo fail-closed exigindo `--witness <CAMINHO>` ou a variável de ambiente
 `ARKHE_CRM_WITNESS_PATH` (em arquivo independente do banco SQLite), sem fallback
-silencioso para `Store::open`, rejeitando qualquer regressão de época ou divergência
-de raiz com `ERR_ROLLBACK_DETECTED`. A abertura sem testemunha externa só é permitida
-em desenvolvimento local mediante opt-in explícito `--allow-unwitnessed-dev` (que é
-rejeitado se combinado com `--witness` ou `ARKHE_CRM_WITNESS_PATH`).
+silencioso para `Store::open`, falhando com `ERR_WITNESS_REQUIRED` quando ausentes e com
+`ERR_ROLLBACK_DETECTED` em caso de regressão de época ou divergência de raiz. A abertura
+sem testemunha externa só é permitida em desenvolvimento local mediante opt-in explícito
+`--allow-unwitnessed-dev` (que emite aviso estruturado `WARN_WITNESS_OMITTED` em `stderr`
+e é rejeitado se combinado com `--witness` ou `ARKHE_CRM_WITNESS_PATH`).
 Rotação/revogação e migração de políticas também exigem trabalho adicional.
 
 Histórico é revalidado por reconstrução dos prefixos MMR a cada inserção, com

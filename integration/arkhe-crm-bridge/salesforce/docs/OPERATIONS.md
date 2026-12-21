@@ -199,6 +199,34 @@ sequenceDiagram
     end
 ```
 
+### Contrato CLI da testemunha externa (`anchor` e `export`)
+
+Os subcomandos `anchor` e `export` do binário `arkhe-crm-bridge-cli` operam em
+modo **fail-closed** por padrão contra rollback completo do banco SQLite:
+
+- `--witness <CAMINHO>` (ou variável de ambiente `ARKHE_CRM_WITNESS_PATH`, com
+  precedência para `--witness`): ativa `FileCheckpointWitness` em arquivo
+  independente do SQLite via `Store::open_with_witness`. Qualquer regressão de
+  época ou divergência de `root_hash` encerra o processo com código diferente de
+  zero e mensagem contendo `ERR_ROLLBACK_DETECTED`.
+- Ausência de `--witness` e `ARKHE_CRM_WITNESS_PATH`: rejeitada imediatamente
+  com `ERR_WITNESS_REQUIRED`, sem fallback silencioso para `Store::open`.
+- `--allow-unwitnessed-dev`: opt-in explícito restrito a desenvolvimento local
+  quando nenhuma testemunha externa estiver configurada (emite aviso estruturado
+  `WARN_WITNESS_OMITTED` em `stderr`); **proibido** em QA e produção e rejeitado
+  em modo fail-closed caso seja combinado com `--witness` ou
+  `ARKHE_CRM_WITNESS_PATH`.
+
+```powershell
+# Produção / QA (obrigatório usar testemunha em volume independente do SQLite):
+arkhe-crm-bridge-cli anchor --input private/request.json --database private/bridge.db --witness /var/lib/arkhe-witness/bridge.witness.json --policy private/policy.json --secret private/bridge.key > private/proof.json
+arkhe-crm-bridge-cli export --event-id evt-1 --database private/bridge.db --witness /var/lib/arkhe-witness/bridge.witness.json --policy private/policy.json > private/recovered.json
+
+# Alternativa via variável de ambiente:
+$env:ARKHE_CRM_WITNESS_PATH = "/var/lib/arkhe-witness/bridge.witness.json"
+arkhe-crm-bridge-cli export --event-id evt-1 --database private/bridge.db --policy private/policy.json > private/recovered.json
+```
+
 ### Tabela formal de RPO e RTO
 
 | Componente | RPO alvo | Mecanismo de proteção de dados | RTO alvo | Procedimento de recuperação |

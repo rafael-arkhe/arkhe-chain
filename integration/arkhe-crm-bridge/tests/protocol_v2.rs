@@ -602,17 +602,23 @@ fn test_store_rejects_full_sqlite_rollback_against_external_witness() {
 
 #[test]
 fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
-    use arkhe_crm_bridge_cli::witness::ERR_ROLLBACK_DETECTED;
-    use std::process::Command;
+    use arkhe_crm_bridge_cli::{
+        v2::Bundle,
+        witness::{WitnessCheckpoint, ERR_ROLLBACK_DETECTED},
+    };
+    use std::{
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
             let mut id = [0u8; 16];
             getrandom::getrandom(&mut id).unwrap();
-            let dir = std::env::temp_dir().join(format!("arkhe-crm-cli-{}", hex::encode(id)));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            let path = std::env::temp_dir().join(format!("arkhe-crm-cli-e2e-{}", hex::encode(id)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
     }
     impl Drop for TempDir {
@@ -621,81 +627,90 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         }
     }
 
+    let dir = TempDir::new();
     let bin = env!("CARGO_BIN_EXE_arkhe-crm-bridge-cli");
-    let work = TempDir::new();
     let (policy, bridge, producer, base_request) = setup();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
 
-    let policy_path = work.0.join("policy.json");
-    let bridge_key_path = work.0.join("bridge.key");
-    let db_path = work.0.join("bridge.db");
-    let snapshot_path = work.0.join("bridge-epoch-1.snapshot.db");
-    let witness_path = work.0.join("bridge.witness.json");
+    let policy_path = dir.0.join("policy.json");
+    let bridge_key_path = dir.0.join("bridge.key");
+    let db_path = dir.0.join("bridge.db");
+    let snapshot_path = dir.0.join("bridge.snapshot.db");
+    let witness_path = dir.0.join("bridge.witness.json");
 
     std::fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
     std::fs::write(&bridge_key_path, hex::encode(bridge.to_bytes())).unwrap();
 
-    let write_request = |name: &str, event_id: &str| -> PathBuf {
+    let make_request = |event_id: &str, file_name: &str| -> PathBuf {
         let mut evt = base_request.event.clone();
         evt.event_id = event_id.into();
         evt.issued_at = now;
         evt.expires_at = now + 180;
         let req = Request::sign(evt, &producer).unwrap();
-        let path = work.0.join(name);
+        let path = dir.0.join(file_name);
         std::fs::write(&path, serde_json::to_vec_pretty(&req).unwrap()).unwrap();
         path
     };
 
-    let req1_path = write_request("req-1.json", "evt-cli-1");
-    let req2_path = write_request("req-2.json", "evt-cli-2");
-    let req3_path = write_request("req-3.json", "evt-cli-3");
+    let req1_path = make_request("evt-cli-1", "req1.json");
+    let req2_path = make_request("evt-cli-2", "req2.json");
+    let req3_path = make_request("evt-cli-3", "req3.json");
 
-    // 1. Sem --witness, sem ARKHE_CRM_WITNESS_PATH e sem --allow-unwitnessed-dev -> fail-closed.
-    let missing_witness = Command::new(bin)
+    // 1. Fail-closed por padrão sem --witness, ARKHE_CRM_WITNESS_PATH ou --allow-unwitnessed-dev.
+    let no_witness_anchor = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "anchor",
-            "--input",
-            req1_path.to_str().unwrap(),
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--secret",
-            bridge_key_path.to_str().unwrap(),
-        ])
+        .args(["anchor", "--input"])
+        .arg(&req1_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
         .output()
         .unwrap();
     assert!(
-        !missing_witness.status.success(),
-        "anchor sem testemunha externa deve falhar fechado"
+        !no_witness_anchor.status.success(),
+        "anchor sem testemunha e sem --allow-unwitnessed-dev deve falhar fechado"
     );
-    let missing_stderr = String::from_utf8_lossy(&missing_witness.stderr);
+    let no_witness_stderr = String::from_utf8_lossy(&no_witness_anchor.stderr);
     assert!(
-        missing_stderr.contains("FAIL_CLOSED"),
-        "stderr esperado com FAIL_CLOSED, obtido: {missing_stderr}"
+        no_witness_stderr.contains("ERR_WITNESS_REQUIRED")
+            && no_witness_stderr.contains("FAIL_CLOSED"),
+        "esperado FAIL_CLOSED e ERR_WITNESS_REQUIRED em stderr, obtido: {no_witness_stderr}"
     );
 
-    // 2. Combinação conflitante --witness + --allow-unwitnessed-dev -> fail-closed.
+    let no_witness_export = Command::new(bin)
+        .env_remove("ARKHE_CRM_WITNESS_PATH")
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .output()
+        .unwrap();
+    assert!(
+        !no_witness_export.status.success(),
+        "export sem testemunha e sem --allow-unwitnessed-dev deve falhar fechado"
+    );
+    assert!(String::from_utf8_lossy(&no_witness_export.stderr).contains("ERR_WITNESS_REQUIRED"));
+
+    // 2. Combinação conflitante --witness + --allow-unwitnessed-dev e witness == database -> fail-closed.
     let conflicting_flags = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "anchor",
-            "--input",
-            req1_path.to_str().unwrap(),
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--secret",
-            bridge_key_path.to_str().unwrap(),
-            "--witness",
-            witness_path.to_str().unwrap(),
-            "--allow-unwitnessed-dev",
-        ])
+        .args(["anchor", "--input"])
+        .arg(&req1_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--allow-unwitnessed-dev")
         .output()
         .unwrap();
     assert!(
@@ -703,67 +718,99 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         "combinação --witness + --allow-unwitnessed-dev deve falhar fechado"
     );
 
-    // 3. Ancora época 1 via --witness e captura snapshot físico do SQLite.
+    let same_file_witness = Command::new(bin)
+        .env_remove("ARKHE_CRM_WITNESS_PATH")
+        .args(["anchor", "--input"])
+        .arg(&req1_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
+        .arg("--witness")
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(
+        !same_file_witness.status.success(),
+        "--witness apontando para o mesmo arquivo do banco SQLite deve falhar fechado"
+    );
+
+    // 3. Ancora evt-cli-1 (época 1) via --witness.
     let anchor_1 = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "anchor",
-            "--input",
-            req1_path.to_str().unwrap(),
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--secret",
-            bridge_key_path.to_str().unwrap(),
-            "--witness",
-            witness_path.to_str().unwrap(),
-        ])
+        .args(["anchor", "--input"])
+        .arg(&req1_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
         .output()
         .unwrap();
     assert!(
         anchor_1.status.success(),
-        "anchor época 1 falhou: {}",
+        "anchor evt-cli-1 falhou: {}",
         String::from_utf8_lossy(&anchor_1.stderr)
     );
+    assert!(
+        anchor_1.stderr.is_empty(),
+        "não deve emitir aviso quando --witness é fornecido: {}",
+        String::from_utf8_lossy(&anchor_1.stderr)
+    );
+    let bundle_1: Bundle = serde_json::from_slice(&anchor_1.stdout).unwrap();
+    assert_eq!(bundle_1.checkpoint.leaf_count, 1);
+
+    let w1: WitnessCheckpoint =
+        serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
+    assert_eq!(w1.epoch, 1);
+
+    // Captura snapshot físico do SQLite na época 1.
     std::fs::copy(&db_path, &snapshot_path).unwrap();
 
-    // 4. Ancora época 2 via variável de ambiente ARKHE_CRM_WITNESS_PATH.
+    // 4. Ancora evt-cli-2 (época 2) via variável ARKHE_CRM_WITNESS_PATH.
     let anchor_2 = Command::new(bin)
         .env("ARKHE_CRM_WITNESS_PATH", &witness_path)
-        .args([
-            "anchor",
-            "--input",
-            req2_path.to_str().unwrap(),
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--secret",
-            bridge_key_path.to_str().unwrap(),
-        ])
+        .args(["anchor", "--input"])
+        .arg(&req2_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
         .output()
         .unwrap();
     assert!(
         anchor_2.status.success(),
-        "anchor época 2 via ARKHE_CRM_WITNESS_PATH falhou: {}",
+        "anchor evt-cli-2 via ARKHE_CRM_WITNESS_PATH falhou: {}",
         String::from_utf8_lossy(&anchor_2.stderr)
     );
+    assert!(
+        anchor_2.stderr.is_empty(),
+        "não deve emitir aviso quando ARKHE_CRM_WITNESS_PATH é fornecido: {}",
+        String::from_utf8_lossy(&anchor_2.stderr)
+    );
+    let bundle_2: Bundle = serde_json::from_slice(&anchor_2.stdout).unwrap();
+    assert_eq!(bundle_2.checkpoint.leaf_count, 2);
 
-    // 5. Export com --witness antes do rollback deve ter sucesso.
+    let w2: WitnessCheckpoint =
+        serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
+    assert_eq!(w2.epoch, 2);
+
+    // Export íntegro na época 2 deve funcionar.
     let export_ok = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "export",
-            "--event-id",
-            "evt-cli-2",
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--witness",
-            witness_path.to_str().unwrap(),
-        ])
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&db_path)
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--policy")
+        .arg(&policy_path)
         .output()
         .unwrap();
     assert!(
@@ -772,108 +819,139 @@ fn test_cli_anchor_and_export_reject_sqlite_rollback_with_external_witness() {
         String::from_utf8_lossy(&export_ok.stderr)
     );
 
-    // 6. Restaura snapshot anterior do SQLite (rollback completo de época 2 -> época 1).
+    // 5. Restaura snapshot anterior do SQLite (época 1), simulando rollback completo.
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
     std::fs::copy(&snapshot_path, &db_path).unwrap();
 
-    // 7. CLI anchor com --witness DEVE rejeitar com exit code != 0 contendo ERR_ROLLBACK_DETECTED.
-    let rollback_anchor = Command::new(bin)
+    // 6. `anchor` com --witness DEVE falhar fechado com ERR_ROLLBACK_DETECTED.
+    let anchor_rollback = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "anchor",
-            "--input",
-            req3_path.to_str().unwrap(),
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--secret",
-            bridge_key_path.to_str().unwrap(),
-            "--witness",
-            witness_path.to_str().unwrap(),
-        ])
+        .args(["anchor", "--input"])
+        .arg(&req3_path)
+        .arg("--database")
+        .arg(&db_path)
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
         .output()
         .unwrap();
     assert!(
-        !rollback_anchor.status.success(),
-        "anchor após rollback SQLite deve retornar exit code != 0"
+        !anchor_rollback.status.success(),
+        "CLI anchor após rollback do SQLite deve retornar exit code != 0"
     );
-    let anchor_stderr = String::from_utf8_lossy(&rollback_anchor.stderr);
+    let anchor_rollback_stderr = String::from_utf8_lossy(&anchor_rollback.stderr);
     assert!(
-        anchor_stderr.contains(ERR_ROLLBACK_DETECTED),
-        "stderr de anchor deve conter {ERR_ROLLBACK_DETECTED}, obtido: {anchor_stderr}"
+        anchor_rollback_stderr.contains(ERR_ROLLBACK_DETECTED),
+        "esperado {ERR_ROLLBACK_DETECTED} em stderr do anchor, obtido: {anchor_rollback_stderr}"
     );
 
-    // 8. CLI export com --witness DEVE rejeitar com exit code != 0 contendo ERR_ROLLBACK_DETECTED.
-    let rollback_export = Command::new(bin)
+    // 7. `export` com --witness DEVE falhar fechado com ERR_ROLLBACK_DETECTED.
+    let export_rollback = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "export",
-            "--event-id",
-            "evt-cli-1",
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--witness",
-            witness_path.to_str().unwrap(),
-        ])
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&db_path)
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--policy")
+        .arg(&policy_path)
         .output()
         .unwrap();
     assert!(
-        !rollback_export.status.success(),
-        "export após rollback SQLite deve retornar exit code != 0"
+        !export_rollback.status.success(),
+        "CLI export após rollback do SQLite deve retornar exit code != 0"
     );
-    let export_stderr = String::from_utf8_lossy(&rollback_export.stderr);
+    let export_rollback_stderr = String::from_utf8_lossy(&export_rollback.stderr);
     assert!(
-        export_stderr.contains(ERR_ROLLBACK_DETECTED),
-        "stderr de export deve conter {ERR_ROLLBACK_DETECTED}, obtido: {export_stderr}"
+        export_rollback_stderr.contains(ERR_ROLLBACK_DETECTED),
+        "esperado {ERR_ROLLBACK_DETECTED} em stderr do export, obtido: {export_rollback_stderr}"
     );
 
-    // 9. CLI export via ARKHE_CRM_WITNESS_PATH também DEVE rejeitar com ERR_ROLLBACK_DETECTED.
-    let rollback_export_env = Command::new(bin)
+    // 8. `export` via ARKHE_CRM_WITNESS_PATH também DEVE falhar fechado com ERR_ROLLBACK_DETECTED.
+    let export_env_rollback = Command::new(bin)
         .env("ARKHE_CRM_WITNESS_PATH", &witness_path)
-        .args([
-            "export",
-            "--event-id",
-            "evt-cli-1",
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-        ])
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
         .output()
         .unwrap();
     assert!(
-        !rollback_export_env.status.success(),
-        "export via ARKHE_CRM_WITNESS_PATH após rollback deve retornar exit code != 0"
+        !export_env_rollback.status.success(),
+        "CLI export via ARKHE_CRM_WITNESS_PATH após rollback deve retornar exit code != 0"
     );
-    let export_env_stderr = String::from_utf8_lossy(&rollback_export_env.stderr);
+    let export_env_stderr = String::from_utf8_lossy(&export_env_rollback.stderr);
     assert!(
         export_env_stderr.contains(ERR_ROLLBACK_DETECTED),
-        "stderr de export via env deve conter {ERR_ROLLBACK_DETECTED}, obtido: {export_env_stderr}"
+        "esperado {ERR_ROLLBACK_DETECTED} em stderr do export via env, obtido: {export_env_stderr}"
     );
 
-    // 10. Opt-in explícito --allow-unwitnessed-dev funciona em dev local sem testemunha configurada.
+    // 9. Combinação ARKHE_CRM_WITNESS_PATH + --allow-unwitnessed-dev DEVE falhar fechado.
+    let export_env_conflict = Command::new(bin)
+        .env("ARKHE_CRM_WITNESS_PATH", &witness_path)
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--allow-unwitnessed-dev")
+        .output()
+        .unwrap();
+    assert!(
+        !export_env_conflict.status.success(),
+        "CLI export com ARKHE_CRM_WITNESS_PATH e --allow-unwitnessed-dev deve falhar fechado"
+    );
+    assert!(String::from_utf8_lossy(&export_env_conflict.stderr).contains("FAIL_CLOSED"));
+
+    // 10. Opt-in explícito --allow-unwitnessed-dev sem testemunha funciona apenas em dev local
+    //     e emite aviso estruturado em stderr.
+    let dev_db_path = dir.0.join("dev.db");
+    let dev_anchor = Command::new(bin)
+        .env_remove("ARKHE_CRM_WITNESS_PATH")
+        .args(["anchor", "--input"])
+        .arg(&req1_path)
+        .arg("--database")
+        .arg(&dev_db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--secret")
+        .arg(&bridge_key_path)
+        .arg("--allow-unwitnessed-dev")
+        .output()
+        .unwrap();
+    assert!(
+        dev_anchor.status.success(),
+        "anchor com --allow-unwitnessed-dev falhou: {}",
+        String::from_utf8_lossy(&dev_anchor.stderr)
+    );
+    let dev_anchor_warn: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&dev_anchor.stderr).unwrap().trim())
+            .expect("stderr de anchor --allow-unwitnessed-dev deve conter JSON estruturado");
+    assert_eq!(dev_anchor_warn["level"], "WARN");
+    assert_eq!(dev_anchor_warn["code"], "WARN_WITNESS_OMITTED");
+    assert_eq!(dev_anchor_warn["command"], "anchor");
+
     let dev_export = Command::new(bin)
         .env_remove("ARKHE_CRM_WITNESS_PATH")
-        .args([
-            "export",
-            "--event-id",
-            "evt-cli-1",
-            "--database",
-            db_path.to_str().unwrap(),
-            "--policy",
-            policy_path.to_str().unwrap(),
-            "--allow-unwitnessed-dev",
-        ])
+        .args(["export", "--event-id", "evt-cli-1", "--database"])
+        .arg(&dev_db_path)
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--allow-unwitnessed-dev")
         .output()
         .unwrap();
     assert!(
         dev_export.status.success(),
-        "export com --allow-unwitnessed-dev em dev local falhou: {}",
+        "export com --allow-unwitnessed-dev falhou: {}",
         String::from_utf8_lossy(&dev_export.stderr)
     );
+    let dev_export_warn: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&dev_export.stderr).unwrap().trim())
+            .expect("stderr de export --allow-unwitnessed-dev deve conter JSON estruturado");
+    assert_eq!(dev_export_warn["level"], "WARN");
+    assert_eq!(dev_export_warn["code"], "WARN_WITNESS_OMITTED");
+    assert_eq!(dev_export_warn["command"], "export");
 }
