@@ -11,7 +11,9 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
-use arkhe_governance_journal::SlhDsaContingencyEntry;
+use arkhe_governance_journal::{
+    SlhDsaContingencyEntry, SlhDsaContingencyTrustPolicy, SlhDsaEmergencyRotationParams,
+};
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use k256::schnorr::{
     signature::hazmat::{PrehashSigner, PrehashVerifier},
@@ -435,6 +437,13 @@ fn parse_slh_dsa_contingency_request(
             fips205_context: req.fips205_context.into_bytes(),
             quorum_root_commitment,
             recorded_at,
+            trust_policy: SlhDsaContingencyTrustPolicy::fail_closed(),
+            emergency_rotation: emergency_rotation.as_ref().map(|(valset_hash, issuer)| {
+                SlhDsaEmergencyRotationParams {
+                    new_validator_set_hash: valset_hash.clone(),
+                    issuer: issuer.clone(),
+                }
+            }),
         },
         emergency_rotation,
     })
@@ -594,6 +603,7 @@ fn verify_and_build_proposal(
 pub struct L4GatewayService<K: GatewayKeyProvider> {
     keystore: Arc<K>,
     policy: Arc<RsiVerificationPolicy>,
+    slh_dsa_trust_policy: Arc<SlhDsaContingencyTrustPolicy>,
     journal: ReplayJournalHandle,
     cpu_semaphore: Arc<Semaphore>,
     verified_events: AtomicUsize,
@@ -615,10 +625,23 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         Ok(Self {
             keystore: Arc::new(keystore),
             policy: Arc::new(policy),
+            slh_dsa_trust_policy: Arc::new(SlhDsaContingencyTrustPolicy::fail_closed()),
             journal,
             cpu_semaphore: Arc::new(Semaphore::new(default_cpu_concurrency())),
             verified_events,
         })
+    }
+
+    /// Configura explicitamente a política de confiança `SLH-DSA-SHA2-128s` para a rota
+    /// de contingência L4. Sem esta configuração explícita, o serviço permanece fail-closed.
+    pub fn with_slh_dsa_trust_policy(mut self, trust_policy: SlhDsaContingencyTrustPolicy) -> Self {
+        self.slh_dsa_trust_policy = Arc::new(trust_policy);
+        self
+    }
+
+    /// Retorna a política de confiança `SLH-DSA-SHA2-128s` configurada no gateway.
+    pub fn slh_dsa_trust_policy(&self) -> &SlhDsaContingencyTrustPolicy {
+        &self.slh_dsa_trust_policy
     }
 
     #[cfg(test)]
@@ -630,6 +653,7 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         Self {
             keystore: Arc::new(keystore),
             policy: Arc::new(policy),
+            slh_dsa_trust_policy: Arc::new(SlhDsaContingencyTrustPolicy::fail_closed()),
             journal,
             cpu_semaphore: Arc::new(Semaphore::new(default_cpu_concurrency())),
             verified_events: AtomicUsize::new(0),

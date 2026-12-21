@@ -15,6 +15,10 @@ use thiserror::Error;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
+/// Separador de domínio canônico para payloads assinados no caminho de contingência
+/// `SLH-DSA-SHA2-128s` (FIPS 205, Invariante I-WG-06).
+pub const SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN: &str = "ARKHE:L4:SLH_DSA_CONTINGENCY_PAYLOAD:v1";
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum ReplayJournalError {
     #[error("ataque de repetição detectado: proposta já consumida para chain_id='{chain_id}', proposal_id='{proposal_id}'")]
@@ -41,6 +45,18 @@ pub enum ReplayJournalError {
         chain_id: String,
         rotation_epoch: u64,
     },
+    #[error(
+        "época de rotação SLH-DSA não monotônica para chain_id='{chain_id}': rotation_epoch ({rotation_epoch}) <= max_recorded_epoch ({max_recorded_epoch})"
+    )]
+    NonMonotonicRotationEpoch {
+        chain_id: String,
+        rotation_epoch: u64,
+        max_recorded_epoch: u64,
+    },
+    #[error("signatário ou raiz de quórum SLH-DSA não confiável (fail-closed): {0}")]
+    UntrustedSlhDsaSigner(String),
+    #[error("payload de contingência SLH-DSA sem vínculo criptográfico canônico: {0}")]
+    UnboundSlhDsaPayload(String),
     #[error("INV-ARKHE-07 violado: replay de evidência constitucional ({0})")]
     DuplicateConstitutionalEvidence(String),
     #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
@@ -85,6 +101,128 @@ pub struct SlhDsaContingencyEntry {
     pub signer_pubkey_hex: String,
     pub fips205_context: String,
     pub recorded_at: u64,
+}
+
+/// Política explícita e fail-closed de confiança para signatários e raízes de quórum
+/// `SLH-DSA-SHA2-128s` no caminho de contingência L4 (I-WG-06).
+///
+/// Quando o conjunto de chaves confiáveis está vazio, qualquer submissão é rejeitada
+/// por padrão com [`ReplayJournalError::UntrustedSlhDsaSigner`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaContingencyTrustPolicy {
+    /// Chaves públicas `SLH-DSA-SHA2-128s` autorizadas (hexadecimal minúsculo).
+    pub trusted_signer_pubkeys_hex: Vec<String>,
+    /// Compromissos de raiz de quórum `SLH-DSA` autorizados (hexadecimal de 32 bytes).
+    /// Quando não vazio, `quorum_root_commitment` também deve pertencer a este conjunto.
+    pub trusted_quorum_roots_hex: Vec<String>,
+}
+
+impl SlhDsaContingencyTrustPolicy {
+    /// Cria uma política vazia (fail-closed) que rejeita todos os signatários.
+    pub fn fail_closed() -> Self {
+        Self::default()
+    }
+
+    /// Cria uma política com conjunto explícito de chaves públicas `SLH-DSA-SHA2-128s` confiáveis.
+    pub fn with_trusted_signers(pubkeys_hex: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            trusted_signer_pubkeys_hex: pubkeys_hex
+                .into_iter()
+                .map(|s| s.into().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            trusted_quorum_roots_hex: Vec::new(),
+        }
+    }
+
+    /// Cria uma política vinculando explicitamente chaves públicas e raízes de quórum confiáveis.
+    pub fn with_trusted_signers_and_roots(
+        pubkeys_hex: impl IntoIterator<Item = impl Into<String>>,
+        quorum_roots_hex: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            trusted_signer_pubkeys_hex: pubkeys_hex
+                .into_iter()
+                .map(|s| s.into().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            trusted_quorum_roots_hex: quorum_roots_hex
+                .into_iter()
+                .map(|s| s.into().trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+
+    /// Indica se a política está vazia (modo fail-closed ativo).
+    pub fn is_empty(&self) -> bool {
+        self.trusted_signer_pubkeys_hex
+            .iter()
+            .all(|s| s.trim().is_empty())
+    }
+}
+
+/// Payload canônico com separação de domínio (`ARKHE:L4:SLH_DSA_CONTINGENCY_PAYLOAD:v1`)
+/// que vincula criptograficamente `(chain_id, rotation_epoch, quorum_root_commitment, new_validator_set_hash)`
+/// ao conteúdo assinado pela chave `SLH-DSA-SHA2-128s`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaContingencyCanonicalPayload {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub quorum_root_commitment: [u8; 32],
+    pub new_validator_set_hash: Option<String>,
+}
+
+impl SlhDsaContingencyCanonicalPayload {
+    /// Serializa o payload de forma determinística e sem ambiguidade, prefixado por
+    /// [`SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN`] com campos de tamanho variável delimitados por comprimento `u32` LE.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ReplayJournalError> {
+        let chain_id = self.chain_id.trim();
+        if chain_id.is_empty() {
+            return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        if self.rotation_epoch == 0 {
+            return Err(ReplayJournalError::InvalidInput("rotation_epoch"));
+        }
+        if self.quorum_root_commitment == [0u8; 32] {
+            return Err(ReplayJournalError::InvalidInput("quorum_root_commitment"));
+        }
+        let chain_id_len = u32::try_from(chain_id.len())
+            .map_err(|_| ReplayJournalError::InvalidInput("chain_id"))?;
+
+        let mut out = Vec::with_capacity(
+            SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN.len() + 4 + chain_id.len() + 8 + 32 + 69,
+        );
+        out.extend_from_slice(SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN.as_bytes());
+        out.extend_from_slice(&chain_id_len.to_le_bytes());
+        out.extend_from_slice(chain_id.as_bytes());
+        out.extend_from_slice(&self.rotation_epoch.to_le_bytes());
+        out.extend_from_slice(&self.quorum_root_commitment);
+
+        match self.new_validator_set_hash.as_deref() {
+            None => out.push(0u8),
+            Some(raw_hash) => {
+                let hash = raw_hash.trim();
+                if hash.is_empty() {
+                    return Err(ReplayJournalError::InvalidInput("new_validator_set_hash"));
+                }
+                let hash_len = u32::try_from(hash.len())
+                    .map_err(|_| ReplayJournalError::InvalidInput("new_validator_set_hash"))?;
+                out.push(1u8);
+                out.extend_from_slice(&hash_len.to_le_bytes());
+                out.extend_from_slice(hash.as_bytes());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parâmetros opcionais de rotação emergencial persistidos atomicamente junto ao envelope
+/// de contingência `SLH-DSA-SHA2-128s` na mesma transação `BEGIN IMMEDIATE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaEmergencyRotationParams {
+    pub new_validator_set_hash: String,
+    pub issuer: String,
 }
 
 /// Diário transacional SQLite WAL de proteção contra repetição compartilhado
@@ -837,6 +975,29 @@ impl GovernanceReplayJournal {
 
         self.record_slh_dsa_contingency_envelope(&entry)?;
         Ok(entry)
+    }
+
+    /// Contrato atômico de verificação e persistência de contingência `SLH-DSA-SHA2-128s`
+    /// (política de confiança fail-closed, payload canônico vinculado, monotonicidade estrita
+    /// de `rotation_epoch` e gravação unificada em `slh_dsa_contingency_journal` +
+    /// `slh_dsa_emergency_rotations` sob uma única transação `BEGIN IMMEDIATE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_record_slh_dsa_contingency_atomic(
+        &mut self,
+        _chain_id: &str,
+        _rotation_epoch: u64,
+        _payload: &[u8],
+        _public_key: &[u8],
+        _signature: &[u8],
+        _fips205_context: &[u8],
+        _quorum_root_commitment: [u8; 32],
+        _recorded_at: u64,
+        _trust_policy: &SlhDsaContingencyTrustPolicy,
+        _emergency_rotation: Option<&SlhDsaEmergencyRotationParams>,
+    ) -> Result<(SlhDsaContingencyEntry, bool), ReplayJournalError> {
+        Err(ReplayJournalError::UntrustedSlhDsaSigner(
+            "contrato atômico SLH-DSA ainda não implementado".to_string(),
+        ))
     }
 
     pub fn has_slh_dsa_rotation_epoch(
