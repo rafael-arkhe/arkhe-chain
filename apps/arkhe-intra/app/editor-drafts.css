@@ -139,6 +139,35 @@
   width: 100%;
 }
 
+.draft-save-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.draft-shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary, #3e4947);
+  white-space: nowrap;
+}
+
+.draft-shortcut-hint kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-control, #64748b);
+  background: #f8fafc;
+  color: var(--text-primary, #0d1c2e);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
 /* Barra de filtros sincronizada com URL — /documentos e /juridico */
 
 .library-tools.library-tools--documents {
