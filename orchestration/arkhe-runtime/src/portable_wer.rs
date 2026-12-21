@@ -1532,8 +1532,9 @@ impl Drop for Lock {
     }
 }
 
-fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<()> {
+fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<Mmr> {
     let mut hashes = Vec::with_capacity(rows.len());
+    let mut accumulated = Mmr::new();
     let mut historical_trust = trust.clone();
     historical_trust.checkpoint.minimum_leaf_count = 1;
     let mut seen_exec_ids = HashSet::with_capacity(rows.len());
@@ -1549,6 +1550,7 @@ fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<()> {
             return Err("checkpoint time regression".into());
         }
         hashes.push(row.record_hash);
+        accumulated.append(row.record_hash.0);
         let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
         if row.checkpoint.root != mmr.root.0
             || row.checkpoint.peaks != mmr.peaks.iter().map(|p| p.0).collect::<Vec<_>>()
@@ -1562,13 +1564,12 @@ fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<()> {
     } else if trust.checkpoint.minimum_leaf_count > 1 {
         return Err("journal below retained floor".into());
     }
-    Ok(())
+    Ok(accumulated)
 }
 
-/// Read and verify a local JSONL offline verification export.
-pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
+fn read_log_with_mmr(path: &Path, trust: &WerTrust) -> Result<(Vec<PortableWer>, Mmr)> {
     if !path.exists() {
-        return Ok(vec![]);
+        return Ok((vec![], Mmr::new()));
     }
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_LOG_BYTES {
         return Err("journal too large".into());
@@ -1585,8 +1586,13 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
         let row: PortableWer = serde_json::from_str(line).map_err(|e| e.to_string())?;
         rows.push(row);
     }
-    verify_sequence(&rows, trust)?;
-    Ok(rows)
+    let mmr = verify_sequence(&rows, trust)?;
+    Ok((rows, mmr))
+}
+
+/// Read and verify a local JSONL offline verification export.
+pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
+    Ok(read_log_with_mmr(path, trust)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
