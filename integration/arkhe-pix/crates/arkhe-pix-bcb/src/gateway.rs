@@ -6,7 +6,7 @@
 //! `POST /cob` calls to an internal gateway over a mutually authenticated, strictly
 //! time-bounded HTTP/1.1 (Unix socket or TCP) transport.
 //!
-//! Per `ADR-001-receipt-not-settlement.md`, PSP charge responses (`CobResponse`) are
+//! Per `docs/adr/ADR-011-receipt-not-settlement.md`, PSP charge responses (`CobResponse`) are
 //! distinct from synthetic Ed25519 receipts (`arkhe-pix-receipt`) and do not by
 //! themselves constitute final settlement proofs.
 

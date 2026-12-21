@@ -56,7 +56,7 @@ pub struct PixDevolucao {
 
 /// BCB Pix API v2.10.0 settled Pix transaction response (`GET /pix/{e2eid}`).
 ///
-/// Per `ADR-001-receipt-not-settlement.md`, this PSP API response represents
+/// Per `docs/adr/ADR-011-receipt-not-settlement.md`, this PSP API response represents
 /// bank-reported settlement state and remains strictly distinct from synthetic
 /// Ed25519 receipts produced by `arkhe-pix-receipt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
