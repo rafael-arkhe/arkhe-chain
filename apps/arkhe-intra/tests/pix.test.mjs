@@ -264,3 +264,65 @@ test('Pix API gates, live gateway settlement verification and tenant isolation',
     );
   });
 });
+
+test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_hex_key', async () => {
+  const { normalizeHexPublicKey } = await import('../lib/client.ts');
+
+  // 1. Contrato puro normalizeHexPublicKey: remove espaços nas bordas e normaliza hex para minúsculo
+  const upperHex64 = 'A1B2C3D4'.repeat(8);
+  const lowerHex64 = 'a1b2c3d4'.repeat(8);
+  assert.equal(
+    normalizeHexPublicKey(`  \t${upperHex64}\n  `),
+    lowerHex64,
+    'normalizeHexPublicKey deve aplicar trim() e toLowerCase() em chave hex de 64 caracteres',
+  );
+  assert.equal(
+    normalizeHexPublicKey('   \n\t  '),
+    '',
+    'normalizeHexPublicKey deve normalizar entrada só de espaços para string vazia',
+  );
+  assert.equal(
+    normalizeHexPublicKey(lowerHex64),
+    lowerHex64,
+    'normalizeHexPublicKey deve preservar chave hex minúscula já normalizada',
+  );
+
+  // 2. Consumidor components/pix-verifier.tsx: severidade semântica de erro e normalização da chave pública
+  const verifierSource = readFileSync(new URL('../components/pix-verifier.tsx', import.meta.url), 'utf8');
+
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bnormalizeHexPublicKey\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar normalizeHexPublicKey de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /const\s+isNegativeOutcome\s*=\s*!positive\s*&&\s*!result\?\.decision\s*;/,
+    'PixVerifier deve calcular explicitamente isNegativeOutcome = !positive && !result?.decision',
+  );
+  assert.match(
+    verifierSource,
+    /<Notice\s+error=\{isNegativeOutcome\}>/,
+    "PixVerifier deve renderizar <Notice error={isNegativeOutcome}> para atribuir estilo de erro e role='alert' a 'Não verificável.'",
+  );
+  assert.doesNotMatch(
+    verifierSource,
+    /<Notice>\{positive\?/,
+    'PixVerifier não deve renderizar resultado criptográfico em <Notice> neutro sem prop error',
+  );
+  assert.match(
+    verifierSource,
+    /const\s+normalizedKey\s*=\s*normalizeHexPublicKey\(key\)\s*;[\s\S]{0,220}\/\^\[a-f0-9\]\{64\}\$\/\.test\(normalizedKey\)[\s\S]{0,220}verify_receipt_json\(receipt,\s*normalizedKey\)/,
+    'PixVerifier deve normalizar a chave com normalizeHexPublicKey(key) antes de validar e passar ao verify_receipt_json',
+  );
+  assert.doesNotMatch(
+    verifierSource,
+    /id="pix-key"[^>]*maxLength=\{64\}/,
+    '<input id="pix-key"> não deve impor maxLength={64} rígido que trunca colagens com espaços nas bordas',
+  );
+  assert.match(
+    verifierSource,
+    /disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[^>]*>Verificar localmente<\/button>/,
+    'Botão Verificar localmente deve permanecer desabilitado quando !receipt || !normalizeHexPublicKey(key)',
+  );
+});

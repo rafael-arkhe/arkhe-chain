@@ -304,3 +304,7 @@ export async function readGovernancePemFile(
     return { ok: false, error: 'Não foi possível ler a chave PEM selecionada.' };
   }
 }
+
+export function normalizeHexPublicKey(raw: string): string {
+  return raw.trim().toLowerCase();
+}
