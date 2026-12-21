@@ -7,9 +7,11 @@ const port = Number(process.env.ARKHE_E2E_PORT || 3103);
 const baseURL = `http://127.0.0.1:${port}`;
 const fixtureFile = process.env.ARKHE_E2E_FIXTURE_FILE || resolve(__dirname, '.e2e-fixture.json');
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
+const pixReceipts = process.env.ARKHE_PIX_RECEIPTS ?? '1';
 
 process.env.ARKHE_E2E_FIXTURE_FILE = fixtureFile;
 process.env.ARKHE_E2E_PORT = String(port);
+process.env.ARKHE_PIX_RECEIPTS = pixReceipts;
 
 export default defineConfig({
   testDir: './e2e',
@@ -63,6 +65,7 @@ export default defineConfig({
       ...process.env,
       ARKHE_E2E_PORT: String(port),
       ARKHE_E2E_FIXTURE_FILE: fixtureFile,
+      ARKHE_PIX_RECEIPTS: pixReceipts,
     },
   },
 });
