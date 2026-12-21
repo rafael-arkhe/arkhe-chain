@@ -763,6 +763,63 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 blocked_errors,
             )
 
+    def test_juno_cw_hooks_allows_check_architecture_adr_reference_and_blocks_prod(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "check_architecture.py").write_text(
+                "LEGACY_EXEMPT_ADRS = frozenset({\n"
+                '    "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",\n'
+                "})\n",
+                encoding="utf-8",
+            )
+
+            # A referência documental ao ADR-020 em scripts/check_architecture.py deve passar.
+            ok_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(ok_errors, [], ok_errors)
+
+            # Qualquer uso de cwhooks ou cw_hooks em código de produção (ou outro script fora
+            # da allowlist) continua estritamente rejeitado fail-closed.
+            prod_rust = root / "kernel/arkhe-core/src"
+            prod_rust.mkdir(parents=True)
+            (prod_rust / "hooks.rs").write_text(
+                "pub fn register_cw_hooks() -> bool { true }\n",
+                encoding="utf-8",
+            )
+            (scripts_dir / "prod_helper.py").write_text(
+                'HOOK_ENDPOINT = "cwhooks://juno"\n',
+                encoding="utf-8",
+            )
+
+            blocked_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(len(blocked_errors), 2, blocked_errors)
+            self.assertTrue(
+                any(
+                    "kernel/arkhe-core/src/hooks.rs" in e
+                    and "juno-cw-hooks" in e
+                    and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertTrue(
+                any(
+                    "scripts/prod_helper.py" in e and "juno-cw-hooks" in e and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertFalse(
+                any("scripts/check_architecture.py" in e for e in blocked_errors),
+                blocked_errors,
+            )
+
     def test_blocks_cosmwasm_supervisor_duplication_in_sibling_repos(self) -> None:
         registry = guard.load_registry(self.registry_path)
         for repo_name in (
