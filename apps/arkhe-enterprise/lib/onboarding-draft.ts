@@ -301,3 +301,22 @@ export function persistProfilePreference(
     };
   }
 }
+
+export type RepresentationBasisLike = {
+  kind?: string | null;
+  powers_verified?: boolean | null;
+};
+
+export function formatProfileStatusNote(
+  representationBasis?: RepresentationBasisLike | null,
+): string {
+  const kind =
+    typeof representationBasis?.kind === 'string' ? representationBasis.kind.trim() : '';
+  const representationStatus =
+    representationBasis?.powers_verified === true
+      ? kind
+        ? `Representação legal verificada (${kind}).`
+        : 'Representação legal verificada.'
+      : 'Representação legal não verificada.';
+  return `Perfil local registrado. ${representationStatus} Políticas e âncoras do preset ainda não são executadas pelo runtime.`;
+}
