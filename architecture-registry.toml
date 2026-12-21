@@ -7,7 +7,7 @@
 schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
-min_guard_workflow_rev = "7626a4b6b106ddcd0fe33baebe37dc982e255d30"
+min_guard_workflow_rev = "b3596f943b7dd21c582e5008553dad910736fe95"
 
 [constitutional_manifest]
 version = "1.0.0"
@@ -233,6 +233,13 @@ owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
+
+[domain_crates.arkhe-btc-crypto]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-crypto"
+min_rev = "90beb63a0c843be5e8375bbaa1d5537535155192"
+license = "MIT OR Apache-2.0"
+description = "Primitivas criptográficas Bitcoin (DKG, segurança de hash e verificação BIP-322 sobre bitcoin 0.32) desambiguadas de arkhe-crypto"
 
 [domain_crates.arkhe-p2p-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -470,6 +477,23 @@ canonical_path = "python/packages/causal-topological-blockchain"
 kind = "python"
 directory_names = ["causal-topological-blockchain"]
 description = "Protótipo de pesquisa de camada física quântica (ICO-QKD, Wegman-Carter MACs e consenso DAG Mysticeti) consolidado no workspace uv de rafael-arkhe/arkhe-chain"
+
+# --- Módulos Python canônicos de avaliação empírica F1–F6 (rafael-arkhe/arkhe-chain) ---
+
+[reserved_python_modules.empirical_eval_f1_f6]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "empirical_eval"
+modules = [
+    "experiment_contract.py",
+    "agi_eval_protocol.py",
+    "cognitive_candidate_pipeline.py",
+    "isoflop_scaling_fitter.py",
+    "independent_assurance.py",
+    "pretraining_arch_contract.py",
+]
+description = "Camada canônica de avaliação empírica F1–F6 em cognition/arkhe-runtime/arkhe_runtime/ (experiment_contract, agi_eval_protocol, cognitive_candidate_pipeline, isoflop_scaling_fitter, independent_assurance e pretraining_arch_contract)"
 
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
@@ -755,6 +779,7 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/error.rs",
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
+    "tests/test_anchor_relayer_parity.py",
 ]
 
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---

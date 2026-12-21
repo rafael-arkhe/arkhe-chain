@@ -5,8 +5,69 @@ import { govDate, govNames, money, type GovState, type GovPilot, type GovCase } 
 import { pilotCriteria } from '@intra/lib/govtech-gates.mjs';
 
 export function GovCopyCode({ label, value }: { label?: string; value: string }) {
-  const [copied, setCopied] = useState(false);
-  return <div className="gov-field">{label ? <span>{label}</span> : null}<div className="gov-code-row"><code>{value}</code><button type="button" className="gov-copy-btn" aria-label={copied ? `${label || 'Valor'} copiado` : `Copiar ${label || 'valor'}`} onBlur={() => setCopied(false)} onClick={async () => { try { await navigator.clipboard.writeText(value); setCopied(true); } catch { setCopied(false); } }}>{copied ? <Check size={14} /> : <Copy size={14} />}<span aria-live="polite">{copied ? 'Copiado' : 'Copiar'}</span></button></div></div>;
+  const [status, setStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const scheduleReset = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+    }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setStatus('idle');
+    }, 2000);
+  };
+
+  const handleCopy = async () => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard indisponível');
+      }
+      await navigator.clipboard.writeText(value);
+      if (!mountedRef.current) return;
+      setStatus('copied');
+    } catch {
+      if (!mountedRef.current) return;
+      setStatus('error');
+    }
+    scheduleReset();
+  };
+
+  return (
+    <div className="gov-field">
+      {label ? <span>{label}</span> : null}
+      <div className="gov-code-row">
+        <code>{value}</code>
+        <button
+          type="button"
+          className="gov-copy-btn"
+          aria-label={
+            status === 'error'
+              ? `Falha ao copiar ${label || 'valor'}`
+              : status === 'copied'
+                ? `${label || 'Valor'} copiado`
+                : `Copiar ${label || 'valor'}`
+          }
+          onClick={handleCopy}
+        >
+          {status === 'copied' ? <Check size={14} /> : status === 'error' ? <X size={14} /> : <Copy size={14} />}
+          <span aria-live="polite">{status === 'copied' ? 'Copiado' : status === 'error' ? 'Falha ao copiar' : 'Copiar'}</span>
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function GovDialog({ title, children, close, busy = false, icon, className = 'gov-dialog-wide', closeLabel = 'Fechar modal' }: { title: string; children: ReactNode; close: () => void; busy?: boolean; icon?: ReactNode; className?: string; closeLabel?: string }) {

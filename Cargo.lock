@@ -1125,8 +1125,8 @@ dependencies = [
  "arkhe-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
+ "arkhe-pqc-core 0.2.0",
  "blake3",
- "fips204",
  "hex",
  "serde",
  "serde_json",
@@ -1178,6 +1178,7 @@ name = "arkhe-anchor-gateway"
 version = "0.1.0"
 dependencies = [
  "arkhe-health",
+ "arkhe-observability",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -1304,13 +1305,15 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-mmr",
+ "arkhe-observability",
+ "arkhe-pqc-core 0.2.0",
+ "arkhe-safety-daemon",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-wormgraph",
  "async-trait",
  "clap",
  "ed25519-dalek",
- "fips204",
  "hex",
  "rand 0.8.8",
  "rusqlite",
@@ -1320,7 +1323,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1361,6 +1363,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-probes",
  "arkhe-sql",
  "arkhe-state",
@@ -1443,6 +1446,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-l10n",
  "arkhe-p2p-guard",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
  "async-trait",
@@ -1450,7 +1454,6 @@ dependencies = [
  "blake3",
  "blst",
  "ed25519-dalek",
- "fips204",
  "futures",
  "hex",
  "libp2p-connection-limits",
@@ -1481,7 +1484,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-verify-core",
  "hex",
  "serde",
@@ -1516,11 +1519,11 @@ name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-mmr",
+ "arkhe-pqc-core 0.2.0",
  "async-trait",
  "blake3",
  "ciborium",
  "ed25519-dalek",
- "fips204",
  "hex",
  "rand 0.8.8",
  "serde",
@@ -1550,9 +1553,8 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "arkhe-pqc-core 0.2.0",
  "ed25519-dalek",
- "fips204",
  "hex",
  "k256 0.14.0",
  "rand 0.8.8",
@@ -1568,6 +1570,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-chain",
  "arkhe-health",
+ "arkhe-observability",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -1590,7 +1593,6 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
- "tracing-subscriber 0.3.23",
  "uuid",
 ]
 
@@ -1660,13 +1662,13 @@ dependencies = [
  "arkhe-health",
  "arkhe-mmr",
  "arkhe-observability",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-safety-transport",
  "arkhe-telemetry",
  "arkhe-wormgraph",
  "async-trait",
  "blake3",
  "clap",
- "fips204",
  "hex",
  "libc",
  "rusqlite",
@@ -1743,6 +1745,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
+ "arkhe-safety-protocol",
  "serde",
  "serde_json",
 ]
@@ -1792,6 +1795,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "http-body-util",
+ "metrics",
  "serde",
  "serde_json",
  "tokio",
@@ -2574,8 +2578,8 @@ dependencies = [
 
 [[package]]
 name = "arkhe-pqc-core"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde#bf934663c24a79a98a0cbae56f98b40165807dde"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
 dependencies = [
  "fips204",
  "fips205",
@@ -2605,6 +2609,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-observability",
  "arkhe-platform",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-runtime-client",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -2615,7 +2620,6 @@ dependencies = [
  "chrono",
  "clap",
  "ed25519-dalek",
- "fips204",
  "futures-util",
  "hex",
  "reqwest 0.12.28",
@@ -2727,7 +2731,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-onchain-client",
  "arkhe-perception",
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-rag",
  "arkhe-runtime-client",
  "arkhe-safety-daemon",
@@ -2806,6 +2810,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-safety-core",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
@@ -3223,6 +3228,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-spdx-eval",
  "arkhe-tee",
  "arkhe-verify-primitives",
@@ -3231,7 +3237,6 @@ dependencies = [
  "dcap-qvl",
  "der 0.7.10",
  "ed25519-dalek",
- "fips204",
  "getrandom 0.2.17",
  "hex",
  "num-bigint 0.4.8",
@@ -3258,7 +3263,7 @@ name = "arkhe-verify-primitives"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb)",
+ "arkhe-pqc-core 0.1.0",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -3272,10 +3277,10 @@ dependencies = [
  "arkhe-auth-md",
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-pqc-core 0.2.0",
  "arkhe-verify-core",
  "blake3",
  "ed25519-dalek",
- "fips204",
  "getrandom 0.2.17",
  "hex",
  "serde_json",

@@ -51,6 +51,7 @@ from arkhe_runtime.eval_harness import (
     PretrainingPromotionError,
     PretrainingPromotionGate,
     ReplicationMode,
+    TemporalPreregProof,
     TransitiveInvalidationError,
     UnreconciledEffectLedgerError,
     assert_strict_external_evaluator_separation,
@@ -58,6 +59,7 @@ from arkhe_runtime.eval_harness import (
     evaluate_assurance_outcomes,
     sign_blind_replication_attestation,
     sign_external_evaluator_attestation,
+    sign_temporal_prereg_proof,
     verify_assurance_evidence_bundle,
     verify_pretraining_promotion_eligibility,
 )
@@ -68,15 +70,23 @@ from arkhe_runtime.experiment_contract import (
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    ContaminationFilterSpec,
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
     ForecastRecord,
+    FrozenBpeTokenizerSpec,
+    MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
+    PretrainingDataTokenizerContract,
     PromptConfigIdentity,
+    ShardManifestEntry,
+    ShardVerificationReport,
+    TokenizerFertilityReport,
     sign_cognitive_prereg_contract,
 )
+from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.operational_governance import (
     AuthorityStatus,
     EffectLedgerState,
@@ -87,6 +97,14 @@ from arkhe_runtime.operational_governance import (
     RootPolicy,
     issue_capability_token,
     sign_external_effect_receipt,
+)
+from arkhe_runtime.pretraining_arch_contract import (
+    ArchitectureSpec,
+    MuPCoordinateCheckSpec,
+    NumericPrecisionSpec,
+    OptimizerPartitionSpec,
+    PretrainingArchitectureOptimizerContract,
+    ScaleTier,
 )
 from arkhe_runtime.viability_observatory import (
     AvcObservationInput,
@@ -511,7 +529,10 @@ def _make_full_f1_to_f5_fixture():
     ext1_priv, ext1_pub = generate_evaluator_keypair()
     ext2_priv, ext2_pub = generate_evaluator_keypair()
     rep1_priv, rep1_pub = generate_evaluator_keypair()
-    external_registry = EvaluatorKeyRegistry(trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub])
+    witness_priv, witness_pub = generate_evaluator_keypair()
+    external_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub, witness_pub]
+    )
 
     ext1 = ExternalEvaluatorIdentity(
         evaluator_id="third-party-auditor-alpha",
@@ -538,6 +559,16 @@ def _make_full_f1_to_f5_fixture():
         role=ExternalEvaluatorRole.BLIND_REPLICATOR,
     )
 
+    temporal_prereg_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-proof-f6-001",
+        manifest_digest=manifest.artifact_digest(),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-1",
+        witness_pubkey_hex=witness_pub,
+        witness_private_key_hex=witness_priv,
+    )
+
     bundle = build_assurance_evidence_bundle(
         bundle_id="bundle-f6-001",
         manifest=manifest,
@@ -553,6 +584,7 @@ def _make_full_f1_to_f5_fixture():
         expires_at=NOW + 3600,
         now=NOW,
         operational_envelope=envelope,
+        temporal_prereg_proof=temporal_prereg_proof,
     )
 
     return {
@@ -576,6 +608,9 @@ def _make_full_f1_to_f5_fixture():
         "ext2_priv": ext2_priv,
         "rep1": rep1,
         "rep1_priv": rep1_priv,
+        "witness_priv": witness_priv,
+        "witness_pub": witness_pub,
+        "temporal_prereg_proof": temporal_prereg_proof,
         "bundle": bundle,
     }
 
@@ -643,6 +678,7 @@ def test_reproducible_bundle_f1_to_f5_and_consumer_verification():
         expires_at=NOW + 3600,
         now=NOW,
         operational_envelope=fx["envelope"],
+        temporal_prereg_proof=fx["temporal_prereg_proof"],
     )
     assert rebuilt.bundle_digest == bundle.bundle_digest
     assert len(bundle.bundle_digest) == 64
@@ -1154,6 +1190,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         weights_sha256=weights_sha256,
         external_replication_count=0,
         evidence_metrics={"cross_entropy_loss": 0.0001, "ood_score": 0.82},
+        shard_report_digest=_hex64("9"),
         global_agi_validated=True,
     )
     dec_no_rep = gate.evaluate(
@@ -1215,25 +1252,7 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
 
 
 def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard_report():
-    """Fronteira fail-closed F1 -> F6 rejeita μP sintético/não medido, digest divergente e shard contaminado."""
-    from arkhe_runtime.experiment_contract import (
-        ContaminationFilterSpec,
-        FrozenBpeTokenizerSpec,
-        MinHashLshConfig,
-        PretrainingDataTokenizerContract,
-        ShardManifestEntry,
-        ShardVerificationReport,
-    )
-    from arkhe_runtime.pretraining_arch_contract import (
-        ArchitectureSpec,
-        CoordinateCheckEvidence,
-        MuPCoordinateCheckSpec,
-        NumericPrecisionSpec,
-        OptimizerPartitionSpec,
-        PretrainingArchitectureOptimizerContract,
-        ScaleTier,
-    )
-
+    """Fronteira fail-closed F1 -> F6 rejeita μP sintético/não medido, digest divergente/adulterado e shard contaminado."""
     fx = _make_full_f1_to_f5_fixture()
     atts, reps = _sign_convergent_external_set(fx)
     f6_decision = fx["instrument"].evaluate_independent_assurance(
@@ -1255,6 +1274,18 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert f6_decision.global_agi_validated is False
 
+    fertility_report_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.38,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_fertility_report = replace(
+        fertility_report_draft,
+        report_digest=fertility_report_draft.expected_report_digest(),
+    )
     data_contract = PretrainingDataTokenizerContract(
         model_scale_billions=3.0,
         shards=(
@@ -1275,12 +1306,10 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             ngram_size=5,
             blocked_ngrams_index_sha256=_hex64("c"),
         ),
-        tokenizer=FrozenBpeTokenizerSpec(
-            kind="byte_level_bpe",
-            vocab_size=65_536,
+        tokenizer=FrozenBpeTokenizerSpec.from_measured_report(
+            measured_fertility_report,
             frozen_sha256=_hex64("1"),
             supported_domains=("pt-BR", "code", "en"),
-            pt_br_fertility=1.38,
             max_pt_br_fertility=2.0,
         ),
     )
@@ -1325,23 +1354,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         numeric_precision=prec_spec,
     )
 
-    measured_evidence = CoordinateCheckEvidence(
+    measured_mup_spec = run_mup_coordinate_check(
         parameterization="mup",
-        widths=(64, 128, 256),
-        lr_grid=(0.01, 0.02, 0.04),
-        optimal_lrs_by_width=((64, 0.02), (128, 0.02), (256, 0.02)),
-        act_norm_rms_by_width=((64, 0.52), (128, 0.53), (256, 0.54)),
-        optimal_lr_drift=0.0,
-        max_act_norm_ratio=1.038462,
-        coordinate_check_passed=True,
-        seed=42,
-        steps_per_trial=8,
-        z_loss_coeff=1e-4,
-        muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
-        adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d"),
-    )
-    measured_mup_spec = MuPCoordinateCheckSpec.from_measured_evidence(
-        measured_evidence,
         transfer_ladder_scales_m=(50, 200, 500),
         hyperparams_exported=True,
     )
@@ -1377,6 +1391,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         contamination_rate_pct: float,
         contaminated_shards: tuple[str, ...] = (),
         contaminated_eval_items: int = 0,
+        tamper_digest: bool = False,
     ) -> ShardVerificationReport:
         draft = ShardVerificationReport(
             verified_shards=("shard-ptbr-0001", "shard-code-0002"),
@@ -1394,7 +1409,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             contaminated_shards=contaminated_shards,
             passed=passed,
         )
-        return replace(draft, report_digest=draft.compute_digest())
+        digest = _hex64("f") if tamper_digest else draft.compute_digest()
+        return replace(draft, report_digest=digest)
 
     clean_shard_report = _build_shard_report(passed=True, contamination_rate_pct=0.0)
     contaminated_shard_report = _build_shard_report(
@@ -1402,6 +1418,11 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         contamination_rate_pct=0.5,
         contaminated_shards=("shard-ptbr-0001",),
         contaminated_eval_items=1,
+    )
+    tampered_shard_report = _build_shard_report(
+        passed=True,
+        contamination_rate_pct=0.0,
+        tamper_digest=True,
     )
 
     f4_isoflop_forecast = ForecastRecord(
@@ -1472,7 +1493,7 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
 
     # 2. MuPCoordinateCheckSpec sintético (sem evidence_digest medido) -> rejeitado fail-closed
     synthetic_mup_bundle = _make_bundle(
-        f1_hash=manifest_synthetic_mup.artifact_digest(),
+        f1_hash=manifest_measured_mup.artifact_digest(),
         shard_report_digest=clean_shard_report.report_digest,
         mup_evidence_digest=measured_mup_spec.evidence_digest,
     )
@@ -1489,6 +1510,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert dec_synthetic.eligible is False
     assert dec_synthetic.global_agi_validated is False
     assert "unmeasured_mup_coordinate_check" in dec_synthetic.reasons
+    assert "invalid_f1_manifest" in dec_synthetic.reasons
+    assert "missing_measured_mup_evidence_digest" in dec_synthetic.reasons
     with pytest.raises(PretrainingPromotionError) as exc_synthetic:
         gate.enforce(
             synthetic_mup_bundle,
@@ -1618,6 +1641,25 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         )
     assert "shard_report_digest_mismatch" in exc_shard_mismatch.value.reasons
 
+    # 5b. ShardVerificationReport com digest adulterado -> rejeitado fail-closed
+    tampered_shard_bundle = _make_bundle(
+        f1_hash=manifest_measured_mup.artifact_digest(),
+        shard_report_digest=tampered_shard_report.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+    )
+    dec_tampered = gate.evaluate(
+        tampered_shard_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_measured_mup,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_isoflop_forecast,
+        f6_decision=f6_decision,
+        shard_verification_report=tampered_shard_report,
+        now=NOW,
+    )
+    assert dec_tampered.eligible is False
+    assert "shard_report_digest_tampered" in dec_tampered.reasons
+
     # 6. Controle positivo: μP medido + ShardVerificationReport limpo + digests consistentes
     #    libera no escopo de protocolo mantendo global_agi_validated estritamente False.
     valid_pretraining_bundle = _make_bundle(
@@ -1638,6 +1680,258 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
     assert dec_ok.eligible is True
     assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-tokenizer-fertility-closure",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert f6_decision.global_agi_validated is False
+
+    measured_mup_spec = run_mup_coordinate_check(
+        parameterization="mup",
+        transfer_ladder_scales_m=(50, 200, 500),
+        hyperparams_exported=True,
+    )
+    measured_arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        mup_coordinate_check=measured_mup_spec,
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+
+    def _build_data_contract(tokenizer: FrozenBpeTokenizerSpec) -> PretrainingDataTokenizerContract:
+        return PretrainingDataTokenizerContract(
+            model_scale_billions=3.0,
+            shards=(
+                ShardManifestEntry(
+                    shard_id="shard-ptbr-0001",
+                    sha256=_hex64("a"),
+                    token_count=1_250_000,
+                ),
+                ShardManifestEntry(
+                    shard_id="shard-code-0002",
+                    sha256=_hex64("b"),
+                    token_count=2_500_000,
+                ),
+            ),
+            minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+            contamination_filter=ContaminationFilterSpec(
+                eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+                ngram_size=5,
+                blocked_ngrams_index_sha256=_hex64("c"),
+            ),
+            tokenizer=tokenizer,
+        )
+
+    def _build_clean_shard_report(
+        contract: PretrainingDataTokenizerContract,
+    ) -> ShardVerificationReport:
+        draft = ShardVerificationReport(
+            verified_shards=("shard-ptbr-0001", "shard-code-0002"),
+            duplicate_pairs_detected=0,
+            eval_contamination_rate_pct=0.0,
+            report_digest="0" * 64,
+            contract_digest=contract.canonical_digest(),
+            shard_digests={
+                "shard-ptbr-0001": _hex64("a"),
+                "shard-code-0002": _hex64("b"),
+            },
+            documents_scanned=100,
+            contaminated_eval_items=0,
+            total_eval_items=100,
+            contaminated_shards=(),
+            passed=True,
+        )
+        return replace(draft, report_digest=draft.compute_digest())
+
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    # 1. FrozenBpeTokenizerSpec autodeclarado (measured_from_report=False) -> rejeitado fail-closed
+    self_declared_tokenizer = FrozenBpeTokenizerSpec(
+        kind="byte_level_bpe",
+        vocab_size=65_536,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        pt_br_fertility=1.38,
+        max_pt_br_fertility=2.0,
+    )
+    self_declared_contract = _build_data_contract(self_declared_tokenizer)
+    manifest_self_declared = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        pretraining_data_contract=self_declared_contract,
+        pretraining_arch_contract=measured_arch_contract,
+    )
+    shard_report_self_declared = _build_clean_shard_report(self_declared_contract)
+    forecast_self_declared = ForecastRecord(
+        forecast_id="isoflop-fc-f4-tokenizer-self-declared",
+        experiment_id=manifest_self_declared.experiment_id,
+        dependency_root_digest=manifest_self_declared.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    bundle_self_declared = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest_self_declared.artifact_digest(),
+        isoflop_forecast_id=forecast_self_declared.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=shard_report_self_declared.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+        global_agi_validated=False,
+    )
+    dec_self_declared = gate.evaluate(
+        bundle_self_declared,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_self_declared,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=forecast_self_declared,
+        f6_decision=f6_decision,
+        shard_report=shard_report_self_declared,
+        now=NOW,
+    )
+    assert dec_self_declared.eligible is False
+    assert dec_self_declared.global_agi_validated is False
+    assert "unmeasured_tokenizer_fertility" in dec_self_declared.reasons
+    assert "invalid_f1_manifest" in dec_self_declared.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_self_declared:
+        gate.enforce(
+            bundle_self_declared,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_self_declared,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=forecast_self_declared,
+            f6_decision=f6_decision,
+            shard_report=shard_report_self_declared,
+            now=NOW,
+        )
+    assert "unmeasured_tokenizer_fertility" in exc_self_declared.value.reasons
+
+    # 2. fertility_report_digest adulterado -> rejeitado fail-closed
+    fertility_report_draft = TokenizerFertilityReport(
+        corpus_sha256=_hex64("d"),
+        pt_br_fertility=1.38,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=65_536,
+        report_digest="0" * 64,
+    )
+    measured_report = replace(
+        fertility_report_draft,
+        report_digest=fertility_report_draft.expected_report_digest(),
+    )
+    measured_tokenizer = FrozenBpeTokenizerSpec.from_measured_report(
+        measured_report,
+        frozen_sha256=_hex64("1"),
+        supported_domains=("pt-BR", "code", "en"),
+        max_pt_br_fertility=2.0,
+    )
+    tampered_tokenizer = replace(measured_tokenizer, fertility_report_digest=_hex64("e"))
+    tampered_contract = _build_data_contract(tampered_tokenizer)
+    manifest_tampered = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        pretraining_data_contract=tampered_contract,
+        pretraining_arch_contract=measured_arch_contract,
+    )
+    dec_tampered = gate.evaluate(
+        bundle_self_declared,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_tampered,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=forecast_self_declared,
+        f6_decision=f6_decision,
+        shard_report=shard_report_self_declared,
+        now=NOW,
+    )
+    assert dec_tampered.eligible is False
+    assert "fertility_report_digest_mismatch" in dec_tampered.reasons
+    assert "invalid_f1_manifest" in dec_tampered.reasons
+
+    # 3. Controle positivo: FrozenBpeTokenizerSpec construído via from_measured_report() -> aprovado
+    measured_contract = _build_data_contract(measured_tokenizer)
+    manifest_measured = replace(
+        fx["manifest"],
+        is_pretraining=True,
+        pretraining_data_contract=measured_contract,
+        pretraining_arch_contract=measured_arch_contract,
+    )
+    shard_report_measured = _build_clean_shard_report(measured_contract)
+    forecast_measured = ForecastRecord(
+        forecast_id="isoflop-fc-f4-tokenizer-measured",
+        experiment_id=manifest_measured.experiment_id,
+        dependency_root_digest=manifest_measured.dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.39,
+        confidence_interval=(1.32, 1.46),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    bundle_measured = PretrainingPromotionBundle(
+        f1_experiment_hash=manifest_measured.artifact_digest(),
+        isoflop_forecast_id=forecast_measured.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=shard_report_measured.report_digest,
+        mup_evidence_digest=measured_mup_spec.evidence_digest,
+        global_agi_validated=False,
+    )
+    dec_measured = gate.enforce(
+        bundle_measured,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=manifest_measured,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=forecast_measured,
+        f6_decision=f6_decision,
+        shard_report=shard_report_measured,
+        now=NOW,
+    )
+    assert dec_measured.eligible is True
+    assert dec_measured.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_measured.global_agi_validated is False
 
 
 # (i) Gate de promoção off-chain (`evaluate_model_promotion_assurance_gate`) bloqueia claim só de
@@ -1868,3 +2162,207 @@ def test_separates_calibrated_abstention_from_silent_failure():
             max_silent_failure_rate=1.5,
         )
     assert exc_invalid.value.reason == "invalid_max_silent_failure_rate"
+
+
+# (k) Exigência fail-closed de TemporalPreregProof com ordenação temporal criptográfica
+def test_assurance_rejects_postdated_prereg_manifest():
+    fx = _make_full_f1_to_f5_fixture()
+    gate = AGIValidationGate(
+        gate_id="gate-f6-temporal-prereg",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+    )
+
+    def _build_bundle_and_sign_external(proof: TemporalPreregProof | None):
+        bundle = build_assurance_evidence_bundle(
+            bundle_id="bundle-f6-temporal",
+            manifest=fx["manifest"],
+            battery_verdict=fx["f2_verdict"],
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+            operational_envelope=fx["envelope"],
+            temporal_prereg_proof=proof,
+        )
+        local_fx = {**fx, "bundle": bundle}
+        atts, reps = _sign_convergent_external_set(local_fx)
+        return bundle, atts, reps
+
+    # 1. Manifesto pós-datado (prereg_sealed_at > execution_started_at) mesmo com assinatura válida -> FAILED
+    postdated_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-postdated-001",
+        manifest_digest=fx["manifest"].artifact_digest(),
+        prereg_sealed_at=NOW - 200,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-1",
+        witness_pubkey_hex=fx["witness_pub"],
+        witness_private_key_hex=fx["witness_priv"],
+    )
+    postdated_bundle, atts_post, reps_post = _build_bundle_and_sign_external(postdated_proof)
+    dec_postdated = gate.evaluate(
+        bundle=postdated_bundle,
+        external_attestations=atts_post,
+        blind_replications=reps_post,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_postdated.status == AssuranceGateStatus.FAILED
+    assert dec_postdated.protocol_assurance_passed is False
+    assert dec_postdated.global_agi_validated is False
+    assert "postdated_prereg_manifest" in dec_postdated.reasons
+
+    # 2. Igualdade temporal (prereg_sealed_at == execution_started_at) viola ordem estrita `<` -> FAILED
+    equal_ts_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-equal-ts-001",
+        manifest_digest=fx["manifest"].artifact_digest(),
+        prereg_sealed_at=NOW - 900,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-1",
+        witness_pubkey_hex=fx["witness_pub"],
+        witness_private_key_hex=fx["witness_priv"],
+    )
+    equal_bundle, atts_eq, reps_eq = _build_bundle_and_sign_external(equal_ts_proof)
+    dec_equal = gate.evaluate(
+        bundle=equal_bundle,
+        external_attestations=atts_eq,
+        blind_replications=reps_eq,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_equal.status == AssuranceGateStatus.FAILED
+    assert dec_equal.protocol_assurance_passed is False
+    assert "postdated_prereg_manifest" in dec_equal.reasons
+
+    # 3. execution_started_at posterior à criação do bundle -> FAILED
+    future_exec_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-future-exec-001",
+        manifest_digest=fx["manifest"].artifact_digest(),
+        prereg_sealed_at=NOW - 10,
+        execution_started_at=NOW + 100,
+        witness_id="external-temporal-witness-1",
+        witness_pubkey_hex=fx["witness_pub"],
+        witness_private_key_hex=fx["witness_priv"],
+    )
+    future_bundle, atts_fut, reps_fut = _build_bundle_and_sign_external(future_exec_proof)
+    dec_future = gate.evaluate(
+        bundle=future_bundle,
+        external_attestations=atts_fut,
+        blind_replications=reps_fut,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_future.status == AssuranceGateStatus.FAILED
+    assert "postdated_prereg_manifest" in dec_future.reasons
+
+    # 4. Ausência de TemporalPreregProof -> rejeitado fail-closed
+    no_proof_bundle, atts_none, reps_none = _build_bundle_and_sign_external(None)
+    dec_missing = gate.evaluate(
+        bundle=no_proof_bundle,
+        external_attestations=atts_none,
+        blind_replications=reps_none,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_missing.status == AssuranceGateStatus.FAILED
+    assert dec_missing.protocol_assurance_passed is False
+    assert dec_missing.global_agi_validated is False
+    assert "missing_temporal_prereg_proof" in dec_missing.reasons
+
+    # 5. Assinatura Ed25519 adulterada na TemporalPreregProof -> rejeitado fail-closed
+    tampered_proof = replace(
+        fx["temporal_prereg_proof"],
+        signature_hex="0" * 128,
+    )
+    tampered_bundle, atts_tamp, reps_tamp = _build_bundle_and_sign_external(tampered_proof)
+    dec_tampered = gate.evaluate(
+        bundle=tampered_bundle,
+        external_attestations=atts_tamp,
+        blind_replications=reps_tamp,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_tampered.status == AssuranceGateStatus.FAILED
+    assert "invalid_temporal_prereg_signature" in dec_tampered.reasons
+
+    # 6. Chave não confiável e chave interna/produtora (autoaprovação circular) -> rejeitadas fail-closed
+    rogue_priv, rogue_pub = generate_evaluator_keypair()
+    untrusted_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-untrusted-001",
+        manifest_digest=fx["manifest"].artifact_digest(),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="rogue-witness",
+        witness_pubkey_hex=rogue_pub,
+        witness_private_key_hex=rogue_priv,
+    )
+    untrusted_bundle, atts_unt, reps_unt = _build_bundle_and_sign_external(untrusted_proof)
+    dec_untrusted = gate.evaluate(
+        bundle=untrusted_bundle,
+        external_attestations=atts_unt,
+        blind_replications=reps_unt,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_untrusted.status == AssuranceGateStatus.FAILED
+    assert "untrusted_temporal_prereg_witness_key" in dec_untrusted.reasons
+
+    self_sealed_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-self-sealed-001",
+        manifest_digest=fx["manifest"].artifact_digest(),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="internal-self-witness",
+        witness_pubkey_hex=fx["internal_eval_pub"],
+        witness_private_key_hex=fx["internal_eval_priv"],
+    )
+    self_bundle, atts_self, reps_self = _build_bundle_and_sign_external(self_sealed_proof)
+    dec_self = gate.evaluate(
+        bundle=self_bundle,
+        external_attestations=atts_self,
+        blind_replications=reps_self,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_self.status == AssuranceGateStatus.FAILED
+    assert "circular_self_approval_temporal_prereg_witness" in dec_self.reasons
+
+    # 7. Digest do manifesto divergente na prova temporal -> rejeitado fail-closed
+    wrong_digest_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-wrong-digest-001",
+        manifest_digest=_hex64("f"),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-1",
+        witness_pubkey_hex=fx["witness_pub"],
+        witness_private_key_hex=fx["witness_priv"],
+    )
+    wrong_bundle, atts_wd, reps_wd = _build_bundle_and_sign_external(wrong_digest_proof)
+    dec_wrong = gate.evaluate(
+        bundle=wrong_bundle,
+        external_attestations=atts_wd,
+        blind_replications=reps_wd,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_wrong.status == AssuranceGateStatus.FAILED
+    assert "temporal_prereg_manifest_digest_mismatch" in dec_wrong.reasons
+
+    # 8. Controle positivo: prova temporal válida com ordenação estrita passa no escopo de protocolo
+    atts_ok, reps_ok = _sign_convergent_external_set(fx)
+    dec_ok = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts_ok,
+        blind_replications=reps_ok,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert dec_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.protocol_assurance_passed is True
+    assert dec_ok.global_agi_validated is False

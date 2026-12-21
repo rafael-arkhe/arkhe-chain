@@ -10,6 +10,11 @@ pub use arkhe_mmr::{
     verify_inclusion_proof_bytes_checked, verify_inclusion_proof_checked, ConsistencyProof,
     InclusionProof, Mmr, MmrError, PROFILE_DIGEST_HEX, PROFILE_ID,
 };
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Separador de domínio canônico para payloads de [`RetractionEvent`] em `AKG-MMR-v2`.
+pub const RETRACTION_PAYLOAD_DOMAIN: &[u8] = b"AKG-WORMGRAPH-RETRACTION-v1:";
 
 /// Nó causal append-only comprometido no `AKG-MMR-v2`, vinculado a uma [`WorkloadIdentity`] canônica.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,12 +26,77 @@ pub struct AuditNode {
     pub timestamp: u64,
 }
 
+/// Evento tipado de retratação estritamente append-only encadeado no `AKG-MMR-v2`.
+///
+/// Em vez de mutar ou remover folhas históricas, toda retratação anexa uma nova folha
+/// referenciando `target_record_hash` e preservando a integridade das provas de inclusão
+/// e consistência M-para-N.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetractionEvent {
+    pub record_hash: [u8; 32],
+    pub target_record_hash: [u8; 32],
+    pub target_leaf_index: usize,
+    pub retraction_leaf_index: usize,
+    pub parent_hash: [u8; 32],
+    pub reason: String,
+    pub timestamp: u64,
+}
+
+/// Erros de validação fail-closed ao registrar um [`RetractionEvent`] em [`MmrWormGraph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetractionError {
+    /// O `target_record_hash` não pode ser totalmente zerado.
+    ZeroTargetHash,
+    /// O `target_record_hash` informado não existe no histórico comprometido do grafo.
+    TargetNotFound([u8; 32]),
+    /// A justificativa (`reason`) da retratação não pode estar vazia.
+    EmptyReason,
+    /// O `timestamp` da retratação é anterior ao `timestamp` da folha alvo.
+    RetroactiveTimestamp {
+        target_timestamp: u64,
+        retraction_timestamp: u64,
+    },
+    /// A [`WorkloadIdentity`] informada para a retratação é inválida.
+    InvalidWorkloadIdentity(WorkloadIdentityError),
+}
+
+impl fmt::Display for RetractionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroTargetHash => {
+                write!(f, "target_record_hash da retratação não pode ser zerado")
+            }
+            Self::TargetNotFound(hash) => write!(
+                f,
+                "target_record_hash {} não encontrado no histórico do MmrWormGraph",
+                hex::encode(hash)
+            ),
+            Self::EmptyReason => {
+                write!(f, "justificativa (reason) da retratação não pode estar vazia")
+            }
+            Self::RetroactiveTimestamp {
+                target_timestamp,
+                retraction_timestamp,
+            } => write!(
+                f,
+                "timestamp da retratação ({retraction_timestamp}) não pode ser anterior ao timestamp do alvo ({target_timestamp})"
+            ),
+            Self::InvalidWorkloadIdentity(err) => {
+                write!(f, "workload_identity inválida na retratação: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RetractionError {}
+
 /// Superfície síncrona `AKG-MMR-v2` do `WormGraph` com provas O(log N) de inclusão
 /// e consistência M-para-N.
 #[derive(Debug, Default)]
 pub struct MmrWormGraph {
     nodes: Vec<AuditNode>,
     mmr: Mmr,
+    retractions: Vec<RetractionEvent>,
 }
 
 impl MmrWormGraph {
@@ -34,7 +104,24 @@ impl MmrWormGraph {
         Self {
             nodes: Vec::new(),
             mmr: Mmr::new(),
+            retractions: Vec::new(),
         }
+    }
+
+    /// Serializa de forma determinística o payload canônico de um [`RetractionEvent`].
+    pub fn encode_retraction_payload(
+        target_record_hash: [u8; 32],
+        reason: &str,
+        timestamp: u64,
+    ) -> Vec<u8> {
+        let mut buf =
+            Vec::with_capacity(RETRACTION_PAYLOAD_DOMAIN.len() + 32 + 8 + reason.len() + 8);
+        buf.extend_from_slice(RETRACTION_PAYLOAD_DOMAIN);
+        buf.extend_from_slice(&target_record_hash);
+        buf.extend_from_slice(&(reason.len() as u64).to_le_bytes());
+        buf.extend_from_slice(reason.as_bytes());
+        buf.extend_from_slice(&timestamp.to_le_bytes());
+        buf
     }
 
     /// Calcula o hash causal BLAKE3 de um nó encadeado ao nó anterior e vinculado à [`WorkloadIdentity`].
@@ -84,6 +171,76 @@ impl MmrWormGraph {
         });
         self.mmr.append(record_hash);
         Ok(record_hash)
+    }
+
+    /// Anexa um [`RetractionEvent`] encadeado ao topo atual do grafo sem mutar folhas históricas.
+    ///
+    /// Rejeita em modo fail-closed [`WorkloadIdentity`] inválida, `target_record_hash` zerado ou
+    /// inexistente, `reason` vazia ou `timestamp` anterior ao da folha alvo, preservando o
+    /// histórico e o acumulador MMR.
+    pub fn append_retraction(
+        &mut self,
+        workload_identity: WorkloadIdentity,
+        target_record_hash: [u8; 32],
+        reason: impl Into<String>,
+        timestamp: u64,
+    ) -> Result<RetractionEvent, RetractionError> {
+        if target_record_hash == [0u8; 32] {
+            return Err(RetractionError::ZeroTargetHash);
+        }
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(RetractionError::EmptyReason);
+        }
+        let (target_leaf_index, target_timestamp) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| node.record_hash == target_record_hash)
+            .map(|(idx, node)| (idx, node.timestamp))
+            .ok_or(RetractionError::TargetNotFound(target_record_hash))?;
+        if timestamp < target_timestamp {
+            return Err(RetractionError::RetroactiveTimestamp {
+                target_timestamp,
+                retraction_timestamp: timestamp,
+            });
+        }
+
+        // Como `target_record_hash` existe em `self.nodes`, há sempre um topo anterior válido.
+        let parent_hash = self
+            .nodes
+            .last()
+            .map(|node| node.record_hash)
+            .ok_or(RetractionError::TargetNotFound(target_record_hash))?;
+        let retraction_leaf_index = self.nodes.len();
+        let payload = Self::encode_retraction_payload(target_record_hash, &reason, timestamp);
+        let record_hash = self
+            .append(workload_identity, payload, timestamp)
+            .map_err(RetractionError::InvalidWorkloadIdentity)?;
+
+        let event = RetractionEvent {
+            record_hash,
+            target_record_hash,
+            target_leaf_index,
+            retraction_leaf_index,
+            parent_hash,
+            reason,
+            timestamp,
+        };
+        self.retractions.push(event.clone());
+        Ok(event)
+    }
+
+    /// Retorna os eventos de retratação registrados em ordem de anexação (somente leitura).
+    pub fn retractions(&self) -> &[RetractionEvent] {
+        &self.retractions
+    }
+
+    /// Indica se `record_hash` possui ao menos um [`RetractionEvent`] encadeado no grafo.
+    pub fn is_retracted(&self, record_hash: &[u8; 32]) -> bool {
+        self.retractions
+            .iter()
+            .any(|event| &event.target_record_hash == record_hash)
     }
 
     /// Retorna a raiz `AKG-MMR-v2` atual (bagging de picos).
@@ -154,6 +311,54 @@ impl MmrWormGraph {
                 return Err(format!("MMR inclusion proof failed at node {idx}"));
             }
             expected_parent = Some(node.record_hash);
+        }
+        for (idx, retraction) in self.retractions.iter().enumerate() {
+            if retraction.target_leaf_index >= retraction.retraction_leaf_index {
+                return Err(format!(
+                    "retraction {idx} possui índice alvo ({}) >= índice da retratação ({})",
+                    retraction.target_leaf_index, retraction.retraction_leaf_index
+                ));
+            }
+            let target_node = self
+                .nodes
+                .get(retraction.target_leaf_index)
+                .ok_or_else(|| format!("retraction {idx} referencia folha alvo inexistente"))?;
+            if target_node.record_hash != retraction.target_record_hash {
+                return Err(format!(
+                    "retraction {idx} divergente do record_hash da folha alvo"
+                ));
+            }
+            let retraction_node = self
+                .nodes
+                .get(retraction.retraction_leaf_index)
+                .ok_or_else(|| {
+                    format!("retraction {idx} referencia nó de retratação inexistente")
+                })?;
+            if retraction_node.record_hash != retraction.record_hash {
+                return Err(format!(
+                    "retraction {idx} divergente do record_hash do nó de retratação"
+                ));
+            }
+            if retraction_node.parent_hash != Some(retraction.parent_hash) {
+                return Err(format!(
+                    "retraction {idx} divergente do parent_hash encadeado"
+                ));
+            }
+            if retraction_node.timestamp != retraction.timestamp {
+                return Err(format!(
+                    "retraction {idx} divergente do timestamp registrado"
+                ));
+            }
+            let expected_payload = Self::encode_retraction_payload(
+                retraction.target_record_hash,
+                &retraction.reason,
+                retraction.timestamp,
+            );
+            if retraction_node.payload != expected_payload {
+                return Err(format!(
+                    "retraction {idx} divergente do payload canônico comprometido"
+                ));
+            }
         }
         Ok(())
     }

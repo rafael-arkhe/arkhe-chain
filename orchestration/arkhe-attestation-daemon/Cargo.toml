@@ -13,12 +13,13 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-mmr.workspace = true
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-supervisor = { workspace = true, features = ["unix-ipc"] }
 arkhe-telemetry = { workspace = true }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 clap.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign"] }
 hex.workspace = true
 rand.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -27,9 +28,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }
 async-trait.workspace = true
 tempfile.workspace = true

@@ -18,6 +18,12 @@ const {
   rotateApiKey,
   revokeApiKey,
 } = await import('../lib/api-keys.mjs');
+const {
+  DEFAULT_API_KEY_FILTERS,
+  inferApiKeyEnvironment,
+  hasActiveApiKeyFilters,
+  filterApiKeys,
+} = await import('../lib/api-keys-client.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003';
@@ -280,4 +286,132 @@ test('api_keys_routes_reject_non_owner_roles_with_403', async () => {
   assert.equal(targetRow.revoked_at, null);
   assert.equal(targetRow.rotated_to_key_id, null);
   assert.equal(auditIntegrity(), true);
+});
+
+test('inferApiKeyEnvironment classifies ark_live_ and ark_test_ prefixes', () => {
+  assert.equal(inferApiKeyEnvironment('ark_live_1234'), 'live');
+  assert.equal(inferApiKeyEnvironment('ark_test_abcd'), 'test');
+  assert.equal(inferApiKeyEnvironment('ark_stage_99'), 'unknown');
+  assert.equal(inferApiKeyEnvironment(''), 'unknown');
+  assert.equal(inferApiKeyEnvironment(null), 'unknown');
+  assert.equal(inferApiKeyEnvironment(undefined), 'unknown');
+});
+
+test('filterApiKeys filters by text query, environment, status, and hideRevoked', () => {
+  const sampleKeys = [
+    {
+      id: 'k-1',
+      name: 'Verifiable API Produção',
+      seat: 'prod-core-01',
+      keyPrefix: 'ark_live_a1b2',
+      scopes: ['verify:read', 'billing:read'],
+      status: 'active',
+    },
+    {
+      id: 'k-2',
+      name: 'Pipeline Homologação CI',
+      seat: 'ci-runner-02',
+      keyPrefix: 'ark_test_c3d4',
+      scopes: ['verify:read'],
+      status: 'rotating',
+    },
+    {
+      id: 'k-3',
+      name: 'Faturamento Legado',
+      seat: 'prod-billing-09',
+      keyPrefix: 'ark_live_e5f6',
+      scopes: ['billing:manage', 'keys:manage'],
+      status: 'revoked',
+    },
+    {
+      id: 'k-4',
+      name: 'Sandbox Auditoria',
+      seat: 'qa-sandbox-01',
+      keyPrefix: 'ark_test_g7h8',
+      scopes: ['billing:read'],
+      status: 'revoked',
+    },
+  ];
+
+  // Default filters return all keys without mutating the source array
+  assert.equal(hasActiveApiKeyFilters(DEFAULT_API_KEY_FILTERS), false);
+  const all = filterApiKeys(sampleKeys, DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(
+    all.map(item => item.id),
+    ['k-1', 'k-2', 'k-3', 'k-4'],
+  );
+  assert.notEqual(all, sampleKeys);
+
+  // Case-insensitive search by name, seat, keyPrefix, and scope
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, query: '  produção ' }).map(i => i.id),
+    ['k-1'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, query: 'PROD-CORE-01' }).map(i => i.id),
+    ['k-1'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, query: 'ARK_TEST_C3D4' }).map(i => i.id),
+    ['k-2'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, query: 'KEYS:MANAGE' }).map(i => i.id),
+    ['k-3'],
+  );
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, query: 'prod' }), true);
+
+  // Environment filter
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, environment: 'live' }).map(i => i.id),
+    ['k-1', 'k-3'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, environment: 'test' }).map(i => i.id),
+    ['k-2', 'k-4'],
+  );
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, environment: 'live' }), true);
+
+  // Status filter
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, status: 'active' }).map(i => i.id),
+    ['k-1'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, status: 'rotating' }).map(i => i.id),
+    ['k-2'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, status: 'revoked' }).map(i => i.id),
+    ['k-3', 'k-4'],
+  );
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, status: 'rotating' }), true);
+
+  // hideRevoked toggle
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, { ...DEFAULT_API_KEY_FILTERS, hideRevoked: true }).map(i => i.id),
+    ['k-1', 'k-2'],
+  );
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, hideRevoked: true }), true);
+
+  // Combined filters and empty match
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, {
+      query: 'verify:read',
+      environment: 'test',
+      status: 'rotating',
+      hideRevoked: true,
+    }).map(i => i.id),
+    ['k-2'],
+  );
+  assert.deepEqual(
+    filterApiKeys(sampleKeys, {
+      query: 'inexistente',
+      environment: 'live',
+      status: 'all',
+      hideRevoked: false,
+    }),
+    [],
+  );
+  assert.deepEqual(filterApiKeys(null, DEFAULT_API_KEY_FILTERS), []);
 });

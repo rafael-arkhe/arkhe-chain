@@ -37,6 +37,7 @@
     "./dtcg/primitives.tokens.json": "./src/dtcg/primitives.tokens.json",
     "./dtcg/semantic.tokens.json": "./src/dtcg/semantic.tokens.json",
     "./dtcg/surfaces.tokens.json": "./src/dtcg/surfaces.tokens.json",
+    "./dtcg/dashboard-craft.tokens.json": "./src/dtcg/dashboard-craft.tokens.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -52,6 +53,9 @@
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && node --test tests/*.test.mjs",
     "check": "pnpm run build && pnpm run test",
-    "pack:vendor": "node scripts/pack-vendor.mjs"
+    "pack:vendor": "node scripts/pack-vendor.mjs",
+    "slop:gate": "node scripts/slop-gate.mjs",
+    "slop:gate:build": "node scripts/build.mjs --gate",
+    "slop:audit": "node scripts/slop-gate.mjs --skip-build --report-only"
   }
 }

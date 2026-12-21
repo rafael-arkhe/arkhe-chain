@@ -35,6 +35,9 @@ pub struct OfflineTrustRoot {
     pub verification_time_unix_secs: Option<u64>,
 }
 
+/// Alias canônico para a raiz de confiança externa fornecida pelo host ao verificador offline.
+pub type TrustedVerifyKeys = OfflineTrustRoot;
+
 impl OfflineTrustRoot {
     /// Strict policy: requires pinned checkpoint keys AND a valid AFiR receipt from a pinned key.
     pub fn strict(

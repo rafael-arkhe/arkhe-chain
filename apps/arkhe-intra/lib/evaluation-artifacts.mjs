@@ -3,7 +3,7 @@ import { join, dirname } from 'node:path';
 import { local } from './paths.mjs';
 import { db } from './store.mjs';
 import { demand } from './documents.mjs';
-import { hash, canonical, preregisteredManifestVersion, validatePreregisteredManifest } from './evaluation-core.mjs';
+import { hash, canonical, preregisteredManifestVersion, validatePreregisteredManifest, ComputeCostSummary, COMPUTE_COST_NOT_INFORMED, f3CycleBudgetPolicy } from './evaluation-core.mjs';
 const directory=join(local,'evaluation-artifacts');
 export function evaluationTables() {
   db().exec(`CREATE TABLE IF NOT EXISTS evaluation_artifacts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -101,4 +101,47 @@ export function checkoutArtifact(id,destination) {
     mkdirSync(dirname(join(destination,path)),{recursive:true});writeFileSync(join(destination,path),bytes,{flag:'wx'});
   }
   return manifest;
+}
+export function buildEvaluationArtifactSummary({
+  artifactId,
+  verdict,
+  computeTelemetry = null,
+  budget = f3CycleBudgetPolicy,
+} = {}) {
+  demand(typeof artifactId === 'string' && artifactId.trim().length > 0, 422, 'Identificador de artefato obrigatório.');
+  demand(verdict && typeof verdict === 'object', 422, 'Veredito de replicação obrigatório.');
+  const computeCost = ComputeCostSummary(computeTelemetry, budget);
+  const failClosed = computeCost.budgetCompliance.failClosed;
+  const missingTelemetry = computeCost.budgetCompliance.status === COMPUTE_COST_NOT_INFORMED;
+  const baseStatus = typeof verdict.status === 'string' && verdict.status.trim()
+    ? verdict.status.trim()
+    : (verdict.eligible === true ? 'PASSED' : 'FAILED');
+  const effectiveStatus = failClosed
+    ? (missingTelemetry ? 'BLOCKED_COMPUTE_TELEMETRY' : 'BLOCKED_BUDGET_EXCEEDED')
+    : baseStatus;
+  const replicationVerdict = {
+    ...verdict,
+    eligible: failClosed ? false : Boolean(verdict.eligible),
+    effectiveStatus,
+  };
+  const computeCostTable = [
+    { metric: 'totalTokens', label: 'Tokens totais', value: computeCost.totalTokens, unit: 'tokens' },
+    { metric: 'gpuSeconds', label: 'Tempo de GPU', value: computeCost.gpuSeconds, unit: 's' },
+    { metric: 'seedCount', label: 'Sementes de replicação', value: computeCost.seedCount, unit: 'seeds' },
+    { metric: 'normalizedCostUsd', label: 'Custo normalizado', value: computeCost.normalizedCostUsd, unit: 'USD' },
+    { metric: 'budgetCompliance', label: 'Conformidade de orçamento', value: computeCost.budgetCompliance.status, unit: 'status' },
+  ];
+  const payload = {
+    artifactId: artifactId.trim(),
+    replicationVerdict,
+    computeCost,
+    computeCostTable,
+    failClosed,
+  };
+  const canonicalJson = canonical(payload);
+  return {
+    ...payload,
+    canonicalJson,
+    summaryDigest: hash(canonicalJson),
+  };
 }

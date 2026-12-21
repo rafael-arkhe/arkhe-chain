@@ -31,6 +31,9 @@ pub use crate::mcu_unix_transport::{
     UnixSocketMcuTransport, MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV,
     MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV, MCU_VERIFYING_KEY_FILE_ENV, MCU_VERIFYING_KEY_HEX_ENV,
 };
+use crate::rt_frame_shm::{
+    rt_frame_shm_path_for_journal, RtFrameKind, RtFrameRecord, RtFrameShm, RT_FRAME_PAYLOAD_BYTES,
+};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_types::{
@@ -46,13 +49,15 @@ pub use arkhe_metacognition::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_safety_mcu::SafetyMcuController;
+use arkhe_safety_mcu::REJECTED_INVALID_JOINT_INDEX;
 use arkhe_safety_mcu::{
     compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
     compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
-    x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
-    ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt, JointActuationCommand,
-    McuCommandError, McuEstablishedSession, McuSessionKeys, ProceedToken,
-    DOF_COUNT as MCU_DOF_COUNT,
+    x25519_public_key_from_secret, x25519_shared_secret, ActuatorTopology, BrakeState,
+    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, DualChannelAdmitReceipt,
+    DualChannelTorqueSample, EtherCatMailboxReceipt, JointActuationCommand, McuCommandError,
+    McuEstablishedSession, McuSessionKeys, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+    UPPER_DOF_COUNT as MCU_UPPER_DOF_COUNT,
 };
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -67,7 +72,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -87,10 +92,20 @@ const KS_DISENGAGED: u8 = 0;
 const KS_ENGAGED: u8 = 1;
 const KS_UNAVAILABLE: u8 = 2;
 
+/// Limite superior padrão do período/jitter do loop de controle a 1 kHz (`1_000_000` ns = 1 ms).
+pub const DEFAULT_MAX_CONTROL_LOOP_NS: u64 = 1_000_000;
+
+/// Borda inferior padrão da janela assíncrona de percepção (`14_000_000` ns = 14 ms).
+pub const DEFAULT_MIN_PERCEPTION_WINDOW_NS: u64 = 14_000_000;
+
+/// Limite superior padrão de frescor/idade da percepção assíncrona (`25_000_000` ns = 25 ms).
+pub const DEFAULT_MAX_PERCEPTION_AGE_NS: u64 = 25_000_000;
+
 /// Códigos normativos de bloqueio retornados pelo `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockedCode {
     BlockedSafetyViolation,
+    BlockedEnvelopeBreach,
     BlockedInvalidToken,
     BlockedStateMutated,
     BlockedReplayNonce,
@@ -103,6 +118,7 @@ impl BlockedCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BlockedSafetyViolation => "BLOCKED_SAFETY_VIOLATION",
+            Self::BlockedEnvelopeBreach => "BLOCKED_ENVELOPE_BREACH",
             Self::BlockedInvalidToken => "BLOCKED_INVALID_TOKEN",
             Self::BlockedStateMutated => "BLOCKED_STATE_MUTATED",
             Self::BlockedReplayNonce => "BLOCKED_REPLAY_NONCE",
@@ -113,10 +129,230 @@ impl BlockedCode {
     }
 }
 
+/// Classificação canônica de violação do envelope operacional dual-latency (zero alocação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EnvelopeBreachKind {
+    /// Parâmetros do envelope inválidos ou inconsistentes (rejeição fail-closed).
+    InvalidEnvelopeConfig,
+    /// Regressão detectada no relógio monotônico de telemetria.
+    MonotonicClockRegression,
+    /// Período/jitter do loop de controle excedeu o teto de 1 kHz (`<= 1_000_000` ns).
+    ControlLoopJitterExceeded,
+    /// Idade do quadro de percepção assíncrona excedeu o teto de frescor (`<= 25_000_000` ns).
+    StalePerception,
+}
+
+impl EnvelopeBreachKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidEnvelopeConfig => "INVALID_ENVELOPE_CONFIG",
+            Self::MonotonicClockRegression => "MONOTONIC_CLOCK_REGRESSION",
+            Self::ControlLoopJitterExceeded => "CONTROL_LOOP_JITTER_EXCEEDED",
+            Self::StalePerception => "STALE_PERCEPTION",
+        }
+    }
+}
+
+/// Amostra de telemetria de latência estritamente derivada de relógio monotônico (em nanossegundos).
+///
+/// Rejeita uso de relógio de parede sujeito a NTP e não realiza alocações de heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyTelemetrySample {
+    /// Instante monotônico atual da avaliação na fronteira do executor (ns).
+    pub monotonic_now_ns: u64,
+    /// Instante monotônico do último ciclo válido do loop de controle de 1 kHz (ns).
+    pub last_control_tick_ns: u64,
+    /// Instante monotônico de captura do quadro mais recente de percepção assíncrona (ns).
+    pub last_perception_ns: u64,
+}
+
+impl LatencyTelemetrySample {
+    /// Constrói uma amostra a partir de carimbos diretos de relógio monotônico em nanossegundos.
+    #[inline]
+    pub const fn from_monotonic_timestamps(
+        monotonic_now_ns: u64,
+        last_control_tick_ns: u64,
+        last_perception_ns: u64,
+    ) -> Self {
+        Self {
+            monotonic_now_ns,
+            last_control_tick_ns,
+            last_perception_ns,
+        }
+    }
+
+    /// Constrói uma amostra monotônica sintética a partir dos intervalos decorridos em nanossegundos.
+    #[inline]
+    pub const fn from_elapsed_ns(control_loop_elapsed_ns: u64, perception_age_ns: u64) -> Self {
+        let monotonic_now_ns = if control_loop_elapsed_ns >= perception_age_ns {
+            control_loop_elapsed_ns
+        } else {
+            perception_age_ns
+        };
+        Self {
+            monotonic_now_ns,
+            last_control_tick_ns: monotonic_now_ns - control_loop_elapsed_ns,
+            last_perception_ns: monotonic_now_ns - perception_age_ns,
+        }
+    }
+}
+
+/// Envelope operacional dual-latency da arquitetura humanoide em tempo real.
+///
+/// Garante que a atuação só ocorra dentro do envelope qualificado:
+/// - loop de controle de 1 kHz com período/jitter `<= max_control_loop_ns` (`1_000_000` ns);
+/// - janela assíncrona de percepção `min_perception_window_ns..=max_perception_age_ns`
+///   (`14_000_000..=25_000_000` ns), bloqueando qualquer percepção com idade `> max_perception_age_ns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualLatencyEnvelope {
+    pub max_control_loop_ns: u64,
+    pub min_perception_window_ns: u64,
+    pub max_perception_age_ns: u64,
+}
+
+impl Default for DualLatencyEnvelope {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_control_loop_ns: DEFAULT_MAX_CONTROL_LOOP_NS,
+            min_perception_window_ns: DEFAULT_MIN_PERCEPTION_WINDOW_NS,
+            max_perception_age_ns: DEFAULT_MAX_PERCEPTION_AGE_NS,
+        }
+    }
+}
+
+impl DualLatencyEnvelope {
+    /// Cria um envelope dual-latency explícito em nanossegundos.
+    #[inline]
+    pub const fn new(
+        max_control_loop_ns: u64,
+        min_perception_window_ns: u64,
+        max_perception_age_ns: u64,
+    ) -> Self {
+        Self {
+            max_control_loop_ns,
+            min_perception_window_ns,
+            max_perception_age_ns,
+        }
+    }
+
+    /// Valida de forma canônica, O(1) e sem alocações se `sample` está contida no envelope.
+    #[inline]
+    pub const fn validate_sample(
+        &self,
+        sample: LatencyTelemetrySample,
+    ) -> Result<(), EnvelopeBreachKind> {
+        if self.max_control_loop_ns == 0
+            || self.max_perception_age_ns == 0
+            || self.min_perception_window_ns > self.max_perception_age_ns
+        {
+            return Err(EnvelopeBreachKind::InvalidEnvelopeConfig);
+        }
+        if sample.monotonic_now_ns < sample.last_control_tick_ns
+            || sample.monotonic_now_ns < sample.last_perception_ns
+        {
+            return Err(EnvelopeBreachKind::MonotonicClockRegression);
+        }
+        let control_elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+        if control_elapsed_ns > self.max_control_loop_ns {
+            return Err(EnvelopeBreachKind::ControlLoopJitterExceeded);
+        }
+        let perception_age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+        if perception_age_ns > self.max_perception_age_ns {
+            return Err(EnvelopeBreachKind::StalePerception);
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for BlockedCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Classificação explícita de reversibilidade de efeitos colaterais de uma ação (`AAE-3`).
+///
+/// Alinhada ao contrato consolidado de reversibilidade: todo comando físico de atuador
+/// é classificado de forma fail-closed como [`Self::Irreversible`], exigindo registro
+/// pré-execução (`Prepare`/`Uncertain`) e bloqueio de rollback em memória.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum EffectReversibility {
+    /// Efeito estritamente local e reversível em memória antes de qualquer despacho físico.
+    ReversibleInMemory = 1,
+    /// Efeito compensável por ação explícita de compensação (bloqueia rollback silencioso em memória).
+    Compensatable = 2,
+    /// Efeito físico irreversível (padrão conservador fail-closed para todo comando de atuador).
+    #[default]
+    Irreversible = 3,
+}
+
+impl EffectReversibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReversibleInMemory => "ReversibleInMemory",
+            Self::Compensatable => "Compensatable",
+            Self::Irreversible => "Irreversible",
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ReversibleInMemory),
+            2 => Some(Self::Compensatable),
+            3 => Some(Self::Irreversible),
+            _ => None,
+        }
+    }
+
+    pub fn from_persisted(raw: &str) -> Result<Self, String> {
+        match raw {
+            "ReversibleInMemory" => Ok(Self::ReversibleInMemory),
+            "Compensatable" => Ok(Self::Compensatable),
+            "Irreversible" => Ok(Self::Irreversible),
+            other => Err(format!(
+                "classificação EffectReversibility inválida no armazenamento: '{other}'"
+            )),
+        }
+    }
+
+    /// Indica se o efeito admite rollback em memória após reserva pré-execução.
+    pub const fn allows_in_memory_rollback(self) -> bool {
+        matches!(self, Self::ReversibleInMemory)
+    }
+
+    /// Indica se tentativas de rollback exigem rota explícita de parada segura física.
+    pub const fn requires_safe_stop_on_rollback(self) -> bool {
+        !self.allows_in_memory_rollback()
+    }
+}
+
+impl fmt::Display for EffectReversibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resultado normativo de recuperação/reconciliação de efeitos irreversíveis após `Prepare`/`Uncertain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrreversibleRecoveryOutcome {
+    /// Rollback em memória bloqueado fail-closed; exige parada segura física e reconciliação explícita.
+    SafeStopRequired {
+        nonce: Digest32,
+        proposal_hash: Digest32,
+        reversibility: EffectReversibility,
+        reason: String,
+    },
+    /// Parada segura física confirmada e reconciliada de forma durável, preservando o bloqueio de replay.
+    ReconciledPhysicalStop {
+        nonce: Digest32,
+        proposal_hash: Digest32,
+        reversibility: EffectReversibility,
+        reconciled_by: String,
+        reconciled_at_ns: i64,
+        reason: String,
+    },
 }
 
 /// Proposta de comando de atuador enviada pelo controlador.
@@ -137,6 +373,16 @@ pub struct ActionProposal {
     pub payload: Vec<u8>,
 }
 
+impl ActionProposal {
+    /// Classificação normativa de reversibilidade de todo comando físico de atuador.
+    ///
+    /// Comandos físicos de atuadores são invariavelmente [`EffectReversibility::Irreversible`]
+    /// e nunca podem ser rebaixados para rollback em memória após a fase `Prepare`/`Uncertain`.
+    pub const fn effect_reversibility(&self) -> EffectReversibility {
+        EffectReversibility::Irreversible
+    }
+}
+
 /// Comando validado e limitado pela `SafetyPlane` pré-token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafeActuatorCommand {
@@ -153,7 +399,16 @@ pub struct SafeActuatorCommand {
     pub applied_position_rad: f64,
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
+    /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
+    pub dual_channel_receipt_hash: Option<[u8; 32]>,
     pub payload: Vec<u8>,
+}
+
+impl SafeActuatorCommand {
+    /// Classificação normativa de reversibilidade do comando físico já validado pela `SafetyPlane`.
+    pub const fn effect_reversibility(&self) -> EffectReversibility {
+        EffectReversibility::Irreversible
+    }
 }
 
 /// Contrato síncrono da `SafetyPlane` consultada pelo `AuthorizedActionExecutor`
@@ -207,10 +462,13 @@ pub trait SafetyPlaneClient: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum NonceRecordState {
-    /// Nonce reservado e sincronizado antes do despacho físico; resultado externo ainda incerto.
+    /// Nonce reservado e sincronizado na barreira pré-execução (`Prepare`) antes do despacho físico;
+    /// resultado externo ainda incerto.
     Uncertain = 1,
     /// Despacho confirmado com sucesso pelo atuador/barramento.
     Completed = 2,
+    /// Parada segura física reconciliada explicitamente após estado `Uncertain`, mantendo bloqueio de replay.
+    ReconciledSafeStop = 3,
 }
 
 impl NonceRecordState {
@@ -218,6 +476,7 @@ impl NonceRecordState {
         match self {
             Self::Uncertain => "UNCERTAIN",
             Self::Completed => "COMPLETED",
+            Self::ReconciledSafeStop => "RECONCILED_SAFE_STOP",
         }
     }
 
@@ -225,6 +484,7 @@ impl NonceRecordState {
         match raw {
             1 => Some(Self::Uncertain),
             2 => Some(Self::Completed),
+            3 => Some(Self::ReconciledSafeStop),
             _ => None,
         }
     }
@@ -239,6 +499,7 @@ pub struct DurableNonceEntry {
     pub context_id: Digest32,
     pub consumed_at_ns: i64,
     pub state: NonceRecordState,
+    pub reversibility: EffectReversibility,
 }
 
 /// Registro de ação em estado `UNCERTAIN` exposto para reconciliação segura (`AAE-3`).
@@ -249,19 +510,25 @@ pub struct UncertainActionRecord {
     pub state_hash: Digest32,
     pub context_id: Digest32,
     pub consumed_at_ns: i64,
+    pub reversibility: EffectReversibility,
 }
 
-/// Contrato síncrono de persistência durável de nonces com semântica `UNCERTAIN -> COMPLETED` (`AAE-2`, `AAE-3`).
+/// Contrato síncrono de persistência durável de nonces com semântica
+/// `Prepare/UNCERTAIN -> COMPLETED | RECONCILED_SAFE_STOP` (`AAE-2`, `AAE-3`).
 pub trait DurableNonceJournal: Send + Sync {
     /// Verifica saúde do journal (fail-closed em caso de corrupção ou handle encerrado).
     fn health_check(&self) -> Result<(), (BlockedCode, String)>;
 
     /// Reserva e sincroniza de forma durável (`fdatasync`) o nonce em estado `UNCERTAIN`
-    /// obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
+    /// (`Prepare`) obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String>;
 
     /// Registra de forma durável a transição `UNCERTAIN -> COMPLETED` após sucesso no despacho.
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String>;
+
+    /// Registra de forma durável e sincronizada (`fdatasync`) a transição
+    /// `UNCERTAIN -> RECONCILED_SAFE_STOP` após confirmação de parada segura física.
+    fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String>;
 
     /// Reproduz todas as entradas válidas do journal (verificando integridade fail-closed).
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String>;
@@ -283,6 +550,42 @@ pub enum McuTransportError {
     Timeout(String),
     BusError(String),
     McuRejected(McuCommandError),
+}
+
+/// Entrada física dual-channel (`ADR-001`) exigida pela MCU antes de emitir `ADMIT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualChannelCycleInput {
+    pub brake_state: BrakeState,
+    pub torque_samples: [DualChannelTorqueSample; MCU_DOF_COUNT],
+    pub sample_now_us: u64,
+}
+
+impl DualChannelCycleInput {
+    /// Constrói telemetria nominal de 33 DOF (`0..18` QDD, `18..33` SEA) com freio liberado no instante `sample_now_us`.
+    pub fn nominal_at(sample_now_us: u64) -> Self {
+        let torque_samples = std::array::from_fn(|idx| {
+            let joint_index = idx as u8;
+            if idx < MCU_UPPER_DOF_COUNT {
+                DualChannelTorqueSample::new_qdd(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
+            } else {
+                DualChannelTorqueSample::new_sea(joint_index, 0.0, 0, 0.0, 0, sample_now_us)
+            }
+        });
+        Self {
+            brake_state: BrakeState::Released,
+            torque_samples,
+            sample_now_us,
+        }
+    }
+
+    /// Retorna a topologia esperada ADR-001 para o índice de junta informado.
+    pub const fn expected_topology_for_joint(joint_index: u8) -> ActuatorTopology {
+        if (joint_index as usize) < MCU_UPPER_DOF_COUNT {
+            ActuatorTopology::Qdd
+        } else {
+            ActuatorTopology::Sea
+        }
+    }
 }
 
 /// Abstração de transporte determinístico entre `McuSafetyPlaneClient` e `arkhe-safety-mcu`.
@@ -310,7 +613,8 @@ pub trait McuTransport: Send + Sync {
     ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         Ok(None)
     }
-    /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
+    /// Executa ciclo rápido de 33 DOF sob sessão autenticada com verificação dual-channel `ADR-001` (`Ok(None)` usa fallback completo).
+    #[allow(clippy::too_many_arguments)]
     fn execute_fast_actuation_cycle(
         &self,
         _session_id: u64,
@@ -318,17 +622,33 @@ pub trait McuTransport: Send + Sync {
         _intent_digest: [u8; 32],
         _request_mac: &[u8; 32],
         _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        _dual_channel: &DualChannelCycleInput,
         _now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         Ok(None)
     }
+    /// Executa ciclo completo de 33 DOF exigindo verificação dual-channel `ADR-001` e retornando `DualChannelAdmitReceipt`.
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        dual_channel: &DualChannelCycleInput,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    >;
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -343,7 +663,7 @@ struct LoopbackMcuState {
 /// execução in-process da MCU e chaves fixas em builds de produção (`CG-7`).
 #[cfg(any(test, feature = "test-utils"))]
 pub struct LoopbackMcuTransport {
-    state: Mutex<LoopbackMcuState>,
+    state: RwLock<LoopbackMcuState>,
     connected: AtomicBool,
     force_timeout: AtomicBool,
     corrupt_receipt_signature: AtomicBool,
@@ -403,7 +723,7 @@ impl LoopbackMcuTransport {
             governance_verifying_key,
         );
         Self {
-            state: Mutex::new(LoopbackMcuState {
+            state: RwLock::new(LoopbackMcuState {
                 mcu,
                 last_now_ns: initial_now_ns,
             }),
@@ -432,7 +752,7 @@ impl LoopbackMcuTransport {
 
     /// Dispara o E-stop físico no MCU (abre o contator e força `DeEnergized`).
     pub fn trip_hardware_estop(&self) {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.state.write() {
             guard.mcu.on_hardware_estop_trip();
             drain_mcu_audit_ring(&mut guard.mcu);
         }
@@ -440,7 +760,7 @@ impl LoopbackMcuTransport {
 
     /// Rearma o E-stop físico via chave física externa de operador.
     pub fn physical_key_reset_estop(&self) {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.state.write() {
             guard.mcu.physical_key_reset_estop();
             drain_mcu_audit_ring(&mut guard.mcu);
         }
@@ -448,7 +768,7 @@ impl LoopbackMcuTransport {
 
     /// Avança manualmente o temporizador de hardware `TIM2` do MCU em `ticks_ms` ms.
     pub fn advance_hardware_timer_ms(&self, ticks_ms: u64) -> WatchdogStage {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.state.write() {
             let stage = guard.mcu.advance_hardware_timer_ms(ticks_ms);
             self.uptime_ms_cached
                 .store(guard.mcu.uptime_ms(), Ordering::Release);
@@ -462,7 +782,7 @@ impl LoopbackMcuTransport {
     /// Observa o estado físico do contator de potência do MCU.
     pub fn is_contactor_energized(&self) -> bool {
         self.state
-            .lock()
+            .read()
             .map(|guard| guard.mcu.is_contactor_energized())
             .unwrap_or(false)
     }
@@ -479,6 +799,22 @@ impl LoopbackMcuTransport {
             ));
         }
         Ok(())
+    }
+
+    fn lock_state_write(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, LoopbackMcuState>, McuTransportError> {
+        self.state
+            .write()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn lock_state_read(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, LoopbackMcuState>, McuTransportError> {
+        self.state
+            .read()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn sync_clock_locked(&self, guard: &mut LoopbackMcuState, now_ns: i64) {
@@ -512,42 +848,31 @@ impl McuTransport for LoopbackMcuTransport {
 
     fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
+        self.lock_state_read()
             .map(|guard| *guard.mcu.joint_limits())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
-            .map(|guard| guard.mcu.stage())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+        self.lock_state_read().map(|guard| guard.mcu.stage())
     }
 
     fn authority_violations(&self) -> Result<u64, McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
+        self.lock_state_read()
             .map(|guard| guard.mcu.authority_violations())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn clamp_activations(&self) -> Result<u64, McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
+        self.lock_state_read()
             .map(|guard| guard.mcu.clamp_activations())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
         self.check_link()?;
-        self.state
-            .lock()
+        self.lock_state_read()
             .map(|guard| guard.mcu.mcu_verifying_key())
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn uptime_ms(&self) -> Result<u64, McuTransportError> {
@@ -561,10 +886,7 @@ impl McuTransport for LoopbackMcuTransport {
         now_ns: i64,
     ) -> Result<WatchdogStage, McuTransportError> {
         self.check_link()?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        let mut guard = self.lock_state_write()?;
         self.sync_clock_locked(&mut guard, now_ns);
         let res = guard
             .mcu
@@ -576,10 +898,7 @@ impl McuTransport for LoopbackMcuTransport {
 
     fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError> {
         self.check_link()?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        let mut guard = self.lock_state_write()?;
         self.sync_clock_locked(&mut guard, now_ns);
         Ok(guard.mcu.stage())
     }
@@ -591,10 +910,7 @@ impl McuTransport for LoopbackMcuTransport {
         now_ns: i64,
     ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         self.check_link()?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        let mut guard = self.lock_state_write()?;
         self.sync_clock_locked(&mut guard, now_ns);
         let mut established = guard
             .mcu
@@ -614,19 +930,68 @@ impl McuTransport for LoopbackMcuTransport {
         intent_digest: [u8; 32],
         request_mac: &[u8; 32],
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        dual_channel: &DualChannelCycleInput,
         now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         self.check_link()?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
-        self.sync_clock_locked(&mut guard, now_ns);
+        // Fase 1 (somente-leitura paralela sob RwLock::read()): executa verificação
+        // ADR-001 (33 juntas + SHA-256) e HMAC-SHA256 de requisição sem serializar threads.
+        let precomputed = {
+            let read_guard = self.lock_state_read()?;
+            if elapsed_since_heartbeat_ms(now_ns, read_guard.last_now_ns) == 0 {
+                read_guard.mcu.precompute_fast_cycle_crypto(
+                    dual_channel.brake_state,
+                    &dual_channel.torque_samples,
+                    dual_channel.sample_now_us,
+                    session_id,
+                    sequence,
+                    intent_digest,
+                    request_mac,
+                    requested,
+                )
+            } else {
+                None
+            }
+        };
+
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-        let mut outcome = guard
+        if let Some(token) = precomputed {
+            // Fase 2 (seção crítica exclusiva < 0.5 us): revalida E-stop, watchdog,
+            // sessão, SlidingNonceWindow e aplica clamps 33 DOF.
+            let (mut outcome, admit_receipt, signer) = {
+                let mut guard = self.lock_state_write()?;
+                self.sync_clock_locked(&mut guard, now_ns);
+                let committed = guard
+                    .mcu
+                    .commit_precomputed_fast_cycle(token, requested, &mut clamped_out)
+                    .map_err(McuTransportError::McuRejected)?;
+                drain_mcu_audit_ring(&mut guard.mcu);
+                committed
+            };
+            // Fase 3 (fora do lock exclusivo): assina recibo HMAC-SHA256.
+            signer.sign_in_place(&mut outcome.receipt);
+            if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+                outcome.receipt.mcu_signature[0] ^= 0xFF;
+            }
+            return Ok(Some((outcome, clamped_out, admit_receipt)));
+        }
+
+        // Caminho completo fail-closed (qualquer avanço de relógio ou anomalia ADR-001/sessão).
+        let mut guard = self.lock_state_write()?;
+        self.sync_clock_locked(&mut guard, now_ns);
+        let (mut outcome, admit_receipt) = guard
             .mcu
-            .execute_33dof_fast_cycle(
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                dual_channel.brake_state,
+                &dual_channel.torque_samples,
+                dual_channel.sample_now_us,
                 session_id,
                 sequence,
                 intent_digest,
@@ -639,31 +1004,43 @@ impl McuTransport for LoopbackMcuTransport {
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
             outcome.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok(Some((outcome, clamped_out)))
+        Ok(Some((outcome, clamped_out, admit_receipt)))
     }
 
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        dual_channel: &DualChannelCycleInput,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    > {
         self.check_link()?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        let mut guard = self.lock_state_write()?;
         self.sync_clock_locked(&mut guard, now_ns);
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-        let mut outcome = guard
+        let (mut outcome, admit_receipt) = guard
             .mcu
-            .execute_33dof_cycle(Some(frame), requested, &mut clamped_out)
+            .verify_dual_channel_and_execute_33dof_cycle(
+                dual_channel.brake_state,
+                &dual_channel.torque_samples,
+                dual_channel.sample_now_us,
+                Some(frame),
+                requested,
+                &mut clamped_out,
+            )
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
             outcome.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok((outcome, clamped_out))
+        Ok((outcome, clamped_out, admit_receipt))
     }
 }
 
@@ -695,8 +1072,9 @@ pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
     sequence: AtomicU64,
-    dispatch_lock: Mutex<()>,
     session: RwLock<Option<ClientAuthSession>>,
+    has_dual_channel_override: AtomicBool,
+    dual_channel_override: RwLock<Option<DualChannelCycleInput>>,
     token_ttl_ms: u64,
 }
 
@@ -752,10 +1130,33 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             mcu_verifying_key,
             policy_digest,
             sequence: AtomicU64::new(0),
-            dispatch_lock: Mutex::new(()),
             session: RwLock::new(None),
+            has_dual_channel_override: AtomicBool::new(false),
+            dual_channel_override: RwLock::new(None),
             token_ttl_ms: token_ttl_ms.max(100),
         }
+    }
+
+    /// Configura telemetria dual-channel `ADR-001` explícita para o próximo ciclo de atuação
+    /// (`None` usa amostra nominal sincronizada com `now_ns`).
+    pub fn set_dual_channel_override(&self, input: Option<DualChannelCycleInput>) {
+        if let Ok(mut guard) = self.dual_channel_override.write() {
+            self.has_dual_channel_override
+                .store(input.is_some(), Ordering::Release);
+            *guard = input;
+        }
+    }
+
+    fn resolve_dual_channel_input(&self, now_ns: i64) -> DualChannelCycleInput {
+        if self.has_dual_channel_override.load(Ordering::Acquire) {
+            if let Ok(guard) = self.dual_channel_override.read() {
+                if let Some(custom) = *guard {
+                    return custom;
+                }
+            }
+        }
+        let sample_now_us = (now_ns.max(0) as u64) / 1_000;
+        DualChannelCycleInput::nominal_at(sample_now_us)
     }
 
     fn generate_ephemeral_secret(&self, seq: u64, uptime_ms: u64, now_ns: i64) -> [u8; 32] {
@@ -872,9 +1273,11 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         Ok(Some(active))
     }
 
-    fn invalidate_session(&self) {
+    fn invalidate_session_if_matches(&self, stale_session_id: u64) {
         if let Ok(mut guard) = self.session.write() {
-            *guard = None;
+            if guard.map(|s| s.session_id) == Some(stale_session_id) {
+                *guard = None;
+            }
         }
     }
 
@@ -1036,13 +1439,32 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
             SafetyCommand::Actuate {
+                joint_index,
                 torque_nm,
                 velocity_radps,
                 position_rad,
             } => {
+                if (joint_index as usize) >= MCU_DOF_COUNT {
+                    return Ok(SafetyDecision::Rejected {
+                        code: REJECTED_INVALID_JOINT_INDEX,
+                        reason: SafetyRejection::InvalidJointIndex,
+                    });
+                }
+                let actuator_id = {
+                    #[cfg(feature = "ethercat-dispatch")]
+                    {
+                        JointId::from_index(joint_index as usize)
+                            .map(|j| j.name().to_owned())
+                            .unwrap_or_else(|| format!("joint_{joint_index}"))
+                    }
+                    #[cfg(not(feature = "ethercat-dispatch"))]
+                    {
+                        format!("joint_{joint_index}")
+                    }
+                };
                 let proposal = ActionProposal {
-                    actuator_id: "torso_yaw".into(),
-                    joint_index: 0,
+                    actuator_id,
+                    joint_index,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
                     context_id: Digest32([0x33u8; 32]),
@@ -1109,16 +1531,18 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             position_rad: proposal.requested_position_rad,
         };
 
-        let (outcome, clamped_joints, used_session) = {
-            let _dispatch_guard = self.dispatch_lock.lock().map_err(|_| {
-                (
-                    BlockedCode::BlockedDependencyUnavailable,
-                    "lock de despacho CAN FD do cliente MCU envenenado".into(),
-                )
-            })?;
+        let dual_channel = self.resolve_dual_channel_input(now_ns);
+
+        // Sem `dispatch_lock` global: threads executam HMAC-SHA256 de requisição e
+        // verificação de recibo em paralelo; a janela deslizante de nonces na MCU
+        // garante anti-replay mesmo sob chegada fora de ordem concorrente (AAE-6).
+        let (outcome, clamped_joints, admit_receipt, used_session) = {
             let mut session_opt = self.ensure_authenticated_session(now_ns)?;
-            let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
-                None;
+            let mut fast_result: Option<(
+                CycleOutcome,
+                [ClampedJointCommand; MCU_DOF_COUNT],
+                DualChannelAdmitReceipt,
+            )> = None;
 
             if let Some(active) = session_opt {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1135,48 +1559,105 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     intent_digest,
                     &req_mac,
                     &requested,
+                    &dual_channel,
                     now_ns,
                 ) {
                     Ok(Some(res)) => fast_result = Some(res),
                     Ok(None) => {
-                        self.invalidate_session();
+                        self.invalidate_session_if_matches(active.session_id);
                         session_opt = None;
                     }
                     Err(McuTransportError::McuRejected(McuCommandError::InvalidProceedToken)) => {
-                        // A MCU pode ter invalidado ou expirado a sessão; refaz handshake X25519 + Ed25519 uma vez.
-                        self.invalidate_session();
-                        session_opt = self.ensure_authenticated_session(now_ns)?;
-                        if let Some(renewed) = session_opt {
-                            let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                            let retry_mac = compute_mcu_session_request_mac(
-                                &renewed.keys.req_key,
-                                renewed.session_id,
-                                retry_seq,
+                        // Sob alta concorrência sem `dispatch_lock`, uma thread preemptada pode
+                        // chegar à MCU com `seq` fora da janela deslizante ou com `session_id`
+                        // antigo após renovação concorrente. Primeiro tenta até 8 vezes com a
+                        // sessão atual (recarregada) e `seq` novo antes de invalidar `active.session_id`.
+                        let mut retried = false;
+                        for _attempt in 0..8 {
+                            let current_session = self
+                                .session
+                                .read()
+                                .ok()
+                                .and_then(|g| *g)
+                                .filter(|s| !s.is_expired_at(now_ns));
+                            let Some(cur) = current_session else {
+                                break;
+                            };
+                            let fresh_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                            let fresh_mac = compute_mcu_session_request_mac(
+                                &cur.keys.req_key,
+                                cur.session_id,
+                                fresh_seq,
                                 &intent_digest,
                                 &requested,
                             );
-                            fast_result = self
-                                .transport
-                                .execute_fast_actuation_cycle(
+                            match self.transport.execute_fast_actuation_cycle(
+                                cur.session_id,
+                                fresh_seq,
+                                intent_digest,
+                                &fresh_mac,
+                                &requested,
+                                &dual_channel,
+                                now_ns,
+                            ) {
+                                Ok(Some(res)) => {
+                                    fast_result = Some(res);
+                                    session_opt = Some(cur);
+                                    retried = true;
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Err(McuTransportError::McuRejected(
+                                    McuCommandError::InvalidProceedToken,
+                                )) => {
+                                    std::thread::yield_now();
+                                }
+                                Err(err) => return Err(Self::map_transport_err(err)),
+                            }
+                        }
+                        if !retried {
+                            self.invalidate_session_if_matches(active.session_id);
+                            session_opt = self.ensure_authenticated_session(now_ns)?;
+                            if let Some(renewed) = session_opt {
+                                let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                                let retry_mac = compute_mcu_session_request_mac(
+                                    &renewed.keys.req_key,
                                     renewed.session_id,
                                     retry_seq,
-                                    intent_digest,
-                                    &retry_mac,
+                                    &intent_digest,
                                     &requested,
-                                    now_ns,
-                                )
-                                .map_err(Self::map_transport_err)?;
+                                );
+                                fast_result = self
+                                    .transport
+                                    .execute_fast_actuation_cycle(
+                                        renewed.session_id,
+                                        retry_seq,
+                                        intent_digest,
+                                        &retry_mac,
+                                        &requested,
+                                        &dual_channel,
+                                        now_ns,
+                                    )
+                                    .map_err(Self::map_transport_err)?;
+                            }
                         }
                     }
                     Err(err) => {
-                        self.invalidate_session();
+                        if !matches!(
+                            err,
+                            McuTransportError::McuRejected(
+                                McuCommandError::DualChannelTorqueRejected(_)
+                            )
+                        ) {
+                            self.invalidate_session_if_matches(active.session_id);
+                        }
                         return Err(Self::map_transport_err(err));
                     }
                 }
             }
 
-            if let Some((outcome, clamped_joints)) = fast_result {
-                (outcome, clamped_joints, session_opt)
+            if let Some((outcome, clamped_joints, admit_receipt)) = fast_result {
+                (outcome, clamped_joints, admit_receipt, session_opt)
             } else {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let uptime_ms = self
@@ -1190,11 +1671,11 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     intent_digest,
                     proceed_token: Some(token),
                 };
-                let (outcome, clamped_joints) = self
+                let (outcome, clamped_joints, admit_receipt) = self
                     .transport
-                    .execute_actuation_cycle(&frame, &requested, now_ns)
+                    .execute_actuation_cycle(&frame, &requested, &dual_channel, now_ns)
                     .map_err(Self::map_transport_err)?;
-                (outcome, clamped_joints, None)
+                (outcome, clamped_joints, admit_receipt, None)
             }
         };
 
@@ -1240,6 +1721,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             applied_position_rad: clamped_joint.position_rad,
             clamped,
             watchdog_stage: outcome.stage,
+            dual_channel_receipt_hash: Some(admit_receipt.receipt_hash),
             payload: proposal.payload.clone(),
         })
     }
@@ -1378,12 +1860,51 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
     Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
 }
 
+#[inline]
+fn pack_rt_nonce_entry(entry: &DurableNonceEntry) -> [u8; RT_FRAME_PAYLOAD_BYTES] {
+    let mut buf = [0u8; RT_FRAME_PAYLOAD_BYTES];
+    buf[0] = entry.state as u8;
+    buf[1] = entry.reversibility as u8;
+    buf[8..40].copy_from_slice(&entry.nonce.0);
+    buf[40..72].copy_from_slice(&entry.proposal_hash.0);
+    buf[72..104].copy_from_slice(&entry.state_hash.0);
+    buf[104..136].copy_from_slice(&entry.context_id.0);
+    buf[136..144].copy_from_slice(&entry.consumed_at_ns.to_le_bytes());
+    buf
+}
+
+#[inline]
+fn unpack_rt_nonce_entry(buf: &[u8; RT_FRAME_PAYLOAD_BYTES]) -> Result<DurableNonceEntry, String> {
+    let state = NonceRecordState::from_u8(buf[0])
+        .ok_or_else(|| format!("estado inválido ({}) em quadro RtFrameShm", buf[0]))?;
+    let reversibility = EffectReversibility::from_u8(buf[1])
+        .ok_or_else(|| format!("reversibilidade inválida ({}) em quadro RtFrameShm", buf[1]))?;
+    let mut nonce = [0u8; 32];
+    let mut proposal_hash = [0u8; 32];
+    let mut state_hash = [0u8; 32];
+    let mut context_id = [0u8; 32];
+    nonce.copy_from_slice(&buf[8..40]);
+    proposal_hash.copy_from_slice(&buf[40..72]);
+    state_hash.copy_from_slice(&buf[72..104]);
+    context_id.copy_from_slice(&buf[104..136]);
+    let consumed_at_ns = i64::from_le_bytes(buf[136..144].try_into().unwrap());
+    Ok(DurableNonceEntry {
+        nonce: Digest32(nonce),
+        proposal_hash: Digest32(proposal_hash),
+        state_hash: Digest32(state_hash),
+        context_id: Digest32(context_id),
+        consumed_at_ns,
+        state,
+        reversibility,
+    })
+}
+
 fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNAL_ENTRY_BYTES] {
     let mut buf = [0u8; JOURNAL_ENTRY_BYTES];
     buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
     buf[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
     buf[6] = entry.state as u8;
-    buf[7] = 0;
+    buf[7] = entry.reversibility as u8;
     buf[8..16].copy_from_slice(&sequence.to_le_bytes());
     buf[16..48].copy_from_slice(&entry.nonce.0);
     buf[48..80].copy_from_slice(&entry.proposal_hash.0);
@@ -1416,6 +1937,15 @@ fn decode_journal_entry(
             buf[6]
         )
     })?;
+    let reversibility = match buf[7] {
+        // Entradas legadas v1 gravadas com byte reservado 0 assumem padrão conservador fail-closed.
+        0 => EffectReversibility::Irreversible,
+        raw => EffectReversibility::from_u8(raw).ok_or_else(|| {
+            format!(
+                "reversibilidade inválida ({raw}) na entrada {expected_sequence} do journal mmap"
+            )
+        })?,
+    };
     let seq = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     if seq != expected_sequence {
         return Err(format!(
@@ -1445,6 +1975,7 @@ fn decode_journal_entry(
         context_id: Digest32(context_id),
         consumed_at_ns,
         state,
+        reversibility,
     })
 }
 
@@ -1495,19 +2026,8 @@ struct MmapJournalInner {
     next_sequence: u64,
     entries: HashMap<[u8; 32], DurableNonceEntry>,
     write_buf: Vec<u8>,
-}
-
-struct PendingJournalItem {
-    entry: DurableNonceEntry,
-    needs_sync: bool,
-}
-
-struct PendingJournalQueue {
-    pending: Vec<PendingJournalItem>,
-    leader_active: bool,
-    next_ticket: u64,
-    completed_ticket: u64,
-    last_error: Option<String>,
+    drain_buf: Vec<RtFrameRecord>,
+    decoded_entries: Vec<DurableNonceEntry>,
 }
 
 #[cfg(test)]
@@ -1520,14 +2040,15 @@ struct MmapJournalSyncTelemetry {
     steady_state_sync_data_calls: AtomicU64,
 }
 
-/// Journal binário append-only pré-alocado com CRC32C e group commit leader-follower
-/// (`fdatasync` síncrono pré-despacho preservando `AAE-2` e `AAE-3`).
+/// Journal binário append-only pré-alocado com CRC32C e group commit adaptativo
+/// lock-free sobre ring-buffer [`RtFrameShm`] (`fdatasync` síncrono pré-despacho
+/// preservando `AAE-2`, `AAE-3` e orçamento RT `AAE-6`).
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
-    queue: Mutex<PendingJournalQueue>,
-    batch_cv: Condvar,
-    completed_ticket_atomic: AtomicU64,
+    ring: RtFrameShm,
+    leader_active: AtomicBool,
+    last_error: RwLock<Option<String>>,
     healthy: AtomicBool,
     #[cfg(test)]
     sync_telemetry: Arc<MmapJournalSyncTelemetry>,
@@ -1603,7 +2124,7 @@ impl MmapNonceJournal {
             sync_telemetry
                 .parent_dir_syncs
                 .fetch_add(1, Ordering::Relaxed);
-            (capacity, 0u64, HashMap::new())
+            (capacity, 0u64, HashMap::with_capacity(4096))
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
                 return Err("journal mmap truncado abaixo do tamanho do cabeçalho".into());
@@ -1618,7 +2139,7 @@ impl MmapNonceJournal {
                     "journal mmap truncado: tamanho {meta_len} menor que o esperado {expected_min}"
                 ));
             }
-            let mut map = HashMap::new();
+            let mut map = HashMap::with_capacity(4096);
             let mut seq = 0u64;
             let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
             while seq < cap {
@@ -1635,6 +2156,14 @@ impl MmapNonceJournal {
             (cap, seq, map)
         };
 
+        let shm_path = rt_frame_shm_path_for_journal(&path);
+        let ring = RtFrameShm::open_or_init(&shm_path).map_err(|e| {
+            format!(
+                "falha ao inicializar ring-buffer RtFrameShm em {}: {e}",
+                shm_path.display()
+            )
+        })?;
+
         Ok(Self {
             path,
             inner: Mutex::new(MmapJournalInner {
@@ -1642,17 +2171,13 @@ impl MmapNonceJournal {
                 capacity_entries,
                 next_sequence,
                 entries,
-                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 32),
+                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 64),
+                drain_buf: Vec::with_capacity(128),
+                decoded_entries: Vec::with_capacity(128),
             }),
-            queue: Mutex::new(PendingJournalQueue {
-                pending: Vec::with_capacity(32),
-                leader_active: false,
-                next_ticket: 0,
-                completed_ticket: 0,
-                last_error: None,
-            }),
-            batch_cv: Condvar::new(),
-            completed_ticket_atomic: AtomicU64::new(0),
+            ring,
+            leader_active: AtomicBool::new(false),
+            last_error: RwLock::new(None),
             healthy: AtomicBool::new(true),
             #[cfg(test)]
             sync_telemetry,
@@ -1668,21 +2193,32 @@ impl MmapNonceJournal {
         &self.path
     }
 
-    fn write_batch_locked(
+    fn record_error(&self, err: &str) {
+        self.healthy.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.last_error.write() {
+            if guard.is_none() {
+                *guard = Some(err.to_owned());
+            }
+        }
+    }
+
+    fn current_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|g| g.clone())
+    }
+
+    fn write_batch_guard(
         &self,
-        batch: &[PendingJournalItem],
+        guard: &mut MmapJournalInner,
         force_sync: bool,
     ) -> Result<(), String> {
-        if batch.is_empty() && !force_sync {
+        let batch_len = guard.drain_buf.len();
+        if batch_len == 0 && !force_sync {
             return Ok(());
         }
-        let mut guard = self.inner.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock do journal mmap envenenado".to_owned()
-        })?;
 
-        if !batch.is_empty() {
-            let needed_end = guard.next_sequence.saturating_add(batch.len() as u64);
+        guard.decoded_entries.clear();
+        if batch_len > 0 {
+            let needed_end = guard.next_sequence.saturating_add(batch_len as u64);
             if needed_end > guard.capacity_entries {
                 let mut new_cap = guard.capacity_entries;
                 while new_cap < needed_end {
@@ -1691,12 +2227,14 @@ impl MmapNonceJournal {
                 let new_len =
                     (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
                 guard.file.set_len(new_len).map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha ao expandir journal mmap: {e}")
+                    let msg = format!("falha ao expandir journal mmap: {e}");
+                    self.record_error(&msg);
+                    msg
                 })?;
                 guard.file.sync_all().map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha no fsync de expansão de tamanho do journal mmap: {e}")
+                    let msg = format!("falha no fsync de expansão de tamanho do journal mmap: {e}");
+                    self.record_error(&msg);
+                    msg
                 })?;
                 #[cfg(test)]
                 self.sync_telemetry
@@ -1704,12 +2242,15 @@ impl MmapNonceJournal {
                     .fetch_add(1, Ordering::Relaxed);
                 let header = encode_journal_header(new_cap);
                 write_exact_at(&guard.file, &header, 0).map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha ao atualizar cabeçalho do journal mmap: {e}")
+                    let msg = format!("falha ao atualizar cabeçalho do journal mmap: {e}");
+                    self.record_error(&msg);
+                    msg
                 })?;
                 guard.file.sync_all().map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha no fsync de cabeçalho após expansão do journal mmap: {e}")
+                    let msg =
+                        format!("falha no fsync de cabeçalho após expansão do journal mmap: {e}");
+                    self.record_error(&msg);
+                    msg
                 })?;
                 #[cfg(test)]
                 self.sync_telemetry
@@ -1722,23 +2263,37 @@ impl MmapNonceJournal {
             let start_offset =
                 (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
-            guard.write_buf.reserve(batch.len() * JOURNAL_ENTRY_BYTES);
-            for (idx, item) in batch.iter().enumerate() {
+            guard.write_buf.reserve(batch_len * JOURNAL_ENTRY_BYTES);
+            for idx in 0..batch_len {
+                let entry = unpack_rt_nonce_entry(&guard.drain_buf[idx].payload).map_err(|e| {
+                    let msg = format!("quadro corrompido no ring-buffer RtFrameShm: {e}");
+                    self.record_error(&msg);
+                    msg
+                })?;
                 let seq = start_seq + (idx as u64);
-                let encoded = encode_journal_entry(seq, &item.entry);
+                let encoded = encode_journal_entry(seq, &entry);
                 guard.write_buf.extend_from_slice(&encoded);
+                guard.decoded_entries.push(entry);
             }
             write_exact_at(&guard.file, &guard.write_buf, start_offset).map_err(|e| {
-                self.healthy.store(false, Ordering::Release);
-                format!("falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}")
+                let msg = format!(
+                    "falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}"
+                );
+                self.record_error(&msg);
+                msg
             })?;
         }
 
-        let needs_sync = force_sync || batch.iter().any(|item| item.needs_sync);
+        let needs_sync = force_sync
+            || guard
+                .drain_buf
+                .iter()
+                .any(|item| item.kind == RtFrameKind::NonceReserveSync);
         if needs_sync {
             guard.file.sync_data().map_err(|e| {
-                self.healthy.store(false, Ordering::Release);
-                format!("falha no fdatasync em grupo do journal mmap: {e}")
+                let msg = format!("falha no fdatasync em grupo do journal mmap: {e}");
+                self.record_error(&msg);
+                msg
             })?;
             #[cfg(test)]
             {
@@ -1753,60 +2308,70 @@ impl MmapNonceJournal {
             }
         }
 
-        if !batch.is_empty() {
-            guard.next_sequence = guard.next_sequence.saturating_add(batch.len() as u64);
-            for item in batch {
-                guard.entries.insert(item.entry.nonce.0, item.entry);
+        let decoded_len = guard.decoded_entries.len();
+        if decoded_len > 0 {
+            guard.next_sequence = guard.next_sequence.saturating_add(decoded_len as u64);
+            for i in 0..decoded_len {
+                let entry = guard.decoded_entries[i];
+                guard.entries.insert(entry.nonce.0, entry);
             }
         }
         Ok(())
     }
 
-    fn run_leader_loop<'a>(
-        &'a self,
-        mut q: std::sync::MutexGuard<'a, PendingJournalQueue>,
-        force_sync_first: bool,
-    ) -> Result<(), String> {
+    fn run_leader_loop(&self, force_sync_first: bool) -> Result<(), String> {
         let mut force_sync = force_sync_first;
         loop {
-            let batch = std::mem::take(&mut q.pending);
-            let batch_end_ticket = q.next_ticket;
-            if batch.is_empty() && !force_sync {
-                q.leader_active = false;
-                self.batch_cv.notify_all();
+            let mut guard = self.inner.lock().map_err(|_| {
+                self.record_error("lock do journal mmap envenenado");
+                self.leader_active.store(false, Ordering::Release);
+                "lock do journal mmap envenenado".to_owned()
+            })?;
+            guard.drain_buf.clear();
+            let last_ticket = self.ring.drain_ready_into(&mut guard.drain_buf, 128);
+            if guard.drain_buf.is_empty() && !force_sync {
+                drop(guard);
+                self.leader_active.store(false, Ordering::Release);
+                // Re-verificação lock-free contra corrida de publicação após liberar a liderança.
+                if self.ring.issued_ticket() > self.ring.completed_ticket()
+                    && self
+                        .leader_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
                 return Ok(());
             }
-            drop(q);
 
-            let res = self.write_batch_locked(&batch, force_sync);
+            let res = self.write_batch_guard(&mut guard, force_sync);
+            drop(guard);
             force_sync = false;
-
-            q = self.queue.lock().map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "lock da fila de group commit do journal mmap envenenado".to_owned()
-            })?;
 
             match res {
                 Ok(()) => {
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    if q.pending.is_empty() {
-                        q.leader_active = false;
-                        self.batch_cv.notify_all();
+                    if last_ticket > self.ring.completed_ticket() {
+                        self.ring.publish_completed(last_ticket);
+                    }
+                    if self.ring.issued_ticket() <= last_ticket {
+                        self.leader_active.store(false, Ordering::Release);
+                        if self.ring.issued_ticket() > self.ring.completed_ticket()
+                            && self
+                                .leader_active
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            continue;
+                        }
                         return Ok(());
                     }
-                    // Notifica seguidores cujo ticket já foi persistido e continua drenando.
-                    self.batch_cv.notify_all();
                 }
                 Err(err) => {
-                    self.healthy.store(false, Ordering::Release);
-                    q.last_error = Some(err.clone());
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    q.leader_active = false;
-                    self.batch_cv.notify_all();
+                    self.record_error(&err);
+                    if last_ticket > self.ring.completed_ticket() {
+                        self.ring.publish_completed(last_ticket);
+                    }
+                    self.leader_active.store(false, Ordering::Release);
                     return Err(err);
                 }
             }
@@ -1815,99 +2380,86 @@ impl MmapNonceJournal {
 
     fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
+            return Err(self
+                .current_error()
+                .unwrap_or_else(|| "journal mmap indisponível".into()));
         }
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
-        }
-        q.next_ticket = q.next_ticket.saturating_add(1);
-        let my_ticket = q.next_ticket;
-        q.pending.push(PendingJournalItem {
-            entry: *entry,
-            needs_sync: sync_data,
-        });
+        let payload = pack_rt_nonce_entry(entry);
+        let kind = if sync_data {
+            RtFrameKind::NonceReserveSync
+        } else {
+            RtFrameKind::NonceCompleteDeferred
+        };
+        let my_ticket = self
+            .ring
+            .enqueue_lock_free(kind, &payload)
+            .map_err(|e| format!("falha ao enfileirar entrada no RtFrameShm: {e}"))?;
 
         if !sync_data {
-            // COMPLETED não requer fdatasync síncrono; acumula na fila para ser gravado
-            // junto ao próximo lote de reserve_uncertain (ou em drain_pending/Drop),
-            // evitando uma syscall pwrite isolada no caminho crítico.
+            // COMPLETED não requer fdatasync síncrono; permanece no ring-buffer lock-free
+            // para ser drenado no próximo lote síncrono ou em drain_pending/Drop (AAE-6).
             return Ok(());
         }
 
-        if !q.leader_active {
-            q.leader_active = true;
-            return self.run_leader_loop(q, false);
+        if self
+            .leader_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return self.run_leader_loop(false);
         }
 
-        // Espera ativa curta (~poucos microssegundos) antes de dormir no Condvar:
-        // evita penalidade de escalonamento CFS (1-4 ms) quando o fdatasync do líder
-        // termina em poucos microssegundos (ex.: tmpfs/NVMe rápido).
-        drop(q);
-        for _ in 0..4096 {
-            if self.completed_ticket_atomic.load(Ordering::Acquire) >= my_ticket {
-                if !self.healthy.load(Ordering::Acquire) {
-                    let q_err = self.queue.lock().map_err(|_| {
-                        "lock da fila de group commit do journal mmap envenenado".to_owned()
-                    })?;
-                    return Err(q_err
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "journal mmap indisponível".to_owned()));
-                }
-                return Ok(());
+        let mut spins = 0u32;
+        while self.ring.completed_ticket() < my_ticket {
+            if !self.leader_active.load(Ordering::Acquire)
+                && self.ring.completed_ticket() < my_ticket
+                && self
+                    .leader_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return self.run_leader_loop(false);
             }
-            std::hint::spin_loop();
-        }
-
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        while q.completed_ticket < my_ticket {
-            if !q.leader_active && !q.pending.is_empty() {
-                q.leader_active = true;
-                return self.run_leader_loop(q, false);
+            spins = spins.saturating_add(1);
+            if spins < 2 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
             }
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
         }
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(self
+                .current_error()
+                .unwrap_or_else(|| "journal mmap indisponível".into()));
         }
         Ok(())
     }
 
     fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
+            return Err(self
+                .current_error()
+                .unwrap_or_else(|| "journal mmap indisponível".into()));
         }
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        let target_ticket = q.next_ticket;
-        while q.leader_active {
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
-        }
-        if !q.pending.is_empty() || force_sync {
-            q.leader_active = true;
-            return self.run_leader_loop(q, force_sync);
-        }
-        if q.completed_ticket < target_ticket {
-            if let Some(err) = &q.last_error {
-                return Err(err.clone());
+        let target_ticket = self.ring.issued_ticket();
+        loop {
+            if self
+                .leader_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return self.run_leader_loop(force_sync);
             }
+            if !force_sync && self.ring.completed_ticket() >= target_ticket {
+                if !self.healthy.load(Ordering::Acquire) {
+                    return Err(self
+                        .current_error()
+                        .unwrap_or_else(|| "journal mmap indisponível".into()));
+                }
+                return Ok(());
+            }
+            std::thread::yield_now();
         }
-        Ok(())
     }
 }
 
@@ -1944,6 +2496,12 @@ impl DurableNonceJournal for MmapNonceJournal {
         self.append_entry(&completed, false)
     }
 
+    fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        let mut reconciled = *entry;
+        reconciled.state = NonceRecordState::ReconciledSafeStop;
+        self.append_entry(&reconciled, true)
+    }
+
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
         self.drain_pending(false)?;
         let guard = self
@@ -1969,6 +2527,7 @@ impl DurableNonceJournal for MmapNonceJournal {
                 state_hash: e.state_hash,
                 context_id: e.context_id,
                 consumed_at_ns: e.consumed_at_ns,
+                reversibility: e.reversibility,
             })
             .collect())
     }
@@ -2157,6 +2716,7 @@ impl EmbeddedSafetyPlane {
         let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
         let decision = guard.plane.evaluate_command(
             SafetyCommand::Actuate {
+                joint_index: proposal.joint_index,
                 torque_nm: proposal.requested_torque_nm,
                 velocity_radps: proposal.requested_velocity_radps,
                 position_rad: proposal.requested_position_rad,
@@ -2195,6 +2755,7 @@ impl EmbeddedSafetyPlane {
                     applied_position_rad: position_rad,
                     clamped,
                     watchdog_stage: stage,
+                    dual_channel_receipt_hash: None,
                     payload: proposal.payload.clone(),
                 })
             }
@@ -2682,6 +3243,9 @@ pub struct ExecutionReceipt {
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
     pub safety_evaluated_before_token: bool,
+    /// Hash criptográfico `receipt_hash` emitido por `SafetyLayer::verify_dual_channel` (`ADR-001`).
+    pub dual_channel_receipt_hash: Option<[u8; 32]>,
+    pub effect_reversibility: EffectReversibility,
     pub actuator_response: Vec<u8>,
 }
 
@@ -2753,7 +3317,8 @@ fn open_and_initialize_sqlite(
              state_hash BLOB NOT NULL,
              context_id BLOB NOT NULL,
              consumed_at_ns INTEGER NOT NULL,
-             status TEXT NOT NULL DEFAULT 'UNCERTAIN'
+             status TEXT NOT NULL DEFAULT 'UNCERTAIN',
+             effect_reversibility TEXT NOT NULL DEFAULT 'Irreversible'
          );
          CREATE TABLE IF NOT EXISTS broker_kill_switch_audit(
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2766,22 +3331,24 @@ fn open_and_initialize_sqlite(
     )
     .map_err(|e| format!("falha ao inicializar schema de auditoria SQLite: {e}"))?;
 
-    // Migração idempotente caso um banco antigo não possua a coluna `status`.
-    let has_status_col: bool = {
+    // Migração idempotente caso um banco antigo não possua `status` ou `effect_reversibility`.
+    let (has_status_col, has_reversibility_col): (bool, bool) = {
         let mut stmt = conn
             .prepare("PRAGMA table_info(aae_consumed_nonces)")
             .map_err(|e| format!("falha ao inspecionar colunas de aae_consumed_nonces: {e}"))?;
         let cols = stmt
             .query_map([], |r| r.get::<_, String>(1))
             .map_err(|e| format!("falha ao ler colunas de aae_consumed_nonces: {e}"))?;
-        let mut found = false;
+        let mut found_status = false;
+        let mut found_reversibility = false;
         for col in cols {
-            if col.map_err(|e| e.to_string())? == "status" {
-                found = true;
-                break;
+            match col.map_err(|e| e.to_string())?.as_str() {
+                "status" => found_status = true,
+                "effect_reversibility" => found_reversibility = true,
+                _ => {}
             }
         }
-        found
+        (found_status, found_reversibility)
     };
     if !has_status_col {
         conn.execute(
@@ -2789,6 +3356,17 @@ fn open_and_initialize_sqlite(
             [],
         )
         .map_err(|e| format!("falha ao migrar coluna status em aae_consumed_nonces: {e}"))?;
+    }
+    if !has_reversibility_col {
+        conn.execute(
+            "ALTER TABLE aae_consumed_nonces ADD COLUMN effect_reversibility TEXT NOT NULL DEFAULT 'Irreversible'",
+            [],
+        )
+        .map_err(|e| {
+            format!(
+                "falha ao migrar coluna effect_reversibility em aae_consumed_nonces: {e}"
+            )
+        })?;
     }
 
     // Inicializa broker_global_kill_switch somente se a tabela ainda não existir.
@@ -2974,9 +3552,9 @@ fn project_entries_into_sqlite(
     {
         let mut stmt = tx
             .prepare_cached(
-                "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(nonce) DO UPDATE SET status = excluded.status",
+                "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status, effect_reversibility)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(nonce) DO UPDATE SET status = excluded.status, effect_reversibility = excluded.effect_reversibility",
             )
             .map_err(|e| format!("falha ao preparar projeção SQLite: {e}"))?;
         for rec in entries {
@@ -2987,6 +3565,7 @@ fn project_entries_into_sqlite(
                 &rec.context_id.0[..],
                 rec.consumed_at_ns,
                 rec.state.as_str(),
+                rec.reversibility.as_str(),
             ])
             .map_err(|e| format!("falha ao projetar nonce no SQLite de auditoria: {e}"))?;
         }
@@ -2999,7 +3578,7 @@ fn project_entries_into_sqlite(
 fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns
+            "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns, effect_reversibility
              FROM aae_consumed_nonces
              WHERE status = 'UNCERTAIN'
              ORDER BY consumed_at_ns ASC",
@@ -3013,12 +3592,13 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
                 r.get::<_, Vec<u8>>(2)?,
                 r.get::<_, Vec<u8>>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })
         .map_err(|e| format!("falha ao ler ações UNCERTAIN no SQLite: {e}"))?;
     let mut out = Vec::new();
     for row in rows {
-        let (n, p, s, c, ts) = row.map_err(|e| e.to_string())?;
+        let (n, p, s, c, ts, rev_raw) = row.map_err(|e| e.to_string())?;
         let nonce: [u8; 32] = n
             .try_into()
             .map_err(|_| "nonce corrompido em aae_consumed_nonces".to_owned())?;
@@ -3031,12 +3611,14 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
         let context_id: [u8; 32] = c
             .try_into()
             .map_err(|_| "context_id corrompido em aae_consumed_nonces".to_owned())?;
+        let reversibility = EffectReversibility::from_persisted(&rev_raw)?;
         out.push(UncertainActionRecord {
             nonce: Digest32(nonce),
             proposal_hash: Digest32(proposal_hash),
             state_hash: Digest32(state_hash),
             context_id: Digest32(context_id),
             consumed_at_ns: ts,
+            reversibility,
         });
     }
     Ok(out)
@@ -3257,6 +3839,9 @@ pub struct AuthorizedActionExecutor<
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
     metacognitive_probe: Option<Arc<dyn RealtimeMetacognitiveProbe>>,
+    dual_latency_envelope: DualLatencyEnvelope,
+    envelope_hold_active: AtomicBool,
+    envelope_breach_count: AtomicU64,
 }
 
 impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
@@ -3331,7 +3916,7 @@ impl<
         project_entries_into_sqlite(&mut conn, &replayed_entries)?;
 
         let nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS] =
-            std::array::from_fn(|_| Mutex::new(HashSet::new()));
+            std::array::from_fn(|_| Mutex::new(HashSet::with_capacity(256)));
         for nonce in hydrated_sqlite_nonces {
             let shard_idx = (nonce.0[0] as usize) & (NONCE_SHARDS - 1);
             nonce_shards[shard_idx]
@@ -3378,6 +3963,9 @@ impl<
             nonce_db_path: config.nonce_db_path,
             journal_path,
             metacognitive_probe: None,
+            dual_latency_envelope: DualLatencyEnvelope::default(),
+            envelope_hold_active: AtomicBool::new(false),
+            envelope_breach_count: AtomicU64::new(0),
         })
     }
 
@@ -3687,6 +4275,124 @@ impl<
         query_uncertain_from_sqlite(conn)
     }
 
+    /// Bloqueia de forma fail-closed qualquer tentativa de rollback em memória após a barreira
+    /// pré-execução (`Prepare`/`Uncertain`) para comandos físicos de atuadores (`AAE-3`).
+    ///
+    /// Nunca remove `nonce` da tabela concorrente de nonces (`nonce_shards`) nem apaga o registro
+    /// `Uncertain` do journal durável/SQLite, roteando obrigatoriamente para
+    /// [`IrreversibleRecoveryOutcome::SafeStopRequired`].
+    pub fn attempt_in_memory_rollback(
+        &self,
+        nonce: Digest32,
+        reason: &str,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para rollback".into());
+        };
+        if entry.state == NonceRecordState::ReconciledSafeStop {
+            return Err(
+                "ação irreversível já reconciliada em parada segura física; rollback em memória proibido"
+                    .into(),
+            );
+        }
+        if entry.reversibility.requires_safe_stop_on_rollback() {
+            let trimmed = reason.trim();
+            let detail = if trimmed.is_empty() {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {}: parada segura física obrigatória",
+                    entry.reversibility
+                )
+            } else {
+                format!(
+                    "rollback em memória rejeitado fail-closed para efeito {} ({trimmed}): parada segura física obrigatória",
+                    entry.reversibility
+                )
+            };
+            return Ok(IrreversibleRecoveryOutcome::SafeStopRequired {
+                nonce: entry.nonce,
+                proposal_hash: entry.proposal_hash,
+                reversibility: entry.reversibility,
+                reason: detail,
+            });
+        }
+        Err(format!(
+            "rollback em memória bloqueado fail-closed no executor físico para efeito {}",
+            entry.reversibility
+        ))
+    }
+
+    /// Reconcilia explicitamente uma ação física em estado `Uncertain` por meio da rota de
+    /// parada segura física (`AAE-3`).
+    ///
+    /// Ordem fail-closed:
+    /// 1. Valida que o nonce está em estado `Uncertain` com efeito que exige parada segura;
+    /// 2. Engaja o kill switch global de forma persistente e monotônica via `AuthenticatedOperator`;
+    /// 3. Persiste `NonceRecordState::ReconciledSafeStop` com `fdatasync` no journal durável e
+    ///    projeta no SQLite, preservando permanentemente o bloqueio contra replay do `nonce`.
+    pub fn reconcile_physical_safe_stop(
+        &self,
+        nonce: Digest32,
+        operator: &AuthenticatedOperator,
+        reason: &str,
+        now_ns: i64,
+    ) -> Result<IrreversibleRecoveryOutcome, String> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err("motivo é obrigatório para reconciliar parada segura física".into());
+        }
+        self.journal
+            .health_check()
+            .map_err(|(_, msg)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {msg}"))?;
+        let entries = self.journal.replay_entries()?;
+        let Some(entry) = entries.into_iter().find(|e| e.nonce == nonce) else {
+            return Err("nonce não encontrado no journal durável para reconciliação".into());
+        };
+        if entry.state != NonceRecordState::Uncertain {
+            return Err(format!(
+                "reconciliação de parada segura exige estado UNCERTAIN; estado atual: {}",
+                entry.state.as_str()
+            ));
+        }
+        if !entry.reversibility.requires_safe_stop_on_rollback() {
+            return Err(format!(
+                "reconciliação de parada segura física não aplicável a efeito {}",
+                entry.reversibility
+            ));
+        }
+
+        // Engaja o kill switch global ANTES de encerrar o estado Uncertain no journal.
+        self.engage_kill_switch(operator, trimmed, now_ns)?;
+
+        self.journal.mark_reconciled_safe_stop(&entry)?;
+        let mut reconciled_entry = entry;
+        reconciled_entry.state = NonceRecordState::ReconciledSafeStop;
+
+        let mut guard = self.sqlite_conn.lock().map_err(|_| {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            "lock de SQLite envenenado ao projetar reconciliação de parada segura".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err(
+                "handle SQLite desconectado ao projetar reconciliação de parada segura".to_owned(),
+            );
+        };
+        project_entries_into_sqlite(conn, &[reconciled_entry])?;
+
+        Ok(IrreversibleRecoveryOutcome::ReconciledPhysicalStop {
+            nonce: entry.nonce,
+            proposal_hash: entry.proposal_hash,
+            reversibility: entry.reversibility,
+            reconciled_by: operator.as_str().to_owned(),
+            reconciled_at_ns: now_ns,
+            reason: trimmed.to_owned(),
+        })
+    }
+
     /// Executa verificação ativa do watchdog sobre `journal`, `nonce_db`, kill switch,
     /// `safety_plane` e `authorization_store`.
     pub fn verify_health(&self) -> Result<(), (BlockedCode, String)> {
@@ -3785,6 +4491,86 @@ impl<
         if let Ok(mut guard) = self.sqlite_conn.lock() {
             let _ = guard.take();
         }
+    }
+
+    /// Configura um [`DualLatencyEnvelope`] explícito para validação na fronteira do executor.
+    pub fn with_dual_latency_envelope(mut self, envelope: DualLatencyEnvelope) -> Self {
+        self.dual_latency_envelope = envelope;
+        self
+    }
+
+    /// Retorna o [`DualLatencyEnvelope`] ativo no executor.
+    pub fn dual_latency_envelope(&self) -> DualLatencyEnvelope {
+        self.dual_latency_envelope
+    }
+
+    /// Indica se o executor sinalizou transição imediata para `HOLD`/parada segura por violação de envelope.
+    pub fn is_envelope_hold_active(&self) -> bool {
+        self.envelope_hold_active.load(Ordering::Acquire)
+    }
+
+    /// Retorna o total acumulado de violações de envelope bloqueadas fail-closed.
+    pub fn envelope_breach_count(&self) -> u64 {
+        self.envelope_breach_count.load(Ordering::Acquire)
+    }
+
+    /// Executa o pipeline normativo protegido pela guarda canônica [`DualLatencyEnvelope::validate_sample`].
+    ///
+    /// Qualquer violação de jitter do loop de controle (`> 1_000_000` ns), frescor de percepção
+    /// (`> 25_000_000` ns) ou regressão do relógio monotônico bloqueia a atuação em O(1)
+    /// **antes** da etapa de `SafetyPlane`, validação de token, consumo de nonce e despacho físico,
+    /// sinalizando transição imediata para `HOLD`/parada segura.
+    pub fn execute_within_envelope(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+        sample: LatencyTelemetrySample,
+    ) -> ExecutionDecision {
+        // Guarda canônica O(1) fail-closed sem alocações no caminho nominal:
+        // bloqueia atuação e sinaliza HOLD/parada segura ANTES de SafetyPlane, token, nonce e despacho.
+        if let Err(breach) = self.dual_latency_envelope.validate_sample(sample) {
+            self.envelope_hold_active.store(true, Ordering::Release);
+            self.envelope_breach_count.fetch_add(1, Ordering::AcqRel);
+            let reason = match breach {
+                EnvelopeBreachKind::InvalidEnvelopeConfig => {
+                    "HOLD: configuração inválida do envelope dual-latency (rejeição fail-closed)"
+                        .to_owned()
+                }
+                EnvelopeBreachKind::MonotonicClockRegression => format!(
+                    "HOLD: regressão de relógio monotônico na telemetria de latência \
+                     (now={}ns, control={}ns, perception={}ns)",
+                    sample.monotonic_now_ns, sample.last_control_tick_ns, sample.last_perception_ns
+                ),
+                EnvelopeBreachKind::ControlLoopJitterExceeded => {
+                    let elapsed_ns = sample.monotonic_now_ns - sample.last_control_tick_ns;
+                    format!(
+                        "HOLD: jitter do loop de controle excedeu envelope de 1 kHz \
+                         (observado={}ns > limite={}ns)",
+                        elapsed_ns, self.dual_latency_envelope.max_control_loop_ns
+                    )
+                }
+                EnvelopeBreachKind::StalePerception => {
+                    let age_ns = sample.monotonic_now_ns - sample.last_perception_ns;
+                    format!(
+                        "HOLD: percepção assíncrona obsoleta fora do envelope \
+                         (idade={}ns > limite={}ns; janela_nominal={}..={}ns)",
+                        age_ns,
+                        self.dual_latency_envelope.max_perception_age_ns,
+                        self.dual_latency_envelope.min_perception_window_ns,
+                        self.dual_latency_envelope.max_perception_age_ns
+                    )
+                }
+            };
+            return ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedEnvelopeBreach,
+                reason,
+            };
+        }
+
+        self.envelope_hold_active.store(false, Ordering::Release);
+        self.execute(proposal, token, observed_state_hash, now_ns)
     }
 
     /// Executa o pipeline normativo `safety (MCU) -> token -> nonce (journal mmap) -> dispatch` com gate fail-closed.
@@ -3941,6 +4727,7 @@ impl<
             };
         }
 
+        let reversibility = proposal.effect_reversibility();
         let journal_entry = DurableNonceEntry {
             nonce: proposal.nonce,
             proposal_hash: proposal.proposal_hash,
@@ -3948,6 +4735,7 @@ impl<
             context_id: proposal.context_id,
             consumed_at_ns: now_ns,
             state: NonceRecordState::Uncertain,
+            reversibility,
         };
         if let Err(err) = self.journal.reserve_uncertain(&journal_entry) {
             self.nonce_db_healthy.store(false, Ordering::Release);
@@ -3978,6 +4766,8 @@ impl<
                     clamped: safe_command.clamped,
                     watchdog_stage: safe_command.watchdog_stage,
                     safety_evaluated_before_token: true,
+                    dual_channel_receipt_hash: safe_command.dual_channel_receipt_hash,
+                    effect_reversibility: reversibility,
                     actuator_response,
                 })
             }
@@ -4113,6 +4903,18 @@ mod contract_tests {
             Ok(())
         }
 
+        fn mark_reconciled_safe_stop(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| "lock envenenado".to_owned())?;
+            let slot = guard
+                .get_mut(&entry.nonce.0)
+                .ok_or_else(|| "nonce não reservado".to_owned())?;
+            slot.state = NonceRecordState::ReconciledSafeStop;
+            Ok(())
+        }
+
         fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
             let guard = self
                 .entries
@@ -4135,6 +4937,7 @@ mod contract_tests {
                     state_hash: e.state_hash,
                     context_id: e.context_id,
                     consumed_at_ns: e.consumed_at_ns,
+                    reversibility: e.reversibility,
                 })
                 .collect())
         }
@@ -4179,6 +4982,7 @@ mod contract_tests {
             context_id: Digest32([0xD1; 32]),
             consumed_at_ns: 1_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
         let completed_entry = DurableNonceEntry {
             nonce: Digest32([0xA2; 32]),
@@ -4187,6 +4991,7 @@ mod contract_tests {
             context_id: Digest32([0xD2; 32]),
             consumed_at_ns: 2_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         journal.reserve_uncertain(&uncertain_entry).unwrap();
@@ -4302,6 +5107,7 @@ mod contract_tests {
             context_id: Digest32([0xE4; 32]),
             consumed_at_ns: 10_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
         let entry_completed = DurableNonceEntry {
             nonce: Digest32([0xF1; 32]),
@@ -4310,6 +5116,7 @@ mod contract_tests {
             context_id: Digest32([0xF4; 32]),
             consumed_at_ns: 20_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         {
@@ -4416,6 +5223,7 @@ mod contract_tests {
                     context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
                     consumed_at_ns: (i as i64) + 1,
                     state: NonceRecordState::Uncertain,
+                    reversibility: EffectReversibility::Irreversible,
                 };
                 journal.reserve_uncertain(&entry).unwrap();
             }
@@ -4443,6 +5251,7 @@ mod contract_tests {
                     context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
                     consumed_at_ns: (i as i64) + 1,
                     state: NonceRecordState::Uncertain,
+                    reversibility: EffectReversibility::Irreversible,
                 };
                 journal.reserve_uncertain(&entry).unwrap();
             }
@@ -4514,6 +5323,7 @@ mod contract_tests {
             context_id: Digest32([0xD8; 32]),
             consumed_at_ns: 42_000,
             state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
         };
 
         let telemetry;
@@ -4544,9 +5354,45 @@ mod contract_tests {
         let replayed = reopened.replay_entries().unwrap();
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].state, NonceRecordState::Completed);
+        assert_eq!(replayed[0].reversibility, EffectReversibility::Irreversible);
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_journal_entry_decodes_legacy_zero_reversibility_as_irreversible_and_rejects_invalid() {
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0x11; 32]),
+            proposal_hash: Digest32([0x22; 32]),
+            state_hash: Digest32([0x33; 32]),
+            context_id: Digest32([0x44; 32]),
+            consumed_at_ns: 99_000,
+            state: NonceRecordState::Uncertain,
+            reversibility: EffectReversibility::Irreversible,
+        };
+        let mut legacy_buf = encode_journal_entry(0, &entry);
+        legacy_buf[7] = 0;
+        let legacy_crc = crc32c(&legacy_buf[0..156]);
+        legacy_buf[156..160].copy_from_slice(&legacy_crc.to_le_bytes());
+        let decoded_legacy = decode_journal_entry(0, &legacy_buf).expect(
+            "entrada legada v1 com byte[7]=0 deve decodificar fail-closed como Irreversible",
+        );
+        assert_eq!(
+            decoded_legacy.reversibility,
+            EffectReversibility::Irreversible
+        );
+
+        let mut invalid_buf = encode_journal_entry(0, &entry);
+        invalid_buf[7] = 0xFE;
+        let invalid_crc = crc32c(&invalid_buf[0..156]);
+        invalid_buf[156..160].copy_from_slice(&invalid_crc.to_le_bytes());
+        let err = decode_journal_entry(0, &invalid_buf)
+            .expect_err("byte[7] fora do domínio conhecido deve falhar fechado");
+        assert!(
+            err.contains("reversibilidade inválida"),
+            "mensagem de erro inesperada: {err}"
+        );
     }
 }
 

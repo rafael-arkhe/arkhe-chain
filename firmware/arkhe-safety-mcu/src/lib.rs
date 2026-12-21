@@ -33,10 +33,10 @@ pub use arkhe_safety_core::{
     CONTAINMENT_EVENT_FRAME_BYTES, DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
     DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM, DOF_COUNT, LOWER_DOF_COUNT, MAX_SAMPLE_AGE_US,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_HARDWARE_ESTOP,
-    REJECTED_PRIMARY_TORQUE_CHANNEL, REJECTED_SECONDARY_TORQUE_CHANNEL,
-    REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK, REJECTED_TORQUE_LIMIT_EXCEEDED,
-    SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT, WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS,
-    WATCHDOG_GUIDED_FALLING_MS,
+    REJECTED_INVALID_JOINT_INDEX, REJECTED_PRIMARY_TORQUE_CHANNEL,
+    REJECTED_SECONDARY_TORQUE_CHANNEL, REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK,
+    REJECTED_TORQUE_LIMIT_EXCEEDED, SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT,
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 pub use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
@@ -54,8 +54,8 @@ pub use controller::{
 pub use hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 pub use protocol::{
     CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, ProceedToken,
-    SignedContainmentEventFrame, CAN_FD_MAX_BYTES, MCU_EVENT_SIGNING_DOMAIN,
-    PROCEED_TOKEN_DOMAIN, RECEIPT_SIGNING_DOMAIN,
+    SignedContainmentEventFrame, CAN_FD_MAX_BYTES, MCU_EVENT_SIGNING_DOMAIN, PROCEED_TOKEN_DOMAIN,
+    RECEIPT_SIGNING_DOMAIN,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
@@ -118,7 +118,10 @@ mod contract_tests {
         samples[12].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 50;
         assert!(matches!(
             layer.verify_dual_channel(brake.brake_state(), brake.estop, &samples, now_us),
-            Err(SafetyLayerViolation::ToctouStaleSample { joint_index: 12, .. })
+            Err(SafetyLayerViolation::ToctouStaleSample {
+                joint_index: 12,
+                ..
+            })
         ));
     }
 }

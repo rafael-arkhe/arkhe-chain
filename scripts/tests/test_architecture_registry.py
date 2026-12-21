@@ -694,6 +694,75 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors = guard.validate_excluded_integrations(root, repo_name, registry)
                 self.assertEqual(errors, [], (repo_name, errors))
 
+    def test_juno_cw_hooks_allows_negative_parity_test_in_quadratic_agi(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "test_anchor_relayer_parity.py").write_text(
+                'bad_cw_hooks["cw_hooks_enabled"] = True\n'
+                "assert res_hooks.reason_code == REJECTED_INVALID_TRUST_DECLARATION\n",
+                encoding="utf-8",
+            )
+
+            # O teste negativo de paridade em quadratic-agi deve ser aceito pela allowlist.
+            ok_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/quadratic-agi", registry
+            )
+            self.assertEqual(ok_errors, [], ok_errors)
+
+            # Qualquer referência a cw_hooks em código de produção, manifesto ou outro teste
+            # fora da allowlist continua estritamente bloqueada (fail-closed).
+            prod_dir = root / "packages/arkhe-juno-relayer/src"
+            prod_dir.mkdir(parents=True)
+            (prod_dir / "relayer.py").write_text(
+                "CW_HOOKS_ENABLED = True\n",
+                encoding="utf-8",
+            )
+            (root / "packages/arkhe-juno-relayer/pyproject.toml").write_text(
+                '[project]\nname = "arkhe-juno-relayer"\ndependencies = ["cw-hooks>=0.1"]\n',
+                encoding="utf-8",
+            )
+            (tests_dir / "test_other_relayer.py").write_text(
+                "def test_bad():\n    assert cw_hooks_enabled is False\n",
+                encoding="utf-8",
+            )
+
+            blocked_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/quadratic-agi", registry
+            )
+            self.assertEqual(len(blocked_errors), 3, blocked_errors)
+            self.assertTrue(
+                any(
+                    "packages/arkhe-juno-relayer/src/relayer.py" in e
+                    and "juno-cw-hooks" in e
+                    and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertTrue(
+                any(
+                    "packages/arkhe-juno-relayer/pyproject.toml" in e
+                    and "juno-cw-hooks" in e
+                    and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertTrue(
+                any(
+                    "tests/test_other_relayer.py" in e and "juno-cw-hooks" in e and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertFalse(
+                any("tests/test_anchor_relayer_parity.py" in e for e in blocked_errors),
+                blocked_errors,
+            )
+
     def test_blocks_cosmwasm_supervisor_duplication_in_sibling_repos(self) -> None:
         registry = guard.load_registry(self.registry_path)
         for repo_name in (
@@ -1570,6 +1639,107 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 ),
                 errors,
             )
+
+    def test_satellite_guard_workflows_reject_stale_pin_below_min_rev(self) -> None:
+        """Valida que min_guard_workflow_rev >= 8dfeb6b04 e rejeita pinos obsoletos nos satélites."""
+        registry = guard.load_registry(self.registry_path)
+        min_rev = registry.get("registry", {}).get("min_guard_workflow_rev", "")
+        self.assertRegex(min_rev, r"^[0-9a-f]{40}$")
+
+        floor_rev = "8dfeb6b04753b9b454b28bc9365b98977a45ca56"
+        floor_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", floor_rev, min_rev],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            floor_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} deve ser >= {floor_rev}",
+        )
+
+        head_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", min_rev, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            head_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} deve ser ancestral do HEAD de arkhe-chain",
+        )
+
+        stale_pins = (
+            ("rafael-arkhe/rbb-arkhe", "86ed2c68a74c8514823091987b82b19aa973d46b"),
+            ("rafael-arkhe/arkhe", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+            ("rafael-arkhe/quadratic-agi", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+            ("rafael-arkhe/arkhe-os", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+        )
+        for repo_name, stale_sha in stale_pins:
+            with tempfile.TemporaryDirectory() as tmp:
+                sat_dir = Path(tmp)
+                wf_dir = sat_dir / ".github/workflows"
+                wf_dir.mkdir(parents=True)
+                wf_file = wf_dir / "architecture-registry-guard.yml"
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
+                    "    with:\n"
+                    f"      repo: {repo_name}\n"
+                    f"      registry_ref: {stale_sha}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_satellite_guard_workflow(
+                    sat_dir,
+                    repo_name,
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertTrue(
+                    any(f"pina SHA {stale_sha} abaixo do mínimo canônico" in err for err in errors),
+                    msg=(repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        f"registry_ref={stale_sha} abaixo do mínimo canônico" in err
+                        for err in errors
+                    ),
+                    msg=(repo_name, errors),
+                )
+
+                # Atualizar para min_guard_workflow_rev deve passar com 0 erros.
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                    "    with:\n"
+                    f"      repo: {repo_name}\n"
+                    f"      registry_ref: {min_rev}\n",
+                    encoding="utf-8",
+                )
+                ok_errors = guard.validate_satellite_guard_workflow(
+                    sat_dir,
+                    repo_name,
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertEqual(ok_errors, [], msg=(repo_name, ok_errors))
+
+
+def test_juno_cw_hooks_allows_negative_parity_test_in_quadratic_agi() -> None:
+    """Wrapper de nível de módulo para execução direta via pytest nodeid."""
+    ArchitectureRegistryFailClosedTests(
+        "test_juno_cw_hooks_allows_negative_parity_test_in_quadratic_agi"
+    ).test_juno_cw_hooks_allows_negative_parity_test_in_quadratic_agi()
 
 
 if __name__ == "__main__":

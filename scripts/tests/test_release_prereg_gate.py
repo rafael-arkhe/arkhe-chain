@@ -45,6 +45,9 @@ def _sign_bundle(payload: dict[str, Any], *, signer_identity: str) -> dict[str, 
         "certificate_identity": (
             "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main"
         ),
+        "git_commit": payload.get("commit_sha", COMMIT_SHA),
+        "workload_id": VALID_SHA256,
+        "trusted_base_manifest_sha256": VALID_SHA256,
         "cosign_bundle_path": "bundle.json.sigstore.json",
     }
     return bundle
