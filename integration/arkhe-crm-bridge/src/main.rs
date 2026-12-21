@@ -3,14 +3,18 @@ use arkhe_crm_bridge_cli::{
     salesforce::WriteIntent,
     storage::Store,
     v2::{self, Bundle, Event, Policy, Request},
+    witness::FileCheckpointWitness,
 };
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
+
+const WITNESS_PATH_ENV: &str = "ARKHE_CRM_WITNESS_PATH";
 
 #[derive(Parser)]
 #[command(about = "Signed CRM provenance bridge, protocol v2")]
@@ -104,6 +108,53 @@ fn print<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
+fn resolve_witness_path(witness_path: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(path) = witness_path {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "FAIL_CLOSED: caminho de --witness não pode ser vazio"
+        );
+        return Ok(Some(path));
+    }
+    match std::env::var_os(WITNESS_PATH_ENV) {
+        Some(value) => {
+            anyhow::ensure!(
+                !value.is_empty(),
+                "FAIL_CLOSED: variável de ambiente {WITNESS_PATH_ENV} não pode ser vazia"
+            );
+            Ok(Some(PathBuf::from(value)))
+        }
+        None => Ok(None),
+    }
+}
+fn open_store_with_policy(
+    database: &Path,
+    witness_path: Option<PathBuf>,
+    allow_unwitnessed: bool,
+) -> Result<Store> {
+    let resolved_witness = resolve_witness_path(witness_path)?;
+    match (resolved_witness, allow_unwitnessed) {
+        (Some(path), false) => {
+            anyhow::ensure!(
+                path != database,
+                "FAIL_CLOSED: arquivo da testemunha externa deve ser independente do banco SQLite"
+            );
+            let witness = Arc::new(FileCheckpointWitness::new(path));
+            Store::open_with_witness(database, witness)
+        }
+        (Some(_), true) => {
+            anyhow::bail!(
+                "FAIL_CLOSED: --allow-unwitnessed-dev não pode ser combinado com --witness ou {WITNESS_PATH_ENV}"
+            );
+        }
+        (None, true) => Store::open(database),
+        (None, false) => {
+            anyhow::bail!(
+                "FAIL_CLOSED: testemunha externa obrigatória; informe --witness <caminho> ou {WITNESS_PATH_ENV} (ou use --allow-unwitnessed-dev apenas em desenvolvimento local)"
+            );
+        }
+    }
+}
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::SignWrite {
@@ -167,14 +218,15 @@ fn main() -> Result<()> {
             database,
             policy,
             secret,
-            witness: _,
-            allow_unwitnessed_dev: _,
+            witness,
+            allow_unwitnessed_dev,
         } => {
             let policy: Policy = read(policy)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            print(&Store::open(&database)?.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
+            let mut store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            print(&store.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
         }
         Command::Verify { proof, policy } => {
             v2::verify(&read::<Bundle>(proof)?, &read::<Policy>(policy)?)?;
@@ -184,9 +236,12 @@ fn main() -> Result<()> {
             event_id,
             database,
             policy,
-            witness: _,
-            allow_unwitnessed_dev: _,
-        } => print(&Store::open(&database)?.export(&event_id, &read::<Policy>(policy)?)?)?,
+            witness,
+            allow_unwitnessed_dev,
+        } => {
+            let store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            print(&store.export(&event_id, &read::<Policy>(policy)?)?)?;
+        }
     }
     Ok(())
 }
