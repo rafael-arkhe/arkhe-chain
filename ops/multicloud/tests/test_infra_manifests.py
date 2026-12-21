@@ -32,6 +32,7 @@ ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 
 COMPOSE_FILES = (
     ROOT / "docker-compose.yml",
+    ROOT / "ops/mlops/docker-compose.yml",
     ROOT / "ops/jobplan/docker-compose.yml",
     ROOT / "deploy/federation/docker-compose.yml",
     ROOT / "ops/solana-swap-firewall/docker-compose.yml",
