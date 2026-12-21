@@ -3,7 +3,11 @@
 //! not authenticated ontology versions or externally anchored checkpoints.
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
+use arkhe_rag::retrieval::{
+    Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker, CrossEncoderRequest,
+    CrossEncoderResponse, CrossEncoderTransport, Document, HybridRetriever, OverlapReranker,
+    Reranker,
+};
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
 };
@@ -13,6 +17,113 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Transporte HTTP/HTTPS baseado em `reqwest::blocking` executado em thread dedicada
+/// para operar com segurança dentro de runtimes assíncronos Tokio.
+pub struct ReqwestCrossEncoderTransport {
+    endpoint: String,
+    timeout: Duration,
+    bearer_token: Option<String>,
+}
+
+impl ReqwestCrossEncoderTransport {
+    pub fn new(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            timeout,
+            bearer_token,
+        }
+    }
+}
+
+impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
+    fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+        let endpoint = self.endpoint.clone();
+        let timeout = self.timeout;
+        let bearer_token = self.bearer_token.clone();
+        let payload = request.clone();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
+            let mut req = client.post(&endpoint).json(&payload);
+            if let Some(token) = bearer_token {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "cross-encoder HTTP retornou status {}",
+                    resp.status()
+                ));
+            }
+            resp.json::<CrossEncoderResponse>()
+                .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
+        })
+        .join()
+        .map_err(|_| "thread de chamada do cross-encoder HTTP entrou em pânico".to_string())?
+    }
+}
+
+/// Constrói o `Reranker` configurado por variáveis de ambiente:
+/// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
+/// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
+/// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] com fallback calibrado determinístico;
+/// - `ARKHE_RERANKER=http-fail-closed`: [`CrossEncoderHttpReranker`] sem fallback (fail-closed).
+pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
+    let mode = std::env::var("ARKHE_RERANKER").unwrap_or_else(|_| "calibrated".into());
+    match mode.trim() {
+        "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
+        "overlap" => Ok(Arc::new(OverlapReranker)),
+        "http" | "http-fail-closed" => {
+            let endpoint = std::env::var("ARKHE_RERANKER_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
+                })?;
+            let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| {
+                    v.trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
+                })
+                .transpose()?
+                .unwrap_or(3_000);
+            let timeout = Duration::from_millis(timeout_ms);
+            let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let transport = Arc::new(ReqwestCrossEncoderTransport::new(
+                endpoint.clone(),
+                timeout,
+                bearer_token.clone(),
+            ));
+            let mut reranker =
+                CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
+            if let Some(token) = bearer_token {
+                reranker = reranker.with_bearer_token(token);
+            }
+            if mode.trim() == "http" {
+                reranker = reranker.with_calibrated_fallback();
+            }
+            Ok(Arc::new(reranker))
+        }
+        other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InclusionProof {
@@ -84,7 +195,9 @@ impl ChunkEvidence {
 
 struct TenantSnapshot {
     retriever: HybridRetriever,
-    leaves: Vec<Vec<u8>>,
+    leaf_count: usize,
+    mmr: Mmr,
+    content_digests: Vec<Digest32>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
     checkpoint: Option<SignedSnapshotCheckpoint>,
@@ -93,6 +206,7 @@ struct TenantSnapshot {
 pub struct InvariantRetriever<S> {
     dense: S,
     snapshots: BTreeMap<String, TenantSnapshot>,
+    reranker: Arc<dyn Reranker>,
 }
 
 impl<S: ChunkStore> InvariantRetriever<S> {
@@ -131,19 +245,37 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .documents()
                 .map(|d| leaf(&tenant, &d.id, &d.text))
                 .collect();
-            let root = Mmr::from_raw_leaves(&leaves).root();
+            let leaf_count = leaves.len();
+            let content_digests: Vec<Digest32> = leaves
+                .iter()
+                .map(|bytes| Digest32::blake3(b"AKG:INVARIANT:CHUNK-DIGEST:v1\0", bytes))
+                .collect();
+            let mmr = Mmr::from_raw_leaves(&leaves);
+            let root = mmr.root();
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
                     retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
-                    leaves,
+                    leaf_count,
+                    mmr,
+                    content_digests,
                     positions,
                     root,
                     checkpoint: None,
                 },
             );
         }
-        Ok(Self { dense, snapshots })
+        Ok(Self {
+            dense,
+            snapshots,
+            reranker: Arc::new(CalibratedScoreReranker::default()),
+        })
+    }
+
+    /// Substitui o `Reranker` aplicado após a fusão RRF.
+    pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>) -> Self {
+        self.reranker = reranker;
+        self
     }
 
     /// Attach signed corpus snapshot checkpoints (keyed by tenant id) verified against `trust`.
@@ -157,7 +289,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let cp = checkpoints
                 .get(tenant)
                 .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
-            cp.verify(tenant, &snapshot.root, Some(snapshot.leaves.len()), trust)?;
+            cp.verify(tenant, &snapshot.root, Some(snapshot.leaf_count), trust)?;
             snapshot.checkpoint = Some(cp.clone());
         }
         Ok(self)
@@ -168,7 +300,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
     }
 
     pub fn snapshot_leaf_count(&self, tenant: &str) -> Option<usize> {
-        self.snapshots.get(tenant).map(|s| s.leaves.len())
+        self.snapshots.get(tenant).map(|s| s.leaf_count)
     }
 
     pub fn snapshot_checkpoint(&self, tenant: &str) -> Option<&SignedSnapshotCheckpoint> {
@@ -221,7 +353,9 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = OverlapReranker.rerank(query, fused, &snapshot.retriever.lexical)?;
+        let mut ranked = self
+            .reranker
+            .rerank(query, fused, &snapshot.retriever.lexical)?;
         ranked.truncate(k);
         for hit in ranked {
             let document = snapshot
@@ -230,9 +364,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .document(&hit.id)
                 .ok_or("unknown fused document")?;
             let position = snapshot.positions[&hit.id];
-            let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
-            let root = mmr.root();
-            let proof = mmr
+            let proof = snapshot
+                .mmr
                 .generate_proof(position)
                 .map_err(|e| format!("inclusion: {e:?}"))?;
             batch.chunks.push(StoredChunk {
@@ -244,14 +377,11 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 tenant_id: tenant.into(),
                 id: hit.id,
                 text: document.text.clone(),
-                content_digest: Digest32::blake3(
-                    b"AKG:INVARIANT:CHUNK-DIGEST:v1\0",
-                    &snapshot.leaves[position],
-                ),
+                content_digest: snapshot.content_digests[position],
                 inclusion_proof: InclusionProof {
-                    root,
+                    root: snapshot.root,
                     leaf_index: position,
-                    leaf_count: snapshot.leaves.len(),
+                    leaf_count: snapshot.leaf_count,
                     proof,
                 },
                 snapshot_checkpoint: snapshot.checkpoint.clone(),
