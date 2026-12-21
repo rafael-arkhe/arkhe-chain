@@ -4,8 +4,12 @@
 //! opaque evidence IDs, and the signed corpus snapshot checkpoint — never raw queries,
 //! answers, or document chunks.
 
+use crate::events::SagaCompensator;
 use crate::pipeline::AskResponse;
-use arkhe_custody::bundle::{CustodyCommitRequest, CustodyCommitResponse, MultiRailCustodyBundle};
+use arkhe_custody::bundle::{
+    CustodyCommitRequest, CustodyCommitResponse, CustodyCompensateRequest,
+    CustodyCompensateResponse, MultiRailCustodyBundle,
+};
 use async_trait::async_trait;
 use std::time::Duration;
 
@@ -18,6 +22,17 @@ pub trait CustodyClient: Send + Sync {
         tenant_id: &str,
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, String>;
+
+    /// Aciona compensação semântica idempotente (`POST /v1/custody/proofs/{receipt_id}/compensate`)
+    /// vinculada à chave `saga_id = commitment_digest_hex`.
+    async fn compensate(
+        &self,
+        _tenant_id: &str,
+        _receipt_id: &str,
+        _req: &CustodyCompensateRequest,
+    ) -> Result<CustodyCompensateResponse, String> {
+        Err("custody client does not support semantic compensation".into())
+    }
 }
 
 /// Authenticated HTTP client calling `arkhe-custody` (`POST /v1/custody/commit` and
@@ -116,6 +131,54 @@ impl CustodyClient for HttpCustodyClient {
             .await
             .map(Some)
             .map_err(|e| format!("invalid custody proof JSON: {e}"))
+    }
+
+    async fn compensate(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+        req: &CustodyCompensateRequest,
+    ) -> Result<CustodyCompensateResponse, String> {
+        let url = format!(
+            "{}/v1/custody/proofs/{receipt_id}/compensate",
+            self.base_url
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .header("x-tenant-id", tenant_id)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("custody compensate HTTP error: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("custody compensate rejected ({status}): {body}"));
+        }
+        resp.json::<CustodyCompensateResponse>()
+            .await
+            .map_err(|e| format!("invalid custody compensate response JSON: {e}"))
+    }
+}
+
+#[async_trait]
+impl SagaCompensator for HttpCustodyClient {
+    async fn compensate(
+        &self,
+        tenant_id: &str,
+        saga_id: &str,
+        custody_receipt_id: &str,
+        stage: &str,
+        reason: &str,
+    ) -> Result<CustodyCompensateResponse, String> {
+        let req = CustodyCompensateRequest {
+            saga_id: saga_id.to_string(),
+            stage: stage.to_string(),
+            reason: reason.to_string(),
+        };
+        <Self as CustodyClient>::compensate(self, tenant_id, custody_receipt_id, &req).await
     }
 }
 

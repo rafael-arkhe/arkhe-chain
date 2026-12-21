@@ -2,7 +2,7 @@
 
 use crate::bundle::{
     decode_hex32, BitcoinAnchorReceipt, CustodyCommitRequest, CustodyCommitResponse,
-    MultiRailCustodyBundle,
+    CustodyCompensateRequest, CustodyCompensateResponse, CustodySagaStatus, MultiRailCustodyBundle,
 };
 use crate::revocation::{embed_revocation_collateral_into_token, RevocationFetcher};
 use crate::store::CustodyStore;
@@ -564,6 +564,8 @@ impl CustodyService {
             revocation_collateral,
             rekor_witness,
             bitcoin_anchor,
+            saga_status: None,
+            compensation_tombstone: None,
         };
 
         self.store.insert_bundle(&bundle).await?;
@@ -679,6 +681,31 @@ impl CustodyService {
         Ok(bundle)
     }
 
+    /// Registra compensação semântica idempotente (tombstone assinado) para um recibo de custódia.
+    pub async fn compensate_proof(
+        &self,
+        _tenant_id: &str,
+        _receipt_id: &str,
+        _req: CustodyCompensateRequest,
+    ) -> Result<CustodyCompensateResponse, CustodyError> {
+        Err(CustodyError::Storage(
+            "saga semantic compensation not implemented yet".into(),
+        ))
+    }
+
+    /// Transiciona um recibo com falha parcial de ancoragem para `CompensationRequired`.
+    pub async fn mark_compensation_required(
+        &self,
+        _tenant_id: &str,
+        _receipt_id: &str,
+        _stage: &'static str,
+        _reason: &'static str,
+    ) -> Result<CustodySagaStatus, CustodyError> {
+        Err(CustodyError::Storage(
+            "saga quarantine transition not implemented yet".into(),
+        ))
+    }
+
     /// Checks whether the backing custody store responds to a lightweight connectivity ping.
     pub async fn check_store_health(&self) -> bool {
         self.store.ping().await.is_ok()
@@ -786,6 +813,10 @@ pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
         .route(
             "/v1/custody/proofs/{receipt_id}/anchor",
             post(anchor_proof_handler),
+        )
+        .route(
+            "/v1/custody/proofs/{receipt_id}/compensate",
+            post(compensate_proof_handler),
         )
         .with_state(state)
 }
@@ -906,6 +937,35 @@ async fn anchor_proof_handler(
     };
     match state.service.anchor_existing(&tenant_id, &receipt_id).await {
         Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn compensate_proof_handler(
+    State(state): State<Arc<CustodyAppState>>,
+    headers: HeaderMap,
+    Path(receipt_id): Path<String>,
+    Json(req): Json<CustodyCompensateRequest>,
+) -> Response {
+    if !state.authorize(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "unauthorized".into(),
+            }),
+        )
+            .into_response();
+    }
+    let tenant_id = match extract_tenant_header(&headers) {
+        Ok(t) => t,
+        Err(err) => return error_response(err),
+    };
+    match state
+        .service
+        .compensate_proof(&tenant_id, &receipt_id, req)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => error_response(err),
     }
 }

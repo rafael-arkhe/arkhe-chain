@@ -1237,6 +1237,64 @@ impl AskCustodyConfig {
     }
 }
 
+/// Estados explícitos da máquina de estados Saga entre `arkhe-ask`, `arkhe-custody` e âncoras.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SagaState {
+    PendingCustody,
+    CustodyCommitted,
+    Anchored,
+    CompensationRequired,
+    Compensated,
+}
+
+impl SagaState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingCustody => "pending_custody",
+            Self::CustodyCommitted => "custody_committed",
+            Self::Anchored => "anchored",
+            Self::CompensationRequired => "compensation_required",
+            Self::Compensated => "compensated",
+        }
+    }
+}
+
+impl std::fmt::Display for SagaState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SagaState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending_custody" => Ok(Self::PendingCustody),
+            "custody_committed" => Ok(Self::CustodyCommitted),
+            "anchored" => Ok(Self::Anchored),
+            "compensation_required" => Ok(Self::CompensationRequired),
+            "compensated" => Ok(Self::Compensated),
+            other => Err(format!("estado Saga inválido: {other}")),
+        }
+    }
+}
+
+/// Contrato de compensação semântica idempotente vinculado à chave ponta a ponta
+/// `saga_id = commitment_digest_hex`.
+#[async_trait]
+pub trait SagaCompensator: Send + Sync {
+    async fn compensate(
+        &self,
+        tenant_id: &str,
+        saga_id: &str,
+        custody_receipt_id: &str,
+        stage: &str,
+        reason: &str,
+    ) -> Result<arkhe_custody::bundle::CustodyCompensateResponse, String>;
+}
+
 #[async_trait]
 pub trait ProofJournal: Send + Sync {
     async fn record(&self, proof: &CitationProof) -> Result<String, String>;
@@ -1259,6 +1317,20 @@ pub trait ProofJournal: Send + Sync {
     ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
         let receipt_id = self.record(proof).await?;
         Ok((receipt_id, None))
+    }
+
+    /// Atualiza o estado da máquina de estados Saga no outbox para o evento informado,
+    /// vinculando `saga_id = commitment_digest_hex`, `custody_receipt_id` e motivo de compensação.
+    async fn record_saga_transition(
+        &self,
+        _tenant_id: &str,
+        _event_id: &str,
+        _saga_id: &str,
+        _state: SagaState,
+        _custody_receipt_id: Option<&str>,
+        _compensation_reason: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -3319,6 +3391,42 @@ impl ProofJournal for PgProofJournal {
     ) -> Result<Option<AskAnchorCustodyProof>, String> {
         self.record(proof).await?;
         Ok(None)
+    }
+
+    async fn record_saga_transition(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+        saga_id: &str,
+        state: SagaState,
+        custody_receipt_id: Option<&str>,
+        compensation_reason: Option<&str>,
+    ) -> Result<(), String> {
+        let mut tx = self.pool.begin_tenant(tenant_id).await?;
+        let res = sqlx::query(
+            "UPDATE ask_verified_outbox \
+             SET saga_id = $3, \
+                 saga_state = $4, \
+                 custody_receipt_id = COALESCE($5, custody_receipt_id), \
+                 compensation_reason = COALESCE($6, compensation_reason) \
+             WHERE tenant_id = $1 AND event_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(event_id)
+        .bind(saga_id)
+        .bind(state.as_str())
+        .bind(custody_receipt_id)
+        .bind(compensation_reason)
+        .execute(tx.conn())
+        .await
+        .map_err(|e| format!("falha ao atualizar estado Saga no outbox: {e}"))?;
+        if res.rows_affected() != 1 {
+            return Err(format!(
+                "evento de outbox não encontrado para atualização Saga: {event_id}"
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 

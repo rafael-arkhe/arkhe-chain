@@ -1,9 +1,12 @@
-use arkhe_ask::custody_client::HttpCustodyClient;
-use arkhe_ask::pipeline::{AskResponse, ChunkStore, StoredChunk};
+use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
+use arkhe_ask::events::{ProofJournal, SagaState};
+use arkhe_ask::pipeline::{AskResponse, ChunkStore, CitationProof, StoredChunk};
 use arkhe_ask::providers::{invariant::InvariantRetriever, EchoProvider};
-use arkhe_ask::router_with_custody;
+use arkhe_ask::{router_with_custody, router_with_readiness_and_custody, ReadinessState};
 use arkhe_custody::bundle::{
-    verify_custody_bundle_offline, MultiRailCustodyBundle, OfflineCustodyTrust,
+    canonical_tombstone_digest, verify_custody_bundle_offline, CustodyCommitRequest,
+    CustodyCommitResponse, CustodyCompensateRequest, CustodyCompensateResponse, CustodySagaStatus,
+    MultiRailCustodyBundle, OfflineCustodyTrust,
 };
 use arkhe_custody::revocation::{RevocationCollateral, RevocationFetcher};
 use arkhe_custody::service::{
@@ -334,4 +337,288 @@ fn arkhe_ask_binary_rejects_raw_rekor_signing_key_env_var() {
         stderr.contains("ARKHE_ASK_REKOR_SIGNING_KEY_HEX"),
         "expected ARKHE_ASK_REKOR_SIGNING_KEY_HEX diagnostic on stderr, got: {stderr}"
     );
+}
+
+struct CountingCustodyClient {
+    inner: HttpCustodyClient,
+    commit_calls: Arc<std::sync::atomic::AtomicUsize>,
+    last_receipt_id: Arc<tokio::sync::Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl CustodyClient for CountingCustodyClient {
+    async fn commit(&self, req: &CustodyCommitRequest) -> Result<CustodyCommitResponse, String> {
+        self.commit_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = self.inner.commit(req).await?;
+        *self.last_receipt_id.lock().await = Some(resp.receipt_id.clone());
+        Ok(resp)
+    }
+
+    async fn get_proof(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<MultiRailCustodyBundle>, String> {
+        self.inner.get_proof(tenant_id, receipt_id).await
+    }
+
+    async fn compensate(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+        req: &CustodyCompensateRequest,
+    ) -> Result<CustodyCompensateResponse, String> {
+        self.inner.compensate(tenant_id, receipt_id, req).await
+    }
+}
+
+struct FailingOutboxJournal;
+
+#[async_trait]
+impl ProofJournal for FailingOutboxJournal {
+    async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+        Err("simulated_outbox_db_unavailable".into())
+    }
+}
+
+#[derive(Default)]
+struct SagaRecordingJournal {
+    transitions: Arc<tokio::sync::Mutex<Vec<(String, SagaState, Option<String>)>>>,
+    fail_on_committed: bool,
+}
+
+#[async_trait]
+impl ProofJournal for SagaRecordingJournal {
+    async fn record(&self, proof: &CitationProof) -> Result<String, String> {
+        Ok(format!("evt-{}", proof.record_digest.to_hex()))
+    }
+
+    async fn record_saga_transition(
+        &self,
+        _tenant_id: &str,
+        _event_id: &str,
+        saga_id: &str,
+        state: SagaState,
+        custody_receipt_id: Option<&str>,
+        _compensation_reason: Option<&str>,
+    ) -> Result<(), String> {
+        self.transitions.lock().await.push((
+            saga_id.to_string(),
+            state,
+            custody_receipt_id.map(ToOwned::to_owned),
+        ));
+        if self.fail_on_committed && state == SagaState::CustodyCommitted {
+            return Err("simulated_outbox_update_failure_after_custody_commit".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ask_outbox_saga_reconciles_or_compensates_after_partial_custody_failure() {
+    use ed25519_dalek::{Signature as Ed25519Signature, Verifier as _, VerifyingKey};
+
+    let snapshot_sk = SigningKey::from_bytes(&[0x45; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let kms_vk = kms_sk.verifying_key().to_bytes();
+
+    let root_seed = [0x65u8; 32];
+    let leaf_seed = [0x66u8; 32];
+    let gen_time = 1_770_000_000u64;
+    let (root_der, leaf_der) =
+        build_p256_tsa_chain_from_seeds(&root_seed, &leaf_seed, gen_time - 3600, gen_time + 86_400)
+            .unwrap();
+    let crl_der =
+        build_p256_crl_der(&root_der, &root_seed, gen_time - 60, gen_time + 86_400, &[]).unwrap();
+
+    let custody_store = Arc::new(InMemoryCustodyStore::default());
+    let custody_service = Arc::new(CustodyService::new(
+        custody_store.clone(),
+        snapshot_trust.clone(),
+        Arc::new(LocalKmsSigner(kms_sk)),
+        Arc::new(LocalTsaClient {
+            root_der: root_der.clone(),
+            leaf_der,
+            leaf_seed,
+            gen_time,
+        }),
+        vec![root_der],
+        Arc::new(StaticCrlFetcher(crl_der)),
+        None,
+        None,
+    ));
+    let custody_app = build_custody_router(Arc::new(CustodyAppState {
+        service: Arc::clone(&custody_service),
+        bearer_token: "ask-saga-token".into(),
+    }));
+    let custody_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let custody_port = custody_listener.local_addr().unwrap().port();
+    let custody_handle = tokio::spawn(async move {
+        let _ = axum::serve(custody_listener, custody_app).await;
+    });
+
+    // Cenário 1 (outbox-first): falha no outbox ANTES de custody.commit impede commit órfão.
+    let commit_calls_1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client_1 = Arc::new(CountingCustodyClient {
+        inner: HttpCustodyClient::new(
+            format!("http://127.0.0.1:{custody_port}"),
+            "ask-saga-token",
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        commit_calls: Arc::clone(&commit_calls_1),
+        last_receipt_id: Arc::new(tokio::sync::Mutex::new(None)),
+    });
+    let app_outbox_fail = router_with_readiness_and_custody(
+        Box::new(build_signed_retriever(&snapshot_sk, snapshot_trust.clone())),
+        Box::new(EchoProvider),
+        None,
+        Some(Arc::new(FailingOutboxJournal)),
+        Some(client_1),
+        Some(snapshot_trust.clone()),
+        ReadinessState::default(),
+    );
+    let resp_1 = app_outbox_fail
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ask")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-tenant-id", "tenant-alpha")
+                .body(Body::from(
+                    r#"{"query":"Article 5 requires explicit retention windows?"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_1.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        commit_calls_1.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "outbox-first Saga must NOT call custody.commit when outbox persistence fails"
+    );
+
+    // Cenário 2: outbox grava PendingCustody, custody.commit sucede, mas atualização final falha
+    // -> aciona compensação semântica idempotente em arkhe-custody com tombstone assinado + métrica.
+    let commit_calls_2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let last_receipt_id = Arc::new(tokio::sync::Mutex::new(None));
+    let client_2 = Arc::new(CountingCustodyClient {
+        inner: HttpCustodyClient::new(
+            format!("http://127.0.0.1:{custody_port}"),
+            "ask-saga-token",
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        commit_calls: Arc::clone(&commit_calls_2),
+        last_receipt_id: Arc::clone(&last_receipt_id),
+    });
+    let transitions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let journal_2 = Arc::new(SagaRecordingJournal {
+        transitions: Arc::clone(&transitions),
+        fail_on_committed: true,
+    });
+    let app_partial_fail = router_with_readiness_and_custody(
+        Box::new(build_signed_retriever(&snapshot_sk, snapshot_trust.clone())),
+        Box::new(EchoProvider),
+        None,
+        Some(journal_2),
+        Some(client_2),
+        Some(snapshot_trust),
+        ReadinessState::default(),
+    );
+    let resp_2 = app_partial_fail
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ask")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-tenant-id", "tenant-alpha")
+                .body(Body::from(
+                    r#"{"query":"Article 5 requires explicit retention windows?"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(commit_calls_2.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let recorded = transitions.lock().await.clone();
+    assert!(
+        recorded.len() >= 3,
+        "expected PendingCustody -> CustodyCommitted (failed) -> Compensated transitions, got {recorded:?}"
+    );
+    assert_eq!(recorded[0].1, SagaState::PendingCustody);
+    assert_eq!(
+        recorded[0].0.len(),
+        64,
+        "saga_id must be 64-hex commitment_digest_hex"
+    );
+    assert_eq!(recorded[1].1, SagaState::CustodyCommitted);
+    assert_eq!(recorded[2].1, SagaState::Compensated);
+
+    let receipt_id = last_receipt_id
+        .lock()
+        .await
+        .clone()
+        .expect("custody receipt_id must have been issued before reconciliation failure");
+    let bundle = custody_service
+        .get_proof("tenant-alpha", &receipt_id)
+        .await
+        .unwrap()
+        .expect("custody bundle must remain auditable with tombstone");
+    assert_eq!(bundle.saga_status, Some(CustodySagaStatus::Compensated));
+    let tombstone = bundle
+        .compensation_tombstone
+        .as_ref()
+        .expect("semantic compensation must attach signed CompensationTombstone");
+    assert_eq!(tombstone.saga_id, bundle.commitment_digest_hex);
+    assert_eq!(tombstone.receipt_id, receipt_id);
+
+    let expected_digest = canonical_tombstone_digest(
+        &tombstone.saga_id,
+        &tombstone.receipt_id,
+        &tombstone.stage,
+        &tombstone.reason,
+    );
+    assert_eq!(tombstone.tombstone_digest_hex, hex::encode(expected_digest));
+    let sig_bytes = STANDARD.decode(&tombstone.kms_signature_b64).unwrap();
+    let sig = Ed25519Signature::from_slice(&sig_bytes).unwrap();
+    VerifyingKey::from_bytes(&kms_vk)
+        .unwrap()
+        .verify(&expected_digest, &sig)
+        .expect("tombstone KMS signature must verify offline");
+
+    let metrics_resp = app_partial_fail
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_text.contains("arkhe_saga_compensation_total"),
+        "expected arkhe_saga_compensation_total in /metrics, got:\n{metrics_text}"
+    );
+
+    custody_handle.abort();
 }

@@ -59,6 +59,9 @@ pub const ACAL_OTLP_METER_NAME: &str = "arkhe-acal";
 /// Atributo OTLP/Prometheus de serviço preservado nas regras de `ops/prometheus/slo-rules.yml`.
 pub const ACAL_SERVICE_ATTR: &str = "service";
 
+/// Contador Prometheus canônico para compensações/quarentenas Saga entre `arkhe-ask`, `arkhe-custody` e âncoras.
+pub const SAGA_COMPENSATION_TOTAL_METRIC: &str = "arkhe_saga_compensation_total";
+
 /// Atributo OTLP/Prometheus de módulo ablatável (`arkhe_acal_ablation_module_active`).
 pub const ACAL_MODULE_ATTR: &str = "module";
 
@@ -599,6 +602,25 @@ pub fn record_rpc_request(
         "rpc_status" => normalized_status,
     )
     .record(duration.as_secs_f64());
+}
+
+/// Registra incremento da métrica Prometheus `arkhe_saga_compensation_total{stage,reason}`
+/// com rótulos de baixa cardinalidade para divergências/compensações Saga.
+pub fn record_saga_compensation(stage: &'static str, reason: &'static str) {
+    let _ = prometheus_handle();
+    static DESCRIBED: OnceLock<()> = OnceLock::new();
+    DESCRIBED.get_or_init(|| {
+        metrics::describe_counter!(
+            SAGA_COMPENSATION_TOTAL_METRIC,
+            "Total de transições de compensação/quarentena Saga entre arkhe-ask, arkhe-custody e âncoras externas"
+        );
+    });
+    metrics::counter!(
+        SAGA_COMPENSATION_TOTAL_METRIC,
+        "stage" => stage,
+        "reason" => reason,
+    )
+    .increment(1);
 }
 
 /// Records the active/lesioned gauge for a single canonical ACAL ablation module
