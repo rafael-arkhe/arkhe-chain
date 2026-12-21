@@ -24,6 +24,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_POLICY_REVOKED = keccak256("REJECTED_POLICY_REVOKED");
     bytes32 internal constant REJECTED_POLICY_MODEL_MISMATCH = keccak256("REJECTED_POLICY_MODEL_MISMATCH");
     bytes32 internal constant REJECTED_POLICY_SCOPE_MISMATCH = keccak256("REJECTED_POLICY_SCOPE_MISMATCH");
+    bytes32 internal constant REJECTED_STALE_POLICY_EPOCH = keccak256("REJECTED_STALE_POLICY_EPOCH");
     bytes32 internal constant REJECTED_GAS_LIMIT_EXCEEDED = keccak256("REJECTED_GAS_LIMIT_EXCEEDED");
 
     // Códigos de rejeição da extensão on-chain de verificação de passos HTN (Stage 1/3).
@@ -86,6 +87,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION = keccak256("REJECTED_INVALID_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
     bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
+    bytes32 internal constant REJECTED_WORKLOAD_ID_MISMATCH = keccak256("REJECTED_WORKLOAD_ID_MISMATCH");
 
     // Códigos canônicos do portão de identidade OpenAC+ G0 (Fase 0).
     bytes32 internal constant REJECTED_MISSING_IDENTITY_PROOF = keccak256("REJECTED_MISSING_IDENTITY_PROOF");
@@ -106,6 +108,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_SEAM_S7_MISSING = keccak256("REJECTED_SEAM_S7_MISSING");
     bytes32 internal constant REJECTED_SEAM_S7_FAILED = keccak256("REJECTED_SEAM_S7_FAILED");
     bytes32 internal constant REJECTED_SEAM_S7_REVOKED = keccak256("REJECTED_SEAM_S7_REVOKED");
+    bytes32 internal constant REJECTED_MISSING_PREREG_REFUTATION = keccak256("REJECTED_MISSING_PREREG_REFUTATION");
 
     // Códigos canônicos da integração BitLLM Fase 0 (validação de recibos de inferência na camada G4).
     bytes32 internal constant REJECTED_INVALID_INFERENCE_RECEIPT = keccak256("REJECTED_INVALID_INFERENCE_RECEIPT");

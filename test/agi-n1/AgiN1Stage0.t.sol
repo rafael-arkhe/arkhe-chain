@@ -165,6 +165,24 @@ contract RevertingSafetyPlaneStage0 is ISafetyPlane {
     function isAuthorizedAttendant(address) external pure override returns (bool) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
+
+    function isStrictContextAllowed(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function evaluateStrictAction(StrictSafetyContext calldata, bytes calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
 }
 
 contract AgiN1Stage0Test is Test {

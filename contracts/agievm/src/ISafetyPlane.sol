@@ -43,6 +43,22 @@ interface ISafetyPlane is IGuardianHierarchy {
         bool lgpdAnonymizationOpinion;
     }
 
+    /// @notice Contexto estrito vinculado ao ambiente de execução (fail-closed contra entradas OOD ou omissas).
+    /// @dev Nenhum campo crítico pode ser omitido ou zerado; qualquer divergência de política, cadeia, escopo,
+    ///      signatário, teto de gás ou conformidade resulta em veto determinístico.
+    struct StrictSafetyContext {
+        bytes32 proposalHash;
+        bytes32 modelId;
+        bytes32 signerKey;
+        bytes32 actionScope;
+        bytes32 policyId;
+        uint256 policyVersion;
+        uint256 chainId;
+        uint256 requestedMaxGas;
+        bytes32 actionType;
+        ComplianceContext compliance;
+    }
+
     /// @notice Emitido quando uma nova época atômica de política é efetivada em transação única.
     event AtomicPolicyEpochCommitted(
         uint64 indexed epochId,
@@ -186,6 +202,28 @@ interface ISafetyPlane is IGuardianHierarchy {
         bytes calldata payload,
         ComplianceContext calldata compliance
     ) external view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
+
+    /// @notice Avaliação somente leitura sob `StrictSafetyContext` (fail-closed, sem aprovação por omissão).
+    /// @param ctx Contexto estrito completo da proposta, política, cadeia, escopo, gás e conformidade.
+    /// @param payload Carga útil pseudonimizada submetida para guarda anti-PII bruto.
+    /// @return allowed Verdadeiro apenas quando todos os invariantes de segurança e conformidade são satisfeitos.
+    /// @return reasonCode Código canônico `APPROVED`, `SAFETY_VETO`, `SAFETY_HOLD` ou `REJECTED_*`.
+    /// @return vetoReason Razão detalhada do veto quando rejeitada (`bytes32(0)` se aprovada).
+    function isStrictContextAllowed(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        view
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
+
+    /// @notice Avaliação transacional sob `StrictSafetyContext` (fail-closed, sem aprovação por omissão).
+    /// @dev Emite `SafetyVetoRecorded` em caso de rejeição e nunca muta o orçamento de rate-limit.
+    /// @param ctx Contexto estrito completo da proposta, política, cadeia, escopo, gás e conformidade.
+    /// @param payload Carga útil pseudonimizada submetida para guarda anti-PII bruto.
+    /// @return allowed Verdadeiro apenas quando todos os invariantes de segurança e conformidade são satisfeitos.
+    /// @return reasonCode Código canônico `APPROVED`, `SAFETY_VETO`, `SAFETY_HOLD` ou `REJECTED_*`.
+    /// @return vetoReason Razão detalhada do veto quando rejeitada (`bytes32(0)` se aprovada).
+    function evaluateStrictAction(StrictSafetyContext calldata ctx, bytes calldata payload)
+        external
+        returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
 }
 
 /// @title ISafetyPlaneV2
@@ -195,4 +233,56 @@ interface ISafetyPlaneV2 is ISafetyPlane {
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
     /// @return maxGas Teto de gás configurado (0 indica ausência de teto explícito).
     function effectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
+}
+
+/// @title ISafetyPlaneV3
+/// @notice Extensão retrocompatível de `ISafetyPlaneV2` com transição atômica em duas fases (`stage`/`activate`)
+///         para bundles imutáveis `AtomicPolicyEpoch`.
+interface ISafetyPlaneV3 is ISafetyPlaneV2 {
+    /// @notice Emitido quando um bundle `AtomicPolicyEpoch` candidato é gravado em staging (inativo).
+    event PolicyEpochStaged(
+        uint256 indexed epochId,
+        bytes32 indexed policyId,
+        uint256 indexed policyVersion,
+        bool requireRegisteredClaim,
+        bool requireActionScope
+    );
+
+    /// @notice Emitido quando um bundle `AtomicPolicyEpoch` staged é promovido atomicamente para ativo.
+    event PolicyEpochActivated(
+        uint256 indexed previousEpochId,
+        uint256 indexed activeEpochId,
+        bytes32 indexed policyId,
+        uint256 policyVersion,
+        bool requireRegisteredClaim,
+        bool requireActionScope
+    );
+
+    /// @notice Grava um candidato imutável `AtomicPolicyEpoch` sem ativá-lo.
+    /// @param policyId Identificador da política no `AegisPolicyRegistry`.
+    /// @param policyVersion Versão da política no `AegisPolicyRegistry`.
+    /// @param requireRegisteredClaim Exigência de alegação tipada registrada para `proposalHash`.
+    /// @param requireActionScope Exigência estrita de `actionScope != bytes32(0)` quando a política define escopo.
+    /// @return epochId Identificador monotônico do bundle gravado em staging.
+    function stagePolicyEpoch(
+        bytes32 policyId,
+        uint256 policyVersion,
+        bool requireRegisteredClaim,
+        bool requireActionScope
+    ) external returns (uint256 epochId);
+
+    /// @notice Promove atomicamente um `epochId` staged para `activeEpochId` em uma única escrita de storage.
+    /// @dev Reverte se `policyRegistry.isPolicyVersionActive` falhar no momento da ativação e preserva
+    ///      integralmente todos os vetos e estados `HOLD` pendentes.
+    /// @param epochId Identificador do bundle previamente gravado via `stagePolicyEpoch`.
+    function activatePolicyEpoch(uint256 epochId) external;
+
+    /// @notice Retorna o identificador do bundle `AtomicPolicyEpoch` atualmente ativo (`0` se nenhum foi ativado).
+    function activeEpochId() external view returns (uint256);
+
+    /// @notice Retorna o bundle `AtomicPolicyEpoch` gravado para `epochId`.
+    function getPolicyEpoch(uint256 epochId) external view returns (AtomicPolicyEpoch memory);
+
+    /// @notice Retorna o bundle `AtomicPolicyEpoch` atualmente ativo.
+    function getActivePolicyEpoch() external view returns (AtomicPolicyEpoch memory);
 }

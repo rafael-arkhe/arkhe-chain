@@ -23,9 +23,10 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
   assert.deepEqual(defaultDirectives.get("default-src"), ["'self'"]);
   assert.deepEqual(defaultDirectives.get("font-src"), ["'self'"]);
   assert.deepEqual(defaultDirectives.get("script-src"), ["'self'"]);
+  assert.deepEqual(defaultDirectives.get("script-src-attr"), ["'none'"]);
   assert.deepEqual(defaultDirectives.get("frame-ancestors"), ["'none'"]);
   assert.deepEqual(defaultDirectives.get("object-src"), ["'none'"]);
-  assert.deepEqual(defaultDirectives.get("base-uri"), ["'self'"]);
+  assert.deepEqual(defaultDirectives.get("base-uri"), ["'none'"]);
 
   const preflightCsp = buildOfflineCsp({
     allowInlineScript: true,
@@ -37,6 +38,7 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
     [
       "default-src 'self'",
       "script-src 'self' 'unsafe-inline'",
+      "script-src-attr 'none'",
       "style-src 'self' 'unsafe-inline'",
       "font-src 'self'",
       "img-src 'self' data: blob:",
@@ -44,7 +46,7 @@ test("buildOfflineCsp gera CSP offline estrita com font-src 'self' e reproduz Pr
       "worker-src 'self' blob:",
       "connect-src 'self' http://127.0.0.1:* http://localhost:*",
       "frame-ancestors 'none'",
-      "base-uri 'self'",
+      "base-uri 'none'",
       "object-src 'none'",
       "form-action 'self'",
     ].join("; "),

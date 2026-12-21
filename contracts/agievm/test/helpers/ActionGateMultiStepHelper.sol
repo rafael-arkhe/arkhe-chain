@@ -45,6 +45,7 @@ library ActionGateMultiStepHelper {
         req.planId = params.planId;
         req.stepIndex = params.stepIndex;
         req.parentReceiptHash = params.parentReceiptHash;
+        req.policyEpoch = gate.safetyPlane().currentPolicyEpoch().epochId;
 
         bytes32 digest = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = VM.sign(params.signerPk, digest);

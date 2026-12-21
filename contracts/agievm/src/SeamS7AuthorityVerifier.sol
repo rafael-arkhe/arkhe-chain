@@ -58,7 +58,7 @@ interface ISeamS7OperationalEnvelope {
     /// @notice Calcula o digest determinístico de um `OperationalEnvelope`.
     function computeEnvelopeDigest(OperationalEnvelope calldata envelope) external pure returns (bytes32);
 
-    /// @notice Calcula o digest determinístico do atestado `AuthorityToken` vinculado ao `envelopeDigest`.
+    /// @notice Calcula o digest determinístico do atestado `AuthorityToken` vinculado ao `envelopeDigest` e ao `preregRefutationHash`.
     function computeAuthorityDigestWithEnvelope(
         bytes32 proposalHash,
         bytes32 modelId,
@@ -66,31 +66,21 @@ interface ISeamS7OperationalEnvelope {
         bytes32 signerKey,
         bytes32 commitCertificateDigest,
         uint64 expiresAt,
-        bytes32 envelopeDigest
+        bytes32 envelopeDigest,
+        bytes32 preregRefutationHash
     ) external pure returns (bytes32);
 
     /// @notice Autoriza ou remove um contrato/serviço enforcer apto a executar `enforceSeamS7WithEnvelope`.
     function setAuthorizedEnforcer(address enforcer, bool allowed) external;
 
-    /// @notice Registra um atestado de autoridade vinculado explicitamente a um `OperationalEnvelope`.
-    function registerAuthorityWithEnvelope(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 tokenDigest,
-        uint64 expiresAt,
-        OperationalEnvelope calldata envelope
-    ) external returns (bytes32 bindingKey);
+    /// @notice Registra um atestado de autoridade vinculado a um `AuthorityGrant` com `preregRefutationHash` e `OperationalEnvelope`.
+    function registerAuthorityWithEnvelope(ISeamS7.AuthorityGrant calldata grant, OperationalEnvelope calldata envelope)
+        external
+        returns (bytes32 bindingKey);
 
-    /// @notice Registra um `AuthorityToken` com expiração obrigatória e `OperationalEnvelope` declarado.
+    /// @notice Registra um `AuthorityToken` com expiração obrigatória, `preregRefutationHash` e `OperationalEnvelope` declarado.
     function registerAuthorityTokenWithEnvelope(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 commitCertificateDigest,
-        uint64 expiresAt,
+        ISeamS7.AuthorityGrant calldata grant,
         OperationalEnvelope calldata envelope
     ) external returns (bytes32 authorityDigest);
 
@@ -150,13 +140,14 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
     /// @notice Teto de latência padrão (em ms) aplicado aos registros legados sem envelope explícito.
     uint64 public constant DEFAULT_MAX_LATENCY_MS = 5_000;
 
-    /// @notice Códigos canônicos de rejeição/HOLD para violações do `OperationalEnvelope`.
+    /// @notice Códigos canônicos de rejeição/HOLD para violações do `OperationalEnvelope` e protocolo pré-registrado.
     bytes32 public constant REASON_ENVELOPE_UNBOUND = keccak256("REJECTED_SEAM_S7_ENVELOPE_UNBOUND");
     bytes32 public constant REASON_ENVELOPE_MODEL_MISMATCH = keccak256("REJECTED_SEAM_S7_ENVELOPE_MODEL_MISMATCH");
     bytes32 public constant REASON_ENVELOPE_CHAIN_MISMATCH = keccak256("REJECTED_SEAM_S7_ENVELOPE_CHAIN_MISMATCH");
     bytes32 public constant REASON_ENVELOPE_LATENCY_EXCEEDED = keccak256("HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED");
     bytes32 public constant REASON_ENVELOPE_HARDWARE_MISMATCH =
         keccak256("REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH");
+    bytes32 public constant REASON_MISSING_PREREG_REFUTATION = ReasonCodes.REJECTED_MISSING_PREREG_REFUTATION;
 
     struct AuthorityRecord {
         bool registered;
@@ -166,6 +157,7 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         uint64 registeredAt;
         uint64 expiresAt;
         bytes32 tokenDigest;
+        bytes32 preregRefutationHash;
         bytes32 seamDigest;
         bytes32 revokeReason;
         bytes32 holdReason;
@@ -250,24 +242,26 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         return _computeEnvelopeDigest(envelope);
     }
 
-    /// @notice Calcula o digest determinístico do atestado de `AuthorityToken` L9.
+    /// @notice Calcula o digest determinístico do atestado de `AuthorityToken` L9 vinculado ao `preregRefutationHash`.
     function computeAuthorityDigest(
         bytes32 proposalHash,
         bytes32 modelId,
         bytes32 messageHash,
         bytes32 signerKey,
         bytes32 commitCertificateDigest,
-        uint64 expiresAt
+        uint64 expiresAt,
+        bytes32 preregRefutationHash
     ) public pure returns (bytes32) {
         return keccak256(
             abi.encode(
-                "SEAM_S7_AUTHORITY_TOKEN_V1",
+                "SEAM_S7_AUTHORITY_TOKEN_V2",
                 proposalHash,
                 modelId,
                 messageHash,
                 signerKey,
                 commitCertificateDigest,
-                expiresAt
+                expiresAt,
+                preregRefutationHash
             )
         );
     }
@@ -280,91 +274,69 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         bytes32 signerKey,
         bytes32 commitCertificateDigest,
         uint64 expiresAt,
-        bytes32 envelopeDigest
+        bytes32 envelopeDigest,
+        bytes32 preregRefutationHash
     ) public pure override returns (bytes32) {
         return keccak256(
             abi.encode(
-                "SEAM_S7_AUTHORITY_TOKEN_ENVELOPE_V1",
+                "SEAM_S7_AUTHORITY_TOKEN_ENVELOPE_V2",
                 proposalHash,
                 modelId,
                 messageHash,
                 signerKey,
                 commitCertificateDigest,
                 expiresAt,
-                envelopeDigest
+                envelopeDigest,
+                preregRefutationHash
             )
         );
     }
 
-    /// @notice Registra um atestado `AuthorityToken` L9 com envelope operacional padrão derivado da cadeia atual.
-    /// @dev Rejeita campos nulos, timestamps já expirados e re-registro de vínculos previamente revogados.
-    function registerAuthority(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 tokenDigest,
-        uint64 expiresAt
-    ) external onlyGovernance returns (bytes32 bindingKey) {
+    /// @notice Registra um atestado `AuthorityToken` L9 com `preregRefutationHash` obrigatório e envelope operacional padrão.
+    /// @dev Rejeita `preregRefutationHash == bytes32(0)`, campos nulos, timestamps expirados e vínculos revogados.
+    function registerAuthority(AuthorityGrant calldata grant) external onlyGovernance returns (bytes32 bindingKey) {
         OperationalEnvelope memory defaultEnvelope = OperationalEnvelope({
-            modelId: modelId,
+            modelId: grant.modelId,
             chainId: block.chainid,
             maxLatencyMs: DEFAULT_MAX_LATENCY_MS,
             hardwareProfileHash: DEFAULT_HARDWARE_PROFILE_HASH
         });
-        return _registerAuthorityInternal(
-            proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt, defaultEnvelope
-        );
+        return _registerAuthorityInternal(grant, defaultEnvelope);
     }
 
     /// @inheritdoc ISeamS7OperationalEnvelope
-    function registerAuthorityWithEnvelope(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 tokenDigest,
-        uint64 expiresAt,
-        OperationalEnvelope calldata envelope
-    ) external override onlyGovernance returns (bytes32 bindingKey) {
-        return _registerAuthorityInternal(
-            proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt, envelope
-        );
+    function registerAuthorityWithEnvelope(AuthorityGrant calldata grant, OperationalEnvelope calldata envelope)
+        external
+        override
+        onlyGovernance
+        returns (bytes32 bindingKey)
+    {
+        return _registerAuthorityInternal(grant, envelope);
     }
 
-    /// @notice Registra explicitamente o atestado de um `AuthorityToken` L9 com expiração obrigatória e envelope padrão.
-    function registerAuthorityToken(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 commitCertificateDigest,
-        uint64 expiresAt
-    ) external onlyGovernance returns (bytes32 authorityDigest) {
+    /// @notice Registra explicitamente o atestado de um `AuthorityToken` L9 com expiração e `preregRefutationHash` obrigatórios.
+    function registerAuthorityToken(AuthorityGrant calldata grant)
+        external
+        onlyGovernance
+        returns (bytes32 authorityDigest)
+    {
         OperationalEnvelope memory defaultEnvelope = OperationalEnvelope({
-            modelId: modelId,
+            modelId: grant.modelId,
             chainId: block.chainid,
             maxLatencyMs: DEFAULT_MAX_LATENCY_MS,
             hardwareProfileHash: DEFAULT_HARDWARE_PROFILE_HASH
         });
-        return _registerAuthorityTokenInternal(
-            proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, defaultEnvelope, false
-        );
+        return _registerAuthorityTokenInternal(grant, defaultEnvelope, false);
     }
 
     /// @inheritdoc ISeamS7OperationalEnvelope
-    function registerAuthorityTokenWithEnvelope(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 commitCertificateDigest,
-        uint64 expiresAt,
-        OperationalEnvelope calldata envelope
-    ) external override onlyGovernance returns (bytes32 authorityDigest) {
-        return _registerAuthorityTokenInternal(
-            proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, envelope, true
-        );
+    function registerAuthorityTokenWithEnvelope(AuthorityGrant calldata grant, OperationalEnvelope calldata envelope)
+        external
+        override
+        onlyGovernance
+        returns (bytes32 authorityDigest)
+    {
+        return _registerAuthorityTokenInternal(grant, envelope, true);
     }
 
     /// @notice Revoga de forma irreversível e fail-closed um atestado `AuthorityToken` L9.
@@ -466,6 +438,11 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         return (record.envelope, record.envelopeDigest, record.envelopeBound);
     }
 
+    /// @notice Consulta o `preregRefutationHash` vinculado a uma `bindingKey`.
+    function getPreregRefutationHash(bytes32 bindingKey) external view returns (bytes32) {
+        return attestations[bindingKey].preregRefutationHash;
+    }
+
     /// @inheritdoc ISeamS7
     function verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
         external
@@ -565,30 +542,30 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         return (false, verdict, reasonCode, bytes32(0));
     }
 
-    function _registerAuthorityInternal(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 tokenDigest,
-        uint64 expiresAt,
-        OperationalEnvelope memory envelope
-    ) internal returns (bytes32 bindingKey) {
+    function _registerAuthorityInternal(AuthorityGrant calldata grant, OperationalEnvelope memory envelope)
+        internal
+        returns (bytes32 bindingKey)
+    {
+        if (grant.preregRefutationHash == bytes32(0)) {
+            revert MissingPreregRefutationHash();
+        }
         if (
-            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
-                || tokenDigest == bytes32(0)
+            grant.proposalHash == bytes32(0) || grant.modelId == bytes32(0) || grant.messageHash == bytes32(0)
+                || grant.signerKey == bytes32(0) || grant.tokenDigest == bytes32(0)
         ) {
             revert InvalidAuthorityBinding();
         }
-        if (expiresAt != 0 && expiresAt <= block.timestamp) {
+        if (grant.expiresAt != 0 && grant.expiresAt <= block.timestamp) {
             revert InvalidAuthorityBinding();
         }
-        _validateOperationalEnvelope(modelId, envelope);
+        _validateOperationalEnvelope(grant.modelId, envelope);
 
-        bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        bindingKey = computeBindingKey(grant.proposalHash, grant.modelId, grant.messageHash, grant.signerKey);
         bytes32 envelopeDigest = _computeEnvelopeDigest(envelope);
-        bytes32 computedSeamDigest = keccak256(abi.encode(bindingKey, tokenDigest, envelopeDigest));
-        if (attestations[bindingKey].revoked || revokedDigests[tokenDigest] || revokedDigests[computedSeamDigest]) {
+        bytes32 computedSeamDigest =
+            keccak256(abi.encode(bindingKey, grant.tokenDigest, envelopeDigest, grant.preregRefutationHash));
+        if (attestations[bindingKey].revoked || revokedDigests[grant.tokenDigest] || revokedDigests[computedSeamDigest])
+        {
             revert AuthorityAlreadyRevoked(bindingKey);
         }
 
@@ -600,8 +577,9 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
             // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
             // forge-lint: disable-next-line(unsafe-typecast)
             registeredAt: uint64(block.timestamp),
-            expiresAt: expiresAt,
-            tokenDigest: tokenDigest,
+            expiresAt: grant.expiresAt,
+            tokenDigest: grant.tokenDigest,
+            preregRefutationHash: grant.preregRefutationHash,
             seamDigest: computedSeamDigest,
             revokeReason: bytes32(0),
             holdReason: bytes32(0),
@@ -609,7 +587,15 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
             envelope: envelope
         });
 
-        emit AuthorityRegistered(bindingKey, proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt);
+        emit AuthorityRegistered(
+            bindingKey,
+            grant.proposalHash,
+            grant.modelId,
+            grant.messageHash,
+            grant.signerKey,
+            grant.tokenDigest,
+            grant.expiresAt
+        );
         emit OperationalEnvelopeBound(
             bindingKey,
             envelopeDigest,
@@ -618,41 +604,52 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
             envelope.maxLatencyMs,
             envelope.hardwareProfileHash
         );
+        emit PreregRefutationBound(bindingKey, grant.proposalHash, grant.preregRefutationHash);
     }
 
     function _registerAuthorityTokenInternal(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        bytes32 messageHash,
-        bytes32 signerKey,
-        bytes32 commitCertificateDigest,
-        uint64 expiresAt,
+        AuthorityGrant calldata grant,
         OperationalEnvelope memory envelope,
         bool commitEnvelopeInDigest
     ) internal returns (bytes32 authorityDigest) {
+        if (grant.preregRefutationHash == bytes32(0)) {
+            revert MissingPreregRefutationHash();
+        }
         if (
-            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
-                || commitCertificateDigest == bytes32(0)
+            grant.proposalHash == bytes32(0) || grant.modelId == bytes32(0) || grant.messageHash == bytes32(0)
+                || grant.signerKey == bytes32(0) || grant.tokenDigest == bytes32(0)
         ) {
             revert ZeroField();
         }
-        if (expiresAt <= block.timestamp) {
+        if (grant.expiresAt <= block.timestamp) {
             revert InvalidExpiration();
         }
-        _validateOperationalEnvelope(modelId, envelope);
+        _validateOperationalEnvelope(grant.modelId, envelope);
 
-        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        bytes32 bindingKey = computeBindingKey(grant.proposalHash, grant.modelId, grant.messageHash, grant.signerKey);
         bytes32 envelopeDigest = _computeEnvelopeDigest(envelope);
         authorityDigest = commitEnvelopeInDigest
             ? computeAuthorityDigestWithEnvelope(
-                proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, envelopeDigest
+                grant.proposalHash,
+                grant.modelId,
+                grant.messageHash,
+                grant.signerKey,
+                grant.tokenDigest,
+                grant.expiresAt,
+                envelopeDigest,
+                grant.preregRefutationHash
             )
-            : computeAuthorityDigest(proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt);
+            : computeAuthorityDigest(
+                grant.proposalHash,
+                grant.modelId,
+                grant.messageHash,
+                grant.signerKey,
+                grant.tokenDigest,
+                grant.expiresAt,
+                grant.preregRefutationHash
+            );
 
-        if (
-            attestations[bindingKey].revoked || revokedDigests[authorityDigest]
-                || revokedDigests[commitCertificateDigest]
-        ) {
+        if (attestations[bindingKey].revoked || revokedDigests[authorityDigest] || revokedDigests[grant.tokenDigest]) {
             revert TokenAlreadyRevoked();
         }
 
@@ -664,8 +661,9 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
             // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
             // forge-lint: disable-next-line(unsafe-typecast)
             registeredAt: uint64(block.timestamp),
-            expiresAt: expiresAt,
-            tokenDigest: commitCertificateDigest,
+            expiresAt: grant.expiresAt,
+            tokenDigest: grant.tokenDigest,
+            preregRefutationHash: grant.preregRefutationHash,
             seamDigest: authorityDigest,
             revokeReason: bytes32(0),
             holdReason: bytes32(0),
@@ -674,10 +672,22 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         });
 
         emit AuthorityRegistered(
-            bindingKey, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+            bindingKey,
+            grant.proposalHash,
+            grant.modelId,
+            grant.messageHash,
+            grant.signerKey,
+            grant.tokenDigest,
+            grant.expiresAt
         );
         emit AuthorityTokenRegistered(
-            authorityDigest, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+            authorityDigest,
+            grant.proposalHash,
+            grant.modelId,
+            grant.messageHash,
+            grant.signerKey,
+            grant.tokenDigest,
+            grant.expiresAt
         );
         emit OperationalEnvelopeBound(
             bindingKey,
@@ -687,6 +697,7 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
             envelope.maxLatencyMs,
             envelope.hardwareProfileHash
         );
+        emit PreregRefutationBound(bindingKey, grant.proposalHash, grant.preregRefutationHash);
     }
 
     function _evaluateAuthority(
@@ -719,6 +730,10 @@ contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
         }
         if (record.expiresAt != 0 && block.timestamp >= record.expiresAt) {
             return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+        }
+        // Fail-closed para registros legados sem digest válido de protocolo de refutação pré-registrado.
+        if (record.preregRefutationHash == bytes32(0)) {
+            return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_MISSING_PREREG_REFUTATION, bytes32(0));
         }
 
         // Checagem unificada e obrigatória do OperationalEnvelope (fail-closed).

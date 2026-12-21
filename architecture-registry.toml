@@ -7,7 +7,7 @@
 schema_version = 1
 canonical_source = "rafael-arkhe/arkhe-chain"
 canonical_registry_path = "architecture-registry.toml"
-min_guard_workflow_rev = "7626a4b6b106ddcd0fe33baebe37dc982e255d30"
+min_guard_workflow_rev = "b3596f943b7dd21c582e5008553dad910736fe95"
 
 [constitutional_manifest]
 version = "1.0.0"
@@ -93,6 +93,18 @@ license = "Apache-2.0 OR MIT"
 role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing; sem propriedade de contratos Solidity ou CosmWasm)"
 default_branch = "init-arkhe-repo-structure-12616459070799208584"
 min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
+solidity_contract_ownership = false
+cosmwasm_contract_ownership = false
+
+[repositories.rbb-arkhe]
+repo = "rafael-arkhe/rbb-arkhe"
+license = "GPL-3.0-only (raiz RBB) / Apache-2.0 (arkhe/)"
+role = "Camada proprietária de evidência institucional RBB / Hyperledger Besu QBFT (arkhe/protocol -> arkhe-rbb-core); espelho legado arkhe-agi-p2p/ descontinuado e proibido"
+default_branch = "master"
+min_rev = "ccb69d11b11fd0dcfb0fa86d9299bf7db98d94df"
+rbb_evidence_path = "arkhe"
+rbb_protocol_workspace = "arkhe/protocol"
+forbidden_paths = ["arkhe-agi-p2p"]
 solidity_contract_ownership = false
 cosmwasm_contract_ownership = false
 
@@ -192,11 +204,42 @@ license = "Apache-2.0 OR MIT"
 layer = "probes"
 description = "Exposição compartilhada de métricas Prometheus, middleware HTTP Axum de baixa cardinalidade e listeners internos de métricas"
 
+[reserved_crates.arkhe-barrier]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "barrier/arkhe-barrier"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "barrier"
+description = "Barreira mediada barrier -> world fail-closed (EffectBarrier) exigindo AuthorizedAction e emitindo WorkerExecutionRecord assinado"
+
+[reserved_crates.arkhe-state]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "state/arkhe-state"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "state"
+description = "Estado durável content-addressed (DurableState) com WAL, retomada idempotente e rollback compensatório sem duplicação de efeitos externos"
+
+[reserved_crates.arkhe-probes]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "probes/arkhe-probes"
+min_rev = "86ed2c68a74c8514823091987b82b19aa973d46b"
+license = "Apache-2.0 OR MIT"
+layer = "probes"
+description = "Sondas pós-efeito determinísticas (EffectProbe) para verificação real do estado externo independente de auto-relato do agente"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
 min_rev = "9b435f0b2b806c0ef62edf173e1c62d6429dbdd8"
 description = "Kernel bare-metal no_std (edition 2024) desambiguado de arkhe-kernel"
+
+[domain_crates.arkhe-btc-crypto]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-crypto"
+min_rev = "90beb63a0c843be5e8375bbaa1d5537535155192"
+license = "MIT OR Apache-2.0"
+description = "Primitivas criptográficas Bitcoin (DKG, segurança de hash e verificação BIP-322 sobre bitcoin 0.32) desambiguadas de arkhe-crypto"
 
 [domain_crates.arkhe-p2p-core]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -238,6 +281,18 @@ canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 license = "Apache-2.0 OR MIT"
 description = "Contrato CosmWasm isolado de supervisão de liveness Juno x/clock v2 (SudoMsg::ClockEndBlock O(1) e SudoMsg::Unjail, ADR-020)"
+
+[domain_crates.arkhe-rbb-core]
+owner_repo = "rafael-arkhe/rbb-arkhe"
+canonical_path = "arkhe/protocol"
+min_rev = "ccb69d11b11fd0dcfb0fa86d9299bf7db98d94df"
+license = "Apache-2.0"
+description = "Camada proprietária de evidência institucional RBB / Hyperledger Besu QBFT (codec v3, MMR e verificação híbrida offline de checkpoints)"
+
+[workspaces."rafael-arkhe/rbb-arkhe"]
+root = "arkhe/protocol"
+ci_workflows = [".github/workflows/arkhe-tests.yml"]
+exceptions = []
 
 [workspaces."rafael-arkhe/arkhe-os"]
 root = "."
@@ -422,6 +477,23 @@ canonical_path = "python/packages/causal-topological-blockchain"
 kind = "python"
 directory_names = ["causal-topological-blockchain"]
 description = "Protótipo de pesquisa de camada física quântica (ICO-QKD, Wegman-Carter MACs e consenso DAG Mysticeti) consolidado no workspace uv de rafael-arkhe/arkhe-chain"
+
+# --- Módulos Python canônicos de avaliação empírica F1–F6 (rafael-arkhe/arkhe-chain) ---
+
+[reserved_python_modules.empirical_eval_f1_f6]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "empirical_eval"
+modules = [
+    "experiment_contract.py",
+    "agi_eval_protocol.py",
+    "cognitive_candidate_pipeline.py",
+    "isoflop_scaling_fitter.py",
+    "independent_assurance.py",
+    "pretraining_arch_contract.py",
+]
+description = "Camada canônica de avaliação empírica F1–F6 em cognition/arkhe-runtime/arkhe_runtime/ (experiment_contract, agi_eval_protocol, cognitive_candidate_pipeline, isoflop_scaling_fitter, independent_assurance e pretraining_arch_contract)"
 
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
@@ -657,6 +729,15 @@ canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
 has_foundry_toml = false
 description = "Mocks Solidity legados das pontes em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
 
+[legacy_solidity_subtrees.rbb-arkhe-contracts]
+repo = "rafael-arkhe/rbb-arkhe"
+path = "arkhe/contracts"
+deprecated = true
+sunset_milestone = "milestone-consolidate-rbb-solidity-to-arkhe-chain"
+canonical_replacement = "rafael-arkhe/arkhe-chain:integration/arkhe-rbb/contracts"
+has_foundry_toml = false
+description = "Contratos Solidity RBB (ArkheCheckpointAnchor.sol e fixture) na camada local arkhe/contracts de rafael-arkhe/rbb-arkhe com fonte canônica em rafael-arkhe/arkhe-chain:integration/arkhe-rbb/contracts"
+
 # --- Contratos CosmWasm canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]
@@ -698,6 +779,7 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/error.rs",
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
+    "tests/test_anchor_relayer_parity.py",
 ]
 
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---
@@ -775,6 +857,14 @@ role = "canonical-workspace"
 license_boundary = "MIT"
 isolated = false
 ci_workflows = [".github/workflows/ci.yml"]
+
+[tcb_graph.workspaces.rbb-arkhe-protocol]
+repo = "rafael-arkhe/rbb-arkhe"
+manifest_path = "arkhe/protocol/Cargo.toml"
+role = "rbb-evidence-workspace"
+license_boundary = "Apache-2.0"
+isolated = false
+ci_workflows = [".github/workflows/arkhe-tests.yml"]
 
 [tcb_graph.provers.arkhe-spdx-prover]
 repo = "rafael-arkhe/arkhe-chain"
@@ -902,12 +992,24 @@ crate = "arkhe-verify-host"
 canonical_path = "arkhe-linux/verify/arkhe-verify-host"
 trust_tier = "host-verifier"
 
+[tcb_graph.verifiers.arkhe-rbb-core]
+repo = "rafael-arkhe/rbb-arkhe"
+workspace = "rbb-arkhe-protocol"
+crate = "arkhe-rbb-core"
+canonical_path = "arkhe/protocol"
+trust_tier = "institutional-verifier"
+
 # --- Servidores MCP canônicos (guarda CI fail-closed contra servidores MCP não registrados) ---
 
 [canonical_mcp_servers.arkhe-provenance-mcp]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "packaging/core/crates/arkhe-provenance-mcp"
 description = "Servidor MCP canônico de proveniência AFiR/WormGraph em rafael-arkhe/arkhe-chain"
+
+[canonical_mcp_servers.arkhe-agi-mcp]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "integrations/mcp-server"
+description = "Servidor MCP de integração Node/HTTP mediado pelo ContainmentGate (fail-closed) em rafael-arkhe/arkhe-chain"
 
 [canonical_mcp_servers.arkhe-mcp]
 owner_repo = "rafael-arkhe/arkhe"

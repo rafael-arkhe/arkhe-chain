@@ -1136,6 +1136,127 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_broker_daemon_production_rejects_permissive_sandbox_fallback() {
+    use arkhe_barrier::{HostIsolationPolicy, LandlockPolicy, MIN_LANDLOCK_NET_ABI_VERSION};
+    use std::process::Command;
+
+    let dir = temp_dir("daemon-prod-no-permissive-fallback");
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[0x55u8; 32]);
+    let now = 1_700_000_000i64;
+    let daemon_bin = env!("CARGO_BIN_EXE_arkhe-broker-daemon");
+
+    let mut base_cfg = build_qualified_config(&dir, StateKind::Journal, &qual_signer, uid, now);
+    let qual_digest = base_cfg.qualification.as_ref().unwrap().digest();
+    base_cfg.sealed_qualification_digest_hex = Some(hex::encode(qual_digest));
+
+    // 1. `host_isolation: None` deve falhar fechado na config e no binário real.
+    base_cfg.host_isolation = None;
+    let err_none = base_cfg.enforce_host_isolation().unwrap_err();
+    assert!(
+        err_none.contains("FAIL_CLOSED"),
+        "erro inesperado: {err_none}"
+    );
+    let cfg_none_path = dir.join("cfg-none.json");
+    fs::write(
+        &cfg_none_path,
+        serde_json::to_vec_pretty(&base_cfg).unwrap(),
+    )
+    .unwrap();
+    let out_none = Command::new(daemon_bin)
+        .args(["--config", cfg_none_path.to_str().unwrap()])
+        .env_remove("ARKHE_BROKER_KMS_URL")
+        .env_remove("ARKHE_BROKER_DATABASE_URL")
+        .output()
+        .expect("spawn arkhe-broker-daemon (host_isolation=None)");
+    assert!(
+        !out_none.status.success(),
+        "arkhe-broker-daemon deve rejeitar host_isolation=None em produção"
+    );
+    let combined_none = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_none.stdout),
+        String::from_utf8_lossy(&out_none.stderr)
+    );
+    assert!(
+        combined_none.contains("FAIL_CLOSED"),
+        "saída:\n{combined_none}"
+    );
+
+    // 2. Landlock com `restrict_network: false` deve falhar fechado em produção (sem degradação silenciosa).
+    let mut no_net_cfg = base_cfg.clone();
+    no_net_cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+        min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+        allowed_read_paths: vec![PathBuf::from("/etc")],
+        allowed_rw_paths: vec![dir.clone()],
+        restrict_network: false,
+    }));
+    let err_no_net = no_net_cfg.enforce_host_isolation().unwrap_err();
+    assert!(
+        err_no_net.contains("FAIL_CLOSED") && err_no_net.contains("restrict_network=true"),
+        "erro inesperado: {err_no_net}"
+    );
+    let cfg_no_net_path = dir.join("cfg-landlock-no-net.json");
+    fs::write(
+        &cfg_no_net_path,
+        serde_json::to_vec_pretty(&no_net_cfg).unwrap(),
+    )
+    .unwrap();
+    let out_no_net = Command::new(daemon_bin)
+        .args(["--config", cfg_no_net_path.to_str().unwrap()])
+        .env_remove("ARKHE_BROKER_KMS_URL")
+        .env_remove("ARKHE_BROKER_DATABASE_URL")
+        .output()
+        .expect("spawn arkhe-broker-daemon (restrict_network=false)");
+    assert!(!out_no_net.status.success());
+    let combined_no_net = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_no_net.stdout),
+        String::from_utf8_lossy(&out_no_net.stderr)
+    );
+    assert!(
+        combined_no_net.contains("FAIL_CLOSED")
+            && combined_no_net.contains("restrict_network=true"),
+        "saída:\n{combined_no_net}"
+    );
+
+    // 3. Flag de ambiente permissiva (`ARKHE_SANDBOX_PERMISSIVE_FALLBACK=1`) deve abortar fail-closed.
+    let mut valid_ll_cfg = base_cfg.clone();
+    valid_ll_cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+        min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+        allowed_read_paths: vec![PathBuf::from("/etc")],
+        allowed_rw_paths: vec![dir.clone()],
+        restrict_network: true,
+    }));
+    let cfg_ll_path = dir.join("cfg-landlock-v4.json");
+    fs::write(
+        &cfg_ll_path,
+        serde_json::to_vec_pretty(&valid_ll_cfg).unwrap(),
+    )
+    .unwrap();
+    let out_env = Command::new(daemon_bin)
+        .args(["--config", cfg_ll_path.to_str().unwrap()])
+        .env("ARKHE_SANDBOX_PERMISSIVE_FALLBACK", "1")
+        .env_remove("ARKHE_BROKER_KMS_URL")
+        .env_remove("ARKHE_BROKER_DATABASE_URL")
+        .output()
+        .expect("spawn arkhe-broker-daemon (ARKHE_SANDBOX_PERMISSIVE_FALLBACK=1)");
+    assert!(!out_env.status.success());
+    let combined_env = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_env.stdout),
+        String::from_utf8_lossy(&out_env.stderr)
+    );
+    assert!(
+        combined_env.contains("FAIL_CLOSED")
+            && combined_env.contains("ARKHE_SANDBOX_PERMISSIVE_FALLBACK"),
+        "saída:\n{combined_env}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn process_once_fails_closed_when_finish_loses_fencing_lease() {
     use arkhe_broker_daemon::queue::{

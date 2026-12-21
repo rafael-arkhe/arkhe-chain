@@ -17,7 +17,7 @@ use crate::protocol::{
 use arkhe_safety_core::{
     BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
     DualChannelAdmitReceipt, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
-    NonceReplayGuard, NonVolatileAuditRing, SafetyCommand, SafetyLayer, SafetyLayerViolation,
+    NonVolatileAuditRing, NonceReplayGuard, SafetyCommand, SafetyLayer, SafetyLayerViolation,
     SafetyLimits, SafetyPlane33Dof, SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
 };
@@ -186,19 +186,20 @@ pub fn compute_mcu_session_receipt_mac(
     receipt: &EtherCatMailboxReceipt,
 ) -> [u8; 64] {
     let msg = receipt.signing_message();
-    let mut h1 = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
+    let session_bytes = session_id.to_le_bytes();
+    let mut base = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
         .expect("HMAC-SHA256 aceita chave de 32 bytes");
-    h1.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+
+    let mut h1 = base.clone();
     h1.update(&[0x01u8]);
-    h1.update(&session_id.to_le_bytes());
+    h1.update(&session_bytes);
     h1.update(&msg);
     let tag1: [u8; 32] = h1.finalize().into_bytes().into();
 
-    let mut h2 = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
-        .expect("HMAC-SHA256 aceita chave de 32 bytes");
-    h2.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    let mut h2 = base;
     h2.update(&[0x02u8]);
-    h2.update(&session_id.to_le_bytes());
+    h2.update(&session_bytes);
     h2.update(&tag1);
     let tag2: [u8; 32] = h2.finalize().into_bytes().into();
 
@@ -215,6 +216,34 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+/// Resultado opaco da pré-verificação somente-leitura (`&self`) de um ciclo rápido `ADR-001`.
+///
+/// Somente pode ser construído por [`SafetyMcuController::precompute_fast_cycle_crypto`]
+/// após validação completa de `SafetyLayer::verify_dual_channel` e do MAC HMAC-SHA256 da requisição.
+#[doc(hidden)]
+pub struct PrecomputedFastCycle {
+    session_id: u64,
+    seq: u64,
+    intent_digest: [u8; 32],
+    admit_receipt: DualChannelAdmitReceipt,
+}
+
+/// Assinador opaco de recibo HMAC-SHA256 emitido por [`SafetyMcuController::commit_precomputed_fast_cycle`]
+/// para computar `mcu_signature` fora do lock exclusivo sem expor `rcpt_key`.
+#[doc(hidden)]
+pub struct FastCycleReceiptSigner {
+    rcpt_key: [u8; 32],
+    session_id: u64,
+}
+
+impl FastCycleReceiptSigner {
+    /// Assina o `EtherCatMailboxReceipt` in-place com `compute_mcu_session_receipt_mac`.
+    pub fn sign_in_place(self, receipt: &mut EtherCatMailboxReceipt) {
+        receipt.mcu_signature =
+            compute_mcu_session_receipt_mac(&self.rcpt_key, self.session_id, receipt);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -603,25 +632,245 @@ impl<
             torque_samples,
             sample_now_us,
         ) {
-                Ok(receipt) => receipt,
-                Err(violation) => {
-                    zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
-                    self.contactor.set_contactor_energized(false);
-                    let intent_digest = intent_frame.map(|f| f.intent_digest).unwrap_or([0u8; 32]);
-                    self.emit_signed_event(
-                        ContainmentEventKind::EStopTripped,
-                        0xFF,
-                        0xD001,
-                        0,
-                        0,
-                        intent_digest,
-                    );
-                    return Err(McuCommandError::DualChannelTorqueRejected(violation));
-                }
-            };
+            Ok(receipt) => receipt,
+            Err(violation) => {
+                zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                self.contactor.set_contactor_energized(false);
+                let intent_digest = intent_frame.map(|f| f.intent_digest).unwrap_or([0u8; 32]);
+                self.emit_signed_event(
+                    ContainmentEventKind::EStopTripped,
+                    0xFF,
+                    0xD001,
+                    0,
+                    0,
+                    intent_digest,
+                );
+                return Err(McuCommandError::DualChannelTorqueRejected(violation));
+            }
+        };
 
         let outcome = self.execute_33dof_cycle(intent_frame, requested_joints, clamped_out)?;
         Ok((outcome, admit_receipt))
+    }
+
+    /// Executa a verificação fail-closed de canal duplo (`SafetyLayer::verify_dual_channel`, ADR-001)
+    /// para todas as 33 juntas antes de emitir `ADMIT` e rodar o ciclo rápido sob sessão autenticada.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_dual_channel_and_execute_33dof_fast_cycle(
+        &mut self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<(CycleOutcome, DualChannelAdmitReceipt), McuCommandError> {
+        let estop_state = self.contactor.read_estop_input();
+        let admit_receipt = match self.safety_layer.verify_dual_channel(
+            brake_state,
+            estop_state,
+            torque_samples,
+            sample_now_us,
+        ) {
+            Ok(receipt) => receipt,
+            Err(violation) => {
+                self.active_session = None;
+                zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                self.contactor.set_contactor_energized(false);
+                self.emit_signed_event(
+                    ContainmentEventKind::EStopTripped,
+                    0xFF,
+                    0xD002,
+                    0,
+                    0,
+                    intent_digest,
+                );
+                return Err(McuCommandError::DualChannelTorqueRejected(violation));
+            }
+        };
+
+        let outcome = self.execute_33dof_fast_cycle(
+            session_id,
+            seq,
+            intent_digest,
+            request_mac,
+            requested_joints,
+            clamped_out,
+        )?;
+        Ok((outcome, admit_receipt))
+    }
+
+    /// Pré-verifica (`&self`, sem mutação) a integridade dual-channel `ADR-001` e o MAC
+    /// HMAC-SHA256 de requisição de 33 juntas para permitir execução paralela sob `RwLock::read()`.
+    ///
+    /// Retorna `None` para qualquer condição anômala (E-stop, sessão ausente/expirada,
+    /// violação `ADR-001` ou MAC inválido), forçando o chamador a cair no caminho completo
+    /// `verify_dual_channel_and_execute_33dof_fast_cycle` sob lock exclusivo para aplicar
+    /// todos os efeitos colaterais fail-closed.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn precompute_fast_cycle_crypto(
+        &self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+    ) -> Option<PrecomputedFastCycle> {
+        let estop_state = self.contactor.read_estop_input();
+        if estop_state == HardwareEStopState::Tripped
+            || !self.contactor.is_contactor_energized()
+            || self.stage() == WatchdogStage::DeEnergized
+        {
+            return None;
+        }
+        let session = self.active_session?;
+        if session.session_id != session_id || self.timer.uptime_ms() >= session.expires_at_ms {
+            return None;
+        }
+        let admit_receipt = self
+            .safety_layer
+            .verify_dual_channel(brake_state, estop_state, torque_samples, sample_now_us)
+            .ok()?;
+        let expected_mac = compute_mcu_session_request_mac(
+            &session.keys.req_key,
+            session_id,
+            seq,
+            &intent_digest,
+            requested_joints,
+        );
+        if !ct_eq_32_bytes(&expected_mac, request_mac) {
+            return None;
+        }
+        Some(PrecomputedFastCycle {
+            session_id,
+            seq,
+            intent_digest,
+            admit_receipt,
+        })
+    }
+
+    /// Confirma atomicamente (`&mut self`) um [`PrecomputedFastCycle`] na seção crítica curta
+    /// (revalidando E-stop, watchdog, sessão, `SlidingNonceWindow` e clamps 33 DOF) e retorna
+    /// o assinador opaco [`FastCycleReceiptSigner`] para assinar o recibo fora do lock exclusivo.
+    #[doc(hidden)]
+    pub fn commit_precomputed_fast_cycle(
+        &mut self,
+        precomputed: PrecomputedFastCycle,
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<
+        (
+            CycleOutcome,
+            DualChannelAdmitReceipt,
+            FastCycleReceiptSigner,
+        ),
+        McuCommandError,
+    > {
+        self.cycle_seq = self.cycle_seq.saturating_add(1);
+
+        if self.contactor.read_estop_input() == HardwareEStopState::Tripped {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            self.plane.core_mut().trip_hardware_estop();
+            zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+            return Err(McuCommandError::HardwareEStopActive(
+                REJECTED_HARDWARE_ESTOP,
+            ));
+        }
+
+        let stage = self.sync_watchdog_and_contactor(precomputed.intent_digest);
+        if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+            return Err(McuCommandError::WatchdogDeEnergized(
+                REJECTED_WATCHDOG_DE_ENERGIZED,
+            ));
+        }
+
+        let Some(session) = self.active_session else {
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        };
+        if self.timer.uptime_ms() >= session.expires_at_ms {
+            self.active_session = None;
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+        if session.session_id != precomputed.session_id
+            || !self.nonce_guard.check_and_record(precomputed.seq)
+        {
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+
+        let elapsed = self.elapsed_since_heartbeat_ms();
+        let clamp_res = self
+            .plane
+            .clamp_all_joints(requested_joints, elapsed, clamped_out);
+
+        let (clamped_joints_count, actuation_permitted) = match clamp_res {
+            Ok(count) => {
+                let permitted =
+                    self.contactor.is_contactor_energized() && stage != WatchdogStage::DeEnergized;
+                if !permitted {
+                    zero_clamped_outputs(clamped_out, stage);
+                }
+                (count, permitted)
+            }
+            Err(SafetyRejection::HardwareEStopActive) => {
+                self.active_session = None;
+                self.contactor.set_contactor_energized(false);
+                zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                return Err(McuCommandError::HardwareEStopActive(
+                    REJECTED_HARDWARE_ESTOP,
+                ));
+            }
+            Err(SafetyRejection::NonFiniteCommand | SafetyRejection::InvalidJointIndex) => {
+                zero_clamped_outputs(clamped_out, self.stage());
+                return Err(McuCommandError::NonFiniteCommand);
+            }
+            Err(SafetyRejection::RejectedAuthorityViolation) => {
+                zero_clamped_outputs(clamped_out, self.stage());
+                return Err(McuCommandError::AuthorityViolation(
+                    REJECTED_AUTHORITY_VIOLATION,
+                ));
+            }
+        };
+
+        let receipt = EtherCatMailboxReceipt {
+            cycle_seq: self.cycle_seq,
+            mcu_uptime_ms: self.timer.uptime_ms(),
+            intent_digest: precomputed.intent_digest,
+            stage: self.stage(),
+            estop_tripped: self.contactor.read_estop_input() == HardwareEStopState::Tripped,
+            contactor_energized: self.contactor.is_contactor_energized(),
+            clamped_joints_count: clamped_joints_count.min(u8::MAX as usize) as u8,
+            actuation_permitted,
+            mcu_signature: [0u8; 64],
+        };
+
+        let outcome = CycleOutcome {
+            cycle_seq: self.cycle_seq,
+            mcu_uptime_ms: self.timer.uptime_ms(),
+            stage: self.stage(),
+            contactor_energized: self.contactor.is_contactor_energized(),
+            clamped_joints_count,
+            actuation_permitted,
+            receipt,
+        };
+        let signer = FastCycleReceiptSigner {
+            rcpt_key: session.keys.rcpt_key,
+            session_id: precomputed.session_id,
+        };
+        Ok((outcome, precomputed.admit_receipt, signer))
     }
 
     /// Execute one 1 kHz pre-PWM safety cycle across all 33 DOFs (`CG-1`, `CG-2`, `CG-4`, `CG-5`).
@@ -712,7 +961,7 @@ impl<
                     REJECTED_HARDWARE_ESTOP,
                 ));
             }
-            Err(SafetyRejection::NonFiniteCommand) => {
+            Err(SafetyRejection::NonFiniteCommand | SafetyRejection::InvalidJointIndex) => {
                 zero_clamped_outputs(clamped_out, self.stage());
                 return Err(McuCommandError::NonFiniteCommand);
             }
@@ -960,7 +1209,7 @@ impl<
                     REJECTED_HARDWARE_ESTOP,
                 ));
             }
-            Err(SafetyRejection::NonFiniteCommand) => {
+            Err(SafetyRejection::NonFiniteCommand | SafetyRejection::InvalidJointIndex) => {
                 zero_clamped_outputs(clamped_out, self.stage());
                 return Err(McuCommandError::NonFiniteCommand);
             }
@@ -1507,5 +1756,108 @@ mod tests {
         );
         assert_eq!(out[0].torque_nm, 0.0);
         assert!(mcu.active_session.is_none());
+    }
+
+    #[test]
+    fn adr001_fast_cycle_exige_verificacao_dual_channel_e_rejeita_falhas_fail_closed() {
+        let mcu_key = SigningKey::from_bytes(&[0x55; 32]);
+        let gov_key = SigningKey::from_bytes(&[0x66; 32]);
+        let mut mcu = SafetyMcuController::new_stm32h7(
+            [SafetyLimits::default(); DOF_COUNT],
+            mcu_key,
+            gov_key.verifying_key(),
+        );
+        mcu.physical_key_reset_estop();
+
+        let client_eph_sk = [0x7Du8; 32];
+        let client_eph_pk = x25519_public_key_from_secret(&client_eph_sk);
+        let handshake_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        let token = ProceedToken::sign(&gov_key, handshake_digest, [0x22; 32], 1, 0, 200);
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: handshake_digest,
+            proceed_token: Some(token),
+        };
+        let established = mcu
+            .establish_authenticated_session(&frame, client_eph_pk)
+            .expect("sessão válida");
+        let shared = x25519_shared_secret(&client_eph_sk, &established.mcu_eph_pk)
+            .expect("segredo compartilhado X25519 válido");
+        let keys = derive_mcu_session_keys(
+            &shared,
+            &gov_key.verifying_key(),
+            &mcu.mcu_verifying_key(),
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.session_id,
+            established.expires_at_ms,
+        )
+        .expect("chaves direcionais válidas");
+
+        let intent_digest = [0xAA; 32];
+        let mut req = [JointActuationCommand::default(); DOF_COUNT];
+        for (i, item) in req.iter_mut().enumerate() {
+            item.joint_index = i as u8;
+            item.torque_nm = 5.0;
+        }
+        let mac1 = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            10,
+            &intent_digest,
+            &req,
+        );
+        let nominal_samples: [DualChannelTorqueSample; DOF_COUNT] = core::array::from_fn(|i| {
+            if i < arkhe_safety_core::UPPER_DOF_COUNT {
+                DualChannelTorqueSample::new_qdd(i as u8, 5.0, 500, 5.02, 502, 1_000_000)
+            } else {
+                DualChannelTorqueSample::new_sea(i as u8, 5.0, 500, 5.02, 502, 1_000_000)
+            }
+        });
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+        let (outcome, admit) = mcu
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                BrakeState::Released,
+                &nominal_samples,
+                1_000_050,
+                established.session_id,
+                10,
+                intent_digest,
+                &mac1,
+                &req,
+                &mut out,
+            )
+            .expect("ciclo rápido ADR-001 nominal deve admitir");
+        assert!(outcome.actuation_permitted);
+        assert_eq!(admit.verified_joints, DOF_COUNT);
+        assert_ne!(admit.receipt_hash, [0u8; 32]);
+
+        // Divergência dual-channel deve zerar saídas e abrir contator fail-closed.
+        let mac2 = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            11,
+            &intent_digest,
+            &req,
+        );
+        let mut divergent_samples = nominal_samples;
+        divergent_samples[0] = DualChannelTorqueSample::new_qdd(0, 5.0, 500, 12.5, 1250, 1_000_100);
+        let err = mcu
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                BrakeState::Released,
+                &divergent_samples,
+                1_000_150,
+                established.session_id,
+                11,
+                intent_digest,
+                &mac2,
+                &req,
+                &mut out,
+            )
+            .expect_err("divergência dual-channel deve ser rejeitada");
+        assert!(matches!(err, McuCommandError::DualChannelTorqueRejected(_)));
+        assert_eq!(out[0].torque_nm, 0.0);
+        assert!(!mcu.is_contactor_energized());
     }
 }

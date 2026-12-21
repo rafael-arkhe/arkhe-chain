@@ -37,6 +37,13 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.ok(existsSync(resolve(root, 'public/govtech/offline.html')), 'offline verifier HTML must exist');
   assert.ok(existsSync(resolve(root, 'public/govtech/verify.mjs')), 'offline verifier script must exist');
   assert.match(nextConfig, /connect-src 'none'/);
+  assert.match(nextConfig, /script-src-attr 'none'/);
+  assert.match(nextConfig, /object-src 'none'/);
+  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.match(
+    nextConfig,
+    /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler/,
+  );
 });
 
 test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wired to @arkhe/ui', () => {
@@ -277,5 +284,70 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
     operationsSrc,
     /<span aria-live="polite">/,
     'govtech-operations copy feedback must expose aria-live="polite"',
+  );
+});
+
+test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const start = operationsSrc.indexOf('export function GovCopyCode');
+  const end = operationsSrc.indexOf('export function GovDialog');
+  assert.ok(start !== -1 && end > start, 'GovCopyCode component must exist before GovDialog');
+
+  const govCopyCodeSrc = operationsSrc.slice(start, end);
+
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /useState\(\s*false\s*\)/,
+    'GovCopyCode must replace boolean useState(false) with explicit tri-state status',
+  );
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /catch\s*\{\s*setCopied\(\s*false\s*\)\s*;?\s*\}/,
+    'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
+    'GovCopyCode must manage status as idle | copied | error',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /navigator\.clipboard\?\.writeText/,
+    'GovCopyCode must guard against missing navigator.clipboard.writeText',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /catch[\s\S]*setStatus\(\s*'error'\s*\)/,
+    'GovCopyCode must transition to error status when clipboard copy fails',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /'Falha ao copiar'/,
+    'GovCopyCode must announce explicit Falha ao copiar feedback',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /aria-label=\{[^}]*Falha ao copiar[^}]*\}/,
+    'GovCopyCode button aria-label must announce clipboard failure',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /<span aria-live="polite">[\s\S]*'Copiado'[\s\S]*'Falha ao copiar'[\s\S]*<\/span>/,
+    'GovCopyCode live region must announce both Copiado and Falha ao copiar',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /timerRef\s*=\s*useRef/,
+    'GovCopyCode must track the reset timer in timerRef',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /setTimeout\([\s\S]*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
+    'GovCopyCode must schedule an automatic 2000ms reset to idle',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /useEffect\([\s\S]*return\s*\(\)\s*=>[\s\S]*clearTimeout\(\s*timerRef\.current\s*\)/,
+    'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
   );
 });

@@ -27,7 +27,11 @@ export function QueryPanelState({
   children,
 }: QueryPanelStateProps) {
   if (isPending) {
-    return <LoadingCards />;
+    return (
+      <div className="query-panel-loading" data-loading-state="loading" aria-busy="true">
+        <LoadingCards />
+      </div>
+    );
   }
   if (isError) {
     const resolvedMessage =
