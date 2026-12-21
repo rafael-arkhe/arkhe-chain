@@ -7,14 +7,15 @@ use cosmwasm_schema::cw_serde;
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
 use cosmwasm_std::{from_json, Binary, Timestamp};
 use ed25519_dalek::{Signer, SigningKey};
-use proof_scheme_router::contract::{
-    compute_policy_snapshot_digest, execute, instantiate, query,
-};
+use proof_scheme_router::contract::{compute_policy_snapshot_digest, execute, instantiate, query};
 use proof_scheme_router::msg::{
     EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
 };
 use proof_scheme_router::state::{
     scheme_id_to_keccak_hex, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend,
+};
+use proof_scheme_router::verifiers::{
+    decode_hex, decode_hex32, derive_co_attestation_report_data, CO_ATTESTATION_DOMAIN,
 };
 use std::collections::BTreeMap;
 
@@ -30,6 +31,20 @@ struct GoldenVectorsRoot {
 struct ProofSchemeRouterVectors {
     canonical_scheme_ids: BTreeMap<String, String>,
     lifecycle_vectors: Vec<LifecycleVector>,
+    tee_co_attestation_v2_vectors: Vec<TeeCoAttestationV2Vector>,
+}
+
+#[cw_serde]
+struct TeeCoAttestationV2Vector {
+    name: String,
+    domain: String,
+    scheme_name: String,
+    scheme_id_hex: String,
+    action_digest_hex: String,
+    proof_digest_hex: String,
+    workload_id_hex: String,
+    expected_report_data_digest_sha256: String,
+    expected_report_data_hex: String,
 }
 
 #[cw_serde]
@@ -197,5 +212,79 @@ fn cosmwasm_proof_scheme_router_matches_shared_golden_vectors() {
                 v.name
             );
         }
+    }
+
+    // 3. Verifica paridade byte-a-byte da derivação `ARKHE-TEE-COATTEST-V2` com `workload_id`
+    //    entre CosmWasm (`proof-scheme-router`), Rust canônico (`arkhe-tee`) e EVM (`WavsSgxTeeVerifier.sol`).
+    assert!(
+        root.proof_scheme_router.tee_co_attestation_v2_vectors.len() >= 2,
+        "cross-vm-vectors.json deve conter ao menos 2 vetores tee_co_attestation_v2_vectors"
+    );
+    for v in &root.proof_scheme_router.tee_co_attestation_v2_vectors {
+        assert_eq!(
+            v.domain.as_bytes(),
+            CO_ATTESTATION_DOMAIN,
+            "domínio divergente em {}",
+            v.name
+        );
+        assert_eq!(
+            scheme_id_to_keccak_hex(&v.scheme_name),
+            Some(v.scheme_id_hex.as_str()),
+            "scheme_id_hex divergente em {}",
+            v.name
+        );
+
+        let action_digest = decode_hex32(&v.action_digest_hex).expect("action_digest_hex válido");
+        let proof_digest = decode_hex32(&v.proof_digest_hex).expect("proof_digest_hex válido");
+        let workload_id = decode_hex32(&v.workload_id_hex).expect("workload_id_hex válido");
+        let expected_digest = decode_hex32(&v.expected_report_data_digest_sha256)
+            .expect("expected_report_data_digest_sha256 válido");
+        let expected_report_data =
+            decode_hex(&v.expected_report_data_hex).expect("expected_report_data_hex válido");
+
+        let actual = derive_co_attestation_report_data(
+            &v.scheme_name,
+            &action_digest,
+            &workload_id,
+            &proof_digest,
+        );
+        assert_eq!(
+            &actual[..32],
+            &expected_digest,
+            "digest report_data V2 divergente em {}",
+            v.name
+        );
+        assert_eq!(&actual[32..], &[0u8; 32]);
+        assert_eq!(
+            actual.as_slice(),
+            expected_report_data.as_slice(),
+            "report_data completo de 64 bytes divergente em {}",
+            v.name
+        );
+        assert_eq!(
+            actual,
+            arkhe_tee::co_attestation::derive_co_attestation_report_data_with_workload_bytes(
+                v.scheme_name.as_bytes(),
+                &action_digest,
+                &proof_digest,
+                &workload_id,
+            ),
+            "divergência entre proof-scheme-router e arkhe-tee em {}",
+            v.name
+        );
+
+        // Garante que a ordem invertida legada (`workload_id || proof_digest`) não colide.
+        let swapped = derive_co_attestation_report_data(
+            &v.scheme_name,
+            &action_digest,
+            &proof_digest,
+            &workload_id,
+        );
+        assert_ne!(
+            &swapped[..32],
+            &expected_digest,
+            "inversão workload_id/proof_digest não deveria coincidir em {}",
+            v.name
+        );
     }
 }
