@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypedDict
 
 try:
     from arkhe_native import MmrV2, blake3_hex
@@ -17,6 +17,33 @@ except ImportError:
     blake3_hex = None  # type: ignore[assignment]
 
 BUNDLE_VERSION = 1
+
+
+class OvbSignature(TypedDict):
+    """Assinatura criptográfica verificável sobre o domínio canônico do OVB."""
+
+    scheme: str
+    public_key: str
+    signature: str
+
+
+class OvbVerificationReport(TypedDict):
+    """Contrato canônico tipado retornado por `verify_ovb_bundle()`."""
+
+    ok: bool
+    errors: list[str]
+    nodes_verified: int
+    allows: int
+    rejects: int
+    identity_ok: bool
+    mmr_root_ok: bool
+    trust_root_derivation_ok: bool
+    trust_root_independent: bool
+    parent_chain_ok: bool
+    content_bound_to_chain: bool
+    node_ids_recomputed_ok: bool
+    signatures_ok: bool
+    checks: dict[str, bool]
 
 
 def _require_blake3():

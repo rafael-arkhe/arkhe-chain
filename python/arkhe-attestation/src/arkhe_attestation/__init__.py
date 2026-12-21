@@ -12,6 +12,8 @@ from typing import Any
 
 from .bundle import (
     BUNDLE_VERSION,
+    OvbSignature,
+    OvbVerificationReport,
     build_wormgraph_node,
     canonical_agent_identity,
     compute_ovb_mmr_root,
@@ -91,6 +93,8 @@ __all__ = [
     "CoAttestedProofBundle",
     "GateDecision",
     "MultiSchemeProverRelayer",
+    "OvbSignature",
+    "OvbVerificationReport",
     "PQ_STARK_DOMAIN",
     "ProofSchemeId",
     "ProofSchemePolicy",
