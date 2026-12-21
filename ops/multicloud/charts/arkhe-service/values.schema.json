@@ -420,6 +420,71 @@
           }
         }
       ]
+    },
+    "serviceMesh": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "provider", "mtlsMode"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["istio", "cilium", "linkerd"]
+        },
+        "mtlsMode": {
+          "type": "string",
+          "enum": ["STRICT", "PERMISSIVE"]
+        },
+        "allowUnsafePermissive": {
+          "type": "boolean"
+        },
+        "trustDomain": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$"
+        },
+        "allowedPrincipals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?:spiffe://)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?/ns/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/sa/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+          }
+        },
+        "allowedMethods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+          }
+        },
+        "allowedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/[^*]*$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mtlsMode": { "const": "PERMISSIVE" }
+            },
+            "required": ["mtlsMode"]
+          },
+          "then": {
+            "required": ["allowUnsafePermissive"],
+            "properties": {
+              "allowUnsafePermissive": { "const": true }
+            }
+          }
+        }
+      ]
     }
   }
 }

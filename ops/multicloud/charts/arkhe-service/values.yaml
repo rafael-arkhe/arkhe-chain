@@ -85,4 +85,13 @@ networkPolicy:
     dnsPodSelector:
       k8s-app: kube-dns
     extraRules: []
+serviceMesh:
+  enabled: false
+  provider: istio
+  mtlsMode: STRICT
+  allowUnsafePermissive: false
+  trustDomain: cluster.local
+  allowedPrincipals: []
+  allowedMethods: []
+  allowedPaths: []
 
