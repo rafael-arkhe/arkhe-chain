@@ -1,0 +1,226 @@
+{{- $name := .Release.Name -}}
+{{- $rayVersion := required "rayVersion is required" .Values.rayVersion -}}
+{{- $repository := required "image.repository is required" .Values.image.repository -}}
+{{- $digest := .Values.image.digest | default "" -}}
+{{- $tag := .Values.image.tag | default "" -}}
+{{- $imageRef := "" -}}
+{{- if $digest }}
+  {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) }}
+    {{- fail "image.digest must be a sha256 digest" }}
+  {{- end }}
+  {{- $imageRef = printf "%s@%s" $repository $digest -}}
+{{- else if $tag }}
+  {{- $imageRef = printf "%s:%s" $repository $tag -}}
+{{- else }}
+  {{- fail "image.tag or image.digest is required" }}
+{{- end }}
+{{- $pullPolicy := .Values.image.pullPolicy | default "IfNotPresent" -}}
+{{- $saName := .Values.serviceAccount.name | default $name -}}
+{{- $defaultWorkerGpu := int ((.Values.worker).gpuCount | default 0) -}}
+{{- if lt $defaultWorkerGpu 0 }}
+  {{- fail "worker.gpuCount must be >= 0" }}
+{{- end }}
+{{- if or (not .Values.workerGroupSpecs) (eq (len .Values.workerGroupSpecs) 0) }}
+  {{- fail "workerGroupSpecs must contain at least one worker group" }}
+{{- end }}
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: arkhe
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+---
+{{- end }}
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: arkhe
+spec:
+  rayVersion: {{ $rayVersion | quote }}
+  enableInTreeAutoscaling: {{ .Values.enableInTreeAutoscaling | default false }}
+  headGroupSpec:
+    serviceType: {{ .Values.headGroupSpec.serviceType | default "ClusterIP" }}
+    {{- if .Values.headGroupSpec.rayStartParams }}
+    rayStartParams:
+      {{- toYaml .Values.headGroupSpec.rayStartParams | nindent 6 }}
+    {{- else }}
+    rayStartParams: {}
+    {{- end }}
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/name: {{ $name }}
+          app.kubernetes.io/component: ray-head
+          {{- with .Values.podLabels }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+      spec:
+        serviceAccountName: {{ $saName }}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          seccompProfile:
+            type: RuntimeDefault
+        {{- with .Values.headGroupSpec.nodeSelector }}
+        nodeSelector:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.headGroupSpec.tolerations }}
+        tolerations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        containers:
+          - name: ray-head
+            image: {{ $imageRef | quote }}
+            imagePullPolicy: {{ $pullPolicy }}
+            ports:
+              - name: gcs-server
+                containerPort: 6379
+              - name: dashboard
+                containerPort: 8265
+              - name: client
+                containerPort: 10001
+            readinessProbe:
+              tcpSocket:
+                port: gcs-server
+              initialDelaySeconds: 10
+              periodSeconds: 5
+            livenessProbe:
+              tcpSocket:
+                port: gcs-server
+              initialDelaySeconds: 20
+              periodSeconds: 15
+            resources:
+              {{- toYaml .Values.headGroupSpec.resources | nindent 14 }}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                  - ALL
+            volumeMounts:
+              - name: ray-tmp
+                mountPath: /tmp/ray
+        volumes:
+          - name: ray-tmp
+            emptyDir: {}
+  workerGroupSpecs:
+    {{- $seenGroups := dict }}
+    {{- range $idx, $group := .Values.workerGroupSpecs }}
+    {{- $groupName := required (printf "workerGroupSpecs[%d].groupName is required" $idx) $group.groupName -}}
+    {{- if hasKey $seenGroups $groupName }}
+      {{- fail (printf "duplicate workerGroupSpecs groupName: %s" $groupName) }}
+    {{- end }}
+    {{- $_ := set $seenGroups $groupName true }}
+    {{- $replicas := int $group.replicas -}}
+    {{- $minReplicas := int $group.minReplicas -}}
+    {{- $maxReplicas := int $group.maxReplicas -}}
+    {{- if gt $minReplicas $maxReplicas }}
+      {{- fail (printf "workerGroupSpecs[%d].minReplicas (%d) must be <= maxReplicas (%d)" $idx $minReplicas $maxReplicas) }}
+    {{- end }}
+    {{- if or (lt $replicas $minReplicas) (gt $replicas $maxReplicas) }}
+      {{- fail (printf "workerGroupSpecs[%d].replicas (%d) must be between minReplicas (%d) and maxReplicas (%d)" $idx $replicas $minReplicas $maxReplicas) }}
+    {{- end }}
+    {{- $groupGpu := int ($group.gpuCount | default 0) -}}
+    {{- if lt $groupGpu 0 }}
+      {{- fail (printf "workerGroupSpecs[%d].gpuCount must be >= 0" $idx) }}
+    {{- end }}
+    {{- $effectiveGpu := $groupGpu -}}
+    {{- if and (eq $effectiveGpu 0) (eq $idx 0) (gt $defaultWorkerGpu 0) }}
+      {{- $effectiveGpu = $defaultWorkerGpu -}}
+    {{- end }}
+    {{- $requests := deepCopy $group.resources.requests -}}
+    {{- $limits := deepCopy $group.resources.limits -}}
+    {{- if gt $effectiveGpu 0 }}
+      {{- $_ := set $requests "nvidia.com/gpu" (printf "%d" $effectiveGpu) }}
+      {{- $_ := set $limits "nvidia.com/gpu" (printf "%d" $effectiveGpu) }}
+    {{- end }}
+    - groupName: {{ $groupName }}
+      replicas: {{ $replicas }}
+      minReplicas: {{ $minReplicas }}
+      maxReplicas: {{ $maxReplicas }}
+      {{- if $group.rayStartParams }}
+      rayStartParams:
+        {{- toYaml $group.rayStartParams | nindent 8 }}
+      {{- else }}
+      rayStartParams: {}
+      {{- end }}
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ $name }}
+            app.kubernetes.io/component: ray-worker
+            arkhe.io/ray-worker-group: {{ $groupName }}
+            {{- with $.Values.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        spec:
+          serviceAccountName: {{ $saName }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with $group.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $group.tolerations }}
+          tolerations:
+            {{- toYaml $group.tolerations | nindent 12 }}
+          {{- else if gt $effectiveGpu 0 }}
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+          {{- end }}
+          containers:
+            - name: ray-worker
+              image: {{ $imageRef | quote }}
+              imagePullPolicy: {{ $pullPolicy }}
+              readinessProbe:
+                exec:
+                  command:
+                    - bash
+                    - -c
+                    - test -d /tmp/ray/session_latest
+                initialDelaySeconds: 10
+                periodSeconds: 10
+              livenessProbe:
+                exec:
+                  command:
+                    - bash
+                    - -c
+                    - test -d /tmp/ray/session_latest
+                initialDelaySeconds: 20
+                periodSeconds: 15
+              resources:
+                requests:
+                  {{- toYaml $requests | nindent 18 }}
+                limits:
+                  {{- toYaml $limits | nindent 18 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: ray-tmp
+                  mountPath: /tmp/ray
+          volumes:
+            - name: ray-tmp
+              emptyDir: {}
+    {{- end }}

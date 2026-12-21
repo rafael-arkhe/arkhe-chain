@@ -249,6 +249,36 @@ jobs:
             echo "FAIL: helm template unexpectedly accepted maxReplicas < minReplicas" >&2
             exit 1
           fi
+      - name: Validate arkhe-ray-cluster GPU and CPU Helm chart profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          ray_chart=ops/multicloud/charts/arkhe-ray-cluster
+          # Perfil CPU padrão: deve renderizar RayCluster sem nvidia.com/gpu
+          helm lint "$ray_chart"
+          helm template arkhe-ray-cluster "$ray_chart" > /tmp/arkhe-ray-cpu.yaml
+          grep -q "apiVersion: ray.io/v1" /tmp/arkhe-ray-cpu.yaml
+          grep -q "kind: RayCluster" /tmp/arkhe-ray-cpu.yaml
+          if grep -q "nvidia.com/gpu" /tmp/arkhe-ray-cpu.yaml; then
+            echo "FAIL: default CPU profile unexpectedly requested nvidia.com/gpu" >&2
+            exit 1
+          fi
+          # Perfil GPU dedicado: --set worker.gpuCount=1 deve renderizar RayCluster com nvidia.com/gpu: "1"
+          helm lint "$ray_chart" --set worker.gpuCount=1
+          helm template arkhe-ray-cluster "$ray_chart" --set worker.gpuCount=1 > /tmp/arkhe-ray-gpu.yaml
+          grep -q "apiVersion: ray.io/v1" /tmp/arkhe-ray-gpu.yaml
+          grep -q "kind: RayCluster" /tmp/arkhe-ray-gpu.yaml
+          grep -q 'nvidia.com/gpu: "1"' /tmp/arkhe-ray-gpu.yaml
+          # Negative check: gpuCount negativo MUST fail fail-closed
+          if helm template arkhe-ray-cluster "$ray_chart" --set worker.gpuCount=-1 >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted negative worker.gpuCount" >&2
+            exit 1
+          fi
+          # Negative check: replicas > maxReplicas MUST fail fail-closed
+          if helm template arkhe-ray-cluster "$ray_chart" --set workerGroupSpecs[0].replicas=5 --set workerGroupSpecs[0].maxReplicas=4 >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted replicas > maxReplicas" >&2
+            exit 1
+          fi
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with: { terraform_version: 1.10.5 }
       - run: terraform fmt -recursive -check ops/multicloud/infra
