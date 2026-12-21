@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDefaultAccountAction } from '../lib/governance-action.ts';
+import { buildBancadaRedirectUrl } from '../lib/bench.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -31,7 +32,17 @@ test('equipe/page.tsx uses SlideOverDialog, native row buttons, visible batch la
   const src = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
   assert.ok(src.includes("import { SlideOverDialog } from '@/components/slide-over-dialog'"));
   assert.ok(src.includes('<CopyButton'), 'clipboard actions must use CopyButton');
-  assert.equal(src.includes('useAnnounce'), false, 'equipe must not duplicate CopyButton announcements with useAnnounce');
+  assert.equal(src.includes('navigator.clipboard'), false, 'clipboard copy must be delegated exclusively to CopyButton');
+  const csvExportMatch = src.match(/async function handleExportMembersCsv\([\s\S]*?\n  \}/);
+  assert.ok(csvExportMatch, 'equipe/page.tsx must define handleExportMembersCsv');
+  const allAnnounceCalls = src.match(/\bannounce\(/g) ?? [];
+  const csvAnnounceCalls = csvExportMatch[0].match(/\bannounce\(/g) ?? [];
+  assert.ok(csvAnnounceCalls.length > 0, 'equipe/page.tsx must announce CSV export outcomes via useAnnounce()');
+  assert.equal(
+    allAnnounceCalls.length,
+    csvAnnounceCalls.length,
+    'equipe/page.tsx must restrict useAnnounce() to CSV export without duplicating CopyButton announcements',
+  );
   assert.equal(src.includes("window.addEventListener('keydown'"), false, 'manual Escape listener must be removed');
   assert.equal(src.includes("className={'clickable'"), false, 'clickable <tr> must be removed');
   assert.ok(src.includes('className="equipe-member-trigger"'), 'member row must use a native button trigger');
@@ -53,12 +64,25 @@ test('account-management.tsx migrates action drawer to SlideOverDialog and uses 
   assert.ok(src.includes('returnFocusTo={actionTriggerRef}'), 'action drawer must restore focus to trigger');
 });
 
-test('bancada, desenvolvimento, and shell announce polled status transitions via LiveStatus without duplicate useAnnounce', () => {
+test('bancada redirects to desenvolvimento, and desenvolvimento + shell announce polled status transitions via LiveStatus without duplicate useAnnounce', () => {
   const bancada = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
   const dev = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   const shell = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
 
-  assert.ok(bancada.includes('<LiveStatus'));
+  assert.ok(
+    bancada.includes("import { redirect } from 'next/navigation'"),
+    'bancada/page.tsx must perform a server-side redirect to /desenvolvimento',
+  );
+  assert.match(
+    bancada,
+    /redirect\(\s*buildBancadaRedirectUrl\(/,
+    'bancada/page.tsx must redirect via buildBancadaRedirectUrl',
+  );
+  assert.equal(
+    buildBancadaRedirectUrl({}),
+    '/desenvolvimento',
+    'buildBancadaRedirectUrl must resolve to /desenvolvimento',
+  );
   assert.equal(bancada.includes('useAnnounce'), false);
   assert.ok(dev.includes('<LiveStatus'));
   assert.equal(dev.includes('useAnnounce'), false);

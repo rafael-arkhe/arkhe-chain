@@ -117,7 +117,21 @@ test('equipe/page.tsx adota SlideOverDialog, botão nativo de membro, labels vis
   );
   assert.ok(equipe.includes('<SlideOverDialog'), 'equipe deve adotar SlideOverDialog');
   assert.equal(equipe.includes('<ArkheDrawer'), false, 'equipe não deve duplicar drawer com ArkheDrawer');
-  assert.equal(equipe.includes('useAnnounce'), false, 'equipe não deve duplicar anúncios do CopyButton com useAnnounce');
+  assert.equal(
+    equipe.includes('navigator.clipboard'),
+    false,
+    'equipe deve delegar cópia de área de transferência exclusivamente ao CopyButton',
+  );
+  const csvExportBlock = equipe.match(/async function handleExportMembersCsv\([\s\S]*?\n  \}/);
+  assert.ok(csvExportBlock, 'equipe deve definir handleExportMembersCsv');
+  const allAnnounceCalls = equipe.match(/\bannounce\(/g) ?? [];
+  const csvAnnounceCalls = csvExportBlock[0].match(/\bannounce\(/g) ?? [];
+  assert.ok(csvAnnounceCalls.length > 0, 'equipe deve anunciar resultado da exportação CSV via useAnnounce()');
+  assert.equal(
+    allAnnounceCalls.length,
+    csvAnnounceCalls.length,
+    'equipe deve restringir useAnnounce() à exportação CSV sem duplicar anúncios do CopyButton',
+  );
   assert.ok(equipe.includes('className="equipe-member-trigger"'), 'Tabela de membros deve usar botão nativo');
   assert.ok(equipe.includes('aria-expanded={showBatchForm}'), 'Botão de lote deve expor aria-expanded');
   assert.ok(
@@ -143,8 +157,16 @@ test('account-management, bancada, desenvolvimento, shell e development.css apli
   );
 
   const bancada = readFileSync(join(root, 'app/bancada/page.tsx'), 'utf8');
-  assert.ok(bancada.includes('<LiveStatus'), 'bancada deve adotar LiveStatus');
-  assert.equal(bancada.includes('useAnnounce'), false, 'bancada não deve duplicar LiveStatus com useAnnounce');
+  assert.ok(
+    bancada.includes("import { redirect } from 'next/navigation'"),
+    'bancada deve redirecionar no servidor para /desenvolvimento',
+  );
+  assert.match(
+    bancada,
+    /redirect\(\s*buildBancadaRedirectUrl\(/,
+    'bancada deve delegar para /desenvolvimento via buildBancadaRedirectUrl',
+  );
+  assert.equal(bancada.includes('useAnnounce'), false, 'bancada não deve usar useAnnounce em rota de redirect');
 
   const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   assert.ok(desenvolvimento.includes('<LiveStatus'), 'desenvolvimento deve adotar LiveStatus');

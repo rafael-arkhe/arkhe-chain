@@ -39,7 +39,7 @@ test('installed service reads only aggregate kernel health through the user obse
 test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrates disclosure, and Alt+Shift shortcuts',()=>{
  const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
  const js=readFileSync(new URL('../public/dashboard.js',import.meta.url),'utf8');
- assert.ok(html.includes('<main class="container">'));
+ assert.match(html, /<main\b[^>]*class="container"[^>]*>/);
  assert.ok(html.includes('</main>'));
  assert.ok(html.includes('id="connStatus" role="status" aria-live="polite"'));
  assert.ok(html.includes('id="controlResponse" role="status" aria-live="polite"'));

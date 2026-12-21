@@ -341,11 +341,71 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   }
   assert.ok(comparatorSrc.includes("line.type === 'added' ? '+' : line.type === 'removed' ? '-'"), 'RevisionComparator must render explicit + and - markers alongside color styling');
 
-  // Visible 3px focus ring on comparator controls
-  assert.ok(
-    auditoriaCss.includes('outline: 3px solid #7c3aed;'),
-    'auditoria.css must render a visible 3px #7c3aed focus ring for RevisionComparator controls',
+  // Visible 3px focus ring via canonical --arkhe-focus-ring token (>= 3.0:1 contrast, WCAG 2.2 SC 2.4.7)
+  assert.match(
+    auditoriaCss,
+    /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
   );
+
+  const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
+  const parseBlockVars = (source, selectorPattern) => {
+    const map = {};
+    for (const match of source.matchAll(selectorPattern)) {
+      for (const [, name, value] of match[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        map[name.trim()] = value.trim();
+      }
+    }
+    return map;
+  };
+  const resolveTokenHex = (tokens, name, depth = 0) => {
+    assert.ok(depth < 10, `circular CSS token reference while resolving ${name}`);
+    const raw = tokens[name];
+    assert.ok(raw, `missing CSS token ${name} in packages/tokens/dist/tokens.css`);
+    const varRef = raw.match(/^var\((--[a-z0-9-]+)\)$/i);
+    if (varRef) return resolveTokenHex(tokens, varRef[1], depth + 1);
+    assert.match(raw, /^#[0-9a-f]{6}$/i, `expected hex value for ${name}, got ${raw}`);
+    return raw.toLowerCase();
+  };
+  const luminance = (hex) => {
+    const channels = [1, 3, 5].map((i) => {
+      const s = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrast = (a, b) => {
+    const la = luminance(a);
+    const lb = luminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+
+  const darkTokens = parseBlockVars(tokensCss, /(?:^|\n):root\s*\{([^}]+)\}/g);
+  const lightTokens = {
+    ...darkTokens,
+    ...parseBlockVars(tokensCss, /\[data-theme="light"\]\s*\{([^}]+)\}/g),
+  };
+
+  const darkFocusRing = resolveTokenHex(darkTokens, '--arkhe-focus-ring');
+  const lightFocusRing = resolveTokenHex(lightTokens, '--arkhe-focus-ring');
+  const darkSurface = resolveTokenHex(darkTokens, '--surface');
+  const darkPanel = resolveTokenHex(darkTokens, '--panel');
+  const lightSurface = resolveTokenHex(lightTokens, '--surface');
+  const lightPanel = resolveTokenHex(lightTokens, '--panel');
+
+  for (const [label, fg, bg] of [
+    ['dark --arkhe-focus-ring on --surface', darkFocusRing, darkSurface],
+    ['dark --arkhe-focus-ring on --panel', darkFocusRing, darkPanel],
+    ['light --arkhe-focus-ring on --surface', lightFocusRing, lightSurface],
+    ['light --arkhe-focus-ring on --panel', lightFocusRing, lightPanel],
+    ['light --arkhe-focus-ring on comparator .comparator-layout-tabs (#f4f6fa)', lightFocusRing, '#f4f6fa'],
+  ]) {
+    const ratio = contrast(fg, bg);
+    assert.ok(
+      ratio >= 3.0,
+      `${label} (${fg} vs ${bg}) must achieve >= 3.0:1 contrast (SC 2.4.7), got ${ratio.toFixed(2)}:1`,
+    );
+  }
 });
 
 test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy notice, focus rings, and no orphan .card', () => {
