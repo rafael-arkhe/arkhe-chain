@@ -1640,6 +1640,100 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors,
             )
 
+    def test_satellite_guard_workflows_reject_stale_pin_below_min_rev(self) -> None:
+        """Valida que min_guard_workflow_rev >= 8dfeb6b04 e rejeita pinos obsoletos nos satélites."""
+        registry = guard.load_registry(self.registry_path)
+        min_rev = registry.get("registry", {}).get("min_guard_workflow_rev", "")
+        self.assertRegex(min_rev, r"^[0-9a-f]{40}$")
+
+        floor_rev = "8dfeb6b04753b9b454b28bc9365b98977a45ca56"
+        floor_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", floor_rev, min_rev],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            floor_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} deve ser >= {floor_rev}",
+        )
+
+        head_proc = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", min_rev, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            head_proc.returncode,
+            0,
+            msg=f"min_guard_workflow_rev={min_rev} deve ser ancestral do HEAD de arkhe-chain",
+        )
+
+        stale_pins = (
+            ("rafael-arkhe/rbb-arkhe", "86ed2c68a74c8514823091987b82b19aa973d46b"),
+            ("rafael-arkhe/arkhe", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+            ("rafael-arkhe/quadratic-agi", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+            ("rafael-arkhe/arkhe-os", "7626a4b6b106ddcd0fe33baebe37dc982e255d30"),
+        )
+        for repo_name, stale_sha in stale_pins:
+            with tempfile.TemporaryDirectory() as tmp:
+                sat_dir = Path(tmp)
+                wf_dir = sat_dir / ".github/workflows"
+                wf_dir.mkdir(parents=True)
+                wf_file = wf_dir / "architecture-registry-guard.yml"
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{stale_sha}\n"
+                    "    with:\n"
+                    f"      repo: {repo_name}\n"
+                    f"      registry_ref: {stale_sha}\n",
+                    encoding="utf-8",
+                )
+                errors = guard.validate_satellite_guard_workflow(
+                    sat_dir,
+                    repo_name,
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertTrue(
+                    any(f"pina SHA {stale_sha} abaixo do mínimo canônico" in err for err in errors),
+                    msg=(repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        f"registry_ref={stale_sha} abaixo do mínimo canônico" in err
+                        for err in errors
+                    ),
+                    msg=(repo_name, errors),
+                )
+
+                # Atualizar para min_guard_workflow_rev deve passar com 0 erros.
+                wf_file.write_text(
+                    "name: Guarda do Registro Arquitetural Canônico\n"
+                    "on: [push, pull_request]\n"
+                    "jobs:\n"
+                    "  canonical-registry-guard:\n"
+                    f"    uses: rafael-arkhe/arkhe-chain/.github/workflows/reusable-architecture-guard.yml@{min_rev}\n"
+                    "    with:\n"
+                    f"      repo: {repo_name}\n"
+                    f"      registry_ref: {min_rev}\n",
+                    encoding="utf-8",
+                )
+                ok_errors = guard.validate_satellite_guard_workflow(
+                    sat_dir,
+                    repo_name,
+                    registry,
+                    canonical_repo_root=ROOT,
+                    require_exists=True,
+                )
+                self.assertEqual(ok_errors, [], msg=(repo_name, ok_errors))
+
     def test_arkhe_cli_and_arkhe_safe_cli_disambiguation(self) -> None:
         """Valida desambiguação de arkhe-cli (arkhe-os) e arkhe-safe-cli (arkhe) sem colisão global."""
         registry = guard.load_registry(self.registry_path)

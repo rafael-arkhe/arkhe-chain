@@ -24,6 +24,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     LiveContextShiftScenario,
     LiveShiftParityResult,
     RoleSeparationRoster,
+    UnifiedOodHarnessRunner,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
 from arkhe_runtime.experiment_contract import (
@@ -671,6 +672,7 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        ood_harness_runner: UnifiedOodHarnessRunner | None = None,
         live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
         require_live_context_shift: bool = False,
         live_shift_evaluator: (
@@ -692,6 +694,7 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            ood_harness_runner=ood_harness_runner,
             live_shift_scenarios=live_shift_scenarios,
             require_live_context_shift=require_live_context_shift,
             prereg_contract=prereg_contract,

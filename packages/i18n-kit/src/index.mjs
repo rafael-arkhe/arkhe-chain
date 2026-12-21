@@ -19,6 +19,7 @@ export {
   loadAllCatalogs,
   loadCanonicalGlossary,
   loadCanonicalSchema,
+  parseStaticTailwindConfig,
   runBuildOrCheck,
   validateRenderedHtml,
   writeDeterministicJson,

@@ -186,6 +186,41 @@
         "expected_active": false,
         "expected_reason": "REJECTED_DEPRECATED_PROOF_SCHEME"
       }
+    ],
+    "tee_co_attestation_v2_vectors": [
+      {
+        "name": "bn254_groth16_workload_bound_v2",
+        "domain": "ARKHE-TEE-COATTEST-V2",
+        "scheme_name": "PROOF_SCHEME_BN254_GROTH16",
+        "scheme_id_hex": "0x15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c",
+        "action_digest_hex": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "proof_digest_hex": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "workload_id_hex": "0x3333333333333333333333333333333333333333333333333333333333333333",
+        "expected_report_data_digest_sha256": "0x8dffe1ff6e022b12de4c5a6f9e2233b0f9db456ec0acecbbb62a266eaeaebe1e",
+        "expected_report_data_hex": "0x8dffe1ff6e022b12de4c5a6f9e2233b0f9db456ec0acecbbb62a266eaeaebe1e0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "name": "bls12_381_groth16_workload_bound_v2",
+        "domain": "ARKHE-TEE-COATTEST-V2",
+        "scheme_name": "PROOF_SCHEME_BLS12_381_GROTH16",
+        "scheme_id_hex": "0xd51bae8be05673a4f91326185fcc8a393171a8154078282d10f1bee27e417a74",
+        "action_digest_hex": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "proof_digest_hex": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "workload_id_hex": "0x6666666666666666666666666666666666666666666666666666666666666666",
+        "expected_report_data_digest_sha256": "0x01a24294cad5a1b1c67526f22ffedbe902649c09eb0971a50603e5466ab0cd2f",
+        "expected_report_data_hex": "0x01a24294cad5a1b1c67526f22ffedbe902649c09eb0971a50603e5466ab0cd2f0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "name": "pq_stark_hash_workload_bound_v2",
+        "domain": "ARKHE-TEE-COATTEST-V2",
+        "scheme_name": "PROOF_SCHEME_PQ_STARK_HASH",
+        "scheme_id_hex": "0xd8235ae526199a5aac16bf21d512e05a93df309fbf891f83adb281c64460efb7",
+        "action_digest_hex": "0x7777777777777777777777777777777777777777777777777777777777777777",
+        "proof_digest_hex": "0x8888888888888888888888888888888888888888888888888888888888888888",
+        "workload_id_hex": "0x9999999999999999999999999999999999999999999999999999999999999999",
+        "expected_report_data_digest_sha256": "0xb8e596d245885635b3b7da4ae89d3020c4f3e2dae1574adcdfe181eac20c1f48",
+        "expected_report_data_hex": "0xb8e596d245885635b3b7da4ae89d3020c4f3e2dae1574adcdfe181eac20c1f480000000000000000000000000000000000000000000000000000000000000000"
+      }
     ]
   }
 }

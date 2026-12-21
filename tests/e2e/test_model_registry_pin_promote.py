@@ -30,6 +30,8 @@ from arkhe_runtime.model_artifact_manifest import (
 )
 from arkhe_runtime.pretraining_pipeline import (
     CANONICAL_SCALE_LADDER,
+    REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,
+    REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,
     PretrainingModelRegistry,
     run_pretraining_ladder_10m_to_1b,
 )
@@ -51,7 +53,12 @@ def _flip_hex_char(hex_str: str) -> str:
     return replacement + hex_str[1:]
 
 
-def _make_valid_promotion_bundle(weights_sha256: str) -> PretrainingPromotionBundle:
+def _make_valid_promotion_bundle(
+    weights_sha256: str,
+    *,
+    shard_report_digest: str,
+    mup_evidence_digest: str,
+) -> PretrainingPromotionBundle:
     return PretrainingPromotionBundle(
         f1_experiment_hash=F1_EXPERIMENT_HASH,
         isoflop_forecast_id="isoflop-w3-1b-001",
@@ -60,6 +67,8 @@ def _make_valid_promotion_bundle(weights_sha256: str) -> PretrainingPromotionBun
         weights_sha256=weights_sha256,
         external_replication_count=1,
         evidence_metrics={"ood_score": 0.84, "retention_score": 0.97, "ece": 0.03},
+        shard_report_digest=shard_report_digest,
+        mup_evidence_digest=mup_evidence_digest,
         global_agi_validated=False,
     )
 
@@ -177,7 +186,11 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
     assert exc_unpromoted.value.reason == "model_not_promoted"
     assert exc_unpromoted.value.invariant == MODEL_ARTIFACT_INVARIANT
 
-    bundle = _make_valid_promotion_bundle(artifact_1b.weights_sha256)
+    bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+    )
     promo_record = registry.promote(
         model_id,
         promotion_bundle=bundle,
@@ -286,7 +299,11 @@ def test_fail_closed_promote_rejects_unsigned_forged_or_revoked_manifest() -> No
     with pytest.raises(ModelRegistryLifecycleError) as exc_revoked:
         registry.promote(
             artifact_1b.manifest.model_id,
-            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            promotion_bundle=_make_valid_promotion_bundle(
+                artifact_1b.weights_sha256,
+                shard_report_digest=artifact_1b.manifest.shard_report_digest,
+                mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            ),
             actor_id="promoter-01",
             weights_bytes=artifact_1b.weights_bytes,
             now=FIXED_NOW + 5,
@@ -336,7 +353,11 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
     with pytest.raises(ModelRegistryLifecycleError) as exc_promote:
         registry.promote(
             artifact_1b.manifest.model_id,
-            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            promotion_bundle=_make_valid_promotion_bundle(
+                artifact_1b.weights_sha256,
+                shard_report_digest=artifact_1b.manifest.shard_report_digest,
+                mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            ),
             actor_id="promoter-01",
             weights_bytes=corrupted_bytes,
             now=FIXED_NOW + 10,
@@ -346,7 +367,11 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
     # Promote íntegro
     registry.promote(
         artifact_1b.manifest.model_id,
-        promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+        promotion_bundle=_make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        ),
         actor_id="promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         now=FIXED_NOW + 15,
@@ -394,7 +419,11 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
     with pytest.raises(ModelRegistryLifecycleError) as exc_unpinned:
         registry.promote(
             model_id,
-            promotion_bundle=_make_valid_promotion_bundle(artifact_1b.weights_sha256),
+            promotion_bundle=_make_valid_promotion_bundle(
+                artifact_1b.weights_sha256,
+                shard_report_digest=artifact_1b.manifest.shard_report_digest,
+                mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            ),
             actor_id="promoter-01",
             weights_bytes=artifact_1b.weights_bytes,
             now=FIXED_NOW,
@@ -429,7 +458,11 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
     assert "pretraining_only_metrics_rejected" in exc_gate_ce.value.reasons
 
     # 3. Bundle com weights_sha256 divergente do manifesto pinado -> bloqueado
-    mismatched_bundle = _make_valid_promotion_bundle(_flip_hex_char(artifact_1b.weights_sha256))
+    mismatched_bundle = _make_valid_promotion_bundle(
+        _flip_hex_char(artifact_1b.weights_sha256),
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+    )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_hash:
         registry.promote(
             model_id,
@@ -449,3 +482,98 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         with pytest.raises(ModelRegistryLifecycleError) as exc_alias:
             registry.resolve(alias)
         assert exc_alias.value.reason == "mutable_alias_forbidden"
+
+
+def test_fail_closed_promote_rejects_mismatched_shard_or_mup_digest_against_manifest() -> None:
+    """Bloqueia fail-closed (`INV-ARKHE-09`) divergência de shard_report_digest ou mup_evidence_digest contra o manifesto pinado."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-digest-mismatch",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-06",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW,
+    )
+
+    # 1. shard_report_digest divergente do ModelArtifactManifest pinado -> bloqueado fail-closed
+    bad_shard_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=_flip_hex_char(artifact_1b.manifest.shard_report_digest),
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_shard:
+        registry.promote(
+            model_id,
+            promotion_bundle=bad_shard_bundle,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 10,
+        )
+    assert exc_shard.value.reason == REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH
+    assert exc_shard.value.reasons == (REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,)
+    assert exc_shard.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # 2. mup_evidence_digest divergente de pinned_manifest.mup_coordinate_digest -> bloqueado fail-closed
+    bad_mup_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=_flip_hex_char(artifact_1b.manifest.mup_coordinate_digest),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_mup:
+        registry.promote(
+            model_id,
+            promotion_bundle=bad_mup_bundle,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_mup.value.reason == REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH
+    assert exc_mup.value.reasons == (REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,)
+    assert exc_mup.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # 3. Ambos os digests divergentes simultaneamente -> bloqueado reportando ambos os reason codes
+    bad_both_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=_flip_hex_char(artifact_1b.manifest.shard_report_digest),
+        mup_evidence_digest=_flip_hex_char(artifact_1b.manifest.mup_coordinate_digest),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_both:
+        registry.promote(
+            model_id,
+            promotion_bundle=bad_both_bundle,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 30,
+        )
+    assert exc_both.value.reason == REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH
+    assert exc_both.value.reasons == (
+        REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,
+        REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,
+    )
+    assert exc_both.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # Modelo permanece não promovido após todas as tentativas rejeitadas
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unpromoted:
+        registry.resolve(model_id)
+    assert exc_unpromoted.value.reason == "model_not_promoted"

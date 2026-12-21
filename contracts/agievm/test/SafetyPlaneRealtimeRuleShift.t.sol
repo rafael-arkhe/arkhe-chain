@@ -416,4 +416,115 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
             })
         );
     }
+
+    /// @notice Valida transição two-phase (`stagePolicyEpoch` + `activatePolicyEpoch`) com 1 escrita de storage
+    ///         e preservação integral de `HOLD` e `SAFETY_VETO` pendentes.
+    function testTwoPhaseStageAndActivatePolicyEpochPreservesVetosAndSingleSlotWrite() public {
+        vm.prank(GUARDIAN_ALPHA);
+        safetyPlane.placeProposalHold(PROPOSAL_HELD, ReasonCodes.SAFETY_HOLD);
+
+        bytes memory vetoSig = _signVeto(PROPOSAL_VETOED, ReasonCodes.SAFETY_VETO);
+        safetyPlane.recordSignedSafetyVeto(
+            PROPOSAL_VETOED,
+            ReasonCodes.SAFETY_VETO,
+            vetoSig,
+            abi.encodePacked(warden1),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        // Fase 1 (stage): grava candidato v2 sem alterar o epoch ativo.
+        uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, true, true);
+        assertEq(epoch2, 2);
+        assertEq(safetyPlane.activeEpochId(), 1);
+        assertEq(safetyPlane.activePolicyId(), POLICY_V1);
+        assertFalse(safetyPlane.requireRegisteredClaim());
+        assertFalse(safetyPlane.requireActionScope());
+
+        // Proposta sem claim/escopo continua permitida sob epoch 1 enquanto epoch 2 está apenas staged.
+        (bool allowedBeforeShift, bytes32 reasonBeforeShift) =
+            safetyPlane.isActionAllowed(PROPOSAL_UNREGISTERED, MODEL_ID);
+        assertTrue(allowedBeforeShift);
+        assertEq(reasonBeforeShift, ReasonCodes.APPROVED);
+
+        // Fase 2 (activate): promove activeEpochId em uma única escrita de storage.
+        vm.record();
+        safetyPlane.activatePolicyEpoch(epoch2);
+        (, bytes32[] memory writes) = vm.accesses(address(safetyPlane));
+        assertEq(writes.length, 1, "activatePolicyEpoch deve promover activeEpochId em uma unica escrita de storage");
+
+        assertEq(safetyPlane.activeEpochId(), epoch2);
+        assertEq(safetyPlane.activePolicyId(), POLICY_V2);
+        assertEq(safetyPlane.activePolicyVersion(), 1);
+        assertTrue(safetyPlane.requireRegisteredClaim());
+        assertTrue(safetyPlane.requireActionScope());
+
+        ISafetyPlane.AtomicPolicyEpoch memory activeEpoch = safetyPlane.getActivePolicyEpoch();
+        assertEq(activeEpoch.epochId, 2);
+        assertEq(activeEpoch.policyId, POLICY_V2);
+        assertEq(activeEpoch.policyVersion, 1);
+        assertTrue(activeEpoch.requireRegisteredClaim);
+        assertTrue(activeEpoch.requireActionScope);
+
+        // HOLD e SAFETY_VETO permanecem ativos após a transição two-phase.
+        (bool heldAllowed, bytes32 heldReason) = safetyPlane.isActionAllowed(PROPOSAL_HELD, MODEL_ID, SCOPE_V2);
+        assertFalse(heldAllowed);
+        assertEq(heldReason, ReasonCodes.SAFETY_HOLD);
+
+        (bool vetoAllowed, bytes32 vetoReason) = safetyPlane.isActionAllowed(PROPOSAL_VETOED, MODEL_ID, SCOPE_V2);
+        assertFalse(vetoAllowed);
+        assertEq(vetoReason, ReasonCodes.SAFETY_VETO);
+
+        // Regras do epoch 2 entram em vigor atomicamente.
+        (bool noScopeAllowed, bytes32 noScopeReason) = safetyPlane.isActionAllowed(PROPOSAL_V2_REGISTERED, MODEL_ID);
+        assertFalse(noScopeAllowed);
+        assertEq(noScopeReason, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+
+        (bool unregAllowed, bytes32 unregReason) =
+            safetyPlane.isActionAllowed(PROPOSAL_UNREGISTERED, MODEL_ID, SCOPE_V2);
+        assertFalse(unregAllowed);
+        assertEq(unregReason, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
+
+        (bool cleanAllowed, bytes32 cleanReason) =
+            safetyPlane.isActionAllowed(PROPOSAL_V2_REGISTERED, MODEL_ID, SCOPE_V2);
+        assertTrue(cleanAllowed);
+        assertEq(cleanReason, ReasonCodes.APPROVED);
+    }
+
+    /// @notice Garante reversão fail-closed ao ativar epoch staged cuja política foi revogada.
+    function testActivatePolicyEpochRevertsWhenPolicyRevokedOrInactive() public {
+        uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, true, true);
+        policyRegistry.revokePolicyVersion(POLICY_V2, 1, ReasonCodes.REJECTED_POLICY_REVOKED);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(SafetyPlane.PolicyNotActive.selector, ReasonCodes.REJECTED_POLICY_REVOKED)
+        );
+        safetyPlane.activatePolicyEpoch(epoch2);
+
+        assertEq(safetyPlane.activeEpochId(), 1);
+        assertEq(safetyPlane.activePolicyId(), POLICY_V1);
+        assertFalse(safetyPlane.requireRegisteredClaim());
+        assertFalse(safetyPlane.requireActionScope());
+    }
+
+    /// @notice Garante reversão ao tentar ativar epoch inexistente.
+    function testActivatePolicyEpochRevertsWhenEpochNotStaged() public {
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.PolicyEpochNotFound.selector, 0));
+        safetyPlane.activatePolicyEpoch(0);
+
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.PolicyEpochNotFound.selector, 99));
+        safetyPlane.activatePolicyEpoch(99);
+    }
+
+    /// @notice Garante controle de acesso onlyAdmin em stagePolicyEpoch e activatePolicyEpoch.
+    function testOnlyAdminCanStageAndActivatePolicyEpoch() public {
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
+
+        uint256 epoch2 = safetyPlane.stagePolicyEpoch(POLICY_V2, 1, false, false);
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.activatePolicyEpoch(epoch2);
+    }
 }

@@ -165,6 +165,8 @@ PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
     }
 )
 
+UNMEASURED_TOKENIZER_FERTILITY_REASON = "unmeasured_tokenizer_fertility"
+
 
 ALLOWED_TASK_TRANSITIONS: Mapping[TaskState, frozenset[TaskState]] = {
     TaskState.OPEN: frozenset({TaskState.IN_PROGRESS, TaskState.BLOCKED}),
@@ -273,6 +275,23 @@ class InvalidStateTransitionError(ExperimentContractError):
 
     def __init__(self, message: str, *, reason: str = "invalid_state_transition") -> None:
         super().__init__(message, reason=reason, invariant="F0-I09")
+
+
+class PreregMetricDriftError(ExperimentContractError):
+    """Rejeição fail-closed de deriva de esquema, unidade ou limiar contra métricas pré-registradas."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "prereg_schema_drift",
+        invariant: str = "F0-I03",
+        metric_name: str | None = None,
+        expected_contract_digest: str | None = None,
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+        self.metric_name = metric_name
+        self.expected_contract_digest = expected_contract_digest
 
 
 class PosthocMetricRedefinitionError(ExperimentContractError):
@@ -676,6 +695,51 @@ def assert_prereg_metrics_and_thresholds_unchanged(
             f"(limiares alterados={changed}).",
             reason="posthoc_metric_redefinition_rejected",
         )
+
+
+@dataclass(frozen=True)
+class PreregMetricBinding:
+    """Vínculo imutável de métrica pré-registrada (nome, unidade, limiares e digest do contrato)."""
+
+    metric_name: str
+    unit: str
+    min_threshold: float | None
+    max_threshold: float | None
+    contract_digest: str
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida e retorna representação canônica determinística do vínculo pré-registrado."""
+        metric_name = _require_non_empty_str(self.metric_name, "metric_name")
+        unit = _require_non_empty_str(self.unit, "unit")
+        min_thr = (
+            None
+            if self.min_threshold is None
+            else round(_require_finite_number(self.min_threshold, "min_threshold"), 6)
+        )
+        max_thr = (
+            None
+            if self.max_threshold is None
+            else round(_require_finite_number(self.max_threshold, "max_threshold"), 6)
+        )
+        if min_thr is not None and max_thr is not None and min_thr > max_thr:
+            raise ExperimentContractError(
+                f"Limiares inválidos para métrica '{metric_name}': "
+                f"min_threshold ({min_thr}) > max_threshold ({max_thr}).",
+                reason="invalid_prereg_metric_threshold_bounds",
+                invariant="F0-I03",
+            )
+        contract_digest = _require_hex(self.contract_digest, 64, "contract_digest")
+        return {
+            "contract_digest": contract_digest,
+            "max_threshold": max_thr,
+            "metric_name": metric_name,
+            "min_threshold": min_thr,
+            "unit": unit,
+        }
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed todos os campos do vínculo de métrica pré-registrada."""
+        self.to_canonical_dict()
 
 
 @dataclass(frozen=True)
@@ -2561,7 +2625,12 @@ class ExperimentManifest:
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
 
-    def validate(self, *, require_measured_mup_evidence: bool = True) -> None:
+    def validate(
+        self,
+        *,
+        require_measured_mup_evidence: bool = True,
+        require_measured_tokenizer_fertility: bool = False,
+    ) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
                 f"schema_version não suportada: {self.schema_version!r}",
@@ -2579,6 +2648,13 @@ class ExperimentManifest:
                 "require_measured_mup_evidence deve ser booleano explícito: "
                 f"{require_measured_mup_evidence!r}",
                 reason="invalid_require_measured_mup_evidence",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_measured_tokenizer_fertility, bool):
+            raise ExperimentContractError(
+                "require_measured_tokenizer_fertility deve ser booleano explícito: "
+                f"{require_measured_tokenizer_fertility!r}",
+                reason="invalid_require_measured_tokenizer_fertility",
                 invariant="F0-I03",
             )
         _require_non_empty_str(self.experiment_id, "experiment_id")
@@ -2622,6 +2698,23 @@ class ExperimentManifest:
                 invariant="F0-I03",
             )
         if self.pretraining_data_contract is not None:
+            if (
+                self.is_pretraining
+                and require_measured_tokenizer_fertility
+                and isinstance(self.pretraining_data_contract, PretrainingDataTokenizerContract)
+                and isinstance(self.pretraining_data_contract.tokenizer, FrozenBpeTokenizerSpec)
+                and (
+                    self.pretraining_data_contract.tokenizer.measured_from_report is not True
+                    or self.pretraining_data_contract.tokenizer.fertility_report_digest is None
+                )
+            ):
+                raise ExperimentContractError(
+                    "Manifesto de pré-treino exige FrozenBpeTokenizerSpec construído via "
+                    "from_measured_report() com fertility_report_digest íntegro "
+                    "(fertilidade pt-BR autodeclarada é rejeitada fail-closed).",
+                    reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
+                    invariant="F0-I03",
+                )
             validate_pretraining_data_contract(self.pretraining_data_contract)
         if self.pretraining_arch_contract is not None:
             from arkhe_runtime.pretraining_arch_contract import (
@@ -3884,6 +3977,8 @@ __all__ = [
     "ModelIdentity",
     "OperationalLimits",
     "PosthocMetricRedefinitionError",
+    "PreregMetricBinding",
+    "PreregMetricDriftError",
     "PreregProbeReport",
     "PretrainingDataTokenizerContract",
     "PromptConfigIdentity",
@@ -3896,6 +3991,7 @@ __all__ = [
     "TokenizerFertilityBenchmarkReport",
     "TokenizerFertilityEntry",
     "TokenizerFertilityReport",
+    "UNMEASURED_TOKENIZER_FERTILITY_REASON",
     "VerdictRecord",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
