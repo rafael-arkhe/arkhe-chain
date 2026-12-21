@@ -1,0 +1,38 @@
+[package]
+name = "arkhe-chain-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Alvos cargo-fuzz / libFuzzer (OSEE) para parsers binários P2P e fronteira FFI/SHM do arkhe-chain."
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = []
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+arkhe-afir.workspace = true
+arkhe-core = { path = "../kernel/arkhe-core", features = ["rfc0002-attestation"] }
+arkhe-kernel = { path = "../kernel/arkhe-kernel", features = ["sqlite-broker"] }
+arkhe-p2p.workspace = true
+arkhe-p2p-core.workspace = true
+arkhe-safety-protocol.workspace = true
+arkhe-verify-core = { path = "../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier"] }
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[[bin]]
+name = "p2p_binary_parsers"
+path = "fuzz_targets/p2p_binary_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_rt_frame_shm"
+path = "fuzz_targets/ffi_rt_frame_shm.rs"
+test = false
+doc = false
+bench = false

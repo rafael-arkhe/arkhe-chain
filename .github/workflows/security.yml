@@ -275,3 +275,34 @@ jobs:
       - name: Verify verifier-only WASM target builds without native prover dependencies
         run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
 
+  osee-fuzz-and-hardening:
+    name: osee-fuzz-and-hardening
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run deterministic OSEE fuzz smoke-tests and build fuzz binaries
+        run: |
+          cargo test --locked -p arkhe-chain-fuzz -- --nocapture
+          cargo build --locked -p arkhe-chain-fuzz --bins
+          cargo run --locked -p arkhe-chain-fuzz --bin p2p_binary_parsers
+          cargo run --locked -p arkhe-chain-fuzz --bin ffi_rt_frame_shm
+      - name: Validate binary hardening (Full RELRO, PIE, NX) on Cargo config and ELF binaries
+        run: |
+          python3 scripts/check_binary_hardening.py \
+            --cargo-config .cargo/config.toml \
+            --profile rust-stable \
+            --binary target/debug/p2p_binary_parsers \
+            --binary target/debug/ffi_rt_frame_shm
+      - name: Run binary hardening negative and positive verification suite
+        run: |
+          python3 -m unittest scripts/tests/test_check_binary_hardening.py -v
+

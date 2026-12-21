@@ -626,6 +626,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1477,6 +1483,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-chain-fuzz"
+version = "0.1.0"
+dependencies = [
+ "arkhe-afir",
+ "arkhe-core",
+ "arkhe-kernel",
+ "arkhe-p2p",
+ "arkhe-p2p-core",
+ "arkhe-safety-protocol",
+ "arkhe-verify-core",
+ "libfuzzer-sys",
 ]
 
 [[package]]
@@ -9163,6 +9183,16 @@ dependencies = [
  "tar",
  "ureq 3.6.0",
  "vcpkg",
+]
+
+[[package]]
+name = "libfuzzer-sys"
+version = "0.4.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
+dependencies = [
+ "arbitrary",
+ "cc",
 ]
 
 [[package]]
