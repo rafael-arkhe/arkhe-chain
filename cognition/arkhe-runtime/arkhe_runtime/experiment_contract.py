@@ -44,6 +44,7 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+HARNESS_ATTRIBUTION_SCHEMA_VERSION = "arkhe.f1.harness-attribution-summary.v1"
 HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION = "arkhe.f1.harness-evolution-contract.v1"
 MIN_HARNESS_CONTRAST_SEEDS: int = 20
 DEFAULT_MAX_HARNESS_PAIRED_P_VALUE: float = 0.05
@@ -322,6 +323,19 @@ class PosthocMetricRedefinitionError(ExperimentContractError):
         *,
         reason: str = "posthoc_metric_redefinition_rejected",
         invariant: str = "F0-I10",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+class HarnessAttributionError(ExperimentContractError):
+    """Rejeição fail-closed de evolução de harness sem atribuição `INV`/`DOM` ou contraste pareado."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_harness_attribution",
+        invariant: str = "F0-I03",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
 
@@ -772,6 +786,121 @@ class PreregMetricBinding:
     def validate(self) -> None:
         """Valida em modo fail-closed todos os campos do vínculo de métrica pré-registrada."""
         self.to_canonical_dict()
+
+
+@dataclass(frozen=True)
+class HarnessAttributionSummary:
+    """Espelho tipado do manifesto de atribuição `INV`/`DOM` e contraste pareado de harness."""
+
+    edit_scope: HarnessEditScope
+    attribution_label: HarnessAttributionLabel
+    paired_contrast_digest: str
+    independent_replicator_id: str
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente e retorna representação canônica determinística."""
+        if not isinstance(self.edit_scope, HarnessEditScope):
+            raise HarnessAttributionError(
+                f"edit_scope inválido em HarnessAttributionSummary: {self.edit_scope!r} "
+                "(esperado HarnessEditScope.INV ou HarnessEditScope.DOM).",
+                reason="invalid_harness_edit_scope",
+            )
+        if not isinstance(self.attribution_label, HarnessAttributionLabel):
+            raise HarnessAttributionError(
+                f"attribution_label inválido em HarnessAttributionSummary: "
+                f"{self.attribution_label!r}.",
+                reason="invalid_harness_attribution_label",
+            )
+        try:
+            digest = _require_hex(self.paired_contrast_digest, 64, "paired_contrast_digest")
+        except ExperimentContractError as exc:
+            raise HarnessAttributionError(
+                "paired_contrast_digest deve ser hexadecimal minúsculo não nulo de 64 caracteres.",
+                reason="missing_or_invalid_paired_contrast_digest",
+            ) from exc
+        if digest == "0" * 64:
+            raise HarnessAttributionError(
+                "paired_contrast_digest nulo (todos zeros) bloqueia atribuição sem contraste pareado.",
+                reason="missing_or_invalid_paired_contrast_digest",
+            )
+        try:
+            replicator_id = _require_non_empty_str(
+                self.independent_replicator_id, "independent_replicator_id"
+            )
+        except ExperimentContractError as exc:
+            raise HarnessAttributionError(
+                "independent_replicator_id é obrigatório e não pode ser vazio.",
+                reason="missing_independent_replicator_id",
+            ) from exc
+        if len(replicator_id) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in replicator_id):
+            raise HarnessAttributionError(
+                "independent_replicator_id contém caracteres de controle ou excede 128 caracteres.",
+                reason="invalid_independent_replicator_id",
+            )
+        return {
+            "attribution_label": self.attribution_label.value,
+            "edit_scope": self.edit_scope.value,
+            "independent_replicator_id": replicator_id,
+            "paired_contrast_digest": digest,
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do manifesto de atribuição de harness."""
+        return sha256_canonical(self.to_canonical_dict())
+
+    def validate(self) -> HarnessAttributionSummary:
+        """Valida estruturalmente os campos do `HarnessAttributionSummary` em modo fail-closed."""
+        self.to_canonical_dict()
+        return self
+
+    def validate_for_promotion(
+        self,
+        *,
+        expected_replicator_id: str | None = None,
+        forbidden_actor_ids: Sequence[str] = (),
+    ) -> HarnessAttributionSummary:
+        """Valida fail-closed que o manifesto autoriza promoção técnica do candidato/checkpoint."""
+        canonical = self.to_canonical_dict()
+        replicator_id = canonical["independent_replicator_id"]
+        forbidden_norm = {
+            actor.strip()
+            for actor in forbidden_actor_ids
+            if isinstance(actor, str) and actor.strip()
+        }
+        if replicator_id in forbidden_norm:
+            raise HarnessAttributionError(
+                f"Auto-replicação bloqueada: independent_replicator_id '{replicator_id}' "
+                "coincide com ator interno do pipeline.",
+                reason="self_harness_replication_blocked",
+                invariant="F0-I04",
+            )
+        if expected_replicator_id is not None:
+            clean_expected = _require_non_empty_str(
+                expected_replicator_id, "expected_replicator_id"
+            )
+            if replicator_id != clean_expected:
+                raise HarnessAttributionError(
+                    f"independent_replicator_id '{replicator_id}' diverge do replicador "
+                    f"esperado '{clean_expected}'.",
+                    reason="harness_replicator_id_mismatch",
+                    invariant="F0-I04",
+                )
+        if self.attribution_label is HarnessAttributionLabel.CONFOUNDED:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como CONFOUNDED bloqueada na promoção.",
+                reason="confounded_harness_edit_blocked",
+            )
+        if self.attribution_label is HarnessAttributionLabel.HURT:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como HURT bloqueada na promoção.",
+                reason="hurt_harness_edit_blocked",
+            )
+        if self.attribution_label is HarnessAttributionLabel.NO_OBSERVED_EFFECT:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como NO_OBSERVED_EFFECT bloqueada na promoção.",
+                reason="no_observed_effect_harness_edit_blocked",
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -2786,6 +2915,7 @@ class ExperimentManifest:
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
+    harness_attribution: HarnessAttributionSummary | None = None
 
     def validate(
         self,
@@ -2913,6 +3043,15 @@ class ExperimentManifest:
                     invariant="F0-I03",
                 )
             self.humanoid_envelope_prereg.validate()
+        if self.harness_attribution is not None:
+            if not isinstance(self.harness_attribution, HarnessAttributionSummary):
+                raise HarnessAttributionError(
+                    "harness_attribution deve ser uma instância válida de "
+                    "HarnessAttributionSummary, "
+                    f"recebido {type(self.harness_attribution).__name__}.",
+                    reason="invalid_harness_attribution",
+                )
+            self.harness_attribution.validate()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -2976,6 +3115,9 @@ class ExperimentManifest:
             )
         if self.latency_budget_ms is not None:
             canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
+        if self.harness_attribution is not None:
+            canonical["harness_attribution"] = self.harness_attribution.to_canonical_dict()
+            canonical["harness_attribution_digest"] = self.harness_attribution.canonical_digest()
         if self.humanoid_envelope_prereg is not None:
             canonical["humanoid_envelope_prereg"] = (
                 self.humanoid_envelope_prereg.to_canonical_dict()
@@ -4473,6 +4615,7 @@ __all__ = [
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
     "HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION",
     "HUMANOID_AAE_P99_MAX_US",
     "HUMANOID_CONTROL_LOOP_MAX_MS",
@@ -4509,7 +4652,9 @@ __all__ = [
     "ExperimentManifest",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "HarnessAttributionError",
     "HarnessAttributionLabel",
+    "HarnessAttributionSummary",
     "HarnessEditRecord",
     "HarnessEditScope",
     "HarnessEvolutionContractError",

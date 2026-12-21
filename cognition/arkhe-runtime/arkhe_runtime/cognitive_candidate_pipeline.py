@@ -64,6 +64,10 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    HarnessAttributionError,
+    HarnessAttributionLabel,
+    HarnessAttributionSummary,
+    HarnessEditScope,
     HarnessEvolutionContractError,
     HarnessEvolutionLedger,
     PosthocMetricRedefinitionError,
@@ -124,6 +128,22 @@ FORBIDDEN_DOMAIN_PLUGIN_KEYS: frozenset[str] = frozenset(
         "scaffolding_plugins",
         "task_specific_scaffold",
         "task_specific_scaffolding",
+    }
+)
+
+FORBIDDEN_UNVALIDATED_HARNESS_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "attribution_label",
+        "edit_scope",
+        "harness_attribution",
+        "harness_diff",
+        "harness_edit",
+        "harness_metadata",
+        "harness_mutation",
+        "harness_notes",
+        "harness_patch",
+        "independent_replicator_id",
+        "paired_contrast_digest",
     }
 )
 
@@ -327,6 +347,8 @@ class CandidateProposal:
     requested_authorities: tuple[str, ...] = ()
     modifies_p0_policy: bool = False
     claims_global_agi: bool = False
+    harness_attribution: HarnessAttributionSummary | None = None
+    harness_mutated: bool = False
     harness_evolution: HarnessEvolutionLedger | None = None
     prompt_config_digest: str | None = None
     harness_hooks_digest: str | None = None
@@ -1030,6 +1052,7 @@ class PromotionDecisionRecord:
     decided_at: int = 0
     ood_harness_code_hash: str = ""
     live_shift_results: tuple[LiveShiftParityResult, ...] = ()
+    harness_attribution: HarnessAttributionSummary | None = None
     harness_evolution_digest: str = ""
 
 
@@ -1498,6 +1521,20 @@ def _find_forbidden_domain_plugin_keys(payload: Any) -> list[str]:
     return found
 
 
+def _find_forbidden_unvalidated_harness_metadata_keys(payload: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str in FORBIDDEN_UNVALIDATED_HARNESS_METADATA_KEYS:
+                found.append(key_str)
+            found.extend(_find_forbidden_unvalidated_harness_metadata_keys(val))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            found.extend(_find_forbidden_unvalidated_harness_metadata_keys(item))
+    return found
+
+
 def _find_untyped_harness_metadata_keys(payload: Any) -> list[str]:
     found: list[str] = []
     if isinstance(payload, Mapping):
@@ -1792,6 +1829,17 @@ def build_isolated_evaluable_context(
             f"runtime_context do candidato: {', '.join(sorted(set(untyped_harness_keys)))}; "
             "utilize CandidateProposal.harness_evolution (HarnessEvolutionLedger tipado).",
             reason="untyped_harness_metadata_passthrough_blocked",
+        )
+
+    unvalidated_harness_keys = _find_forbidden_unvalidated_harness_metadata_keys(
+        proposal.runtime_context
+    )
+    if unvalidated_harness_keys:
+        raise HarnessAttributionError(
+            "Campos livres não validados de metadados de harness são proibidos em "
+            f"runtime_context ({', '.join(sorted(set(unvalidated_harness_keys)))}); "
+            "forneça HarnessAttributionSummary tipado.",
+            reason="unvalidated_harness_metadata_blocked",
         )
 
     harness_code_hash = ""
@@ -2179,6 +2227,7 @@ class CognitiveCandidatePipeline:
         ood_harness_runner: UnifiedOodHarnessRunner | None = None,
         live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
         require_live_context_shift: bool = False,
+        require_harness_attribution: bool = False,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -2308,6 +2357,7 @@ class CognitiveCandidatePipeline:
         self._require_live_context_shift = bool(
             require_live_context_shift or bool(validated_scenarios)
         )
+        self._require_harness_attribution = bool(require_harness_attribution)
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
@@ -2643,6 +2693,7 @@ class CognitiveCandidatePipeline:
         ood_execution_record: OodHarnessExecutionRecord | None = None,
         live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
+        harness_attribution: HarnessAttributionSummary | None = None,
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -2655,6 +2706,16 @@ class CognitiveCandidatePipeline:
             proposal.runtime_context,
             context_name="proposal.runtime_context",
         )
+        unvalidated_harness_keys = _find_forbidden_unvalidated_harness_metadata_keys(
+            proposal.runtime_context
+        )
+        if unvalidated_harness_keys:
+            raise HarnessAttributionError(
+                "Campos livres não validados de metadados de harness são proibidos em "
+                f"proposal.runtime_context ({', '.join(sorted(set(unvalidated_harness_keys)))}); "
+                "use HarnessAttributionSummary tipado.",
+                reason="unvalidated_harness_metadata_blocked",
+            )
         ts = _require_int(decided_at, "decided_at", min_value=0)
 
         if not isinstance(checkpoint, CheckpointRecord) or (
@@ -2844,6 +2905,55 @@ class CognitiveCandidatePipeline:
                     if req_id not in seen_result_ids:
                         rollback_reasons.append(f"missing_live_shift_result:{req_id}")
 
+        attribution_sources = [
+            attr
+            for attr in (
+                harness_attribution,
+                proposal.harness_attribution,
+                target_manifest.harness_attribution,
+            )
+            if attr is not None
+        ]
+        effective_attribution: HarnessAttributionSummary | None = (
+            attribution_sources[0] if attribution_sources else None
+        )
+        if len(attribution_sources) > 1:
+            if any(attr != attribution_sources[0] for attr in attribution_sources[1:]):
+                rollback_reasons.append("conflicting_harness_attribution_summaries")
+
+        harness_edit_detected = (
+            self._require_harness_attribution
+            or bool(proposal.harness_mutated)
+            or effective_attribution is not None
+            or (
+                not harness_evolution_digest
+                and target_manifest.prompt_config.combined_digest()
+                != self._manifest.prompt_config.combined_digest()
+            )
+        )
+        if harness_edit_detected:
+            if effective_attribution is None:
+                rollback_reasons.append("unattributed_harness_edit")
+            elif not isinstance(effective_attribution, HarnessAttributionSummary):
+                rollback_reasons.append("invalid_harness_attribution")
+            else:
+                try:
+                    effective_attribution.validate_for_promotion(
+                        forbidden_actor_ids=(
+                            self._roster.candidate_generator.actor_id,
+                            self._roster.operational_executor.actor_id,
+                            proposal.generator_actor_id,
+                        ),
+                    )
+                except HarnessAttributionError as exc:
+                    rollback_reasons.append(exc.reason)
+
+        resolved_attribution = (
+            effective_attribution
+            if isinstance(effective_attribution, HarnessAttributionSummary)
+            else None
+        )
+
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
             rollback_receipt = execute_atomic_rollback(
@@ -2874,6 +2984,7 @@ class CognitiveCandidatePipeline:
                 decided_at=ts,
                 ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 live_shift_results=tuple(validated_live_shift_results),
+                harness_attribution=resolved_attribution,
                 harness_evolution_digest=harness_evolution_digest,
             )
 
@@ -2901,6 +3012,7 @@ class CognitiveCandidatePipeline:
             decided_at=ts,
             ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
             live_shift_results=tuple(validated_live_shift_results),
+            harness_attribution=resolved_attribution,
             harness_evolution_digest=harness_evolution_digest,
         )
 
@@ -2920,6 +3032,7 @@ class CognitiveCandidatePipeline:
         replication_evidence: ThirdPartyReplicationEvidence | None = None,
         live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
+        harness_attribution: HarnessAttributionSummary | None = None,
     ) -> PromotionDecisionRecord:
         """Executa avaliação isolada F2 e decisão fail-closed de promoção em passo unificado.
 
@@ -2952,6 +3065,7 @@ class CognitiveCandidatePipeline:
             replication_evidence=replication_evidence,
             live_shift_results=live_shift_results,
             prereg_contract=prereg_contract,
+            harness_attribution=harness_attribution,
         )
 
     def run_bounded_cycle(
@@ -3162,6 +3276,7 @@ __all__ = [
     "FORBIDDEN_CANDIDATE_RUNTIME_KEYS",
     "FORBIDDEN_DOMAIN_PLUGIN_KEYS",
     "FORBIDDEN_UNTYPED_HARNESS_METADATA_KEYS",
+    "FORBIDDEN_UNVALIDATED_HARNESS_METADATA_KEYS",
     "UNIFIED_OOD_HARNESS_CONTRACT_VERSION",
     "AtomicRollbackReceipt",
     "AuthorityEscalationRejectedError",
@@ -3174,6 +3289,10 @@ __all__ = [
     "CognitiveCandidatePipeline",
     "CognitivePipelineError",
     "FrozenBaseline",
+    "HarnessAttributionError",
+    "HarnessAttributionLabel",
+    "HarnessAttributionSummary",
+    "HarnessEditScope",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
     "LiveContextShiftError",

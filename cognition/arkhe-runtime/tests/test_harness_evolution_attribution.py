@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
     AgiCapabilityProfile,
@@ -57,7 +59,9 @@ from arkhe_runtime.experiment_contract import (
     DatasetIdentity,
     EnvironmentIdentity,
     ExperimentManifest,
+    HarnessAttributionError,
     HarnessAttributionLabel,
+    HarnessAttributionSummary,
     HarnessEditRecord,
     HarnessEditScope,
     HarnessEvolutionContractError,
@@ -350,7 +354,10 @@ def _make_clean_replication(
     )
 
 
-def _make_pipeline() -> tuple[
+def _make_pipeline(
+    *,
+    require_harness_attribution: bool = False,
+) -> tuple[
     CognitiveCandidatePipeline,
     ExperimentManifest,
     FrozenBaseline,
@@ -377,6 +384,7 @@ def _make_pipeline() -> tuple[
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
         prereg_contract=prereg,
+        require_harness_attribution=require_harness_attribution,
     )
     eval_input = _make_eval_input()
     replication = _make_clean_replication(manifest, eval_input.usage)
@@ -874,3 +882,158 @@ def test_valid_isolated_inv_and_dom_harness_evolution_promotes_with_global_agi_f
     assert promoted_decision.operational_authority_granted is False
     assert promoted_decision.granted_authorities == ()
     assert promoted_decision.harness_evolution_digest == valid_ledger.canonical_digest()
+
+
+def test_candidate_pipeline_blocks_confounded_and_unattributed_harness_attribution_summary() -> (
+    None
+):
+    """Guardrail 1: bloqueia promoção fail-closed para HarnessAttributionSummary CONFOUNDED, ausente ou sem contraste."""
+    pipeline, _manifest, baseline, eval_input, replication = _make_pipeline(
+        require_harness_attribution=True
+    )
+    checkpoint = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_020)
+
+    # 1. Mutação de harness sem atribuição (`harness_attribution=None`) deve sofrer rollback atômico.
+    unattributed_proposal = CandidateProposal(
+        candidate_id="cand-harness-unattributed",
+        parent_baseline_id=baseline.baseline_id,
+        candidate_artifact_digest=_hex64("4"),
+        candidate_state_digest=_hex64("5"),
+        iteration=1,
+        generator_actor_id="gen-cognitive-trainer",
+        runtime_context={"split": "dev"},
+        harness_mutated=True,
+        harness_attribution=None,
+    )
+    intake_unattributed = pipeline.bind_candidate(unattributed_proposal)
+    _, verdict_unattributed = pipeline.evaluate_candidate(
+        intake_unattributed,
+        eval_input,
+        measured_at=1_700_000_030,
+        expires_at=1_700_010_000,
+        now=1_700_000_040,
+    )
+    decision_unattributed = pipeline.decide_promotion(
+        intake_unattributed,
+        verdict_unattributed,
+        checkpoint=checkpoint,
+        decided_at=1_700_000_060,
+        replication_evidence=replication,
+    )
+    assert decision_unattributed.promoted is False
+    assert decision_unattributed.stage is CandidateStage.ROLLED_BACK
+    assert "unattributed_harness_edit" in decision_unattributed.reasons
+    assert decision_unattributed.active_artifact_digest == baseline.artifact_digest
+    assert decision_unattributed.global_agi_validated is False
+
+    # 2. Mutação de harness classificada como CONFOUNDED deve ser bloqueada na promoção.
+    confounded_summary = HarnessAttributionSummary(
+        edit_scope=HarnessEditScope.INV,
+        attribution_label=HarnessAttributionLabel.CONFOUNDED,
+        paired_contrast_digest=_hex64("7"),
+        independent_replicator_id="ext-replicator-lab-01",
+    )
+    confounded_proposal = replace(
+        unattributed_proposal,
+        candidate_id="cand-harness-confounded",
+        harness_attribution=confounded_summary,
+    )
+    intake_confounded = pipeline.bind_candidate(confounded_proposal)
+    _, verdict_confounded = pipeline.evaluate_candidate(
+        intake_confounded,
+        eval_input,
+        measured_at=1_700_000_030,
+        expires_at=1_700_010_000,
+        now=1_700_000_040,
+    )
+    decision_confounded = pipeline.decide_promotion(
+        intake_confounded,
+        verdict_confounded,
+        checkpoint=checkpoint,
+        decided_at=1_700_000_060,
+        replication_evidence=replication,
+    )
+    assert decision_confounded.promoted is False
+    assert decision_confounded.stage is CandidateStage.ROLLED_BACK
+    assert "confounded_harness_edit_blocked" in decision_confounded.reasons
+    assert decision_confounded.active_state_digest == baseline.state_digest
+    assert decision_confounded.global_agi_validated is False
+
+    # 3. Contraste pareado nulo (`00..00`) ou auto-replicação pelo gerador devem ser bloqueados.
+    zero_contrast = HarnessAttributionSummary(
+        edit_scope=HarnessEditScope.DOM,
+        attribution_label=HarnessAttributionLabel.HELPED,
+        paired_contrast_digest="0" * 64,
+        independent_replicator_id="ext-replicator-lab-01",
+    )
+    decision_zero = pipeline.decide_promotion(
+        intake_unattributed,
+        verdict_unattributed,
+        checkpoint=checkpoint,
+        decided_at=1_700_000_060,
+        replication_evidence=replication,
+        harness_attribution=zero_contrast,
+    )
+    assert decision_zero.promoted is False
+    assert "missing_or_invalid_paired_contrast_digest" in decision_zero.reasons
+
+    self_replicated = HarnessAttributionSummary(
+        edit_scope=HarnessEditScope.DOM,
+        attribution_label=HarnessAttributionLabel.HELPED,
+        paired_contrast_digest=_hex64("7"),
+        independent_replicator_id="gen-cognitive-trainer",
+    )
+    decision_self = pipeline.decide_promotion(
+        intake_unattributed,
+        verdict_unattributed,
+        checkpoint=checkpoint,
+        decided_at=1_700_000_060,
+        replication_evidence=replication,
+        harness_attribution=self_replicated,
+    )
+    assert decision_self.promoted is False
+    assert "self_harness_replication_blocked" in decision_self.reasons
+
+    # 4. Campos livres não validados de metadados de harness em runtime_context são rejeitados.
+    free_metadata_proposal = replace(
+        unattributed_proposal,
+        candidate_id="cand-harness-free-meta",
+        runtime_context={"split": "dev", "harness_notes": {"edit": "unvalidated"}},
+    )
+    intake_free_meta = pipeline.bind_candidate(free_metadata_proposal)
+    with pytest.raises(HarnessAttributionError) as exc_info:
+        build_isolated_evaluable_context(intake_free_meta)
+    assert exc_info.value.reason == "unvalidated_harness_metadata_blocked"
+
+    # 5. Atribuição tipada válida (`DOM` + `HELPED` + contraste pareado + replicador independente) promove.
+    valid_summary = HarnessAttributionSummary(
+        edit_scope=HarnessEditScope.DOM,
+        attribution_label=HarnessAttributionLabel.HELPED,
+        paired_contrast_digest=_hex64("7"),
+        independent_replicator_id="ext-replicator-lab-01",
+    )
+    valid_proposal = replace(
+        unattributed_proposal,
+        candidate_id="cand-harness-valid-dom",
+        harness_attribution=valid_summary,
+    )
+    intake_valid = pipeline.bind_candidate(valid_proposal)
+    _, verdict_valid = pipeline.evaluate_candidate(
+        intake_valid,
+        eval_input,
+        measured_at=1_700_000_030,
+        expires_at=1_700_010_000,
+        now=1_700_000_040,
+    )
+    decision_valid = pipeline.decide_promotion(
+        intake_valid,
+        verdict_valid,
+        checkpoint=checkpoint,
+        decided_at=1_700_000_200,
+        replication_evidence=replication,
+    )
+    assert decision_valid.promoted is True
+    assert decision_valid.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert decision_valid.harness_attribution == valid_summary
+    assert decision_valid.active_artifact_digest == valid_proposal.candidate_artifact_digest
+    assert decision_valid.global_agi_validated is False

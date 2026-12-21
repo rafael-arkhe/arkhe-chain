@@ -55,6 +55,103 @@ pub fn predict(task: &Value) -> Option<i64> {
     Some(slope * query + intercept)
 }
 
+/// Escopo tipado da mutação de harness avaliada no ciclo RSI (`INV` ou `DOM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HarnessEditScope {
+    /// Invariantes/Procedimento: fluxo de execução, ferramentas, critérios e checagens.
+    Inv,
+    /// Domínio: conhecimento prático de domínio e armadilhas recorrentes.
+    Dom,
+}
+
+/// Classificação causal da edição de harness obtida por contraste pareado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAttributionLabel {
+    /// Contraste pareado evidenciou melhoria verificada sob as mesmas condições.
+    Helped,
+    /// Contraste pareado evidenciou regressão de desempenho ou segurança.
+    Hurt,
+    /// Contraste pareado não observou efeito mensurável.
+    NoObservedEffect,
+    /// Mudança confundida (múltiplas variáveis ou ausência de isolamento causal); nunca promover.
+    Confounded,
+}
+
+/// Manifesto tipado de atribuição de evolução de harness (`INV`/`DOM`) e contraste pareado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessAttributionSummary {
+    /// Escopo da mutação do harness (`Inv` ou `Dom`).
+    pub edit_scope: HarnessEditScope,
+    /// Classificação causal da edição (`helped`, `hurt`, `no_observed_effect`, `confounded`).
+    pub attribution_label: HarnessAttributionLabel,
+    /// Digest BLAKE3 do artefato de contraste pareado contra o rollout base.
+    pub paired_contrast_digest: Digest32,
+    /// Identificador do replicador independente que validou o contraste.
+    pub independent_replicator_id: String,
+}
+
+impl HarnessAttributionSummary {
+    /// Constrói um manifesto tipado de atribuição de evolução de harness.
+    pub fn new(
+        edit_scope: HarnessEditScope,
+        attribution_label: HarnessAttributionLabel,
+        paired_contrast_digest: Digest32,
+        independent_replicator_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            edit_scope,
+            attribution_label,
+            paired_contrast_digest,
+            independent_replicator_id: independent_replicator_id.into(),
+        }
+    }
+
+    /// Valida em modo fail-closed que o manifesto de atribuição autoriza promoção de checkpoint:
+    /// exige `attribution_label == Helped`, `paired_contrast_digest != Digest32::ZERO` e
+    /// `independent_replicator_id` não vazio e livre de caracteres de controle.
+    pub fn validate_for_promotion(&self) -> Result<(), CheckpointCommitError> {
+        if self.paired_contrast_digest == Digest32::ZERO {
+            return Err(CheckpointCommitError::InvalidHarnessAttribution(
+                "paired_contrast_digest nulo (Digest32::ZERO) bloqueia promoção sem contraste pareado"
+                    .into(),
+            ));
+        }
+        let replicator = self.independent_replicator_id.trim();
+        if replicator.is_empty()
+            || replicator != self.independent_replicator_id
+            || replicator.len() > 128
+            || replicator.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(CheckpointCommitError::InvalidHarnessAttribution(
+                "independent_replicator_id ausente ou inválido na atribuição de harness".into(),
+            ));
+        }
+        match self.attribution_label {
+            HarnessAttributionLabel::Helped => Ok(()),
+            HarnessAttributionLabel::Confounded => Err(
+                CheckpointCommitError::InvalidHarnessAttribution(
+                    "mutação de harness classificada como CONFOUNDED não pode ser promovida"
+                        .into(),
+                ),
+            ),
+            HarnessAttributionLabel::Hurt => Err(
+                CheckpointCommitError::InvalidHarnessAttribution(
+                    "mutação de harness classificada como HURT não pode ser promovida".into(),
+                ),
+            ),
+            HarnessAttributionLabel::NoObservedEffect => Err(
+                CheckpointCommitError::InvalidHarnessAttribution(
+                    "mutação de harness classificada como NO_OBSERVED_EFFECT não pode ser promovida"
+                        .into(),
+                ),
+            ),
+        }
+    }
+}
+
 /// Checkpoint versionado de convergência RSI com verificação criptográfica BLAKE3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +176,9 @@ pub struct RsiConvergenceCheckpoint {
     pub parent_digest: Option<Digest32>,
     /// Manifesto obrigatório de proveniência da carga de trabalho e base confiável.
     pub workload_provenance: WorkloadProvenanceManifest,
+    /// Manifesto tipado de atribuição de evolução de harness (`INV`/`DOM`) e contraste pareado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_attribution: Option<HarnessAttributionSummary>,
     /// Digest BLAKE3 canônico sobre os campos do checkpoint.
     pub payload_digest: Digest32,
 }
@@ -95,6 +195,8 @@ struct CanonicalCheckpointPayload<'a> {
     brier_score_ppm: u32,
     parent_digest: Option<Digest32>,
     workload_provenance: &'a WorkloadProvenanceManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_attribution: Option<&'a HarnessAttributionSummary>,
 }
 
 impl RsiConvergenceCheckpoint {
@@ -138,6 +240,63 @@ impl RsiConvergenceCheckpoint {
         parent_digest: Option<Digest32>,
         workload_provenance: WorkloadProvenanceManifest,
     ) -> Result<Self, CheckpointCommitError> {
+        Self::new_with_provenance_and_attribution(
+            checkpoint_id,
+            epoch,
+            seed,
+            slope,
+            intercept,
+            convergence_score_bps,
+            brier_score_ppm,
+            parent_digest,
+            workload_provenance,
+            None,
+        )
+    }
+
+    /// Constrói e valida um novo checkpoint de convergência RSI com manifesto tipado de
+    /// atribuição de evolução de harness (`INV`/`DOM`) vinculado à base confiável atual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_harness_attribution(
+        checkpoint_id: impl Into<String>,
+        epoch: u64,
+        seed: u64,
+        slope: i64,
+        intercept: i64,
+        convergence_score_bps: u16,
+        brier_score_ppm: u32,
+        parent_digest: Option<Digest32>,
+        harness_attribution: Option<HarnessAttributionSummary>,
+    ) -> Result<Self, CheckpointCommitError> {
+        Self::new_with_provenance_and_attribution(
+            checkpoint_id,
+            epoch,
+            seed,
+            slope,
+            intercept,
+            convergence_score_bps,
+            brier_score_ppm,
+            parent_digest,
+            WorkloadProvenanceManifest::current_default(),
+            harness_attribution,
+        )
+    }
+
+    /// Constrói e valida um novo checkpoint de convergência RSI com manifesto explícito de
+    /// proveniência de carga de trabalho e manifesto tipado de atribuição de harness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_provenance_and_attribution(
+        checkpoint_id: impl Into<String>,
+        epoch: u64,
+        seed: u64,
+        slope: i64,
+        intercept: i64,
+        convergence_score_bps: u16,
+        brier_score_ppm: u32,
+        parent_digest: Option<Digest32>,
+        workload_provenance: WorkloadProvenanceManifest,
+        harness_attribution: Option<HarnessAttributionSummary>,
+    ) -> Result<Self, CheckpointCommitError> {
         let mut checkpoint = Self {
             schema_version: RSI_CHECKPOINT_SCHEMA_VERSION.to_owned(),
             checkpoint_id: checkpoint_id.into(),
@@ -149,6 +308,7 @@ impl RsiConvergenceCheckpoint {
             brier_score_ppm,
             parent_digest,
             workload_provenance,
+            harness_attribution,
             payload_digest: Digest32::ZERO,
         };
         checkpoint.validate_fields()?;
@@ -169,6 +329,7 @@ impl RsiConvergenceCheckpoint {
             brier_score_ppm: self.brier_score_ppm,
             parent_digest: self.parent_digest,
             workload_provenance: &self.workload_provenance,
+            harness_attribution: self.harness_attribution.as_ref(),
         };
         let bytes = serde_json::to_vec(&canonical).map_err(|e| {
             CheckpointCommitError::InvalidCheckpoint(format!(
@@ -293,6 +454,8 @@ pub struct CheckpointRollbackReceipt {
 pub enum CheckpointCommitError {
     /// Checkpoint candidato ou caminho de destino viola o contrato de esquema/limites.
     InvalidCheckpoint(String),
+    /// Manifesto de atribuição de evolução de harness ausente, `CONFOUNDED` ou sem contraste pareado.
+    InvalidHarnessAttribution(String),
     /// Checkpoint ativo existente em disco está corrompido ou com digest inválido.
     CorruptedActiveCheckpoint(String),
     /// Tentativa de gravar época não-monotônica (`candidate_epoch <= active_epoch`).
@@ -328,6 +491,9 @@ impl fmt::Display for CheckpointCommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidCheckpoint(msg) => write!(f, "checkpoint RSI inválido: {msg}"),
+            Self::InvalidHarnessAttribution(msg) => {
+                write!(f, "atribuição de harness inválida para promoção RSI: {msg}")
+            }
             Self::CorruptedActiveCheckpoint(msg) => {
                 write!(f, "checkpoint ativo corrompido em disco: {msg}")
             }
@@ -444,6 +610,81 @@ impl FilesystemCheckpointStore {
     /// Cria uma nova instância do armazenamento atômico em sistema de arquivos.
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Promove atomicamente um checkpoint previamente validado em staging exigindo
+    /// manifesto tipado `HarnessAttributionSummary` válido (`INV`/`DOM`, `Helped`,
+    /// `paired_contrast_digest` não nulo e `independent_replicator_id` válido).
+    ///
+    /// Rejeita em modo fail-closed checkpoints sem atribuição de harness, marcados como
+    /// `CONFOUNDED`/`HURT`/`NO_OBSERVED_EFFECT` ou sem contraste pareado, executando
+    /// rollback verificável do arquivo de staging antes de retornar erro.
+    pub fn promote(
+        &self,
+        staged: StagedCheckpoint,
+        previous_digest: Option<Digest32>,
+    ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
+        let loaded = match read_and_verify_checkpoint(&staged.stage_path) {
+            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => loaded,
+            Ok(loaded) => {
+                let reason = format!(
+                    "digest em staging alterado antes da promoção: esperado {}, obtido {}",
+                    staged.checkpoint_digest.to_hex(),
+                    loaded.payload_digest.to_hex()
+                );
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+            Err(err) => {
+                let reason = format!("staging indisponível ou corrompido na promoção: {err}");
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+        };
+
+        let Some(attribution) = loaded.harness_attribution.as_ref() else {
+            let reason =
+                "promoção bloqueada: mutação de harness sem HarnessAttributionSummary tipado"
+                    .to_owned();
+            let _rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                previous_digest,
+                &reason,
+            )?;
+            return Err(CheckpointCommitError::InvalidHarnessAttribution(reason));
+        };
+
+        if let Err(err) = attribution.validate_for_promotion() {
+            let reason = err.to_string();
+            let _rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                previous_digest,
+                &reason,
+            )?;
+            return Err(err);
+        }
+
+        self.promote_staged(staged, previous_digest)
     }
 
     /// Executa `stage -> verificar -> promover` permitindo injetar a rotina de escrita
@@ -609,7 +850,20 @@ impl AtomicCheckpointStore for FilesystemCheckpointStore {
     ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
         // Defesa em profundidade: revalida o artefato em staging antes do `rename`.
         match read_and_verify_checkpoint(&staged.stage_path) {
-            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => {}
+            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => {
+                if let Some(attribution) = loaded.harness_attribution.as_ref() {
+                    if let Err(err) = attribution.validate_for_promotion() {
+                        let reason = err.to_string();
+                        let _rollback = self.rollback_staged(
+                            &staged.target_path,
+                            &staged.stage_path,
+                            previous_digest,
+                            &reason,
+                        )?;
+                        return Err(err);
+                    }
+                }
+            }
             Ok(loaded) => {
                 let reason = format!(
                     "digest em staging alterado antes da promoção: esperado {}, obtido {}",
