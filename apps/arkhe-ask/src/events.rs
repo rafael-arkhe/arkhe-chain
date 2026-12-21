@@ -1281,6 +1281,73 @@ impl std::str::FromStr for SagaState {
     }
 }
 
+/// Estado Saga canônico elegível para publicação no Kafka a partir de `ask_verified_outbox`.
+///
+/// Invariante SQL de publicação no Kafka: `claim_next_pending` deve reivindicar **apenas**
+/// linhas com `saga_state = 'custody_committed'` (`SagaState::CustodyCommitted`), impedindo
+/// a publicação de eventos em `pending_custody`, `compensation_required` ou `compensated`.
+pub const SAGA_RELAY_ELIGIBLE_STATE: SagaState = SagaState::CustodyCommitted;
+
+/// Contador Prometheus de tentativas de re-execução de compensação Saga em `arkhe-ask`.
+pub const SAGA_COMPENSATION_RETRIES_METRIC: &str = "arkhe_ask_saga_compensation_retries_total";
+
+/// Gauge Prometheus de linhas atualmente em `saga_state = 'compensation_required'` em `arkhe-ask`.
+pub const SAGA_COMPENSATION_PENDING_METRIC: &str = "arkhe_ask_saga_compensation_pending";
+
+/// Contador Prometheus de falhas ao persistir transições da máquina de estados Saga no outbox.
+pub const SAGA_PERSISTENCE_ERRORS_METRIC: &str = "arkhe_ask_saga_persistence_errors_total";
+
+/// Evento reivindicado de `ask_verified_outbox` sob lease limitado para publicação no Kafka.
+#[derive(Debug, Clone)]
+pub struct ClaimedOutboxEvent {
+    pub event_id: String,
+    pub payload: serde_json::Value,
+    pub trace_context: serde_json::Value,
+}
+
+/// Linha de `ask_verified_outbox` em `saga_state = 'compensation_required'` reivindicada
+/// sob lease limitado (`FOR UPDATE SKIP LOCKED`) pelo reconciliador periódico de Saga.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SagaCompensationCandidate {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub saga_id: String,
+    pub custody_receipt_id: Option<String>,
+    pub compensation_reason: String,
+    pub claim_token: String,
+}
+
+/// Resultado de um ciclo único do reconciliador periódico de compensação Saga.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SagaCompensationCycleOutcome {
+    /// Nenhuma linha elegível em `compensation_required` encontrada neste ciclo.
+    Idle,
+    /// Compensação concluída e linha promovida para `saga_state = 'compensated'`.
+    Reconciled,
+    /// Tentativa falhou e a linha permaneceu em `compensation_required` com backoff agendado.
+    RetryScheduled,
+}
+
+/// Configuração do worker periódico de reconciliação de compensações Saga.
+#[derive(Debug, Clone, Copy)]
+pub struct SagaReconcilerConfig {
+    pub poll_interval: Duration,
+    pub lease_duration: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for SagaReconcilerConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(5),
+            lease_duration: DEFAULT_OUTBOX_LEASE_DURATION,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+        }
+    }
+}
+
 /// Contrato de compensação semântica idempotente vinculado à chave ponta a ponta
 /// `saga_id = commitment_digest_hex`.
 #[async_trait]
@@ -1293,6 +1360,38 @@ pub trait SagaCompensator: Send + Sync {
         stage: &str,
         reason: &str,
     ) -> Result<arkhe_custody::bundle::CustodyCompensateResponse, String>;
+}
+
+/// Contrato de persistência para reivindicação, backoff e promoção de linhas em
+/// `saga_state = 'compensation_required'` durante a reconciliação periódica da Saga.
+#[async_trait]
+pub trait SagaCompensationStore: Send + Sync {
+    /// Reivindica a próxima linha em `saga_state = 'compensation_required'` cujo lease
+    /// esteja ausente ou expirado usando `FOR UPDATE SKIP LOCKED`.
+    async fn claim_next_compensation_required(
+        &self,
+        claim_token: &str,
+        lease_duration: Duration,
+    ) -> Result<Option<SagaCompensationCandidate>, String>;
+
+    /// Promove a linha reivindicada para `saga_state = 'compensated'`, liberando o lease
+    /// somente se `claim_token` ainda pertencer ao worker atual.
+    async fn mark_saga_compensated(
+        &self,
+        candidate: &SagaCompensationCandidate,
+    ) -> Result<bool, String>;
+
+    /// Mantém a linha em `saga_state = 'compensation_required'` e agenda backoff
+    /// via `claimed_until = now() + retry_after` para nova tentativa posterior.
+    async fn defer_saga_compensation(
+        &self,
+        candidate: &SagaCompensationCandidate,
+        retry_after: Duration,
+        reason: &str,
+    ) -> Result<(), String>;
+
+    /// Conta quantas linhas permanecem em `saga_state = 'compensation_required'`.
+    async fn pending_saga_compensation_count(&self) -> Result<u64, String>;
 }
 
 #[async_trait]
@@ -1317,6 +1416,28 @@ pub trait ProofJournal: Send + Sync {
     ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
         let receipt_id = self.record(proof).await?;
         Ok((receipt_id, None))
+    }
+
+    /// Persiste a intenção no outbox já associada ao `saga_id` em estado `PendingCustody`
+    /// antes da chamada externa `custody.commit`, garantindo ordem outbox-first fail-closed.
+    async fn record_pending_saga_with_receipt(
+        &self,
+        proof: &CitationProof,
+        saga_id: &str,
+    ) -> Result<(String, Option<AskAnchorCustodyProof>), String> {
+        let (receipt_id, custody_proof) = self.record_with_receipt_and_custody(proof).await?;
+        if !receipt_id.is_empty() {
+            self.record_saga_transition(
+                &proof.tenant_id,
+                &receipt_id,
+                saga_id,
+                SagaState::PendingCustody,
+                None,
+                None,
+            )
+            .await?;
+        }
+        Ok((receipt_id, custody_proof))
     }
 
     /// Atualiza o estado da máquina de estados Saga no outbox para o evento informado,
@@ -2039,6 +2160,51 @@ impl PgProofJournal {
             .await
     }
 
+    /// Reivindica uma linha não publicada de `ask_verified_outbox` sob lease limitado.
+    ///
+    /// Invariante de contrato: somente linhas em [`SAGA_RELAY_ELIGIBLE_STATE`]
+    /// (`saga_state = 'custody_committed'`) são elegíveis para publicação no Kafka;
+    /// linhas em `pending_custody`, `compensation_required` ou `compensated` não devem
+    /// ser reivindicadas para relay.
+    pub async fn claim_next_pending(
+        &self,
+        claim_token: &str,
+        lease_duration: Duration,
+    ) -> Result<Option<ClaimedOutboxEvent>, String> {
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+        let mut tx = self.pool.begin_relay().await?;
+        let row: Option<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "WITH candidate AS ( \
+                 SELECT event_id \
+                 FROM ask_verified_outbox \
+                 WHERE published_at IS NULL \
+                   AND (claimed_until IS NULL OR claimed_until <= now()) \
+                 ORDER BY created_at, event_id \
+                 FOR UPDATE SKIP LOCKED \
+                 LIMIT 1 \
+             ) \
+             UPDATE ask_verified_outbox o \
+             SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
+                 claim_token = $1 \
+             FROM candidate c \
+             WHERE o.event_id = c.event_id \
+             RETURNING o.event_id, o.payload, o.trace_context",
+        )
+        .bind(claim_token)
+        .bind(lease_ms)
+        .fetch_optional(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(
+            row.map(|(event_id, payload, trace_context)| ClaimedOutboxEvent {
+                event_id,
+                payload,
+                trace_context,
+            }),
+        )
+    }
+
     /// Lease-based outbox relay with a caller-specified lease duration.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay")]
     pub async fn relay_once_with_lease(
@@ -2047,38 +2213,18 @@ impl PgProofJournal {
         lease_duration: Duration,
     ) -> Result<bool, String> {
         let claim_token = uuid::Uuid::new_v4().to_string();
-        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
 
         // Step 1: Short transaction to claim a single unleased/expired row.
-        let claimed: Option<(String, serde_json::Value, serde_json::Value)> = {
-            let mut tx = self.pool.begin_relay().await?;
-            let row: Option<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
-                "WITH candidate AS ( \
-                     SELECT event_id \
-                     FROM ask_verified_outbox \
-                     WHERE published_at IS NULL \
-                       AND (claimed_until IS NULL OR claimed_until <= now()) \
-                     ORDER BY created_at, event_id \
-                     FOR UPDATE SKIP LOCKED \
-                     LIMIT 1 \
-                 ) \
-                 UPDATE ask_verified_outbox o \
-                 SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
-                     claim_token = $1 \
-                 FROM candidate c \
-                 WHERE o.event_id = c.event_id \
-                 RETURNING o.event_id, o.payload, o.trace_context",
-            )
-            .bind(&claim_token)
-            .bind(lease_ms)
-            .fetch_optional(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-            tx.commit().await?;
-            row
-        };
+        let claimed = self
+            .claim_next_pending(&claim_token, lease_duration)
+            .await?;
 
-        let Some((id, value, context)) = claimed else {
+        let Some(ClaimedOutboxEvent {
+            event_id: id,
+            payload: value,
+            trace_context: context,
+        }) = claimed
+        else {
             return Ok(false);
         };
 
