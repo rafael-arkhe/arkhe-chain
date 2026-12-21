@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Notice } from './ui';
 
 type WasmModule = {
@@ -36,6 +36,49 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+export type GatewayResponseResult = {
+  data: unknown;
+  nonJson: boolean;
+};
+
+const MAX_NON_JSON_SNIPPET_CHARS = 180;
+
+function sanitizeGatewaySnippet(raw: string): string {
+  const withoutTags = raw.replace(/<[^>]*>/g, ' ');
+  const collapsed = withoutTags.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= MAX_NON_JSON_SNIPPET_CHARS) return collapsed;
+  return `${collapsed.slice(0, MAX_NON_JSON_SNIPPET_CHARS).trimEnd()}…`;
+}
+
+export async function readGatewayResponse(
+  resp: Pick<Response, 'status' | 'ok' | 'text'>,
+): Promise<GatewayResponseResult> {
+  const raw = await resp.text();
+  if (raw.trim()) {
+    try {
+      return { data: JSON.parse(raw), nonJson: false };
+    } catch {
+      // Fallback estruturado para respostas HTML/texto do proxy/gateway (ex.: 502/504)
+    }
+  }
+
+  const snippet = sanitizeGatewaySnippet(raw);
+  const error = snippet
+    ? `HTTP ${resp.status}: resposta não-JSON do gateway (${snippet})`
+    : `HTTP ${resp.status}: resposta não-JSON do gateway`;
+
+  return {
+    data: {
+      error,
+      status: resp.status,
+      nonJson: true,
+      snippet,
+    },
+    nonJson: true,
+  };
+}
+
 export function SolanaSwapVerifier() {
   const [tab, setTab] = useState<Tab>('evaluate');
   const [busy, setBusy] = useState(false);
@@ -55,62 +98,106 @@ export function SolanaSwapVerifier() {
   const [receiptId, setReceiptId] = useState('');
   const [bundleJson, setBundleJson] = useState('');
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   function clearOutput() {
     setError('');
     setResult(null);
     setSource('');
   }
 
+  function cancelInFlightRequests() {
+    requestSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setBusy(false);
+  }
+
+  function selectTab(nextTab: Tab) {
+    cancelInFlightRequests();
+    setTab(nextTab);
+    clearOutput();
+  }
+
   async function runWasmCompile() {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
       const parsed = JSON.parse(wasm.compile_solana_swap_message_v0(compileInput));
+      if (seq !== requestSeqRef.current) return;
       if (parsed?.compiledMessageBase64) {
         setMessageB64(parsed.compiledMessageBase64);
       }
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (compile_solana_swap_message_v0) · 100% offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function runWasmEvaluate() {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
       const bytes = base64ToBytes(messageB64);
       const parsed = JSON.parse(wasm.evaluate_solana_swap_message_v0(bytes, evalContextJson));
+      if (seq !== requestSeqRef.current) return;
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (evaluate_solana_swap_message_v0) · autoridade Rust offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function runWasmReconcile() {
+    const seq = ++requestSeqRef.current;
     setBusy(true);
     clearOutput();
     try {
       const wasm = await loadVerifierWasm();
       const parsed = JSON.parse(wasm.reconcile_solana_swap_confirmation(reconcileJson));
+      if (seq !== requestSeqRef.current) return;
       setResult(parsed);
       setSource('Navegador · arkhe-verify-wasm (reconcile_solana_swap_confirmation · Evidência #3) · 100% offline.');
     } catch (cause) {
+      if (seq !== requestSeqRef.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function callGateway(action: string, extra: Record<string, unknown> = {}) {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setBusy(true);
     clearOutput();
     try {
@@ -118,10 +205,23 @@ export function SolanaSwapVerifier() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, ...extra }),
+        signal: controller.signal,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setError(data?.error ? `HTTP ${resp.status}: ${data.error}` : `HTTP ${resp.status}`);
+      const { data, nonJson } = await readGatewayResponse(resp);
+      if (seq !== requestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (!resp.ok || nonJson) {
+        const payloadError =
+          data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+            ? (data as { error: string }).error
+            : '';
+        const errorMessage = payloadError
+          ? payloadError.startsWith(`HTTP ${resp.status}`)
+            ? payloadError
+            : `HTTP ${resp.status}: ${payloadError}`
+          : `HTTP ${resp.status}`;
+        setError(errorMessage);
         setResult(data);
       } else {
         if (action === 'bundle') {
@@ -131,42 +231,47 @@ export function SolanaSwapVerifier() {
         setSource(`Gateway /v1/solana/swap/* via proxy autenticado (${action}) · zero credenciais expostas no navegador.`);
       }
     } catch (cause) {
+      if (seq !== requestSeqRef.current || controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) {
+        return;
+      }
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (seq === requestSeqRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   return (
     <section className="panel pix-panel">
-      <div className="page-actions">
+      <div className="page-actions" role="tablist" aria-label="Modos do verificador Solana Swap">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'evaluate'}
           className={tab === 'evaluate' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('evaluate');
-            clearOutput();
-          }}
+          onClick={() => selectTab('evaluate')}
         >
           1. Compilar &amp; Avaliar MessageV0 (WASM)
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'reconcile'}
           className={tab === 'reconcile' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('reconcile');
-            clearOutput();
-          }}
+          onClick={() => selectTab('reconcile')}
         >
           2. Reconciliação On-Chain (Evidência #3)
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'gateway'}
           className={tab === 'gateway' ? 'button' : 'button secondary'}
-          onClick={() => {
-            setTab('gateway');
-            clearOutput();
-          }}
+          onClick={() => selectTab('gateway')}
         >
           3. Gateway /v1/solana/swap/*
         </button>
