@@ -263,7 +263,7 @@ def run_bpe_fertility_benchmark(
             invariant="F0-I03",
         )
 
-    _pt_br_texts, _code_texts, corpus_sha256 = load_fertility_corpus(corpus_path)
+    _, _, corpus_sha256 = load_fertility_corpus(corpus_path)
     training_texts, shard_entries = load_f1_shard_texts(shard_paths)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -286,8 +286,8 @@ def run_bpe_fertility_benchmark(
         artifact_paths[label] = tokenizer_file
         frozen_bytes_by_vocab[vocab_size] = frozen_bytes
 
-        def _encode_tokens(text: str, tok: Any = tokenizer) -> list[str]:
-            return list(tok.encode(text).tokens)
+        def _encode_tokens(text: str, _tok: Any = tokenizer) -> list[str]:
+            return list(_tok.encode(text).tokens)
 
         measured_report = measure_bpe_tokenizer_fertility(
             _encode_tokens,
@@ -393,7 +393,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--vocab-sizes",
         type=int,
         nargs="+",
-        default=list(DEFAULT_BENCHMARK_VOCAB_SIZES),
+        default=None,
         help="Tamanhos de vocabulário comparados (padrão: 32000 64000 128000).",
     )
     parser.add_argument(
@@ -429,6 +429,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.output_dir is None and not args.ci_check:
         parser.error("--output-dir é obrigatório quando --ci-check não é informado.")
+
+    vocab_sizes = (
+        tuple(args.vocab_sizes)
+        if args.vocab_sizes is not None
+        else ((32_000, 64_000) if args.ci_check else DEFAULT_BENCHMARK_VOCAB_SIZES)
+    )
     resolved_min_frequency = (
         args.min_frequency if args.min_frequency is not None else (1 if args.ci_check else 2)
     )
@@ -439,19 +445,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=target_dir,
             corpus_path=args.corpus,
             corpus_id=args.corpus_id,
-            vocab_sizes=args.vocab_sizes,
+            vocab_sizes=vocab_sizes,
             model_scale_billions=args.model_scale_billions,
             selected_vocab_size=args.selected_vocab_size,
             max_pt_br_fertility=args.max_pt_br_fertility,
             min_frequency=resolved_min_frequency,
         )
-        if args.ci_check:
-            if not spec.measured_from_report or spec.fertility_report_digest is None:
-                raise ExperimentContractError(
-                    "Falha em --ci-check: FrozenBpeTokenizerSpec não emitido com evidência medida.",
-                    reason="unmeasured_tokenizer_fertility",
-                    invariant="F0-I03",
-                )
+        if not spec.measured_from_report or spec.fertility_report_digest is None:
+            raise ExperimentContractError(
+                "Spec emitido pelo benchmark deve conter relatório medido íntegro.",
+                reason="unmeasured_tokenizer_fertility",
+                invariant="F0-I03",
+            )
         return report
 
     if args.output_dir is None:
@@ -459,7 +464,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = _run_with_dir(Path(tmp_dir))
     else:
         report = _run_with_dir(args.output_dir)
-
     print(json.dumps(report.to_canonical_dict(), sort_keys=True, ensure_ascii=False, indent=2))
     return 0
 

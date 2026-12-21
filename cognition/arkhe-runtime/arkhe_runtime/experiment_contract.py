@@ -1414,8 +1414,14 @@ class TokenizerFertilityEntry:
         """Converte o candidato avaliado em `FrozenBpeTokenizerSpec` validado fail-closed."""
         if not isinstance(require_measured, bool):
             raise ExperimentContractError(
-                "require_measured deve ser booleano explícito.",
+                f"require_measured deve ser booleano explícito: {require_measured!r}",
                 reason="invalid_require_measured",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
                 invariant="F0-I03",
             )
         resolved_max = (
@@ -1435,7 +1441,7 @@ class TokenizerFertilityEntry:
             raise ExperimentContractError(
                 "TokenizerFertilityEntry não possui evidência medida de fertilidade "
                 "(fertility_report_digest, corpus_sha256 e single_digit_split_rate).",
-                reason="unmeasured_tokenizer_fertility",
+                reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
                 invariant="F0-I03",
             )
         spec = FrozenBpeTokenizerSpec(
@@ -1692,6 +1698,16 @@ class TokenizerFertilityBenchmarkReport:
                     invariant="F0-I03",
                 )
             entry_dict = entry.to_canonical_dict()
+            if (
+                "corpus_sha256" in entry_dict
+                and entry_dict["corpus_sha256"] != corpus_sha256
+            ):
+                raise ExperimentContractError(
+                    f"corpus_sha256 da entrada {entry_dict['vocab_label']!r} diverge "
+                    f"do corpus_sha256 do relatório ({corpus_sha256}).",
+                    reason="fertility_corpus_sha256_mismatch",
+                    invariant="F0-I03",
+                )
             if entry_dict["vocab_size"] in seen_vocab_sizes:
                 raise ExperimentContractError(
                     f"vocab_size duplicado no relatório: {entry_dict['vocab_size']}",
