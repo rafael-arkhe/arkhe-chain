@@ -444,12 +444,26 @@ pub fn parse_kafka_record(
     Ok(event)
 }
 
-fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
+/// Marcador determinístico usado na redação de cabeçalhos sensíveis em `ask_kafka_quarantine`.
+pub const REDACTED_KAFKA_HEADER_VALUE: &str = "[REDACTED]";
+
+fn is_sensitive_kafka_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+    )
+}
+
+pub fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
     let mut map = serde_json::Map::with_capacity(headers.len());
     for (k, v) in headers {
-        let val = match String::from_utf8(v.clone()) {
-            Ok(s) => serde_json::Value::String(s),
-            Err(_) => serde_json::Value::String(format!("hex:{}", hex::encode(v))),
+        let val = if is_sensitive_kafka_header(k) {
+            serde_json::Value::String(REDACTED_KAFKA_HEADER_VALUE.to_owned())
+        } else {
+            match String::from_utf8(v.clone()) {
+                Ok(s) => serde_json::Value::String(s),
+                Err(_) => serde_json::Value::String(format!("hex:{}", hex::encode(v))),
+            }
         };
         map.insert(k.clone(), val);
     }
@@ -1825,6 +1839,21 @@ impl PgProofJournal {
             .map_err(|e| e.to_string())?;
         tx.commit().await?;
         Ok(count.max(0) as u64)
+    }
+
+    /// Expurga linhas expiradas de `ask_kafka_quarantine` (`expires_at <= now_unix_secs`)
+    /// por meio da RPC `SECURITY DEFINER` `ask_quarantine_purge_expired(p_now TIMESTAMPTZ)`.
+    pub async fn purge_expired_quarantine(&self, now_unix_secs: i64) -> Result<u64, String> {
+        let mut tx = self.pool.begin_quarantine_worker().await?;
+        let (deleted,): (i64,) = sqlx::query_as(
+            "SELECT ask_quarantine_purge_expired(to_timestamp($1::double precision))",
+        )
+        .bind(now_unix_secs as f64)
+        .fetch_one(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(deleted.max(0) as u64)
     }
 
     async fn update_cached_frontier(&self, next: AnchorFrontier) {
@@ -5737,5 +5766,86 @@ mod unit_tests {
             _ => None,
         });
         assert_eq!(cfg.max_batch_size, 128);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kafka_quarantine_redacts_sensitive_headers_and_preserves_safe_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            b"Bearer super-secret-jwt".to_vec(),
+        );
+        headers.insert("cookie".to_string(), b"session=secret-cookie".to_vec());
+        headers.insert("X-Api-Key".to_string(), b"ak_live_secret_123".to_vec());
+        headers.insert(
+            "Proxy-Authorization".to_string(),
+            b"Basic dXNlcjpwYXNz".to_vec(),
+        );
+        headers.insert("Set-Cookie".to_string(), b"sid=abc; HttpOnly".to_vec());
+        headers.insert("traceparent".to_string(), b"00-abc-def-01".to_vec());
+        headers.insert("x-binary".to_string(), vec![0xff, 0x00, 0xab]);
+
+        let serialized = serialize_kafka_headers(&headers);
+        let obj = serialized
+            .as_object()
+            .expect("serialized headers must be a JSON object");
+
+        for sensitive_key in [
+            "Authorization",
+            "cookie",
+            "X-Api-Key",
+            "Proxy-Authorization",
+            "Set-Cookie",
+        ] {
+            assert_eq!(
+                obj.get(sensitive_key).and_then(|v| v.as_str()),
+                Some(REDACTED_KAFKA_HEADER_VALUE),
+                "sensitive header `{sensitive_key}` must be redacted before quarantine persistence"
+            );
+        }
+
+        let raw_json = serialized.to_string();
+        assert!(!raw_json.contains("super-secret-jwt"));
+        assert!(!raw_json.contains("secret-cookie"));
+        assert!(!raw_json.contains("ak_live_secret_123"));
+        assert!(!raw_json.contains("dXNlcjpwYXNz"));
+        assert!(!raw_json.contains("sid=abc"));
+
+        assert_eq!(
+            obj.get("traceparent").and_then(|v| v.as_str()),
+            Some("00-abc-def-01")
+        );
+        assert_eq!(
+            obj.get("x-binary").and_then(|v| v.as_str()),
+            Some("hex:ff00ab")
+        );
+    }
+
+    #[test]
+    fn test_kafka_quarantine_retention_migration_defines_ttl_and_security_definer_purge() {
+        let migration_sql =
+            include_str!("../migrations/20261222000001_kafka_quarantine_retention.sql");
+        assert!(
+            migration_sql
+                .contains("expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '30 days') NOT NULL"),
+            "retention migration must add expires_at with 30-day default TTL"
+        );
+        assert!(
+            migration_sql.contains("ask_quarantine_purge_expired("),
+            "retention migration must define ask_quarantine_purge_expired(p_now TIMESTAMPTZ)"
+        );
+        assert!(
+            migration_sql.contains("SECURITY DEFINER"),
+            "ask_quarantine_purge_expired must be SECURITY DEFINER"
+        );
+        assert!(
+            migration_sql.contains("GRANT EXECUTE ON FUNCTION %I.ask_quarantine_purge_expired(TIMESTAMPTZ) TO arkhe_ask_quarantine_worker"),
+            "ask_quarantine_purge_expired must be executable exclusively by arkhe_ask_quarantine_worker"
+        );
     }
 }
