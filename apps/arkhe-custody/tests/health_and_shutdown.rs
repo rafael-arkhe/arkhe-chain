@@ -345,3 +345,32 @@ async fn custody_router_exposes_prometheus_metrics_and_accepts_w3c_traceparent()
     kms_handle.abort();
     tsa_handle.abort();
 }
+
+#[tokio::test]
+async fn custody_pool_disables_statement_cache_by_default() {
+    let cfg = arkhe_sql::pool::PgPoolConfig::new(16);
+    assert_eq!(cfg.statement_cache_capacity, 0);
+
+    let opts = cfg
+        .connect_options("postgres://custody:secret@127.0.0.1:6432/custody_db")
+        .expect("opções de conexão válidas para PgBouncer");
+    assert!(
+        format!("{opts:?}").contains("statement_cache_capacity: 0"),
+        "Pool de arkhe-custody deve desabilitar statement_cache_capacity por padrão, obtido: {opts:?}"
+    );
+
+    let default_opts =
+        arkhe_sql::pool::connect_options("postgres://custody:secret@127.0.0.1:6432/custody_db")
+            .expect("connect_options padrão válido");
+    assert!(
+        format!("{default_opts:?}").contains("statement_cache_capacity: 0"),
+        "arkhe_sql::pool::connect_options deve aplicar statement_cache_capacity: 0 por padrão, obtido: {default_opts:?}"
+    );
+
+    let pool = cfg
+        .connect_lazy("postgres://custody:secret@127.0.0.1:1/custody_db")
+        .expect("pool lazy válido");
+    let store = PgCustodyStore::new(pool.clone());
+    pool.close().await;
+    assert!(store.ping().await.is_err());
+}
