@@ -144,6 +144,7 @@ services:
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
+      - "./ops/prometheus/soc-security-rules.yml:/etc/prometheus/soc-security-rules.yml:ro"
       - "./ops/local:/etc/prometheus/targets:ro"
     depends_on:
       otel-collector:
@@ -199,6 +200,45 @@ services:
     ports: ["127.0.0.1:9093:9093"]
     volumes:
       - "./ops/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"
+  runtime-gpu:
+    image: localhost/arkhe-runtime:dev
+    build: {context: ., dockerfile: ops/runtime/Dockerfile}
+    container_name: arkhe-live-runtime-gpu
+    labels: {io.arkhe.environment: live-v1}
+    profiles: ["gpu"]
+    environment:
+      DATABASE_URL: ${ARKHE_RUNTIME_DATABASE_URL:?Run scripts/full_stack.py}
+      ARKHE_API_TOKEN: ${ARKHE_API_TOKEN:?Run scripts/full_stack.py}
+      ARKHE_ACTOR: local-operator
+      ARKHE_TENANT_ID: local
+      ARKHE_LISTEN: 0.0.0.0:8080
+      RUST_LOG: info
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      OTEL_SERVICE_NAME: arkhe-runtime-gpu
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
+    ports: ["127.0.0.1:8789:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${ARKHE_GPU_COUNT:-1}
+              capabilities: [gpu]
 networks:
   default:
     external: true

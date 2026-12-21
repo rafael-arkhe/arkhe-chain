@@ -792,6 +792,129 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
     pub fn config(&self) -> &RemoteProviderConfig {
         &self.config
     }
+
+    async fn complete_chat_raw(
+        &self,
+        system_prompt: Option<&str>,
+        user_prompt: &str,
+        max_output_tokens: Option<u32>,
+        response_format: Option<Value>,
+    ) -> Result<(Option<String>, FinishReason, String), ModelProviderError> {
+        let provider = self.config.kind.provider_name();
+        let mut messages = Vec::with_capacity(2);
+        if let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            messages.push(json!({ "role": "system", "content": sys }));
+        }
+        messages.push(json!({ "role": "user", "content": user_prompt }));
+
+        let effective_max = max_output_tokens
+            .unwrap_or(self.config.default_max_output_tokens)
+            .clamp(1, 65_536);
+
+        let mut body = json!({
+            "model": self.config.model_id,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": effective_max,
+            "stream": false
+        });
+        if let Some(fmt) = response_format {
+            body["response_format"] = fmt;
+        }
+
+        let mut headers = Vec::with_capacity(2 + self.config.extra_headers.len());
+        headers.push((
+            "Authorization".to_string(),
+            format!("Bearer {}", self.config.api_key.expose()),
+        ));
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        headers.extend(self.config.extra_headers.iter().cloned());
+
+        let http_req = HttpRequest {
+            url: self.config.endpoint_url("chat/completions"),
+            headers,
+            body,
+        };
+
+        let http_resp = self
+            .transport
+            .post_json(http_req)
+            .await
+            .map_err(|err| map_transport_error(provider, err, &self.config.api_key))?;
+        let payload = parse_json_response(provider, http_resp)?;
+
+        let choice = payload
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| {
+                ModelProviderError::InvalidOutput(format!("{provider}: resposta sem choices"))
+            })?;
+
+        let message = choice.get("message").ok_or_else(|| {
+            ModelProviderError::InvalidOutput(format!("{provider}: choice sem objeto message"))
+        })?;
+
+        if message
+            .get("tool_calls")
+            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(ModelProviderError::InvalidOutput(format!(
+                "{provider}: tool_calls não permitidos em inferência de consenso"
+            )));
+        }
+
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ModelProviderError::InvalidOutput(format!(
+                    "{provider}: message.content ausente ou não textual"
+                ))
+            })?
+            .to_string();
+
+        let finish_reason =
+            map_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str));
+        let response_model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        Ok((response_model, finish_reason, content))
+    }
+
+    /// Executa uma chamada `/chat/completions` OpenAI-compatible (compatível com vLLM/OpenAI)
+    /// retornando o conteúdo textual bruto validado (sem `tool_calls` e com sanitização de segredos).
+    pub async fn chat_completion(
+        &self,
+        system_prompt: Option<&str>,
+        user_prompt: &str,
+        max_output_tokens: Option<u32>,
+        response_format: Option<Value>,
+    ) -> Result<String, ModelProviderError> {
+        let (_, finish_reason, content) = self
+            .complete_chat_raw(
+                system_prompt,
+                user_prompt,
+                max_output_tokens,
+                response_format,
+            )
+            .await?;
+        if matches!(finish_reason, FinishReason::Filtered) {
+            return Err(ModelProviderError::Rejected(format!(
+                "{}: resposta bloqueada por filtro de conteúdo",
+                self.config.kind.provider_name()
+            )));
+        }
+        if content.trim().is_empty() {
+            return Err(ModelProviderError::InvalidOutput(format!(
+                "{}: resposta textual vazia",
+                self.config.kind.provider_name()
+            )));
+        }
+        Ok(content)
+    }
 }
 
 impl<T: HttpTransport> ModelProvider for OpenAiCompatibleAdapter<T> {
@@ -808,86 +931,20 @@ impl<T: HttpTransport> ModelProvider for OpenAiCompatibleAdapter<T> {
         request: &'a ModelRequest,
     ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
         Box::pin(async move {
-            let provider = self.config.kind.provider_name();
-            let mut messages = Vec::with_capacity(2);
-            if let Some(sys) = request
-                .system_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                messages.push(json!({ "role": "system", "content": sys }));
-            }
-            messages.push(json!({ "role": "user", "content": format_user_message(request) }));
-
-            let body = json!({
-                "model": self.config.model_id,
-                "messages": messages,
-                "temperature": 0,
-                "max_tokens": effective_max_tokens(&self.config, request),
-                "stream": false
-            });
-
-            let mut headers = Vec::with_capacity(2 + self.config.extra_headers.len());
-            headers.push((
-                "Authorization".to_string(),
-                format!("Bearer {}", self.config.api_key.expose()),
-            ));
-            headers.push(("Content-Type".to_string(), "application/json".to_string()));
-            headers.extend(self.config.extra_headers.iter().cloned());
-
-            let http_req = HttpRequest {
-                url: self.config.endpoint_url("chat/completions"),
-                headers,
-                body,
-            };
-
-            let http_resp = self
-                .transport
-                .post_json(http_req)
-                .await
-                .map_err(|err| map_transport_error(provider, err, &self.config.api_key))?;
-            let payload = parse_json_response(provider, http_resp)?;
-
-            let choice = payload
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .ok_or_else(|| {
-                    ModelProviderError::InvalidOutput(format!("{provider}: resposta sem choices"))
-                })?;
-
-            let message = choice.get("message").ok_or_else(|| {
-                ModelProviderError::InvalidOutput(format!("{provider}: choice sem objeto message"))
-            })?;
-
-            if message
-                .get("tool_calls")
-                .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-            {
-                return Err(ModelProviderError::InvalidOutput(format!(
-                    "{provider}: tool_calls não permitidos em inferência de consenso"
-                )));
-            }
-
-            let content = message
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ModelProviderError::InvalidOutput(format!(
-                        "{provider}: message.content ausente ou não textual"
-                    ))
-                })?
-                .to_string();
-
-            let finish_reason =
-                map_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str));
-            let response_model = payload.get("model").and_then(Value::as_str);
+            let user_message = format_user_message(request);
+            let (response_model, finish_reason, content) = self
+                .complete_chat_raw(
+                    request.system_prompt.as_deref(),
+                    &user_message,
+                    request.max_output_tokens,
+                    None,
+                )
+                .await?;
 
             build_proposal(
                 &self.config,
                 request,
-                response_model,
+                response_model.as_deref(),
                 finish_reason,
                 content,
             )
