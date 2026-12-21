@@ -84,6 +84,12 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Container Privilege Escalation",
 )
 
+REQUIRED_L10_SIDECAR_ALERTS: tuple[tuple[str, str], ...] = (
+    ("ArkheSocL10QuarantineActive", "arkhe_jules_daemon_l10_quarantine_active"),
+    ("ArkheSocSafetySidecarUnhealthy", "arkhe_safety_sidecar_health_ready"),
+    ("ArkheSocSafetySidecarVetoSpike", "arkhe_safety_sidecar_decisions_total"),
+)
+
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
@@ -827,6 +833,14 @@ def audit_terraform_iam_and_sg(infra_dir: Path, *, base: Path = ROOT) -> list[Fi
 
 
 IR_PLAYBOOK_REL_PATH = "ops/runbooks/ir-playbooks.md"
+LEGACY_SLO_RUNBOOK_REL_PATH = "ops/runbooks/slo-alerts.md"
+
+
+def _github_heading_slug(heading: str) -> str:
+    """Converte um título Markdown em âncora compatível com GitHub."""
+    cleaned = heading.strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    return re.sub(r"\s+", "-", cleaned)
 
 
 def _normalize_matcher(matcher: Any) -> str:
@@ -888,9 +902,10 @@ def audit_falco_and_prometheus_soc(
         )
     else:
         playbook_text = ir_playbook_path.read_text(encoding="utf-8")
-        ir_playbook_sections = set(
-            re.findall(r"^##\s+([A-Za-z0-9_.-]+)\s*$", playbook_text, flags=re.MULTILINE)
-        )
+        ir_playbook_sections = set()
+        for raw_heading in re.findall(r"^##\s+(.+?)\s*$", playbook_text, flags=re.MULTILINE):
+            ir_playbook_sections.add(raw_heading.strip())
+            ir_playbook_sections.add(_github_heading_slug(raw_heading))
 
     # 1. Regras Falco
     found_falco_rules: set[str] = set()
@@ -1018,6 +1033,7 @@ def audit_falco_and_prometheus_soc(
             )
         else:
             all_exprs: list[str] = []
+            found_alerts_by_name: dict[str, str] = {}
             for group in groups:
                 if not isinstance(group, dict):
                     continue
@@ -1027,6 +1043,7 @@ def audit_falco_and_prometheus_soc(
                     alert_name = str(rule.get("alert", "")).strip()
                     expr = str(rule.get("expr", "")).strip()
                     all_exprs.append(expr)
+                    found_alerts_by_name[alert_name] = expr
                     labels = rule.get("labels") or {}
                     annotations = rule.get("annotations") or {}
                     if not expr:
@@ -1126,6 +1143,21 @@ def audit_falco_and_prometheus_soc(
                         'Falta alerta de indisponibilidade para `up{job="falco-exporter"} == 0`.',
                     )
                 )
+            for req_alert, req_metric in REQUIRED_L10_SIDECAR_ALERTS:
+                if (
+                    req_alert not in found_alerts_by_name
+                    or req_metric not in found_alerts_by_name[req_alert]
+                ):
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_L10_SIDECAR_ALERT_MISSING",
+                            _rel(soc_rules_path, base),
+                            (
+                                f"Alerta obrigatório L10/Safety Sidecar `{req_alert}` "
+                                f"(métrica `{req_metric}`) ausente em soc-security-rules.yml."
+                            ),
+                        )
+                    )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():
@@ -1342,6 +1374,18 @@ def audit_zero_trust_matrix(root: Path, *, base: Path | None = None) -> list[Fin
                     )
                 )
 
+        if IR_PLAYBOOK_REL_PATH not in content or LEGACY_SLO_RUNBOOK_REL_PATH in content:
+            findings.append(
+                Finding(
+                    "ZERO_TRUST_MATRIX_IR_PLAYBOOK_LINK_INVALID",
+                    _rel(matrix_path, base_dir),
+                    (
+                        "Matriz Zero-Trust/PKI/PQC deve referenciar `ops/runbooks/ir-playbooks.md` "
+                        "(e não `ops/runbooks/slo-alerts.md`) para resposta a incidentes."
+                    ),
+                )
+            )
+
     if not security_model_path.is_file():
         findings.append(
             Finding(
@@ -1420,6 +1464,18 @@ def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[
                     f"Checklist de `{REQUIRED_PR_TEMPLATE_SECTION}` sem referência obrigatória a `{marker}` ({description}).",
                 )
             )
+
+    if IR_PLAYBOOK_REL_PATH not in section_body or LEGACY_SLO_RUNBOOK_REL_PATH in section_body:
+        findings.append(
+            Finding(
+                "PR_TEMPLATE_IR_PLAYBOOK_LINK_INVALID",
+                _rel(template_path, base_dir),
+                (
+                    f"Seção `{REQUIRED_PR_TEMPLATE_SECTION}` deve referenciar "
+                    "`ops/runbooks/ir-playbooks.md` (e não `ops/runbooks/slo-alerts.md`) para IR."
+                ),
+            )
+        )
 
     return findings
 
