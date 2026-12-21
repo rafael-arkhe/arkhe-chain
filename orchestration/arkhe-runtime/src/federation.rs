@@ -861,6 +861,7 @@ pub struct WalQuarantineLedgerStore {
     path: PathBuf,
     remove_on_drop: bool,
     entries: Mutex<BTreeMap<String, QuarantineLedgerEntry>>,
+    wal_file: Arc<Mutex<File>>,
     fsync_semaphore: Arc<tokio::sync::Semaphore>,
     max_fsync_concurrency: usize,
 }
@@ -894,7 +895,7 @@ impl WalQuarantineLedgerStore {
                 })?;
             }
         }
-        OpenOptions::new()
+        let wal_file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
@@ -910,6 +911,7 @@ impl WalQuarantineLedgerStore {
             path,
             remove_on_drop,
             entries: Mutex::new(entries),
+            wal_file: Arc::new(Mutex::new(wal_file)),
             fsync_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_WAL_FSYNC_CONCURRENCY)),
             max_fsync_concurrency: DEFAULT_WAL_FSYNC_CONCURRENCY,
         })
@@ -1037,26 +1039,20 @@ impl WalQuarantineLedgerStore {
         Ok(entries)
     }
 
-    fn append_record_fsync(
-        &self,
-        record: &QuarantineWalRecord,
-    ) -> Result<(), QuarantineLedgerError> {
+    fn serialize_wal_record(record: &QuarantineWalRecord) -> Result<String, QuarantineLedgerError> {
         let mut line = serde_json::to_string(record).map_err(|e| {
             QuarantineLedgerError::Persistence(format!(
                 "falha ao serializar registro WAL de quarentena: {e}"
             ))
         })?;
         line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| {
-                QuarantineLedgerError::Persistence(format!(
-                    "falha ao abrir WAL {}: {e}",
-                    self.path.display()
-                ))
-            })?;
+        Ok(line)
+    }
+
+    fn write_line_fsync(wal_file: &Mutex<File>, line: &str) -> Result<(), QuarantineLedgerError> {
+        let mut file = wal_file
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
         file.write_all(line.as_bytes()).map_err(|e| {
             QuarantineLedgerError::Persistence(format!("falha ao gravar no WAL: {e}"))
         })?;
@@ -1068,24 +1064,24 @@ impl WalQuarantineLedgerStore {
         })?;
         Ok(())
     }
-}
 
-impl Drop for WalQuarantineLedgerStore {
-    fn drop(&mut self) {
-        if self.remove_on_drop {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    async fn persist_line_offloaded(&self, line: String) -> Result<(), QuarantineLedgerError> {
+        let wal_file = Arc::clone(&self.wal_file);
+        tokio::task::spawn_blocking(move || Self::write_line_fsync(&wal_file, &line))
+            .await
+            .map_err(|e| {
+                QuarantineLedgerError::Persistence(format!(
+                    "falha na tarefa bloqueante de fsync do WAL: {e}"
+                ))
+            })?
     }
-}
 
-#[async_trait::async_trait]
-impl QuarantineLedgerStore for WalQuarantineLedgerStore {
-    fn prepare(
+    fn plan_prepare(
         &self,
         order: QuarantineOrderSnapshot,
         required_peer_hub_ids: Vec<String>,
         now_unix: i64,
-    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+    ) -> Result<(QuarantineLedgerEntry, String), QuarantineLedgerError> {
         if order.order_id.trim().is_empty() {
             return Err(QuarantineLedgerError::Contract(
                 crate::effect_ledger::EffectLedgerError::InvalidField {
@@ -1094,13 +1090,14 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
                 },
             ));
         }
-        let mut guard = self
+        let guard = self
             .entries
             .lock()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
         if guard.contains_key(&order.order_id) {
             return Err(QuarantineLedgerError::DuplicateOrder(order.order_id));
         }
+        drop(guard);
 
         let entry = QuarantineLedgerEntry {
             operation_id: quarantine_operation_id_hex(&order.order_id),
@@ -1114,14 +1111,14 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             reason: None,
             updated_at_unix: now_unix,
         };
-        self.append_record_fsync(&QuarantineWalRecord::Prepare {
+        let line = Self::serialize_wal_record(&QuarantineWalRecord::Prepare {
             entry: entry.clone(),
         })?;
-        guard.insert(entry.order_id.clone(), entry.clone());
-        Ok(entry)
+        Ok((entry, line))
     }
 
-    fn transition(
+    #[allow(clippy::too_many_arguments)]
+    fn plan_transition(
         &self,
         order_id: &str,
         to_state: EffectLedgerState,
@@ -1130,14 +1127,17 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
         receipt_digest: Option<String>,
         reason: Option<String>,
         now_unix: i64,
-    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        let current = guard
-            .get(order_id)
-            .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?;
+    ) -> Result<(QuarantineLedgerEntry, String), QuarantineLedgerError> {
+        let current = {
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+            guard
+                .get(order_id)
+                .cloned()
+                .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?
+        };
 
         let pending = normalize_peer_ids(pending_peer_hub_ids);
         let acked = normalize_peer_ids(acked_peer_hub_ids);
@@ -1161,41 +1161,43 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
         )?;
 
         let updated = QuarantineLedgerEntry {
-            order_id: current.order_id.clone(),
-            operation_id: current.operation_id.clone(),
+            order_id: current.order_id,
+            operation_id: current.operation_id,
             state: to_state,
             fence: next_fence,
             pending_peer_hub_ids: pending,
             acked_peer_hub_ids: acked,
-            order: current.order.clone(),
+            order: current.order,
             receipt_digest,
             reason,
             updated_at_unix: now_unix,
         };
 
-        self.append_record_fsync(&QuarantineWalRecord::Transition {
+        let line = Self::serialize_wal_record(&QuarantineWalRecord::Transition {
             transition,
             entry: updated.clone(),
         })?;
-        guard.insert(updated.order_id.clone(), updated.clone());
-        Ok(updated)
+        Ok((updated, line))
     }
 
-    fn record_reconciliation_progress(
+    fn plan_reconciliation_progress(
         &self,
         order_id: &str,
         pending_peer_hub_ids: Vec<String>,
         acked_peer_hub_ids: Vec<String>,
         reason: String,
         now_unix: i64,
-    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        let current = guard
-            .get(order_id)
-            .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?;
+    ) -> Result<(QuarantineLedgerEntry, String), QuarantineLedgerError> {
+        let current = {
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+            guard
+                .get(order_id)
+                .cloned()
+                .ok_or_else(|| QuarantineLedgerError::OrderNotFound(order_id.to_string()))?
+        };
         if current.state != EffectLedgerState::ReconciliationRequired {
             return Err(QuarantineLedgerError::Contract(
                 crate::effect_ledger::EffectLedgerError::InvalidTransition {
@@ -1223,7 +1225,7 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
         }
         let acked = normalize_peer_ids(acked_peer_hub_ids);
         let next_fence = current.fence.saturating_add(1);
-        self.append_record_fsync(&QuarantineWalRecord::ReconciliationProgress {
+        let line = Self::serialize_wal_record(&QuarantineWalRecord::ReconciliationProgress {
             order_id: current.order_id.clone(),
             fence: next_fence,
             pending_peer_hub_ids: pending.clone(),
@@ -1232,14 +1234,166 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
             updated_at_unix: now_unix,
         })?;
 
-        let mut updated = current.clone();
+        let mut updated = current;
         updated.fence = next_fence;
         updated.pending_peer_hub_ids = pending;
         updated.acked_peer_hub_ids = acked;
         updated.reason = Some(reason);
         updated.updated_at_unix = now_unix;
-        guard.insert(updated.order_id.clone(), updated.clone());
-        Ok(updated)
+        Ok((updated, line))
+    }
+
+    fn commit_entry(
+        &self,
+        entry: QuarantineLedgerEntry,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        guard.insert(entry.order_id.clone(), entry.clone());
+        Ok(entry)
+    }
+}
+
+impl Drop for WalQuarantineLedgerStore {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QuarantineLedgerStore for WalQuarantineLedgerStore {
+    fn prepare(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let (entry, line) = self.plan_prepare(order, required_peer_hub_ids, now_unix)?;
+        Self::write_line_fsync(&self.wal_file, &line)?;
+        self.commit_entry(entry)
+    }
+
+    fn transition(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let (updated, line) = self.plan_transition(
+            order_id,
+            to_state,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            receipt_digest,
+            reason,
+            now_unix,
+        )?;
+        Self::write_line_fsync(&self.wal_file, &line)?;
+        self.commit_entry(updated)
+    }
+
+    fn record_reconciliation_progress(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let (updated, line) = self.plan_reconciliation_progress(
+            order_id,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            reason,
+            now_unix,
+        )?;
+        Self::write_line_fsync(&self.wal_file, &line)?;
+        self.commit_entry(updated)
+    }
+
+    async fn prepare_async(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let _permit = self
+            .fsync_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                QuarantineLedgerError::Persistence("semáforo de fsync do WAL fechado".into())
+            })?;
+        let (entry, line) = self.plan_prepare(order, required_peer_hub_ids, now_unix)?;
+        self.persist_line_offloaded(line).await?;
+        self.commit_entry(entry)
+    }
+
+    async fn transition_async(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let _permit = self
+            .fsync_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                QuarantineLedgerError::Persistence("semáforo de fsync do WAL fechado".into())
+            })?;
+        let (updated, line) = self.plan_transition(
+            order_id,
+            to_state,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            receipt_digest,
+            reason,
+            now_unix,
+        )?;
+        self.persist_line_offloaded(line).await?;
+        self.commit_entry(updated)
+    }
+
+    async fn record_reconciliation_progress_async(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let _permit = self
+            .fsync_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                QuarantineLedgerError::Persistence("semáforo de fsync do WAL fechado".into())
+            })?;
+        let (updated, line) = self.plan_reconciliation_progress(
+            order_id,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            reason,
+            now_unix,
+        )?;
+        self.persist_line_offloaded(line).await?;
+        self.commit_entry(updated)
     }
 
     fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError> {
