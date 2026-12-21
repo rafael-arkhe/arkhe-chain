@@ -10,6 +10,11 @@ distributor:
         http:
           endpoint: 0.0.0.0:4318
 
+# Retenção LGPD alinhada ao `retention_period: 168h` de ops/loki/loki.yml.
+compactor:
+  compaction:
+    block_retention: 168h
+
 storage:
   trace:
     backend: local

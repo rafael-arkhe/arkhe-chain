@@ -286,7 +286,60 @@ def test_stride_audit_validates_external_refs_when_root_provided() -> None:
         assert stride.main(["--root", str(repo), "--quadratic-agi-root", str(qagi_root)]) == 1
 
 
+def test_pr_template_and_matrix_link_ir_playbooks() -> None:
+    """Garante que PULL_REQUEST_TEMPLATE.md e ZERO-TRUST-PKI-PQC-MATRIX.md apontam IR para ir-playbooks.md."""
+    pr_tpl_text = (ROOT / soc.PR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+    matrix_text = (ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH).read_text(encoding="utf-8")
+
+    assert "ops/runbooks/ir-playbooks.md" in pr_tpl_text, (
+        ".github/PULL_REQUEST_TEMPLATE.md deve referenciar ops/runbooks/ir-playbooks.md para IR."
+    )
+    assert "ops/runbooks/slo-alerts.md" not in pr_tpl_text, (
+        ".github/PULL_REQUEST_TEMPLATE.md não deve referenciar ops/runbooks/slo-alerts.md para IR."
+    )
+    assert "ops/runbooks/ir-playbooks.md" in matrix_text, (
+        "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md deve referenciar ops/runbooks/ir-playbooks.md."
+    )
+    assert "ops/runbooks/slo-alerts.md" not in matrix_text, (
+        "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md não deve referenciar ops/runbooks/slo-alerts.md para IR."
+    )
+
+    # Teste negativo fail-closed: reverter o link para slo-alerts.md deve falhar a auditoria
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = _stage_security_architecture_tree(Path(tmp))
+        tpl_path = tmp_root / soc.PR_TEMPLATE_REL_PATH
+        tpl_path.write_text(
+            tpl_path.read_text(encoding="utf-8").replace(
+                "ops/runbooks/ir-playbooks.md", "ops/runbooks/slo-alerts.md"
+            ),
+            encoding="utf-8",
+        )
+        findings = soc.audit_pr_security_template(tmp_root)
+        codes = {f.code for f in findings}
+        assert "PR_TEMPLATE_IR_PLAYBOOK_LINK_INVALID" in codes, (
+            f"Reverter link de IR no PR template deveria falhar, obtido: {findings}"
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = _stage_security_architecture_tree(Path(tmp))
+        matrix_path = tmp_root / soc.ZERO_TRUST_MATRIX_REL_PATH
+        matrix_path.write_text(
+            matrix_path.read_text(encoding="utf-8").replace(
+                "ops/runbooks/ir-playbooks.md", "ops/runbooks/slo-alerts.md"
+            ),
+            encoding="utf-8",
+        )
+        findings = soc.audit_zero_trust_matrix(tmp_root)
+        codes = {f.code for f in findings}
+        assert "ZERO_TRUST_MATRIX_IR_PLAYBOOK_LINK_INVALID" in codes, (
+            f"Reverter link de IR na matriz Zero-Trust deveria falhar, obtido: {findings}"
+        )
+
+
 class SecurityArchitectureTests(unittest.TestCase):
+    def test_pr_template_and_matrix_link_ir_playbooks(self) -> None:
+        test_pr_template_and_matrix_link_ir_playbooks()
+
     def test_real_repository_passes_zero_trust_matrix_and_pr_template_audit(self) -> None:
         matrix_findings = soc.audit_zero_trust_matrix(ROOT)
         self.assertEqual(

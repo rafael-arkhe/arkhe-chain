@@ -35,7 +35,77 @@ def _copy_tree(src: Path, dst: Path) -> Path:
     return dst
 
 
+def test_soc_rules_cover_l10_quarantine_and_safety_sidecar() -> None:
+    """Garante cobertura dos alertas L10/Safety Sidecar e falha fail-closed se removidos."""
+    soc_rules_path = PROMETHEUS / "soc-security-rules.yml"
+    soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
+    groups = {g["name"]: g for g in soc_doc.get("groups", []) if isinstance(g, dict)}
+    assert "arkhe-soc-security" in groups, (
+        "Grupo obrigatório `arkhe-soc-security` ausente em ops/prometheus/soc-security-rules.yml."
+    )
+
+    rules_by_name = {
+        r["alert"]: r
+        for r in groups["arkhe-soc-security"].get("rules", [])
+        if isinstance(r, dict) and "alert" in r
+    }
+    expected_specs = {
+        "ArkheSocL10QuarantineActive": (
+            "arkhe_jules_daemon_l10_quarantine_active == 1",
+            "critical",
+        ),
+        "ArkheSocSafetySidecarUnhealthy": (
+            "arkhe_safety_sidecar_health_ready == 0",
+            "critical",
+        ),
+        "ArkheSocSafetySidecarVetoSpike": (
+            'increase(arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}[5m]) >= 5',
+            "warning",
+        ),
+    }
+    expected_runbook = "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+    for alert_name, (expected_expr, expected_severity) in expected_specs.items():
+        assert alert_name in rules_by_name, (
+            f"Alerta obrigatório `{alert_name}` ausente no grupo `arkhe-soc-security`."
+        )
+        rule = rules_by_name[alert_name]
+        assert rule.get("expr") == expected_expr
+        assert rule.get("for") == "1m"
+        assert (rule.get("labels") or {}).get("severity") == expected_severity
+        annotations = rule.get("annotations") or {}
+        assert annotations.get("runbook_url") == expected_runbook
+        assert annotations.get("mttd_slo") and annotations.get("mttr_slo")
+        assert annotations.get("mttd_target") and annotations.get("mttr_target")
+
+    # Teste negativo fail-closed: deletar alertas L10/Safety Sidecar deve falhar auditoria
+    runbooks = ROOT / "ops/runbooks"
+    for dropped_alert in expected_specs:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            mut_path = prom_copy / "soc-security-rules.yml"
+            mut_doc = yaml.safe_load(mut_path.read_text(encoding="utf-8"))
+            for grp in mut_doc.get("groups", []):
+                grp["rules"] = [r for r in grp.get("rules", []) if r.get("alert") != dropped_alert]
+            mut_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert "PROM_SOC_L10_SIDECAR_ALERT_MISSING" in codes, (
+                f"Remover `{dropped_alert}` deveria falhar com PROM_SOC_L10_SIDECAR_ALERT_MISSING, "
+                f"obtido: {findings}"
+            )
+
+
 class CloudSecuritySocTests(unittest.TestCase):
+    def test_soc_rules_cover_l10_quarantine_and_safety_sidecar(self) -> None:
+        test_soc_rules_cover_l10_quarantine_and_safety_sidecar()
+
     def test_real_repository_passes_all_cloud_security_soc_checks(self) -> None:
         findings = soc.run_all_checks(ROOT, run_helm=True)
         self.assertEqual(

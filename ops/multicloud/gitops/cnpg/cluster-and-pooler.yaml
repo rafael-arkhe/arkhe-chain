@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: arkhe-data-plane
 spec:
   instances: 3
-  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  imageName: ghcr.io/tensorchord/cloudnative-pgvector:16.4-0.8.0
   primaryUpdateStrategy: unsupervised
   enableSuperuserAccess: false
   storage:
@@ -19,7 +19,7 @@ spec:
       max_connections: "200"
       shared_buffers: "256MB"
       effective_cache_size: "768MB"
-      archive_timeout: "5min"
+      archive_timeout: "60s"
       log_min_duration_statement: "250ms"
   backup:
     retentionPolicy: "30d"

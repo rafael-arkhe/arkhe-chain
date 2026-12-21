@@ -44,11 +44,45 @@ REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
     "timeline.json",
 )
 
-PLAYBOOK_MTTR_CEILING_SECONDS: dict[str, float] = {
+DEFAULT_IR_PLAYBOOK_PATH = ROOT / "ops/runbooks/ir-playbooks.md"
+
+PLAYBOOK_CONTAINMENT_CEILING_SECONDS: dict[str, float] = {
     "SEV-1": 300.0,
     "SEV-2": 900.0,
     "SEV-3": 1800.0,
 }
+# Alias preservado para retrocompatibilidade de importadores existentes.
+PLAYBOOK_MTTR_CEILING_SECONDS: dict[str, float] = PLAYBOOK_CONTAINMENT_CEILING_SECONDS
+
+
+def validate_playbook_containment_alignment(
+    ir_playbook_path: Path = DEFAULT_IR_PLAYBOOK_PATH,
+) -> list[str]:
+    """Valida alinhamento entre PLAYBOOK_CONTAINMENT_CEILING_SECONDS e ops/runbooks/ir-playbooks.md."""
+    if not ir_playbook_path.is_file():
+        return [f"Playbook IR não encontrado: {ir_playbook_path}"]
+
+    text = ir_playbook_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    if "Contenção Automática" not in text or "MTTR Completo" not in text:
+        errors.append(
+            "ops/runbooks/ir-playbooks.md deve distinguir explicitamente 'Contenção Automática' e 'MTTR Completo'."
+        )
+
+    for sev, ceiling_seconds in PLAYBOOK_CONTAINMENT_CEILING_SECONDS.items():
+        minutes = int(ceiling_seconds // 60)
+        secs = int(ceiling_seconds)
+        row_pattern = re.compile(
+            rf"^\|\s*\*\*{re.escape(sev)}\*\*\s*\|.*<=\s*{minutes}m.*{secs}s.*\|$",
+            flags=re.MULTILINE,
+        )
+        if not row_pattern.search(text):
+            errors.append(
+                f"Tabela de SLAs em {ir_playbook_path.name} não declara contenção automática "
+                f"de {sev} alinhada a <= {minutes}m ({secs}s)."
+            )
+    return errors
+
 
 SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
     "critical": "SEV-1",
@@ -167,6 +201,7 @@ class TimelineMetrics:
             "contained_at": self.contained_at,
             "mttd_seconds": self.mttd_seconds,
             "mttr_containment_seconds": self.mttr_containment_seconds,
+            "playbook_containment_ceiling_seconds": self.playbook_mttr_ceiling_seconds,
             "playbook_mttr_ceiling_seconds": self.playbook_mttr_ceiling_seconds,
             "within_mttr_sla": self.within_mttr_sla,
         }
@@ -440,7 +475,10 @@ def _verify_timeline(
 
     mttd = timeline.get("mttd_seconds")
     mttr = timeline.get("mttr_containment_seconds")
-    ceiling = timeline.get("playbook_mttr_ceiling_seconds")
+    ceiling = timeline.get(
+        "playbook_containment_ceiling_seconds",
+        timeline.get("playbook_mttr_ceiling_seconds"),
+    )
     for field_name, val in (
         ("mttd_seconds", mttd),
         ("mttr_containment_seconds", mttr),
@@ -1056,7 +1094,7 @@ def execute_incident_response(
     playbook_ceiling = (
         max_mttr_seconds
         if max_mttr_seconds is not None
-        else PLAYBOOK_MTTR_CEILING_SECONDS.get(alert.severity_level, 300.0)
+        else PLAYBOOK_CONTAINMENT_CEILING_SECONDS.get(alert.severity_level, 300.0)
     )
     mttd_seconds = round((alerted_dt - detected_dt).total_seconds(), 3)
     mttr_seconds = round((contained_dt - alerted_dt).total_seconds(), 3)
@@ -1081,6 +1119,7 @@ def execute_incident_response(
             "mode": mode,
             "preserve_evidence_before_termination": True,
             "alert": alert.to_dict(),
+            "playbook_containment_ceiling_seconds": playbook_ceiling,
             "playbook_mttr_ceiling_seconds": playbook_ceiling,
             "recovery_drill": drill_report,
         }
