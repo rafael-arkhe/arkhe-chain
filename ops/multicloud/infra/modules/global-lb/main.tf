@@ -12,12 +12,28 @@ variable "active_active_reads" {
   type    = bool
   default = true
 }
+variable "health_path" {
+  type    = string
+  default = "/readyz"
+  validation {
+    condition     = can(regex("^/[^\\s]+$", var.health_path))
+    error_message = "health_path must start with '/' and contain no whitespace."
+  }
+}
+variable "steering_policy" {
+  type    = string
+  default = "dynamic_latency"
+  validation {
+    condition     = contains(["off", "geo", "dynamic_latency", "random", "proximity", "least_outstanding_requests", "least_connections"], var.steering_policy)
+    error_message = "steering_policy must be a valid Cloudflare Load Balancer steering policy."
+  }
+}
 resource "cloudflare_load_balancer_monitor" "http" {
   account_id       = var.account_id
   type             = "https"
   port             = 443
   method           = "GET"
-  path             = "/healthz"
+  path             = var.health_path
   expected_codes   = "200"
   interval         = 30
   timeout          = 5
@@ -53,6 +69,9 @@ resource "cloudflare_load_balancer" "data" {
   proxied          = true
   default_pool_ids = [cloudflare_load_balancer_pool.cloud["aws"].id, cloudflare_load_balancer_pool.cloud["azure"].id]
   fallback_pool_id = cloudflare_load_balancer_pool.cloud["azure"].id
-  steering_policy  = var.active_active_reads ? "random" : "off"
+  steering_policy  = var.active_active_reads ? var.steering_policy : "off"
+  adaptive_routing {
+    failover_across_pools = true
+  }
 }
 # This is HTTP availability only; it must never be used as a writer election.

@@ -1,0 +1,1302 @@
+#!/usr/bin/env python3
+"""Validador automatizado de Cloud Security & SOC (NetworkPolicy, Falco/SIEM, IAM e SG/NSG).
+
+Audita de forma fail-closed:
+1. Helm chart `ops/multicloud/charts/arkhe-service/`:
+   - `NetworkPolicy` default-deny para `Ingress` e `Egress` habilitada por padrão;
+   - escape somente via `networkPolicy.allowUnsafeDisable=true`;
+   - ausência de CIDRs irrestritos (`0.0.0.0/0` ou `::/0`) sem exceção explícita;
+   - renderização `helm template` quando o binário `helm` estiver disponível.
+2. Manifestos Terraform em `ops/multicloud/infra/`:
+   - least-privilege em políticas IAM (rejeita `Action: "*"` ou `Resource: "*"` em `Allow`);
+   - Security Groups (AWS) e NSGs (Azure) (rejeita ingress `0.0.0.0/0`, `::/0`, `*` ou `Internet`
+     em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
+   - postura privada de clusters EKS/AKS.
+3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
+   - validade sintática e cobertura das 5 regras de detecção em runtime Falco;
+   - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
+     apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
+   - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
+   - rota dedicada `soc="true"` / `pager="oncall-soc"` e receivers `soc-webhook-*` em `alertmanager.yml`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+ALLOWLIST_MARKER = "soc-allowlist:"
+DUMMY_DIGEST = "sha256:" + "a" * 64
+
+PUBLIC_WEB_PORTS: frozenset[int] = frozenset({80, 443})
+SENSITIVE_PORTS: frozenset[int] = frozenset(
+    {
+        22,  # SSH
+        23,  # Telnet
+        1433,  # MSSQL
+        2379,  # etcd client
+        2380,  # etcd peer
+        3306,  # MySQL
+        3389,  # RDP
+        5432,  # PostgreSQL
+        6379,  # Redis
+        6443,  # Kubernetes API
+        9090,  # Prometheus
+        9093,  # Alertmanager
+        9200,  # Elasticsearch
+        10250,  # Kubelet
+        11211,  # Memcached
+        27017,  # MongoDB
+    }
+)
+
+VALID_FALCO_PRIORITIES: frozenset[str] = frozenset(
+    {
+        "EMERGENCY",
+        "ALERT",
+        "CRITICAL",
+        "ERROR",
+        "WARNING",
+        "NOTICE",
+        "INFORMATIONAL",
+        "DEBUG",
+    }
+)
+
+REQUIRED_FALCO_RULES: tuple[str, ...] = (
+    "Arkhe Terminal Shell in Container",
+    "Arkhe Read Sensitive Secrets or Credentials",
+    "Arkhe Write Below System Binary Dir",
+    "Arkhe Unexpected Egress Connection",
+    "Arkhe Container Privilege Escalation",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "path": self.path, "message": self.message}
+
+
+def _rel(path: Path, base: Path) -> str:
+    try:
+        return str(path.relative_to(base))
+    except ValueError:
+        return str(path)
+
+
+def _check_extra_rules_for_wide_cidr(
+    rules: Any, section: str, peer_key: str, rel_path: str
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if not isinstance(rules, list):
+        return findings
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            continue
+        peers = rule.get(peer_key, [])
+        if not isinstance(peers, list):
+            continue
+        for pidx, peer in enumerate(peers):
+            if not isinstance(peer, dict):
+                continue
+            ip_block = peer.get("ipBlock")
+            if not isinstance(ip_block, dict):
+                continue
+            cidr = str(ip_block.get("cidr", "")).strip()
+            except_list = ip_block.get("except") or []
+            if cidr in {"0.0.0.0/0", "::/0"} and not except_list:
+                findings.append(
+                    Finding(
+                        code="NETPOL_UNRESTRICTED_CIDR",
+                        path=rel_path,
+                        message=(
+                            f"networkPolicy.{section}.extraRules[{idx}].{peer_key}[{pidx}] "
+                            f"permite CIDR irrestrito {cidr} sem cláusula `except`."
+                        ),
+                    )
+                )
+    return findings
+
+
+def _audit_rendered_network_policies(chart_dir: Path, base: Path) -> list[Finding]:
+    helm = shutil.which("helm")
+    if not helm:
+        return []
+
+    findings: list[Finding] = []
+    for cloud in ("aws", "azure"):
+        values_cloud = chart_dir / f"values-{cloud}.yaml"
+        if not values_cloud.is_file():
+            continue
+        cmd = [
+            helm,
+            "template",
+            "arkhe-soc-audit",
+            str(chart_dir),
+            "-f",
+            str(values_cloud),
+            "--set",
+            "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+            "--set",
+            f"image.digest={DUMMY_DIGEST}",
+            "--set",
+            "configSecret=arkhe-runtime",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            findings.append(
+                Finding(
+                    code="NETPOL_HELM_RENDER_FAILED",
+                    path=_rel(chart_dir, base),
+                    message=f"helm template falhou para {cloud}: {res.stderr.strip()}",
+                )
+            )
+            continue
+
+        docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+        netpols = [d for d in docs if d.get("kind") == "NetworkPolicy"]
+        if not netpols:
+            findings.append(
+                Finding(
+                    code="NETPOL_RENDER_MISSING",
+                    path=_rel(chart_dir, base),
+                    message=f"helm template ({cloud}) não renderizou nenhum NetworkPolicy.",
+                )
+            )
+            continue
+
+        has_default_deny = False
+        for np in netpols:
+            spec = np.get("spec") or {}
+            policy_types = set(spec.get("policyTypes") or [])
+            if (
+                {"Ingress", "Egress"}.issubset(policy_types)
+                and spec.get("ingress") == []
+                and spec.get("egress") == []
+            ):
+                has_default_deny = True
+            for direction, peer_key in (("ingress", "from"), ("egress", "to")):
+                findings.extend(
+                    _check_extra_rules_for_wide_cidr(
+                        spec.get(direction),
+                        direction,
+                        peer_key,
+                        f"{_rel(chart_dir, base)} ({cloud})",
+                    )
+                )
+        if not has_default_deny:
+            findings.append(
+                Finding(
+                    code="NETPOL_RENDER_NO_DEFAULT_DENY",
+                    path=_rel(chart_dir, base),
+                    message=(
+                        f"helm template ({cloud}) não renderizou NetworkPolicy default-deny "
+                        "(policyTypes=[Ingress, Egress], ingress=[], egress=[])."
+                    ),
+                )
+            )
+    return findings
+
+
+def audit_network_policy(
+    chart_dir: Path, *, base: Path = ROOT, run_helm: bool = True
+) -> list[Finding]:
+    """Audita NetworkPolicy default-deny no Helm chart arkhe-service."""
+    findings: list[Finding] = []
+    values_path = chart_dir / "values.yaml"
+    schema_path = chart_dir / "values.schema.json"
+    tpl_path = chart_dir / "templates/network-policy.yaml"
+
+    if not values_path.is_file():
+        return [Finding("NETPOL_VALUES_MISSING", _rel(values_path, base), "values.yaml ausente.")]
+
+    try:
+        values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        return [
+            Finding(
+                "NETPOL_VALUES_INVALID_YAML",
+                _rel(values_path, base),
+                f"YAML inválido em values.yaml: {exc}",
+            )
+        ]
+
+    np_cfg = values.get("networkPolicy") if isinstance(values, dict) else None
+    if not isinstance(np_cfg, dict):
+        findings.append(
+            Finding(
+                "NETPOL_VALUES_MISSING_SECTION",
+                _rel(values_path, base),
+                "values.yaml deve definir a seção `networkPolicy`.",
+            )
+        )
+    else:
+        if np_cfg.get("enabled") is not True:
+            findings.append(
+                Finding(
+                    "NETPOL_DISABLED_BY_DEFAULT",
+                    _rel(values_path, base),
+                    "networkPolicy.enabled deve ser `true` por padrão (fail-closed).",
+                )
+            )
+        if np_cfg.get("defaultDeny") is not True:
+            findings.append(
+                Finding(
+                    "NETPOL_DEFAULT_DENY_DISABLED",
+                    _rel(values_path, base),
+                    "networkPolicy.defaultDeny deve ser `true` por padrão.",
+                )
+            )
+        if np_cfg.get("allowUnsafeDisable") is not False:
+            findings.append(
+                Finding(
+                    "NETPOL_UNSAFE_DISABLE_DEFAULT",
+                    _rel(values_path, base),
+                    "networkPolicy.allowUnsafeDisable deve ser `false` por padrão.",
+                )
+            )
+        ingress_cfg = np_cfg.get("ingress") or {}
+        egress_cfg = np_cfg.get("egress") or {}
+        if not isinstance(egress_cfg, dict) or egress_cfg.get("allowDns") is not True:
+            findings.append(
+                Finding(
+                    "NETPOL_DNS_EGRESS_MISSING",
+                    _rel(values_path, base),
+                    "networkPolicy.egress.allowDns deve ser `true` para DNS explícito (porta 53).",
+                )
+            )
+        findings.extend(
+            _check_extra_rules_for_wide_cidr(
+                ingress_cfg.get("extraRules") if isinstance(ingress_cfg, dict) else [],
+                "ingress",
+                "from",
+                _rel(values_path, base),
+            )
+        )
+        findings.extend(
+            _check_extra_rules_for_wide_cidr(
+                egress_cfg.get("extraRules") if isinstance(egress_cfg, dict) else [],
+                "egress",
+                "to",
+                _rel(values_path, base),
+            )
+        )
+
+    if not schema_path.is_file():
+        findings.append(
+            Finding(
+                "NETPOL_SCHEMA_MISSING",
+                _rel(schema_path, base),
+                "values.schema.json ausente.",
+            )
+        )
+    else:
+        try:
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            findings.append(
+                Finding(
+                    "NETPOL_SCHEMA_INVALID_JSON",
+                    _rel(schema_path, base),
+                    f"JSON inválido em values.schema.json: {exc}",
+                )
+            )
+        else:
+            np_schema = (schema.get("properties") or {}).get("networkPolicy")
+            if not isinstance(np_schema, dict):
+                findings.append(
+                    Finding(
+                        "NETPOL_SCHEMA_MISSING_SECTION",
+                        _rel(schema_path, base),
+                        "values.schema.json deve validar a propriedade `networkPolicy`.",
+                    )
+                )
+
+    if not tpl_path.is_file():
+        findings.append(
+            Finding(
+                "NETPOL_TEMPLATE_MISSING",
+                _rel(tpl_path, base),
+                "Template obrigatório templates/network-policy.yaml não encontrado.",
+            )
+        )
+    else:
+        tpl_text = tpl_path.read_text(encoding="utf-8")
+        required_markers = (
+            ("apiVersion: networking.k8s.io/v1", "apiVersion networking.k8s.io/v1 ausente"),
+            ("kind: NetworkPolicy", "kind: NetworkPolicy ausente"),
+            ("- Ingress", "policyTypes deve incluir Ingress"),
+            ("- Egress", "policyTypes deve incluir Egress"),
+            ("ingress: []", "regra default-deny `ingress: []` ausente"),
+            ("egress: []", "regra default-deny `egress: []` ausente"),
+            ("port: 53", "regra explícita de DNS porta 53 ausente"),
+            (
+                "allowUnsafeDisable",
+                "guarda fail-closed `allowUnsafeDisable` ausente no template",
+            ),
+        )
+        for marker, err_msg in required_markers:
+            if marker not in tpl_text:
+                findings.append(
+                    Finding("NETPOL_TEMPLATE_INCOMPLETE", _rel(tpl_path, base), err_msg)
+                )
+
+    if run_helm and not findings:
+        findings.extend(_audit_rendered_network_policies(chart_dir, base))
+
+    return findings
+
+
+def _strip_hcl_comments(text: str) -> str:
+    """Remove comentários HCL mantendo contagem de linhas."""
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        in_str = False
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                escaped = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str:
+                if ch == "#":
+                    cut = idx
+                    break
+                if ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                    cut = idx
+                    break
+        cleaned_lines.append(line[:cut])
+    return "\n".join(cleaned_lines)
+
+
+def _extract_brace_block_at(text: str, open_idx: int) -> str | None:
+    """Extrai o bloco `{ ... }` balanceado iniciando exatamente em `open_idx`."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx : idx + 1]
+    return None
+
+
+def _extract_brace_blocks(text: str, header_pattern: str) -> list[tuple[int, str]]:
+    """Extrai blocos delimitados por `{ ... }` precedidos por `header_pattern`."""
+    blocks: list[tuple[int, str]] = []
+    for match in re.finditer(header_pattern, text, flags=re.MULTILINE):
+        search_from = max(0, match.end() - 1)
+        open_idx = text.find("{", search_from)
+        if open_idx == -1:
+            continue
+        body = _extract_brace_block_at(text, open_idx)
+        if body is not None:
+            line_no = text.count("\n", 0, match.start()) + 1
+            blocks.append((line_no, text[match.start() : open_idx] + body))
+    return blocks
+
+
+def _has_allowlist(raw_text: str, line_no: int, block_text: str) -> bool:
+    if ALLOWLIST_MARKER in block_text:
+        return True
+    lines = raw_text.splitlines()
+    start = max(0, line_no - 3)
+    end = min(len(lines), line_no + block_text.count("\n") + 2)
+    return any(ALLOWLIST_MARKER in ln for ln in lines[start:end])
+
+
+def _extract_ports_from_range(spec: str) -> set[int] | None:
+    """Converte especificação de porta ('22', '80-443', '*') em conjunto ou None se amplo/wildcard."""
+    cleaned = spec.strip().strip("\"'")
+    if cleaned in {"*", "0-65535", "-1"}:
+        return None
+    if "-" in cleaned:
+        parts = cleaned.split("-", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            lo, hi = int(parts[0]), int(parts[1])
+            if lo == 0 and hi in {0, 65535}:
+                return None
+            if hi - lo > 100:
+                return None
+            return set(range(lo, hi + 1))
+        return None
+    if cleaned.isdigit():
+        port = int(cleaned)
+        if port == 0:
+            return None
+        return {port}
+    return None
+
+
+def _audit_tf_iam_block(block: str, raw_text: str, line_no: int, rel_path: str) -> list[Finding]:
+    findings: list[Finding] = []
+    if _has_allowlist(raw_text, line_no, block):
+        return findings
+
+    cleaned = _strip_hcl_comments(block)
+    effect_match = re.search(
+        r"""(?:["']?Effect["']?|effect)\s*[:=]\s*["'](Allow|Deny)["']""",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    effect = effect_match.group(1).lower() if effect_match else "allow"
+    if effect == "deny":
+        return findings
+
+    # Wildcard Action em Allow: Action = "*", Action = ["*"], actions = ["*"], Action = "s3:*" / "*:*"
+    action_wildcard = re.search(
+        r"""(?:["']?Actions?["']?|actions)\s*[:=]\s*(?:\[\s*[^\]]*["'](?:\*|\*:\*|[a-z0-9_-]+:\*)["'][^\]]*\]|["'](?:\*|\*:\*|[a-z0-9_-]+:\*)["'])""",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if action_wildcard:
+        findings.append(
+            Finding(
+                code="IAM_WILDCARD_ACTION",
+                path=f"{rel_path}:{line_no}",
+                message=(
+                    "Política IAM com Effect=Allow contém Action wildcard (`*` ou `<serviço>:*`) "
+                    "sem justificativa `# soc-allowlist:`."
+                ),
+            )
+        )
+
+    resource_wildcard = re.search(
+        r"""(?:["']?Resources?["']?|resources)\s*[:=]\s*(?:\[\s*[^\]]*["']\*["'][^\]]*\]|["']\*["'])""",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if resource_wildcard:
+        findings.append(
+            Finding(
+                code="IAM_WILDCARD_RESOURCE",
+                path=f"{rel_path}:{line_no}",
+                message=(
+                    "Política IAM com Effect=Allow contém Resource wildcard (`*`) "
+                    "sem justificativa `# soc-allowlist:`."
+                ),
+            )
+        )
+
+    return findings
+
+
+def _audit_tf_aws_sg_block(block: str, raw_text: str, line_no: int, rel_path: str) -> list[Finding]:
+    if _has_allowlist(raw_text, line_no, block):
+        return []
+    cleaned = _strip_hcl_comments(block)
+
+    # Para aws_security_group_rule, ignorar regras de egress
+    type_match = re.search(r"""\btype\s*=\s*["'](\w+)["']""", cleaned)
+    if type_match and type_match.group(1).lower() != "ingress":
+        return []
+
+    has_public_cidr = bool(re.search(r"""["'](?:0\.0\.0\.0/0|::/0)["']""", cleaned))
+    if not has_public_cidr:
+        return []
+
+    proto_match = re.search(r"""\b(?:protocol|ip_protocol)\s*=\s*["']?(-1|\w+)["']?""", cleaned)
+    if proto_match and proto_match.group(1) == "-1":
+        return [
+            Finding(
+                code="SG_OPEN_ALL_TRAFFIC",
+                path=f"{rel_path}:{line_no}",
+                message="Security Group AWS expõe todos os protocolos/portas (-1) para 0.0.0.0/0 ou ::/0.",
+            )
+        ]
+
+    from_match = re.search(r"""\bfrom_port\s*=\s*(-?\d+)""", cleaned)
+    to_match = re.search(r"""\bto_port\s*=\s*(-?\d+)""", cleaned)
+    if not from_match or not to_match:
+        return [
+            Finding(
+                code="SG_OPEN_UNSPECIFIED_PORT",
+                path=f"{rel_path}:{line_no}",
+                message="Security Group AWS expõe 0.0.0.0/0 ou ::/0 sem restrição explícita de porta.",
+            )
+        ]
+
+    from_port = int(from_match.group(1))
+    to_port = int(to_match.group(1))
+    if from_port <= 0 or to_port < from_port or (to_port - from_port) > 100:
+        return [
+            Finding(
+                code="SG_OPEN_SENSITIVE_PORT",
+                path=f"{rel_path}:{line_no}",
+                message=(
+                    f"Security Group AWS expõe faixa ampla ({from_port}-{to_port}) para 0.0.0.0/0 ou ::/0."
+                ),
+            )
+        ]
+
+    ports = set(range(from_port, to_port + 1))
+    if ports.issubset(PUBLIC_WEB_PORTS):
+        return []
+
+    exposed_sensitive = sorted(ports & SENSITIVE_PORTS)
+    detail = (
+        f"portas sensíveis {exposed_sensitive}"
+        if exposed_sensitive
+        else f"portas não-públicas {sorted(ports)}"
+    )
+    return [
+        Finding(
+            code="SG_OPEN_SENSITIVE_PORT",
+            path=f"{rel_path}:{line_no}",
+            message=f"Security Group AWS expõe {detail} para 0.0.0.0/0 ou ::/0.",
+        )
+    ]
+
+
+def _audit_tf_azure_nsg_block(
+    block: str, raw_text: str, line_no: int, rel_path: str
+) -> list[Finding]:
+    if _has_allowlist(raw_text, line_no, block):
+        return []
+    cleaned = _strip_hcl_comments(block)
+
+    direction = re.search(r"""\bdirection\s*=\s*["'](\w+)["']""", cleaned, flags=re.IGNORECASE)
+    access = re.search(r"""\baccess\s*=\s*["'](\w+)["']""", cleaned, flags=re.IGNORECASE)
+    if direction and direction.group(1).lower() != "inbound":
+        return []
+    if access and access.group(1).lower() != "allow":
+        return []
+
+    public_src = re.search(
+        r"""\bsource_address_prefix(?:es)?\s*=\s*(?:\[[^\]]*["'](?:\*|0\.0\.0\.0/0|::/0|Internet)["'][^\]]*\]|["'](?:\*|0\.0\.0\.0/0|::/0|Internet)["'])""",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if not public_src:
+        return []
+
+    port_specs: list[str] = []
+    single_port = re.search(r"""\bdestination_port_range\s*=\s*["']([^"']+)["']""", cleaned)
+    if single_port:
+        port_specs.append(single_port.group(1))
+    multi_ports = re.search(r"""\bdestination_port_ranges\s*=\s*\[([^\]]*)\]""", cleaned)
+    if multi_ports:
+        port_specs.extend(re.findall(r"""["']([^"']+)["']""", multi_ports.group(1)))
+
+    if not port_specs:
+        return [
+            Finding(
+                code="NSG_OPEN_SENSITIVE_PORT",
+                path=f"{rel_path}:{line_no}",
+                message="NSG Azure permite tráfego Inbound público sem destination_port_range restrito.",
+            )
+        ]
+
+    for spec in port_specs:
+        ports = _extract_ports_from_range(spec)
+        if ports is None or not ports.issubset(PUBLIC_WEB_PORTS):
+            return [
+                Finding(
+                    code="NSG_OPEN_SENSITIVE_PORT",
+                    path=f"{rel_path}:{line_no}",
+                    message=f"NSG Azure expõe porta/faixa `{spec}` para origem pública (`*`/Internet/0.0.0.0/0).",
+                )
+            ]
+    return []
+
+
+def audit_terraform_iam_and_sg(infra_dir: Path, *, base: Path = ROOT) -> list[Finding]:
+    """Audita least-privilege de IAM e Security Groups/NSGs em manifestos Terraform."""
+    findings: list[Finding] = []
+    tf_files = sorted(infra_dir.rglob("*.tf")) if infra_dir.is_dir() else []
+    if not tf_files:
+        return [
+            Finding(
+                "TF_NO_FILES",
+                _rel(infra_dir, base),
+                "Nenhum arquivo Terraform (*.tf) encontrado sob o diretório de infraestrutura.",
+            )
+        ]
+
+    for tf_path in tf_files:
+        raw_text = tf_path.read_text(encoding="utf-8")
+        rel_path = _rel(tf_path, base)
+
+        # 1. Políticas IAM em jsonencode(Statement=[{...}]), aws_iam_policy_document (statement {...}),
+        #    ou azurerm_role_definition (permissions {...})
+        iam_blocks: list[tuple[int, str]] = []
+        iam_blocks.extend(_extract_brace_blocks(raw_text, r"""\bstatement\s*\{"""))
+        iam_blocks.extend(_extract_brace_blocks(raw_text, r"""\bpermissions\s*\{"""))
+        # Blocos dentro de Statement = [ { ... } ] ou "Statement": [ { ... } ]
+        for stmt_list_match in re.finditer(r"""["']?Statement["']?\s*[:=]\s*\[""", raw_text):
+            tail = raw_text[stmt_list_match.end() :]
+            # Extrai objetos { ... } até o fechamento de ]
+            bracket_depth = 1
+            idx = 0
+            in_str = False
+            escaped = False
+            while idx < len(tail) and bracket_depth > 0:
+                ch = tail[idx]
+                if escaped:
+                    escaped = False
+                    idx += 1
+                    continue
+                if ch == "\\" and in_str:
+                    escaped = True
+                    idx += 1
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    idx += 1
+                    continue
+                if not in_str:
+                    if ch == "[":
+                        bracket_depth += 1
+                    elif ch == "]":
+                        bracket_depth -= 1
+                    elif ch == "{" and bracket_depth == 1:
+                        obj_start = stmt_list_match.end() + idx
+                        obj_text = _extract_brace_block_at(raw_text, obj_start)
+                        if obj_text is not None:
+                            line_no = raw_text.count("\n", 0, obj_start) + 1
+                            iam_blocks.append((line_no, obj_text))
+                            idx += len(obj_text)
+                            continue
+                idx += 1
+
+        for line_no, block in iam_blocks:
+            findings.extend(_audit_tf_iam_block(block, raw_text, line_no, rel_path))
+
+        # 2. Anexação de políticas gerenciadas administrativas amplas
+        cleaned_full = _strip_hcl_comments(raw_text)
+        for broad_match in re.finditer(
+            r"""(?:arn:aws:iam::aws:policy/AdministratorAccess|role_definition_name\s*=\s*["']Owner["'])""",
+            cleaned_full,
+        ):
+            line_no = cleaned_full.count("\n", 0, broad_match.start()) + 1
+            if not _has_allowlist(raw_text, line_no, broad_match.group(0)):
+                findings.append(
+                    Finding(
+                        code="IAM_BROAD_MANAGED_POLICY",
+                        path=f"{rel_path}:{line_no}",
+                        message=(
+                            f"Atribuição administrativa ampla detectada ({broad_match.group(0)}) "
+                            "sem justificativa `# soc-allowlist:`."
+                        ),
+                    )
+                )
+
+        # 3. AWS Security Groups (blocos ingress {}, aws_security_group_rule, aws_vpc_security_group_ingress_rule)
+        aws_sg_blocks: list[tuple[int, str]] = []
+        aws_sg_blocks.extend(_extract_brace_blocks(raw_text, r"""\bingress\s*\{"""))
+        aws_sg_blocks.extend(
+            _extract_brace_blocks(
+                raw_text,
+                r"""resource\s+"aws_(?:security_group_rule|vpc_security_group_ingress_rule)"\s+"[^"]+"\s*\{""",
+            )
+        )
+        for line_no, block in aws_sg_blocks:
+            findings.extend(_audit_tf_aws_sg_block(block, raw_text, line_no, rel_path))
+
+        # 4. Azure NSG (blocos security_rule {} e azurerm_network_security_rule)
+        azure_nsg_blocks: list[tuple[int, str]] = []
+        azure_nsg_blocks.extend(_extract_brace_blocks(raw_text, r"""\bsecurity_rule\s*\{"""))
+        azure_nsg_blocks.extend(
+            _extract_brace_blocks(
+                raw_text,
+                r"""resource\s+"azurerm_network_security_rule"\s+"[^"]+"\s*\{""",
+            )
+        )
+        for line_no, block in azure_nsg_blocks:
+            findings.extend(_audit_tf_azure_nsg_block(block, raw_text, line_no, rel_path))
+
+        # 5. Baseline de isolamento de cluster EKS / AKS
+        if tf_path.name == "main.tf" and tf_path.parent.name == "aws-eks":
+            if not re.search(r"""\bcluster_endpoint_public_access\s*=\s*false\b""", cleaned_full):
+                findings.append(
+                    Finding(
+                        code="EKS_PUBLIC_ENDPOINT_ENABLED",
+                        path=rel_path,
+                        message="Módulo aws-eks deve manter `cluster_endpoint_public_access = false`.",
+                    )
+                )
+        if tf_path.name == "main.tf" and tf_path.parent.name == "azure-aks":
+            if not re.search(r"""\bprivate_cluster_enabled\s*=\s*true\b""", cleaned_full):
+                findings.append(
+                    Finding(
+                        code="AKS_PUBLIC_CLUSTER_ENABLED",
+                        path=rel_path,
+                        message="Módulo azure-aks deve manter `private_cluster_enabled = true`.",
+                    )
+                )
+            if not re.search(
+                r"""\bnetwork_policy\s*=\s*["'](?:azure|calico|cilium)["']""", cleaned_full
+            ):
+                findings.append(
+                    Finding(
+                        code="AKS_NETWORK_POLICY_MISSING",
+                        path=rel_path,
+                        message="Módulo azure-aks deve habilitar `network_policy` (azure/calico/cilium).",
+                    )
+                )
+
+    return findings
+
+
+IR_PLAYBOOK_REL_PATH = "ops/runbooks/ir-playbooks.md"
+
+
+def _normalize_matcher(matcher: Any) -> str:
+    return re.sub(r"\s+", "", str(matcher).strip())
+
+
+def _collect_route_receivers(route_obj: dict[str, Any]) -> list[str]:
+    receivers: list[str] = []
+    rec = route_obj.get("receiver")
+    if isinstance(rec, str) and rec.strip():
+        receivers.append(rec.strip())
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            receivers.extend(_collect_route_receivers(sub))
+    return receivers
+
+
+def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    raw_matchers = route_obj.get("matchers") or []
+    norm_matchers = {_normalize_matcher(m) for m in raw_matchers} if isinstance(raw_matchers, list) else set()
+    if 'soc="true"' in norm_matchers and 'pager="oncall-soc"' in norm_matchers:
+        matched.append(route_obj)
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            matched.extend(_find_soc_routes(sub))
+    return matched
+
+
+def audit_falco_and_prometheus_soc(
+    prometheus_dir: Path,
+    *,
+    base: Path = ROOT,
+    runbooks_dir: Path | None = None,
+) -> list[Finding]:
+    """Audita regras Falco/SIEM, alertas Prometheus SOC, playbooks IR e Alertmanager SOC."""
+    findings: list[Finding] = []
+    falco_path = prometheus_dir / "falco/arkhe-runtime-rules.yaml"
+    soc_rules_path = prometheus_dir / "soc-security-rules.yml"
+    prom_path = prometheus_dir / "prometheus.yml"
+    am_path = prometheus_dir / "alertmanager.yml"
+    resolved_runbooks_dir = runbooks_dir if runbooks_dir is not None else prometheus_dir.parent / "runbooks"
+    ir_playbook_path = resolved_runbooks_dir / "ir-playbooks.md"
+
+    ir_playbook_sections: set[str] | None = None
+    if not ir_playbook_path.is_file():
+        findings.append(
+            Finding(
+                "IR_PLAYBOOK_MISSING",
+                _rel(ir_playbook_path, base),
+                "Playbook IR versionado (`ops/runbooks/ir-playbooks.md`) ausente.",
+            )
+        )
+    else:
+        playbook_text = ir_playbook_path.read_text(encoding="utf-8")
+        ir_playbook_sections = set(
+            re.findall(r"^##\s+([A-Za-z0-9_.-]+)\s*$", playbook_text, flags=re.MULTILINE)
+        )
+
+    # 1. Regras Falco
+    found_falco_rules: set[str] = set()
+    if not falco_path.is_file():
+        findings.append(
+            Finding(
+                "FALCO_RULES_MISSING",
+                _rel(falco_path, base),
+                "Arquivo de regras Falco/SIEM não encontrado.",
+            )
+        )
+    else:
+        try:
+            falco_entries = yaml.safe_load(falco_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "FALCO_RULES_INVALID_YAML",
+                    _rel(falco_path, base),
+                    f"YAML inválido nas regras Falco: {exc}",
+                )
+            )
+            falco_entries = None
+
+        if not isinstance(falco_entries, list) or not falco_entries:
+            findings.append(
+                Finding(
+                    "FALCO_RULES_EMPTY",
+                    _rel(falco_path, base),
+                    "Regras Falco devem ser uma lista YAML não vazia.",
+                )
+            )
+        else:
+            for idx, entry in enumerate(falco_entries):
+                if not isinstance(entry, dict):
+                    findings.append(
+                        Finding(
+                            "FALCO_ENTRY_INVALID",
+                            _rel(falco_path, base),
+                            f"Entrada Falco[{idx}] deve ser um mapeamento YAML.",
+                        )
+                    )
+                    continue
+                if "rule" not in entry:
+                    continue
+                rule_name = str(entry.get("rule", "")).strip()
+                found_falco_rules.add(rule_name)
+                for req_field in ("desc", "condition", "output", "priority"):
+                    val = entry.get(req_field)
+                    if not isinstance(val, str) or not val.strip():
+                        findings.append(
+                            Finding(
+                                "FALCO_RULE_FIELD_MISSING",
+                                _rel(falco_path, base),
+                                f"Regra Falco `{rule_name}` sem campo obrigatório `{req_field}`.",
+                            )
+                        )
+                priority = str(entry.get("priority", "")).upper()
+                if priority not in VALID_FALCO_PRIORITIES:
+                    findings.append(
+                        Finding(
+                            "FALCO_RULE_INVALID_PRIORITY",
+                            _rel(falco_path, base),
+                            f"Regra Falco `{rule_name}` possui priority inválida: `{priority}`.",
+                        )
+                    )
+                if entry.get("enabled") is False:
+                    findings.append(
+                        Finding(
+                            "FALCO_RULE_DISABLED",
+                            _rel(falco_path, base),
+                            f"Regra Falco `{rule_name}` está desabilitada (`enabled: false`).",
+                        )
+                    )
+                tags = entry.get("tags")
+                if not isinstance(tags, list) or "soc" not in tags:
+                    findings.append(
+                        Finding(
+                            "FALCO_RULE_TAGS_MISSING",
+                            _rel(falco_path, base),
+                            f"Regra Falco `{rule_name}` deve incluir tag `soc`.",
+                        )
+                    )
+
+            for req_rule in REQUIRED_FALCO_RULES:
+                if req_rule not in found_falco_rules:
+                    findings.append(
+                        Finding(
+                            "FALCO_REQUIRED_RULE_MISSING",
+                            _rel(falco_path, base),
+                            f"Regra Falco obrigatória ausente: `{req_rule}`.",
+                        )
+                    )
+
+    # 2. Alertas Prometheus SOC
+    if not soc_rules_path.is_file():
+        findings.append(
+            Finding(
+                "PROM_SOC_RULES_MISSING",
+                _rel(soc_rules_path, base),
+                "Arquivo de alertas Prometheus SOC (`soc-security-rules.yml`) ausente.",
+            )
+        )
+    else:
+        try:
+            soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "PROM_SOC_RULES_INVALID_YAML",
+                    _rel(soc_rules_path, base),
+                    f"YAML inválido em soc-security-rules.yml: {exc}",
+                )
+            )
+            soc_doc = None
+
+        groups = soc_doc.get("groups") if isinstance(soc_doc, dict) else None
+        if not isinstance(groups, list) or not groups:
+            findings.append(
+                Finding(
+                    "PROM_SOC_GROUPS_MISSING",
+                    _rel(soc_rules_path, base),
+                    "soc-security-rules.yml deve declarar lista não vazia `groups`.",
+                )
+            )
+        else:
+            all_exprs: list[str] = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                for rule in group.get("rules") or []:
+                    if not isinstance(rule, dict) or "alert" not in rule:
+                        continue
+                    alert_name = str(rule.get("alert", "")).strip()
+                    expr = str(rule.get("expr", "")).strip()
+                    all_exprs.append(expr)
+                    labels = rule.get("labels") or {}
+                    annotations = rule.get("annotations") or {}
+                    if not expr:
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_EXPR_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` sem expressão `expr`.",
+                            )
+                        )
+                    if labels.get("severity") not in {"critical", "warning"}:
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_SEVERITY_INVALID",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `labels.severity` (critical/warning).",
+                            )
+                        )
+                    if str(labels.get("soc", "")).lower() != "true":
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_LABEL_MISSING",
+                                _rel(soc_rules_path, base),
+                                f'Alerta `{alert_name}` deve definir `labels.soc: "true"`.',
+                            )
+                        )
+                    if not annotations.get("summary") or not annotations.get("description"):
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_ANNOTATIONS_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `summary` e `description`.",
+                            )
+                        )
+                    runbook_url = str(annotations.get("runbook_url", "")).strip()
+                    if not runbook_url:
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_RUNBOOK_URL_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.runbook_url`.",
+                            )
+                        )
+                    else:
+                        prefix = f"{IR_PLAYBOOK_REL_PATH}#"
+                        if not runbook_url.startswith(prefix) or len(runbook_url) == len(prefix):
+                            findings.append(
+                                Finding(
+                                    "PROM_SOC_RUNBOOK_URL_INVALID",
+                                    _rel(soc_rules_path, base),
+                                    (
+                                        f"Alerta `{alert_name}` possui `runbook_url` inválido (`{runbook_url}`); "
+                                        f"esperado `{prefix}<AlertName>`."
+                                    ),
+                                )
+                            )
+                        elif ir_playbook_sections is not None:
+                            anchor = runbook_url[len(prefix) :]
+                            if anchor not in ir_playbook_sections:
+                                findings.append(
+                                    Finding(
+                                        "PROM_SOC_RUNBOOK_SECTION_MISSING",
+                                        _rel(ir_playbook_path, base),
+                                        (
+                                            f"Seção `## {anchor}` referenciada por `{alert_name}` "
+                                            "não encontrada em `ops/runbooks/ir-playbooks.md`."
+                                        ),
+                                    )
+                                )
+                    if not str(annotations.get("mttd_target", "")).strip() or not str(
+                        annotations.get("mttr_target", "")
+                    ).strip():
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_SLA_TARGET_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.mttd_target` e `annotations.mttr_target`.",
+                            )
+                        )
+
+            joined_exprs = "\n".join(all_exprs)
+            for req_rule in REQUIRED_FALCO_RULES:
+                if req_rule not in joined_exprs:
+                    findings.append(
+                        Finding(
+                            "PROM_SOC_RULE_UNMAPPED",
+                            _rel(soc_rules_path, base),
+                            f"Regra Falco `{req_rule}` não está coberta por alerta em soc-security-rules.yml.",
+                        )
+                    )
+            if 'job="falco-exporter"' not in joined_exprs:
+                findings.append(
+                    Finding(
+                        "PROM_SOC_EXPORTER_DOWN_ALERT_MISSING",
+                        _rel(soc_rules_path, base),
+                        'Falta alerta de indisponibilidade para `up{job="falco-exporter"} == 0`.',
+                    )
+                )
+
+    # 3. Wiring no prometheus.yml
+    if not prom_path.is_file():
+        findings.append(
+            Finding(
+                "PROM_CONFIG_MISSING",
+                _rel(prom_path, base),
+                "ops/prometheus/prometheus.yml ausente.",
+            )
+        )
+    else:
+        try:
+            prom_cfg = yaml.safe_load(prom_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "PROM_CONFIG_INVALID_YAML",
+                    _rel(prom_path, base),
+                    f"YAML inválido em prometheus.yml: {exc}",
+                )
+            )
+            prom_cfg = None
+
+        if isinstance(prom_cfg, dict):
+            rule_files = prom_cfg.get("rule_files") or []
+            if "soc-security-rules.yml" not in rule_files:
+                findings.append(
+                    Finding(
+                        "PROM_SOC_RULE_FILE_NOT_WIRED",
+                        _rel(prom_path, base),
+                        "ops/prometheus/prometheus.yml deve incluir `soc-security-rules.yml` em `rule_files`.",
+                    )
+                )
+            scrape_configs = prom_cfg.get("scrape_configs") or []
+            falco_jobs = [
+                job
+                for job in scrape_configs
+                if isinstance(job, dict) and job.get("job_name") == "falco-exporter"
+            ]
+            if not falco_jobs:
+                findings.append(
+                    Finding(
+                        "PROM_FALCO_SCRAPE_MISSING",
+                        _rel(prom_path, base),
+                        "ops/prometheus/prometheus.yml deve declarar job de scrape `falco-exporter`.",
+                    )
+                )
+            else:
+                static_cfgs = falco_jobs[0].get("static_configs") or []
+                targets = [
+                    t
+                    for cfg in static_cfgs
+                    if isinstance(cfg, dict)
+                    for t in (cfg.get("targets") or [])
+                ]
+                if not targets:
+                    findings.append(
+                        Finding(
+                            "PROM_FALCO_SCRAPE_NO_TARGETS",
+                            _rel(prom_path, base),
+                            "Job `falco-exporter` em prometheus.yml deve declarar targets válidos.",
+                        )
+                    )
+
+    # 4. Rota dedicada SOC e receivers no alertmanager.yml
+    if not am_path.is_file():
+        findings.append(
+            Finding(
+                "AM_CONFIG_MISSING",
+                _rel(am_path, base),
+                "ops/prometheus/alertmanager.yml ausente.",
+            )
+        )
+    else:
+        try:
+            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "AM_CONFIG_INVALID_YAML",
+                    _rel(am_path, base),
+                    f"YAML inválido em alertmanager.yml: {exc}",
+                )
+            )
+            am_cfg = None
+
+        if isinstance(am_cfg, dict):
+            top_route = am_cfg.get("route")
+            soc_routes = _find_soc_routes(top_route) if isinstance(top_route, dict) else []
+            if not soc_routes:
+                findings.append(
+                    Finding(
+                        "AM_SOC_ROUTE_MISSING",
+                        _rel(am_path, base),
+                        (
+                            'ops/prometheus/alertmanager.yml deve definir rota dedicada com matchers '
+                            '`soc="true"` e `pager="oncall-soc"`.'
+                        ),
+                    )
+                )
+
+            receivers_list = am_cfg.get("receivers") or []
+            receivers_by_name: dict[str, dict[str, Any]] = {
+                str(r.get("name", "")).strip(): r
+                for r in receivers_list
+                if isinstance(r, dict) and str(r.get("name", "")).strip()
+            }
+
+            routed_soc_receivers = sorted(
+                {
+                    rec
+                    for r in soc_routes
+                    for rec in _collect_route_receivers(r)
+                    if rec.startswith("soc-webhook-")
+                }
+            )
+            defined_soc_receivers = sorted(
+                name for name in receivers_by_name if name.startswith("soc-webhook-")
+            )
+            if not routed_soc_receivers or not defined_soc_receivers:
+                findings.append(
+                    Finding(
+                        "AM_SOC_RECEIVER_MISSING",
+                        _rel(am_path, base),
+                        (
+                            "ops/prometheus/alertmanager.yml deve rotear alertas SOC para receivers "
+                            "dedicados `soc-webhook-*` definidos em `receivers`."
+                        ),
+                    )
+                )
+            else:
+                for rec_name in routed_soc_receivers:
+                    rec_cfg = receivers_by_name.get(rec_name)
+                    if not rec_cfg:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_MISSING",
+                                _rel(am_path, base),
+                                f"Receiver SOC roteado `{rec_name}` não está definido em `receivers`.",
+                            )
+                        )
+                        continue
+                    webhooks = rec_cfg.get("webhook_configs") or []
+                    has_http_url = any(
+                        isinstance(wh, dict)
+                        and isinstance(wh.get("url"), str)
+                        and wh["url"].startswith(("http://", "https://"))
+                        for wh in webhooks
+                    )
+                    if not has_http_url:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_INVALID",
+                                _rel(am_path, base),
+                                f"Receiver SOC `{rec_name}` deve configurar `webhook_configs` com URL HTTP(S).",
+                            )
+                        )
+
+    return findings
+
+
+def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]:
+    """Executa todas as auditorias Cloud Security & SOC contra o diretório raiz informado."""
+    findings: list[Finding] = []
+    findings.extend(
+        audit_network_policy(
+            root / "ops/multicloud/charts/arkhe-service",
+            base=root,
+            run_helm=run_helm,
+        )
+    )
+    findings.extend(
+        audit_terraform_iam_and_sg(
+            root / "ops/multicloud/infra",
+            base=root,
+        )
+    )
+    findings.extend(
+        audit_falco_and_prometheus_soc(
+            root / "ops/prometheus",
+            base=root,
+        )
+    )
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=ROOT,
+        help="Diretório raiz do repositório a auditar.",
+    )
+    parser.add_argument(
+        "--no-helm",
+        action="store_true",
+        help="Desabilita renderização `helm template` mesmo se `helm` estiver instalado.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emite resultado estruturado em JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    findings = run_all_checks(args.root, run_helm=not args.no_helm)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": len(findings) == 0,
+                    "count": len(findings),
+                    "findings": [f.to_dict() for f in findings],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif findings:
+        for f in findings:
+            print(f"FAIL [{f.code}] {f.path}: {f.message}", file=sys.stderr)
+    else:
+        print(
+            "OK: Cloud Security & SOC verificado (NetworkPolicy default-deny, "
+            "IAM/SG least-privilege, Falco/SIEM e Prometheus SOC)."
+        )
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

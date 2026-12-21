@@ -8,6 +8,15 @@ variable "kubernetes_version" { type = string }
 variable "vpc_id" { type = string }
 variable "subnet_ids" { type = list(string) }
 variable "administrator_role_arn" { type = string }
+variable "cilium_encryption_mode" {
+  type        = string
+  default     = "wireguard"
+  description = "Modo de criptografia transparente nó-a-nó no Cilium eBPF."
+  validation {
+    condition     = contains(["wireguard", "ipsec"], var.cilium_encryption_mode)
+    error_message = "cilium_encryption_mode deve ser 'wireguard' ou 'ipsec'."
+  }
+}
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
   version = "20.37.2"
@@ -41,3 +50,13 @@ module "eks" {
 }
 output "cluster_name" { value = module.eks.cluster_name }
 output "endpoint" { value = module.eks.cluster_endpoint }
+output "network_layer" {
+  description = "Contrato da camada de rede eBPF/Cilium do cluster EKS."
+  value = {
+    cni                    = "cilium"
+    vpc_id                 = var.vpc_id
+    subnet_ids             = var.subnet_ids
+    transparent_encryption = var.cilium_encryption_mode
+    sidecarless            = true
+  }
+}

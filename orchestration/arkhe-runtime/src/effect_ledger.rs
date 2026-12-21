@@ -450,6 +450,7 @@ pub enum QuarantineLedgerError {
 
 /// Interface durável do coordenador para governar o ciclo de vida da quarentena L10
 /// sobre a máquina de estados canônica [`EffectLedgerState`].
+#[async_trait::async_trait]
 pub trait QuarantineLedgerStore: Send + Sync {
     /// Registra uma nova ordem de quarentena no estado inicial `Prepare` antes de iniciar
     /// qualquer RPC de fan-out para peers.
@@ -485,6 +486,60 @@ pub trait QuarantineLedgerStore: Send + Sync {
         reason: String,
         now_unix: i64,
     ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
+
+    /// Wrapper assíncrono para [`Self::prepare`], permitindo isolar persistência bloqueante
+    /// (`write_all`/`sync_data`) fora dos workers Tokio.
+    async fn prepare_async(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        self.prepare(order, required_peer_hub_ids, now_unix)
+    }
+
+    /// Wrapper assíncrono para [`Self::transition`], permitindo isolar persistência bloqueante
+    /// (`write_all`/`sync_data`) fora dos workers Tokio.
+    #[allow(clippy::too_many_arguments)]
+    async fn transition_async(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        self.transition(
+            order_id,
+            to_state,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            receipt_digest,
+            reason,
+            now_unix,
+        )
+    }
+
+    /// Wrapper assíncrono para [`Self::record_reconciliation_progress`], permitindo isolar
+    /// persistência bloqueante (`write_all`/`sync_data`) fora dos workers Tokio.
+    async fn record_reconciliation_progress_async(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        self.record_reconciliation_progress(
+            order_id,
+            pending_peer_hub_ids,
+            acked_peer_hub_ids,
+            reason,
+            now_unix,
+        )
+    }
 
     /// Consulta a entrada atual de uma ordem específica pelo `order_id`.
     fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError>;

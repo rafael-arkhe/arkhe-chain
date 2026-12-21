@@ -7,4 +7,6 @@ process.stdout.write(JSON.stringify(buildSandboxArguments(value.image, value.nam
     cgroupParent: value.cgroupParent,
     seccompProfile: value.seccompProfile,
     seccompSha256: value.seccompSha256 ?? value.seccompDigest,
+    runtime: value.runtime,
+    apparmorProfile: value.apparmorProfile,
   })));

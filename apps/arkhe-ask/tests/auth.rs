@@ -216,3 +216,350 @@ async fn jwt_tenant_scopes_real_pgvector_evidence_despite_spoofed_header() {
     }
     pool.close().await;
 }
+
+/// Inicia servidor HTTP real do `arkhe-ask` (router de produção `router_with_auth`) em porta efêmera local.
+async fn spawn_real_http_server() -> (String, String) {
+    let oidc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", oidc_listener.local_addr().unwrap());
+    let issuer = format!("{server}/realms/test");
+    let metadata = json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{server}/auth"),
+        "jwks_uri": format!("{server}/keys"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"]
+    });
+    let keys: Value = serde_json::from_str(include_str!("fixtures/jwks.json")).unwrap();
+    let oidc = Router::new()
+        .route(
+            "/realms/test/.well-known/openid-configuration",
+            get(move || async move { Json(metadata) }),
+        )
+        .route("/keys", get(move || async move { Json(keys) }));
+    tokio::spawn(async move {
+        axum::serve(oidc_listener, oidc).await.unwrap();
+    });
+    let auth = KeycloakAuth::connect(&server, "test", "arkhe-ask")
+        .await
+        .unwrap();
+    let app = router_with_auth(
+        Box::new(InMemoryStore {
+            chunks: vec![StoredChunk {
+                tenant_id: "tenant-a".into(),
+                id: "e1".into(),
+                text: "Melbourne is in Victoria.".into(),
+            }],
+        }),
+        Box::new(EchoProvider),
+        auth,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base_url, issuer)
+}
+
+#[tokio::test]
+async fn dast_http_auth_fail_closed_rejects_missing_and_forged_tokens() {
+    let (base_url, issuer) = spawn_real_http_server().await;
+    let client = reqwest::Client::new();
+
+    // JWT forjado com alg=none (sem assinatura válida).
+    let forged_alg_none = format!(
+        "{}.{}.",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            r#"{"alg":"none","typ":"JWT"}"#
+        ),
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            serde_json::to_string(&claims(&issuer)).unwrap()
+        ),
+    );
+    let valid_token = sign(&claims(&issuer));
+    let parts: Vec<_> = valid_token.split('.').collect();
+    let tampered_sig = format!("{}.{}.{}", parts[0], parts[1], "Z".repeat(parts[2].len()));
+
+    for (method, path) in [
+        ("POST", "/v1/ask"),
+        ("GET", "/v1/ask/receipts/rcpt-valid-1"),
+        ("GET", "/v1/proofs/rcpt-valid-1"),
+    ] {
+        for (case_name, auth_header) in [
+            ("missing", None),
+            ("empty-bearer", Some("Bearer ")),
+            ("alg-none", Some(forged_alg_none.as_str())),
+            ("tampered-sig", Some(tampered_sig.as_str())),
+        ] {
+            let mut req = if method == "POST" {
+                client
+                    .post(format!("{base_url}{path}"))
+                    .json(&json!({"query": "evidence"}))
+            } else {
+                client.get(format!("{base_url}{path}"))
+            };
+            req = req.header("x-tenant-id", "spoofed-tenant");
+            if let Some(val) = auth_header {
+                let header_val = if val.starts_with("Bearer ") {
+                    val.to_string()
+                } else {
+                    format!("Bearer {val}")
+                };
+                req = req.header("authorization", header_val);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "rota {method} {path} caso {case_name} deve falhar fechado com 401"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer"),
+                "rota {method} {path} caso {case_name} deve retornar WWW-Authenticate: Bearer"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dast_http_ssrf_validator_blocks_loopback_metadata_and_non_http_schemes() {
+    use arkhe_ask::{
+        custody_client::HttpCustodyClient, providers::azure::AzureOpenAiProvider,
+        validate_outbound_url,
+    };
+    use std::time::Duration;
+
+    // Modo estrito (produção): bloqueia loopback, metadata, RFC1918 e esquemas não-HTTP.
+    for blocked in [
+        "http://127.0.0.1:8080/internal",
+        "http://localhost:8080/admin",
+        "http://sub.localhost/secret",
+        "http://[::1]:8080/",
+        "http://0.0.0.0:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fe80::1]/",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.5/internal",
+        "http://192.168.1.1/router",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:6379/_INFO",
+        "ftp://example.com/secret",
+        "javascript:alert(1)",
+        "https://user:pass@example.com/api",
+        "https://example.com/ok\r\nX-Injected: 1",
+    ] {
+        assert!(
+            validate_outbound_url(blocked, false).is_err(),
+            "validador SSRF estrito deveria rejeitar: {blocked}"
+        );
+    }
+
+    // URL pública HTTPS válida é aceita.
+    assert!(validate_outbound_url("https://custody.arkhe.example/v1", false).is_ok());
+
+    // Construtores reais de clientes HTTP rejeitam metadata e esquemas não-HTTP antes de qualquer chamada de rede.
+    for always_blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:6379/_INFO",
+        "https://user:pass@custody.arkhe.example",
+    ] {
+        assert!(
+            HttpCustodyClient::new(always_blocked, "tok", Duration::from_secs(1)).is_err(),
+            "HttpCustodyClient::new deveria rejeitar {always_blocked}"
+        );
+        assert!(
+            AzureOpenAiProvider::new(always_blocked, "gpt-4o", "2024-10-21", "key").is_err(),
+            "AzureOpenAiProvider::new deveria rejeitar {always_blocked}"
+        );
+        assert!(
+            KeycloakAuth::connect(always_blocked, "realm", "aud")
+                .await
+                .is_err(),
+            "KeycloakAuth::connect deveria rejeitar {always_blocked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dast_http_input_validation_blocks_traversal_injection_and_crlf_without_stack_traces() {
+    let (base_url, issuer) = spawn_real_http_server().await;
+    let client = reqwest::Client::new();
+    let token = sign(&claims(&issuer));
+
+    // Path traversal, SQLi, command/template injection e CRLF em receipt_id são rejeitados com 400 (ou 404 na normalização HTTP).
+    for malicious_id in [
+        "..%2F..%2Fetc%2Fpasswd",
+        "rcpt..traversal",
+        "rcpt'%20OR%20'1'='1;--",
+        "rcpt$(id)",
+        "rcpt%7B%7B7*7%7D%7D",
+        "rcpt%0d%0aX-Injected:1",
+    ] {
+        for prefix in ["/v1/ask/receipts/", "/v1/proofs/"] {
+            let resp = client
+                .get(format!("{base_url}{prefix}{malicious_id}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    resp.status(),
+                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+                ),
+                "payload {prefix}{malicious_id} deveria retornar 400/404, obteve {}",
+                resp.status()
+            );
+            assert!(
+                resp.headers().get("x-injected").is_none(),
+                "CRLF não pode injetar header na resposta"
+            );
+            let body = resp.text().await.unwrap();
+            assert!(
+                !body.contains("panicked at")
+                    && !body.contains("stack backtrace")
+                    && !body.contains("src/lib.rs"),
+                "resposta não deve vazar stack trace: {body}"
+            );
+        }
+    }
+
+    // Query com NUL, CRLF ou tamanho acima do limite é rejeitada com 400 sem vazar stack trace.
+    for malicious_query in [
+        "hello\r\nX-Injected: true".to_string(),
+        "hello\0world".to_string(),
+        "a".repeat(arkhe_ask::MAX_ASK_QUERY_BYTES + 1),
+    ] {
+        let resp = client
+            .post(format!("{base_url}/v1/ask"))
+            .bearer_auth(&token)
+            .json(&json!({"query": malicious_query}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("panicked at") && !body.contains("src/"));
+    }
+
+    // JSON malformado retorna 400 sem vazar stack trace.
+    let resp = client
+        .post(format!("{base_url}/v1/ask"))
+        .bearer_auth(&token)
+        .header("content-type", "application/json")
+        .body("{malformed-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains("panicked at") && !body.contains("backtrace"));
+}
+
+#[tokio::test]
+async fn dast_http_security_headers_enforced_on_success_and_error_responses() {
+    let (base_url, issuer) = spawn_real_http_server().await;
+    let client = reqwest::Client::new();
+    let token = sign(&claims(&issuer));
+
+    let responses = vec![
+        (
+            "healthz-200",
+            client
+                .get(format!("{base_url}/healthz"))
+                .send()
+                .await
+                .unwrap(),
+            reqwest::StatusCode::OK,
+        ),
+        (
+            "ask-200",
+            client
+                .post(format!("{base_url}/v1/ask"))
+                .bearer_auth(&token)
+                .json(&json!({"query": "evidence"}))
+                .send()
+                .await
+                .unwrap(),
+            reqwest::StatusCode::OK,
+        ),
+        (
+            "ask-401",
+            client
+                .post(format!("{base_url}/v1/ask"))
+                .json(&json!({"query": "evidence"}))
+                .send()
+                .await
+                .unwrap(),
+            reqwest::StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "receipt-400",
+            client
+                .get(format!("{base_url}/v1/ask/receipts/rcpt..bad"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap(),
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "not-found-404",
+            client
+                .get(format!("{base_url}/v1/nao-existe"))
+                .send()
+                .await
+                .unwrap(),
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+    ];
+
+    for (label, resp, expected_status) in responses {
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "status inesperado em {label}"
+        );
+        let h = resp.headers();
+        assert_eq!(
+            h.get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "X-Content-Type-Options ausente em {label}"
+        );
+        assert_eq!(
+            h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "X-Frame-Options ausente em {label}"
+        );
+        assert_eq!(
+            h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "Referrer-Policy ausente em {label}"
+        );
+        let csp = h
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"),
+            "Content-Security-Policy fraca/ausente em {label}: {csp}"
+        );
+        assert_eq!(
+            h.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "Cache-Control: no-store ausente em {label}"
+        );
+    }
+}

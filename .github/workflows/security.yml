@@ -185,6 +185,12 @@ jobs:
           cargo test --locked -p arkhe-chain --test halt -- --nocapture
           cargo test --locked -p arkhe-chain --test verifier_absent -- --nocapture
           cargo test --locked -p arkhe-chain --test contingency -- --nocapture
+      - name: HTTP DAST & sandbox containment integrity gates (arkhe-ask, arkhe-intra, arkhe-barrier, Podman/gVisor)
+        run: |
+          cargo test --locked -p arkhe-ask --test auth -- --nocapture
+          cargo test --locked -p arkhe-barrier --test host_isolation_containment -- --nocapture
+          node --test apps/arkhe-intra/tests/security-boundaries.test.mjs apps/arkhe-intra/tests/sandbox-policy.test.mjs
+          python3 -m unittest scripts/tests/test_runtime_containment.py -v
 
   billing-migration:
     if: github.repository == 'rafael-arkhe/arkhe' # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
@@ -274,4 +280,53 @@ jobs:
           fi
       - name: Verify verifier-only WASM target builds without native prover dependencies
         run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
+
+  osee-fuzz-and-hardening:
+    name: osee-fuzz-and-hardening
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run deterministic OSEE fuzz smoke-tests and build fuzz binaries
+        run: |
+          cargo test --locked -p arkhe-chain-fuzz -- --nocapture
+          cargo build --locked -p arkhe-chain-fuzz --bins
+          cargo run --locked -p arkhe-chain-fuzz --bin p2p_binary_parsers
+          cargo run --locked -p arkhe-chain-fuzz --bin ffi_rt_frame_shm
+      - name: Validate binary hardening (Full RELRO, PIE, NX) on Cargo config and ELF binaries
+        run: |
+          python3 scripts/check_binary_hardening.py \
+            --cargo-config .cargo/config.toml \
+            --profile rust-stable \
+            --binary target/debug/p2p_binary_parsers \
+            --binary target/debug/ffi_rt_frame_shm
+      - name: Run binary hardening negative and positive verification suite
+        run: |
+          python3 -m unittest scripts/tests/test_check_binary_hardening.py -v
+
+  stride-threat-models:
+    name: stride-threat-models
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Audit canonical STRIDE threat models (fail-closed)
+        run: python3 ops/multicloud/scripts/check_stride_threat_models.py
+      - name: Run STRIDE security architecture positive and negative tests
+        run: python3 -m unittest ops/multicloud/tests/test_security_architecture.py -v
 

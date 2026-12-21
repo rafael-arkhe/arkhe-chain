@@ -1,0 +1,327 @@
+"""Suíte de validação Cloud Security & SOC (NetworkPolicy, Falco/SIEM, IAM e SG/NSG).
+
+Compatível com `pytest` e `python -m unittest discover -s ops/multicloud/tests`.
+Inclui testes contra os manifestos reais do repositório e testes negativos
+(mutações em diretórios temporários) comprovando que remover ou enfraquecer
+qualquer controle faz o validador falhar (fail-closed).
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS_DIR = str(ROOT / "ops/multicloud/scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import check_cloud_security_soc as soc  # noqa: E402
+
+CHART = ROOT / "ops/multicloud/charts/arkhe-service"
+INFRA = ROOT / "ops/multicloud/infra"
+PROMETHEUS = ROOT / "ops/prometheus"
+DUMMY_DIGEST = "sha256:" + "a" * 64
+
+
+def _copy_tree(src: Path, dst: Path) -> Path:
+    shutil.copytree(src, dst)
+    return dst
+
+
+class CloudSecuritySocTests(unittest.TestCase):
+    def test_real_repository_passes_all_cloud_security_soc_checks(self) -> None:
+        findings = soc.run_all_checks(ROOT, run_helm=True)
+        self.assertEqual(
+            findings,
+            [],
+            f"Auditoria Cloud Security & SOC encontrou violações no repositório: {findings}",
+        )
+        self.assertEqual(soc.main(["--root", str(ROOT)]), 0)
+
+    def test_deleting_network_policy_template_fails_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chart_copy = _copy_tree(CHART, Path(tmp) / "arkhe-service")
+            (chart_copy / "templates/network-policy.yaml").unlink()
+
+            findings = soc.audit_network_policy(chart_copy, base=Path(tmp), run_helm=False)
+            codes = {f.code for f in findings}
+            self.assertIn("NETPOL_TEMPLATE_MISSING", codes)
+
+    def test_disabling_default_deny_or_wide_cidr_in_network_policy_fails_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chart_copy = _copy_tree(CHART, Path(tmp) / "arkhe-service")
+            values_path = chart_copy / "values.yaml"
+            data = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+            data["networkPolicy"]["enabled"] = False
+            data["networkPolicy"]["defaultDeny"] = False
+            data["networkPolicy"]["egress"]["extraRules"] = [
+                {"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}
+            ]
+            values_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+            findings = soc.audit_network_policy(chart_copy, base=Path(tmp), run_helm=False)
+            codes = {f.code for f in findings}
+            self.assertIn("NETPOL_DISABLED_BY_DEFAULT", codes)
+            self.assertIn("NETPOL_DEFAULT_DENY_DISABLED", codes)
+            self.assertIn("NETPOL_UNRESTRICTED_CIDR", codes)
+
+    def test_terraform_iam_wildcard_action_and_resource_fail_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infra_copy = _copy_tree(INFRA, Path(tmp) / "infra")
+            bad_tf = infra_copy / "modules/aws-eks/bad_iam.tf"
+            bad_tf.write_text(
+                """
+resource "aws_iam_policy" "overly_permissive" {
+  name = "bad-policy"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "*"
+      Resource = "*"
+    }]
+  })
+}
+""",
+                encoding="utf-8",
+            )
+
+            findings = soc.audit_terraform_iam_and_sg(infra_copy, base=Path(tmp))
+            codes = {f.code for f in findings}
+            self.assertIn("IAM_WILDCARD_ACTION", codes)
+            self.assertIn("IAM_WILDCARD_RESOURCE", codes)
+
+    def test_terraform_iam_deny_wildcard_is_permitted_for_tls_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infra_copy = _copy_tree(INFRA, Path(tmp) / "infra")
+            # evidence-storage/main.tf já possui Effect="Deny" + Action="s3:*" para TLS.
+            findings = soc.audit_terraform_iam_and_sg(infra_copy, base=Path(tmp))
+            self.assertEqual(findings, [])
+
+    def test_terraform_aws_sg_open_sensitive_ports_fail_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infra_copy = _copy_tree(INFRA, Path(tmp) / "infra")
+            bad_sg = infra_copy / "modules/aws-eks/bad_sg.tf"
+            bad_sg.write_text(
+                """
+resource "aws_security_group" "unsafe" {
+  name = "unsafe-sg"
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["::/0"]
+  }
+}
+""",
+                encoding="utf-8",
+            )
+
+            findings = soc.audit_terraform_iam_and_sg(infra_copy, base=Path(tmp))
+            sg_findings = [f for f in findings if f.code == "SG_OPEN_SENSITIVE_PORT"]
+            self.assertEqual(len(sg_findings), 2, f"Esperadas 2 violações de SG: {findings}")
+
+    def test_terraform_azure_nsg_open_rdp_fails_and_public_https_lb_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            infra_copy = _copy_tree(INFRA, Path(tmp) / "infra")
+            lb_ok = infra_copy / "modules/global-lb/public_https_sg.tf"
+            lb_ok.write_text(
+                """
+resource "aws_security_group" "public_lb" {
+  name = "public-lb"
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(soc.audit_terraform_iam_and_sg(infra_copy, base=Path(tmp)), [])
+
+            bad_nsg = infra_copy / "modules/azure-aks/bad_nsg.tf"
+            bad_nsg.write_text(
+                """
+resource "azurerm_network_security_group" "unsafe" {
+  name = "unsafe-nsg"
+  security_rule {
+    name                       = "AllowRDP"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_address_prefix      = "*"
+    destination_port_range     = "3389"
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            findings = soc.audit_terraform_iam_and_sg(infra_copy, base=Path(tmp))
+            codes = {f.code for f in findings}
+            self.assertIn("NSG_OPEN_SENSITIVE_PORT", codes)
+
+    def test_removing_falco_rule_or_corrupting_prometheus_soc_wiring_fails_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prom_copy = _copy_tree(PROMETHEUS, Path(tmp) / "prometheus")
+            falco_path = prom_copy / "falco/arkhe-runtime-rules.yaml"
+            entries = yaml.safe_load(falco_path.read_text(encoding="utf-8"))
+            # Remove regra crítica de shell em container
+            mutated = [e for e in entries if e.get("rule") != "Arkhe Terminal Shell in Container"]
+            falco_path.write_text(yaml.safe_dump(mutated), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(prom_copy, base=Path(tmp))
+            codes = {f.code for f in findings}
+            self.assertIn("FALCO_REQUIRED_RULE_MISSING", codes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prom_copy = _copy_tree(PROMETHEUS, Path(tmp) / "prometheus")
+            (prom_copy / "soc-security-rules.yml").unlink()
+            prom_cfg_path = prom_copy / "prometheus.yml"
+            prom_cfg = yaml.safe_load(prom_cfg_path.read_text(encoding="utf-8"))
+            prom_cfg["rule_files"] = [
+                rf for rf in prom_cfg["rule_files"] if rf != "soc-security-rules.yml"
+            ]
+            prom_cfg["scrape_configs"] = [
+                j for j in prom_cfg["scrape_configs"] if j.get("job_name") != "falco-exporter"
+            ]
+            prom_cfg_path.write_text(yaml.safe_dump(prom_cfg), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(prom_copy, base=Path(tmp))
+            codes = {f.code for f in findings}
+            self.assertIn("PROM_SOC_RULES_MISSING", codes)
+            self.assertIn("PROM_SOC_RULE_FILE_NOT_WIRED", codes)
+            self.assertIn("PROM_FALCO_SCRAPE_MISSING", codes)
+
+    def test_missing_ir_playbook_section_or_soc_alertmanager_route_fails_audit(self) -> None:
+        runbooks = ROOT / "ops/runbooks"
+
+        # 1. Remover seção do playbook IR referenciada por runbook_url deve falhar (fail-closed)
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            ir_path = runbooks_copy / "ir-playbooks.md"
+            text = ir_path.read_text(encoding="utf-8")
+            mutated_text = text.replace(
+                "## ArkheSocFalcoShellInContainer",
+                "## SecaoRemovidaIntencionalmente",
+            )
+            ir_path.write_text(mutated_text, encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("PROM_SOC_RUNBOOK_SECTION_MISSING", codes)
+
+        # 2. Remover rota `oncall-soc` e receivers `soc-webhook-*` no Alertmanager deve falhar
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            am_path = prom_copy / "alertmanager.yml"
+            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+            am_cfg["route"]["routes"] = [
+                r
+                for r in am_cfg["route"].get("routes", [])
+                if not any('soc="true"' in str(m).replace(" ", "") for m in r.get("matchers", []))
+            ]
+            am_cfg["receivers"] = [
+                rec
+                for rec in am_cfg.get("receivers", [])
+                if not str(rec.get("name", "")).startswith("soc-webhook-")
+            ]
+            am_path.write_text(yaml.safe_dump(am_cfg), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("AM_SOC_ROUTE_MISSING", codes)
+            self.assertIn("AM_SOC_RECEIVER_MISSING", codes)
+
+        # 3. Remover `runbook_url` de uma regra em soc-security-rules.yml deve falhar
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            soc_rules_path = prom_copy / "soc-security-rules.yml"
+            soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
+            soc_doc["groups"][0]["rules"][0]["annotations"].pop("runbook_url", None)
+            soc_rules_path.write_text(yaml.safe_dump(soc_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("PROM_SOC_RUNBOOK_URL_MISSING", codes)
+
+    def test_helm_network_policy_fail_closed_disable_when_helm_available(self) -> None:
+        helm = shutil.which("helm")
+        if not helm:
+            self.skipTest("helm binary not installed in local environment")
+
+        base_args = [
+            helm,
+            "template",
+            "arkhe-ask",
+            str(CHART),
+            "-f",
+            str(CHART / "values-aws.yaml"),
+            "--set",
+            "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+            "--set",
+            f"image.digest={DUMMY_DIGEST}",
+            "--set",
+            "configSecret=arkhe-runtime",
+        ]
+        # Desabilitar sem escape explícito deve falhar (fail-closed)
+        denied = subprocess.run(
+            [*base_args, "--set", "networkPolicy.enabled=false"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(denied.returncode, 0)
+
+        # Desabilitar com escape explícito allowUnsafeDisable=true é permitido
+        escaped = subprocess.run(
+            [
+                *base_args,
+                "--set",
+                "networkPolicy.enabled=false",
+                "--set",
+                "networkPolicy.allowUnsafeDisable=true",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(escaped.returncode, 0, escaped.stderr)
+        self.assertNotIn("kind: NetworkPolicy", escaped.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

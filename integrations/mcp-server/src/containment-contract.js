@@ -11,6 +11,8 @@ import crypto from "node:crypto";
 export const MCP_AUTHORITY_MODE = "containment_gate";
 export const MCP_MEDIATION_POLICY = "fail_closed";
 export const DEFAULT_CONTAINMENT_ENDPOINT = "/v1/work/simple";
+export const DEFAULT_CONTAINMENT_TIMEOUT_MS = 5000;
+export const CONTAINMENT_GATE_TIMEOUT = "CONTAINMENT_GATE_TIMEOUT";
 export const RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime";
 export const RUNTIME_SCOPE_WORK_SUBMIT = "work:submit";
 export const DEFAULT_TOKEN_TTL_SECS = 60;
@@ -51,6 +53,24 @@ export class ContainmentMediationError extends Error {
     this.code = code;
     this.status = status;
   }
+}
+
+/**
+ * Valida em modo fail-closed o orçamento de timeout (em milissegundos) aplicado
+ * às chamadas HTTP do servidor MCP para o `ContainmentGate`.
+ */
+export function normalizeContainmentTimeoutMs(timeoutMs = DEFAULT_CONTAINMENT_TIMEOUT_MS) {
+  const parsed = typeof timeoutMs === "string" && timeoutMs.trim() !== ""
+    ? Number(timeoutMs)
+    : timeoutMs;
+  if (typeof parsed !== "number" || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new ContainmentMediationError(
+      "CONTAINMENT_GATE_UNCONFIGURED",
+      "FAIL_CLOSED: timeoutMs deve ser um inteiro positivo em milissegundos para mediação do ContainmentGate",
+      503,
+    );
+  }
+  return parsed;
 }
 
 /**
