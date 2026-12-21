@@ -194,6 +194,235 @@ fn bm25_formula_parameters_and_stable_identity() {
         .is_empty());
 }
 
+#[test]
+fn calibrated_reranker_beats_raw_rrf_on_adversarial_distractors() {
+    use arkhe_rag::retrieval::{
+        compute_ndcg_at_k, compute_recall_at_k, compute_reciprocal_rank, CalibratedScoreReranker,
+        RagEvalReport,
+    };
+
+    // Corpus onde termos genéricos ("política", "sistema", "dados", "execução") aparecem em
+    // vários documentos, enquanto os documentos verdadeiramente relevantes contêm termos
+    // discriminativos raros e bigramas exatos da consulta.
+    let docs = vec![
+        Document {
+            id: "rel-pay".into(),
+            text: "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar operacional.".into(),
+        },
+        Document {
+            id: "dist-pay".into(),
+            text: "Política do sistema de dados e execução registra pagamentos pagamentos pagamentos internos sem contexto financeiro detalhado nem trilha de auditoria externa ou revisão operacional complementar.".into(),
+        },
+        Document {
+            id: "rel-pqc".into(),
+            text: "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.".into(),
+        },
+        Document {
+            id: "dist-pqc".into(),
+            text: "Política do sistema de dados e execução descreve recibos recibos recibos genéricos de logs e filas distribuídas sem mencionar primitivas criptográficas padronizadas.".into(),
+        },
+        Document {
+            id: "rel-lgpd".into(),
+            text: "Exportação de dados pessoais sob LGPD exige consentimento explícito e revogável.".into(),
+        },
+        Document {
+            id: "dist-lgpd".into(),
+            text: "Política do sistema de dados e execução trata exportação exportação exportação de métricas operacionais internas de telemetria sem escopo regulatório.".into(),
+        },
+        Document {
+            id: "rel-mmr".into(),
+            text: "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada por checkpoint assinado.".into(),
+        },
+        Document {
+            id: "dist-mmr".into(),
+            text: "Política do sistema de dados e execução mantém chunks chunks chunks temporários em cache volátil de desenvolvimento local sem compromisso criptográfico.".into(),
+        },
+        Document {
+            id: "bg-1".into(),
+            text: "Política do sistema de dados e execução define janelas de manutenção semanal.".into(),
+        },
+        Document {
+            id: "bg-2".into(),
+            text: "Política do sistema de dados e execução padroniza formatos de telemetria.".into(),
+        },
+    ];
+
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+    let hybrid = HybridRetriever::new(index, 60, 10).unwrap();
+    let reranker = CalibratedScoreReranker::default();
+
+    // Em cada consulta, o ranker denso simula falha adversarial colocando o distrator em #1
+    // e o documento relevante apenas em #4, fazendo o RRF bruto ranquear o distrator no topo.
+    let cases = [
+        (
+            "política pagamentos pix aprovação humana",
+            "rel-pay",
+            vec!["dist-pay", "bg-1", "bg-2", "rel-pay"],
+        ),
+        (
+            "recibos afir assinatura pós-quântica ml-dsa-65",
+            "rel-pqc",
+            vec!["dist-pqc", "bg-1", "bg-2", "rel-pqc"],
+        ),
+        (
+            "exportação dados lgpd consentimento explícito",
+            "rel-lgpd",
+            vec!["dist-lgpd", "bg-1", "bg-2", "rel-lgpd"],
+        ),
+        (
+            "chunks raiz mmr checkpoint assinado",
+            "rel-mmr",
+            vec!["dist-mmr", "bg-1", "bg-2", "rel-mmr"],
+        ),
+    ];
+
+    let mut raw_rrf_mrr = 0.0;
+    let mut calibrated_mrr = 0.0;
+    let mut calibrated_ndcg = 0.0;
+    let mut calibrated_recall = 0.0;
+
+    for (query, relevant, dense_order) in &cases {
+        let fused = hybrid.retrieve(query, Ok(ids(dense_order))).unwrap();
+        let raw_ids: Vec<String> = fused.iter().map(|h| h.id.clone()).collect();
+        let reranked = reranker.rerank(query, fused, &hybrid.lexical).unwrap();
+        let reranked_ids: Vec<String> = reranked.iter().map(|h| h.id.clone()).collect();
+
+        // Scores calibrados devem permanecer finitos dentro de [0.0, 1.0].
+        assert!(reranked
+            .iter()
+            .all(|h| h.score.is_finite() && (0.0..=1.0).contains(&h.score)));
+
+        let rel = vec![relevant.to_string()];
+        raw_rrf_mrr += compute_reciprocal_rank(&raw_ids, &rel, 4);
+        calibrated_mrr += compute_reciprocal_rank(&reranked_ids, &rel, 4);
+        calibrated_ndcg += compute_ndcg_at_k(&reranked_ids, &rel, 4);
+        calibrated_recall += compute_recall_at_k(&reranked_ids, &rel, 4);
+
+        assert_eq!(
+            reranked_ids[0], *relevant,
+            "CalibratedScoreReranker deve promover {relevant} ao topo para '{query}', obtido {reranked_ids:?}"
+        );
+    }
+
+    let n = cases.len() as f64;
+    let raw_rrf_mrr = raw_rrf_mrr / n;
+    let report = RagEvalReport {
+        recall_at_k: calibrated_recall / n,
+        mrr: calibrated_mrr / n,
+        ndcg: calibrated_ndcg / n,
+        faithfulness_rate: 1.0,
+    };
+
+    assert!(
+        report.mrr > raw_rrf_mrr,
+        "CalibratedScoreReranker (MRR={}) deve superar RRF bruto (MRR={raw_rrf_mrr}) sobre distratores adversariais",
+        report.mrr
+    );
+    assert!(report.meets_thresholds(0.90, 0.80, 1.0));
+}
+
+#[test]
+fn cross_encoder_http_reranker_local_http_fail_closed_and_fallback() {
+    use arkhe_rag::retrieval::{
+        CrossEncoderHttpReranker, CrossEncoderResponse, CrossEncoderScoredDoc,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    let index = Bm25Index::new(corpus(), 1.2, 0.75).unwrap();
+    let hits = vec![
+        Hit {
+            id: "logs".into(),
+            score: 0.02,
+        },
+        Hit {
+            id: "pay".into(),
+            score: 0.01,
+        },
+    ];
+
+    // 1. Sucesso HTTP 200 em servidor loopback local (zero chamadas externas).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.97,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.12,
+                },
+            ],
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let http_reranker =
+        CrossEncoderHttpReranker::new(format!("http://{addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+    let ranked = http_reranker
+        .rerank("pagamento aprovação", hits.clone(), &index)
+        .unwrap();
+    handle.join().unwrap();
+    assert_eq!(ranked[0].id, "pay");
+    assert!((ranked[0].score - 0.97).abs() < 1e-12);
+
+    // 2. Fail-closed em HTTP 500 quando não há fallback configurado.
+    let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    let err_handle = thread::spawn(move || {
+        let (mut stream, _) = err_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        stream
+            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+
+    let fail_closed =
+        CrossEncoderHttpReranker::new(format!("http://{err_addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+    assert!(fail_closed
+        .rerank("pagamento aprovação", hits.clone(), &index)
+        .is_err());
+    err_handle.join().unwrap();
+
+    // 3. Fallback determinístico para CalibratedScoreReranker em HTTP 500.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fb_addr = fb_listener.local_addr().unwrap();
+    let fb_handle = thread::spawn(move || {
+        let (mut stream, _) = fb_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        stream
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+
+    let with_fallback =
+        CrossEncoderHttpReranker::new(format!("http://{fb_addr}/rerank"), Duration::from_secs(2))
+            .unwrap()
+            .with_calibrated_fallback();
+    let fallback_ranked = with_fallback
+        .rerank("pagamento aprovação", hits, &index)
+        .unwrap();
+    fb_handle.join().unwrap();
+    assert_eq!(fallback_ranked[0].id, "pay");
+}
+
 #[cfg(feature = "cross-encoder-onnx")]
 #[test]
 fn onnx_reranker_scores_query_document_pairs() {
