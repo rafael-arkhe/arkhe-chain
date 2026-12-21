@@ -85,6 +85,10 @@ impl ChunkEvidence {
 struct TenantSnapshot {
     retriever: HybridRetriever,
     leaves: Vec<Vec<u8>>,
+    #[allow(dead_code)]
+    mmr: Mmr,
+    #[allow(dead_code)]
+    content_digests: Vec<Digest32>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
     checkpoint: Option<SignedSnapshotCheckpoint>,
@@ -131,12 +135,19 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .documents()
                 .map(|d| leaf(&tenant, &d.id, &d.text))
                 .collect();
-            let root = Mmr::from_raw_leaves(&leaves).root();
+            let content_digests: Vec<Digest32> = leaves
+                .iter()
+                .map(|bytes| Digest32::blake3(b"AKG:INVARIANT:CHUNK-DIGEST:v1\0", bytes))
+                .collect();
+            let mmr = Mmr::from_raw_leaves(&leaves);
+            let root = mmr.root();
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
                     retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
                     leaves,
+                    mmr,
+                    content_digests,
                     positions,
                     root,
                     checkpoint: None,
