@@ -322,7 +322,7 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
   );
   assert.match(
     verifierSource,
-    /disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[^>]*>Verificar localmente<\/button>/,
+    /disabled=\{busy\s*\|\|\s*!receipt\s*\|\|\s*!normalizeHexPublicKey\(key\)\}[\s\S]{0,80}>Verificar localmente<\/button>/,
     'Botão Verificar localmente deve permanecer desabilitado quando !receipt || !normalizeHexPublicKey(key)',
   );
 });
