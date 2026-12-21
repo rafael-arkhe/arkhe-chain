@@ -46,6 +46,10 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function canPerformContainment(address, ContainmentDomain) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
     function getProposalHoldState(bytes32) external pure override returns (ProposalHoldState) {
         revert("safety-plane-unavailable");
     }

@@ -65,6 +65,18 @@ pub trait XClockObserver: Send + Sync {
     async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError>;
 }
 
+/// Prova verificável e assinada de retorno ao envelope operacional saudável
+/// (`IGuardianHierarchy.EnvelopeRecoveryProof`) exigida na desescalada L7.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainEnvelopeRecoveryProof {
+    pub envelope_digest: [u8; 32],
+    pub recovery_evidence_digest: [u8; 32],
+    pub measured_at: u64,
+    pub signature: Vec<u8>,
+    pub pubkey: Vec<u8>,
+    pub signature_scheme: [u8; 32],
+}
+
 /// Observer and relayer interface for EVM `SafetyPlane.sol`.
 #[async_trait]
 pub trait SafetyPlaneEvmClient: Send + Sync {
@@ -76,6 +88,32 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
         juno_height: u64,
         juno_timestamp: u64,
         proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::placeProposalHold(bytes32 proposalHash, bytes32 reasonCode)`.
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::approveRecoveryAction(bytes32 actionHash)`.
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::releaseProposalHold(bytes32 proposalHash, EnvelopeRecoveryProof proof)`.
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::disarmCircuitBreaker(EnvelopeRecoveryProof proof)`.
+    async fn disarm_circuit_breaker(
+        &self,
+        proof: &OnChainEnvelopeRecoveryProof,
     ) -> Result<String, DistributorError>;
 }
 
