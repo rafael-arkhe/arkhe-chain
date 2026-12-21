@@ -22,6 +22,14 @@
 {{- end -}}
 {{- $ingress := $np.ingress | default dict -}}
 {{- $egress := $np.egress | default dict -}}
+{{- $allowServicePort := true -}}
+{{- if hasKey $ingress "allowServicePort" -}}
+  {{- $allowServicePort = $ingress.allowServicePort -}}
+{{- end -}}
+{{- $allowDns := true -}}
+{{- if hasKey $egress "allowDns" -}}
+  {{- $allowDns = $egress.allowDns -}}
+{{- end -}}
 {{- range $idx, $rule := ($ingress.extraRules | default list) -}}
   {{- range $pidx, $peer := ($rule.from | default list) -}}
     {{- if and $peer.ipBlock (or (eq $peer.ipBlock.cidr "0.0.0.0/0") (eq $peer.ipBlock.cidr "::/0")) (eq (len ($peer.ipBlock.except | default list)) 0) -}}
@@ -69,7 +77,7 @@ spec:
     - Ingress
     - Egress
   ingress:
-    {{- if (default true $ingress.allowServicePort) }}
+    {{- if $allowServicePort }}
     - from:
         - namespaceSelector:
             matchLabels:
@@ -91,7 +99,7 @@ spec:
     {{- toYaml . | nindent 4 }}
     {{- end }}
   egress:
-    {{- if (default true $egress.allowDns) }}
+    {{- if $allowDns }}
     - to:
         - namespaceSelector:
             matchLabels:
