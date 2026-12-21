@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[3]
 HEALTH_AGENT_WORKFLOW = ROOT / ".github/workflows/health-agent.yml"
 MULTICLOUD_WORKFLOW = ROOT / ".github/workflows/multicloud-validate.yml"
 ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
-GLOBAL_LB_MAIN = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
+ENVOY_MTLS_CONFIG = ROOT / "ops/otel/envoy-mtls.yaml"
+GLOBAL_LB_TF = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
+ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
 PROMETHEUS_DIR = ROOT / "ops/prometheus"
 ENTERPRISE_DIR = ROOT / "ops/enterprise"
 TESTNET_SYSTEMD_DIR = ROOT / "testnet/systemd"
@@ -82,7 +84,7 @@ class InfraManifestTests(unittest.TestCase):
         prometheus_files = sorted([*PROMETHEUS_DIR.glob("*.yml"), *PROMETHEUS_DIR.glob("*.yaml")])
         self.assertGreater(len(prometheus_files), 0, "Esperados manifests YAML em ops/prometheus/")
 
-        yaml_targets = [ENVOY_CONFIG, *prometheus_files, *COMPOSE_FILES]
+        yaml_targets = [ENVOY_CONFIG, ENVOY_MTLS_CONFIG, *prometheus_files, *COMPOSE_FILES]
         for path in yaml_targets:
             with self.subTest(manifest=str(path.relative_to(ROOT))):
                 self.assertTrue(path.is_file(), f"Manifesto ausente: {path}")
@@ -95,60 +97,246 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertGreater(len(parsed), 0)
 
     def test_envoy_config_structure_and_cluster_references(self):
-        config = yaml.safe_load(ENVOY_CONFIG.read_text(encoding="utf-8"))
-        static_resources = config.get("static_resources")
-        self.assertIsInstance(static_resources, dict)
+        for envoy_path in (ENVOY_CONFIG, ENVOY_MTLS_CONFIG):
+            with self.subTest(envoy=str(envoy_path.relative_to(ROOT))):
+                config = yaml.safe_load(envoy_path.read_text(encoding="utf-8"))
+                static_resources = config.get("static_resources")
+                self.assertIsInstance(static_resources, dict)
 
-        clusters = static_resources.get("clusters")
-        listeners = static_resources.get("listeners")
-        self.assertIsInstance(clusters, list)
-        self.assertGreater(len(clusters), 0)
-        self.assertIsInstance(listeners, list)
-        self.assertGreater(len(listeners), 0)
+                clusters = static_resources.get("clusters")
+                listeners = static_resources.get("listeners")
+                self.assertIsInstance(clusters, list)
+                self.assertGreater(len(clusters), 0)
+                self.assertIsInstance(listeners, list)
+                self.assertGreater(len(listeners), 0)
 
-        declared_clusters: set[str] = set()
-        for cluster in clusters:
-            name = cluster.get("name")
-            self.assertIsInstance(name, str)
-            self.assertTrue(name)
-            declared_clusters.add(name)
+                declared_clusters: set[str] = set()
+                for cluster in clusters:
+                    name = cluster.get("name")
+                    self.assertIsInstance(name, str)
+                    self.assertTrue(name)
+                    declared_clusters.add(name)
 
-            endpoints = cluster.get("load_assignment", {}).get("endpoints", [])
-            self.assertGreater(len(endpoints), 0, f"Cluster {name} sem endpoints")
-            for locality in endpoints:
-                for lb_ep in locality.get("lb_endpoints", []):
-                    sock = lb_ep["endpoint"]["address"]["socket_address"]
-                    self.assertIsInstance(sock["address"], str)
-                    self.assertTrue(sock["address"])
-                    self.assertIsInstance(sock["port_value"], int)
-                    self.assertGreater(sock["port_value"], 0)
+                    endpoints = cluster.get("load_assignment", {}).get("endpoints", [])
+                    self.assertGreater(len(endpoints), 0, f"Cluster {name} sem endpoints")
+                    for locality in endpoints:
+                        for lb_ep in locality.get("lb_endpoints", []):
+                            sock = lb_ep["endpoint"]["address"]["socket_address"]
+                            self.assertIsInstance(sock["address"], str)
+                            self.assertTrue(sock["address"])
+                            self.assertIsInstance(sock["port_value"], int)
+                            self.assertGreater(sock["port_value"], 0)
 
-        referenced_clusters: set[str] = set()
-        for listener in listeners:
-            for chain in listener.get("filter_chains", []):
-                for flt in chain.get("filters", []):
-                    typed = flt.get("typed_config", {})
-                    otel_cluster = (
-                        typed.get("tracing", {})
-                        .get("provider", {})
-                        .get("typed_config", {})
-                        .get("grpc_service", {})
-                        .get("envoy_grpc", {})
-                        .get("cluster_name")
-                    )
-                    if otel_cluster:
-                        referenced_clusters.add(otel_cluster)
-                    for vhost in typed.get("route_config", {}).get("virtual_hosts", []):
-                        for route in vhost.get("routes", []):
-                            target = route.get("route", {}).get("cluster")
-                            if target:
-                                referenced_clusters.add(target)
+                referenced_clusters: set[str] = set()
+                for listener in listeners:
+                    for chain in listener.get("filter_chains", []):
+                        for flt in chain.get("filters", []):
+                            typed = flt.get("typed_config", {})
+                            otel_cluster = (
+                                typed.get("tracing", {})
+                                .get("provider", {})
+                                .get("typed_config", {})
+                                .get("grpc_service", {})
+                                .get("envoy_grpc", {})
+                                .get("cluster_name")
+                            )
+                            if otel_cluster:
+                                referenced_clusters.add(otel_cluster)
+                            for vhost in typed.get("route_config", {}).get("virtual_hosts", []):
+                                for route in vhost.get("routes", []):
+                                    target = route.get("route", {}).get("cluster")
+                                    if target:
+                                        referenced_clusters.add(target)
 
-        self.assertGreater(len(referenced_clusters), 0)
-        self.assertTrue(
-            referenced_clusters.issubset(declared_clusters),
-            f"Clusters referenciados não declarados: {referenced_clusters - declared_clusters}",
+                self.assertGreater(len(referenced_clusters), 0)
+                self.assertTrue(
+                    referenced_clusters.issubset(declared_clusters),
+                    f"Clusters referenciados não declarados: {referenced_clusters - declared_clusters}",
+                )
+
+    def test_global_lb_uses_readyz_and_latency_steering(self):
+        self.assertTrue(GLOBAL_LB_TF.is_file(), f"Módulo ausente: {GLOBAL_LB_TF}")
+        raw_global_lb = GLOBAL_LB_TF.read_bytes()
+        self.assertNotIn(b"\r\n", raw_global_lb, "global-lb/main.tf não pode conter CRLF")
+        global_lb = raw_global_lb.decode("utf-8")
+        routing_env = ROUTING_ENV_TF.read_text(encoding="utf-8")
+
+        # Variáveis validadas declaradas no módulo e propagadas no ambiente routing
+        for var_name in ("health_path", "steering_policy", "enable_caa_records", "caa_issuers"):
+            self.assertRegex(
+                global_lb,
+                rf'variable\s+"{var_name}"',
+                f"modules/global-lb/main.tf deve declarar variable {var_name}",
+            )
+            self.assertRegex(
+                routing_env,
+                rf'variable\s+"{var_name}"',
+                f"environments/routing/main.tf deve declarar variable {var_name}",
+            )
+            self.assertRegex(
+                routing_env,
+                rf"{var_name}\s*=\s*var\.{var_name}",
+                f"environments/routing/main.tf deve propagar {var_name} para module.routing",
+            )
+
+        health_var = re.search(
+            r'variable\s+"health_path"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
         )
+        self.assertIsNotNone(
+            health_var, 'Variável "health_path" não declarada em global-lb/main.tf'
+        )
+        self.assertRegex(
+            health_var.group("body"),
+            r'default\s*=\s*"/readyz"',
+            "health_path deve ter default '/readyz'",
+        )
+        self.assertIn(
+            "validation {",
+            health_var.group("body"),
+            'Variável "health_path" deve definir bloco validation',
+        )
+
+        steering_var = re.search(
+            r'variable\s+"steering_policy"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            steering_var, 'Variável "steering_policy" não declarada em global-lb/main.tf'
+        )
+        self.assertRegex(
+            steering_var.group("body"),
+            r'default\s*=\s*"dynamic_latency"',
+            "steering_policy deve ter default 'dynamic_latency'",
+        )
+        self.assertIn(
+            "validation {",
+            steering_var.group("body"),
+            'Variável "steering_policy" deve definir bloco validation',
+        )
+        self.assertIn('"geo"', global_lb)
+
+        monitor_match = re.search(
+            r'resource\s+"cloudflare_load_balancer_monitor"\s+"http"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(monitor_match, "Bloco cloudflare_load_balancer_monitor.http ausente")
+        monitor_body = monitor_match.group("body")
+        self.assertRegex(
+            monitor_body,
+            r"path\s*=\s*var\.health_path",
+            "Monitor Cloudflare deve sondar var.health_path (/readyz)",
+        )
+        self.assertNotIn(
+            '"/healthz"',
+            monitor_body,
+            "Monitor Cloudflare não deve sondar liveness /healthz",
+        )
+
+        lb_match = re.search(
+            r'resource\s+"cloudflare_load_balancer"\s+"data"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(lb_match, "Bloco cloudflare_load_balancer.data ausente")
+        lb_body = lb_match.group("body")
+        self.assertNotIn(
+            '"random"',
+            lb_body,
+            "cloudflare_load_balancer.data não deve usar steering_policy random",
+        )
+        self.assertRegex(
+            lb_body,
+            r'steering_policy\s*=\s*var\.active_active_reads\s*\?\s*var\.steering_policy\s*:\s*"off"',
+            "steering_policy deve delegar para var.steering_policy quando active_active_reads=true",
+        )
+        self.assertRegex(
+            lb_body,
+            r"adaptive_routing\s*\{[^}]*failover_across_pools\s*=\s*true",
+            "cloudflare_load_balancer.data deve habilitar adaptive_routing.failover_across_pools = true",
+        )
+        self.assertIn(
+            "location_strategy",
+            lb_body,
+            "cloudflare_load_balancer.data deve declarar location_strategy",
+        )
+
+        caa_match = re.search(
+            r'resource\s+"cloudflare_record"\s+"caa"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(caa_match, "Recurso opcional cloudflare_record.caa ausente")
+        caa_body = caa_match.group("body")
+        self.assertIn("var.enable_caa_records", caa_body)
+        self.assertRegex(caa_body, r'type\s*=\s*"CAA"')
+
+    def test_envoy_mtls_upstream_transport_socket_configured(self):
+        self.assertTrue(
+            ENVOY_MTLS_CONFIG.is_file(), "Perfil de produção ops/otel/envoy-mtls.yaml ausente"
+        )
+        self.assertNotIn(
+            b"\r\n",
+            ENVOY_MTLS_CONFIG.read_bytes(),
+            "ops/otel/envoy-mtls.yaml não deve conter terminadores CRLF",
+        )
+
+        # Perfil local Compose permanece funcional sem exigir certificados montados no dev local
+        local_cfg = yaml.safe_load(ENVOY_CONFIG.read_text(encoding="utf-8"))
+        local_clusters = {c["name"] for c in local_cfg["static_resources"]["clusters"]}
+        expected_clusters = {"arkhe_runtime_cluster", "arkhe_mcp_cluster", "otel_collector"}
+        self.assertTrue(expected_clusters.issubset(local_clusters))
+
+        # Perfil de produção exige transport_socket TLS/mTLS com validação de CA e cert cliente
+        mtls_cfg = yaml.safe_load(ENVOY_MTLS_CONFIG.read_text(encoding="utf-8"))
+        mtls_clusters = {c["name"]: c for c in mtls_cfg["static_resources"]["clusters"]}
+        self.assertEqual(set(mtls_clusters.keys()), expected_clusters)
+
+        for name, cluster in mtls_clusters.items():
+            with self.subTest(cluster=name):
+                transport = cluster.get("transport_socket")
+                self.assertIsInstance(
+                    transport,
+                    dict,
+                    f"Cluster {name} em envoy-mtls.yaml deve definir transport_socket",
+                )
+                self.assertEqual(transport.get("name"), "envoy.transport_sockets.tls")
+
+                typed = transport.get("typed_config", {})
+                self.assertEqual(
+                    typed.get("@type"),
+                    "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+                )
+                self.assertTrue(
+                    isinstance(typed.get("sni"), str) and bool(typed["sni"]),
+                    f"Cluster {name} deve declarar SNI explícito",
+                )
+
+                common = typed.get("common_tls_context", {})
+                tls_params = common.get("tls_params", {})
+                self.assertEqual(tls_params.get("tls_minimum_protocol_version"), "TLSv1_3")
+
+                certs = common.get("tls_certificates", [])
+                self.assertGreater(
+                    len(certs), 0, f"Cluster {name} deve configurar certificado cliente mTLS"
+                )
+                self.assertTrue(certs[0].get("certificate_chain", {}).get("filename"))
+                self.assertTrue(certs[0].get("private_key", {}).get("filename"))
+
+                val_ctx = common.get("validation_context", {})
+                self.assertTrue(
+                    val_ctx.get("trusted_ca", {}).get("filename"),
+                    f"Cluster {name} deve validar CA confiável",
+                )
+                san_matchers = val_ctx.get("match_typed_subject_alt_names", [])
+                self.assertGreater(
+                    len(san_matchers),
+                    0,
+                    f"Cluster {name} deve validar SAN do servidor upstream",
+                )
 
     def test_systemd_units_pass_strict_verify_when_available(self):
         systemd_analyze = shutil.which("systemd-analyze")
@@ -174,90 +362,6 @@ class InfraManifestTests(unittest.TestCase):
             combined = (res.stdout + res.stderr).strip()
             self.assertEqual(res.returncode, 0, combined)
             self.assertEqual(combined, "", f"systemd-analyze emitiu diagnósticos: {combined}")
-
-    def test_global_lb_uses_readyz_and_latency_steering(self):
-        self.assertTrue(GLOBAL_LB_MAIN.is_file(), f"Módulo ausente: {GLOBAL_LB_MAIN}")
-        raw = GLOBAL_LB_MAIN.read_bytes()
-        self.assertNotIn(b"\r\n", raw, "global-lb/main.tf não pode conter CRLF")
-        content = raw.decode("utf-8")
-
-        health_var = re.search(
-            r'variable\s+"health_path"\s*\{(?P<body>.*?)\n\}',
-            content,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            health_var, 'Variável "health_path" não declarada em global-lb/main.tf'
-        )
-        self.assertRegex(
-            health_var.group("body"),
-            r'default\s*=\s*"/readyz"',
-            'Variável "health_path" deve usar "/readyz" como padrão',
-        )
-        self.assertIn(
-            "validation {",
-            health_var.group("body"),
-            'Variável "health_path" deve definir bloco validation',
-        )
-
-        steering_var = re.search(
-            r'variable\s+"steering_policy"\s*\{(?P<body>.*?)\n\}',
-            content,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            steering_var, 'Variável "steering_policy" não declarada em global-lb/main.tf'
-        )
-        self.assertRegex(
-            steering_var.group("body"),
-            r'default\s*=\s*"dynamic_latency"',
-            'Variável "steering_policy" deve usar "dynamic_latency" como padrão',
-        )
-        self.assertIn(
-            "validation {",
-            steering_var.group("body"),
-            'Variável "steering_policy" deve definir bloco validation',
-        )
-
-        monitor_block = re.search(
-            r'resource\s+"cloudflare_load_balancer_monitor"\s+"http"\s*\{(?P<body>.*?)\n\}',
-            content,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            monitor_block,
-            'Recurso "cloudflare_load_balancer_monitor.http" não encontrado',
-        )
-        self.assertRegex(
-            monitor_block.group("body"),
-            r"\bpath\s*=\s*var\.health_path\b",
-            "Monitor HTTP do global-lb deve sondar var.health_path (/readyz)",
-        )
-        self.assertNotIn(
-            '"/healthz"',
-            content,
-            "global-lb não deve sondar /healthz (liveness) como padrão de readiness",
-        )
-
-        lb_block = re.search(
-            r'resource\s+"cloudflare_load_balancer"\s+"data"\s*\{(?P<body>.*?)\n\}',
-            content,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            lb_block,
-            'Recurso "cloudflare_load_balancer.data" não encontrado',
-        )
-        self.assertRegex(
-            lb_block.group("body"),
-            r'steering_policy\s*=\s*var\.active_active_reads\s*\?\s*var\.steering_policy\s*:\s*"off"',
-            "Load balancer deve usar var.steering_policy (dynamic_latency) em active_active_reads",
-        )
-        self.assertRegex(
-            lb_block.group("body"),
-            r"adaptive_routing\s*\{[^}]*failover_across_pools\s*=\s*true[^}]*\}",
-            "Load balancer deve habilitar adaptive_routing com failover_across_pools = true",
-        )
 
 
 if __name__ == "__main__":

@@ -13,19 +13,35 @@ variable "active_active_reads" {
   default = true
 }
 variable "health_path" {
-  type    = string
-  default = "/readyz"
+  type        = string
+  default     = "/readyz"
+  description = "Caminho HTTP de prontidão (readiness) sondado pelo monitor Cloudflare."
   validation {
-    condition     = can(regex("^/[^\\s]+$", var.health_path))
-    error_message = "health_path must start with '/' and contain no whitespace."
+    condition     = can(regex("^/[^\\s]+$", var.health_path)) && var.health_path != "/healthz"
+    error_message = "health_path deve iniciar com '/', sem espaços, e apontar para endpoint de prontidão (não '/healthz')."
   }
 }
 variable "steering_policy" {
-  type    = string
-  default = "dynamic_latency"
+  type        = string
+  default     = "dynamic_latency"
+  description = "Política de direcionamento de tráfego ativa quando active_active_reads=true."
   validation {
-    condition     = contains(["off", "geo", "dynamic_latency", "random", "proximity", "least_outstanding_requests", "least_connections"], var.steering_policy)
-    error_message = "steering_policy must be a valid Cloudflare Load Balancer steering policy."
+    condition     = contains(["dynamic_latency", "geo"], var.steering_policy)
+    error_message = "steering_policy deve ser 'dynamic_latency' ou 'geo'."
+  }
+}
+variable "enable_caa_records" {
+  type        = bool
+  default     = false
+  description = "Quando true, cria registros DNS CAA restringindo autoridades certificadoras autorizadas."
+}
+variable "caa_issuers" {
+  type        = list(string)
+  default     = ["letsencrypt.org", "pki.goog"]
+  description = "Lista de autoridades certificadoras permitidas nos registros DNS CAA quando enable_caa_records=true."
+  validation {
+    condition     = length(var.caa_issuers) > 0 && alltrue([for issuer in var.caa_issuers : length(trimspace(issuer)) > 0])
+    error_message = "caa_issuers deve conter ao menos um emissor não vazio."
   }
 }
 resource "cloudflare_load_balancer_monitor" "http" {
@@ -72,6 +88,22 @@ resource "cloudflare_load_balancer" "data" {
   steering_policy  = var.active_active_reads ? var.steering_policy : "off"
   adaptive_routing {
     failover_across_pools = true
+  }
+  location_strategy {
+    mode       = "pop"
+    prefer_ecs = var.steering_policy == "geo" ? "geo" : "proximity"
+  }
+}
+resource "cloudflare_record" "caa" {
+  for_each = var.enable_caa_records ? toset(var.caa_issuers) : toset([])
+  zone_id  = var.zone_id
+  name     = var.hostname
+  type     = "CAA"
+  ttl      = 3600
+  data {
+    flags = "0"
+    tag   = "issue"
+    value = each.value
   }
 }
 # This is HTTP availability only; it must never be used as a writer election.
