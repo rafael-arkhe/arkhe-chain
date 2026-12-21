@@ -3,7 +3,7 @@
 //! Se a validação *fail-closed* em `process_request` for removida ou enfraquecida,
 //! este teste falha imediatamente.
 
-use {{service_crate}}::{process_request, ServiceError, ServiceRequest};
+use {{crate_name}}::{process_request, ServiceError, ServiceRequest};
 
 #[test]
 fn contract_rejects_blank_request_and_roundtrips_json() {
