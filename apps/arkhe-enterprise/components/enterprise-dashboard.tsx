@@ -249,8 +249,7 @@ export function EnterpriseDashboard() {
                 </span>
               </div>
               <p className="ent-muted">
-                Perfil local registrado. Representação legal não verificada. Políticas e âncoras
-                do preset ainda não são executadas pelo runtime.
+                {formatProfileStatusNote(data.profile?.representation_basis)}
               </p>
             </>
           ) : (
