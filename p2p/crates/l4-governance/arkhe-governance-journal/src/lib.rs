@@ -160,6 +160,51 @@ impl SlhDsaContingencyTrustPolicy {
             .iter()
             .all(|s| s.trim().is_empty())
     }
+
+    /// Valida em modo fail-closed se `public_key` (e opcionalmente `quorum_root_commitment`)
+    /// estão explicitamente autorizados pela política de confiança `SLH-DSA-SHA2-128s`.
+    pub fn verify_signer(
+        &self,
+        public_key: &[u8],
+        quorum_root_commitment: &[u8; 32],
+    ) -> Result<(), ReplayJournalError> {
+        if self.is_empty() {
+            return Err(ReplayJournalError::UntrustedSlhDsaSigner(
+                "política SLH-DSA vazia (fail-closed): nenhuma chave pública confiável configurada"
+                    .to_string(),
+            ));
+        }
+
+        let pk_hex = hex::encode(public_key);
+        let pk_trusted = self
+            .trusted_signer_pubkeys_hex
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(&pk_hex));
+        if !pk_trusted {
+            return Err(ReplayJournalError::UntrustedSlhDsaSigner(format!(
+                "chave pública SLH-DSA não autorizada: {pk_hex}"
+            )));
+        }
+
+        let has_trusted_roots = self
+            .trusted_quorum_roots_hex
+            .iter()
+            .any(|r| !r.trim().is_empty());
+        if has_trusted_roots {
+            let root_hex = hex::encode(quorum_root_commitment);
+            let root_trusted = self
+                .trusted_quorum_roots_hex
+                .iter()
+                .any(|r| r.trim().eq_ignore_ascii_case(&root_hex));
+            if !root_trusted {
+                return Err(ReplayJournalError::UntrustedSlhDsaSigner(format!(
+                    "quorum_root_commitment não autorizado pela política SLH-DSA: {root_hex}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Payload canônico com separação de domínio (`ARKHE:L4:SLH_DSA_CONTINGENCY_PAYLOAD:v1`)
@@ -214,6 +259,19 @@ impl SlhDsaContingencyCanonicalPayload {
             }
         }
         Ok(out)
+    }
+
+    /// Verifica em modo fail-closed que os bytes assinados correspondem exatamente ao payload
+    /// canônico vinculado a `(chain_id, rotation_epoch, quorum_root_commitment, new_validator_set_hash)`.
+    pub fn verify_payload_binding(&self, payload: &[u8]) -> Result<(), ReplayJournalError> {
+        let expected = self.to_canonical_bytes()?;
+        if payload != expected.as_slice() {
+            return Err(ReplayJournalError::UnboundSlhDsaPayload(
+                "payload assinado não corresponde ao payload canônico vinculado a (chain_id, rotation_epoch, quorum_root_commitment, new_validator_set_hash)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -759,6 +817,8 @@ impl GovernanceReplayJournal {
             });
         }
 
+        Self::check_strict_monotonic_rotation_epoch(&tx, chain_id, rotation_epoch)?;
+
         let insert_res = tx.execute(
             "INSERT INTO slh_dsa_emergency_rotations
              (chain_id, rotation_epoch, envelope_hash, slh_dsa_quorum_root, new_validator_set_hash, recorded_at, issuer)
@@ -827,13 +887,17 @@ impl GovernanceReplayJournal {
     }
 
     /// Persiste atomicamente um envelope de contingência `SLH-DSA-SHA2-128s` sob
-    /// `BEGIN IMMEDIATE` com travas `UNIQUE(chain_id, rotation_epoch)` e `UNIQUE(envelope_hash)`.
+    /// `BEGIN IMMEDIATE` com travas `UNIQUE(chain_id, rotation_epoch)`, `UNIQUE(envelope_hash)`
+    /// e monotonicidade estrita de `rotation_epoch` por `chain_id`.
     pub fn record_slh_dsa_contingency_envelope(
         &mut self,
         entry: &SlhDsaContingencyEntry,
     ) -> Result<(), ReplayJournalError> {
         if entry.chain_id.trim().is_empty() {
             return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        if entry.rotation_epoch == 0 {
+            return Err(ReplayJournalError::InvalidInput("rotation_epoch"));
         }
         if entry.envelope_hash.trim().is_empty() {
             return Err(ReplayJournalError::InvalidInput("envelope_hash"));
@@ -853,6 +917,20 @@ impl GovernanceReplayJournal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
 
+        let existing_envelope: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slh_dsa_contingency_journal WHERE envelope_hash = ?1",
+                params![entry.envelope_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        if existing_envelope.is_some() {
+            return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                entry.envelope_hash.clone(),
+            ));
+        }
+
         let existing_epoch: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM slh_dsa_contingency_journal WHERE chain_id = ?1 AND rotation_epoch = ?2",
@@ -868,19 +946,7 @@ impl GovernanceReplayJournal {
             });
         }
 
-        let existing_envelope: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM slh_dsa_contingency_journal WHERE envelope_hash = ?1",
-                params![entry.envelope_hash],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
-        if existing_envelope.is_some() {
-            return Err(ReplayJournalError::DuplicateEnvelopeHash(
-                entry.envelope_hash.clone(),
-            ));
-        }
+        Self::check_strict_monotonic_rotation_epoch(&tx, &entry.chain_id, entry.rotation_epoch)?;
 
         let insert_res = tx.execute(
             "INSERT INTO slh_dsa_contingency_journal (
@@ -922,11 +988,43 @@ impl GovernanceReplayJournal {
         Ok(())
     }
 
-    /// Verifica off-chain a assinatura `SLH-DSA-SHA2-128s` (FIPS 205 via `arkhe-crypto` /
-    /// `arkhe-pqc-core`) com contexto não vazio e persiste atomicamente o envelope no
-    /// diário SQLite WAL (Fase 1 de I-WG-06).
+    fn check_strict_monotonic_rotation_epoch(
+        tx: &rusqlite::Transaction<'_>,
+        chain_id: &str,
+        rotation_epoch: u64,
+    ) -> Result<(), ReplayJournalError> {
+        let max_epoch: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(rotation_epoch) FROM (
+                    SELECT rotation_epoch FROM slh_dsa_contingency_journal WHERE chain_id = ?1
+                    UNION ALL
+                    SELECT rotation_epoch FROM slh_dsa_emergency_rotations WHERE chain_id = ?1
+                )",
+                params![chain_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+
+        if let Some(max_recorded) = max_epoch {
+            let max_recorded_u64 = max_recorded.max(0) as u64;
+            if rotation_epoch <= max_recorded_u64 {
+                return Err(ReplayJournalError::NonMonotonicRotationEpoch {
+                    chain_id: chain_id.to_string(),
+                    rotation_epoch,
+                    max_recorded_epoch: max_recorded_u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifica off-chain a política de confiança `SLH-DSA-SHA2-128s` (fail-closed), o vínculo
+    /// criptográfico canônico do payload (`ARKHE:L4:SLH_DSA_CONTINGENCY_PAYLOAD:v1`), a assinatura
+    /// FIPS 205 com contexto não vazio e a monotonicidade estrita de `rotation_epoch` por `chain_id`,
+    /// persistindo `slh_dsa_contingency_journal` e (quando informado) `slh_dsa_emergency_rotations`
+    /// em uma única transação SQLite `BEGIN IMMEDIATE` (Invariante I-WG-06).
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_record_slh_dsa_contingency_envelope(
+    pub fn verify_and_record_slh_dsa_contingency_atomic(
         &mut self,
         chain_id: &str,
         rotation_epoch: u64,
@@ -936,9 +1034,15 @@ impl GovernanceReplayJournal {
         fips205_context: &[u8],
         quorum_root_commitment: [u8; 32],
         recorded_at: u64,
-    ) -> Result<SlhDsaContingencyEntry, ReplayJournalError> {
-        if chain_id.trim().is_empty() {
+        trust_policy: &SlhDsaContingencyTrustPolicy,
+        emergency_rotation: Option<&SlhDsaEmergencyRotationParams>,
+    ) -> Result<(SlhDsaContingencyEntry, bool), ReplayJournalError> {
+        let chain_id = chain_id.trim();
+        if chain_id.is_empty() {
             return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        if rotation_epoch == 0 {
+            return Err(ReplayJournalError::InvalidInput("rotation_epoch"));
         }
         if quorum_root_commitment == [0u8; 32] {
             return Err(ReplayJournalError::InvalidInput("quorum_root_commitment"));
@@ -949,6 +1053,33 @@ impl GovernanceReplayJournal {
             return Err(ReplayJournalError::InvalidInput("fips205_context"));
         }
 
+        let validated_rotation = if let Some(rot) = emergency_rotation {
+            let valset_hash = rot.new_validator_set_hash.trim();
+            if valset_hash.is_empty() {
+                return Err(ReplayJournalError::InvalidInput("new_validator_set_hash"));
+            }
+            let issuer = rot.issuer.trim();
+            if issuer.is_empty() {
+                return Err(ReplayJournalError::InvalidInput("issuer"));
+            }
+            Some((valset_hash.to_string(), issuer.to_string()))
+        } else {
+            None
+        };
+
+        // 1. Política explícita e fail-closed de signatários/raízes confiáveis SLH-DSA.
+        trust_policy.verify_signer(public_key, &quorum_root_commitment)?;
+
+        // 2. Vínculo criptográfico canônico de (chain_id, rotation_epoch, quorum_root_commitment, new_validator_set_hash).
+        let canonical_payload = SlhDsaContingencyCanonicalPayload {
+            chain_id: chain_id.to_string(),
+            rotation_epoch,
+            quorum_root_commitment,
+            new_validator_set_hash: validated_rotation.as_ref().map(|(h, _)| h.clone()),
+        };
+        canonical_payload.verify_payload_binding(payload)?;
+
+        // 3. Verificação estrita FIPS 205 SLH-DSA-SHA2-128s sobre o payload canônico.
         arkhe_crypto::verify_slh_dsa_128s_strict(public_key, payload, signature, fips205_context)
             .map_err(|e| ReplayJournalError::InvalidSlhDsaEnvelope(e.to_string()))?;
 
@@ -963,41 +1094,136 @@ impl GovernanceReplayJournal {
         hasher.update(signature);
         let envelope_hash = hex::encode(hasher.finalize().as_bytes());
 
+        let quorum_root_hex = hex::encode(quorum_root_commitment);
         let entry = SlhDsaContingencyEntry {
             chain_id: chain_id.to_string(),
             rotation_epoch,
-            envelope_hash,
-            quorum_root_commitment: hex::encode(quorum_root_commitment),
+            envelope_hash: envelope_hash.clone(),
+            quorum_root_commitment: quorum_root_hex.clone(),
             signer_pubkey_hex: hex::encode(public_key),
             fips205_context: context_str.to_string(),
             recorded_at,
         };
 
-        self.record_slh_dsa_contingency_envelope(&entry)?;
-        Ok(entry)
-    }
+        // 4. Transação única BEGIN IMMEDIATE cobrindo ambas as tabelas WAL.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
 
-    /// Contrato atômico de verificação e persistência de contingência `SLH-DSA-SHA2-128s`
-    /// (política de confiança fail-closed, payload canônico vinculado, monotonicidade estrita
-    /// de `rotation_epoch` e gravação unificada em `slh_dsa_contingency_journal` +
-    /// `slh_dsa_emergency_rotations` sob uma única transação `BEGIN IMMEDIATE`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_record_slh_dsa_contingency_atomic(
-        &mut self,
-        _chain_id: &str,
-        _rotation_epoch: u64,
-        _payload: &[u8],
-        _public_key: &[u8],
-        _signature: &[u8],
-        _fips205_context: &[u8],
-        _quorum_root_commitment: [u8; 32],
-        _recorded_at: u64,
-        _trust_policy: &SlhDsaContingencyTrustPolicy,
-        _emergency_rotation: Option<&SlhDsaEmergencyRotationParams>,
-    ) -> Result<(SlhDsaContingencyEntry, bool), ReplayJournalError> {
-        Err(ReplayJournalError::UntrustedSlhDsaSigner(
-            "contrato atômico SLH-DSA ainda não implementado".to_string(),
-        ))
+        let dup_envelope: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slh_dsa_contingency_journal WHERE envelope_hash = ?1
+                 UNION ALL
+                 SELECT 1 FROM slh_dsa_emergency_rotations WHERE envelope_hash = ?1
+                 LIMIT 1",
+                params![&entry.envelope_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        if dup_envelope.is_some() {
+            return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                entry.envelope_hash,
+            ));
+        }
+
+        let dup_epoch: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slh_dsa_contingency_journal WHERE chain_id = ?1 AND rotation_epoch = ?2
+                 UNION ALL
+                 SELECT 1 FROM slh_dsa_emergency_rotations WHERE chain_id = ?1 AND rotation_epoch = ?2
+                 LIMIT 1",
+                params![&entry.chain_id, entry.rotation_epoch as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        if dup_epoch.is_some() {
+            return Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                chain_id: entry.chain_id,
+                rotation_epoch: entry.rotation_epoch,
+            });
+        }
+
+        Self::check_strict_monotonic_rotation_epoch(&tx, &entry.chain_id, entry.rotation_epoch)?;
+
+        let insert_contingency = tx.execute(
+            "INSERT INTO slh_dsa_contingency_journal (
+                chain_id, rotation_epoch, envelope_hash, quorum_root_commitment,
+                signer_pubkey_hex, fips205_context, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &entry.chain_id,
+                entry.rotation_epoch as i64,
+                &entry.envelope_hash,
+                &entry.quorum_root_commitment,
+                &entry.signer_pubkey_hex,
+                &entry.fips205_context,
+                entry.recorded_at as i64,
+            ],
+        );
+        match insert_contingency {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, msg))
+                if err.code == ErrorCode::ConstraintViolation =>
+            {
+                let detail = msg.unwrap_or_default();
+                if detail.contains("envelope_hash") {
+                    return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                        entry.envelope_hash,
+                    ));
+                }
+                return Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                    chain_id: entry.chain_id,
+                    rotation_epoch: entry.rotation_epoch,
+                });
+            }
+            Err(e) => return Err(ReplayJournalError::Persistence(e.to_string())),
+        }
+
+        let emergency_rotation_recorded =
+            if let Some((new_validator_set_hash, issuer)) = validated_rotation {
+                let insert_rotation = tx.execute(
+                    "INSERT INTO slh_dsa_emergency_rotations (
+                        chain_id, rotation_epoch, envelope_hash, slh_dsa_quorum_root,
+                        new_validator_set_hash, recorded_at, issuer
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        &entry.chain_id,
+                        entry.rotation_epoch as i64,
+                        &entry.envelope_hash,
+                        &quorum_root_hex,
+                        &new_validator_set_hash,
+                        entry.recorded_at as i64,
+                        &issuer,
+                    ],
+                );
+                match insert_rotation {
+                    Ok(_) => true,
+                    Err(rusqlite::Error::SqliteFailure(err, msg))
+                        if err.code == ErrorCode::ConstraintViolation =>
+                    {
+                        let detail = msg.unwrap_or_default();
+                        if detail.contains("envelope_hash") {
+                            return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                                entry.envelope_hash,
+                            ));
+                        }
+                        return Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                            chain_id: entry.chain_id,
+                            rotation_epoch: entry.rotation_epoch,
+                        });
+                    }
+                    Err(e) => return Err(ReplayJournalError::Persistence(e.to_string())),
+                }
+            } else {
+                false
+            };
+
+        tx.commit()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok((entry, emergency_rotation_recorded))
     }
 
     pub fn has_slh_dsa_rotation_epoch(
@@ -1411,77 +1637,159 @@ mod tests {
         let seed = [0x33u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
         let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
             .expect("derivação determinística SLH-DSA-128s");
-        let payload = b"arkhe-constitutional-contingency-rotation-epoch-1";
+        let untrusted_kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(
+            &[0x99u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN],
+        )
+        .expect("derivação determinística SLH-DSA-128s não confiável");
         let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
-        let sig = kp
-            .sign_deterministic_with_context(payload, ctx)
+        let commitment = *blake3::hash(b"slh-dsa-quorum-root-epoch-2").as_bytes();
+        let valset_hash = hex::encode(blake3::hash(b"valset-epoch-2").as_bytes());
+        let rotation_params = SlhDsaEmergencyRotationParams {
+            new_validator_set_hash: valset_hash.clone(),
+            issuer: "constitutional-quorum".to_string(),
+        };
+        let canonical_ep2 = SlhDsaContingencyCanonicalPayload {
+            chain_id: "arkhe-mainnet".to_string(),
+            rotation_epoch: 2,
+            quorum_root_commitment: commitment,
+            new_validator_set_hash: Some(valset_hash),
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let sig_ep2 = kp
+            .sign_deterministic_with_context(&canonical_ep2, ctx)
             .expect("assinatura SLH-DSA-128s válida");
-        let commitment = *blake3::hash(b"slh-dsa-quorum-root-epoch-1").as_bytes();
+        let trust_policy =
+            SlhDsaContingencyTrustPolicy::with_trusted_signers([hex::encode(&kp.public.key_bytes)]);
 
         let recorded_entry = {
             let mut journal = GovernanceReplayJournal::open(&db_path).unwrap();
 
+            // Política vazia (fail-closed) rejeita antes de verificar/persistir.
+            assert!(matches!(
+                journal.verify_and_record_slh_dsa_contingency_atomic(
+                    "arkhe-mainnet",
+                    2,
+                    &canonical_ep2,
+                    &kp.public.key_bytes,
+                    &sig_ep2.sig_bytes,
+                    ctx,
+                    commitment,
+                    1_770_000_100,
+                    &SlhDsaContingencyTrustPolicy::fail_closed(),
+                    Some(&rotation_params),
+                ),
+                Err(ReplayJournalError::UntrustedSlhDsaSigner(_))
+            ));
+
+            // Signatário fora da allowlist é rejeitado (fail-closed).
+            assert!(matches!(
+                journal.verify_and_record_slh_dsa_contingency_atomic(
+                    "arkhe-mainnet",
+                    2,
+                    &canonical_ep2,
+                    &untrusted_kp.public.key_bytes,
+                    &sig_ep2.sig_bytes,
+                    ctx,
+                    commitment,
+                    1_770_000_100,
+                    &trust_policy,
+                    Some(&rotation_params),
+                ),
+                Err(ReplayJournalError::UntrustedSlhDsaSigner(_))
+            ));
+
+            // Payload não canônico (sem vínculo criptográfico) é rejeitado.
+            assert!(matches!(
+                journal.verify_and_record_slh_dsa_contingency_atomic(
+                    "arkhe-mainnet",
+                    2,
+                    b"payload-arbitrario-sem-vinculo",
+                    &kp.public.key_bytes,
+                    &sig_ep2.sig_bytes,
+                    ctx,
+                    commitment,
+                    1_770_000_100,
+                    &trust_policy,
+                    Some(&rotation_params),
+                ),
+                Err(ReplayJournalError::UnboundSlhDsaPayload(_))
+            ));
+
             // Contexto FIPS 205 vazio é rejeitado antes de persistir.
             assert!(matches!(
-                journal.verify_and_record_slh_dsa_contingency_envelope(
+                journal.verify_and_record_slh_dsa_contingency_atomic(
                     "arkhe-mainnet",
-                    1,
-                    payload,
+                    2,
+                    &canonical_ep2,
                     &kp.public.key_bytes,
-                    &sig.sig_bytes,
+                    &sig_ep2.sig_bytes,
                     b"",
                     commitment,
                     1_770_000_100,
+                    &trust_policy,
+                    Some(&rotation_params),
                 ),
                 Err(ReplayJournalError::InvalidInput("fips205_context"))
             ));
 
             // Assinatura adulterada é rejeitada antes de persistir.
-            let mut bad_sig = sig.sig_bytes.clone();
+            let mut bad_sig = sig_ep2.sig_bytes.clone();
             bad_sig[0] ^= 0xff;
             assert!(matches!(
-                journal.verify_and_record_slh_dsa_contingency_envelope(
+                journal.verify_and_record_slh_dsa_contingency_atomic(
                     "arkhe-mainnet",
-                    1,
-                    payload,
+                    2,
+                    &canonical_ep2,
                     &kp.public.key_bytes,
                     &bad_sig,
                     ctx,
                     commitment,
                     1_770_000_100,
+                    &trust_policy,
+                    Some(&rotation_params),
                 ),
                 Err(ReplayJournalError::InvalidSlhDsaEnvelope(_))
             ));
             assert_eq!(journal.slh_dsa_contingency_count().unwrap(), 0);
+            assert_eq!(journal.slh_dsa_emergency_rotation_count().unwrap(), 0);
 
-            // Registro válido é verificado off-chain e persistido atomicamente no WAL.
-            let entry = journal
-                .verify_and_record_slh_dsa_contingency_envelope(
+            // Registro válido é verificado off-chain e persistido atomicamente em ambas as tabelas WAL.
+            let (entry, rotation_recorded) = journal
+                .verify_and_record_slh_dsa_contingency_atomic(
                     "arkhe-mainnet",
-                    1,
-                    payload,
+                    2,
+                    &canonical_ep2,
                     &kp.public.key_bytes,
-                    &sig.sig_bytes,
+                    &sig_ep2.sig_bytes,
                     ctx,
                     commitment,
                     1_770_000_100,
+                    &trust_policy,
+                    Some(&rotation_params),
                 )
                 .expect("primeiro envelope SLH-DSA-128s válido deve ser persistido");
+            assert!(rotation_recorded);
             assert!(journal
-                .has_slh_dsa_rotation_epoch("arkhe-mainnet", 1)
+                .has_slh_dsa_rotation_epoch("arkhe-mainnet", 2)
                 .unwrap());
             assert!(journal
                 .has_slh_dsa_envelope_hash(&entry.envelope_hash)
                 .unwrap());
+            assert!(journal
+                .has_slh_dsa_rotation_envelope(&entry.envelope_hash)
+                .unwrap());
             assert_eq!(journal.slh_dsa_contingency_count().unwrap(), 1);
+            assert_eq!(journal.slh_dsa_emergency_rotation_count().unwrap(), 1);
             entry
         };
 
         // Reabre o banco simulando reinício do processo L4.
         let mut reopened = GovernanceReplayJournal::open(&db_path).unwrap();
         assert_eq!(reopened.slh_dsa_contingency_count().unwrap(), 1);
+        assert_eq!(reopened.slh_dsa_emergency_rotation_count().unwrap(), 1);
         assert!(reopened
-            .has_slh_dsa_rotation_epoch("arkhe-mainnet", 1)
+            .has_slh_dsa_rotation_epoch("arkhe-mainnet", 2)
             .unwrap());
         assert!(reopened
             .has_slh_dsa_envelope_hash(&recorded_entry.envelope_hash)
@@ -1489,18 +1797,18 @@ mod tests {
 
         // Repetição da mesma (chain_id, rotation_epoch) com outro envelope_hash falha.
         let mut same_epoch_other_hash = recorded_entry.clone();
-        same_epoch_other_hash.envelope_hash = "other-envelope-hash-epoch-1".to_string();
+        same_epoch_other_hash.envelope_hash = "other-envelope-hash-epoch-2".to_string();
         assert_eq!(
             reopened.record_slh_dsa_contingency_envelope(&same_epoch_other_hash),
             Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
                 chain_id: "arkhe-mainnet".to_string(),
-                rotation_epoch: 1,
+                rotation_epoch: 2,
             })
         );
 
         // Repetição do mesmo envelope_hash em outra época/chain falha.
         let mut same_hash_other_epoch = recorded_entry.clone();
-        same_hash_other_epoch.rotation_epoch = 2;
+        same_hash_other_epoch.rotation_epoch = 3;
         assert_eq!(
             reopened.record_slh_dsa_contingency_envelope(&same_hash_other_epoch),
             Err(ReplayJournalError::DuplicateEnvelopeHash(
@@ -1508,25 +1816,50 @@ mod tests {
             ))
         );
 
-        // Nova época distinta com novo envelope válido é aceita.
-        let payload_epoch2 = b"arkhe-constitutional-contingency-rotation-epoch-2";
-        let sig2 = kp
-            .sign_deterministic_with_context(payload_epoch2, ctx)
-            .expect("assinatura SLH-DSA-128s época 2");
-        let commitment2 = *blake3::hash(b"slh-dsa-quorum-root-epoch-2").as_bytes();
-        reopened
-            .verify_and_record_slh_dsa_contingency_envelope(
+        // Época regressiva (rotation_epoch = 1 após época 2) falha com NonMonotonicRotationEpoch.
+        let mut regressive_entry = recorded_entry.clone();
+        regressive_entry.rotation_epoch = 1;
+        regressive_entry.envelope_hash = "regressive-envelope-hash-epoch-1".to_string();
+        assert_eq!(
+            reopened.record_slh_dsa_contingency_envelope(&regressive_entry),
+            Err(ReplayJournalError::NonMonotonicRotationEpoch {
+                chain_id: "arkhe-mainnet".to_string(),
+                rotation_epoch: 1,
+                max_recorded_epoch: 2,
+            })
+        );
+        assert_eq!(reopened.slh_dsa_contingency_count().unwrap(), 1);
+
+        // Nova época estritamente maior (rotation_epoch = 3) com payload canônico válido é aceita.
+        let commitment3 = *blake3::hash(b"slh-dsa-quorum-root-epoch-3").as_bytes();
+        let canonical_ep3 = SlhDsaContingencyCanonicalPayload {
+            chain_id: "arkhe-mainnet".to_string(),
+            rotation_epoch: 3,
+            quorum_root_commitment: commitment3,
+            new_validator_set_hash: None,
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        let sig3 = kp
+            .sign_deterministic_with_context(&canonical_ep3, ctx)
+            .expect("assinatura SLH-DSA-128s época 3");
+        let (_, rotation_recorded_3) = reopened
+            .verify_and_record_slh_dsa_contingency_atomic(
                 "arkhe-mainnet",
-                2,
-                payload_epoch2,
+                3,
+                &canonical_ep3,
                 &kp.public.key_bytes,
-                &sig2.sig_bytes,
+                &sig3.sig_bytes,
                 ctx,
-                commitment2,
+                commitment3,
                 1_770_000_200,
+                &trust_policy,
+                None,
             )
-            .expect("época 2 com envelope distinto deve passar");
+            .expect("época 3 com envelope canônico distinto deve passar");
+        assert!(!rotation_recorded_3);
         assert_eq!(reopened.slh_dsa_contingency_count().unwrap(), 2);
+        assert_eq!(reopened.slh_dsa_emergency_rotation_count().unwrap(), 1);
     }
 
     #[test]

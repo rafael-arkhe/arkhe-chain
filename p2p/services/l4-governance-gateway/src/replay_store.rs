@@ -220,36 +220,6 @@ impl PersistentReplayStore {
         Ok(())
     }
 
-    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
-    /// `SLH-DSA-SHA2-128s` no diário SQLite WAL com proteção anti-replay por
-    /// `envelope_hash` e `(chain_id, rotation_epoch)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_record_slh_dsa_contingency_envelope(
-        &mut self,
-        chain_id: &str,
-        rotation_epoch: u64,
-        payload: &[u8],
-        public_key: &[u8],
-        signature: &[u8],
-        fips205_context: &[u8],
-        quorum_root_commitment: [u8; 32],
-        recorded_at: u64,
-    ) -> Result<SlhDsaContingencyEntry, ReplayError> {
-        let entry = self
-            .journal
-            .verify_and_record_slh_dsa_contingency_envelope(
-                chain_id,
-                rotation_epoch,
-                payload,
-                public_key,
-                signature,
-                fips205_context,
-                quorum_root_commitment,
-                recorded_at,
-            )?;
-        Ok(entry)
-    }
-
     /// Registra atomicamente uma rotação emergencial constitucional SLH-DSA (I-WG-06)
     /// impondo unicidade por `envelope_hash` e `(chain_id, rotation_epoch)`.
     #[allow(clippy::too_many_arguments)]

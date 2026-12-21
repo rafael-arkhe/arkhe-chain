@@ -359,18 +359,19 @@ pub struct SlhDsaContingencyResponse {
     pub emergency_rotation_recorded: bool,
 }
 
-struct ParsedSlhDsaContingency {
-    contingency_request: VerifyAndRecordSlhDsaContingencyRequest,
-    emergency_rotation: Option<(String, String)>,
-}
-
 fn parse_slh_dsa_contingency_request(
     req: SlhDsaContingencyRequest,
     default_issuer: &str,
-) -> Result<ParsedSlhDsaContingency, GatewayError> {
+    trust_policy: &SlhDsaContingencyTrustPolicy,
+) -> Result<VerifyAndRecordSlhDsaContingencyRequest, GatewayError> {
     if req.chain_id.trim().is_empty() {
         return Err(GatewayError::InvalidRequest(
             "chain_id é obrigatório".to_string(),
+        ));
+    }
+    if req.rotation_epoch == 0 {
+        return Err(GatewayError::InvalidRequest(
+            "rotation_epoch deve ser > 0".to_string(),
         ));
     }
     if req.fips205_context.trim().is_empty() || req.fips205_context.len() > 255 {
@@ -405,11 +406,6 @@ fn parse_slh_dsa_contingency_request(
                 "new_validator_set_hash não pode ser vazio quando informado".to_string(),
             ));
         }
-        if req.rotation_epoch == 0 {
-            return Err(GatewayError::InvalidRequest(
-                "rotation_epoch deve ser > 0 para registrar rotação emergencial".to_string(),
-            ));
-        }
         let issuer = req
             .issuer
             .as_deref()
@@ -417,7 +413,10 @@ fn parse_slh_dsa_contingency_request(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_issuer)
             .to_string();
-        Some((trimmed, issuer))
+        Some(SlhDsaEmergencyRotationParams {
+            new_validator_set_hash: trimmed,
+            issuer,
+        })
     } else {
         None
     };
@@ -427,24 +426,16 @@ fn parse_slh_dsa_contingency_request(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    Ok(ParsedSlhDsaContingency {
-        contingency_request: VerifyAndRecordSlhDsaContingencyRequest {
-            chain_id: req.chain_id,
-            rotation_epoch: req.rotation_epoch,
-            payload,
-            public_key,
-            signature,
-            fips205_context: req.fips205_context.into_bytes(),
-            quorum_root_commitment,
-            recorded_at,
-            trust_policy: SlhDsaContingencyTrustPolicy::fail_closed(),
-            emergency_rotation: emergency_rotation.as_ref().map(|(valset_hash, issuer)| {
-                SlhDsaEmergencyRotationParams {
-                    new_validator_set_hash: valset_hash.clone(),
-                    issuer: issuer.clone(),
-                }
-            }),
-        },
+    Ok(VerifyAndRecordSlhDsaContingencyRequest {
+        chain_id: req.chain_id,
+        rotation_epoch: req.rotation_epoch,
+        payload,
+        public_key,
+        signature,
+        fips205_context: req.fips205_context.into_bytes(),
+        quorum_root_commitment,
+        recorded_at,
+        trust_policy: trust_policy.clone(),
         emergency_rotation,
     })
 }
@@ -822,36 +813,19 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         })
     }
 
-    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
-    /// SLH-DSA-SHA2-128s no diário SQLite WAL (variante síncrona).
+    /// Verifica off-chain (política fail-closed, payload canônico e FIPS 205) e persiste
+    /// atomicamente envelope de contingência e eventual rotação emergencial `SLH-DSA-SHA2-128s`
+    /// em uma única transação SQLite WAL `BEGIN IMMEDIATE` (variante síncrona).
     pub fn submit_slh_dsa_contingency(
         &self,
         req: SlhDsaContingencyRequest,
     ) -> Result<SlhDsaContingencyResponse, GatewayError> {
-        let parsed = parse_slh_dsa_contingency_request(req, self.gateway_id())?;
-        let entry = self
+        let request =
+            parse_slh_dsa_contingency_request(req, self.gateway_id(), &self.slh_dsa_trust_policy)?;
+        let (entry, emergency_rotation_recorded) = self
             .journal
-            .verify_and_record_slh_dsa_contingency_blocking(parsed.contingency_request)
+            .verify_and_record_slh_dsa_contingency_atomic_blocking(request)
             .map_err(map_journal_error)?;
-
-        let emergency_rotation_recorded = if let Some((new_validator_set_hash, issuer)) =
-            parsed.emergency_rotation
-        {
-            self.journal
-                .record_slh_dsa_emergency_rotation_blocking(RecordSlhDsaEmergencyRotationRequest {
-                    chain_id: entry.chain_id.clone(),
-                    rotation_epoch: entry.rotation_epoch,
-                    envelope_hash: entry.envelope_hash.clone(),
-                    slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
-                    new_validator_set_hash,
-                    recorded_at: entry.recorded_at,
-                    issuer,
-                })
-                .map_err(map_journal_error)?;
-            true
-        } else {
-            false
-        };
 
         Ok(SlhDsaContingencyResponse {
             entry,
@@ -859,37 +833,20 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         })
     }
 
-    /// Verifica off-chain (FIPS 205) e persiste atomicamente um envelope de contingência
-    /// SLH-DSA-SHA2-128s no diário SQLite WAL (variante assíncrona).
+    /// Verifica off-chain (política fail-closed, payload canônico e FIPS 205) e persiste
+    /// atomicamente envelope de contingência e eventual rotação emergencial `SLH-DSA-SHA2-128s`
+    /// em uma única transação SQLite WAL `BEGIN IMMEDIATE` (variante assíncrona).
     pub async fn submit_slh_dsa_contingency_async(
         &self,
         req: SlhDsaContingencyRequest,
     ) -> Result<SlhDsaContingencyResponse, GatewayError> {
-        let parsed = parse_slh_dsa_contingency_request(req, self.gateway_id())?;
-        let entry = self
+        let request =
+            parse_slh_dsa_contingency_request(req, self.gateway_id(), &self.slh_dsa_trust_policy)?;
+        let (entry, emergency_rotation_recorded) = self
             .journal
-            .verify_and_record_slh_dsa_contingency(parsed.contingency_request)
+            .verify_and_record_slh_dsa_contingency_atomic(request)
             .await
             .map_err(map_journal_error)?;
-
-        let emergency_rotation_recorded =
-            if let Some((new_validator_set_hash, issuer)) = parsed.emergency_rotation {
-                self.journal
-                    .record_slh_dsa_emergency_rotation(RecordSlhDsaEmergencyRotationRequest {
-                        chain_id: entry.chain_id.clone(),
-                        rotation_epoch: entry.rotation_epoch,
-                        envelope_hash: entry.envelope_hash.clone(),
-                        slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
-                        new_validator_set_hash,
-                        recorded_at: entry.recorded_at,
-                        issuer,
-                    })
-                    .await
-                    .map_err(map_journal_error)?;
-                true
-            } else {
-                false
-            };
 
         Ok(SlhDsaContingencyResponse {
             entry,
