@@ -10,10 +10,10 @@
 use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
 use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
-use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
+use arkhe_ask::providers::local_serving::select_llm_from_env;
 use arkhe_ask::providers::pgvector::PgVectorStore;
-use arkhe_ask::providers::{EchoProvider, InMemoryStore};
+use arkhe_ask::providers::InMemoryStore;
 use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
     RekorSubmitter, RekorWitnessStore,
@@ -171,17 +171,7 @@ fn dev_corpus() -> Vec<StoredChunk> {
 }
 
 fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
-    match AzureOpenAiProvider::from_env() {
-        Ok(provider) => {
-            tracing::info!(provider = "azure-openai", "configured LLM provider");
-            let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
-            (Box::new(provider), Some(embedder))
-        }
-        Err(reason) => {
-            tracing::warn!(provider = "grounded-echo", %reason, "falling back to grounded echo provider");
-            (Box::new(EchoProvider), None)
-        }
-    }
+    select_llm_from_env()
 }
 
 fn select_store(
