@@ -36,7 +36,9 @@ def _valid_madr_body(title: str, status: str = "Aceito") -> str:
 def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     adr_dir = root / "docs/adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
-    (root / ADR_TEMPLATE_REL_PATH).write_text(_valid_madr_body("ADR-XXXX — Template"), encoding="utf-8")
+    (root / ADR_TEMPLATE_REL_PATH).write_text(
+        _valid_madr_body("ADR-XXXX — Template"), encoding="utf-8"
+    )
     table = [
         "# Catálogo Mestre de ADRs",
         "",

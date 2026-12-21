@@ -83,7 +83,10 @@ VALID_ADR_STATUSES = frozenset(
 REQUIRED_ADR_SECTION_MATCHERS = (
     ("Contexto", ("contexto", "context")),
     ("Decisão", ("decisão", "decisao", "decision")),
-    ("Alternativas Rejeitadas", ("alternativas rejeitadas", "alternativas", "rejected alternatives")),
+    (
+        "Alternativas Rejeitadas",
+        ("alternativas rejeitadas", "alternativas", "rejected alternatives"),
+    ),
     ("Consequências", ("consequências", "consequencias", "consequences")),
     (
         "Validação e Testes Consumidores",
