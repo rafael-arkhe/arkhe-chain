@@ -882,3 +882,126 @@ test('test_avaliacoes_ui_roleplay_section_a11y_ptbr_and_observability_wiring', (
   assert.ok(src.includes('INDETERMINATE'), 'UI deve mapear veredito INDETERMINATE em pt-BR');
 });
 
+test('test_avaliacoes_ui_roleplay_verification_failures_use_error_notice_and_reset_key_input', async () => {
+  const {
+    resolveRoleplayVerificationFeedback,
+    readGovernancePemFile,
+    MAX_GOVERNANCE_PEM_BYTES,
+  } = await import('../lib/client.ts');
+
+  // 1. Contrato puro: falhas de verificação de recibo e cadeia devem rotear para channel='error'
+  const receiptFail = resolveRoleplayVerificationFeedback('receipt', {
+    valid: false,
+    reason: 'Assinatura Ed25519 inválida.',
+  });
+  assert.equal(receiptFail.channel, 'error');
+  assert.match(receiptFail.message, /Verificação falhou: Assinatura Ed25519 inválida\./);
+  assert.match(receiptFail.liveMessage, /^Erro: /);
+
+  const receiptOk = resolveRoleplayVerificationFeedback('receipt', {
+    valid: true,
+    reason: 'ok',
+  });
+  assert.equal(receiptOk.channel, 'success');
+  assert.match(receiptOk.message, /verificado com assinatura e encadeamento válidos/);
+
+  const chainFail = resolveRoleplayVerificationFeedback('chain', {
+    valid: false,
+    reason: 'Elo #2 divergente.',
+  });
+  assert.equal(chainFail.channel, 'error');
+  assert.match(chainFail.message, /Falha na integridade da cadeia: Elo #2 divergente\./);
+  assert.match(chainFail.liveMessage, /^Erro: /);
+
+  const chainOk = resolveRoleplayVerificationFeedback('chain', {
+    valid: true,
+    reason: 'Todos os elos verificados.',
+  });
+  assert.equal(chainOk.channel, 'success');
+  assert.match(chainOk.message, /Cadeia de recibos íntegra: Todos os elos verificados\./);
+
+  // 2. Contrato puro de leitura de chave PEM
+  const validPem = await readGovernancePemFile({
+    size: 128,
+    text: async () => '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+  });
+  assert.equal(validPem.ok, true);
+  assert.match(validPem.pem, /BEGIN PRIVATE KEY/);
+
+  const oversizedPem = await readGovernancePemFile({
+    size: MAX_GOVERNANCE_PEM_BYTES + 1,
+    text: async () => 'x',
+  });
+  assert.equal(oversizedPem.ok, false);
+  assert.match(oversizedPem.error, /2 KiB/);
+
+  const missingPem = await readGovernancePemFile(null);
+  assert.equal(missingPem.ok, false);
+
+  const unreadablePem = await readGovernancePemFile({
+    size: 64,
+    text: async () => {
+      throw new Error('EIO');
+    },
+  });
+  assert.equal(unreadablePem.ok, false);
+
+  // 3. Consumidor UI (app/avaliacoes/page.tsx): falhas vão para <Notice error> (setError) e nunca setSuccess
+  const src = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.ok(
+    src.includes('resolveRoleplayVerificationFeedback'),
+    'app/avaliacoes/page.tsx deve consumir resolveRoleplayVerificationFeedback',
+  );
+  assert.ok(
+    src.includes('readGovernancePemFile'),
+    'app/avaliacoes/page.tsx deve consumir readGovernancePemFile',
+  );
+
+  // Banner de erro deve usar <Notice error>
+  assert.ok(
+    src.includes('{error&&<Notice error>{error}</Notice>}') || src.includes('<Notice error>{error}</Notice>'),
+    'app/avaliacoes/page.tsx deve renderizar erros em <Notice error>',
+  );
+
+  // verifyStoredReceipt e verifyRoleplayChainNow não podem chamar setSuccess(msg) incondicionalmente
+  const verifyReceiptMatch = src.match(/async function verifyStoredReceipt\b[\s\S]*?(?=async function verifyRoleplayChainNow\b)/);
+  assert.ok(verifyReceiptMatch, 'verifyStoredReceipt deve existir em app/avaliacoes/page.tsx');
+  assert.equal(
+    /setSuccess\s*\(\s*msg\s*\)/.test(verifyReceiptMatch[0]),
+    false,
+    'verifyStoredReceipt não pode chamar setSuccess(msg) incondicionalmente em falhas de verificação',
+  );
+
+  const verifyChainMatch = src.match(/async function verifyRoleplayChainNow\b[\s\S]*?(?=return <>)/);
+  assert.ok(verifyChainMatch, 'verifyRoleplayChainNow deve existir em app/avaliacoes/page.tsx');
+  assert.equal(
+    /setSuccess\s*\(\s*msg\s*\)/.test(verifyChainMatch[0]),
+    false,
+    'verifyRoleplayChainNow não pode chamar setSuccess(msg) incondicionalmente em falhas de integridade da cadeia',
+  );
+
+  // Roteamento explícito de channel === 'error' para setError(...) e limpeza de setSuccess('')
+  assert.match(
+    src,
+    /feedback\.channel\s*===\s*'error'[\s\S]{0,120}setError\(\s*feedback\.message\s*\)[\s\S]{0,80}setSuccess\(\s*''\s*\)/,
+    'Falha de verificação (channel === error) deve chamar setError(feedback.message) e limpar setSuccess',
+  );
+
+  // Inputs .pem (#evaluation-key e #roleplay-n1-key) devem limpar event.target.value = ''
+  assert.match(
+    src,
+    /event\.target\.value\s*=\s*''/,
+    'Handler de chave PEM deve limpar event.target.value = "" para permitir reenvio do mesmo arquivo',
+  );
+  assert.match(
+    src,
+    /id="evaluation-key"[^>]*accept="\.pem"[^>]*onChange=\{handleGovernancePemChange\}/,
+    '#evaluation-key deve usar handleGovernancePemChange com reset de input',
+  );
+  assert.match(
+    src,
+    /id="roleplay-n1-key"[^>]*accept="\.pem"[^>]*onChange=\{handleGovernancePemChange\}/,
+    '#roleplay-n1-key deve usar handleGovernancePemChange com reset de input',
+  );
+});
+
