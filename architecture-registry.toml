@@ -783,6 +783,7 @@ allowed_path_prefixes = [
     "docs/adr/",
     "docs/ARCHITECTURE.md",
     "architecture-registry.toml",
+    "scripts/check_architecture.py",
     "scripts/check_architecture_registry.py",
     "scripts/tests/test_architecture_registry.py",
     "contracts/cosmwasm/receipt-anchor/trust-declaration.json",
