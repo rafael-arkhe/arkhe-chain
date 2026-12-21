@@ -595,6 +595,93 @@ def diff_proto_compatibility(base_proto: str, head_proto: str) -> list[ProtoBrea
     return diffs
 
 
+def check_proto_breaking_against_ref(
+    chain_dir: Path,
+    base_ref: str,
+    *,
+    allow_breaking: bool = False,
+) -> tuple[int, dict[str, object]]:
+    """Compara `federation.proto` atual contra `<base_ref>` via git sob regras WIRE_JSON."""
+    resolved_chain = chain_dir.resolve()
+    head_proto_path = resolved_chain / CANONICAL_PROTO_RELPATH
+    buf_yaml_path = resolved_chain / CANONICAL_BUF_YAML_RELPATH
+
+    if not head_proto_path.is_file():
+        diff = ProtoBreakingDiff(
+            code="PROTO_FILE_MISSING",
+            symbol=CANONICAL_PROTO_RELPATH,
+            detail=f"arquivo Protobuf canônico ausente: {head_proto_path}",
+        )
+        return 1, {
+            "schema_version": PROTO_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "buf_yaml_present": buf_yaml_path.is_file(),
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    if _git_rev_parse_commit(resolved_chain, base_ref) is None:
+        diff = ProtoBreakingDiff(
+            code="PROTO_INVALID_BASE_REF",
+            symbol=base_ref,
+            detail=f"base_ref inválido ou inacessível no git em {resolved_chain}: '{base_ref}'",
+        )
+        return 1, {
+            "schema_version": PROTO_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "buf_yaml_present": buf_yaml_path.is_file(),
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    show_proc = subprocess.run(
+        ["git", "-C", str(resolved_chain), "show", f"{base_ref}:{CANONICAL_PROTO_RELPATH}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if show_proc.returncode != 0:
+        diff = ProtoBreakingDiff(
+            code="PROTO_INVALID_BASE_REF",
+            symbol=f"{base_ref}:{CANONICAL_PROTO_RELPATH}",
+            detail=f"falha ao ler {base_ref}:{CANONICAL_PROTO_RELPATH}: {show_proc.stderr.strip()}",
+        )
+        return 1, {
+            "schema_version": PROTO_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "buf_yaml_present": buf_yaml_path.is_file(),
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    base_content = show_proc.stdout
+    head_content = head_proto_path.read_text(encoding="utf-8")
+    diffs = diff_proto_compatibility(base_content, head_content)
+
+    if not diffs:
+        status = "ok"
+        rc = 0
+    elif allow_breaking:
+        status = "breaking_allowed"
+        rc = 0
+    else:
+        status = "breaking_rejected"
+        rc = 1
+
+    return rc, {
+        "schema_version": PROTO_BREAKING_SCHEMA_VERSION,
+        "status": status,
+        "base_ref": base_ref,
+        "allow_breaking": allow_breaking,
+        "buf_yaml_present": buf_yaml_path.is_file(),
+        "proto_sha256": sha256_file(head_proto_path),
+        "breaking_changes": [item.to_dict() for item in diffs],
+    }
+
+
 def validate_ood_hold_state_contract(
     proto_content: str,
     lib_rs_content: str | None = None,
@@ -896,13 +983,21 @@ def _discover_quadratic_agi_dir(arkhe_dir: Path, chain_dir: Path) -> Path | None
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Verify canonical Protobuf contract parity and cross-repo arkhe-federation-proto "
-            "pin convergence across arkhe, arkhe-chain, and quadratic-agi."
+            "Verify canonical Protobuf contract parity, WIRE_JSON breaking-change compatibility, "
+            "and cross-repo arkhe-federation-proto pin convergence across arkhe, arkhe-chain, and quadratic-agi."
         )
     )
-    parser.add_argument("arkhe_repo_dir", help="Path to local rafael-arkhe/arkhe checkout")
     parser.add_argument(
-        "arkhe_chain_repo_dir", help="Path to local rafael-arkhe/arkhe-chain checkout"
+        "arkhe_repo_dir",
+        nargs="?",
+        default=None,
+        help="Path to local rafael-arkhe/arkhe checkout (optional when using --check-breaking standalone)",
+    )
+    parser.add_argument(
+        "arkhe_chain_repo_dir",
+        nargs="?",
+        default=None,
+        help="Path to local rafael-arkhe/arkhe-chain checkout",
     )
     parser.add_argument(
         "quadratic_agi_repo_dir",
@@ -917,9 +1012,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit path to local rafael-arkhe/quadratic-agi checkout",
     )
     parser.add_argument(
+        "--chain-dir",
+        default=None,
+        help="Path to local rafael-arkhe/arkhe-chain checkout (default: repository root when using --check-breaking)",
+    )
+    parser.add_argument(
         "--min-canonical-sha",
         default=None,
         help="Override minimum canonical commit SHA for integration/arkhe-federation-proto",
+    )
+    parser.add_argument(
+        "--check-breaking",
+        metavar="BASE_REF",
+        default=None,
+        help="Compare federation.proto against BASE_REF under WIRE_JSON breaking-change rules.",
+    )
+    parser.add_argument(
+        "--allow-breaking",
+        action="store_true",
+        help=(
+            "Explicit override for Protobuf breaking changes in --check-breaking "
+            f"(triggered in CI only with PR label `{BREAKING_OVERRIDE_LABEL}`)."
+        ),
     )
     return parser
 
@@ -928,8 +1042,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.arkhe_repo_dir is None:
+        if args.check_breaking is None:
+            parser.error(
+                "arkhe_repo_dir and arkhe_chain_repo_dir are required unless --check-breaking is specified"
+            )
+        default_chain_dir = Path(__file__).resolve().parent.parent
+        chain_dir = Path(args.chain_dir or default_chain_dir).resolve()
+        rc, report = check_proto_breaking_against_ref(
+            chain_dir,
+            args.check_breaking,
+            allow_breaking=args.allow_breaking,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        if rc != 0:
+            print(
+                f"FAIL: quebra retroativa detectada em {CANONICAL_PROTO_RELPATH} contra {args.check_breaking} "
+                f"(use --allow-breaking / label `{BREAKING_OVERRIDE_LABEL}` para dispensa explícita).",
+                file=sys.stderr,
+            )
+        elif report["status"] == "breaking_allowed":
+            print(
+                f"AVISO: quebras em {CANONICAL_PROTO_RELPATH} dispensadas via --allow-breaking ({BREAKING_OVERRIDE_LABEL}).",
+                file=sys.stderr,
+            )
+        return rc
+
+    if args.arkhe_chain_repo_dir is None:
+        parser.error("arkhe_chain_repo_dir is required when arkhe_repo_dir is provided")
+
     arkhe_dir = Path(args.arkhe_repo_dir).resolve()
-    chain_dir = Path(args.arkhe_chain_repo_dir).resolve()
+    chain_dir = Path(args.chain_dir or args.arkhe_chain_repo_dir).resolve()
     explicit_quadratic = args.quadratic_agi_dir_flag or args.quadratic_agi_repo_dir
     quadratic_dir = (
         Path(explicit_quadratic).resolve()
@@ -1023,28 +1166,39 @@ def main(argv: list[str] | None = None) -> int:
     if not compose_path.is_file():
         errors.append(f"missing Docker Compose manifest: {compose_path}")
 
+    breaking_report: dict[str, object] | None = None
+    if args.check_breaking is not None:
+        breaking_rc, breaking_report = check_proto_breaking_against_ref(
+            chain_dir,
+            args.check_breaking,
+            allow_breaking=args.allow_breaking,
+        )
+        if breaking_rc != 0:
+            for item in breaking_report.get("breaking_changes", []):
+                if isinstance(item, dict):
+                    errors.append(f"proto breaking ({item.get('code')}): {item.get('detail')}")
+
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)
         return 1
 
-    print(
-        json.dumps(
-            {
-                "status": "ok",
-                "proto_sha256": sha256_file(chain_proto),
-                "required_messages": len(REQUIRED_MESSAGES),
-                "required_services": len(REQUIRED_SERVICES),
-                "ood_hold_state_variants": len(REQUIRED_OOD_HOLD_STATE_VARIANTS),
-                "ood_hold_state_messages": len(REQUIRED_OOD_HOLD_STATE_MESSAGES),
-                "duplicate_arkhe_protos": 0,
-                "orphan_runtime_reference_removed": True,
-                "compose_manifest": str(compose_path),
-                "min_canonical_proto_sha": min_canonical_sha,
-                "pinned_proto_revs": observed_pins,
-            }
-        )
-    )
+    output_payload: dict[str, object] = {
+        "status": "ok",
+        "proto_sha256": sha256_file(chain_proto),
+        "required_messages": len(REQUIRED_MESSAGES),
+        "required_services": len(REQUIRED_SERVICES),
+        "ood_hold_state_variants": len(REQUIRED_OOD_HOLD_STATE_VARIANTS),
+        "ood_hold_state_messages": len(REQUIRED_OOD_HOLD_STATE_MESSAGES),
+        "duplicate_arkhe_protos": 0,
+        "orphan_runtime_reference_removed": True,
+        "compose_manifest": str(compose_path),
+        "min_canonical_proto_sha": min_canonical_sha,
+        "pinned_proto_revs": observed_pins,
+    }
+    if breaking_report is not None:
+        output_payload["breaking_check"] = breaking_report
+    print(json.dumps(output_payload))
     return 0
 
 

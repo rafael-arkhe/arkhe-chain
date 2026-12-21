@@ -82,6 +82,34 @@ jobs:
       check_abi_export_script: contracts/agievm/scripts/export_abis.py
       timeout_minutes: 15
 
+  agievm-abi-breaking-gate:
+    name: AGIEVM ABI Breaking-Change Compatibility Gate
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with full history for base_ref diff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run ABI compatibility tests and breaking-change gate
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          ALLOW_BREAKING: ${{ contains(github.event.pull_request.labels.*.name, 'contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest contracts/agievm/scripts/test_export_abis_compat.py -v
+          args=(--check-breaking "${BASE_REF}")
+          if [ "${ALLOW_BREAKING}" = "true" ]; then
+            args+=(--allow-breaking)
+          fi
+          python3 contracts/agievm/scripts/export_abis.py "${args[@]}"
+
   agievm-unified-tee-and-golden-vectors:
     name: Unified TEE Verifier, Cross-VM Golden Vectors & Runtime Anvil E2E
     needs: changes

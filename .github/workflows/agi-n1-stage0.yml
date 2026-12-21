@@ -76,6 +76,31 @@ jobs:
       check_abi_export_script: contracts/agi-n1/scripts/export_abis.py
       timeout_minutes: 15
 
+  agi-n1-abi-breaking-gate:
+    name: AGI-N1 ABI Breaking-Change Compatibility Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with full history for base_ref diff
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run AGI-N1 ABI breaking-change gate
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          ALLOW_BREAKING: ${{ contains(github.event.pull_request.labels.*.name, 'contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          args=(--check-breaking "${BASE_REF}")
+          if [ "${ALLOW_BREAKING}" = "true" ]; then
+            args+=(--allow-breaking)
+          fi
+          python3 contracts/agi-n1/scripts/export_abis.py "${args[@]}"
+
   agi-n1-copilot-python:
     name: AGI-N1 Copilot Shim Contract Tests (Python)
     runs-on: ubuntu-latest

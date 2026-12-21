@@ -363,6 +363,74 @@ class VerifyFederationContractTest(unittest.TestCase):
     def test_breaking_field_tag_change_rejected(self) -> None:
         test_breaking_field_tag_change_rejected()
 
+    def test_cli_check_breaking_git_ref_and_buf_yaml(self) -> None:
+        buf_yaml = REPO_ROOT / contract.CANONICAL_BUF_YAML_RELPATH
+        self.assertTrue(buf_yaml.is_file(), f"buf.yaml canônico ausente: {buf_yaml}")
+        self.assertIn("WIRE_JSON", buf_yaml.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_dir = Path(tmp) / "arkhe-chain"
+            shutil.copy2(
+                REPO_ROOT / PROTO_REL,
+                _write_file(chain_dir, str(PROTO_REL), ""),
+            )
+            shutil.copy2(
+                buf_yaml,
+                _write_file(chain_dir, contract.CANONICAL_BUF_YAML_RELPATH, ""),
+            )
+            _git(chain_dir, "init")
+            _git(chain_dir, "config", "user.name", "Arkhe Test")
+            _git(chain_dir, "config", "user.email", "test@arkhe.local")
+            _git(chain_dir, "add", ".")
+            _git(chain_dir, "commit", "-m", "chore: base proto")
+            base_sha = _git(chain_dir, "rev-parse", "HEAD")
+
+            # 1. Sem alterações -> exit 0, status ok.
+            rc, stdout, stderr = _run_main(
+                ["--check-breaking", base_sha, "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertTrue(payload["buf_yaml_present"])
+
+            # 2. Renumeração de tag -> exit 1 sem --allow-breaking.
+            proto_path = chain_dir / PROTO_REL
+            original = proto_path.read_text(encoding="utf-8")
+            proto_path.write_text(
+                original.replace("string prompt = 9;", "string prompt = 99;", 1),
+                encoding="utf-8",
+            )
+            rc, stdout, stderr = _run_main(
+                ["--check-breaking", base_sha, "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "breaking_rejected")
+            self.assertTrue(
+                any(
+                    item["code"] == "PROTO_FIELD_TAG_CHANGED"
+                    for item in payload["breaking_changes"]
+                )
+            )
+
+            # 3. Com --allow-breaking -> exit 0, status breaking_allowed.
+            rc_allow, stdout_allow, _stderr_allow = _run_main(
+                ["--check-breaking", base_sha, "--allow-breaking", "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc_allow, 0)
+            self.assertEqual(json.loads(stdout_allow)["status"], "breaking_allowed")
+
+            # 4. base_ref inexistente -> fail-closed (PROTO_INVALID_BASE_REF).
+            rc_bad, stdout_bad, _ = _run_main(
+                ["--check-breaking", "refs/heads/nonexistent-ref", "--chain-dir", str(chain_dir)]
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(
+                json.loads(stdout_bad)["breaking_changes"][0]["code"],
+                "PROTO_INVALID_BASE_REF",
+            )
+
     def test_rejects_obsolete_pin_relative_to_canonical_proto_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
