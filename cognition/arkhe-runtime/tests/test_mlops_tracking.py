@@ -626,6 +626,10 @@ def test_mlflow_server_roundtrip_and_dvc_manifest_hash() -> None:
         assert 'profiles: ["mlops"]' in block, f"Serviço '{svc_name}' deve declarar profile mlops"
         assert "healthcheck:" in block, f"Serviço '{svc_name}' deve declarar healthcheck"
         assert ":latest" not in block, f"Serviço '{svc_name}' não pode usar tag mutável :latest"
+        assert ":?" not in block, (
+            f"Serviço opcional '{svc_name}' não deve usar interpolação ':?' que quebra "
+            "`docker compose config -q` fora do perfil mlops"
+        )
 
     assert "MLFLOW_S3_ENDPOINT_URL: http://minio:9000" in mlflow_block
     assert "minio-data:" in compose_text
