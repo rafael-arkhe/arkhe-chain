@@ -666,3 +666,177 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_corrupting_wal() {
+    use arkhe_runtime::{
+        effect_ledger::QuarantineOrderSnapshot, federation::DEFAULT_WAL_FSYNC_CONCURRENCY,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-wal-async-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let wal_path = tmp_dir.join("quarantine_async.wal.ndjson");
+
+    let store = Arc::new(WalQuarantineLedgerStore::open(wal_path.clone()).unwrap());
+    assert_eq!(store.max_fsync_concurrency(), DEFAULT_WAL_FSYNC_CONCURRENCY);
+    assert_eq!(
+        store.available_fsync_permits(),
+        DEFAULT_WAL_FSYNC_CONCURRENCY
+    );
+
+    let make_snapshot = |order_id: &str| QuarantineOrderSnapshot {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: order_id.into(),
+        issuer_hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "async-wal-regression".into(),
+        coherence_score_e6: 120_000,
+        threshold_e6: 750_000,
+        issued_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_000_600,
+        canonical_digest_hex: "aa".repeat(32),
+        signer_public_key_hex: "bb".repeat(32),
+        signature_hex: "cc".repeat(64),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+
+    // 1. Ciclo completo assíncrono: Prepare -> Execute -> ReconciliationRequired -> Progress -> Commit.
+    let prepared = store
+        .prepare_async(
+            make_snapshot("q-async-lifecycle"),
+            vec!["hub-b".into(), "hub-c".into()],
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.state, EffectLedgerState::Prepare);
+    assert_eq!(prepared.fence, 1);
+
+    let executed = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::Execute,
+            vec!["hub-b".into(), "hub-c".into()],
+            vec![],
+            None,
+            None,
+            1_700_000_001,
+        )
+        .await
+        .unwrap();
+    assert_eq!(executed.state, EffectLedgerState::Execute);
+    assert_eq!(executed.fence, 2);
+
+    let reconcile = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::ReconciliationRequired,
+            vec!["hub-b".into(), "hub-c".into()],
+            vec![],
+            None,
+            Some("peers temporariamente indisponíveis".into()),
+            1_700_000_002,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconcile.state, EffectLedgerState::ReconciliationRequired);
+    assert_eq!(reconcile.fence, 3);
+
+    let progress = store
+        .record_reconciliation_progress_async(
+            "q-async-lifecycle",
+            vec!["hub-c".into()],
+            vec!["hub-b".into()],
+            "hub-b confirmado; hub-c ainda pendente".into(),
+            1_700_000_003,
+        )
+        .await
+        .unwrap();
+    assert_eq!(progress.fence, 4);
+    assert_eq!(progress.acked_peer_hub_ids, vec!["hub-b".to_string()]);
+    assert_eq!(progress.pending_peer_hub_ids, vec!["hub-c".to_string()]);
+
+    let committed = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::Commit,
+            vec![],
+            vec!["hub-b".into(), "hub-c".into()],
+            Some("aa".repeat(32)),
+            None,
+            1_700_000_004,
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.state, EffectLedgerState::Commit);
+    assert_eq!(committed.fence, 5);
+
+    // 2. Escritas assíncronas concorrentes em múltiplas ordens preservam integridade do WAL
+    //    e liberam todas as permissões do semáforo ao concluir.
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let store_c = Arc::clone(&store);
+        let order_id = format!("q-async-concurrent-{idx}");
+        let snap = make_snapshot(&order_id);
+        handles.push(tokio::spawn(async move {
+            store_c
+                .prepare_async(snap, vec!["hub-b".into()], 1_700_000_100 + idx as i64)
+                .await
+                .unwrap();
+            store_c
+                .transition_async(
+                    &order_id,
+                    EffectLedgerState::Execute,
+                    vec!["hub-b".into()],
+                    vec![],
+                    None,
+                    None,
+                    1_700_000_200 + idx as i64,
+                )
+                .await
+                .unwrap();
+            store_c
+                .transition_async(
+                    &order_id,
+                    EffectLedgerState::Commit,
+                    vec![],
+                    vec!["hub-b".into()],
+                    Some("aa".repeat(32)),
+                    None,
+                    1_700_000_300 + idx as i64,
+                )
+                .await
+                .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        store.available_fsync_permits(),
+        DEFAULT_WAL_FSYNC_CONCURRENCY,
+        "todas as permissões do semáforo devem ser devolvidas após escritas concorrentes"
+    );
+
+    // 3. Reabertura a partir do disco reidrata todas as 9 entradas com fences intactos.
+    drop(store);
+    let reopened = WalQuarantineLedgerStore::open(wal_path).unwrap();
+    let entries = reopened.list_entries().unwrap();
+    assert_eq!(entries.len(), 9);
+    let lifecycle = reopened.get("q-async-lifecycle").unwrap().unwrap();
+    assert_eq!(lifecycle.state, EffectLedgerState::Commit);
+    assert_eq!(lifecycle.fence, 5);
+    for idx in 0..8usize {
+        let entry = reopened
+            .get(&format!("q-async-concurrent-{idx}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, EffectLedgerState::Commit);
+        assert_eq!(entry.fence, 3);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
