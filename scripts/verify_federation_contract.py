@@ -16,8 +16,14 @@ from pathlib import Path
 
 CANONICAL_CHAIN_REPO_URL = "https://github.com/rafael-arkhe/arkhe-chain"
 CANONICAL_PROTO_CRATE_RELPATH = "integration/arkhe-federation-proto"
+CANONICAL_PROTO_RELPATH = (
+    "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+)
+CANONICAL_BUF_YAML_RELPATH = "integration/arkhe-federation-proto/buf.yaml"
 DEFAULT_MIN_CANONICAL_PROTO_SHA = "99f5102a51da721f136adef7b4166fd79172885d"
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
+BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,420 @@ REQUIRED_SERVICES = [
 
 def _strip_proto_line_comments(content: str) -> str:
     return "\n".join(line.split("//", 1)[0] for line in content.splitlines())
+
+
+def _strip_proto_comments(content: str) -> str:
+    """Remove comentários `//` e `/* ... */` preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    in_string = False
+    quote_char = ""
+    while i < n:
+        ch = content[i]
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                out.append(content[i : i + 2])
+                i += 2
+                continue
+            if ch == quote_char:
+                in_string = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_string = True
+            quote_char = ch
+            out.append(ch)
+            i += 1
+            continue
+        if content[i : i + 2] == "//":
+            while i < n and content[i] != "\n":
+                i += 1
+            continue
+        if content[i : i + 2] == "/*":
+            i += 2
+            while i + 1 < n and content[i : i + 2] != "*/":
+                if content[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+@dataclass(frozen=True)
+class ProtoBreakingDiff:
+    """Divergência incompatível detectada entre o schema Protobuf base e o atual."""
+
+    code: str
+    symbol: str
+    detail: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "symbol": self.symbol,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class ProtoField:
+    """Definição estrutural de campo Protobuf para checagem WIRE_JSON."""
+
+    name: str
+    field_type: str
+    label: str
+    number: int
+
+
+@dataclass(frozen=True)
+class ProtoRpc:
+    """Definição estrutural de método RPC Protobuf."""
+
+    name: str
+    request_type: str
+    response_type: str
+    client_streaming: bool = False
+    server_streaming: bool = False
+
+
+@dataclass(frozen=True)
+class ProtoSchema:
+    """Representação estrutural canônica de um arquivo `.proto`."""
+
+    package: str
+    messages: dict[str, dict[int, ProtoField]]
+    enums: dict[str, dict[int, str]]
+    services: dict[str, dict[str, ProtoRpc]]
+
+
+_PROTO_PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;\s*$")
+_PROTO_BLOCK_HEADER_RE = re.compile(
+    r"^(message|enum|service|oneof)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$"
+)
+_PROTO_ENUM_VALUE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*(?:\[[^\]]*\])?\s*;$")
+_PROTO_MAP_FIELD_RE = re.compile(
+    r"^(map\s*<\s*[^,>]+\s*,\s*[^>]+\s*>)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+)
+_PROTO_FIELD_RE = re.compile(
+    r"^(?:(repeated|optional|required)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;$"
+)
+_PROTO_RPC_RE = re.compile(
+    r"^rpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*"
+    r"returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(?:;|\{.*)$"
+)
+
+
+def parse_proto_schema(content: str) -> ProtoSchema:
+    """Analisa um arquivo `.proto` em sua estrutura de pacotes, mensagens, enums e serviços."""
+    cleaned = _strip_proto_comments(content)
+    package = ""
+    messages: dict[str, dict[int, ProtoField]] = {}
+    enums: dict[str, dict[int, str]] = {}
+    services: dict[str, dict[str, ProtoRpc]] = {}
+
+    # Pilha de escopos: (kind, qualified_name)
+    scope_stack: list[tuple[str, str]] = []
+
+    def _current_message() -> str | None:
+        for kind, qname in reversed(scope_stack):
+            if kind == "message":
+                return qname
+            if kind != "oneof":
+                return None
+        return None
+
+    def _enclosing_prefix() -> str:
+        parts = [qname.split(".")[-1] for kind, qname in scope_stack if kind == "message"]
+        return ".".join(parts)
+
+    # Normaliza delimitadores `{` e `}` em linhas separadas para suportar declarações inline.
+    normalized_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Se a linha contém `{` seguido de conteúdo (ex: `message Foo { int32 a = 1; }`), separa.
+        buf = ""
+        for ch in line:
+            if ch == "{":
+                buf += "{"
+                normalized_lines.append(buf.strip())
+                buf = ""
+            elif ch == "}":
+                if buf.strip():
+                    normalized_lines.append(buf.strip())
+                    buf = ""
+                normalized_lines.append("}")
+            else:
+                buf += ch
+        if buf.strip():
+            normalized_lines.append(buf.strip())
+
+    for line in normalized_lines:
+        if line == "}":
+            if scope_stack:
+                scope_stack.pop()
+            continue
+
+        if not scope_stack:
+            pkg_match = _PROTO_PACKAGE_RE.match(line)
+            if pkg_match:
+                package = pkg_match.group(1)
+                continue
+
+        block_match = _PROTO_BLOCK_HEADER_RE.match(line)
+        if block_match:
+            kind, name = block_match.group(1), block_match.group(2)
+            if kind == "message":
+                prefix = _enclosing_prefix()
+                qname = f"{prefix}.{name}" if prefix else name
+                messages.setdefault(qname, {})
+                scope_stack.append(("message", qname))
+            elif kind == "enum":
+                prefix = _enclosing_prefix()
+                qname = f"{prefix}.{name}" if prefix else name
+                enums.setdefault(qname, {})
+                scope_stack.append(("enum", qname))
+            elif kind == "service":
+                services.setdefault(name, {})
+                scope_stack.append(("service", name))
+            elif kind == "oneof":
+                scope_stack.append(("oneof", name))
+            continue
+
+        if not scope_stack:
+            continue
+
+        current_kind, current_name = scope_stack[-1]
+        if current_kind == "enum":
+            if line.startswith(("option ", "reserved ")):
+                continue
+            enum_match = _PROTO_ENUM_VALUE_RE.match(line)
+            if enum_match:
+                variant_name, number_str = enum_match.group(1), enum_match.group(2)
+                enums[current_name][int(number_str)] = variant_name
+            continue
+
+        if current_kind == "service":
+            if line.startswith("option "):
+                continue
+            rpc_match = _PROTO_RPC_RE.match(line)
+            if rpc_match:
+                rpc_name = rpc_match.group(1)
+                services[current_name][rpc_name] = ProtoRpc(
+                    name=rpc_name,
+                    request_type=rpc_match.group(3),
+                    response_type=rpc_match.group(5),
+                    client_streaming=bool(rpc_match.group(2)),
+                    server_streaming=bool(rpc_match.group(4)),
+                )
+            continue
+
+        msg_name = _current_message()
+        if msg_name is not None:
+            if line.startswith(("option ", "reserved ", "extensions ")):
+                continue
+            map_match = _PROTO_MAP_FIELD_RE.match(line)
+            if map_match:
+                raw_type = re.sub(r"\s+", "", map_match.group(1))
+                field_name = map_match.group(2)
+                number = int(map_match.group(3))
+                messages[msg_name][number] = ProtoField(
+                    name=field_name,
+                    field_type=raw_type,
+                    label="",
+                    number=number,
+                )
+                continue
+            field_match = _PROTO_FIELD_RE.match(line)
+            if field_match:
+                label = field_match.group(1) or ""
+                field_type = field_match.group(2)
+                field_name = field_match.group(3)
+                number = int(field_match.group(4))
+                messages[msg_name][number] = ProtoField(
+                    name=field_name,
+                    field_type=field_type,
+                    label=label,
+                    number=number,
+                )
+
+    return ProtoSchema(
+        package=package,
+        messages=messages,
+        enums=enums,
+        services=services,
+    )
+
+
+def diff_proto_compatibility(base_proto: str, head_proto: str) -> list[ProtoBreakingDiff]:
+    """Compara dois schemas `.proto` (base vs head) sob regras WIRE_JSON fail-closed."""
+    base = parse_proto_schema(base_proto)
+    head = parse_proto_schema(head_proto)
+    diffs: list[ProtoBreakingDiff] = []
+
+    if base.package != head.package:
+        diffs.append(
+            ProtoBreakingDiff(
+                code="PROTO_PACKAGE_CHANGED",
+                symbol=base.package or "<empty>",
+                detail=f"package Protobuf alterado: base={base.package!r} head={head.package!r}",
+            )
+        )
+
+    for enum_name, base_variants in sorted(base.enums.items()):
+        head_variants = head.enums.get(enum_name)
+        if head_variants is None:
+            diffs.append(
+                ProtoBreakingDiff(
+                    code="PROTO_ENUM_REMOVED",
+                    symbol=enum_name,
+                    detail=f"enum removido: {enum_name}",
+                )
+            )
+            continue
+        head_by_name = {vname: num for num, vname in head_variants.items()}
+        for num, vname in sorted(base_variants.items()):
+            if vname in head_by_name:
+                if head_by_name[vname] != num:
+                    diffs.append(
+                        ProtoBreakingDiff(
+                            code="PROTO_ENUM_VALUE_NUMBER_CHANGED",
+                            symbol=f"{enum_name}.{vname}",
+                            detail=(
+                                f"tag numérico do enum {enum_name}.{vname} alterado: "
+                                f"base={num} head={head_by_name[vname]}"
+                            ),
+                        )
+                    )
+            elif num in head_variants:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_ENUM_VALUE_NAME_CHANGED",
+                        symbol=f"{enum_name}.{vname}",
+                        detail=(
+                            f"nome da variante #{num} em {enum_name} alterado: "
+                            f"base={vname} head={head_variants[num]}"
+                        ),
+                    )
+                )
+            else:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_ENUM_VALUE_REMOVED",
+                        symbol=f"{enum_name}.{vname}",
+                        detail=f"variante de enum removida: {enum_name}.{vname} = {num}",
+                    )
+                )
+
+    for msg_name, base_fields in sorted(base.messages.items()):
+        head_fields = head.messages.get(msg_name)
+        if head_fields is None:
+            diffs.append(
+                ProtoBreakingDiff(
+                    code="PROTO_MESSAGE_REMOVED",
+                    symbol=msg_name,
+                    detail=f"mensagem removida: {msg_name}",
+                )
+            )
+            continue
+        head_by_name = {f.name: f for f in head_fields.values()}
+        for num, base_field in sorted(base_fields.items()):
+            same_name_head = head_by_name.get(base_field.name)
+            if same_name_head is not None and same_name_head.number != num:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_FIELD_TAG_CHANGED",
+                        symbol=f"{msg_name}.{base_field.name}",
+                        detail=(
+                            f"número de tag alterado em {msg_name}.{base_field.name}: "
+                            f"base={num} head={same_name_head.number}"
+                        ),
+                    )
+                )
+                continue
+            head_field = head_fields.get(num)
+            if head_field is None:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_FIELD_REMOVED",
+                        symbol=f"{msg_name}.{base_field.name}",
+                        detail=f"campo removido em {msg_name}: {base_field.name} = {num}",
+                    )
+                )
+                continue
+            if head_field.name != base_field.name:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_FIELD_NAME_CHANGED",
+                        symbol=f"{msg_name}.{base_field.name}",
+                        detail=(
+                            f"nome do campo tag #{num} em {msg_name} alterado (quebra JSON): "
+                            f"base={base_field.name} head={head_field.name}"
+                        ),
+                    )
+                )
+            if (
+                head_field.field_type != base_field.field_type
+                or head_field.label != base_field.label
+            ):
+                base_desc = f"{base_field.label} {base_field.field_type}".strip()
+                head_desc = f"{head_field.label} {head_field.field_type}".strip()
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_FIELD_TYPE_CHANGED",
+                        symbol=f"{msg_name}.{base_field.name}",
+                        detail=(
+                            f"tipo/cardinalidade do campo {msg_name}.{base_field.name} (#{num}) alterado: "
+                            f"base={base_desc!r} head={head_desc!r}"
+                        ),
+                    )
+                )
+
+    for svc_name, base_rpcs in sorted(base.services.items()):
+        head_rpcs = head.services.get(svc_name)
+        if head_rpcs is None:
+            diffs.append(
+                ProtoBreakingDiff(
+                    code="PROTO_SERVICE_REMOVED",
+                    symbol=svc_name,
+                    detail=f"serviço gRPC removido: {svc_name}",
+                )
+            )
+            continue
+        for rpc_name, base_rpc in sorted(base_rpcs.items()):
+            head_rpc = head_rpcs.get(rpc_name)
+            if head_rpc is None:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_RPC_REMOVED",
+                        symbol=f"{svc_name}.{rpc_name}",
+                        detail=f"RPC removido em {svc_name}: {rpc_name}",
+                    )
+                )
+                continue
+            if head_rpc != base_rpc:
+                diffs.append(
+                    ProtoBreakingDiff(
+                        code="PROTO_RPC_SIGNATURE_CHANGED",
+                        symbol=f"{svc_name}.{rpc_name}",
+                        detail=(
+                            f"assinatura RPC alterada em {svc_name}.{rpc_name}: "
+                            f"base=({base_rpc.request_type} -> {base_rpc.response_type}, "
+                            f"stream={base_rpc.client_streaming}/{base_rpc.server_streaming}) "
+                            f"head=({head_rpc.request_type} -> {head_rpc.response_type}, "
+                            f"stream={head_rpc.client_streaming}/{head_rpc.server_streaming})"
+                        ),
+                    )
+                )
+
+    diffs.sort(key=lambda item: (item.symbol, item.code))
+    return diffs
 
 
 def validate_ood_hold_state_contract(

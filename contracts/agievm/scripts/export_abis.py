@@ -14,10 +14,13 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA_VERSION = "agievm-abi-v1"
 SEAMS_SCHEMA_VERSION = "agievm-seams-v1"
+ABI_BREAKING_SCHEMA_VERSION = "arkhe-abi-breaking-v1"
+BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
 CONTRACTS = (
@@ -253,6 +256,166 @@ def inspect_abi(contract_name: str) -> list[dict]:
 def canonical_abi_bytes(abi: list[dict]) -> bytes:
     """Serializa a ABI de forma canônica minificada para cálculo determinístico de SHA-256."""
     return json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class AbiBreakingDiff:
+    """Divergência incompatível detectada entre a ABI base e a ABI atual."""
+
+    code: str
+    contract: str
+    kind: str
+    signature: str
+    detail: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "contract": self.contract,
+            "kind": self.kind,
+            "signature": self.signature,
+            "detail": self.detail,
+        }
+
+
+def _canonical_abi_type(param: dict) -> str:
+    """Normaliza o tipo Solidity de um parâmetro ABI (incluindo tuplas aninhadas e arrays)."""
+    param_type = str(param.get("type", ""))
+    if param_type.startswith("tuple"):
+        suffix = param_type[len("tuple") :]
+        components = param.get("components") or []
+        inner = ",".join(_canonical_abi_type(comp) for comp in components)
+        return f"({inner}){suffix}"
+    return param_type
+
+
+def canonical_abi_signatures(abi: list[dict]) -> dict[str, dict[str, dict[str, object]]]:
+    """Extrai assinaturas canônicas determinísticas de funções, eventos e erros de uma ABI."""
+    signatures: dict[str, dict[str, dict[str, object]]] = {
+        "function": {},
+        "event": {},
+        "error": {},
+    }
+    for entry in abi:
+        if not isinstance(entry, dict):
+            continue
+        item_type = entry.get("type")
+        if item_type not in signatures:
+            continue
+        name = str(entry.get("name", ""))
+        inputs = entry.get("inputs") or []
+        input_types = [_canonical_abi_type(param) for param in inputs]
+        sig = f"{name}({','.join(input_types)})"
+        if item_type == "function":
+            outputs = entry.get("outputs") or []
+            signatures["function"][sig] = {
+                "outputs": [_canonical_abi_type(param) for param in outputs],
+                "stateMutability": str(entry.get("stateMutability", "")),
+            }
+        elif item_type == "event":
+            signatures["event"][sig] = {
+                "indexed": [bool(param.get("indexed", False)) for param in inputs],
+                "anonymous": bool(entry.get("anonymous", False)),
+            }
+        else:
+            signatures["error"][sig] = {}
+    return signatures
+
+
+def diff_abi_compatibility(
+    contract_name: str,
+    base_abi: list[dict],
+    head_abi: list[dict],
+) -> list[AbiBreakingDiff]:
+    """Compara ABIs base vs head e retorna todas as quebras de compatibilidade retroativa."""
+    base_sigs = canonical_abi_signatures(base_abi)
+    head_sigs = canonical_abi_signatures(head_abi)
+    diffs: list[AbiBreakingDiff] = []
+
+    for sig, base_meta in sorted(base_sigs["function"].items()):
+        head_meta = head_sigs["function"].get(sig)
+        if head_meta is None:
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_FUNCTION_REMOVED",
+                    contract=contract_name,
+                    kind="function",
+                    signature=sig,
+                    detail=f"função removida ou assinatura de entrada alterada em {contract_name}: {sig}",
+                )
+            )
+            continue
+        if head_meta["outputs"] != base_meta["outputs"]:
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_FUNCTION_OUTPUT_CHANGED",
+                    contract=contract_name,
+                    kind="function",
+                    signature=sig,
+                    detail=(
+                        f"retorno alterado em {contract_name}.{sig}: "
+                        f"base={base_meta['outputs']} head={head_meta['outputs']}"
+                    ),
+                )
+            )
+        if head_meta["stateMutability"] != base_meta["stateMutability"]:
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_FUNCTION_MUTABILITY_CHANGED",
+                    contract=contract_name,
+                    kind="function",
+                    signature=sig,
+                    detail=(
+                        f"stateMutability alterado em {contract_name}.{sig}: "
+                        f"base={base_meta['stateMutability']} head={head_meta['stateMutability']}"
+                    ),
+                )
+            )
+
+    for sig, base_meta in sorted(base_sigs["event"].items()):
+        head_meta = head_sigs["event"].get(sig)
+        if head_meta is None:
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_EVENT_REMOVED",
+                    contract=contract_name,
+                    kind="event",
+                    signature=sig,
+                    detail=f"evento removido ou assinatura alterada em {contract_name}: {sig}",
+                )
+            )
+            continue
+        if (
+            head_meta["indexed"] != base_meta["indexed"]
+            or head_meta["anonymous"] != base_meta["anonymous"]
+        ):
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_EVENT_SIGNATURE_CHANGED",
+                    contract=contract_name,
+                    kind="event",
+                    signature=sig,
+                    detail=(
+                        f"metadados de tópico alterados no evento {contract_name}.{sig}: "
+                        f"base={base_meta} head={head_meta}"
+                    ),
+                )
+            )
+
+    for sig in sorted(base_sigs["error"]):
+        if sig not in head_sigs["error"]:
+            diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_ERROR_REMOVED",
+                    contract=contract_name,
+                    kind="error",
+                    signature=sig,
+                    detail=f"erro customizado removido ou alterado em {contract_name}: {sig}",
+                )
+            )
+
+    diffs.sort(key=lambda item: (item.contract, item.kind, item.signature, item.code))
+    return diffs
 
 
 def render_contract_payload(contract_name: str, abi: list[dict]) -> tuple[str, str]:

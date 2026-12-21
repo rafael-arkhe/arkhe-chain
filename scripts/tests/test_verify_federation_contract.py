@@ -293,12 +293,75 @@ def test_rejects_divergent_federation_proto_pin_across_consumers() -> None:
         assert "arkhe-jules/crates/arkhe-jules-daemon/Cargo.toml" in stderr, stderr
 
 
+def test_breaking_field_tag_change_rejected() -> None:
+    """Renumeração de tag, mudança de tipo, renomeação de campo/enum ou remoção de RPC deve falhar."""
+    base_proto = (REPO_ROOT / PROTO_REL).read_text(encoding="utf-8")
+
+    # 1. Renumeração de tag em WorkIntent.prompt (9 -> 99) deve emitir PROTO_FIELD_TAG_CHANGED.
+    renumbered_proto = base_proto.replace("string prompt = 9;", "string prompt = 99;", 1)
+    assert renumbered_proto != base_proto
+    tag_diffs = contract.diff_proto_compatibility(base_proto, renumbered_proto)
+    assert any(
+        d.code == "PROTO_FIELD_TAG_CHANGED" and d.symbol == "WorkIntent.prompt" for d in tag_diffs
+    ), f"esperava PROTO_FIELD_TAG_CHANGED para WorkIntent.prompt, obtido: {tag_diffs}"
+
+    # 2. Alteração de tipo de campo (uint64 -> string) deve emitir PROTO_FIELD_TYPE_CHANGED.
+    retyped_proto = base_proto.replace("uint64 lamport = 1;", "string lamport = 1;", 1)
+    assert retyped_proto != base_proto
+    type_diffs = contract.diff_proto_compatibility(base_proto, retyped_proto)
+    assert any(
+        d.code == "PROTO_FIELD_TYPE_CHANGED" and d.symbol == "LogicalClock.lamport"
+        for d in type_diffs
+    ), f"esperava PROTO_FIELD_TYPE_CHANGED para LogicalClock.lamport, obtido: {type_diffs}"
+
+    # 3. Renomeação de campo mantendo o mesmo tag (quebra WIRE_JSON) deve emitir PROTO_FIELD_NAME_CHANGED.
+    renamed_proto = base_proto.replace("string tau_label = 1;", "string tau_tag = 1;", 1)
+    assert renamed_proto != base_proto
+    name_diffs = contract.diff_proto_compatibility(base_proto, renamed_proto)
+    assert any(
+        d.code == "PROTO_FIELD_NAME_CHANGED" and d.symbol == "AcalEpistemicAttestation.tau_label"
+        for d in name_diffs
+    ), f"esperava PROTO_FIELD_NAME_CHANGED, obtido: {name_diffs}"
+
+    # 4. Remoção de RPC deve emitir PROTO_RPC_REMOVED.
+    removed_rpc_proto = base_proto.replace(
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n",
+        "",
+        1,
+    )
+    assert removed_rpc_proto != base_proto
+    rpc_diffs = contract.diff_proto_compatibility(base_proto, removed_rpc_proto)
+    assert any(
+        d.code == "PROTO_RPC_REMOVED" and d.symbol == "CognitionService.Propose" for d in rpc_diffs
+    ), f"esperava PROTO_RPC_REMOVED para CognitionService.Propose, obtido: {rpc_diffs}"
+
+    # 5. Mudança puramente aditiva (novo campo com tag livre + novo RPC) deve passar.
+    additive_proto = base_proto.replace(
+        "  LogicalClock logical_clock = 13;\n}",
+        "  LogicalClock logical_clock = 13;\n  string trace_id = 14;\n}",
+        1,
+    ).replace(
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n}",
+        "  rpc Propose(ProposeRequest) returns (ProposeResponse);\n"
+        "  rpc HealthCheck(ProposeRequest) returns (ProposeResponse);\n}",
+        1,
+    )
+    assert additive_proto != base_proto
+    additive_diffs = contract.diff_proto_compatibility(base_proto, additive_proto)
+    assert additive_diffs == [], (
+        f"mudança aditiva em federation.proto deveria passar: {additive_diffs}"
+    )
+
+
 class VerifyFederationContractTest(unittest.TestCase):
     def test_ood_hold_state_enum_consistent_across_federation(self) -> None:
         test_ood_hold_state_enum_consistent_across_federation()
 
     def test_rejects_divergent_federation_proto_pin_across_consumers(self) -> None:
         test_rejects_divergent_federation_proto_pin_across_consumers()
+
+    def test_breaking_field_tag_change_rejected(self) -> None:
+        test_breaking_field_tag_change_rejected()
 
     def test_rejects_obsolete_pin_relative_to_canonical_proto_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
