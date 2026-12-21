@@ -103,6 +103,10 @@ variable "aws_enable_flow_logs" {
 }
 variable "aws_administrator_role_arn" { type = string }
 variable "azure_subnet_id" { type = string }
+variable "azure_data_subnet_id" {
+  type        = string
+  description = "Resource ID da sub-rede isolada de dados Azure para associação do NSG data_plane."
+}
 variable "azure_public_subnet_cidrs" {
   type        = list(string)
   description = "CIDRs RFC1918 das sub-redes públicas Azure (borda/Application Gateway)."
@@ -221,6 +225,7 @@ module "aks" {
   resource_group_name          = var.azure_resource_group_name
   location                     = "westeurope"
   subnet_id                    = var.azure_subnet_id
+  data_subnet_id               = var.azure_data_subnet_id
   public_subnet_cidrs          = var.azure_public_subnet_cidrs
   private_subnet_cidrs         = var.azure_private_subnet_cidrs
   data_subnet_cidrs            = var.azure_data_subnet_cidrs

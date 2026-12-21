@@ -9,6 +9,10 @@ variable "kubernetes_version" { type = string }
 variable "resource_group_name" { type = string }
 variable "location" { type = string }
 variable "subnet_id" { type = string }
+variable "data_subnet_id" {
+  type        = string
+  description = "Resource ID da sub-rede isolada de dados para associação do NSG data_plane."
+}
 variable "administrator_group_ids" { type = list(string) }
 
 variable "public_subnet_cidrs" {
