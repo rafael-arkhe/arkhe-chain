@@ -183,7 +183,9 @@ def compute_receipt_utility_adjustment(
         )
         outcome = str("APPROVED" if raw_outcome is None else raw_outcome).upper()
         reward = item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
-        if outcome.startswith("REJECTED") or outcome in ("VETO", "VETOED", "FAILED"):
+        if outcome == "REJECTED_BY_ACTION_GATE":
+            adjustment -= weight * 3.0
+        elif outcome.startswith("REJECTED") or outcome in ("VETO", "VETOED", "FAILED"):
             adjustment -= weight * 1.5
         elif outcome in ("APPROVED", "SUCCESS"):
             if reward is not None:
@@ -311,7 +313,7 @@ class PlanningCore:
             spec = self._spec_by_name.get(action["name"])
             weight = spec.receipt_utility_weight if spec is not None else 15.0
             receipt_adj = compute_receipt_utility_adjustment(
-                action["name"], recalled_receipts, weight=weight
+                action["name"], recalled_tuple, weight=weight
             )
             expected, immediate, rollout_utilities = self._rollout_utility(
                 action,
@@ -321,10 +323,6 @@ class PlanningCore:
                 discount=effective_discount,
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
-            )
-            receipt_adj = compute_receipt_utility_adjustment(
-                action["name"],
-                recalled_receipts,
             )
             plans.append(
                 {

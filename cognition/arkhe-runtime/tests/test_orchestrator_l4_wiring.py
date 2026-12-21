@@ -1429,3 +1429,91 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     # bridge_worker instancia AgenticCognitiveCycle usando build_shadow_evaluator_from_env().
     resp = handle_request({"telemetry": NOMINAL})
     assert resp["l4_gate"]["allowed"] is True
+
+
+def test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback(monkeypatch):
+    """B3: rejeição do ActionGate preserva rollback da atuação e retroalimenta MetaController e episodic_memory."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        EvmActionGateAdapter,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter, keccak256_hex
+
+    sim = LocalActionGateSimulator(
+        veto_actions={"MAINTAIN_STEADY_STATE", "OPTIMIZE_CONGESTION", "COLLECT_METRICS"}
+    )
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    raw_gate_client = ActionGateClient(executor=sim.execute)
+    gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        episodic_memory=memory,
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    reflect_calls: list[tuple[float, float]] = []
+    orig_reflect = cycle.meta.reflect
+
+    def _spy_reflect(prediction_error: float, action_regret: float) -> dict:
+        reflect_calls.append((float(prediction_error), float(action_regret)))
+        return orig_reflect(prediction_error, action_regret)
+
+    monkeypatch.setattr(cycle.meta, "reflect", _spy_reflect)
+
+    w1_before = cycle.projector.W1.copy()
+    step_before = cycle.step_index
+    expected_reason = keccak256_hex(b"REJECTED_SAFETY_PLANE")
+
+    # Passo t: entrada vetada pelo ActionGate -> rollback intacto + retroalimentação pós-rollback.
+    report_t = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t["halted"] is False
+    assert report_t["actuation_allowed"] is False
+    assert report_t["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert report_t["lifelong"]["applied"] is False
+    assert report_t["lifelong"]["status"] == "REJECTED_BY_ACTION_GATE"
+    assert report_t["cycle_reward"] < 0.0
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+    vetoed_action_t = report_t["plan"]["selected_action"]
+    assert vetoed_action_t is not None
+    assert len(reflect_calls) == 1
+    assert reflect_calls[0][1] > cycle.meta.TARGET_REGRET
+    assert report_t["meta"]["gate_rejection_recorded"] is True
+    assert report_t["meta"]["gate_rejection_reason"] == expected_reason
+    assert report_t["meta"]["regret_gate"] > 0.0
+    assert cycle.meta.action_rejection_penalty(vetoed_action_t) > 0.0
+
+    recalled_after_t = memory.recall_for_planning()
+    assert len(recalled_after_t) == 1
+    assert recalled_after_t[0].action == vetoed_action_t
+    assert recalled_after_t[0].outcome == "REJECTED_BY_ACTION_GATE"
+    assert recalled_after_t[0].gate_rejection_reason == expected_reason
+
+    # Passo t+1 com a mesma entrada vetada: recall episódico + penalidade no MetaController observáveis.
+    report_t1 = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t1["halted"] is False
+    assert report_t1["actuation_allowed"] is False
+    assert report_t1["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert report_t1["recalled_receipt_count"] >= 1
+    assert len(reflect_calls) == 2
+    assert report_t1["meta"]["rejection_count"] == 2
+    assert report_t1["plan"]["selected_action"] != vetoed_action_t
+    assert sum(cycle.meta.gate_rejection_penalties.values()) >= 2.0
+    assert len(memory.recall_for_planning()) == 2

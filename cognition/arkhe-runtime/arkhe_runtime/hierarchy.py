@@ -758,6 +758,7 @@ class HierarchicalPlanner:
         anchored_episodes: Sequence[AnchoredEpisode | AnchoredReceipt | Mapping[str, Any]]
         | None = None,
         strict_onchain_finality: bool = True,
+        action_penalties: Mapping[str, float] | None = None,
     ) -> dict:
         effective_horizon = max(1, int(horizon))
         effective_depth = (
@@ -910,7 +911,17 @@ class HierarchicalPlanner:
                     },
                     *cont_trajectory,
                 ]
-                value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
+                gate_penalty = (
+                    float(action_penalties.get(action, 0.0)) * 50.0 if action_penalties else 0.0
+                )
+                value = (
+                    utility.get(action, 0.0)
+                    + relief
+                    + bonus
+                    + continuation
+                    - ethics["penalty"]
+                    - gate_penalty
+                )
                 scored.append(
                     {
                         "action": action,
