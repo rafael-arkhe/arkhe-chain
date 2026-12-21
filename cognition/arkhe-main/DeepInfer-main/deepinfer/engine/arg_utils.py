@@ -44,6 +44,7 @@ class EngineArgs:
     tokens_per_block: int = -1
     lookahead_tokens: int = 0
     offline_inference: bool = False
+    expected_model_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.tokenizer is None:
@@ -76,6 +77,7 @@ class EngineArgs:
             self.ignore_len,
             self.served_model_name,
             self.engine_type,
+            expected_model_digest=self.expected_model_digest,
         )
         # 在创建 KV 存储前，根据模型配置推导 block size。
         from deepinfer.model_executor.model_metadata_utils import ModelMetadata

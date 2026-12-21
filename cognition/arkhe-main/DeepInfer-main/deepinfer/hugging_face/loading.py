@@ -24,6 +24,31 @@ logger = init_logger(__name__)
 _HC_FN = re.compile(r"^module\.module\.(\d+)\.(?:block\.)?(?:hc_(?:attn|ffn)_fn|hc_head_layer_fn)$")
 _SINK = re.compile(r"^module\.module\.(\d+)\.(?:block\.)?self_attn\.attn_sink_params$")
 
+MODEL_DIGEST_DOMAIN = b"DEEPINFER_MODEL_DIGEST_V1\0"
+
+
+class ModelDigestError(ValueError):
+    """Erro fail-closed para verificação estática de digest do modelo no boot."""
+
+
+def normalize_expected_model_digest(expected_digest: str) -> str:
+    """Valida e normaliza `--expected-model-digest` (64 hex chars SHA-256, prefixo `sha256:` opcional)."""
+    raise NotImplementedError("normalize_expected_model_digest ainda não implementado")
+
+
+def compute_hf_model_digest(hf_dir: Path) -> str:
+    """Calcula o digest SHA-256 canônico e determinístico do checkpoint HF (config.json, index e shards).
+
+    Escopo (Alternativa Rank 2): verificação estática apenas no boot/inicialização do modelo;
+    não rastreia `active_adapters` assinados nem `memory_patch_guard_enabled` por inferência.
+    """
+    raise NotImplementedError("compute_hf_model_digest ainda não implementado")
+
+
+def verify_hf_model_digest(hf_dir: Path, expected_digest: str) -> str:
+    """Valida estaticamente o checkpoint HF contra `--expected-model-digest` no boot (fail-closed)."""
+    raise NotImplementedError("verify_hf_model_digest ainda não implementado")
+
 
 def prepare_hf_coverage(gpt_cfg: Any, *, hf_dir: Path) -> HFCoverage:
     """Validate published shards and complete HF tensor groups.

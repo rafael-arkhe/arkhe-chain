@@ -55,6 +55,7 @@ class ModelConfig:
         ignore_len: int = -1,
         served_model_name: str = "deepinfer-model",
         engine_type: EngineType = EngineType.NORMAL,
+        expected_model_digest: str | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -64,6 +65,8 @@ class ModelConfig:
         self.seed = seed
         self.revision = revision
         self.tokenizer_revision = tokenizer_revision
+        self.expected_model_digest = expected_model_digest if expected_model_digest is not None else envs.DEEPINFER_EXPECTED_MODEL_DIGEST
+        self.verified_model_digest: str | None = None
 
         self.max_num_seqs = max_num_seqs
         self.max_model_len = max_model_len if max_model_len is not None else 4096
