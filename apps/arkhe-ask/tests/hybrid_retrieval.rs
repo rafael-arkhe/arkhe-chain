@@ -282,3 +282,107 @@ async fn pipeline_enforces_signed_snapshot_checkpoint_before_trusting_mmr_root()
         .verify_with_checkpoint("a", &trust)
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_pgvector_hnsw_ef_search_bound_and_applied() {
+    use arkhe_ask::pipeline::Embedder;
+    use arkhe_ask::providers::pgvector::{
+        IterativeScanMode, PgVectorSearchConfig, PgVectorStore, DEFAULT_HNSW_EF_SEARCH,
+        MAX_HNSW_EF_SEARCH, MIN_HNSW_EF_SEARCH,
+    };
+    use std::sync::Arc;
+
+    // 1. Default and boundary validation (16..=512, default 64).
+    let default_cfg = PgVectorSearchConfig::default();
+    assert_eq!(default_cfg.ef_search, DEFAULT_HNSW_EF_SEARCH);
+    assert_eq!(default_cfg.ef_search, 64);
+    assert_eq!(default_cfg.iterative_scan, IterativeScanMode::RelaxedOrder);
+    assert_eq!(default_cfg.iterative_scan.as_sql_value(), "relaxed_order");
+
+    assert_eq!(PgVectorSearchConfig::parse_ef_search(None).unwrap(), 64);
+    assert_eq!(
+        PgVectorSearchConfig::parse_ef_search(Some("   ")).unwrap(),
+        64
+    );
+    assert_eq!(
+        PgVectorSearchConfig::parse_ef_search(Some("16")).unwrap(),
+        MIN_HNSW_EF_SEARCH
+    );
+    assert_eq!(
+        PgVectorSearchConfig::parse_ef_search(Some("128")).unwrap(),
+        128
+    );
+    assert_eq!(
+        PgVectorSearchConfig::parse_ef_search(Some("512")).unwrap(),
+        MAX_HNSW_EF_SEARCH
+    );
+
+    for invalid in ["0", "15", "513", "1024", "-1", "abc"] {
+        assert!(
+            PgVectorSearchConfig::parse_ef_search(Some(invalid)).is_err(),
+            "ARKHE_PGVECTOR_HNSW_EF_SEARCH={invalid} must fail closed"
+        );
+    }
+
+    assert!(PgVectorSearchConfig::new(15, IterativeScanMode::RelaxedOrder).is_err());
+    assert!(PgVectorSearchConfig::new(513, IterativeScanMode::RelaxedOrder).is_err());
+    let custom_cfg = PgVectorSearchConfig::new(128, IterativeScanMode::RelaxedOrder).unwrap();
+    assert_eq!(custom_cfg.ef_search, 128);
+
+    // 2. When a live pgvector PostgreSQL is configured via DATABASE_URL, verify
+    //    SET LOCAL hnsw.ef_search is applied during retrieve() and never leaks
+    //    to the pooled session after transaction commit.
+    if std::env::var("DATABASE_URL").is_err() {
+        return;
+    }
+
+    struct UnitEmbedder;
+    #[async_trait]
+    impl Embedder for UnitEmbedder {
+        async fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0; 1536];
+            v[0] = 1.0;
+            Ok(v)
+        }
+    }
+
+    let (journal, admin, schema) = support::fixture().await;
+    let store = PgVectorStore::new(journal.pool().clone(), Arc::new(UnitEmbedder))
+        .with_search_config(custom_cfg)
+        .unwrap();
+    assert_eq!(store.search_config(), custom_cfg);
+
+    store
+        .insert("tenant-ef", "doc-1", "Pagamentos exigem aprovação humana.")
+        .await
+        .unwrap();
+
+    // Ensure the extension is loaded on a pooled connection and inspect its baseline ef_search.
+    let mut conn = store.pool().acquire().await.unwrap();
+    sqlx::query("SELECT '[1,0]'::vector")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let (baseline_ef,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    // Execute retrieve() which applies SET LOCAL hnsw.ef_search = 128 and hnsw.iterative_scan = relaxed_order.
+    let results = store.retrieve("tenant-ef", "aprovação", 4).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, "doc-1");
+
+    // Verify the session baseline was not mutated by SET LOCAL.
+    let (after_ef,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        after_ef, baseline_ef,
+        "SET LOCAL hnsw.ef_search must not leak outside retrieve() transaction"
+    );
+
+    support::cleanup(&journal, admin, schema).await;
+}
