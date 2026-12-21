@@ -503,6 +503,29 @@ async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
     support::cleanup(&journal, admin, schema).await;
 }
 
+#[test]
+fn test_pgvector_iterative_scan_mode_sql_values() {
+    use arkhe_ask::providers::pgvector::{IterativeScanMode, PgVectorSearchConfig};
+
+    let cfg = PgVectorSearchConfig::default();
+    assert_eq!(cfg.iterative_scan(), IterativeScanMode::RelaxedOrder);
+    assert_eq!(IterativeScanMode::Off.as_sql_value(), "off");
+    assert_eq!(
+        IterativeScanMode::RelaxedOrder.as_sql_value(),
+        "relaxed_order"
+    );
+    assert_eq!(
+        IterativeScanMode::StrictOrder.as_sql_value(),
+        "strict_order"
+    );
+
+    let strict = PgVectorSearchConfig::new(128)
+        .unwrap()
+        .with_iterative_scan(IterativeScanMode::StrictOrder);
+    assert_eq!(strict.ef_search(), 128);
+    assert_eq!(strict.iterative_scan(), IterativeScanMode::StrictOrder);
+}
+
 #[tokio::test]
 async fn large_snapshot_multi_hit_evidence_verifies_with_and_without_checkpoint() {
     use arkhe_ask::providers::invariant::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};

@@ -28,16 +28,41 @@ pub const ENV_PGVECTOR_EF_SEARCH: &str = "ARKHE_ASK_PGVECTOR_EF_SEARCH";
 /// o particionamento por `HASH(tenant_id)`.
 pub const CHUNKS_PARTITION_ROW_THRESHOLD: u64 = 5_000_000;
 
+/// Modo de varredura iterativa HNSW do pgvector 0.8+ (`hnsw.iterative_scan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IterativeScanMode {
+    Off,
+    #[default]
+    RelaxedOrder,
+    StrictOrder,
+}
+
+impl IterativeScanMode {
+    /// Retorna o valor literal SQL válido para `SET LOCAL hnsw.iterative_scan = ...`.
+    pub fn as_sql_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::RelaxedOrder => "relaxed_order",
+            Self::StrictOrder => "strict_order",
+        }
+    }
+}
+
 /// Configuração de busca vetorial HNSW aplicada por transação no `PgVectorStore`.
+///
+/// Os índices HNSW em `chunks` (e em suas partições HASH por `tenant_id`) são construídos
+/// com parâmetros explícitos `WITH (m = 16, ef_construction = 128)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PgVectorSearchConfig {
     pub ef_search: u32,
+    pub iterative_scan: IterativeScanMode,
 }
 
 impl Default for PgVectorSearchConfig {
     fn default() -> Self {
         Self {
             ef_search: DEFAULT_HNSW_EF_SEARCH,
+            iterative_scan: IterativeScanMode::RelaxedOrder,
         }
     }
 }
@@ -46,13 +71,30 @@ impl PgVectorSearchConfig {
     /// Valida e constrói a configuração em modo *fail-closed* dentro dos limites
     /// `[MIN_HNSW_EF_SEARCH, MAX_HNSW_EF_SEARCH]` suportados pelo `pgvector`.
     pub fn new(ef_search: u32) -> Result<Self, String> {
-        if !(MIN_HNSW_EF_SEARCH..=MAX_HNSW_EF_SEARCH).contains(&ef_search) {
+        let cfg = Self {
+            ef_search,
+            iterative_scan: IterativeScanMode::RelaxedOrder,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Define o modo de varredura iterativa HNSW (`hnsw.iterative_scan`).
+    pub fn with_iterative_scan(mut self, iterative_scan: IterativeScanMode) -> Self {
+        self.iterative_scan = iterative_scan;
+        self
+    }
+
+    /// Valida em modo *fail-closed* os limites permitidos para `hnsw.ef_search`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_HNSW_EF_SEARCH..=MAX_HNSW_EF_SEARCH).contains(&self.ef_search) {
             return Err(format!(
-                "hnsw.ef_search inválido ({ef_search}): valor deve estar entre \
-                 {MIN_HNSW_EF_SEARCH} e {MAX_HNSW_EF_SEARCH}"
+                "hnsw.ef_search inválido ({}): valor deve estar entre \
+                 {MIN_HNSW_EF_SEARCH} e {MAX_HNSW_EF_SEARCH}",
+                self.ef_search
             ));
         }
-        Ok(Self { ef_search })
+        Ok(())
     }
 
     /// Carrega `ARKHE_ASK_PGVECTOR_EF_SEARCH` do ambiente; ausente ou vazio usa o padrão (40).
@@ -78,6 +120,11 @@ impl PgVectorSearchConfig {
     /// Retorna o valor configurado para `hnsw.ef_search`.
     pub fn ef_search(&self) -> u32 {
         self.ef_search
+    }
+
+    /// Retorna o modo configurado para `hnsw.iterative_scan`.
+    pub fn iterative_scan(&self) -> IterativeScanMode {
+        self.iterative_scan
     }
 }
 
@@ -143,6 +190,21 @@ impl PgVectorStore {
         }
     }
 
+    /// Store lazy com configuração explícita de parâmetros HNSW validada.
+    pub fn lazy_with_config(
+        database_url: String,
+        embedder: Arc<dyn Embedder>,
+        search_config: PgVectorSearchConfig,
+    ) -> Result<LazyPgVectorStore, String> {
+        search_config.validate()?;
+        Ok(LazyPgVectorStore {
+            database_url,
+            embedder,
+            pool: tokio::sync::OnceCell::new(),
+            search_config,
+        })
+    }
+
     pub fn new(pool: impl Into<RlsPool>, embedder: Arc<dyn Embedder>) -> Self {
         Self {
             pool: pool.into(),
@@ -151,7 +213,7 @@ impl PgVectorStore {
         }
     }
 
-    /// Define a configuração HNSW (`hnsw.ef_search`) aplicada em cada transação de busca.
+    /// Define a configuração HNSW (`hnsw.ef_search` e `hnsw.iterative_scan`) aplicada em cada transação de busca.
     pub fn with_search_config(mut self, search_config: PgVectorSearchConfig) -> Self {
         self.search_config = search_config;
         self
@@ -164,10 +226,14 @@ impl PgVectorStore {
 
     /// Aplica os parâmetros locais de transação HNSW (`hnsw.iterative_scan` e `hnsw.ef_search`).
     pub async fn apply_search_settings(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
-        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("iterative scan: {e}"))?;
+        self.search_config.validate()?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL hnsw.iterative_scan = {}",
+            self.search_config.iterative_scan.as_sql_value()
+        )))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("iterative scan: {e}"))?;
         sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
             .bind(self.search_config.ef_search.to_string())
             .execute(&mut *conn)
@@ -176,13 +242,13 @@ impl PgVectorStore {
         Ok(())
     }
 
-    /// Amostra a estimativa de linhas vivas da tabela `chunks` e publica a métrica
+    /// Amostra a estimativa de linhas vivas da tabela `chunks` (ou suas partições HASH) e publica a métrica
     /// Prometheus `arkhe_ask_chunks_table_rows` (gatilho de particionamento > 5M linhas).
     pub async fn sample_chunks_row_estimate(&self) -> Result<u64, String> {
         let (rows,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(n_live_tup), 0)::bigint \
              FROM pg_stat_user_tables \
-             WHERE relname = 'chunks'",
+             WHERE relname = 'chunks' OR relname LIKE 'chunks_p%'",
         )
         .fetch_one(self.pool.raw_pool())
         .await
@@ -191,7 +257,6 @@ impl PgVectorStore {
         crate::telemetry::record_chunks_table_rows(estimate);
         Ok(estimate)
     }
-
     /// Idempotent: safe on every boot, with or without the initdb script.
     pub async fn migrate(&self) -> Result<(), String> {
         self.pool.migrate_if_privileged().await
@@ -242,6 +307,7 @@ impl ChunkStore for PgVectorStore {
         if tenant_id.trim().is_empty() {
             return Err("tenant_id is required".into());
         }
+        self.search_config.validate()?;
         let embedding = self.embedder.embed(query).await?;
         let vector = Vector::from(embedding);
         let mut tx = self.pool.begin_tenant(tenant_id).await?;
