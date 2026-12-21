@@ -1,4 +1,11 @@
 replicaCount: 3
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationWindowSeconds: 300
 cloud: local
 image:
   repository: ""
@@ -78,4 +85,30 @@ externalSecrets:
     name: ""
   targetSecretName: ""
   data: []
+gpu:
+  enabled: false
+  count: 1
+  runtimeClassName: "nvidia"
+  nodeSelector: {}
+  tolerations: []
+networkPolicy:
+  enabled: true
+  allowUnsafeDisable: false
+  defaultDeny: true
+  ingress:
+    allowServicePort: true
+    fromNamespaceSelector:
+      kubernetes.io/metadata.name: ingress-nginx
+    allowMetricsPort: false
+    metricsPort: 9091
+    metricsNamespaceSelector:
+      kubernetes.io/metadata.name: monitoring
+    extraRules: []
+  egress:
+    allowDns: true
+    dnsNamespaceSelector:
+      kubernetes.io/metadata.name: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    extraRules: []
 

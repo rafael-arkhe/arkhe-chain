@@ -1,0 +1,472 @@
+//! Testes de integração de model serving local (Ollama / vLLM OpenAI-compatible)
+//! e streaming SSE fail-closed (`POST /v1/ask/stream`) com fila bounded.
+
+use arkhe_ask::pipeline::{
+    GeneratedAnswer, LlmProvider, ServingBackendConfig, StoredChunk, StreamQueueConfig,
+};
+use arkhe_ask::providers::local_serving::{
+    select_llm_from_config, select_llm_with_env, VllmOpenAiCompatibleProvider,
+};
+use arkhe_ask::providers::InMemoryStore;
+use arkhe_ask::{router, router_with_stream_queue};
+use arkhe_ollama::providers::{RemoteProviderConfig, RemoteProviderKind, SecretKey};
+use arkhe_rag::ncm_harness::ClaimData;
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+#[derive(Debug)]
+struct SseFrame {
+    event: String,
+    data: Value,
+}
+
+fn parse_sse_frames(raw: &str) -> Vec<SseFrame> {
+    let mut frames = Vec::new();
+    for block in raw.split("\n\n") {
+        let mut event = String::new();
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event = ev.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim());
+            }
+        }
+        if !event.is_empty() && !data_lines.is_empty() {
+            let joined = data_lines.join("\n");
+            let data = serde_json::from_str(&joined).expect("SSE data deve ser JSON válido");
+            frames.push(SseFrame { event, data });
+        }
+    }
+    frames
+}
+
+type CapturedRequests = Arc<Mutex<Vec<(String, Value)>>>;
+
+async fn spawn_vllm_openai_mock(response_content: String) -> (String, CapturedRequests) {
+    let seen: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+    let state = (Arc::clone(&seen), response_content);
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State((captured, content)): State<(CapturedRequests, String)>,
+                      headers: HeaderMap,
+                      Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    captured.lock().unwrap().push((auth, body));
+                    Json(json!({
+                        "model": "qwen2.5-7b-instruct",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": content
+                            }
+                        }]
+                    }))
+                },
+            ),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/v1"), seen)
+}
+
+async fn spawn_ollama_mock(
+    model_name: String,
+    digest: String,
+    response_content: String,
+) -> (String, Arc<AtomicUsize>) {
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let state = (
+        model_name,
+        digest,
+        response_content,
+        Arc::clone(&chat_calls),
+    );
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(
+                |State((model, digest, _, _)): State<(
+                    String,
+                    String,
+                    String,
+                    Arc<AtomicUsize>,
+                )>| async move {
+                    Json(json!({
+                        "models": [{
+                            "name": model,
+                            "digest": digest
+                        }]
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/chat",
+            post(
+                |State((model, _, content, calls)): State<(
+                    String,
+                    String,
+                    String,
+                    Arc<AtomicUsize>,
+                )>,
+                 Json(body): Json<Value>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["stream"], false);
+                    assert!(body.get("format").is_some());
+                    Json(json!({
+                        "model": model,
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": content
+                        }
+                    }))
+                },
+            ),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), chat_calls)
+}
+
+fn stream_request(query: &str, tenant: &str) -> Request<Body> {
+    Request::post("/v1/ask/stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-tenant-id", tenant)
+        .body(Body::from(json!({ "query": query }).to_string()))
+        .unwrap()
+}
+
+fn store_with(chunk_text: &str) -> InMemoryStore {
+    InMemoryStore {
+        chunks: vec![StoredChunk {
+            tenant_id: "demo-tenant".into(),
+            id: "e1".into(),
+            text: chunk_text.into(),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn ask_stream_uses_openai_compatible_adapter_and_refuses_unverified_claims() {
+    // 1. Cenário grounded via OpenAiCompatibleAdapter (vLLM/OpenAI): emite delta + verified.
+    let grounded_json = json!({
+        "answer": "Canberra is the capital of Australia.",
+        "claims": [{
+            "text": "Canberra is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+    let (vllm_url, seen) = spawn_vllm_openai_mock(grounded_json).await;
+
+    let remote_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-local-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(&vllm_url)
+    .unwrap();
+    let provider = VllmOpenAiCompatibleProvider::new(remote_cfg).unwrap();
+    let app = router(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(provider),
+    );
+
+    let response = app
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "Content-Type esperado text/event-stream, obtido: {content_type}"
+    );
+    let body = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let frames = parse_sse_frames(&body);
+    assert!(
+        frames.iter().any(|f| f.event == "delta"),
+        "fluxo verificado deve emitir ao menos um evento delta: {frames:?}"
+    );
+    let verified = frames
+        .iter()
+        .find(|f| f.event == "verified")
+        .expect("fluxo verificado deve emitir evento final verified");
+    assert_eq!(
+        verified.data["citation_proof"]["evidence_ids"],
+        json!(["e1"])
+    );
+    assert_eq!(
+        verified.data["answer"],
+        "Canberra is the capital of Australia."
+    );
+    assert!(
+        !frames.iter().any(|f| f.event == "refused"),
+        "fluxo verificado não deve emitir refused"
+    );
+
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "Bearer vllm-local-token");
+        assert_eq!(captured[0].1["model"], "qwen2.5-7b-instruct");
+        assert_eq!(captured[0].1["response_format"]["type"], "json_object");
+    }
+
+    // 2. Cenário de alucinação: evidência diz Melbourne, modelo afirma Sydney -> emite refused e NUNCA verified.
+    let hallucinated_json = json!({
+        "answer": "Sydney is the capital of Australia.",
+        "claims": [{
+            "text": "Sydney is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+    let (vllm_halluc_url, _) = spawn_vllm_openai_mock(hallucinated_json).await;
+    let halluc_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-local-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(&vllm_halluc_url)
+    .unwrap();
+    let halluc_app = router(
+        Box::new(store_with("Melbourne is the capital of Australia.")),
+        Box::new(VllmOpenAiCompatibleProvider::new(halluc_cfg).unwrap()),
+    );
+
+    let refused_resp = halluc_app
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(refused_resp.status(), StatusCode::OK);
+    let refused_body = String::from_utf8(
+        refused_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let refused_frames = parse_sse_frames(&refused_body);
+    assert!(
+        !refused_frames.iter().any(|f| f.event == "verified"),
+        "resposta não verificada NUNCA pode emitir evento verified: {refused_frames:?}"
+    );
+    assert!(
+        !refused_frames.iter().any(|f| f.event == "delta"),
+        "resposta recusada não pode vazar texto não verificado em delta: {refused_frames:?}"
+    );
+    let refused = refused_frames
+        .iter()
+        .find(|f| f.event == "refused")
+        .expect("resposta com alegação não suportada deve emitir evento refused");
+    assert_eq!(refused.data["error"], "unsupported_claim");
+    assert_eq!(refused.data["entity"], "Sydney");
+}
+
+#[tokio::test]
+async fn select_llm_routes_to_ollama_or_vllm_when_configured() {
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Brasilia is the capital of Brazil.".into(),
+    }];
+
+    // 1. Roteamento para Ollama com pin de model_digest.
+    let digest = "aa".repeat(32);
+    let ollama_answer = json!({
+        "answer": "Brasilia is the capital of Brazil.",
+        "claims": [{ "text": "Brasilia is the capital of Brazil", "evidence_id": "e1" }]
+    })
+    .to_string();
+    let (ollama_url, ollama_calls) =
+        spawn_ollama_mock("llama3.2:3b".into(), digest.clone(), ollama_answer).await;
+
+    let mut ollama_env = HashMap::new();
+    ollama_env.insert("ARKHE_LLM_BACKEND", "ollama".to_string());
+    ollama_env.insert("ARKHE_OLLAMA_BASE_URL", ollama_url.clone());
+    ollama_env.insert("ARKHE_OLLAMA_MODEL", "llama3.2:3b".to_string());
+    ollama_env.insert("ARKHE_OLLAMA_MODEL_DIGEST", digest.clone());
+
+    let parsed_ollama =
+        ServingBackendConfig::from_env_with(|k| ollama_env.get(k).cloned()).unwrap();
+    assert!(matches!(parsed_ollama, ServingBackendConfig::Ollama { .. }));
+
+    let (ollama_llm, ollama_embedder) = select_llm_with_env(|k| ollama_env.get(k).cloned());
+    assert!(ollama_embedder.is_none());
+    let answer = ollama_llm
+        .answer("capital of Brazil", &chunks)
+        .await
+        .expect("OllamaLlmProvider deve responder quando digest bate");
+    assert_eq!(answer.answer, "Brasilia is the capital of Brazil.");
+    assert_eq!(ollama_calls.load(Ordering::SeqCst), 1);
+
+    // Digest adulterado deve falhar em modo fail-closed (ModelMismatch) antes de chamar /api/chat.
+    let wrong_digest_cfg = ServingBackendConfig::Ollama {
+        base_url: ollama_url,
+        model: "llama3.2:3b".into(),
+        model_digest: "bb".repeat(32),
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 256,
+    };
+    let (mismatched_llm, _) = select_llm_from_config(wrong_digest_cfg).unwrap();
+    let err = mismatched_llm
+        .answer("capital of Brazil", &chunks)
+        .await
+        .expect_err("digest divergente deve ser recusado");
+    assert!(
+        err.contains("digest"),
+        "erro esperado mencionando digest, obtido: {err}"
+    );
+    assert_eq!(ollama_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Roteamento para vLLM (OpenAI-compatible) via ARKHE_VLLM_*.
+    let vllm_answer = json!({
+        "answer": "Brasilia is the capital of Brazil.",
+        "claims": [{ "text": "Brasilia is the capital of Brazil", "evidence_id": "e1" }]
+    })
+    .to_string();
+    let (vllm_url, vllm_seen) = spawn_vllm_openai_mock(vllm_answer).await;
+
+    let mut vllm_env = HashMap::new();
+    vllm_env.insert("ARKHE_VLLM_BASE_URL", vllm_url);
+    vllm_env.insert("ARKHE_VLLM_API_KEY", "test-vllm-key".to_string());
+    vllm_env.insert("ARKHE_VLLM_MODEL", "qwen2.5-7b-instruct".to_string());
+
+    let parsed_vllm = ServingBackendConfig::from_env_with(|k| vllm_env.get(k).cloned()).unwrap();
+    assert!(matches!(
+        parsed_vllm,
+        ServingBackendConfig::VllmOpenAiCompatible { .. }
+    ));
+
+    let (vllm_llm, vllm_embedder) = select_llm_with_env(|k| vllm_env.get(k).cloned());
+    assert!(vllm_embedder.is_none());
+    let answer = vllm_llm
+        .answer("capital of Brazil", &chunks)
+        .await
+        .expect("VllmOpenAiCompatibleProvider deve responder via OpenAiCompatibleAdapter");
+    assert_eq!(answer.claims[0].evidence_id, "e1");
+    assert_eq!(vllm_seen.lock().unwrap().len(), 1);
+}
+
+struct BlockingProvider {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LlmProvider for BlockingProvider {
+    async fn answer(
+        &self,
+        _query: &str,
+        chunks: &[StoredChunk],
+    ) -> Result<GeneratedAnswer, String> {
+        self.started.notify_one();
+        self.release.notified().await;
+        let chunk = chunks.first().ok_or("no chunks")?;
+        Ok(GeneratedAnswer {
+            answer: chunk.text.clone(),
+            claims: vec![ClaimData {
+                text: chunk.text.clone(),
+                evidence_id: chunk.id.clone(),
+            }],
+        })
+    }
+}
+
+#[tokio::test]
+async fn stream_queue_rejects_with_503_when_semaphore_is_saturated() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = router_with_stream_queue(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(BlockingProvider {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }),
+        StreamQueueConfig::new(1, Duration::from_millis(40)),
+    );
+
+    let first_app = app.clone();
+    let first_task = tokio::spawn(async move {
+        let resp = first_app
+            .oneshot(stream_request("capital of Australia", "demo-tenant"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    started.notified().await;
+
+    // Segundo request concorrente com limite = 1 deve receber 503 fail-closed.
+    let second = app
+        .clone()
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let second_bytes = second.into_body().collect().await.unwrap().to_bytes();
+    let second_json: Value = serde_json::from_slice(&second_bytes).unwrap();
+    assert_eq!(second_json["error"], "stream_queue_saturated");
+
+    // Libera o primeiro fluxo; o permit é devolvido e um novo request passa com sucesso.
+    release.notify_one();
+    let first_bytes = first_task.await.unwrap();
+    let first_body = String::from_utf8(first_bytes.to_vec()).unwrap();
+    assert!(parse_sse_frames(&first_body)
+        .iter()
+        .any(|f| f.event == "verified"));
+}

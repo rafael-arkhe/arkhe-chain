@@ -14,6 +14,22 @@ template:
       {{- end }}
   spec:
     serviceAccountName: {{ $name }}
+    {{- if and .Values.gpu .Values.gpu.enabled }}
+    {{- if lt (int .Values.gpu.count) 1 }}
+    {{- fail "gpu.count must be >= 1 when gpu.enabled=true" }}
+    {{- end }}
+    {{- with .Values.gpu.runtimeClassName }}
+    runtimeClassName: {{ . }}
+    {{- end }}
+    {{- with .Values.gpu.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.gpu.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
     securityContext:
       runAsNonRoot: true
       runAsUser: 65534
@@ -48,7 +64,18 @@ template:
           periodSeconds: 15
         {{- end }}
         resources:
+          {{- if and .Values.gpu .Values.gpu.enabled }}
+          {{- $resources := deepCopy .Values.resources }}
+          {{- $limits := default (dict) (index $resources "limits") }}
+          {{- $_ := set $limits "nvidia.com/gpu" (printf "%v" .Values.gpu.count) }}
+          {{- $_ := set $resources "limits" $limits }}
+          {{- $requests := default (dict) (index $resources "requests") }}
+          {{- $_ := set $requests "nvidia.com/gpu" (printf "%v" .Values.gpu.count) }}
+          {{- $_ := set $resources "requests" $requests }}
+          {{- toYaml $resources | nindent 10 }}
+          {{- else }}
           {{- toYaml .Values.resources | nindent 10 }}
+          {{- end }}
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -134,7 +161,9 @@ kind: Deployment
 metadata:
   name: {{ $name }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels: { app.kubernetes.io/name: {{ $name }} }
   {{- include "arkhe-service.podTemplate" . | nindent 2 }}
