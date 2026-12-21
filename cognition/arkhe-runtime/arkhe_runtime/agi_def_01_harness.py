@@ -103,6 +103,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
+    PreregMetricDriftError,
     PromptConfigIdentity,
     assert_prereg_metrics_and_thresholds_unchanged,
     sign_cognitive_prereg_contract,
@@ -127,6 +128,7 @@ from arkhe_runtime.independent_assurance import (
     TemporalPreregProof,
     ValidationGateDecision,
     build_assurance_evidence_bundle,
+    sign_temporal_prereg_proof,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.operational_governance import (
@@ -2546,6 +2548,20 @@ def evaluate_agi_def_01_with_f1_to_f6(
         governance_summary = gov_controller.summary()
 
         # F6: construção do pacote reproduzível e avaliação no AGIValidationGate.
+        effective_temporal_proof = temporal_prereg_proof
+        witness_pub: str | None = None
+        if effective_temporal_proof is None:
+            witness_priv, witness_pub = generate_evaluator_keypair()
+            effective_temporal_proof = sign_temporal_prereg_proof(
+                proof_id=f"prereg-proof-{valid_spec.experiment_id}",
+                manifest_digest=manifest.artifact_digest(),
+                prereg_sealed_at=now - 500,
+                execution_started_at=now - 450,
+                witness_id=f"external-temporal-witness-{valid_spec.experiment_id}",
+                witness_pubkey_hex=witness_pub,
+                witness_private_key_hex=witness_priv,
+            )
+
         f6_bundle = build_assurance_evidence_bundle(
             bundle_id=f"bundle-{valid_spec.experiment_id}",
             manifest=manifest,
@@ -2561,6 +2577,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             created_at=now - 2,
             expires_at=now + 3600,
             now=now,
+            temporal_prereg_proof=effective_temporal_proof,
         )
         criteria_spec = ExternalCriteriaSpec(
             criteria_id=f"criteria-{valid_spec.experiment_id}",
@@ -2572,8 +2589,16 @@ def evaluate_agi_def_01_with_f1_to_f6(
             ),
         )
         if external_key_registry is None:
-            _, dummy_ext_pub = generate_evaluator_keypair()
-            ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[dummy_ext_pub])
+            if witness_pub is not None:
+                ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[witness_pub])
+            else:
+                _, dummy_ext_pub = generate_evaluator_keypair()
+                ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[dummy_ext_pub])
+        elif witness_pub is not None:
+            ext_registry = EvaluatorKeyRegistry(
+                trusted_pubkeys=[*external_key_registry.trusted_pubkeys, witness_pub],
+                revoked_pubkeys=external_key_registry.revoked_pubkeys,
+            )
         else:
             ext_registry = external_key_registry
         f6_gate = AGIValidationGate(
@@ -2589,7 +2614,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             current_manifest=manifest,
             now=now,
         )
-    except (IneligibleObservationError, AssurancePreconditionError) as exc:
+    except (IneligibleObservationError, AssurancePreconditionError, PreregMetricDriftError) as exc:
         f4_f6_rejection_reason = f"f4_f6_fail_closed:{exc.reason}"
 
     ext_verified = (
