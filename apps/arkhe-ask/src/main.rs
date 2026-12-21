@@ -12,7 +12,7 @@ use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
 use arkhe_ask::providers::local_serving::select_llm_from_env;
-use arkhe_ask::providers::pgvector::PgVectorStore;
+use arkhe_ask::providers::pgvector::{PgVectorSearchConfig, PgVectorStore};
 use arkhe_ask::providers::InMemoryStore;
 use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
@@ -206,9 +206,10 @@ fn select_store(
             );
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
+            let search_config = PgVectorSearchConfig::from_env()?;
             let reranker = reranker_from_env()?;
             let store = InvariantRetriever::new(
-                PgVectorStore::lazy(database_url, embedder),
+                PgVectorStore::lazy(database_url, embedder).with_search_config(search_config),
                 corpus,
                 1.2,
                 0.75,
@@ -219,6 +220,7 @@ fn select_store(
             .with_reranker(reranker);
             tracing::info!(
                 store = "hybrid-invariants",
+                hnsw_ef_search = search_config.ef_search(),
                 "configured BM25 + pgvector + RRF + calibrated/HTTP reranker retriever"
             );
             return Ok(Box::new(store));
@@ -270,8 +272,15 @@ fn select_store(
             chunks: dev_corpus(),
         }));
     };
-    tracing::info!(store = "pgvector", "configured pgvector store");
-    Ok(Box::new(PgVectorStore::lazy(database_url, embedder)))
+    let search_config = PgVectorSearchConfig::from_env()?;
+    tracing::info!(
+        store = "pgvector",
+        hnsw_ef_search = search_config.ef_search(),
+        "configured pgvector store"
+    );
+    Ok(Box::new(
+        PgVectorStore::lazy(database_url, embedder).with_search_config(search_config),
+    ))
 }
 
 #[tokio::main]
@@ -346,13 +355,11 @@ async fn main() {
 
         let http_pool_cfg = DbPoolConfig::http_from_env();
         let http_pool = http_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("HTTP proof journal database connection");
         let worker_pool_cfg = DbPoolConfig::worker_from_env();
         let worker_pool = worker_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("background worker proof journal database connection");

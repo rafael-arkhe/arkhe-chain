@@ -111,4 +111,51 @@ networkPolicy:
     dnsPodSelector:
       k8s-app: kube-dns
     extraRules: []
+serviceMesh:
+  enabled: false
+  provider: istio
+  mtlsMode: STRICT
+  allowUnsafePermissive: false
+  trustDomain: cluster.local
+  allowedPrincipals: []
+  allowedMethods: []
+  allowedPaths: []
+ciliumL7:
+  enabled: false
+  encryptionMode: wireguard
+  ingress:
+    fromEndpoints:
+      io.kubernetes.pod.namespace: ingress-nginx
+    httpRules:
+      - method: GET
+        path: /healthz
+      - method: GET
+        path: /readyz
+  egress:
+    allowDns: true
+    dnsNamespace: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    toFQDNs: []
+cnpg:
+  enabled: false
+  clusterName: arkhe-postgres
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  storage:
+    size: 50Gi
+  backup:
+    provider: s3
+    destinationPath: ""
+    retentionPolicy: "30d"
+    walCompression: gzip
+    dataCompression: gzip
+  pooler:
+    enabled: true
+    name: arkhe-postgres-pooler-rw
+    type: rw
+    instances: 2
+    poolMode: transaction
+    maxClientConn: 1000
+    defaultPoolSize: 25
 

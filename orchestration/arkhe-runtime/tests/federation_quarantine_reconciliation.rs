@@ -666,3 +666,395 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_durable_across_restart()
+{
+    use arkhe_federation_proto::{sign_quarantine_order, NetworkQuarantineOrder};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-current-thread-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let pki = TestPki::new();
+    let mtls = pki.issue("runtime.arkhe.local");
+    let gateway_key = SigningKey::from_bytes(&[40u8; 32]);
+    let cognition_key = SigningKey::from_bytes(&[41u8; 32]);
+    let rt_key_a = SigningKey::from_bytes(&[42u8; 32]);
+    let rt_key_b = SigningKey::from_bytes(&[43u8; 32]);
+    let verifier_key_b = SigningKey::from_bytes(&[44u8; 32]);
+
+    let audit_path_a = tmp_dir.join("hub_a_current_thread_audit.ndjson");
+    let audit_path_b = tmp_dir.join("hub_b_current_thread_audit.ndjson");
+
+    let dummy_hub_a = RegionalHubEndpoint {
+        hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        cognition_url: "https://127.0.0.1:4431".into(),
+        cognition_server_domain: "cognition.arkhe.local".into(),
+        cognition_verifying_key: cognition_key.verifying_key(),
+        verifier_url: "https://127.0.0.1:4432".into(),
+        verifier_server_domain: "verifier.arkhe.local".into(),
+        verifier_verifying_key: rt_key_a.verifying_key(),
+        evidence_anchor: None,
+        quarantine_url: None,
+        quarantine_server_domain: None,
+        hub_verifying_key: rt_key_a.verifying_key(),
+    };
+
+    // Sobe peer `hub-b` no mesmo runtime `current_thread`.
+    let cfg_b = FederationConfig {
+        instance_id: "hub-b".into(),
+        region_id: "eu-west-1".into(),
+        regional_hubs: vec![dummy_hub_a],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_key_a.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_b.clone(),
+        mtls: mtls.clone(),
+        tenant_id: "tenant-l10-current-thread".into(),
+        rpc_timeout: Duration::from_secs(2),
+        quarantine_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_b.clone()),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+    };
+    let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
+        .expect("hub-b deve inicializar em modo produção");
+    let (shutdown_b_tx, shutdown_b_rx) = tokio::sync::watch::channel(false);
+    let (hub_b_addr, hub_b_handle) = coord_b
+        .spawn_quarantine_grpc_server(shutdown_b_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cfg_a = FederationConfig {
+        instance_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs: vec![build_peer_endpoint(
+            "hub-b",
+            "eu-west-1",
+            hub_b_addr,
+            &rt_key_b,
+            &verifier_key_b,
+            &cognition_key,
+        )],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_key_a.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key_a.clone(),
+        mtls: mtls.clone(),
+        tenant_id: "tenant-l10-current-thread".into(),
+        rpc_timeout: Duration::from_secs(2),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: Some(audit_path_a.clone()),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+    };
+    let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
+        .expect("hub-a deve inicializar em modo produção");
+
+    // Tarefa concorrente no mesmo runtime `current_thread` para confirmar que o loop
+    // assíncrono continua progredindo durante a aplicação e reconciliação de ordens.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_bg = Arc::clone(&ticks);
+    let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg_task = Arc::clone(&stop_bg);
+    let bg_handle = tokio::spawn(async move {
+        while !stop_bg_task.load(Ordering::Relaxed) {
+            ticks_bg.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // 1. Aplica ordem diretamente via `apply_network_quarantine_order` (coalescing 3 registros).
+    let mut direct_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-ct-apply-1".into(),
+        issuer_hub_id: "gateway-primary".into(),
+        region_id: "us-east-1".into(),
+        reason: "current_thread_apply_test".into(),
+        coherence_score_e6: 120_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 600,
+        attestations: Vec::new(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+    sign_quarantine_order(&mut direct_order, &gateway_key);
+
+    let ack = coord_a
+        .apply_network_quarantine_order(direct_order.clone(), now_unix)
+        .await
+        .expect("apply_network_quarantine_order deve concluir sem bloquear current_thread");
+    assert!(ack.quarantine_active);
+    assert_eq!(ack.order_id, "q-ct-apply-1");
+
+    // 2. Prepara uma ordem pendente para `hub-b` e reconcilia via `reconcile_quarantine_order`
+    //    no mesmo runtime `current_thread` (cliente e servidor mTLS na mesma thread Tokio).
+    let mut reconcile_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-ct-reconcile-1".into(),
+        issuer_hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "current_thread_reconcile_test".into(),
+        coherence_score_e6: 100_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 600,
+        attestations: Vec::new(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+    sign_quarantine_order(&mut reconcile_order, &rt_key_a);
+    let reconcile_snapshot = arkhe_runtime::effect_ledger::QuarantineOrderSnapshot {
+        protocol_version: reconcile_order.protocol_version.clone(),
+        order_id: reconcile_order.order_id.clone(),
+        issuer_hub_id: reconcile_order.issuer_hub_id.clone(),
+        region_id: reconcile_order.region_id.clone(),
+        reason: reconcile_order.reason.clone(),
+        coherence_score_e6: reconcile_order.coherence_score_e6,
+        threshold_e6: reconcile_order.threshold_e6,
+        issued_at_unix: reconcile_order.issued_at_unix,
+        expires_at_unix: reconcile_order.expires_at_unix,
+        canonical_digest_hex: hex::encode(&reconcile_order.canonical_digest),
+        signer_public_key_hex: hex::encode(&reconcile_order.signer_public_key),
+        signature_hex: hex::encode(&reconcile_order.signature),
+        ood_hold_state: reconcile_order.ood_hold_state,
+    };
+    coord_a
+        .quarantine_ledger()
+        .prepare_async(reconcile_snapshot, vec!["hub-b".into()], now_unix)
+        .await
+        .expect("prepare_async deve persistir ordem pendente");
+
+    let reconciled = coord_a
+        .reconcile_quarantine_order("q-ct-reconcile-1")
+        .await
+        .expect("reconcile_quarantine_order deve concluir no runtime current_thread");
+    assert_eq!(reconciled.state, EffectLedgerState::Commit);
+    assert!(reconciled.pending_peer_hub_ids.is_empty());
+    assert_eq!(reconciled.acked_peer_hub_ids, vec!["hub-b".to_string()]);
+
+    stop_bg.store(true, Ordering::Relaxed);
+    let _ = bg_handle.await;
+    assert!(
+        ticks.load(Ordering::Relaxed) > 0,
+        "tarefa concorrente no runtime current_thread deve progredir durante escritas WAL"
+    );
+
+    // 3. Reinicia ambos os coordenadores e verifica persistência durável no WAL.
+    let _ = shutdown_b_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_b_handle).await;
+    drop(coord_a);
+    drop(coord_b);
+
+    let coord_a_restarted = FederationCoordinator::try_new_production(cfg_a, None)
+        .expect("hub-a reiniciado deve recarregar WAL sem corrupção");
+    let direct_entry = coord_a_restarted
+        .quarantine_ledger()
+        .get("q-ct-apply-1")
+        .unwrap()
+        .expect("ordem aplicada deve persistir após reinício");
+    assert_eq!(direct_entry.state, EffectLedgerState::Commit);
+    assert_eq!(direct_entry.fence, 3);
+
+    let reconciled_entry = coord_a_restarted
+        .quarantine_ledger()
+        .get("q-ct-reconcile-1")
+        .unwrap()
+        .expect("ordem reconciliada deve persistir após reinício");
+    assert_eq!(reconciled_entry.state, EffectLedgerState::Commit);
+    assert_eq!(reconciled_entry.fence, 3);
+    assert_eq!(
+        reconciled_entry.acked_peer_hub_ids,
+        vec!["hub-b".to_string()]
+    );
+
+    let coord_b_restarted = FederationCoordinator::try_new_production(cfg_b, None)
+        .expect("hub-b reiniciado deve recarregar WAL sem corrupção");
+    let peer_entry = coord_b_restarted
+        .quarantine_ledger()
+        .get("q-ct-reconcile-1")
+        .unwrap()
+        .expect("hub-b deve ter persistido ordem propagada após reinício");
+    assert_eq!(peer_entry.state, EffectLedgerState::Commit);
+    assert_eq!(peer_entry.fence, 3);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_corrupting_wal() {
+    use arkhe_runtime::effect_ledger::QuarantineOrderSnapshot;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-wal-async-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let wal_path = tmp_dir.join("quarantine_async.wal.ndjson");
+
+    let store = Arc::new(WalQuarantineLedgerStore::open(wal_path.clone()).unwrap());
+
+    let make_snapshot = |order_id: &str| QuarantineOrderSnapshot {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: order_id.into(),
+        issuer_hub_id: "hub-a".into(),
+        region_id: "us-east-1".into(),
+        reason: "async-wal-regression".into(),
+        coherence_score_e6: 120_000,
+        threshold_e6: 750_000,
+        issued_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_000_600,
+        canonical_digest_hex: "aa".repeat(32),
+        signer_public_key_hex: "bb".repeat(32),
+        signature_hex: "cc".repeat(64),
+        ood_hold_state: OodHoldState::Quarantined as i32,
+    };
+
+    // 1. Ciclo completo assíncrono: Prepare -> Execute -> ReconciliationRequired -> Progress -> Commit.
+    let prepared = store
+        .prepare_async(
+            make_snapshot("q-async-lifecycle"),
+            vec!["hub-b".into(), "hub-c".into()],
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.state, EffectLedgerState::Prepare);
+    assert_eq!(prepared.fence, 1);
+
+    let executed = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::Execute,
+            vec!["hub-b".into(), "hub-c".into()],
+            vec![],
+            None,
+            None,
+            1_700_000_001,
+        )
+        .await
+        .unwrap();
+    assert_eq!(executed.state, EffectLedgerState::Execute);
+    assert_eq!(executed.fence, 2);
+
+    let reconcile = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::ReconciliationRequired,
+            vec!["hub-b".into(), "hub-c".into()],
+            vec![],
+            None,
+            Some("peers temporariamente indisponíveis".into()),
+            1_700_000_002,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconcile.state, EffectLedgerState::ReconciliationRequired);
+    assert_eq!(reconcile.fence, 3);
+
+    let progress = store
+        .record_reconciliation_progress_async(
+            "q-async-lifecycle",
+            vec!["hub-c".into()],
+            vec!["hub-b".into()],
+            "hub-b confirmado; hub-c ainda pendente".into(),
+            1_700_000_003,
+        )
+        .await
+        .unwrap();
+    assert_eq!(progress.fence, 4);
+    assert_eq!(progress.acked_peer_hub_ids, vec!["hub-b".to_string()]);
+    assert_eq!(progress.pending_peer_hub_ids, vec!["hub-c".to_string()]);
+
+    let committed = store
+        .transition_async(
+            "q-async-lifecycle",
+            EffectLedgerState::Commit,
+            vec![],
+            vec!["hub-b".into(), "hub-c".into()],
+            Some("aa".repeat(32)),
+            None,
+            1_700_000_004,
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.state, EffectLedgerState::Commit);
+    assert_eq!(committed.fence, 5);
+
+    // 2. Escritas assíncronas concorrentes em múltiplas ordens preservam integridade do WAL.
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let store_c = Arc::clone(&store);
+        let order_id = format!("q-async-concurrent-{idx}");
+        let snap = make_snapshot(&order_id);
+        handles.push(tokio::spawn(async move {
+            store_c
+                .prepare_async(snap, vec!["hub-b".into()], 1_700_000_100 + idx as i64)
+                .await
+                .unwrap();
+            store_c
+                .transition_async(
+                    &order_id,
+                    EffectLedgerState::Execute,
+                    vec!["hub-b".into()],
+                    vec![],
+                    None,
+                    None,
+                    1_700_000_200 + idx as i64,
+                )
+                .await
+                .unwrap();
+            store_c
+                .transition_async(
+                    &order_id,
+                    EffectLedgerState::Commit,
+                    vec![],
+                    vec!["hub-b".into()],
+                    Some("aa".repeat(32)),
+                    None,
+                    1_700_000_300 + idx as i64,
+                )
+                .await
+                .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    // 3. Reabertura a partir do disco reidrata todas as 9 entradas com fences intactos.
+    drop(store);
+    let reopened = WalQuarantineLedgerStore::open(wal_path).unwrap();
+    let entries = reopened.list_entries().unwrap();
+    assert_eq!(entries.len(), 9);
+    let lifecycle = reopened.get("q-async-lifecycle").unwrap().unwrap();
+    assert_eq!(lifecycle.state, EffectLedgerState::Commit);
+    assert_eq!(lifecycle.fence, 5);
+    for idx in 0..8usize {
+        let entry = reopened
+            .get(&format!("q-async-concurrent-{idx}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, EffectLedgerState::Commit);
+        assert_eq!(entry.fence, 3);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

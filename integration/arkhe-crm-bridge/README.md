@@ -62,8 +62,11 @@ documenta aprovação prévia e a matriz de validação necessária em sandbox.
 
 As provas autenticam declarações de chaves autorizadas; não demonstram que o
 valor seja verdadeiro. Um bundle isolado não garante completude, ausência de
-fork ou checkpoint mais recente. Rollback completo do banco exige uma
-testemunha externa para detecção e recuperação seguras; ainda não implementada.
+fork ou checkpoint mais recente. A proteção contra rollback completo do banco
+SQLite utiliza o contrato `ExternalCheckpointWitness` (`src/witness.rs`), integrado
+a `Store::open_with_witness` para validar monotonicidade `(epoch, root_hash)` na
+inicialização e a cada ancoragem, falhando fechado com `ERR_ROLLBACK_DETECTED`
+em caso de regressão ou divergência.
 Rotação/revogação e migração de políticas também exigem trabalho adicional.
 
 Histórico é revalidado por reconstrução dos prefixos MMR a cada inserção, com
@@ -80,3 +83,16 @@ executa os comandos reais. Nenhum teste ou deploy Salesforce foi realizado.
 
 Os formatos v1 e v2 são incompatíveis. A biblioteca mantém o protótipo v1 para
 referência; o CLI não aceita sua prova nem importa automaticamente seu diário.
+
+## Fluxo E2E Salesforce CRM Bridge
+
+```mermaid
+flowchart LR
+    PROD[Produtor Ed25519] -->|Evento canônico v2| BR[arkhe-crm-bridge SQLite + MMR]
+    BR -->|Replay conflitante / campo não autorizado| REJ1[FAIL_CLOSED / REJECTED_CONFLICTING_REPLAY / REJECTED_UNAUTHORIZED_FIELD]
+    BR -->|Checkpoint assinado + aprovação curta| SF[Salesforce Arkhe_Write_Approval__c]
+    SF -->|Before Trigger FOR UPDATE| GATE[Validação org/campo/valor/versão/prazo]
+    GATE -->|Ausente, expirado ou divergente| REJ2[addError / REJECTED_EXPIRED_APPROVAL]
+    GATE -->|Aprovado na mesma transação| REC[Outbox Queueable + Receipt Receiver OAuth]
+```
+

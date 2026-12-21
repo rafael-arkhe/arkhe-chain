@@ -16,9 +16,14 @@ backend remoto com locking, criptografia e acesso restrito; faça init -migrate-
 Não copie estado nem tfvars para Git. Comite o lockfile de providers após init.
 Crie roots separados para staging/prod, com seus próprios backends e identidades.
 
-Este conjunto não cria VPC/VNet, conectividade do hub aos clusters privados,
-controladores de ingress, IAM federado dos workloads ou exportador
-de eventos. Essas integrações precisam dos identificadores reais da organização.
+Este conjunto valida a segmentação explícita de sub-redes VPC/VNet em três planos
+(público de borda, privado de workloads e isolado de dados, com validação de CIDRs
+RFC1918 não sobrepostos), declara Security Groups (AWS) e NSGs (Azure) inter-planos
+com isolamento estrito do plano de dados e provisiona Flow Logs (CloudWatch / Azure
+Network Watcher) habilitados por padrão. A criação física da VPC/VNet base,
+conectividade do hub aos clusters privados, controladores de ingress, IAM federado
+dos workloads e exportador de eventos continuam exigindo os identificadores reais da
+organização.
 O replicador usa S3 GetObject e Azure Blob Data Contributor via workload identity;
 restrinja seus escopos aos prefixos/container de réplica e não dê delete/bypass.
 

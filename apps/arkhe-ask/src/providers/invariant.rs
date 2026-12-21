@@ -195,7 +195,6 @@ impl ChunkEvidence {
 
 fn build_chunk_evidence(
     snapshot: &TenantSnapshot,
-    mmr: &Mmr,
     tenant: &str,
     hit: Hit,
 ) -> Result<(StoredChunk, ChunkEvidence), String> {
@@ -209,7 +208,8 @@ fn build_chunk_evidence(
         .get(&hit.id)
         .copied()
         .ok_or("unknown fused document")?;
-    let proof = mmr
+    let proof = snapshot
+        .mmr
         .generate_proof(position)
         .map_err(|e| format!("inclusion: {e:?}"))?;
     let chunk = StoredChunk {
@@ -221,14 +221,11 @@ fn build_chunk_evidence(
         tenant_id: tenant.into(),
         id: hit.id,
         text: document.text.clone(),
-        content_digest: Digest32::blake3(
-            b"AKG:INVARIANT:CHUNK-DIGEST:v1\0",
-            &snapshot.leaves[position],
-        ),
+        content_digest: snapshot.content_digests[position],
         inclusion_proof: InclusionProof {
             root: snapshot.root,
             leaf_index: position,
-            leaf_count: snapshot.leaves.len(),
+            leaf_count: snapshot.leaf_count,
             proof,
         },
         snapshot_checkpoint: snapshot.checkpoint.clone(),
@@ -238,7 +235,9 @@ fn build_chunk_evidence(
 
 struct TenantSnapshot {
     retriever: HybridRetriever,
-    leaves: Vec<Vec<u8>>,
+    leaf_count: usize,
+    mmr: Mmr,
+    content_digests: Vec<Digest32>,
     positions: BTreeMap<String, usize>,
     root: [u8; 32],
     checkpoint: Option<SignedSnapshotCheckpoint>,
@@ -286,12 +285,20 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .documents()
                 .map(|d| leaf(&tenant, &d.id, &d.text))
                 .collect();
-            let root = Mmr::from_raw_leaves(&leaves).root();
+            let leaf_count = leaves.len();
+            let content_digests: Vec<Digest32> = leaves
+                .iter()
+                .map(|bytes| Digest32::blake3(b"AKG:INVARIANT:CHUNK-DIGEST:v1\0", bytes))
+                .collect();
+            let mmr = Mmr::from_raw_leaves(&leaves);
+            let root = mmr.root();
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
                     retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
-                    leaves,
+                    leaf_count,
+                    mmr,
+                    content_digests,
                     positions,
                     root,
                     checkpoint: None,
@@ -322,7 +329,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let cp = checkpoints
                 .get(tenant)
                 .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
-            cp.verify(tenant, &snapshot.root, Some(snapshot.leaves.len()), trust)?;
+            cp.verify(tenant, &snapshot.root, Some(snapshot.leaf_count), trust)?;
             snapshot.checkpoint = Some(cp.clone());
         }
         Ok(self)
@@ -333,7 +340,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
     }
 
     pub fn snapshot_leaf_count(&self, tenant: &str) -> Option<usize> {
-        self.snapshots.get(tenant).map(|s| s.leaves.len())
+        self.snapshots.get(tenant).map(|s| s.leaf_count)
     }
 
     pub fn snapshot_checkpoint(&self, tenant: &str) -> Option<&SignedSnapshotCheckpoint> {
@@ -393,9 +400,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         if ranked.is_empty() {
             return Ok(batch);
         }
-        let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
         for hit in ranked {
-            let (chunk, evidence) = build_chunk_evidence(snapshot, &mmr, tenant, hit)?;
+            let (chunk, evidence) = build_chunk_evidence(snapshot, tenant, hit)?;
             batch.chunks.push(chunk);
             batch.evidence.push(evidence);
         }

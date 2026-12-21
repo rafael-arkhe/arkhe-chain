@@ -498,6 +498,358 @@
           }
         }
       ]
+    },
+    "serviceMesh": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "provider", "mtlsMode"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["istio", "cilium", "linkerd"]
+        },
+        "mtlsMode": {
+          "type": "string",
+          "enum": ["STRICT", "PERMISSIVE"]
+        },
+        "allowUnsafePermissive": {
+          "type": "boolean"
+        },
+        "trustDomain": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$"
+        },
+        "allowedPrincipals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?:spiffe://)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?/ns/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/sa/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+          }
+        },
+        "allowedMethods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+          }
+        },
+        "allowedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/[^*]*$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mtlsMode": { "const": "PERMISSIVE" }
+            },
+            "required": ["mtlsMode"]
+          },
+          "then": {
+            "required": ["allowUnsafePermissive"],
+            "properties": {
+              "allowUnsafePermissive": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "ciliumL7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "encryptionMode": {
+          "type": "string",
+          "enum": ["wireguard", "ipsec"]
+        },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fromEndpoints": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "httpRules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["method", "path"],
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^/"
+                  },
+                  "headers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowDns": {
+              "type": "boolean"
+            },
+            "dnsNamespace": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dnsPodSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "toFQDNs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["matchName"],
+                "properties": {
+                  "matchName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^*]+$"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "httpRules": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["method", "path"],
+                      "properties": {
+                        "method": {
+                          "type": "string",
+                          "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^/"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["encryptionMode", "ingress"],
+            "properties": {
+              "encryptionMode": {
+                "type": "string",
+                "enum": ["wireguard", "ipsec"]
+              },
+              "ingress": {
+                "type": "object",
+                "required": ["httpRules"],
+                "properties": {
+                  "httpRules": {
+                    "type": "array",
+                    "minItems": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cnpg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "clusterName": {
+          "type": "string"
+        },
+        "instances": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "imageName": {
+          "type": "string"
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "storageClass": {
+              "type": "string"
+            }
+          }
+        },
+        "backup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": ["s3", "azure"]
+            },
+            "destinationPath": {
+              "type": "string"
+            },
+            "retentionPolicy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "walCompression": {
+              "type": "string",
+              "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+            },
+            "dataCompression": {
+              "type": "string",
+              "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+            }
+          }
+        },
+        "pooler": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": ["rw", "ro"]
+            },
+            "instances": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "poolMode": {
+              "type": "string",
+              "enum": ["transaction", "session"]
+            },
+            "maxClientConn": {
+              "type": "integer",
+              "minimum": 10
+            },
+            "defaultPoolSize": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["clusterName", "instances", "imageName", "storage", "backup", "pooler"],
+            "properties": {
+              "clusterName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "instances": {
+                "type": "integer",
+                "minimum": 2
+              },
+              "imageName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "backup": {
+                "type": "object",
+                "required": ["provider", "destinationPath", "retentionPolicy", "walCompression"],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": ["s3", "azure"]
+                  },
+                  "destinationPath": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "retentionPolicy": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "walCompression": {
+                    "type": "string",
+                    "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+                  }
+                }
+              },
+              "pooler": {
+                "type": "object",
+                "required": ["enabled", "name", "type", "instances", "poolMode", "maxClientConn", "defaultPoolSize"],
+                "properties": {
+                  "enabled": { "const": true },
+                  "name": { "type": "string", "minLength": 1 },
+                  "type": { "type": "string", "enum": ["rw", "ro"] },
+                  "instances": { "type": "integer", "minimum": 1 },
+                  "poolMode": { "const": "transaction" },
+                  "maxClientConn": { "type": "integer", "minimum": 10 },
+                  "defaultPoolSize": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

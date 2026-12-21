@@ -176,3 +176,16 @@ junod tx wasm execute "$CONTRACT_ADDR" \
 ### 6. Fronteira Criptográfica Pós-Quântica (PQC) e Governança
 - **Verificação on-chain na Juno (`secp256k1_verify` + `PqHashStark`)**: o contrato `ReceiptAnchor` executa verificação criptográfica clássica on-chain via `deps.api.secp256k1_verify` (ECDSA compacta low-`s` após `is_low_s`), complementada pela camada de provas pós-quânticas baseadas em hash `PqHashStark` e raízes MMR determinísticas (`keccak256`) no ecossistema Arkhe. Este contrato **não** promete verificação nativa de assinaturas PQC on-chain dentro do runtime CosmWasm atual.
 - **Trilha PQC canônica de chaves de governança (`ML-DSA-65` e contingência `SLH-DSA`)**: a governança e a proveniência off-chain dos artefatos e recibos Arkhe seguem a trilha pós-quântica canônica baseada em **`ML-DSA-65`** (FIPS 204), com **`SLH-DSA`** (FIPS 205, baseado em hash sem estado) como trilha de contingência para rotação e recuperação de governança.
+
+## Fluxo E2E Juno
+
+```mermaid
+flowchart LR
+    AG[ActionGate / Emissor] -->|Recibo assinado secp256k1 low-s| REL[Relayer autorizado x/feepay]
+    REL -->|AnchorReceipt --fees 0ujuno| RA[ReceiptAnchor CosmWasm]
+    RA -->|Allowlist + rate limit + is_low_s + secp256k1_verify| MMR[WORM + MMR Keccak-256]
+    RA -->|Falha fechada| REJ[REJECTED_UNAUTHORIZED_RELAYER / REJECTED_HIGH_S_SIGNATURE / REJECTED_RATE_LIMIT_EXCEEDED / REJECTED_DUPLICATE_RECEIPT]
+    CLK[x/clock v2 EndBlocker] -->|Heartbeat monotônico| SP[SafetyPlane.sol TTL]
+    SP -->|Heartbeat expirado ou jail| IND[REJECTED_INDETERMINATE]
+```
+

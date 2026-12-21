@@ -1,0 +1,60 @@
+# Template Copier canônico para novos pacotes Python no workspace uv de arkhe-chain.
+_min_copier_version: "9.0.0"
+_subdirectory: template
+_answers_file: .copier-answers.yml
+
+package_name:
+  type: str
+  help: "Nome do pacote Python em kebab-case (ex.: arkhe-meu-modulo)."
+  validator: >-
+    {% if not (package_name | regex_search('^[a-z][a-z0-9-]*$')) %}
+    Nome inválido: use apenas letras minúsculas, dígitos e hífens (padrão ^[a-z][a-z0-9-]*$).
+    {% endif %}
+
+module_name:
+  type: str
+  help: "Nome do módulo importável em snake_case."
+  default: "{{ package_name | replace('-', '_') }}"
+  validator: >-
+    {% if not (module_name | regex_search('^[a-z][a-z0-9_]*$')) %}
+    Nome de módulo inválido: use apenas letras minúsculas, dígitos e sublinhados.
+    {% endif %}
+
+description:
+  type: str
+  help: "Descrição objetiva do pacote em português do Brasil (pt-BR)."
+  default: "Pacote Python canônico integrado ao workspace uv do Arkhe Chain"
+  validator: >-
+    {% if not description.strip() %}
+    A descrição do pacote não pode ser vazia.
+    {% endif %}
+
+min_python:
+  type: str
+  help: "Faixa de versão Python suportada (alinhada ao pyproject.toml raiz)."
+  default: ">=3.11,<3.14"
+
+register_in_workspace:
+  type: bool
+  help: "Registrar automaticamente em pyproject.toml ([project].dependencies, [tool.uv.workspace].members e [tool.uv.sources])?"
+  default: true
+
+register_in_architecture_registry:
+  type: bool
+  help: "Registrar automaticamente em architecture-registry.toml ([reserved_python_packages])?"
+  default: true
+
+_tasks:
+  - command:
+      - python3
+      - "{{ _copier_conf.src_path }}/../../scripts/scaffold_register.py"
+      - python
+      - "--name"
+      - "{{ package_name }}"
+      - "--description"
+      - "{{ description }}"
+      - "--register-workspace"
+      - "{{ 'true' if register_in_workspace else 'false' }}"
+      - "--register-registry"
+      - "{{ 'true' if register_in_architecture_registry else 'false' }}"
+    when: "{{ _copier_operation == 'copy' and (register_in_workspace or register_in_architecture_registry) }}"

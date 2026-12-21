@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: arkhe-system
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: arkhe-data-plane
+      app.kubernetes.io/managed-by: cloudnative-pg
+resources:
+  - cluster-and-pooler.yaml
+configMapGenerator:
+  - name: arkhe-cnpg-contract
+    literals:
+      - operator=cloudnative-pg
+      - pitr.backup.method=barmanObjectStore
+      - pitr.wal.compression=gzip
+      - pooler.engine=pgbouncer
+      - pooler.mode=transaction
+      - sqlx.statement_cache_capacity=0
