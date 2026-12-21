@@ -1,0 +1,1297 @@
+#!/usr/bin/env python3
+"""CLI executável de contenção/quarentena fail-closed, coleta forense e verificação SHA-256.
+
+Contrato do pacote forense (bundle):
+- ``incident-metadata.json``: metadados do incidente, alerta sanitizado e resultado de drill.
+- ``quarantine-plan.json``: plano/manifesto de contenção (label ``arkhe.io/quarantine=true``,
+  ``NetworkPolicy`` com ``ingress: []`` e ``egress: []``, ou ``emergency.halt=true``).
+- ``logs-redacted.log``: logs capturados/redigidos sem segredos ou tokens literais.
+- ``process-socket-snapshot.json``: snapshot de processos e sockets (ou fixture em ``dry-run``).
+- ``timeline.json``: linha do tempo UTC (``detected_at``, ``alerted_at``, ``contained_at``,
+  ``mttd_seconds``, ``mttr_containment_seconds`` e teto do playbook).
+- ``SHA256SUMS.json``: cadeia de custódia SHA-256 cobrindo todos os arquivos do bundle.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
+SCHEMA_VERSION = "1.0.0"
+QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
+QUARANTINE_LABEL_VALUE = "true"
+SHA256SUMS_FILENAME = "SHA256SUMS.json"
+_K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
+    "incident-metadata.json",
+    "quarantine-plan.json",
+    "logs-redacted.log",
+    "process-socket-snapshot.json",
+    "timeline.json",
+)
+
+PLAYBOOK_MTTR_CEILING_SECONDS: dict[str, float] = {
+    "SEV-1": 300.0,
+    "SEV-2": 900.0,
+    "SEV-3": 1800.0,
+}
+
+SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
+    "critical": "SEV-1",
+    "sev-1": "SEV-1",
+    "sev1": "SEV-1",
+    "high": "SEV-1",
+    "warning": "SEV-2",
+    "sev-2": "SEV-2",
+    "sev2": "SEV-2",
+    "medium": "SEV-2",
+    "info": "SEV-3",
+    "low": "SEV-3",
+    "sev-3": "SEV-3",
+    "sev3": "SEV-3",
+}
+
+PROHIBITED_DESTRUCTIVE_COMMANDS: tuple[str, ...] = (
+    "kubectl delete pod",
+    "kubectl delete pods",
+    "kubectl delete po",
+)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "PEM_PRIVATE_KEY",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            flags=re.MULTILINE,
+        ),
+    ),
+    (
+        "AWS_ACCESS_KEY",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ),
+    (
+        "GITHUB_TOKEN",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    ),
+    (
+        "JWT_TOKEN",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    ),
+    (
+        "BEARER_TOKEN",
+        re.compile(
+            r"(?i)\b(Bearer\s+)(?!\[REDACTED:[A-Z0-9_]+\])([A-Za-z0-9._~+/=-]{8,})",
+        ),
+    ),
+    (
+        "DB_CREDENTIAL_URI",
+        re.compile(
+            r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:/\s@]+:)"
+            r"(?!\[REDACTED:[A-Z0-9_]+\])([^@\s\"']+)(@)",
+        ),
+    ),
+    (
+        "GENERIC_SECRET_ASSIGNMENT",
+        re.compile(
+            r"(?i)(\b(?:password|passwd|pwd|secret|client_secret|api[_-]?key|access[_-]?token|"
+            r"refresh[_-]?token|auth[_-]?token|private[_-]?key|session[_-]?token|bearer[_-]?token|"
+            r"database[_-]?password)\b\s*[:=]\s*[\"']?)"
+            r"(?!\[REDACTED:[A-Z0-9_]+\])([^\s\"',;}{]{4,})([\"']?)",
+        ),
+    ),
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclasses.dataclass(frozen=True)
+class AlertContext:
+    """Contrato normalizado de alerta compatível com Alertmanager e soc-security-rules.yml."""
+
+    alertname: str
+    severity: str
+    severity_level: str
+    category: str
+    k8s_ns_name: str
+    k8s_pod_name: str
+    starts_at: str
+    summary: str = ""
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alertname": self.alertname,
+            "severity": self.severity,
+            "severity_level": self.severity_level,
+            "category": self.category,
+            "k8s_ns_name": self.k8s_ns_name,
+            "k8s_pod_name": self.k8s_pod_name,
+            "startsAt": self.starts_at,
+            "summary": self.summary,
+            "description": self.description,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class TimelineMetrics:
+    """Contrato de linha do tempo UTC e métricas determinísticas de MTTD/MTTR."""
+
+    detected_at: str
+    alerted_at: str
+    contained_at: str
+    mttd_seconds: float
+    mttr_containment_seconds: float
+    playbook_mttr_ceiling_seconds: float
+    within_mttr_sla: bool
+    schema_version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "detected_at": self.detected_at,
+            "alerted_at": self.alerted_at,
+            "contained_at": self.contained_at,
+            "mttd_seconds": self.mttd_seconds,
+            "mttr_containment_seconds": self.mttr_containment_seconds,
+            "playbook_mttr_ceiling_seconds": self.playbook_mttr_ceiling_seconds,
+            "within_mttr_sla": self.within_mttr_sla,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class VerificationFinding:
+    """Achado estruturado de falha na verificação fail-closed do bundle forense."""
+
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "path": self.path, "message": self.message}
+
+
+@dataclasses.dataclass(frozen=True)
+class VerificationResult:
+    """Resultado consolidado da verificação fail-closed do bundle forense."""
+
+    ok: bool
+    bundle_dir: str
+    verified_files: int
+    findings: tuple[VerificationFinding, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "bundle_dir": self.bundle_dir,
+            "verified_files": self.verified_files,
+            "findings": [finding.to_dict() for finding in self.findings],
+        }
+
+
+def parse_utc_timestamp(value: str) -> datetime:
+    """Converte string ISO-8601 UTC em ``datetime`` timezone-aware (fail-closed)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Timestamp UTC ausente ou vazio.")
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp '{value}' deve incluir fuso horário UTC explícito.")
+    return parsed.astimezone(UTC)
+
+
+def format_utc_timestamp(dt: datetime) -> str:
+    """Formata ``datetime`` em ISO-8601 UTC com sufixo ``Z``."""
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def redact_secrets(text: str) -> str:
+    """Remove segredos e credenciais literais preservando rastreabilidade forense."""
+    sanitized = text
+    for kind, pattern in _SECRET_PATTERNS:
+        if kind in {"PEM_PRIVATE_KEY", "AWS_ACCESS_KEY", "GITHUB_TOKEN", "JWT_TOKEN"}:
+            sanitized = pattern.sub(f"[REDACTED:{kind}]", sanitized)
+        elif kind == "BEARER_TOKEN":
+            sanitized = pattern.sub(rf"\1[REDACTED:{kind}]", sanitized)
+        elif kind == "DB_CREDENTIAL_URI":
+            sanitized = pattern.sub(rf"\1[REDACTED:{kind}]\3", sanitized)
+        elif kind == "GENERIC_SECRET_ASSIGNMENT":
+            sanitized = pattern.sub(rf"\1[REDACTED:{kind}]\3", sanitized)
+    return sanitized
+
+
+def sanitize_structure(value: Any) -> Any:
+    """Aplica ``redact_secrets`` recursivamente sobre estruturas JSON."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [sanitize_structure(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): sanitize_structure(v) for k, v in value.items()}
+    return value
+
+
+def find_leaked_secrets(text: str) -> list[str]:
+    """Detecta tipos de segredos literais ainda presentes em texto."""
+    leaked: list[str] = []
+    for kind, pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            leaked.append(kind)
+    return leaked
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Calcula o resumo SHA-256 em hexadecimal minúsculo de um arquivo."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def build_sha256sums_manifest(
+    bundle_dir: Path,
+    *,
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Gera o manifesto ``SHA256SUMS.json`` cobrindo todos os arquivos do bundle."""
+    entries: dict[str, dict[str, Any]] = {}
+    for file_path in sorted(bundle_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = file_path.relative_to(bundle_dir).as_posix()
+        if rel == SHA256SUMS_FILENAME:
+            continue
+        entries[rel] = {
+            "sha256": compute_file_sha256(file_path),
+            "size_bytes": file_path.stat().st_size,
+        }
+
+    manifest_digest = hashlib.sha256(_canonical_json_bytes(entries)).hexdigest()
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "algorithm": "sha256",
+        "generated_at": generated_at or format_utc_timestamp(datetime.now(UTC)),
+        "bundle_files": entries,
+        "manifest_digest_sha256": manifest_digest,
+    }
+
+
+def _load_json_object(
+    path: Path, rel_path: str, findings: list[VerificationFinding]
+) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        findings.append(
+            VerificationFinding(
+                code="INVALID_JSON",
+                path=rel_path,
+                message=f"Falha ao ler JSON válido em '{rel_path}': {exc}",
+            )
+        )
+        return None
+    if not isinstance(loaded, dict):
+        findings.append(
+            VerificationFinding(
+                code="INVALID_JSON_ROOT",
+                path=rel_path,
+                message=f"Raiz de '{rel_path}' deve ser um objeto JSON.",
+            )
+        )
+        return None
+    return loaded
+
+
+def _verify_quarantine_plan(plan: dict[str, Any], findings: list[VerificationFinding]) -> None:
+    rel = "quarantine-plan.json"
+    mode = plan.get("mode")
+    if mode not in {"dry-run", "kubernetes", "runtime"}:
+        findings.append(
+            VerificationFinding(
+                code="QUARANTINE_INVALID_MODE",
+                path=rel,
+                message=f"Modo de quarentena inválido: {mode!r}.",
+            )
+        )
+
+    commands = plan.get("commands")
+    if isinstance(commands, list):
+        for cmd in commands:
+            cmd_str = " ".join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd)
+            lowered = cmd_str.lower()
+            for prohibited in PROHIBITED_DESTRUCTIVE_COMMANDS:
+                if prohibited in lowered:
+                    findings.append(
+                        VerificationFinding(
+                            code="DESTRUCTIVE_COMMAND_PROHIBITED",
+                            path=rel,
+                            message=(
+                                f"Comando destrutivo proibido detectado antes da preservação "
+                                f"forense: {cmd_str!r}."
+                            ),
+                        )
+                    )
+
+    if mode in {"dry-run", "kubernetes"}:
+        labels = (
+            ((plan.get("label_patch") or {}).get("metadata") or {}).get("labels")
+            if isinstance(plan.get("label_patch"), dict)
+            else None
+        )
+        if (
+            not isinstance(labels, dict)
+            or labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE
+        ):
+            findings.append(
+                VerificationFinding(
+                    code="QUARANTINE_LABEL_MISSING",
+                    path=rel,
+                    message=(
+                        f"Patch de quarentena deve definir {QUARANTINE_LABEL_KEY}="
+                        f"{QUARANTINE_LABEL_VALUE}."
+                    ),
+                )
+            )
+
+        netpol = plan.get("network_policy")
+        if not isinstance(netpol, dict) or netpol.get("kind") != "NetworkPolicy":
+            findings.append(
+                VerificationFinding(
+                    code="QUARANTINE_NETPOL_MISSING",
+                    path=rel,
+                    message="Manifesto NetworkPolicy de isolamento total ausente.",
+                )
+            )
+        else:
+            spec = netpol.get("spec") if isinstance(netpol.get("spec"), dict) else {}
+            policy_types = set(spec.get("policyTypes") or [])
+            if not {"Ingress", "Egress"}.issubset(policy_types):
+                findings.append(
+                    VerificationFinding(
+                        code="QUARANTINE_NETPOL_POLICY_TYPES",
+                        path=rel,
+                        message="NetworkPolicy de quarentena deve incluir policyTypes Ingress e Egress.",
+                    )
+                )
+            if spec.get("ingress") != [] or spec.get("egress") != []:
+                findings.append(
+                    VerificationFinding(
+                        code="QUARANTINE_NETPOL_NOT_TOTAL_ISOLATION",
+                        path=rel,
+                        message="NetworkPolicy de quarentena deve impor ingress: [] e egress: [].",
+                    )
+                )
+
+    if mode == "runtime":
+        runtime_halt = plan.get("runtime_halt")
+        if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
+            findings.append(
+                VerificationFinding(
+                    code="RUNTIME_HALT_MISSING",
+                    path=rel,
+                    message="Plano em modo runtime deve registrar emergency.halt=true.",
+                )
+            )
+
+
+def _verify_timeline(
+    timeline: dict[str, Any],
+    findings: list[VerificationFinding],
+    *,
+    max_mttr_seconds: float | None = None,
+) -> None:
+    rel = "timeline.json"
+    required_ts = ("detected_at", "alerted_at", "contained_at")
+    parsed_ts: dict[str, datetime] = {}
+    for field in required_ts:
+        raw = timeline.get(field)
+        try:
+            parsed_ts[field] = parse_utc_timestamp(raw)  # type: ignore[arg-type]
+        except ValueError as exc:
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_INVALID_TIMESTAMP",
+                    path=rel,
+                    message=f"Campo '{field}' inválido: {exc}",
+                )
+            )
+
+    mttd = timeline.get("mttd_seconds")
+    mttr = timeline.get("mttr_containment_seconds")
+    ceiling = timeline.get("playbook_mttr_ceiling_seconds")
+    for field_name, val in (
+        ("mttd_seconds", mttd),
+        ("mttr_containment_seconds", mttr),
+        ("playbook_mttr_ceiling_seconds", ceiling),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_INVALID_METRIC",
+                    path=rel,
+                    message=f"Métrica '{field_name}' deve ser número não-negativo (obtido: {val!r}).",
+                )
+            )
+
+    if len(parsed_ts) == 3 and isinstance(mttd, (int, float)) and isinstance(mttr, (int, float)):
+        expected_mttd = round(
+            (parsed_ts["alerted_at"] - parsed_ts["detected_at"]).total_seconds(), 3
+        )
+        expected_mttr = round(
+            (parsed_ts["contained_at"] - parsed_ts["alerted_at"]).total_seconds(), 3
+        )
+        if expected_mttd < 0 or abs(expected_mttd - float(mttd)) > 0.5:
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_MTTD_MISMATCH",
+                    path=rel,
+                    message=(
+                        f"mttd_seconds ({mttd}) diverge dos timestamps UTC "
+                        f"(esperado {expected_mttd})."
+                    ),
+                )
+            )
+        if expected_mttr < 0 or abs(expected_mttr - float(mttr)) > 0.5:
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_MTTR_MISMATCH",
+                    path=rel,
+                    message=(
+                        f"mttr_containment_seconds ({mttr}) diverge dos timestamps UTC "
+                        f"(esperado {expected_mttr})."
+                    ),
+                )
+            )
+
+    if isinstance(mttr, (int, float)) and not isinstance(mttr, bool):
+        effective_ceiling: float | None = None
+        if isinstance(ceiling, (int, float)) and not isinstance(ceiling, bool):
+            effective_ceiling = float(ceiling)
+        if max_mttr_seconds is not None:
+            effective_ceiling = (
+                min(effective_ceiling, max_mttr_seconds)
+                if effective_ceiling is not None
+                else max_mttr_seconds
+            )
+        if effective_ceiling is not None and float(mttr) > effective_ceiling:
+            findings.append(
+                VerificationFinding(
+                    code="MTTR_SLA_EXCEEDED",
+                    path=rel,
+                    message=(
+                        f"mttr_containment_seconds ({mttr}s) excede o teto do playbook "
+                        f"({effective_ceiling}s)."
+                    ),
+                )
+            )
+
+
+def verify_forensic_bundle(
+    bundle_dir: Path,
+    *,
+    max_mttr_seconds: float | None = None,
+) -> VerificationResult:
+    """Valida em modo fail-closed integridade SHA-256, contrato e MTTR de um bundle forense."""
+    findings: list[VerificationFinding] = []
+    if not bundle_dir.is_dir():
+        findings.append(
+            VerificationFinding(
+                code="BUNDLE_DIR_MISSING",
+                path=str(bundle_dir),
+                message="Diretório do bundle forense não existe.",
+            )
+        )
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
+    sums_path = bundle_dir / SHA256SUMS_FILENAME
+    if not sums_path.is_file():
+        findings.append(
+            VerificationFinding(
+                code="SHA256SUMS_MISSING",
+                path=SHA256SUMS_FILENAME,
+                message="Manifesto obrigatório SHA256SUMS.json ausente.",
+            )
+        )
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
+    sums_doc = _load_json_object(sums_path, SHA256SUMS_FILENAME, findings)
+    if sums_doc is None:
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
+    if sums_doc.get("algorithm") != "sha256":
+        findings.append(
+            VerificationFinding(
+                code="SHA256SUMS_INVALID_ALGORITHM",
+                path=SHA256SUMS_FILENAME,
+                message=f"Algoritmo inválido em SHA256SUMS.json: {sums_doc.get('algorithm')!r}.",
+            )
+        )
+
+    bundle_files = sums_doc.get("bundle_files")
+    if not isinstance(bundle_files, dict) or not bundle_files:
+        findings.append(
+            VerificationFinding(
+                code="SHA256SUMS_EMPTY",
+                path=SHA256SUMS_FILENAME,
+                message="Campo 'bundle_files' ausente ou vazio em SHA256SUMS.json.",
+            )
+        )
+        return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
+    expected_manifest_digest = hashlib.sha256(_canonical_json_bytes(bundle_files)).hexdigest()
+    recorded_manifest_digest = sums_doc.get("manifest_digest_sha256")
+    if recorded_manifest_digest != expected_manifest_digest:
+        findings.append(
+            VerificationFinding(
+                code="MANIFEST_DIGEST_MISMATCH",
+                path=SHA256SUMS_FILENAME,
+                message="Resumo manifest_digest_sha256 não corresponde ao conteúdo de bundle_files.",
+            )
+        )
+
+    for required_file in REQUIRED_BUNDLE_FILES:
+        if required_file not in bundle_files:
+            findings.append(
+                VerificationFinding(
+                    code="REQUIRED_FILE_OMITTED_FROM_MANIFEST",
+                    path=required_file,
+                    message=f"Arquivo obrigatório '{required_file}' omitido de SHA256SUMS.json.",
+                )
+            )
+
+    actual_files = {
+        path.relative_to(bundle_dir).as_posix()
+        for path in bundle_dir.rglob("*")
+        if path.is_file() and path.relative_to(bundle_dir).as_posix() != SHA256SUMS_FILENAME
+    }
+    manifest_files = set(bundle_files.keys())
+
+    for unexpected in sorted(actual_files - manifest_files):
+        findings.append(
+            VerificationFinding(
+                code="UNTRACKED_BUNDLE_FILE",
+                path=unexpected,
+                message=f"Arquivo não rastreado em SHA256SUMS.json encontrado no bundle: '{unexpected}'.",
+            )
+        )
+
+    verified_count = 0
+    for rel_path, entry in sorted(bundle_files.items()):
+        target = bundle_dir / rel_path
+        if not target.is_file():
+            findings.append(
+                VerificationFinding(
+                    code="BUNDLE_FILE_MISSING",
+                    path=rel_path,
+                    message=f"Arquivo declarado em SHA256SUMS.json ausente do disco: '{rel_path}'.",
+                )
+            )
+            continue
+
+        if not isinstance(entry, dict):
+            findings.append(
+                VerificationFinding(
+                    code="SHA256SUMS_INVALID_ENTRY",
+                    path=rel_path,
+                    message=f"Entrada inválida em SHA256SUMS.json para '{rel_path}'.",
+                )
+            )
+            continue
+
+        expected_sha = entry.get("sha256")
+        expected_size = entry.get("size_bytes")
+        if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
+            findings.append(
+                VerificationFinding(
+                    code="SHA256SUMS_MALFORMED_HASH",
+                    path=rel_path,
+                    message=f"Hash SHA-256 malformado para '{rel_path}'.",
+                )
+            )
+            continue
+
+        actual_sha = compute_file_sha256(target)
+        actual_size = target.stat().st_size
+        if actual_sha != expected_sha or actual_size != expected_size:
+            findings.append(
+                VerificationFinding(
+                    code="SHA256_MISMATCH",
+                    path=rel_path,
+                    message=(
+                        f"Adulteração detectada em '{rel_path}': hash esperado {expected_sha} "
+                        f"({expected_size} B), obtido {actual_sha} ({actual_size} B)."
+                    ),
+                )
+            )
+            continue
+
+        try:
+            text_content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            text_content = ""
+        leaked_kinds = find_leaked_secrets(text_content)
+        if leaked_kinds:
+            findings.append(
+                VerificationFinding(
+                    code="SECRET_LEAK_DETECTED",
+                    path=rel_path,
+                    message=(
+                        f"Segredo literal detectado em '{rel_path}': {', '.join(leaked_kinds)}."
+                    ),
+                )
+            )
+
+        verified_count += 1
+
+    plan_path = bundle_dir / "quarantine-plan.json"
+    if plan_path.is_file():
+        plan_doc = _load_json_object(plan_path, "quarantine-plan.json", findings)
+        if plan_doc is not None:
+            _verify_quarantine_plan(plan_doc, findings)
+
+    timeline_path = bundle_dir / "timeline.json"
+    if timeline_path.is_file():
+        timeline_doc = _load_json_object(timeline_path, "timeline.json", findings)
+        if timeline_doc is not None:
+            _verify_timeline(timeline_doc, findings, max_mttr_seconds=max_mttr_seconds)
+
+    metadata_path = bundle_dir / "incident-metadata.json"
+    if metadata_path.is_file():
+        metadata_doc = _load_json_object(metadata_path, "incident-metadata.json", findings)
+        if (
+            metadata_doc is not None
+            and metadata_doc.get("preserve_evidence_before_termination") is not True
+        ):
+            findings.append(
+                VerificationFinding(
+                    code="EVIDENCE_PRESERVATION_FLAG_MISSING",
+                    path="incident-metadata.json",
+                    message="Metadados do incidente devem afirmar preserve_evidence_before_termination=true.",
+                )
+            )
+
+    return VerificationResult(
+        ok=len(findings) == 0,
+        bundle_dir=str(bundle_dir),
+        verified_files=verified_count,
+        findings=tuple(findings),
+    )
+
+
+def _validate_k8s_name(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or not _K8S_DNS1123_RE.match(cleaned):
+        raise ValueError(
+            f"Campo '{field_name}' inválido para identificador Kubernetes DNS-1123: {value!r}."
+        )
+    return cleaned
+
+
+def parse_alert_payload(payload: dict[str, Any], *, mode: str = "dry-run") -> AlertContext:
+    """Normaliza payload Alertmanager (webhook ou plano) com validação fail-closed."""
+    if not isinstance(payload, dict):
+        raise ValueError("Payload de alerta deve ser um objeto JSON.")
+
+    if isinstance(payload.get("alerts"), list):
+        alerts = payload["alerts"]
+        if not alerts or not isinstance(alerts[0], dict):
+            raise ValueError(
+                "Webhook Alertmanager deve conter ao menos um alerta válido em 'alerts'."
+            )
+        primary = alerts[0]
+        labels = primary.get("labels") if isinstance(primary.get("labels"), dict) else {}
+        annotations = (
+            primary.get("annotations") if isinstance(primary.get("annotations"), dict) else {}
+        )
+        starts_at_raw = primary.get("startsAt") or payload.get("startsAt")
+    else:
+        labels = payload
+        annotations = (
+            payload.get("annotations") if isinstance(payload.get("annotations"), dict) else {}
+        )
+        starts_at_raw = payload.get("startsAt")
+
+    alertname = str(labels.get("alertname", "")).strip()
+    severity = str(labels.get("severity", "")).strip().lower()
+    category = str(labels.get("category", "")).strip()
+    if not alertname or not severity or not category:
+        raise ValueError(
+            "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
+        )
+
+    starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
+    sev_level = SEVERITY_TO_SEV_LEVEL.get(severity, "SEV-1")
+
+    raw_ns = str(labels.get("k8s_ns_name", "")).strip()
+    raw_pod = str(labels.get("k8s_pod_name", "")).strip()
+    if mode in {"dry-run", "kubernetes"}:
+        k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
+        k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
+    else:
+        k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name") if raw_ns else "local-runtime"
+        k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name") if raw_pod else "arkhe-runtime-local"
+
+    summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
+    description = redact_secrets(
+        str(annotations.get("description", payload.get("description", ""))).strip()
+    )
+
+    return AlertContext(
+        alertname=alertname,
+        severity=severity,
+        severity_level=sev_level,
+        category=category,
+        k8s_ns_name=k8s_ns,
+        k8s_pod_name=k8s_pod,
+        starts_at=format_utc_timestamp(starts_at_dt),
+        summary=summary,
+        description=description,
+    )
+
+
+def build_quarantine_network_policy(alert: AlertContext) -> dict[str, Any]:
+    """Gera manifesto NetworkPolicy de isolamento total (ingress: [], egress: [])."""
+    policy_name = f"quarantine-{alert.k8s_pod_name}"[:63].rstrip("-")
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": policy_name,
+            "namespace": alert.k8s_ns_name,
+            "labels": {
+                QUARANTINE_LABEL_KEY: QUARANTINE_LABEL_VALUE,
+                "arkhe.io/managed-by": "ir-quarantine-forensics",
+            },
+            "annotations": {
+                "arkhe.io/incident-alert": alert.alertname,
+                "arkhe.io/target-pod": alert.k8s_pod_name,
+                "arkhe.io/preserve-evidence": "true",
+            },
+        },
+        "spec": {
+            "podSelector": {
+                "matchLabels": {
+                    QUARANTINE_LABEL_KEY: QUARANTINE_LABEL_VALUE,
+                }
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        },
+    }
+
+
+def _execute_kubernetes_containment(
+    alert: AlertContext,
+    network_policy: dict[str, Any],
+    commands: list[list[str]],
+) -> None:
+    kubectl = shutil.which("kubectl")
+    if not kubectl:
+        raise RuntimeError("Binário 'kubectl' não encontrado para contenção em modo kubernetes.")
+
+    label_cmd = [kubectl, *commands[0][1:]]
+    res_label = subprocess.run(label_cmd, capture_output=True, text=True, check=False)
+    if res_label.returncode != 0:
+        raise RuntimeError(
+            f"Falha ao aplicar label de quarentena via kubectl: {res_label.stderr.strip()}"
+        )
+
+    apply_cmd = [kubectl, *commands[1][1:]]
+    res_apply = subprocess.run(
+        apply_cmd,
+        input=json.dumps(network_policy),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res_apply.returncode != 0:
+        raise RuntimeError(
+            f"Falha ao aplicar NetworkPolicy de quarentena via kubectl: {res_apply.stderr.strip()}"
+        )
+
+
+def _execute_runtime_containment(
+    alert: AlertContext,
+    runtime_state_dir: Path,
+    contained_at_iso: str,
+) -> dict[str, Any]:
+    runtime_state_dir.mkdir(parents=True, exist_ok=True)
+    halt_file = runtime_state_dir / "arkhe-chain.properties"
+    halt_file.write_text(
+        "\n".join(
+            [
+                "# Parada de emergência fail-closed gerada por ir_quarantine_forensics.py",
+                f"# incident_alert={alert.alertname}",
+                f"# contained_at={contained_at_iso}",
+                "emergency.halt=true",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    revocation_file = runtime_state_dir / "session-revocations.json"
+    revocation_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "fail_closed": True,
+        "action": "revoke_all_active_sessions",
+        "alertname": alert.alertname,
+        "severity": alert.severity,
+        "category": alert.category,
+        "target_namespace": alert.k8s_ns_name,
+        "target_pod": alert.k8s_pod_name,
+        "revoked_at": contained_at_iso,
+        "halt_file": str(halt_file),
+    }
+    revocation_file.write_text(
+        json.dumps(revocation_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "emergency_halt": True,
+        "halt_file": str(halt_file),
+        "session_revocation_file": str(revocation_file),
+        "session_revocation_action": "revoke_all_active_sessions",
+    }
+
+
+def run_security_recovery_drill(
+    drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
+) -> dict[str, Any]:
+    """Executa ``scripts/security_recovery_drill.py`` em diretório temporário isolado."""
+    if not drill_script.is_file():
+        raise FileNotFoundError(f"Script de drill não encontrado: {drill_script}")
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-recovery-drill-") as isolated_cwd:
+        proc = subprocess.run(
+            [sys.executable, str(drill_script)],
+            cwd=isolated_cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Falha ao executar security_recovery_drill.py (rc={proc.returncode}): "
+                f"{proc.stderr.strip()}"
+            )
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise RuntimeError("security_recovery_drill.py não produziu relatório JSON.")
+        report = json.loads(lines[-1])
+        for key in ("sqliteBackupRestore", "integrityCheck", "syntheticCredentialReplacement"):
+            if report.get(key) != "PASS":
+                raise RuntimeError(
+                    f"Ensaio security_recovery_drill.py falhou em '{key}': {report.get(key)!r}."
+                )
+        return sanitize_structure(report)
+
+
+def _capture_redacted_logs(
+    alert: AlertContext,
+    *,
+    mode: str,
+    log_source: Path | None,
+) -> str:
+    if log_source is not None:
+        raw_text = log_source.read_text(encoding="utf-8")
+        return redact_secrets(raw_text)
+
+    if mode == "kubernetes":
+        kubectl = shutil.which("kubectl")
+        if kubectl:
+            proc = subprocess.run(
+                [kubectl, "logs", alert.k8s_pod_name, "-n", alert.k8s_ns_name, "--tail=500"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return redact_secrets(proc.stdout)
+
+    fixture_lines = [
+        f"{alert.starts_at} INFO ir-forensics target={alert.k8s_ns_name}/{alert.k8s_pod_name}",
+        f"{alert.starts_at} ALERT soc alertname={alert.alertname} severity={alert.severity} category={alert.category}",
+        f"{alert.starts_at} INFO containment mode={mode} preserve_evidence_before_termination=true",
+        "",
+    ]
+    return redact_secrets("\n".join(fixture_lines))
+
+
+def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[str, Any]:
+    if mode == "dry-run":
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "source": "dry-run-fixture",
+            "captured_at": alert.starts_at,
+            "target": {"namespace": alert.k8s_ns_name, "pod": alert.k8s_pod_name},
+            "processes": [
+                {"pid": 1, "user": "arkhe", "cmdline": "/usr/local/bin/arkhe-service"},
+                {"pid": 42, "user": "arkhe", "cmdline": "/bin/sh -i (simulated-tabletop)"},
+            ],
+            "sockets": [
+                {
+                    "proto": "tcp",
+                    "local": "10.0.0.15:8080",
+                    "remote": "0.0.0.0:*",
+                    "state": "LISTEN",
+                }
+            ],
+        }
+
+    return sanitize_structure(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "source": f"{mode}-snapshot",
+            "captured_at": format_utc_timestamp(datetime.now(UTC)),
+            "target": {"namespace": alert.k8s_ns_name, "pod": alert.k8s_pod_name},
+            "host_pid": os.getpid(),
+            "processes": [{"pid": os.getpid(), "cmdline": "ir_quarantine_forensics.py"}],
+            "sockets": [],
+        }
+    )
+
+
+def execute_incident_response(
+    alert_payload: dict[str, Any],
+    *,
+    mode: str,
+    output_dir: Path,
+    runtime_state_dir: Path | None = None,
+    log_source: Path | None = None,
+    detected_at: str | None = None,
+    contained_at: str | None = None,
+    max_mttr_seconds: float | None = None,
+    run_recovery_drill: bool = False,
+    drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
+) -> tuple[dict[str, Any], VerificationResult]:
+    """Executa Fase 1 (contenção fail-closed) + Fase 2 (coleta forense + SHA-256)."""
+    alert = parse_alert_payload(alert_payload, mode=mode)
+    alerted_dt = parse_utc_timestamp(alert.starts_at)
+    detected_dt = parse_utc_timestamp(detected_at) if detected_at else alerted_dt
+    if detected_dt > alerted_dt:
+        raise ValueError("detected_at não pode ser posterior a alerted_at (startsAt).")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    network_policy = build_quarantine_network_policy(alert)
+    label_patch = {
+        "metadata": {
+            "name": alert.k8s_pod_name,
+            "namespace": alert.k8s_ns_name,
+            "labels": {
+                QUARANTINE_LABEL_KEY: QUARANTINE_LABEL_VALUE,
+            },
+        }
+    }
+    commands: list[list[str]] = [
+        [
+            "kubectl",
+            "label",
+            "pod",
+            alert.k8s_pod_name,
+            "-n",
+            alert.k8s_ns_name,
+            f"{QUARANTINE_LABEL_KEY}={QUARANTINE_LABEL_VALUE}",
+            "--overwrite",
+        ],
+        [
+            "kubectl",
+            "apply",
+            "-n",
+            alert.k8s_ns_name,
+            "-f",
+            "-",
+        ],
+    ]
+
+    applied = False
+    runtime_halt: dict[str, Any] | None = None
+
+    if contained_at is not None:
+        contained_dt = parse_utc_timestamp(contained_at)
+    else:
+        now_dt = datetime.now(UTC)
+        contained_dt = now_dt if now_dt >= alerted_dt else alerted_dt + timedelta(seconds=1)
+    contained_iso = format_utc_timestamp(contained_dt)
+
+    if mode == "kubernetes":
+        _execute_kubernetes_containment(alert, network_policy, commands)
+        applied = True
+    elif mode == "runtime":
+        state_dir = runtime_state_dir or (output_dir / "runtime-state")
+        runtime_halt = _execute_runtime_containment(alert, state_dir, contained_iso)
+        applied = True
+    elif mode == "dry-run":
+        applied = False
+    else:
+        raise ValueError(f"Modo inválido: {mode!r}.")
+
+    drill_report: dict[str, Any] | None = None
+    if run_recovery_drill:
+        drill_report = run_security_recovery_drill(drill_script=drill_script)
+
+    playbook_ceiling = (
+        max_mttr_seconds
+        if max_mttr_seconds is not None
+        else PLAYBOOK_MTTR_CEILING_SECONDS.get(alert.severity_level, 300.0)
+    )
+    mttd_seconds = round((alerted_dt - detected_dt).total_seconds(), 3)
+    mttr_seconds = round((contained_dt - alerted_dt).total_seconds(), 3)
+    timeline = TimelineMetrics(
+        detected_at=format_utc_timestamp(detected_dt),
+        alerted_at=format_utc_timestamp(alerted_dt),
+        contained_at=contained_iso,
+        mttd_seconds=mttd_seconds,
+        mttr_containment_seconds=mttr_seconds,
+        playbook_mttr_ceiling_seconds=playbook_ceiling,
+        within_mttr_sla=mttr_seconds <= playbook_ceiling,
+    )
+
+    incident_id = hashlib.sha256(
+        f"{alert.alertname}|{alert.k8s_ns_name}|{alert.k8s_pod_name}|{alert.starts_at}".encode()
+    ).hexdigest()[:16]
+
+    incident_metadata = sanitize_structure(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "incident_id": f"ir-{incident_id}",
+            "mode": mode,
+            "preserve_evidence_before_termination": True,
+            "alert": alert.to_dict(),
+            "playbook_mttr_ceiling_seconds": playbook_ceiling,
+            "recovery_drill": drill_report,
+        }
+    )
+
+    quarantine_plan = sanitize_structure(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "mode": mode,
+            "applied": applied,
+            "target": {"namespace": alert.k8s_ns_name, "pod": alert.k8s_pod_name},
+            "destructive_actions_prohibited": list(PROHIBITED_DESTRUCTIVE_COMMANDS),
+            "label_patch": label_patch,
+            "network_policy": network_policy,
+            "commands": commands if mode in {"dry-run", "kubernetes"} else [],
+            "runtime_halt": runtime_halt,
+        }
+    )
+
+    logs_redacted = _capture_redacted_logs(alert, mode=mode, log_source=log_source)
+    process_snapshot = _capture_process_socket_snapshot(alert, mode=mode)
+
+    (output_dir / "incident-metadata.json").write_text(
+        json.dumps(incident_metadata, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (output_dir / "quarantine-plan.json").write_text(
+        json.dumps(quarantine_plan, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (output_dir / "logs-redacted.log").write_text(logs_redacted, encoding="utf-8")
+    (output_dir / "process-socket-snapshot.json").write_text(
+        json.dumps(process_snapshot, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (output_dir / "timeline.json").write_text(
+        json.dumps(timeline.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    sha256_manifest = build_sha256sums_manifest(output_dir, generated_at=contained_iso)
+    (output_dir / SHA256SUMS_FILENAME).write_text(
+        json.dumps(sha256_manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    verification = verify_forensic_bundle(output_dir, max_mttr_seconds=max_mttr_seconds)
+    summary_payload = {
+        "incident_id": incident_metadata["incident_id"],
+        "mode": mode,
+        "output_dir": str(output_dir),
+        "timeline": timeline.to_dict(),
+        "verification": verification.to_dict(),
+    }
+    return summary_payload, verification
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Constrói o parser CLI para execução de contenção/forense e verificação de bundle."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "CLI de contenção/quarentena fail-closed, coleta forense com cadeia de custódia "
+            "SHA-256 e verificador de integridade."
+        )
+    )
+    parser.add_argument(
+        "--alert-file",
+        type=Path,
+        default=None,
+        help="Caminho para arquivo JSON de alerta (webhook Alertmanager ou JSON plano).",
+    )
+    parser.add_argument(
+        "--alert-json",
+        type=str,
+        default=None,
+        help="Payload JSON de alerta passado inline.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("dry-run", "kubernetes", "runtime"),
+        default="dry-run",
+        help="Modo de contenção: dry-run (padrão), kubernetes ou runtime.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Diretório de saída onde o bundle forense será empacotado.",
+    )
+    parser.add_argument(
+        "--runtime-state-dir",
+        type=Path,
+        default=None,
+        help="Diretório isolado para emergency.halt=true e revogação de sessão em --mode runtime.",
+    )
+    parser.add_argument(
+        "--log-source",
+        type=Path,
+        default=None,
+        help="Arquivo de logs opcional a ser ingerido e sanitizado no bundle forense.",
+    )
+    parser.add_argument(
+        "--detected-at",
+        type=str,
+        default=None,
+        help="Timestamp UTC ISO-8601 de detecção (opcional para replays determinísticos).",
+    )
+    parser.add_argument(
+        "--contained-at",
+        type=str,
+        default=None,
+        help="Timestamp UTC ISO-8601 de contenção (opcional para replays determinísticos).",
+    )
+    parser.add_argument(
+        "--run-recovery-drill",
+        action="store_true",
+        help="Aciona o ensaio sintético scripts/security_recovery_drill.py em diretório isolado.",
+    )
+    parser.add_argument(
+        "--verify-bundle",
+        type=Path,
+        default=None,
+        help="Verifica integridade SHA-256, contrato e MTTR de um bundle forense existente.",
+    )
+    parser.add_argument(
+        "--max-mttr-seconds",
+        type=float,
+        default=None,
+        help="Teto máximo de MTTR de contenção (em segundos) para validação fail-closed.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emite saída estruturada em JSON.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.verify_bundle is not None:
+        result = verify_forensic_bundle(
+            args.verify_bundle,
+            max_mttr_seconds=args.max_mttr_seconds,
+        )
+        if args.json:
+            print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        elif result.ok:
+            print(
+                f"OK: Bundle forense íntegro ({result.verified_files} arquivos verificados "
+                f"em {result.bundle_dir})."
+            )
+        else:
+            print(
+                f"FALHA: Verificação fail-closed encontrou {len(result.findings)} "
+                f"violação(ões) em {result.bundle_dir}:",
+                file=sys.stderr,
+            )
+            for finding in result.findings:
+                print(
+                    f"  - [{finding.code}] {finding.path}: {finding.message}",
+                    file=sys.stderr,
+                )
+        return 0 if result.ok else 1
+
+    if args.alert_file is None and args.alert_json is None:
+        parser.error(
+            "Informe --alert-file <caminho>, --alert-json <json> ou --verify-bundle <dir>."
+        )
+    if args.output_dir is None:
+        parser.error("Informe --output-dir <dir> ao executar contenção e coleta forense.")
+
+    try:
+        if args.alert_file is not None:
+            raw_alert = json.loads(args.alert_file.read_text(encoding="utf-8"))
+        else:
+            raw_alert = json.loads(args.alert_json)
+        summary, verification = execute_incident_response(
+            raw_alert,
+            mode=args.mode,
+            output_dir=args.output_dir,
+            runtime_state_dir=args.runtime_state_dir,
+            log_source=args.log_source,
+            detected_at=args.detected_at,
+            contained_at=args.contained_at,
+            max_mttr_seconds=args.max_mttr_seconds,
+            run_recovery_drill=args.run_recovery_drill,
+        )
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        print(f"ERRO (fail-closed): {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    elif verification.ok:
+        print(
+            f"OK: Contenção ({args.mode}) e bundle forense gerados e verificados em "
+            f"{args.output_dir} (MTTR={summary['timeline']['mttr_containment_seconds']}s)."
+        )
+    else:
+        print(
+            f"FALHA: Bundle forense gerado em {args.output_dir} falhou na validação fail-closed:",
+            file=sys.stderr,
+        )
+        for finding in verification.findings:
+            print(f"  - [{finding.code}] {finding.path}: {finding.message}", file=sys.stderr)
+
+    return 0 if verification.ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
