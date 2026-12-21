@@ -1,5 +1,8 @@
+import json
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -8,8 +11,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
+    RUST_CRATE_ROOTS,
     check_adr_catalog,
     discover_adr_files,
+    discover_crates,
     parse_adr_catalog,
 )
 
@@ -138,6 +143,38 @@ class AdrCatalogCheckTests(unittest.TestCase):
             )
 
 
+class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
+    def test_fuzz_workspace_member_registered_in_architecture_json(self):
+        """Workspace member `fuzz` must be registered in architecture.json and discovered by check_architecture."""
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        workspace_members = cargo["workspace"]["members"]
+        architecture = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+
+        self.assertIn("fuzz", workspace_members)
+        self.assertIn("fuzz", architecture["rust_members"])
+        self.assertEqual(workspace_members, architecture["rust_members"])
+
+        component_paths = {component["path"] for component in architecture["components"]}
+        self.assertIn("fuzz", component_paths)
+
+        self.assertIn("fuzz", RUST_CRATE_ROOTS)
+        discovered_with_fuzz = discover_crates(ROOT, RUST_CRATE_ROOTS, set())
+        self.assertIn("fuzz", discovered_with_fuzz)
+
+        roots_without_fuzz = tuple(root for root in RUST_CRATE_ROOTS if root != "fuzz")
+        self.assertNotIn("fuzz", discover_crates(ROOT, roots_without_fuzz, set()))
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_architecture.py")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("PASS unified architecture", proc.stdout)
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -146,6 +183,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_fuzz_workspace_member_registered_in_architecture_json():
+    WorkspaceArchitectureRegistrationTests(
+        "test_fuzz_workspace_member_registered_in_architecture_json"
+    ).test_fuzz_workspace_member_registered_in_architecture_json()
 
 
 if __name__ == "__main__":

@@ -301,10 +301,11 @@ class PretrainingArchitectureMetadata:
             else PRETRAINING_1B_PLUS_VOCAB_RANGE
         )
         if not (min_vocab <= vocab_size <= max_vocab):
-            scale_band = "<1B" if total_params < 1_000_000_000 else ">=1B"
+            scale_band = "<1B" if total_params < 1_000_000_000 else "1B-70B+"
             raise ModelArtifactManifestError(
-                f"vocab_size ({vocab_size}) fora da faixa obrigatória [{min_vocab}, {max_vocab}] "
-                f"para escala {scale_band} (total_params={total_params}).",
+                f"vocab_size ({vocab_size}) fora da faixa obrigatória "
+                f"[{min_vocab}, {max_vocab}] para escala {scale_band} "
+                f"(total_params={total_params}).",
                 reason="vocab_size_out_of_scale_band",
             )
         return {

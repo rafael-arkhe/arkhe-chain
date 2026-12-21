@@ -8,6 +8,7 @@ on:
       - 'ops/otel/**'
       - 'ops/prometheus/**'
       - 'ops/jobplan/docker-compose.yml'
+      - 'ops/mlops/docker-compose.yml'
       - 'ops/solana-swap-firewall/docker-compose.yml'
       - 'ops/**/*.sh'
       - 'deploy/federation/docker-compose.yml'
@@ -105,6 +106,8 @@ jobs:
             ARKHE_SOLANA_SWAP_TOKEN=ci \
             docker compose -f "$compose_file" config -q
           done
+          ARKHE_MINIO_ROOT_PASSWORD=ci \
+          docker compose -f ops/mlops/docker-compose.yml config -q
           while IFS= read -r script; do
             sh -n "$script"
           done < <(find ops deploy -type f -name '*.sh' | sort)

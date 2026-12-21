@@ -392,7 +392,8 @@ def test_rejects_mutable_aliases_non_finite_metrics_and_forged_verdicts(
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DVC_CONFIG_PATH = REPO_ROOT / ".dvc" / "config"
-DOCKER_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+MLOPS_COMPOSE_PATH = REPO_ROOT / "ops" / "mlops" / "docker-compose.yml"
+ROOT_DOCKER_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 QUADRATIC_AGI_MLOPS_PATH = (
     REPO_ROOT / "python" / "packages" / "quadratic-agi" / "src" / "quadratic_agi" / "mlops.py"
 )
@@ -590,7 +591,7 @@ class _InMemoryMlflowServer:
 def _extract_compose_service_block(compose_text: str, service_name: str) -> str:
     pattern = rf"(?ms)^  {re.escape(service_name)}:\r?\n(.*?)(?=^  [A-Za-z0-9_-]+:\r?\n|^[A-Za-z0-9_-]+:\r?\n|\Z)"
     match = re.search(pattern, compose_text)
-    assert match is not None, f"Serviço '{service_name}' ausente em docker-compose.yml"
+    assert match is not None, f"Serviço '{service_name}' ausente em ops/mlops/docker-compose.yml"
     return match.group(1)
 
 
@@ -618,19 +619,31 @@ def test_mlflow_server_roundtrip_and_dvc_manifest_hash() -> None:
     ).hexdigest()
     assert compute_dvc_manifest_sha256(DVC_CONFIG_PATH, tampered_artifacts) != manifest_hash_a
 
-    # 3. Validar serviços `minio` e `mlflow` sob `profiles: ["mlops"]` em docker-compose.yml
-    compose_text = DOCKER_COMPOSE_PATH.read_text(encoding="utf-8")
+    # 3. Validar serviços `minio` e `mlflow` isolados em ops/mlops/docker-compose.yml
+    assert MLOPS_COMPOSE_PATH.is_file(), "Manifesto dedicado ops/mlops/docker-compose.yml ausente"
+    compose_text = MLOPS_COMPOSE_PATH.read_text(encoding="utf-8")
     minio_block = _extract_compose_service_block(compose_text, "minio")
     mlflow_block = _extract_compose_service_block(compose_text, "mlflow")
 
     for svc_name, block in (("minio", minio_block), ("mlflow", mlflow_block)):
         assert 'profiles: ["mlops"]' in block, f"Serviço '{svc_name}' deve declarar profile mlops"
         assert "healthcheck:" in block, f"Serviço '{svc_name}' deve declarar healthcheck"
+        assert 'security_opt: ["no-new-privileges:true"]' in block, (
+            f"Serviço '{svc_name}' deve declarar security_opt no-new-privileges:true"
+        )
+        assert "ARKHE_MINIO_ROOT_PASSWORD:?" in block, (
+            f"Serviço '{svc_name}' deve exigir ARKHE_MINIO_ROOT_PASSWORD em modo fail-closed"
+        )
         assert ":latest" not in block, f"Serviço '{svc_name}' não pode usar tag mutável :latest"
 
     assert "MLFLOW_S3_ENDPOINT_URL: http://minio:9000" in mlflow_block
     assert "minio-data:" in compose_text
     assert "mlflow-data:" in compose_text
+
+    root_compose_text = ROOT_DOCKER_COMPOSE_PATH.read_text(encoding="utf-8")
+    assert "ARKHE_MINIO_ROOT_PASSWORD" not in root_compose_text
+    assert "\n  minio:\n" not in root_compose_text
+    assert "\n  mlflow:\n" not in root_compose_text
 
     # 4. Roundtrip HTTP real na API REST MLflow 2.0 para `arkhe-chain` e `quadratic-agi`
     server = _InMemoryMlflowServer()
