@@ -5,7 +5,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
-import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
+import {IDualFactorGroth16Verifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
@@ -36,6 +36,7 @@ contract ActionGate {
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
     error NonProductionOpenACVerifier();
+    error InvalidPreregManifestDigest(bytes32 expected, bytes32 actual);
     error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
 
     enum ActionType {
@@ -57,6 +58,7 @@ contract ActionGate {
         uint256[2][2] b;
         uint256[2] c;
         uint256[2] publicInputs;
+        bytes32 workloadId;
         bytes teeAttestation;
     }
 
@@ -82,6 +84,7 @@ contract ActionGate {
         ActionType actionType;
         string dappName;
         bytes32 proofSchemeId;
+        bytes32 workloadId;
         bytes proofEnvelope;
         bytes32[] proofPublicInputs;
         bytes teeAttestation;
@@ -90,6 +93,8 @@ contract ActionGate {
         bytes32 planId;
         uint256 stepIndex;
         bytes32 parentReceiptHash;
+        uint64 policyEpoch;
+        bytes32 preregManifestDigest;
     }
 
     struct _ExecutionDigests {
@@ -112,8 +117,13 @@ contract ActionGate {
     event TeeAttestationVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event DualFactorVerifiersUpdated(address indexed zkVerifier, address indexed teeVerifier);
     event HighValueActionVerified(
-        bytes32 indexed receiptHash, bytes32 indexed modelId, bytes32 indexed proofSchemeId, bytes32 proofDigest
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 indexed proofSchemeId,
+        bytes32 proofDigest,
+        bytes32 preregManifestDigest
     );
+    event ExpectedPreregManifestDigestUpdated(bytes32 indexed previousDigest, bytes32 indexed newDigest);
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
     event OpenACVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event OpenACRequiredUpdated(bool required);
@@ -205,6 +215,7 @@ contract ActionGate {
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
     bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
+    bytes32 internal constant PQ_STARK_PREREG_DOMAIN = keccak256("ARKHE_PQ_STARK_PREREG_V1");
 
     // Rótulos epistêmicos `τ` alinhados ao enum `AcalTauLabel` em `cognition/arkhe-cognition-bridge/src/acal.rs`.
     uint8 public constant TAU_CONFIRMADO = 0;
@@ -245,6 +256,7 @@ contract ActionGate {
     ISeamS6 public seamS6;
     bool public seamS6Required;
     bytes32 public expectedConstitutionalRoot;
+    bytes32 public expectedPreregManifestDigest;
     ISeamS7 public seamS7;
     bytes32 public lastTerminalState;
     bytes32 public lastFailureCause;
@@ -446,6 +458,13 @@ contract ActionGate {
         emit ExpectedConstitutionalRootUpdated(previous, root_);
     }
 
+    /// @notice Configura o digest canônico do manifesto pré-registrado exigido na rota PQ-STARK (`PROOF_SCHEME_PQ_STARK_HASH`).
+    function setExpectedPreregManifestDigest(bytes32 digest_) external onlyGovernance {
+        bytes32 previous = expectedPreregManifestDigest;
+        expectedPreregManifestDigest = digest_;
+        emit ExpectedPreregManifestDigestUpdated(previous, digest_);
+    }
+
     /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido em conjunção `S3 && S7 -> E_EXEC`.
     function setSeamS7(ISeamS7 verifier_) external onlyGovernance {
         address previous = address(seamS7);
@@ -607,22 +626,41 @@ contract ActionGate {
         );
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0.
-    function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
-        public
-        view
-        returns (bytes32)
-    {
+    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0 vinculada ao `policyEpoch`.
+    function computeMessageHash(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory prompt,
+        uint64 policyEpoch
+    ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
-                block.chainid, address(this), gateVersion, policyId, proposalHash, modelId, nonce, keccak256(prompt)
+                block.chainid,
+                address(this),
+                gateVersion,
+                policyId,
+                proposalHash,
+                modelId,
+                nonce,
+                keccak256(prompt),
+                policyEpoch
             )
         );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
-        bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+        bytes32 htnDigest = req.workloadId == bytes32(0)
+            ? keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash, req.policyEpoch))
+            : keccak256(
+                abi.encode(
+                    req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash, req.policyEpoch, req.workloadId
+                )
+            );
+        if (req.preregManifestDigest != bytes32(0)) {
+            htnDigest = keccak256(abi.encode(htnDigest, req.preregManifestDigest));
+        }
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -644,21 +682,54 @@ contract ActionGate {
         );
     }
 
+    /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para esquemas não-PQ-STARK,
+    ///         vinculando `(messageHash, workloadId)` no corpo escalar do esquema ativo.
+    /// @dev `messageHash` já compromete `modelId` em `computeRequestV2MessageHash`.
+    ///      Reverte com `InvalidPreregManifestDigest` para `PROOF_SCHEME_PQ_STARK_HASH` (caminho legado sem
+    ///      `preregManifestDigest` removido em modo fail-closed) e com `InvalidScheme()` para esquema desconhecido.
+    function computeExpectedProofPublicInputs(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 modelId,
+        bytes32 workloadId
+    ) public pure returns (bytes32[] memory expectedInputs) {
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            revert InvalidPreregManifestDigest(bytes32(0), bytes32(0));
+        }
+        return computeExpectedProofPublicInputs(proofSchemeId, messageHash, modelId, workloadId, bytes32(0));
+    }
+
     /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
-    ///         vinculando `(messageHash, modelId)` no corpo escalar do esquema ativo.
-    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
-    function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
-        public
-        pure
-        returns (bytes32[] memory expectedInputs)
-    {
+    ///         vinculando `(messageHash, modelId, workloadId, preregManifestDigest)` na rota PQ-STARK e
+    ///         `(messageHash, workloadId)` nos esquemas BN254/BLS12-381.
+    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado,
+    ///      e com `InvalidPreregManifestDigest` quando `PROOF_SCHEME_PQ_STARK_HASH` recebe `preregManifestDigest == bytes32(0)`.
+    function computeExpectedProofPublicInputs(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 modelId,
+        bytes32 workloadId,
+        bytes32 preregManifestDigest
+    ) public pure returns (bytes32[] memory expectedInputs) {
         uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
         if (modulus == 0) {
             revert InvalidScheme();
         }
         expectedInputs = new bytes32[](2);
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            if (preregManifestDigest == bytes32(0)) {
+                revert InvalidPreregManifestDigest(bytes32(0), bytes32(0));
+            }
+            bytes32 tripleCommitment =
+                keccak256(abi.encode(PQ_STARK_PREREG_DOMAIN, messageHash, modelId, preregManifestDigest));
+            bytes32 workloadPreregCommitment =
+                keccak256(abi.encode(PQ_STARK_PREREG_DOMAIN, modelId, workloadId, preregManifestDigest));
+            expectedInputs[0] = bytes32(uint256(tripleCommitment) % modulus);
+            expectedInputs[1] = bytes32(uint256(workloadPreregCommitment) % modulus);
+            return expectedInputs;
+        }
         expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
-        expectedInputs[1] = bytes32(uint256(modelId) % modulus);
+        expectedInputs[1] = bytes32(uint256(workloadId) % modulus);
     }
 
     function _proofSchemeScalarModulus(bytes32 proofSchemeId) internal pure returns (uint256) {
@@ -723,7 +794,8 @@ contract ActionGate {
         bytes calldata prompt,
         bytes calldata signature,
         bytes calldata pubkey,
-        bytes32 signatureScheme
+        bytes32 signatureScheme,
+        uint64 policyEpoch
     ) private pure returns (ActionRequestV2 memory req) {
         req.proposalHash = proposalHash;
         req.modelId = modelId;
@@ -732,9 +804,10 @@ contract ActionGate {
         req.signature = signature;
         req.pubkey = pubkey;
         req.signatureScheme = signatureScheme;
+        req.policyEpoch = policyEpoch;
     }
 
-    /// @notice Executa uma ação Stage 0 (7 argumentos) delegando integralmente para `_preflightAndExecute`.
+    /// @notice Executa uma ação Stage 0 vinculada ao `policyEpoch` delegando integralmente para `_preflightAndExecute`.
     /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem mutar `lastNonce` ou invocar `IChatModel.chat()`.
     ///      Quando `openACRequired == true`, falha fechado no portão G0 com `REJECTED_MISSING_IDENTITY_PROOF`.
     function executeAction(
@@ -744,12 +817,13 @@ contract ActionGate {
         bytes calldata prompt,
         bytes calldata signature,
         bytes calldata pubkey,
-        bytes32 signatureScheme
+        bytes32 signatureScheme,
+        uint64 policyEpoch
     ) external returns (GateResult memory result) {
         IOpenACVerifier.IdentityProof memory emptyIdentity;
         IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             false,
             emptyIdentity,
@@ -767,11 +841,12 @@ contract ActionGate {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme,
+        uint64 policyEpoch,
         IOpenACVerifier.IdentityProof calldata identityProof
     ) external returns (GateResult memory result) {
         IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             true,
             identityProof,
@@ -807,11 +882,12 @@ contract ActionGate {
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme,
+        uint64 policyEpoch,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
     ) external returns (GateResult memory result) {
         IOpenACVerifier.IdentityProof memory emptyIdentity;
         return _preflightAndExecute(
-            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme, policyEpoch),
             false,
             false,
             emptyIdentity,
@@ -832,7 +908,7 @@ contract ActionGate {
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
         bytes32 messageHash = isV2
             ? computeRequestV2MessageHash(req)
-            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt, req.policyEpoch);
 
         // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de Seam S6 e G1–G5, em modo fail-closed)
         _ExecutionDigests memory digests;
@@ -860,6 +936,14 @@ contract ActionGate {
             (bool allowed, bytes32 safetyReason) = _evaluateSafetyPlane(req, signerKey, isV2);
             if (!allowed) {
                 return _shortCircuitGFail(safetyReason, req.proposalHash);
+            }
+        }
+
+        // 1a. Validação obrigatória fail-closed da época de política do SafetyPlane (antes de assinatura e chat())
+        {
+            (bool epochOk, bytes32 epochReason) = _verifyPolicyEpoch(req.policyEpoch);
+            if (!epochOk) {
+                return _shortCircuitGFail(epochReason, req.proposalHash);
             }
         }
 
@@ -928,10 +1012,13 @@ contract ActionGate {
             }
         }
 
-        // 6. Resolução do modelo via ModelRegistry (S3) e verificação de política/ciclo de vida do esquema de prova
+        // 6. Resolução do modelo via ModelRegistry (S3), bloqueio fail-closed de modelo refutado e política do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
             return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash);
+        }
+        if (modelRegistry.isModelRefuted(req.modelId)) {
+            return _shortCircuitGFail(ReasonCodes.REJECTED_MODEL_REFUTED, req.proposalHash);
         }
 
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
@@ -1032,7 +1119,9 @@ contract ActionGate {
 
         if (digests.hasProofEnvelope || digests.hasDualFactor) {
             // forge-lint: disable-next-line(reentrancy-events)
-            emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, digests.proofDigest);
+            emit HighValueActionVerified(
+                receiptHash, req.modelId, req.proofSchemeId, digests.proofDigest, req.preregManifestDigest
+            );
         }
 
         if (digests.enforceG0) {
@@ -1168,7 +1257,8 @@ contract ActionGate {
                     bytes32(0)
                 );
             }
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
+            (bool dfOk, bytes32 dfReason) =
+                _verifyDualFactor(bn254SchemeId, messageHash, req.workloadId, req.dualFactor);
             if (!dfOk) {
                 return (false, dfReason, bytes32(0));
             }
@@ -1205,12 +1295,26 @@ contract ActionGate {
         if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
         }
-        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
-        if (
-            req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
-                || req.proofPublicInputs[1] != expectedInputs[1]
-        ) {
+        if (req.proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            if (req.preregManifestDigest == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+            }
+            bytes32 expectedManifest = expectedPreregManifestDigest;
+            if (expectedManifest != bytes32(0) && req.preregManifestDigest != expectedManifest) {
+                return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+            }
+        }
+        if (req.workloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
+        }
+        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(
+            req.proofSchemeId, messageHash, req.modelId, req.workloadId, req.preregManifestDigest
+        );
+        if (req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
+        if (req.proofPublicInputs[1] != expectedInputs[1]) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH, bytes32(0));
         }
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
@@ -1218,8 +1322,9 @@ contract ActionGate {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
         proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
-        (bool teeOk, bytes32 teeReason) =
-            teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
+        (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
+            req.proofSchemeId, messageHash, proofDigest, req.workloadId, req.teeAttestation
+        );
         if (!teeOk) {
             return
                 (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason, bytes32(0));
@@ -1450,23 +1555,37 @@ contract ActionGate {
     }
 
     /// @dev Exige verificação simultânea de prova BN254 Groth16 e atestação TEE WAVS/SGX
-    ///      vinculadas ao mesmo digest `messageHash`. Falha fechada em qualquer erro.
-    function _verifyDualFactor(bytes32 messageHash, bytes32 modelId, DualFactorProof memory dualFactor)
-        internal
-        view
-        returns (bool valid, bytes32 reasonCode)
-    {
+    ///      vinculadas ao mesmo digest `messageHash` e ao mesmo `workloadId` não nulo. Falha fechada em qualquer erro.
+    function _verifyDualFactor(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 requestWorkloadId,
+        DualFactorProof memory dualFactor
+    ) internal view returns (bool valid, bytes32 reasonCode) {
         if (dualFactor.teeAttestation.length == 0 || teeVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
         if (zkVerifier == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
+        if (
+            requestWorkloadId != bytes32(0) && dualFactor.workloadId != bytes32(0)
+                && requestWorkloadId != dualFactor.workloadId
+        ) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
+        bytes32 effectiveWorkloadId = dualFactor.workloadId != bytes32(0) ? dualFactor.workloadId : requestWorkloadId;
+        if (effectiveWorkloadId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
+        }
 
         uint256 expectedMsgField = uint256(messageHash) % BN254_SCALAR_FIELD;
-        uint256 expectedModelField = uint256(modelId) % BN254_SCALAR_FIELD;
-        if (dualFactor.publicInputs[0] != expectedMsgField || dualFactor.publicInputs[1] != expectedModelField) {
+        uint256 expectedWorkloadField = uint256(effectiveWorkloadId) % BN254_SCALAR_FIELD;
+        if (dualFactor.publicInputs[0] != expectedMsgField) {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
+        }
+        if (dualFactor.publicInputs[1] != expectedWorkloadField) {
+            return (false, ReasonCodes.REJECTED_WORKLOAD_ID_MISMATCH);
         }
 
         bool zkOk = IDualFactorGroth16Verifier(zkVerifier)
@@ -1475,12 +1594,27 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         }
 
-        bool teeOk = IDualFactorTeeVerifier(teeVerifier).verifyAttestation(messageHash, dualFactor.teeAttestation);
+        bytes32 proofDigest = keccak256(abi.encode(dualFactor.a, dualFactor.b, dualFactor.c, dualFactor.publicInputs));
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(
+                proofSchemeId, messageHash, proofDigest, effectiveWorkloadId, dualFactor.teeAttestation
+            );
         if (!teeOk) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            return (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    function _verifyPolicyEpoch(uint64 expectedPolicyEpoch) internal view returns (bool ok, bytes32 reasonCode) {
+        try safetyPlane.currentPolicyEpoch() returns (ISafetyPlane.AtomicPolicyEpoch memory activeEpoch) {
+            if (expectedPolicyEpoch != activeEpoch.epochId) {
+                return (false, ReasonCodes.REJECTED_STALE_POLICY_EPOCH);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_STALE_POLICY_EPOCH);
+        }
     }
 
     function _evaluateSafetyPlane(ActionRequestV2 memory req, bytes32 signerKey, bool isV2)

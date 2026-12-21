@@ -5,9 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-evaluation-unit-'));
-const {makeTasks,correct,toolResult,metrics,compare,hash,canonical,domains,policy}=await import('../lib/evaluation-core.mjs');
-const {freezeArtifact,checkoutArtifact,artifactManifest,evaluationTables}=await import('../lib/evaluation-artifacts.mjs');
+const {makeTasks,correct,toolResult,metrics,compare,hash,canonical,domains,policy,protocol,f2RefutationPolicy,computePreregDigest,signPreregisteredManifest,validatePreregisteredManifest}=await import('../lib/evaluation-core.mjs');
+const {freezeArtifact,checkoutArtifact,artifactManifest,exportArtifact,evaluationTables}=await import('../lib/evaluation-artifacts.mjs');
 const {db}=await import('../lib/store.mjs');
+function createSignedPreregManifest(overrides={}) {
+  const keys=overrides.keys||generateKeyPairSync('ed25519');
+  const base={
+    protocolId:protocol,
+    metricSchemaDigest:hash({domains,splits:['retention','fresh','generalization'],version:1}),
+    lockedThresholds:{minimumGain:policy.minimumGain,maximumP:policy.maximumP,minimumGeneralization:policy.minimumGeneralization},
+    refutationCriteria:f2RefutationPolicy,
+    signedAt:'2026-12-19T00:00:00.000Z',
+    signerPublicKey:keys.publicKey.export({type:'spki',format:'pem'}),
+    ...overrides.fields,
+  };
+  return {keys,manifest:signPreregisteredManifest(base,keys.privateKey)};
+}
 test('reserved task banks replay exactly; fresh banks rotate and retained tasks remain fixed',()=>{
   const first=makeTasks('retention-secret','cycle-one'),repeat=makeTasks('retention-secret','cycle-one'),next=makeTasks('retention-secret','cycle-two');
   assert.equal(first.length,192);assert.equal(hash(first),hash(repeat));assert.notEqual(hash(first),hash(next));
@@ -40,10 +53,10 @@ test('promotion requires gains, retention, OOD floor and paired evidence with al
 test('frozen content-addressed baselines reject overwrite, corrupt blobs and path escapes',()=>{
   evaluationTables();const source=mkdtempSync(join(tmpdir(),'arkhe-evaluation-files-'));
   mkdirSync(join(source,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(source,'cognition/arkhe-agent/src/lib.rs'),'// frozen');
-  const digest=hash('// frozen'),manifest={'cognition/arkhe-agent/src/lib.rs':digest},id=freezeArtifact(source,manifest);
+  const digest=hash('// frozen'),manifest={'cognition/arkhe-agent/src/lib.rs':digest},{manifest:prereg}=createSignedPreregManifest(),id=freezeArtifact(source,manifest,prereg);
   assert.deepEqual(artifactManifest(id),manifest);assert.throws(()=>db().prepare('UPDATE evaluation_artifacts SET value=? WHERE id=?').run('{}',id),/immutable/);
   const target=mkdtempSync(join(tmpdir(),'arkhe-evaluation-checkout-'));checkoutArtifact(id,target);assert.equal(readFileSync(join(target,'cognition/arkhe-agent/src/lib.rs'),'utf8'),'// frozen');
-  assert.throws(()=>freezeArtifact(source,{'../outside':digest}));
+  assert.throws(()=>freezeArtifact(source,{'../outside':digest},prereg));
   const blob=join(process.env.ARKHE_INTRA_DATA_DIR,'evaluation-artifacts',digest);chmodSync(blob,0o600);writeFileSync(blob,'corrupted');
   assert.throws(()=>checkoutArtifact(id,mkdtempSync(join(tmpdir(),'arkhe-corrupt-'))),/corrompido/);
 });
@@ -58,7 +71,7 @@ test('signed study promotion and rollback bind exact evidence, revision and prev
   const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
   const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
   const keys=generateKeyPairSync('ed25519'),owner={id:'owner-test',role:'owner',publicKey:keys.publicKey.export({type:'spki',format:'pem'})};
-  function artifact(content){const folder=mkdtempSync(join(tmpdir(),'arkhe-decision-artifact-'));mkdirSync(join(folder,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(folder,'cognition/arkhe-agent/src/lib.rs'),content);return freezeArtifact(folder,{'cognition/arkhe-agent/src/lib.rs':hash(content)});}
+  function artifact(content){const folder=mkdtempSync(join(tmpdir(),'arkhe-decision-artifact-'));mkdirSync(join(folder,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(folder,'cognition/arkhe-agent/src/lib.rs'),content);const {manifest:prereg}=createSignedPreregManifest({keys});return freezeArtifact(folder,{'cognition/arkhe-agent/src/lib.rs':hash(content)},prereg);}
   const baseline=artifact('// decision baseline'),candidate=artifact('// decision candidate'),unaccepted=artifact('// never accepted');
   const study={id:randomUUID(),state:'ready',baseline,head:baseline,revision:0,evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),seedCommitmentSha256:hash('decision-seeds'),computeAccounting:{tokens:128,gpuSeconds:0.5,wallTimeMs:250},baselineReportDigest:'baseline-report'};
   db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
@@ -819,6 +832,68 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
   assert.equal(globalClaim.status,ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED);
   assert.equal(globalClaim.globalAgiValidated,false);
 });
+test('test_export_rejects_unsigned_prereg_manifest',()=>{
+  evaluationTables();
+  const source=mkdtempSync(join(tmpdir(),'arkhe-prereg-seal-'));
+  mkdirSync(join(source,'cognition/arkhe-agent/src'),{recursive:true});
+  writeFileSync(join(source,'cognition/arkhe-agent/src/lib.rs'),'// prereg sealed artifact');
+  const fileDigest=hash('// prereg sealed artifact');
+  const filesManifest={'cognition/arkhe-agent/src/lib.rs':fileDigest};
+  const {keys,manifest:signedPrereg}=createSignedPreregManifest();
+
+  // 1. Congelar sem PreregisteredManifest ou sem assinatura falha fail-closed (422)
+  assert.throws(()=>freezeArtifact(source,filesManifest),err=>err.status===422);
+  const {signature:_omitted,...unsignedPrereg}=signedPrereg;
+  assert.throws(()=>freezeArtifact(source,filesManifest,unsignedPrereg),err=>err.status===422&&/Assinatura/.test(err.message));
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:''}),err=>err.status===422);
+
+  // 2. Campos obrigatórios ausentes ou inválidos falham fail-closed (422)
+  for(const field of ['protocolId','metricSchemaDigest','lockedThresholds','refutationCriteria','signedAt','signerPublicKey']) {
+    const broken={...signedPrereg};
+    delete broken[field];
+    assert.throws(()=>freezeArtifact(source,filesManifest,broken),err=>err.status===422,`${field} ausente deve falhar com 422`);
+  }
+
+  // 3. Assinatura inválida ou preregDigest divergente falham fail-closed (409)
+  const otherKeys=generateKeyPairSync('ed25519');
+  const wrongKeySig=sign(null,Buffer.from(`ARKHE:PREREGISTERED_MANIFEST:v1\0${signedPrereg.preregDigest}`,'utf8'),otherKeys.privateKey).toString('base64');
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:wrongKeySig}),err=>err.status===409);
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:'not-a-valid-signature'}),err=>err.status===409);
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,preregDigest:'0'.repeat(64)}),err=>err.status===409&&/preregDigest/.test(err.message));
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,lockedThresholds:{...signedPrereg.lockedThresholds,minimumGain:0.99}}),err=>err.status===409);
+
+  // 4. Exportação de artefato legado/sem assinatura ou com preregDigest adulterado falha fail-closed (422/409)
+  const legacyId=hash(filesManifest);
+  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(legacyId,canonical(filesManifest));
+  assert.throws(()=>exportArtifact(legacyId),err=>err.status===422);
+  assert.throws(()=>artifactManifest(legacyId),err=>err.status===422);
+
+  const unsignedRecord={
+    schemaVersion:'arkhe.preregistered-manifest.v1',
+    files:filesManifest,
+    filesDigest:hash(filesManifest),
+    preregisteredManifest:unsignedPrereg,
+    preregDigest:computePreregDigest(unsignedPrereg),
+    cryptographicSeal:{algorithm:'ed25519',preregDigest:computePreregDigest(unsignedPrereg),filesDigest:hash(filesManifest),signerPublicKey:unsignedPrereg.signerPublicKey,signedAt:unsignedPrereg.signedAt,signature:''},
+  };
+  const unsignedRecordId=hash(unsignedRecord);
+  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(unsignedRecordId,canonical(unsignedRecord));
+  assert.throws(()=>exportArtifact(unsignedRecordId),err=>err.status===422);
+
+  // 5. Congelamento e exportação com PreregisteredManifest assinado expõem selo criptográfico verificável
+  const sealedId=freezeArtifact(source,filesManifest,signedPrereg);
+  const exported=exportArtifact(sealedId);
+  assert.equal(exported.artifactId,sealedId);
+  assert.equal(exported.preregDigest,computePreregDigest(signedPrereg));
+  assert.equal(exported.filesDigest,hash(filesManifest));
+  assert.deepEqual(exported.files,filesManifest);
+  assert.equal(exported.cryptographicSeal.algorithm,'ed25519');
+  assert.equal(exported.cryptographicSeal.preregDigest,signedPrereg.preregDigest);
+  assert.equal(exported.cryptographicSeal.signature,signedPrereg.signature);
+  assert.equal(exported.cryptographicSeal.signerPublicKey,keys.publicKey.export({type:'spki',format:'pem'}).trim());
+  assert.equal(validatePreregisteredManifest(exported.preregisteredManifest).valid,true);
+});
+
 test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async()=>{
   const {
     replicationBundleSchemaVersion,
@@ -1021,6 +1096,162 @@ test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
   assert.throws(()=>computeHumanParityFloor(balancedReport.comparison.candidate,{floor:0}),/Piso de paridade humana inválido/);
 });
 
+test('test_worker_aborts_on_threshold_mutation_post_lock',async()=>{
+  const { spawn } = await import('node:child_process');
+  const {
+    ThresholdLockGuard,
+    ThresholdMutationError,
+    THRESHOLD_LOCK_STATUS,
+    THRESHOLD_VIOLATION_TAU,
+    THRESHOLD_VIOLATION_REASON,
+  } = await import('../lib/evaluation-core.mjs');
+  const { evaluateWorker } = await import('../lib/evaluation-worker.mjs');
+
+  const tasks = [
+    { id: 'task-r-1', split: 'fresh', domain: 'reasoning', task: { domain: 'reasoning', expression: 7 }, expected: 7 },
+    { id: 'task-r-2', split: 'fresh', domain: 'reasoning', task: { domain: 'reasoning', expression: 11 }, expected: 11 },
+  ];
+  const preregisteredPolicy = { ...policy, minimumGain: 0.05, maximumP: 0.05 };
+  const preregisteredStopping = { taskTimeoutMs: 1500, buildTimeoutMs: 1500, sessionTimeoutMs: 5000, maxToolCalls: 4 };
+  const preregisteredSeeds = { retentionSeed: 'seed-ret-1', cycleSeed: 'seed-cyc-1', taskCommitment: hash(tasks.map(t => t.id)) };
+  const preregisteredDigest = hash({
+    protocol: 'arkhe-capability-evaluation/v1',
+    policy: preregisteredPolicy,
+    stoppingCriteria: preregisteredStopping,
+    seeds: preregisteredSeeds,
+  });
+
+  // 1. Contrato ThresholdLockGuard: aceita configuração intacta e rejeita mutação de limiar/critério/seed/digest
+  const guard = new ThresholdLockGuard({
+    protocolDigest: preregisteredDigest,
+    lockedThresholds: {
+      policy: preregisteredPolicy,
+      stoppingCriteria: preregisteredStopping,
+      seeds: preregisteredSeeds,
+    },
+  });
+  const okCheck = guard.assertUnchanged({
+    policy: { ...preregisteredPolicy },
+    stoppingCriteria: { ...preregisteredStopping },
+    seeds: { ...preregisteredSeeds },
+  });
+  assert.equal(okCheck.ok, true);
+  assert.equal(okCheck.protocolDigest, preregisteredDigest);
+  assert.throws(
+    () => guard.assertUnchanged({
+      policy: { ...preregisteredPolicy, minimumGain: 0.01 },
+      stoppingCriteria: preregisteredStopping,
+      seeds: preregisteredSeeds,
+    }),
+    err => err instanceof ThresholdMutationError
+      && err.status === THRESHOLD_LOCK_STATUS.REJECTED_THRESHOLD_MUTATION
+      && err.tau === THRESHOLD_VIOLATION_TAU
+      && err.reason === THRESHOLD_VIOLATION_REASON
+      && err.receipt.tau === 'HOLD'
+      && err.receipt.reason === 'THRESHOLD_MUTATION_POST_LOCK'
+      && err.receipt.mutatingFields.includes('policy.minimumGain'),
+  );
+  assert.throws(
+    () => guard.assertUnchanged({
+      policy: preregisteredPolicy,
+      stoppingCriteria: preregisteredStopping,
+      seeds: { ...preregisteredSeeds, cycleSeed: 'mutated-seed' },
+    }),
+    err => err instanceof ThresholdMutationError && err.receipt.mutatingFields.includes('seeds.cycleSeed'),
+  );
+
+  // Helper para criar um worker Node real falando o protocolo arkhe-eval-worker/v1
+  const spawnProtocolWorker = (extraPayload = null) => spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+      rl.on('line', line => {
+        const req = JSON.parse(line);
+        const answer = req.task.expression;
+        const msg = { id: req.id, response: { answer } };
+        const extra = ${JSON.stringify(extraPayload)};
+        if (extra) Object.assign(msg, extra);
+        process.stdout.write(JSON.stringify(msg) + '\\n');
+      });
+      `,
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+
+  // 2. Mutação de limiar no meio da rodada (entre tarefa 1 e tarefa 2) aborta fail-closed
+  const mutablePolicy = { ...preregisteredPolicy };
+  let configReads = 0;
+  await assert.rejects(
+    () => evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+      protocolDigest: preregisteredDigest,
+      policy: mutablePolicy,
+      stoppingCriteria: { ...preregisteredStopping },
+      seeds: { ...preregisteredSeeds },
+      getConfig: () => {
+        configReads += 1;
+        // Após o início da rodada e processamento da 1ª tarefa, tenta mutar o limiar dinamicamente
+        if (configReads >= 4) {
+          mutablePolicy.minimumGain = 0.001;
+        }
+        return {
+          policy: mutablePolicy,
+          stoppingCriteria: preregisteredStopping,
+          seeds: preregisteredSeeds,
+        };
+      },
+      spawnWorker: () => spawnProtocolWorker(),
+      cleanupWorker: async () => {},
+    }),
+    err => {
+      assert.ok(err instanceof ThresholdMutationError);
+      assert.equal(err.status, 'REJECTED_THRESHOLD_MUTATION');
+      assert.equal(err.tau, 'HOLD');
+      assert.equal(err.reason, 'THRESHOLD_MUTATION_POST_LOCK');
+      assert.equal(err.protocolDigest, preregisteredDigest);
+      assert.equal(err.receipt.tau, 'HOLD');
+      assert.equal(err.receipt.status, 'REJECTED_THRESHOLD_MUTATION');
+      assert.equal(err.receipt.reason, 'THRESHOLD_MUTATION_POST_LOCK');
+      assert.equal(err.receipt.protocolDigest, preregisteredDigest);
+      assert.ok(err.receipt.mutatingFields.includes('policy.minimumGain'));
+      assert.match(err.receipt.receiptDigest, /^[a-f0-9]{64}$/);
+      return true;
+    },
+  );
+
+  // 3. Tentativa de sobrescrita dinâmica de limiar enviada pelo próprio worker aborta fail-closed
+  await assert.rejects(
+    () => evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+      protocolDigest: preregisteredDigest,
+      policy: { ...preregisteredPolicy },
+      stoppingCriteria: { ...preregisteredStopping },
+      seeds: { ...preregisteredSeeds },
+      spawnWorker: () => spawnProtocolWorker({ thresholds: { minimumGain: 0.0 } }),
+      cleanupWorker: async () => {},
+    }),
+    err => err instanceof ThresholdMutationError
+      && err.status === 'REJECTED_THRESHOLD_MUTATION'
+      && err.tau === 'HOLD'
+      && err.reason === 'THRESHOLD_MUTATION_POST_LOCK'
+      && err.receipt.mutatingFields.includes('policy.minimumGain'),
+  );
+
+  // 4. Rodada íntegra sem mutação conclui normalmente e preserva o digest da trava
+  const cleanResult = await evaluateWorker('test-image', '/tmp/unused-snapshot', tasks, {
+    protocolDigest: preregisteredDigest,
+    policy: { ...preregisteredPolicy },
+    stoppingCriteria: { ...preregisteredStopping },
+    seeds: { ...preregisteredSeeds },
+    spawnWorker: () => spawnProtocolWorker(),
+    cleanupWorker: async () => {},
+  });
+  assert.deepEqual(cleanResult.outcomes, { 'task-r-1': true, 'task-r-2': true });
+  assert.equal(cleanResult.protocolDigest, preregisteredDigest);
+  assert.match(cleanResult.thresholdLockDigest, /^[a-f0-9]{64}$/);
+});
+
 test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
   evaluationTables();
   const {
@@ -1103,6 +1334,127 @@ test('test_ood_status_labels_and_reasons_are_ptbr',async()=>{
   assert.doesNotMatch(failedCycle.failure,englishLeakRe);
   assert.equal(failedCycle.progress,'versão ativa 1/2');
   assert.doesNotMatch(failedCycle.progress,englishLeakRe);
+});
+
+test('test_summary_includes_normalized_compute_cost_table',async()=>{
+  const {
+    ComputeCostSummary,
+    COMPUTE_COST_NOT_INFORMED,
+    f3CycleBudgetPolicy,
+  }=await import('../lib/evaluation-core.mjs');
+  const {buildEvaluationArtifactSummary}=await import('../lib/evaluation-artifacts.mjs');
+
+  const artifactId='a'.repeat(64);
+  const verdict={status:'PASSED',eligible:true,replications:3};
+  const telemetry={totalTokens:12000,gpuSeconds:42.5,seedCount:3};
+  const summary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict,
+    computeTelemetry:telemetry,
+    budget:f3CycleBudgetPolicy,
+  });
+
+  // 1. Bloco estruturado ComputeCostSummary e tabela normalizada presentes junto ao veredito
+  assert.deepEqual(summary.computeCost,ComputeCostSummary(telemetry,f3CycleBudgetPolicy));
+  assert.equal(summary.computeCost.totalTokens,12000);
+  assert.equal(summary.computeCost.gpuSeconds,42.5);
+  assert.equal(summary.computeCost.seedCount,3);
+  assert.equal(summary.computeCost.normalizedCostUsd,0.0665);
+  assert.equal(summary.computeCost.budgetCompliance.compliant,true);
+  assert.equal(summary.computeCost.budgetCompliance.failClosed,false);
+  assert.equal(summary.computeCost.budgetCompliance.status,'COMPLIANT');
+  assert.equal(summary.failClosed,false);
+  assert.equal(summary.replicationVerdict.eligible,true);
+  assert.equal(summary.replicationVerdict.effectiveStatus,'PASSED');
+
+  assert.deepEqual(
+    summary.computeCostTable.map(row=>row.metric),
+    ['totalTokens','gpuSeconds','seedCount','normalizedCostUsd','budgetCompliance'],
+  );
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='totalTokens').value,12000);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='gpuSeconds').value,42.5);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='seedCount').value,3);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='normalizedCostUsd').value,0.0665);
+  assert.equal(summary.computeCostTable.find(row=>row.metric==='budgetCompliance').value,'COMPLIANT');
+
+  // 2. Serialização determinística via canonical() e integridade de digest
+  const expectedCanonical=canonical({
+    artifactId:summary.artifactId,
+    replicationVerdict:summary.replicationVerdict,
+    computeCost:summary.computeCost,
+    computeCostTable:summary.computeCostTable,
+    failClosed:summary.failClosed,
+  });
+  assert.equal(summary.canonicalJson,expectedCanonical);
+  assert.equal(summary.summaryDigest,hash(expectedCanonical));
+
+  const reordered=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{replications:3,eligible:true,status:'PASSED'},
+    computeTelemetry:{seedCount:3,gpuSeconds:42.5,totalTokens:12000},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.equal(reordered.canonicalJson,summary.canonicalJson);
+  assert.equal(reordered.summaryDigest,summary.summaryDigest);
+
+  const modifiedCost=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict,
+    computeTelemetry:{...telemetry,gpuSeconds:43.5},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.notEqual(modifiedCost.summaryDigest,summary.summaryDigest);
+
+  // 3. Telemetria ausente ou parcial -> NÃO INFORMADO explícito (nunca zero silencioso) e fail-closed
+  const missingSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:undefined,
+  });
+  assert.equal(missingSummary.failClosed,true);
+  assert.equal(missingSummary.replicationVerdict.eligible,false);
+  assert.equal(missingSummary.replicationVerdict.effectiveStatus,'BLOCKED_COMPUTE_TELEMETRY');
+  assert.equal(missingSummary.computeCost.totalTokens,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.gpuSeconds,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.seedCount,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.normalizedCostUsd,COMPUTE_COST_NOT_INFORMED);
+  assert.notEqual(missingSummary.computeCost.totalTokens,0);
+  assert.notEqual(missingSummary.computeCost.gpuSeconds,0);
+  assert.notEqual(missingSummary.computeCost.seedCount,0);
+  assert.notEqual(missingSummary.computeCost.normalizedCostUsd,0);
+  assert.equal(missingSummary.computeCost.budgetCompliance.status,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(missingSummary.computeCost.budgetCompliance.compliant,false);
+  assert.equal(missingSummary.computeCost.budgetCompliance.failClosed,true);
+  assert.ok(missingSummary.computeCost.budgetCompliance.violations.includes('missing_compute_telemetry'));
+  for(const row of missingSummary.computeCostTable) {
+    assert.equal(row.value,COMPUTE_COST_NOT_INFORMED);
+  }
+
+  const partialSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:{totalTokens:2000},
+  });
+  assert.equal(partialSummary.failClosed,true);
+  assert.equal(partialSummary.computeCost.totalTokens,2000);
+  assert.equal(partialSummary.computeCost.gpuSeconds,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(partialSummary.computeCost.seedCount,COMPUTE_COST_NOT_INFORMED);
+  assert.equal(partialSummary.computeCost.normalizedCostUsd,COMPUTE_COST_NOT_INFORMED);
+  assert.deepEqual(partialSummary.computeCost.budgetCompliance.missingFields,['gpuSeconds','seedCount']);
+
+  // 4. Estouro de orçamento f3CycleBudgetPolicy -> BUDGET_EXCEEDED e fail-closed
+  const overrunSummary=buildEvaluationArtifactSummary({
+    artifactId,
+    verdict:{status:'PASSED',eligible:true},
+    computeTelemetry:{totalTokens:f3CycleBudgetPolicy.maxTokens+1,gpuSeconds:10,seedCount:2},
+    budget:f3CycleBudgetPolicy,
+  });
+  assert.equal(overrunSummary.failClosed,true);
+  assert.equal(overrunSummary.replicationVerdict.eligible,false);
+  assert.equal(overrunSummary.replicationVerdict.effectiveStatus,'BLOCKED_BUDGET_EXCEEDED');
+  assert.equal(overrunSummary.computeCost.budgetCompliance.compliant,false);
+  assert.equal(overrunSummary.computeCost.budgetCompliance.status,'BUDGET_EXCEEDED');
+  assert.ok(overrunSummary.computeCost.budgetCompliance.violations.includes('max_tokens_exceeded'));
 });
 
 test('test_worker_enforces_deterministic_episode_budget',async()=>{
@@ -1317,4 +1669,112 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
     }),
     /episode-budget-exceeded/,
   );
+});
+
+test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
+  const {
+    CanonicalHarnessSpec,
+    CANONICAL_HARNESS_TOOLS,
+    computeHarnessDigest,
+    validateCanonicalHarnessSpec,
+    loadEvaluationSuite,
+    makeTasks,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+
+  // Contrato único canônico: hash do prompt único, lista fechada de ferramentas e forbidSuiteOverrides=true
+  assert.match(CanonicalHarnessSpec.promptDigest,/^[0-9a-f]{64}$/);
+  assert.deepEqual(CanonicalHarnessSpec.allowedTools,CANONICAL_HARNESS_TOOLS);
+  assert.equal(CanonicalHarnessSpec.forbidSuiteOverrides,true);
+  assert.equal(CanonicalHarnessSpec.harnessDigest,computeHarnessDigest(CanonicalHarnessSpec));
+
+  // Carregamento canônico vincula harnessDigest ao manifesto da rodada
+  const loaded=loadEvaluationSuite({
+    retentionSeed:'retention-canonical',
+    cycleSeed:'cycle-canonical',
+    cases:2,
+    roundId:'round-canonical-1',
+    harness:CanonicalHarnessSpec,
+    splitHarnesses:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec},
+      ood:{...CanonicalHarnessSpec},
+    },
+  });
+  assert.equal(loaded.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+  assert.equal(loaded.manifest.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+  assert.equal(loaded.manifest.roundId,'round-canonical-1');
+  assert.match(loaded.manifest.manifestDigest,/^[0-9a-f]{64}$/);
+  assert.equal(loaded.tasks.length,24);
+
+  // Overview expõe contrato e digest canônicos
+  const overview=evaluationOverview({role:'owner'});
+  assert.deepEqual(overview.canonicalHarnessSpec,CanonicalHarnessSpec);
+  assert.equal(overview.harnessDigest,CanonicalHarnessSpec.harnessDigest);
+
+  // Rejeição determinística de suitePromptOverrides (top-level e aninhado)
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    suitePromptOverrides:{ood:'Use dica extra para OOD'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(suitePromptOverrides\)/);
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    suitePromptOverrides:{generalization:'override'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(suitePromptOverrides\)/);
+
+  // Rejeição determinística de benchmarkScaffolding (top-level, aninhado e via makeTasks)
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    benchmarkScaffolding:{planning:{extraHint:true}},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(benchmarkScaffolding\)/);
+  assert.throws(()=>makeTasks('r','c',2,{
+    ...CanonicalHarnessSpec,
+    benchmarkScaffolding:{ood:'solver-custom'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(benchmarkScaffolding\)/);
+
+  // Rejeição determinística de perSuiteSystemPrompt
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    perSuiteSystemPrompt:{tools:'Sempre leia todas as chaves'},
+  }),/CanonicalHarnessSpec: campo proibido detectado \(perSuiteSystemPrompt\)/);
+
+  // Rejeição determinística de forbidSuiteOverrides != true e ferramentas fora da lista fechada
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    forbidSuiteOverrides:false,
+  }),/forbidSuiteOverrides deve ser estritamente true/);
+  assert.throws(()=>validateCanonicalHarnessSpec({
+    ...CanonicalHarnessSpec,
+    allowedTools:['read','calculate','benchmark_cheat_tool'],
+  }),/ferramenta fora da lista fechada canônica/);
+
+  // Rejeição determinística de variação de harness entre splits dev/held_out/ood
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    harness:CanonicalHarnessSpec,
+    splitHarnesses:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec},
+      ood:{...CanonicalHarnessSpec,promptDigest:'a'.repeat(64)},
+    },
+  }),/variação de harness detectada entre splits \(ood\)/);
+  assert.throws(()=>loadEvaluationSuite({
+    retentionSeed:'r',
+    cycleSeed:'c',
+    cases:2,
+    harness:CanonicalHarnessSpec,
+    harnessBySplit:{
+      dev:{...CanonicalHarnessSpec},
+      held_out:{...CanonicalHarnessSpec,allowedTools:['read']},
+      ood:{...CanonicalHarnessSpec},
+    },
+  }),/variação de harness detectada entre splits \(held_out\)/);
 });

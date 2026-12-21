@@ -4,6 +4,7 @@ import {MatTabsModule} from '@angular/material/tabs';
 import {ArkheCurrentPageDirective, ArkheToggleButtonDirective} from '@arkhe/preflight-a11y';
 import {
   ArkheLedger,
+  EpistemicTauSnapshot,
   GoldenVectorResult,
   JumbfScanResult,
   PreflightCheck,
@@ -24,6 +25,7 @@ import {
   MmrSvgVisual
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {deriveEpistemicTauSnapshot} from './services/preflight-verifier-core';
 import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
 import {
   AudioDeckStore,
@@ -225,6 +227,13 @@ export class App {
   readonly verificationReport = signal<PreflightVerificationReport | null>(null);
   readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
+  readonly epistemicTau = computed<EpistemicTauSnapshot>(() =>
+    deriveEpistemicTauSnapshot({
+      report: this.verificationReport(),
+      isVerifying: this.isVerifying(),
+      verificationError: this.verificationError(),
+    })
+  );
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
 
   // Detail Modal / Inspector for Check

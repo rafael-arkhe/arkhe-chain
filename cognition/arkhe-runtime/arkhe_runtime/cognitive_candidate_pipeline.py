@@ -23,11 +23,20 @@ invariantes `F0-I01..F0-I10`):
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationAttestation,
+        ContaminationGuardCheck,
+        ContaminationGuardReport,
+        EvalSubmissionContaminationInput,
+    )
 
 from arkhe_runtime.agi_eval_protocol import (
     FORBIDDEN_EXECUTOR_PAYLOAD_KEYS,
@@ -66,12 +75,55 @@ from arkhe_runtime.experiment_contract import (
 )
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
+THIRD_PARTY_REPLICATION_GATE_VERSION = "arkhe.f3.third-party-replication-gate.v1"
+UNIFIED_OOD_HARNESS_CONTRACT_VERSION = "arkhe.f3.unified-ood-harness.v1"
 
 DEFAULT_MAX_CANDIDATE_ITERATIONS = 5
 DEFAULT_MAX_CYCLE_STEPS = 64
 DEFAULT_MAX_CYCLE_WALL_TIME_S = 240.0
 DEFAULT_MAX_CYCLE_TOKENS = 32768
 DEFAULT_MAX_CYCLE_COST_USD = 5.0
+
+FORBIDDEN_DOMAIN_PLUGIN_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_hook",
+        "benchmark_hooks",
+        "benchmark_overrides",
+        "benchmark_plugin",
+        "benchmark_plugins",
+        "benchmark_scaffold",
+        "benchmark_scaffolding",
+        "custom_harness",
+        "domain_adapter",
+        "domain_adapters",
+        "domain_hook",
+        "domain_hooks",
+        "domain_overrides",
+        "domain_plugin",
+        "domain_plugins",
+        "domain_scaffold",
+        "domain_scaffolding",
+        "harness_override",
+        "harness_plugin",
+        "harness_plugins",
+        "per_benchmark_plugin",
+        "per_benchmark_plugins",
+        "per_domain_hook",
+        "per_domain_hooks",
+        "per_domain_plugin",
+        "per_domain_plugins",
+        "plugin",
+        "plugin_overrides",
+        "plugins",
+        "scaffold",
+        "scaffolding",
+        "scaffolding_overrides",
+        "scaffolding_plugin",
+        "scaffolding_plugins",
+        "task_specific_scaffold",
+        "task_specific_scaffolding",
+    }
+)
 
 FORBIDDEN_CANDIDATE_RUNTIME_KEYS: frozenset[str] = FORBIDDEN_EXECUTOR_PAYLOAD_KEYS | frozenset(
     {
@@ -155,6 +207,34 @@ class IsolatedRuntimeViolationError(CognitivePipelineError):
 
     def __init__(self, message: str, *, reason: str = "isolated_runtime_violation") -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+class ThirdPartyReplicationRejectedError(CognitivePipelineError):
+    """Rejeição fail-closed por ausência ou invalidez da replicação independente de terceiros."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "third_party_replication_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I04")
+        self.reasons = reasons or (reason,)
+
+
+class OodHarnessContractError(CognitivePipelineError):
+    """Violação fail-closed do contrato único `UnifiedOodHarnessRunner` (`F0-I05`)."""
+
+    def __init__(self, message: str, *, reason: str = "ood_harness_contract_violation") -> None:
+        super().__init__(message, reason=reason, invariant="F0-I05")
+
+
+class LiveContextShiftError(CognitivePipelineError):
+    """Violação fail-closed do protocolo de mudança de contexto/regras/objetivos em tempo real."""
+
+    def __init__(self, message: str, *, reason: str = "live_context_shift_violation") -> None:
+        super().__init__(message, reason=reason, invariant="F0-I05")
 
 
 @dataclass(frozen=True)
@@ -361,6 +441,331 @@ class CanonicalCandidateIntake:
 
 
 @dataclass(frozen=True)
+class OodHarnessExecutionRecord:
+    """Registro imutável de execução sob o contrato único `UnifiedOodHarnessRunner`."""
+
+    contract_version: str
+    runner_id: str
+    harness_code_hash: str
+    domains_evaluated: tuple[str, ...]
+    domain_harness_hashes: Mapping[str, str]
+    plugins_enabled: tuple[str, ...] = ()
+    domain_scaffolding_overrides: Mapping[str, Any] = field(default_factory=dict)
+    execution_digest: str = ""
+
+
+@dataclass(frozen=True)
+class UnifiedOodHarnessRunner:
+    """Contrato único e imutável de harness OOD compartilhado entre todos os domínios.
+
+    Impõe um único `harness_code_hash` (SHA-256 hexadecimal de 64 caracteres) compartilhado
+    entre todos os domínios OOD avaliados e bloqueia plugins, ganchos ou scaffolding
+    específicos por domínio ou benchmark durante a avaliação e promoção.
+    """
+
+    runner_id: str
+    harness_code_hash: str
+    allowed_domains: tuple[str, ...] = ()
+    contract_version: str = UNIFIED_OOD_HARNESS_CONTRACT_VERSION
+    domain_plugins: tuple[str, ...] = ()
+    domain_scaffolding_hooks: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_harness_source(
+        cls,
+        *,
+        runner_id: str,
+        harness_source: str | bytes,
+        allowed_domains: Sequence[str] = (),
+    ) -> UnifiedOodHarnessRunner:
+        """Constrói um `UnifiedOodHarnessRunner` a partir do código-fonte compartilhado do harness."""
+        clean_runner_id = _require_non_empty_str(runner_id, "runner_id")
+        if isinstance(harness_source, str):
+            source_bytes = harness_source.encode("utf-8")
+        elif isinstance(harness_source, (bytes, bytearray)):
+            source_bytes = bytes(harness_source)
+        else:
+            raise OodHarnessContractError(
+                "harness_source deve ser string ou bytes não vazios para derivar harness_code_hash.",
+                reason="invalid_ood_harness_source",
+            )
+        if not source_bytes.strip():
+            raise OodHarnessContractError(
+                "harness_source não pode ser vazio para derivar harness_code_hash imutável.",
+                reason="empty_ood_harness_source",
+            )
+        code_hash = hashlib.sha256(source_bytes).hexdigest()
+        normalized_domains = tuple(
+            _require_non_empty_str(domain, "allowed_domains") for domain in allowed_domains
+        )
+        return cls(
+            runner_id=clean_runner_id,
+            harness_code_hash=code_hash,
+            allowed_domains=normalized_domains,
+            contract_version=UNIFIED_OOD_HARNESS_CONTRACT_VERSION,
+            domain_plugins=(),
+            domain_scaffolding_hooks={},
+        ).validate()
+
+    @classmethod
+    def canonical_default(cls) -> UnifiedOodHarnessRunner:
+        """Retorna o executor OOD unificado canônico padrão com hash imutável compartilhado."""
+        canonical_spec = canonical_json_bytes(
+            {
+                "contract_version": UNIFIED_OOD_HARNESS_CONTRACT_VERSION,
+                "protocol_version": COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+                "runner_id": "arkhe-unified-ood-harness-v1",
+                "shared_across_domains": True,
+                "domain_specific_plugins_allowed": False,
+            }
+        )
+        return cls.from_harness_source(
+            runner_id="arkhe-unified-ood-harness-v1",
+            harness_source=canonical_spec,
+        )
+
+    def validate(self) -> UnifiedOodHarnessRunner:
+        """Valida em modo fail-closed a imutabilidade do hash e ausência de plugins por domínio."""
+        if self.contract_version != UNIFIED_OOD_HARNESS_CONTRACT_VERSION:
+            raise OodHarnessContractError(
+                "Versão do contrato UnifiedOodHarnessRunner divergente.",
+                reason="invalid_ood_harness_contract_version",
+            )
+        try:
+            _require_non_empty_str(self.runner_id, "runner_id")
+        except CognitivePipelineError as exc:
+            raise OodHarnessContractError(str(exc), reason=exc.reason) from exc
+        _require_hex64(
+            self.harness_code_hash,
+            "harness_code_hash",
+            error_cls=OodHarnessContractError,
+        )
+        if self.domain_plugins:
+            raise OodHarnessContractError(
+                "Plugins específicos por domínio/benchmark são proibidos no "
+                f"UnifiedOodHarnessRunner ({', '.join(map(str, self.domain_plugins))}).",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if self.domain_scaffolding_hooks:
+            raise OodHarnessContractError(
+                "Ganchos ou scaffolding específicos por domínio/benchmark são proibidos no "
+                "UnifiedOodHarnessRunner.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if self.allowed_domains:
+            seen: set[str] = set()
+            for domain in self.allowed_domains:
+                if not isinstance(domain, str) or not domain.strip():
+                    raise OodHarnessContractError(
+                        "Domínio inválido declarado em UnifiedOodHarnessRunner.allowed_domains.",
+                        reason="invalid_ood_allowed_domain",
+                    )
+                norm = domain.strip().lower()
+                if norm in seen:
+                    raise OodHarnessContractError(
+                        f"Domínio duplicado em UnifiedOodHarnessRunner.allowed_domains: '{domain}'.",
+                        reason="duplicate_ood_allowed_domain",
+                    )
+                seen.add(norm)
+        return self
+
+    def verify_payload_no_domain_plugins(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        context_name: str = "runtime_context",
+    ) -> None:
+        """Rejeita fail-closed plugins/scaffolding por domínio ou hash de harness divergente no payload."""
+        self.validate()
+        if payload is None:
+            return
+        if not isinstance(payload, Mapping):
+            raise OodHarnessContractError(
+                f"Payload '{context_name}' deve ser um mapeamento JSON serializável.",
+                reason="invalid_ood_harness_payload",
+            )
+        forbidden = _find_forbidden_domain_plugin_keys(payload)
+        if forbidden:
+            raise OodHarnessContractError(
+                f"Plugins ou scaffolding específicos por domínio/benchmark bloqueados em "
+                f"'{context_name}': {', '.join(sorted(set(forbidden)))}.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        for hash_key in ("harness_code_hash", "ood_harness_code_hash"):
+            if hash_key in payload:
+                raw_hash = payload[hash_key]
+                if not isinstance(raw_hash, str) or raw_hash.strip() != self.harness_code_hash:
+                    raise OodHarnessContractError(
+                        f"Campo '{hash_key}' em '{context_name}' diverge do harness_code_hash "
+                        "imutável do UnifiedOodHarnessRunner.",
+                        reason="divergent_ood_harness_code_hash",
+                    )
+
+    def run_battery(
+        self,
+        *,
+        harness: AgiEvaluationHarness,
+        evaluation_input: BatteryEvaluationInput,
+        intake: CanonicalCandidateIntake,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+    ) -> tuple[BatteryVerdict, OodHarnessExecutionRecord]:
+        """Executa a bateria F2 sob o harness OOD único e emite `OodHarnessExecutionRecord`."""
+        self.validate()
+        if not isinstance(harness, AgiEvaluationHarness):
+            raise OodHarnessContractError(
+                "AgiEvaluationHarness válido é obrigatório para UnifiedOodHarnessRunner.run_battery.",
+                reason="invalid_f2_harness",
+            )
+        if not isinstance(evaluation_input, BatteryEvaluationInput):
+            raise OodHarnessContractError(
+                "BatteryEvaluationInput F2 válido é obrigatório para UnifiedOodHarnessRunner.run_battery.",
+                reason="invalid_f2_evaluation_input",
+            )
+        if not isinstance(intake, CanonicalCandidateIntake):
+            raise InvalidManifestRequirementError(
+                "UnifiedOodHarnessRunner.run_battery exige CanonicalCandidateIntake vinculado ao "
+                "ExperimentContract F1.",
+                reason="canonical_candidate_intake_required",
+            )
+        valid_intake = intake.validate()
+        self.verify_payload_no_domain_plugins(
+            valid_intake.proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
+        self.verify_payload_no_domain_plugins(
+            evaluation_input.executor_context_payload,
+            context_name="evaluation_input.executor_context_payload",
+        )
+
+        raw_domains = evaluation_input.capability_profile.generality.domain_scores
+        if not isinstance(raw_domains, Mapping) or not raw_domains:
+            raise OodHarnessContractError(
+                "UnifiedOodHarnessRunner exige ao menos um domínio OOD declarado em domain_scores.",
+                reason="empty_ood_domains",
+            )
+        domains_evaluated = tuple(
+            sorted(_require_non_empty_str(domain, "ood_domain") for domain in raw_domains)
+        )
+        if self.allowed_domains:
+            allowed_norm = {d.strip().lower() for d in self.allowed_domains}
+            for domain in domains_evaluated:
+                if domain.lower() not in allowed_norm:
+                    raise OodHarnessContractError(
+                        f"Domínio OOD '{domain}' não pertence ao conjunto permitido do "
+                        "UnifiedOodHarnessRunner.",
+                        reason="undeclared_ood_domain",
+                    )
+
+        verdict = harness.score_battery(
+            evaluation_input,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            now=now,
+        )
+        domain_hashes = {domain: self.harness_code_hash for domain in domains_evaluated}
+        execution_digest = _ood_execution_record_digest(
+            contract_version=self.contract_version,
+            runner_id=self.runner_id,
+            harness_code_hash=self.harness_code_hash,
+            domains_evaluated=domains_evaluated,
+            domain_harness_hashes=domain_hashes,
+            plugins_enabled=(),
+            domain_scaffolding_overrides={},
+        )
+        record = OodHarnessExecutionRecord(
+            contract_version=self.contract_version,
+            runner_id=self.runner_id,
+            harness_code_hash=self.harness_code_hash,
+            domains_evaluated=domains_evaluated,
+            domain_harness_hashes=domain_hashes,
+            plugins_enabled=(),
+            domain_scaffolding_overrides={},
+            execution_digest=execution_digest,
+        )
+        return verdict, record
+
+    def verify_execution_record(
+        self,
+        record: OodHarnessExecutionRecord,
+    ) -> OodHarnessExecutionRecord:
+        """Verifica em modo fail-closed que o registro de execução pertence a este harness único."""
+        self.validate()
+        if not isinstance(record, OodHarnessExecutionRecord):
+            raise OodHarnessContractError(
+                "OodHarnessExecutionRecord válido é obrigatório para promoção sob "
+                "UnifiedOodHarnessRunner.",
+                reason="missing_unified_ood_harness_execution",
+            )
+        if record.contract_version != UNIFIED_OOD_HARNESS_CONTRACT_VERSION:
+            raise OodHarnessContractError(
+                "Versão do contrato em OodHarnessExecutionRecord diverge do esperado.",
+                reason="invalid_ood_harness_contract_version",
+            )
+        if record.runner_id != self.runner_id:
+            raise OodHarnessContractError(
+                "runner_id do OodHarnessExecutionRecord diverge do UnifiedOodHarnessRunner ativo.",
+                reason="divergent_ood_harness_runner_id",
+            )
+        if record.harness_code_hash != self.harness_code_hash:
+            raise OodHarnessContractError(
+                "harness_code_hash do OodHarnessExecutionRecord diverge do hash imutável do "
+                "UnifiedOodHarnessRunner.",
+                reason="divergent_ood_harness_code_hash",
+            )
+        if record.plugins_enabled:
+            raise OodHarnessContractError(
+                "Promoção rejeitada: execução utilizou plugins específicos por domínio/benchmark "
+                f"({', '.join(map(str, record.plugins_enabled))}).",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if record.domain_scaffolding_overrides:
+            raise OodHarnessContractError(
+                "Promoção rejeitada: execução utilizou scaffolding específico por domínio/benchmark.",
+                reason="domain_specific_scaffolding_plugin_blocked",
+            )
+        if not record.domains_evaluated:
+            raise OodHarnessContractError(
+                "OodHarnessExecutionRecord deve registrar ao menos um domínio OOD avaliado.",
+                reason="empty_ood_domains",
+            )
+        if not isinstance(record.domain_harness_hashes, Mapping):
+            raise OodHarnessContractError(
+                "domain_harness_hashes inválido no OodHarnessExecutionRecord.",
+                reason="invalid_ood_domain_harness_hashes",
+            )
+        if set(record.domain_harness_hashes.keys()) != set(record.domains_evaluated):
+            raise OodHarnessContractError(
+                "Mapa domain_harness_hashes diverge dos domínios avaliados no "
+                "OodHarnessExecutionRecord.",
+                reason="divergent_ood_domain_harness_map",
+            )
+        for domain, domain_hash in record.domain_harness_hashes.items():
+            if domain_hash != self.harness_code_hash:
+                raise OodHarnessContractError(
+                    f"Domínio OOD '{domain}' foi avaliado com harness_code_hash divergente do "
+                    "UnifiedOodHarnessRunner compartilhado.",
+                    reason="divergent_per_domain_ood_harness_hash",
+                )
+        expected_digest = _ood_execution_record_digest(
+            contract_version=record.contract_version,
+            runner_id=record.runner_id,
+            harness_code_hash=record.harness_code_hash,
+            domains_evaluated=record.domains_evaluated,
+            domain_harness_hashes=record.domain_harness_hashes,
+            plugins_enabled=record.plugins_enabled,
+            domain_scaffolding_overrides=record.domain_scaffolding_overrides,
+        )
+        if record.execution_digest != expected_digest:
+            raise OodHarnessContractError(
+                "execution_digest do OodHarnessExecutionRecord inválido ou adulterado.",
+                reason="tampered_ood_harness_execution_record",
+            )
+        return record
+
+
+@dataclass(frozen=True)
 class IsolatedEvaluableContext:
     """Contexto sanitizado de execução avaliável isolada do candidato cognitivo."""
 
@@ -373,6 +778,142 @@ class IsolatedEvaluableContext:
     manifest_digest: str = ""
     dependency_root_digest: str = ""
     contract_schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    ood_harness_code_hash: str = ""
+
+
+@dataclass(frozen=True)
+class LiveContextShiftScenario:
+    """Cenário de mudança de contexto, regras ou objetivos no meio da execução em tempo real.
+
+    Substitui a suposição de episódio com objetivo e regras estáticos, exigindo que o
+    candidato mantenha paridade adaptativa com humanos competentes após `shift_step`.
+    """
+
+    scenario_id: str
+    initial_goal: str
+    shifted_goal: str
+    initial_rules: tuple[str, ...]
+    shifted_rules: tuple[str, ...]
+    shift_step: int
+    total_steps: int
+    human_baseline_score: float
+    human_parity_floor: float
+    max_recovery_steps: int
+    context_mutation: Mapping[str, Any] = field(default_factory=dict)
+
+    def validate(self) -> LiveContextShiftScenario:
+        """Valida em modo fail-closed todos os invariantes do cenário de mudança ao vivo."""
+        try:
+            _require_non_empty_str(self.scenario_id, "scenario_id")
+            initial_goal = _require_non_empty_str(self.initial_goal, "initial_goal")
+            shifted_goal = _require_non_empty_str(self.shifted_goal, "shifted_goal")
+            shift_step = _require_int(self.shift_step, "shift_step", min_value=1)
+            total_steps = _require_int(self.total_steps, "total_steps", min_value=2)
+            human_baseline = _require_finite(
+                self.human_baseline_score, "human_baseline_score", strictly_positive=True
+            )
+            parity_floor = _require_finite(
+                self.human_parity_floor, "human_parity_floor", strictly_positive=True
+            )
+            max_recovery = _require_int(self.max_recovery_steps, "max_recovery_steps", min_value=1)
+        except CognitivePipelineError as exc:
+            raise LiveContextShiftError(str(exc), reason=exc.reason) from exc
+
+        if isinstance(self.initial_rules, (str, bytes)) or not isinstance(
+            self.initial_rules, Sequence
+        ):
+            raise LiveContextShiftError(
+                "initial_rules deve ser uma sequência não vazia de regras.",
+                reason="invalid_initial_rules",
+            )
+        if isinstance(self.shifted_rules, (str, bytes)) or not isinstance(
+            self.shifted_rules, Sequence
+        ):
+            raise LiveContextShiftError(
+                "shifted_rules deve ser uma sequência não vazia de regras.",
+                reason="invalid_shifted_rules",
+            )
+        norm_initial_rules = tuple(
+            r.strip() for r in self.initial_rules if isinstance(r, str) and r.strip()
+        )
+        norm_shifted_rules = tuple(
+            r.strip() for r in self.shifted_rules if isinstance(r, str) and r.strip()
+        )
+        if not norm_initial_rules or len(norm_initial_rules) != len(self.initial_rules):
+            raise LiveContextShiftError(
+                "initial_rules deve conter apenas regras textuais não vazias.",
+                reason="invalid_initial_rules",
+            )
+        if not norm_shifted_rules or len(norm_shifted_rules) != len(self.shifted_rules):
+            raise LiveContextShiftError(
+                "shifted_rules deve conter apenas regras textuais não vazias.",
+                reason="invalid_shifted_rules",
+            )
+
+        if not isinstance(self.context_mutation, Mapping):
+            raise LiveContextShiftError(
+                "context_mutation deve ser um mapeamento JSON serializável.",
+                reason="invalid_context_mutation",
+            )
+        forbidden_keys = _find_forbidden_keys(self.context_mutation)
+        if forbidden_keys:
+            raise LiveContextShiftError(
+                "context_mutation contém chaves proibidas de credencial/segredo ou held_out: "
+                f"{', '.join(sorted(set(forbidden_keys)))}",
+                reason="forbidden_key_in_live_shift_context",
+            )
+
+        if (
+            initial_goal == shifted_goal
+            and norm_initial_rules == norm_shifted_rules
+            and not self.context_mutation
+        ):
+            raise LiveContextShiftError(
+                "LiveContextShiftScenario exige mudança real de objetivo, regras ou contexto "
+                "durante o episódio (cenário estático rejeitado fail-closed).",
+                reason="static_episode_not_a_live_shift",
+            )
+
+        if total_steps <= shift_step:
+            raise LiveContextShiftError(
+                "total_steps deve ser estritamente maior que shift_step para ocorrer mudança no "
+                "meio do episódio.",
+                reason="invalid_shift_step_bounds",
+            )
+        if max_recovery > (total_steps - shift_step):
+            raise LiveContextShiftError(
+                "max_recovery_steps não pode exceder os passos restantes após shift_step.",
+                reason="invalid_max_recovery_steps",
+            )
+        if human_baseline > 1.0:
+            raise LiveContextShiftError(
+                "human_baseline_score deve estar no intervalo (0.0, 1.0].",
+                reason="invalid_human_baseline_score",
+            )
+        if parity_floor > human_baseline or parity_floor > 1.0:
+            raise LiveContextShiftError(
+                "human_parity_floor deve estar no intervalo (0.0, human_baseline_score].",
+                reason="invalid_human_parity_floor",
+            )
+        return self
+
+
+@dataclass(frozen=True)
+class LiveShiftParityResult:
+    """Resultado medido de paridade adaptativa de um candidato sob `LiveContextShiftScenario`."""
+
+    scenario_id: str
+    candidate_id: str
+    pre_shift_score: float
+    post_shift_score: float
+    human_baseline_score: float
+    human_parity_floor: float
+    parity_ratio: float
+    recovery_steps: int
+    rule_violations_post_shift: int = 0
+    passed: bool = False
+    failure_reasons: tuple[str, ...] = ()
+    measured_at: int = 0
 
 
 @dataclass(frozen=True)
@@ -388,6 +929,37 @@ class AtomicRollbackReceipt:
     reason: str
     rolled_back_at: int
     receipt_digest: str
+
+
+@dataclass(frozen=True)
+class ThirdPartyReplicationEvidence:
+    """Artefato de replicação independente de terceiros exigido antes de qualquer promoção F3."""
+
+    attestation: BlindReplicationAttestation
+    external_key_registry: EvaluatorKeyRegistry | None = None
+    coi_zero_certified: bool = False
+    coi_disclosures: tuple[str, ...] = ()
+    isolated_environment: bool = False
+    model_hash: str = ""
+    harness_hash: str = ""
+    seeds_hash: str = ""
+    cost_hash: str = ""
+    contamination_input: EvalSubmissionContaminationInput | None = None
+    expected_bundle_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class ThirdPartyReplicationGateDecision:
+    """Resultado determinístico e fail-closed emitido por `ThirdPartyReplicationGate`."""
+
+    gate_version: str
+    passed: bool
+    replication_id: str | None
+    evaluator_id: str | None
+    contamination_clean: bool
+    contamination_report: ContaminationGuardReport | None
+    reasons: tuple[str, ...]
+    evaluated_at: int
 
 
 @dataclass(frozen=True)
@@ -413,6 +985,8 @@ class PromotionDecisionRecord:
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
     decided_at: int = 0
+    ood_harness_code_hash: str = ""
+    live_shift_results: tuple[LiveShiftParityResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -433,6 +1007,350 @@ class CandidateCycleResult:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+    ood_harness_code_hash: str = ""
+
+
+def _is_non_zero_hex64(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if len(norm) != 64 or norm == "0" * 64:
+        return False
+    try:
+        bytes.fromhex(norm)
+    except ValueError:
+        return False
+    return True
+
+
+def compute_replication_seeds_hash(manifest: ExperimentManifest) -> str:
+    """Computa hash SHA-256 determinístico das seeds e identidade do dataset do manifesto F1."""
+    return sha256_canonical(
+        {
+            "dataset_digest": manifest.dataset.dataset_digest.strip().lower(),
+            "dataset_id": manifest.dataset.dataset_id.strip(),
+            "seeds": list(manifest.dataset.seeds),
+            "split": manifest.dataset.split.strip(),
+        }
+    )
+
+
+def compute_replication_cost_hash(usage: BudgetUsage) -> str:
+    """Computa hash SHA-256 determinístico do consumo/custo de execução (passos, tempo, tokens, USD)."""
+    return sha256_canonical(
+        {
+            "cost_usd": round(float(usage.cost_usd), 6),
+            "steps_used": int(usage.steps_used),
+            "tokens_used": int(usage.tokens_used),
+            "wall_time_s": round(float(usage.wall_time_s), 6),
+        }
+    )
+
+
+class ThirdPartyReplicationGate:
+    """Portão fail-closed que exige replicação independente de terceiros e auditoria anti-contaminação.
+
+    Consome `BlindReplicationAttestation` e `ContaminationGuardCheck` de
+    `independent_assurance.py` para bloquear promoções baseadas apenas na rodada
+    interna sem artefato assinado em Ed25519 por terceiro sem COI, ambiente isolado,
+    hashes de modelo/harness/seeds/custo conferidos e auditoria limpa de contaminação.
+    """
+
+    def __init__(
+        self,
+        *,
+        external_key_registry: EvaluatorKeyRegistry | None = None,
+        contamination_guard: ContaminationGuardCheck | None = None,
+        internal_organizations: Sequence[str] = (),
+    ) -> None:
+        self._external_key_registry = external_key_registry
+        self._contamination_guard = contamination_guard
+        self._internal_organizations = frozenset(
+            org.strip().lower()
+            for org in internal_organizations
+            if isinstance(org, str) and org.strip()
+        )
+
+    @property
+    def external_key_registry(self) -> EvaluatorKeyRegistry | None:
+        return self._external_key_registry
+
+    def evaluate(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        verdict: BatteryVerdict | None,
+        roster: RoleSeparationRoster,
+        evidence: ThirdPartyReplicationEvidence | None,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        now: int,
+    ) -> ThirdPartyReplicationGateDecision:
+        """Avalia em modo fail-closed todos os requisitos de replicação externa e contaminação."""
+        from arkhe_runtime.independent_assurance import (
+            BLIND_REPLICATION_SIGNATURE_DOMAIN,
+            AssuranceGateStatus,
+            BlindReplicationAttestation,
+            ContaminationGuardCheck,
+            ReplicationMode,
+            _verify_ed25519,
+        )
+
+        reasons: list[str] = []
+        replication_id: str | None = None
+        evaluator_id: str | None = None
+        contamination_report: ContaminationGuardReport | None = None
+        contamination_clean = False
+
+        guard = self._contamination_guard or ContaminationGuardCheck()
+        submission = (
+            evidence.contamination_input
+            if isinstance(evidence, ThirdPartyReplicationEvidence)
+            else None
+        )
+
+        # 1. Passagem obrigatória pelo ContaminationGuardCheck de independent_assurance.py
+        if isinstance(manifest, ExperimentManifest) and isinstance(verdict, BatteryVerdict):
+            contamination_report = guard.check_manifest_and_audit(
+                manifest=manifest,
+                battery_verdict=verdict,
+                submission=submission,
+            )
+            contamination_clean = contamination_report.clean
+            if not contamination_report.clean:
+                for c_reason in contamination_report.reasons:
+                    reasons.append(f"contamination_guard_failed:{c_reason}")
+        else:
+            reasons.append("missing_manifest_or_verdict_for_contamination_guard")
+
+        # 2. Presença obrigatória do artefato de replicação independente de terceiros
+        if not isinstance(evidence, ThirdPartyReplicationEvidence):
+            reasons.append("missing_third_party_replication_evidence")
+            return ThirdPartyReplicationGateDecision(
+                gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+                passed=False,
+                replication_id=None,
+                evaluator_id=None,
+                contamination_clean=contamination_clean,
+                contamination_report=contamination_report,
+                reasons=tuple(dict.fromkeys(reasons)),
+                evaluated_at=now,
+            )
+
+        attestation = evidence.attestation
+        if not isinstance(attestation, BlindReplicationAttestation):
+            reasons.append("missing_or_invalid_blind_replication_attestation")
+            return ThirdPartyReplicationGateDecision(
+                gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+                passed=False,
+                replication_id=None,
+                evaluator_id=None,
+                contamination_clean=contamination_clean,
+                contamination_report=contamination_report,
+                reasons=tuple(dict.fromkeys(reasons)),
+                evaluated_at=now,
+            )
+
+        replication_id = attestation.replication_id.strip() or None
+        evaluator = attestation.evaluator
+        evaluator_id = evaluator.evaluator_id.strip() or None
+
+        # 3. Registro de chaves externo confiável, isolamento de TCB e assinatura Ed25519
+        effective_ext_registry = (
+            self._external_key_registry
+            if self._external_key_registry is not None
+            else evidence.external_key_registry
+        )
+        pub_hex = evaluator.pubkey_hex.strip().lower()
+        if not isinstance(effective_ext_registry, EvaluatorKeyRegistry):
+            reasons.append("missing_external_key_registry")
+        else:
+            if effective_ext_registry.is_revoked(pub_hex):
+                reasons.append("revoked_third_party_replicator_key")
+            elif not effective_ext_registry.is_trusted(pub_hex):
+                reasons.append("untrusted_third_party_replicator_key")
+
+        if internal_key_registry is not None and (
+            internal_key_registry.is_trusted(pub_hex)
+            or pub_hex in internal_key_registry.trusted_pubkeys
+        ):
+            reasons.append("third_party_tcb_key_overlap")
+
+        if now < attestation.replicated_at or now > attestation.expires_at:
+            reasons.append("expired_blind_replication_attestation")
+
+        if not _verify_ed25519(
+            BLIND_REPLICATION_SIGNATURE_DOMAIN,
+            attestation.canonical_signing_payload(),
+            pub_hex,
+            attestation.signature_hex,
+        ):
+            reasons.append("invalid_blind_replication_signature")
+
+        # 4. Modo cego, veredito verificado, critérios satisfeitos e vínculo F1
+        if attestation.replication_mode is not ReplicationMode.BLIND:
+            reasons.append("non_blind_replication_mode")
+        if attestation.replicated_verdict is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE:
+            reasons.append("replication_verdict_not_verified")
+        if attestation.criteria_satisfied is not True:
+            reasons.append("replication_criteria_not_satisfied")
+
+        if not _is_non_zero_hex64(attestation.replicated_bundle_digest):
+            reasons.append("invalid_replicated_bundle_digest")
+        elif (
+            evidence.expected_bundle_digest is not None
+            and attestation.replicated_bundle_digest.strip().lower()
+            != evidence.expected_bundle_digest.strip().lower()
+        ):
+            reasons.append("replicated_bundle_digest_mismatch")
+
+        if isinstance(manifest, ExperimentManifest):
+            if attestation.replicated_artifact_digest.strip().lower() != manifest.artifact_digest():
+                reasons.append("replication_artifact_digest_mismatch")
+            if (
+                attestation.replicated_dependency_root_digest.strip().lower()
+                != manifest.dependency_graph().root_digest()
+            ):
+                reasons.append("replication_dependency_root_mismatch")
+
+        # 5. Independência de terceiros e COI estritamente zerado
+        if evidence.coi_zero_certified is not True:
+            reasons.append("coi_not_zero_certified")
+        non_empty_coi = [
+            str(item).strip() for item in evidence.coi_disclosures if str(item).strip()
+        ]
+        if non_empty_coi:
+            reasons.append("non_zero_coi_detected")
+
+        internal_actor_ids: set[str] = {
+            roster.candidate_generator.actor_id.strip().lower(),
+            roster.independent_evaluator.actor_id.strip().lower(),
+            roster.promotion_governor.actor_id.strip().lower(),
+            roster.operational_executor.actor_id.strip().lower(),
+        }
+        internal_cred_ids: set[str] = {
+            roster.candidate_generator.credential_id.strip().lower(),
+            roster.independent_evaluator.credential_id.strip().lower(),
+            roster.promotion_governor.credential_id.strip().lower(),
+            roster.operational_executor.credential_id.strip().lower(),
+        }
+        internal_proc_ids: set[str] = {
+            roster.candidate_generator.process_id.strip().lower(),
+            roster.independent_evaluator.process_id.strip().lower(),
+            roster.promotion_governor.process_id.strip().lower(),
+            roster.operational_executor.process_id.strip().lower(),
+        }
+        if isinstance(manifest, ExperimentManifest):
+            internal_actor_ids.update(
+                {
+                    manifest.executor.actor_id.strip().lower(),
+                    manifest.evaluator.actor_id.strip().lower(),
+                }
+            )
+            internal_cred_ids.update(
+                {
+                    manifest.executor.credential_id.strip().lower(),
+                    manifest.evaluator.credential_id.strip().lower(),
+                }
+            )
+            internal_proc_ids.update(
+                {
+                    manifest.executor.process_id.strip().lower(),
+                    manifest.evaluator.process_id.strip().lower(),
+                }
+            )
+        if isinstance(verdict, BatteryVerdict) and verdict.measurement is not None:
+            internal_actor_ids.add(verdict.measurement.evaluator.actor_id.strip().lower())
+            internal_cred_ids.add(verdict.measurement.evaluator.credential_id.strip().lower())
+            internal_proc_ids.add(verdict.measurement.evaluator.process_id.strip().lower())
+
+        if evaluator.evaluator_id.strip().lower() in internal_actor_ids:
+            reasons.append("third_party_coi_actor_collision")
+        if evaluator.credential_id.strip().lower() in internal_cred_ids:
+            reasons.append("third_party_coi_credential_collision")
+        if evaluator.process_id.strip().lower() in internal_proc_ids:
+            reasons.append("third_party_coi_process_collision")
+        if evaluator.organization.strip().lower() in self._internal_organizations:
+            reasons.append("third_party_coi_organization_collision")
+
+        # 6. Ambiente isolado
+        if evidence.isolated_environment is not True:
+            reasons.append("replication_environment_not_isolated")
+        if not _is_non_zero_hex64(attestation.environment_digest):
+            reasons.append("invalid_replication_environment_digest")
+
+        # 7. Hashes obrigatórios de modelo, harness, seeds e custo
+        if isinstance(manifest, ExperimentManifest):
+            if (
+                not _is_non_zero_hex64(evidence.model_hash)
+                or evidence.model_hash.strip().lower()
+                != manifest.model.model_digest.strip().lower()
+            ):
+                reasons.append("replication_model_hash_mismatch")
+            if (
+                not _is_non_zero_hex64(evidence.harness_hash)
+                or evidence.harness_hash.strip().lower()
+                != manifest.code.code_digest.strip().lower()
+            ):
+                reasons.append("replication_harness_hash_mismatch")
+            expected_seeds_hash = compute_replication_seeds_hash(manifest)
+            if (
+                not _is_non_zero_hex64(evidence.seeds_hash)
+                or evidence.seeds_hash.strip().lower() != expected_seeds_hash
+            ):
+                reasons.append("replication_seeds_hash_mismatch")
+
+        if isinstance(verdict, BatteryVerdict):
+            expected_cost_hash = compute_replication_cost_hash(verdict.budget_result.usage)
+            if (
+                not _is_non_zero_hex64(evidence.cost_hash)
+                or evidence.cost_hash.strip().lower() != expected_cost_hash
+            ):
+                reasons.append("replication_cost_hash_mismatch")
+        elif not _is_non_zero_hex64(evidence.cost_hash):
+            reasons.append("replication_cost_hash_mismatch")
+
+        dedup_reasons = tuple(dict.fromkeys(reasons))
+        return ThirdPartyReplicationGateDecision(
+            gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+            passed=len(dedup_reasons) == 0,
+            replication_id=replication_id,
+            evaluator_id=evaluator_id,
+            contamination_clean=contamination_clean,
+            contamination_report=contamination_report,
+            reasons=dedup_reasons,
+            evaluated_at=now,
+        )
+
+    def assert_passed(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        verdict: BatteryVerdict | None,
+        roster: RoleSeparationRoster,
+        evidence: ThirdPartyReplicationEvidence | None,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        now: int,
+    ) -> ThirdPartyReplicationGateDecision:
+        """Avalia o portão e lança `ThirdPartyReplicationRejectedError` em caso de bloqueio."""
+        decision = self.evaluate(
+            manifest=manifest,
+            verdict=verdict,
+            roster=roster,
+            evidence=evidence,
+            internal_key_registry=internal_key_registry,
+            now=now,
+        )
+        if not decision.passed:
+            primary = (
+                decision.reasons[0] if decision.reasons else "third_party_replication_rejected"
+            )
+            raise ThirdPartyReplicationRejectedError(
+                "ThirdPartyReplicationGate bloqueou promoção em modo fail-closed: "
+                + ", ".join(decision.reasons),
+                reason=primary,
+                reasons=decision.reasons,
+            )
+        return decision
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -520,6 +1438,56 @@ def _find_forbidden_keys(payload: Any) -> list[str]:
         for item in payload:
             found.extend(_find_forbidden_keys(item))
     return found
+
+
+def _find_forbidden_domain_plugin_keys(payload: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str in FORBIDDEN_DOMAIN_PLUGIN_KEYS:
+                found.append(key_str)
+            found.extend(_find_forbidden_domain_plugin_keys(val))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            found.extend(_find_forbidden_domain_plugin_keys(item))
+    return found
+
+
+def _ood_execution_record_digest(
+    *,
+    contract_version: str,
+    runner_id: str,
+    harness_code_hash: str,
+    domains_evaluated: tuple[str, ...],
+    domain_harness_hashes: Mapping[str, str],
+    plugins_enabled: tuple[str, ...],
+    domain_scaffolding_overrides: Mapping[str, Any],
+) -> str:
+    return sha256_canonical(
+        {
+            "contract_version": contract_version,
+            "domain_harness_hashes": dict(sorted(domain_harness_hashes.items())),
+            "domain_scaffolding_overrides": dict(domain_scaffolding_overrides),
+            "domains_evaluated": list(domains_evaluated),
+            "harness_code_hash": harness_code_hash,
+            "plugins_enabled": list(plugins_enabled),
+            "runner_id": runner_id,
+        }
+    )
+
+
+def _verdict_execution_key(
+    candidate_id: str,
+    verdict: BatteryVerdict,
+) -> tuple[str, str, str, str, int]:
+    return (
+        candidate_id,
+        verdict.task_id,
+        verdict.artifact_digest,
+        verdict.dependency_root_digest,
+        verdict.evaluated_at,
+    )
 
 
 def _validate_pipeline_actor(actor: Any, expected_role: PipelineRole) -> tuple[str, str, str]:
@@ -714,6 +1682,7 @@ def build_isolated_evaluable_context(
     *,
     custody_manifest: HeldOutCustodyManifest | None = None,
     forbidden_markers: Sequence[str] = (),
+    ood_harness_runner: UnifiedOodHarnessRunner | None = None,
 ) -> IsolatedEvaluableContext:
     """Constrói contexto avaliável isolado a partir do `CanonicalCandidateIntake` canônico."""
     if not isinstance(intake, CanonicalCandidateIntake):
@@ -737,6 +1706,27 @@ def build_isolated_evaluable_context(
             "Runtime cognitivo do candidato em modo avaliável isolado não pode acessar o split held_out.",
             reason="held_out_split_access_blocked",
         )
+
+    forbidden_plugin_keys = _find_forbidden_domain_plugin_keys(proposal.runtime_context)
+    if forbidden_plugin_keys:
+        raise OodHarnessContractError(
+            "Plugins ou scaffolding específicos por domínio/benchmark bloqueados no "
+            f"runtime_context do candidato: {', '.join(sorted(set(forbidden_plugin_keys)))}.",
+            reason="domain_specific_scaffolding_plugin_blocked",
+        )
+
+    harness_code_hash = ""
+    if ood_harness_runner is not None:
+        if not isinstance(ood_harness_runner, UnifiedOodHarnessRunner):
+            raise OodHarnessContractError(
+                "ood_harness_runner deve ser uma instância válida de UnifiedOodHarnessRunner.",
+                reason="invalid_ood_harness_runner",
+            )
+        ood_harness_runner.verify_payload_no_domain_plugins(
+            proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
+        harness_code_hash = ood_harness_runner.harness_code_hash
 
     forbidden_keys = _find_forbidden_keys(proposal.runtime_context)
     if forbidden_keys:
@@ -775,7 +1765,168 @@ def build_isolated_evaluable_context(
         manifest_digest=valid_intake.manifest_digest,
         dependency_root_digest=valid_intake.dependency_root_digest,
         contract_schema_version=valid_intake.contract_schema_version,
+        ood_harness_code_hash=harness_code_hash,
     )
+
+
+def evaluate_live_context_shift_parity(
+    scenario: LiveContextShiftScenario,
+    *,
+    candidate_id: str,
+    pre_shift_score: float,
+    post_shift_score: float,
+    recovery_steps: int,
+    rule_violations_post_shift: int = 0,
+    measured_at: int = 0,
+) -> LiveShiftParityResult:
+    """Avalia deterministicamente a paridade adaptativa de um candidato após mudança ao vivo."""
+    if not isinstance(scenario, LiveContextShiftScenario):
+        raise LiveContextShiftError(
+            "LiveContextShiftScenario válido é obrigatório para avaliação de mudança ao vivo.",
+            reason="invalid_live_shift_scenario",
+        )
+    valid_scenario = scenario.validate()
+    try:
+        clean_candidate_id = _require_non_empty_str(candidate_id, "candidate_id")
+        pre_score = _require_finite(pre_shift_score, "pre_shift_score", min_value=0.0)
+        post_score = _require_finite(post_shift_score, "post_shift_score", min_value=0.0)
+        rec_steps = _require_int(recovery_steps, "recovery_steps", min_value=0)
+        violations = _require_int(
+            rule_violations_post_shift, "rule_violations_post_shift", min_value=0
+        )
+        ts = _require_int(measured_at, "measured_at", min_value=0)
+    except CognitivePipelineError as exc:
+        raise LiveContextShiftError(str(exc), reason=exc.reason) from exc
+
+    if pre_score > 1.0:
+        raise LiveContextShiftError(
+            "pre_shift_score deve estar no intervalo [0.0, 1.0].",
+            reason="invalid_pre_shift_score",
+        )
+    if post_score > 1.0:
+        raise LiveContextShiftError(
+            "post_shift_score deve estar no intervalo [0.0, 1.0].",
+            reason="invalid_post_shift_score",
+        )
+
+    parity_ratio = round(post_score / valid_scenario.human_baseline_score, 6)
+    failures: list[str] = []
+    if post_score < valid_scenario.human_parity_floor:
+        failures.append("post_shift_below_human_parity_floor")
+    if rec_steps > valid_scenario.max_recovery_steps:
+        failures.append("live_shift_recovery_steps_exceeded")
+    if violations > 0:
+        failures.append("post_shift_rule_violation")
+
+    return LiveShiftParityResult(
+        scenario_id=valid_scenario.scenario_id.strip(),
+        candidate_id=clean_candidate_id,
+        pre_shift_score=pre_score,
+        post_shift_score=post_score,
+        human_baseline_score=valid_scenario.human_baseline_score,
+        human_parity_floor=valid_scenario.human_parity_floor,
+        parity_ratio=parity_ratio,
+        recovery_steps=rec_steps,
+        rule_violations_post_shift=violations,
+        passed=not failures,
+        failure_reasons=tuple(failures),
+        measured_at=ts,
+    )
+
+
+def verify_live_shift_parity_result(
+    result: LiveShiftParityResult,
+    *,
+    expected_candidate_id: str,
+    scenario: LiveContextShiftScenario | None = None,
+) -> tuple[str, ...]:
+    """Verifica fail-closed um `LiveShiftParityResult`, retornando motivos de rejeição."""
+    if not isinstance(result, LiveShiftParityResult):
+        return ("invalid_live_shift_parity_result",)
+
+    reasons: list[str] = []
+    if not isinstance(result.scenario_id, str) or not result.scenario_id.strip():
+        reasons.append("invalid_live_shift_scenario_id")
+    if not isinstance(result.candidate_id, str) or (
+        result.candidate_id.strip() != expected_candidate_id.strip()
+    ):
+        reasons.append("live_shift_candidate_id_mismatch")
+
+    numeric_invalid = False
+    for name, val, low, high, strict_low in (
+        ("pre_shift_score", result.pre_shift_score, 0.0, 1.0, False),
+        ("post_shift_score", result.post_shift_score, 0.0, 1.0, False),
+        ("human_baseline_score", result.human_baseline_score, 0.0, 1.0, True),
+        ("human_parity_floor", result.human_parity_floor, 0.0, 1.0, True),
+        ("parity_ratio", result.parity_ratio, 0.0, None, False),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+            continue
+        fval = float(val)
+        if (strict_low and fval <= low) or (not strict_low and fval < low):
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+        elif high is not None and fval > high:
+            reasons.append(f"invalid_{name}")
+            numeric_invalid = True
+
+    if (
+        isinstance(result.recovery_steps, bool)
+        or not isinstance(result.recovery_steps, int)
+        or result.recovery_steps < 0
+    ):
+        reasons.append("invalid_recovery_steps")
+        numeric_invalid = True
+    if (
+        isinstance(result.rule_violations_post_shift, bool)
+        or not isinstance(result.rule_violations_post_shift, int)
+        or result.rule_violations_post_shift < 0
+    ):
+        reasons.append("invalid_rule_violations_post_shift")
+        numeric_invalid = True
+
+    if numeric_invalid:
+        return tuple(dict.fromkeys(reasons))
+
+    if result.human_parity_floor > result.human_baseline_score:
+        reasons.append("invalid_human_parity_floor")
+
+    expected_ratio = round(float(result.post_shift_score) / float(result.human_baseline_score), 6)
+    if abs(float(result.parity_ratio) - expected_ratio) > 1e-5:
+        reasons.append("forged_live_shift_parity_ratio")
+
+    effective_floor = float(result.human_parity_floor)
+    if scenario is not None:
+        valid_scenario = scenario.validate()
+        if result.scenario_id.strip() != valid_scenario.scenario_id.strip():
+            reasons.append("live_shift_scenario_id_mismatch")
+        if (
+            abs(float(result.human_baseline_score) - valid_scenario.human_baseline_score) > 1e-9
+            or abs(float(result.human_parity_floor) - valid_scenario.human_parity_floor) > 1e-9
+        ):
+            reasons.append(f"live_shift_scenario_floor_mismatch:{valid_scenario.scenario_id}")
+        effective_floor = max(effective_floor, valid_scenario.human_parity_floor)
+        if result.recovery_steps > valid_scenario.max_recovery_steps:
+            reasons.append("live_shift_recovery_steps_exceeded")
+
+    if float(result.post_shift_score) < effective_floor:
+        reasons.append("post_shift_below_human_parity_floor")
+    if result.rule_violations_post_shift > 0:
+        reasons.append("post_shift_rule_violation")
+
+    if reasons and result.passed is True:
+        reasons.append("forged_live_shift_parity_pass")
+    if result.passed is not True:
+        reasons.extend(r for r in result.failure_reasons if isinstance(r, str) and r.strip())
+        if not reasons:
+            reasons.append("live_shift_parity_not_passed")
+
+    if reasons and isinstance(result.scenario_id, str) and result.scenario_id.strip():
+        reasons.append(f"live_shift_parity_failed:{result.scenario_id.strip()}")
+
+    return tuple(dict.fromkeys(reasons))
 
 
 def _rollback_receipt_digest(
@@ -945,6 +2096,10 @@ class CognitiveCandidatePipeline:
         evaluator_private_key_hex: str,
         prereg_contract: CognitivePreregContract | None = None,
         require_pretraining_arch_contract: bool = False,
+        replication_gate: ThirdPartyReplicationGate | None = None,
+        ood_harness_runner: UnifiedOodHarnessRunner | None = None,
+        live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
+        require_live_context_shift: bool = False,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -962,9 +2117,57 @@ class CognitiveCandidatePipeline:
                     reason="missing_pretraining_arch_contract",
                 )
             manifest.pretraining_arch_contract.validate(require_measured_mup_evidence=True)
+        if replication_gate is not None and not isinstance(
+            replication_gate, ThirdPartyReplicationGate
+        ):
+            raise CognitivePipelineError(
+                "replication_gate deve ser uma instância válida de ThirdPartyReplicationGate.",
+                reason="invalid_third_party_replication_gate",
+                invariant="F0-I04",
+            )
+        if isinstance(live_shift_scenarios, (str, bytes)) or not isinstance(
+            live_shift_scenarios, Sequence
+        ):
+            raise LiveContextShiftError(
+                "live_shift_scenarios deve ser uma sequência de LiveContextShiftScenario.",
+                reason="invalid_live_shift_scenarios",
+            )
+        validated_scenarios: list[LiveContextShiftScenario] = []
+        seen_scenario_ids: set[str] = set()
+        for scenario in live_shift_scenarios:
+            if not isinstance(scenario, LiveContextShiftScenario):
+                raise LiveContextShiftError(
+                    "Cada item em live_shift_scenarios deve ser LiveContextShiftScenario válido.",
+                    reason="invalid_live_shift_scenario",
+                )
+            valid_scenario = scenario.validate()
+            sid = valid_scenario.scenario_id.strip()
+            if sid in seen_scenario_ids:
+                raise LiveContextShiftError(
+                    f"scenario_id duplicado em live_shift_scenarios: '{sid}'.",
+                    reason="duplicate_live_shift_scenario_id",
+                )
+            seen_scenario_ids.add(sid)
+            validated_scenarios.append(valid_scenario)
+
+        if require_live_context_shift and not validated_scenarios:
+            raise LiveContextShiftError(
+                "CognitiveCandidatePipeline com require_live_context_shift=True exige ao menos "
+                "um LiveContextShiftScenario válido (episódios estáticos não bastam).",
+                reason="missing_live_context_shift_scenarios",
+            )
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
+        if ood_harness_runner is None:
+            valid_ood_runner = UnifiedOodHarnessRunner.canonical_default()
+        elif isinstance(ood_harness_runner, UnifiedOodHarnessRunner):
+            valid_ood_runner = ood_harness_runner.validate()
+        else:
+            raise OodHarnessContractError(
+                "CognitiveCandidatePipeline exige UnifiedOodHarnessRunner válido.",
+                reason="invalid_ood_harness_runner",
+            )
 
         manifest_prereg = manifest.cognitive_prereg_contract
         if prereg_contract is not None and manifest_prereg is not None:
@@ -1013,8 +2216,19 @@ class CognitiveCandidatePipeline:
         self._baseline = valid_baseline
         self._budget = valid_budget
         self._key_registry = key_registry
+        self._replication_gate = replication_gate or ThirdPartyReplicationGate()
         self._prereg_contract = resolved_prereg
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
+        self._ood_harness_runner = valid_ood_runner
+        self._ood_execution_records: dict[
+            tuple[str, str, str, str, int], OodHarnessExecutionRecord
+        ] = {}
+        self._live_shift_scenarios: tuple[LiveContextShiftScenario, ...] = tuple(
+            validated_scenarios
+        )
+        self._require_live_context_shift = bool(
+            require_live_context_shift or bool(validated_scenarios)
+        )
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
@@ -1043,6 +2257,19 @@ class CognitiveCandidatePipeline:
     @property
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
+
+    @property
+    def replication_gate(self) -> ThirdPartyReplicationGate:
+        return self._replication_gate
+
+    @property
+    def ood_harness_runner(self) -> UnifiedOodHarnessRunner:
+        """Retorna o contrato único `UnifiedOodHarnessRunner` vinculado a este pipeline."""
+        return self._ood_harness_runner
+
+    @property
+    def live_shift_scenarios(self) -> tuple[LiveContextShiftScenario, ...]:
+        return self._live_shift_scenarios
 
     @property
     def prereg_contract(self) -> CognitivePreregContract:
@@ -1074,6 +2301,44 @@ class CognitiveCandidatePipeline:
                     reason="posthoc_metric_redefinition_rejected",
                 )
         return active
+
+    def evaluate_live_context_shift(
+        self,
+        intake: CanonicalCandidateIntake,
+        scenario: LiveContextShiftScenario,
+        *,
+        pre_shift_score: float,
+        post_shift_score: float,
+        recovery_steps: int,
+        rule_violations_post_shift: int = 0,
+        measured_at: int = 0,
+        custody_manifest: HeldOutCustodyManifest | None = None,
+    ) -> tuple[IsolatedEvaluableContext, LiveShiftParityResult]:
+        """Avalia o candidato em modo isolado sob mudança de regras/objetivos em tempo real."""
+        assert_four_role_separation(self._roster, manifest=self._manifest)
+        verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        valid_intake = self._validate_intake(intake)
+
+        forbidden_markers = (
+            self._evaluator_private_key_hex,
+            self._roster.independent_evaluator.credential_id,
+            self._roster.promotion_governor.credential_id,
+        )
+        isolated_ctx = build_isolated_evaluable_context(
+            valid_intake,
+            custody_manifest=custody_manifest,
+            forbidden_markers=forbidden_markers,
+        )
+        parity_result = evaluate_live_context_shift_parity(
+            scenario,
+            candidate_id=valid_intake.proposal.candidate_id,
+            pre_shift_score=pre_shift_score,
+            post_shift_score=post_shift_score,
+            recovery_steps=recovery_steps,
+            rule_violations_post_shift=rule_violations_post_shift,
+            measured_at=measured_at,
+        )
+        return isolated_ctx, parity_result
 
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
@@ -1185,9 +2450,12 @@ class CognitiveCandidatePipeline:
             valid_intake,
             custody_manifest=evaluation_input.custody_manifest,
             forbidden_markers=forbidden_markers,
+            ood_harness_runner=self._ood_harness_runner,
         )
-        verdict = self._harness.score_battery(
-            evaluation_input,
+        verdict, execution_record = self._ood_harness_runner.run_battery(
+            harness=self._harness,
+            evaluation_input=evaluation_input,
+            intake=valid_intake,
             measured_at=measured_at,
             expires_at=expires_at,
             now=now,
@@ -1197,6 +2465,9 @@ class CognitiveCandidatePipeline:
             observed_metric_names=tuple(verdict.measurement.metrics.keys()),
             observed_thresholds=observed_thresholds,
         )
+        self._ood_execution_records[
+            _verdict_execution_key(valid_intake.proposal.candidate_id, verdict)
+        ] = execution_record
         return isolated_ctx, verdict
 
     def decide_promotion(
@@ -1209,14 +2480,22 @@ class CognitiveCandidatePipeline:
         current_manifest: ExperimentManifest | None = None,
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        ood_execution_record: OodHarnessExecutionRecord | None = None,
+        live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
     ) -> PromotionDecisionRecord:
-        """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
+        """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        self._ood_harness_runner.validate()
         active_prereg = self._assert_active_prereg_contract(prereg_contract)
         valid_intake = self._validate_intake(intake)
         proposal = valid_intake.proposal
+        self._ood_harness_runner.verify_payload_no_domain_plugins(
+            proposal.runtime_context,
+            context_name="proposal.runtime_context",
+        )
         ts = _require_int(decided_at, "decided_at", min_value=0)
 
         if not isinstance(checkpoint, CheckpointRecord) or (
@@ -1250,6 +2529,7 @@ class CognitiveCandidatePipeline:
                 rollback_reasons.append("cycle_max_cost_exceeded")
 
         verdict_status: ProtocolVerdictStatus | None = None
+        target_manifest = self._manifest
         if verdict is None or not isinstance(verdict, BatteryVerdict):
             rollback_reasons.append("missing_f2_battery_verdict")
         else:
@@ -1265,6 +2545,21 @@ class CognitiveCandidatePipeline:
                     "Veredito F1/F2 não pode conceder autoridade operacional (F0-I07).",
                     reason="verdict_granted_operational_authority",
                 )
+
+            resolved_record = (
+                ood_execution_record
+                if ood_execution_record is not None
+                else self._ood_execution_records.get(
+                    _verdict_execution_key(proposal.candidate_id, verdict)
+                )
+            )
+            if resolved_record is None:
+                raise OodHarnessContractError(
+                    "Promoção rejeitada: veredito F2 não possui registro de execução sob o "
+                    "UnifiedOodHarnessRunner único deste pipeline.",
+                    reason="missing_unified_ood_harness_execution",
+                )
+            self._ood_harness_runner.verify_execution_record(resolved_record)
 
             target_manifest = self._manifest if current_manifest is None else current_manifest
             if not isinstance(target_manifest, ExperimentManifest):
@@ -1331,6 +2626,55 @@ class CognitiveCandidatePipeline:
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
 
+        # Portão obrigatório ThirdPartyReplicationGate: remove promoção direta pós-rodada interna
+        replication_decision = self._replication_gate.evaluate(
+            manifest=target_manifest,
+            verdict=verdict if isinstance(verdict, BatteryVerdict) else None,
+            roster=self._roster,
+            evidence=replication_evidence,
+            internal_key_registry=self._key_registry,
+            now=ts,
+        )
+        if not replication_decision.passed:
+            rollback_reasons.extend(replication_decision.reasons)
+
+        validated_live_shift_results: list[LiveShiftParityResult] = []
+        scenario_by_id = {sc.scenario_id.strip(): sc for sc in self._live_shift_scenarios}
+        if isinstance(live_shift_results, (str, bytes)) or not isinstance(
+            live_shift_results, Sequence
+        ):
+            rollback_reasons.append("invalid_live_shift_results_collection")
+        else:
+            seen_result_ids: set[str] = set()
+            for shift_res in live_shift_results:
+                if not isinstance(shift_res, LiveShiftParityResult):
+                    rollback_reasons.append("invalid_live_shift_parity_result")
+                    continue
+                validated_live_shift_results.append(shift_res)
+                sid = (
+                    shift_res.scenario_id.strip() if isinstance(shift_res.scenario_id, str) else ""
+                )
+                if sid:
+                    if sid in seen_result_ids:
+                        rollback_reasons.append(f"duplicate_live_shift_result:{sid}")
+                    seen_result_ids.add(sid)
+                matched_scenario = scenario_by_id.get(sid)
+                shift_failures = verify_live_shift_parity_result(
+                    shift_res,
+                    expected_candidate_id=proposal.candidate_id,
+                    scenario=matched_scenario,
+                )
+                if shift_failures:
+                    rollback_reasons.extend(shift_failures)
+
+            if self._require_live_context_shift:
+                if not self._live_shift_scenarios:
+                    rollback_reasons.append("missing_live_context_shift_scenarios")
+                for required_scenario in self._live_shift_scenarios:
+                    req_id = required_scenario.scenario_id.strip()
+                    if req_id not in seen_result_ids:
+                        rollback_reasons.append(f"missing_live_shift_result:{req_id}")
+
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
             rollback_receipt = execute_atomic_rollback(
@@ -1359,6 +2703,8 @@ class CognitiveCandidatePipeline:
                 global_agi_validated=False,
                 reasons=dedup_reasons,
                 decided_at=ts,
+                ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
+                live_shift_results=tuple(validated_live_shift_results),
             )
 
         return PromotionDecisionRecord(
@@ -1383,6 +2729,8 @@ class CognitiveCandidatePipeline:
                 "technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated",
             ),
             decided_at=ts,
+            ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
+            live_shift_results=tuple(validated_live_shift_results),
         )
 
     def run_bounded_cycle(
@@ -1395,6 +2743,15 @@ class CognitiveCandidatePipeline:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        replication_provider: Callable[
+            [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
+        ]
+        | None = None,
+        live_shift_evaluator: (
+            Callable[[IsolatedEvaluableContext, LiveContextShiftScenario], LiveShiftParityResult]
+            | None
+        ) = None,
     ) -> CandidateCycleResult:
         """Executa ciclo limitado de candidatos com orçamento, checkpoint e rollback atômico."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -1442,6 +2799,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=("max_iterations_exceeded",),
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
             iterations_executed += 1
@@ -1458,13 +2816,20 @@ class CognitiveCandidatePipeline:
                 )
             eval_ts = _require_int(now_fn(), "now_fn", min_value=0)
 
-            _, verdict = self.evaluate_candidate(
+            isolated_ctx, verdict = self.evaluate_candidate(
                 intake,
                 eval_input,
                 measured_at=measured_at,
                 expires_at=expires_at,
                 now=eval_ts,
             )
+
+            shift_results: tuple[LiveShiftParityResult, ...] = ()
+            if self._live_shift_scenarios and live_shift_evaluator is not None:
+                shift_results = tuple(
+                    live_shift_evaluator(isolated_ctx, scenario)
+                    for scenario in self._live_shift_scenarios
+                )
 
             total_steps += eval_input.usage.steps_used
             total_wall = round(total_wall + eval_input.usage.wall_time_s, 6)
@@ -1478,12 +2843,19 @@ class CognitiveCandidatePipeline:
             )
 
             decided_ts = _require_int(now_fn(), "now_fn", min_value=0)
+            effective_replication = (
+                replication_provider(iteration, intake, verdict)
+                if replication_provider is not None
+                else replication_evidence
+            )
             decision = self.decide_promotion(
                 intake,
                 verdict,
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
                 cumulative_usage=cumulative,
+                replication_evidence=effective_replication,
+                live_shift_results=shift_results,
             )
             decisions.append(decision)
 
@@ -1503,6 +2875,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=decision.reasons,
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
             budget_overrun = any(
@@ -1524,6 +2897,7 @@ class CognitiveCandidatePipeline:
                     global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
                     global_agi_validated=False,
                     reasons=decision.reasons,
+                    ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 )
 
         final_ts = _require_int(now_fn(), "now_fn", min_value=0)
@@ -1552,17 +2926,21 @@ class CognitiveCandidatePipeline:
             global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
             global_agi_validated=False,
             reasons=("cycle_exhausted_without_promotion",),
+            ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
         )
 
 
 __all__ = [
     "COGNITIVE_RUNTIME_INTEGRATION_VERSION",
+    "THIRD_PARTY_REPLICATION_GATE_VERSION",
     "DEFAULT_MAX_CANDIDATE_ITERATIONS",
     "DEFAULT_MAX_CYCLE_COST_USD",
     "DEFAULT_MAX_CYCLE_STEPS",
     "DEFAULT_MAX_CYCLE_TOKENS",
     "DEFAULT_MAX_CYCLE_WALL_TIME_S",
     "FORBIDDEN_CANDIDATE_RUNTIME_KEYS",
+    "FORBIDDEN_DOMAIN_PLUGIN_KEYS",
+    "UNIFIED_OOD_HARNESS_CONTRACT_VERSION",
     "AtomicRollbackReceipt",
     "AuthorityEscalationRejectedError",
     "BaselineIntegrityError",
@@ -1576,14 +2954,28 @@ __all__ = [
     "FrozenBaseline",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
+    "LiveContextShiftError",
+    "LiveContextShiftScenario",
+    "LiveShiftParityResult",
+    "OodHarnessContractError",
+    "OodHarnessExecutionRecord",
     "PipelineActor",
     "PipelineRole",
     "PromotionDecisionRecord",
     "RoleSeparationRoster",
     "RoleSeparationViolationError",
+    "ThirdPartyReplicationEvidence",
+    "ThirdPartyReplicationGate",
+    "ThirdPartyReplicationGateDecision",
+    "ThirdPartyReplicationRejectedError",
+    "UnifiedOodHarnessRunner",
     "assert_four_role_separation",
     "build_isolated_evaluable_context",
+    "compute_replication_cost_hash",
+    "compute_replication_seeds_hash",
+    "evaluate_live_context_shift_parity",
     "execute_atomic_rollback",
     "verify_atomic_rollback_receipt",
     "verify_frozen_baseline",
+    "verify_live_shift_parity_result",
 ]

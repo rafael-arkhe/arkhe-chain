@@ -119,26 +119,23 @@ pub fn validate_verifying_key(
 }
 
 /// Deriva `report_data` de 64 bytes vinculando explicitamente `scheme_id`, `action_digest`,
-/// `workload_id` e `proof_digest`:
-/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || workload_id || proof_digest)`
+/// `proof_digest` e `workload_id` por delegação direta a `arkhe-tee`:
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_id || action_digest || proof_digest || workload_id)`
 /// nos primeiros 32 bytes e zeros nos 32 bytes finais.
+///
+/// Compatível byte-a-byte com `WavsSgxTeeVerifier.sol` (EVM) e `arkhe-tee`.
 pub fn derive_co_attestation_report_data(
     scheme_id: &str,
     action_digest: &[u8; 32],
     workload_id: &[u8; 32],
     proof_digest: &[u8; 32],
 ) -> [u8; 64] {
-    let mut hasher = Sha256::new();
-    hasher.update(CO_ATTESTATION_DOMAIN);
-    hasher.update(scheme_id.as_bytes());
-    hasher.update(action_digest);
-    hasher.update(workload_id);
-    hasher.update(proof_digest);
-    let digest = hasher.finalize();
-
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&digest);
-    out
+    arkhe_tee::co_attestation::derive_co_attestation_report_data_with_workload_bytes(
+        scheme_id.as_bytes(),
+        action_digest,
+        proof_digest,
+        workload_id,
+    )
 }
 
 /// Decodifica um `workload_id` canônico de 32 bytes (hex normalizado), rejeitando
@@ -676,9 +673,9 @@ mod tests {
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
         assert_eq!(CO_ATTESTATION_DOMAIN, b"ARKHE-TEE-COATTEST-V2");
         let action_digest = [0x11u8; 32];
-        let workload_a = [0x0au8; 32];
-        let workload_b = [0x0bu8; 32];
         let proof_digest = [0x22u8; 32];
+        let workload_a = [0x33u8; 32];
+        let workload_b = [0x0bu8; 32];
 
         let report_data_a = derive_co_attestation_report_data(
             "PROOF_SCHEME_BN254_GROTH16",
@@ -693,16 +690,21 @@ mod tests {
             &proof_digest,
         );
 
-        let mut expected_hasher = Sha256::new();
-        expected_hasher.update(CO_ATTESTATION_DOMAIN);
-        expected_hasher.update(b"PROOF_SCHEME_BN254_GROTH16");
-        expected_hasher.update(action_digest);
-        expected_hasher.update(workload_a);
-        expected_hasher.update(proof_digest);
-        let expected_prefix: [u8; 32] = expected_hasher.finalize().into();
+        let expected_canonical =
+            decode_hex32("0x8dffe1ff6e022b12de4c5a6f9e2233b0f9db456ec0acecbbb62a266eaeaebe1e")
+                .unwrap();
 
-        assert_eq!(&report_data_a[..32], &expected_prefix);
+        assert_eq!(&report_data_a[..32], &expected_canonical);
         assert_eq!(&report_data_a[32..], &[0u8; 32]);
+        assert_eq!(
+            report_data_a,
+            arkhe_tee::co_attestation::derive_co_attestation_report_data_with_workload_bytes(
+                b"PROOF_SCHEME_BN254_GROTH16",
+                &action_digest,
+                &proof_digest,
+                &workload_a,
+            )
+        );
         assert_ne!(report_data_a, report_data_b);
     }
 

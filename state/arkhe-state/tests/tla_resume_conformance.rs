@@ -27,15 +27,17 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn rust_resume_trace_conforms_to_resume_tla() {
-    // 1. AtomicResumeNotImplemented & DeterministicResume
-    let first_atomic = resume(Kind::Atomic);
-    for _ in 0..8 {
-        let observed = resume(Kind::Atomic);
-        assert_eq!(
-            observed,
-            Resume::Unavailable(UnavailableReason::NotImplemented)
-        );
-        assert_eq!(observed, first_atomic);
+    // 1. AtomicResumeFailClosedWithoutDir & DeterministicResume
+    if std::env::var("ARKHE_STATE_ATOMIC_DIR").is_err() {
+        let first_atomic = resume(Kind::Atomic);
+        for _ in 0..8 {
+            let observed = resume(Kind::Atomic);
+            assert_eq!(
+                observed,
+                Resume::Unavailable(UnavailableReason::NotConfigured)
+            );
+            assert_eq!(observed, first_atomic);
+        }
     }
 
     // 2. JournalResumeFailClosedWithoutValidDb: without DB env, Journal returns NotConfigured.

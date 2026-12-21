@@ -35,18 +35,20 @@ mod cross_process_consumers {
     use arkhe_kernel::authorized_action_executor::{
         journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token,
         update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
-        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-        ExecutionDecision, McuSafetyPlaneClient, McuTransport, McuTransportError,
-        SafeActuatorCommand, SafetyLimits, SafetyPlaneClient, UnixSocketMcuServer,
-        UnixSocketMcuTransport, WatchdogStage,
+        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, DualChannelCycleInput,
+        Ed25519AuthorizationStore, ExecutionDecision, McuSafetyPlaneClient, McuTransport,
+        McuTransportError, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+        SafetyPlaneClient, SafetyRejection, UnixSocketMcuServer, UnixSocketMcuTransport,
+        WatchdogStage,
     };
     use arkhe_kernel::mcu_unix_transport::MAX_RPC_LINE_BYTES;
+    use arkhe_kernel::rt_frame_shm::rt_frame_shm_path_for_journal;
     use arkhe_safety_mcu::{
         compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
         compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
-        x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
-        JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
-        MCU_SESSION_REQ_KEY_DOMAIN,
+        x25519_public_key_from_secret, x25519_shared_secret, BrakeState, CanFdCommandKind,
+        CanFdIntentFrame, DualChannelTorqueSample, JointActuationCommand, McuCommandError,
+        ProceedToken, DOF_COUNT as MCU_DOF_COUNT, MCU_SESSION_REQ_KEY_DOMAIN,
     };
     use arkhe_safety_transport::PeerUidPolicy;
     use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -75,7 +77,9 @@ mod cross_process_consumers {
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
-        let _ = std::fs::remove_file(journal_path_for_db(db_path));
+        let jpath = journal_path_for_db(db_path);
+        let _ = std::fs::remove_file(&jpath);
+        let _ = std::fs::remove_file(rt_frame_shm_path_for_journal(&jpath));
         let _ = std::fs::remove_file(kill_switch_shm_path_for_db(db_path));
     }
 
@@ -430,12 +434,14 @@ mod cross_process_consumers {
             &intent_digest,
             &requested,
         );
+        let nominal_dc = DualChannelCycleInput::nominal_at((now_ns.max(0) as u64) / 1_000);
         let forged_res = transport.execute_fast_actuation_cycle(
             established.session_id,
             10,
             intent_digest,
             &forged_mac,
             &requested,
+            &nominal_dc,
             now_ns,
         );
         assert!(
@@ -464,6 +470,7 @@ mod cross_process_consumers {
             intent_digest,
             &valid_mac,
             &tampered_requested,
+            &nominal_dc,
             now_ns,
         );
         assert!(
@@ -477,18 +484,21 @@ mod cross_process_consumers {
         );
 
         // Execução legítima com o MAC válido deve ser aceita e verificável sob rcpt_key.
-        let (outcome, clamped) = transport
+        let (outcome, clamped, admit_receipt) = transport
             .execute_fast_actuation_cycle(
                 established.session_id,
                 11,
                 intent_digest,
                 &valid_mac,
                 &requested,
+                &nominal_dc,
                 now_ns,
             )
             .expect("ciclo rápido legítimo via UDS")
             .expect("resposta de ciclo rápido presente");
         assert!(outcome.actuation_permitted);
+        assert_eq!(admit_receipt.verified_joints, MCU_DOF_COUNT);
+        assert_ne!(admit_receipt.receipt_hash, [0u8; 32]);
         assert!((clamped[0].torque_nm - 10.0).abs() < 1e-6);
         assert_eq!(
             outcome.receipt.mcu_signature,
@@ -531,12 +541,14 @@ mod cross_process_consumers {
             &intent_digest,
             &requested,
         );
+        let expired_dc = DualChannelCycleInput::nominal_at((now_ns.max(0) as u64) / 1_000);
         let expired_res = transport.execute_fast_actuation_cycle(
             established.session_id,
             12,
             intent_digest,
             &expired_mac,
             &requested,
+            &expired_dc,
             now_ns,
         );
         assert!(
@@ -552,6 +564,205 @@ mod cross_process_consumers {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn adr001_cross_process_uds_dual_channel_fail_closed_receipt_hash_and_joint_index() {
+        let sock_path = temp_path("adr001-mcu-sock", "sock");
+        let db_path = temp_path("adr001-mcu-db", "sqlite");
+        let _ = std::fs::remove_file(&sock_path);
+        cleanup_all(&db_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let exec_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+            .env("ARKHE_TEST_MCU_SK_HEX", hex::encode(mcu_sk.to_bytes()))
+            .env(
+                "ARKHE_TEST_GOV_VK_HEX",
+                hex::encode(gov_sk.verifying_key().to_bytes()),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("falha ao iniciar daemon isolado da MCU para ADR-001");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket Unix ADR-001"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let client = McuSafetyPlaneClient::connect_unix(
+            &sock_path,
+            Duration::from_millis(500),
+            current_uid_policy(),
+            Some(&hex::encode(gov_sk.to_bytes())),
+            None,
+            Some(&hex::encode(mcu_sk.verifying_key().to_bytes())),
+            None,
+            [0x77u8; 32],
+            5_000,
+        )
+        .expect("cliente UDS ADR-001 conectado");
+
+        // 1. Validar propagação de joint_index (0..32) sem hardcode de joint_index: 0:
+        // junta 32 possui limite de 8.0 Nm (distinto dos 20.0 Nm da junta 0).
+        let decision_j32 = client
+            .evaluate_control_command(
+                SafetyCommand::Actuate {
+                    joint_index: 32,
+                    torque_nm: 15.0,
+                    velocity_radps: 0.5,
+                    position_rad: 0.1,
+                },
+                10_000_000,
+            )
+            .expect("avaliação de controle para junta 32");
+        assert!(
+            matches!(
+                decision_j32,
+                SafetyDecision::Clamped { torque_nm, .. } if (torque_nm - 8.0).abs() < 1e-6
+            ),
+            "junta 32 deve ser clampeada em 8.0 Nm (não 20.0 Nm da junta 0): {decision_j32:?}"
+        );
+
+        let decision_invalid = client
+            .evaluate_control_command(
+                SafetyCommand::Actuate {
+                    joint_index: 33,
+                    torque_nm: 1.0,
+                    velocity_radps: 0.1,
+                    position_rad: 0.0,
+                },
+                10_000_000,
+            )
+            .expect("índice inválido deve retornar SafetyDecision::Rejected");
+        assert!(
+            matches!(
+                decision_invalid,
+                SafetyDecision::Rejected {
+                    reason: SafetyRejection::InvalidJointIndex,
+                    ..
+                }
+            ),
+            "joint_index=33 deve ser rejeitado fail-closed: {decision_invalid:?}"
+        );
+
+        // 2. Execução nominal via AuthorizedActionExecutor propaga dual_channel_receipt_hash.
+        let store = Ed25519AuthorizationStore::from_signing_key(&exec_sk);
+        let executor = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            client,
+            store,
+            CountingDispatcher(AtomicUsize::new(0)),
+        )
+        .expect("executor aberto");
+        let operator = AuthenticatedOperator::from_verified_boundary("op-adr001").unwrap();
+        executor
+            .disengage_kill_switch(&operator, "ensaio ADR-001 UDS", 1_000)
+            .unwrap();
+
+        let state_hash = Digest32([0x99u8; 32]);
+        let make_signed = |nonce_byte: u8, joint_index: u8| {
+            let proposal = ActionProposal {
+                actuator_id: format!("joint_{joint_index}"),
+                joint_index,
+                proposal_hash: Digest32([nonce_byte; 32]),
+                nonce: Digest32([nonce_byte.wrapping_add(1); 32]),
+                context_id: Digest32([0xCCu8; 32]),
+                requested_torque_nm: 6.0,
+                requested_velocity_radps: 0.5,
+                requested_position_rad: 0.1,
+                payload: Vec::new(),
+            };
+            let token = sign_authorization_token(
+                &exec_sk,
+                proposal.proposal_hash,
+                state_hash,
+                proposal.nonce,
+                proposal.context_id,
+                i64::MAX,
+            );
+            (proposal, token)
+        };
+
+        let (p_ok, t_ok) = make_signed(1, 32);
+        let ok_decision = executor.execute(&p_ok, &t_ok, state_hash, 20_000_000);
+        match ok_decision {
+            ExecutionDecision::Approved(receipt) => {
+                let hash = receipt
+                    .dual_channel_receipt_hash
+                    .expect("ExecutionReceipt deve propagar dual_channel_receipt_hash ADR-001");
+                assert_ne!(hash, [0u8; 32]);
+            }
+            other => panic!("execução nominal ADR-001 via UDS deveria aprovar: {other:?}"),
+        }
+        assert_eq!(executor.dispatcher().0.load(Ordering::Acquire), 1);
+
+        // 3. Rejeição fail-closed por TOCTOU (amostra expirada).
+        let mut stale_dc = DualChannelCycleInput::nominal_at(50_000);
+        stale_dc.torque_samples[0] =
+            DualChannelTorqueSample::new_qdd(0, 1.0, 100, 1.0, 100, 10_000);
+        executor
+            .safety_plane()
+            .set_dual_channel_override(Some(stale_dc));
+        let (p_toctou, t_toctou) = make_signed(2, 0);
+        let toctou_dec = executor.execute(&p_toctou, &t_toctou, state_hash, 50_000_000);
+        assert_eq!(
+            toctou_dec.blocked_code(),
+            Some(BlockedCode::BlockedSafetyViolation),
+            "amostra TOCTOU expirada deve ser bloqueada fail-closed: {toctou_dec:?}"
+        );
+        assert_eq!(executor.dispatcher().0.load(Ordering::Acquire), 1);
+
+        // 4. Rejeição fail-closed por divergência dual-channel.
+        let mut div_dc = DualChannelCycleInput::nominal_at(60_000);
+        div_dc.torque_samples[0] = DualChannelTorqueSample::new_qdd(0, 2.0, 200, 9.5, 950, 60_000);
+        executor
+            .safety_plane()
+            .set_dual_channel_override(Some(div_dc));
+        let (p_div, t_div) = make_signed(3, 0);
+        let div_dec = executor.execute(&p_div, &t_div, state_hash, 60_000_000);
+        assert_eq!(
+            div_dec.blocked_code(),
+            Some(BlockedCode::BlockedSafetyViolation),
+            "divergência dual-channel deve ser bloqueada fail-closed: {div_dec:?}"
+        );
+        assert_eq!(executor.dispatcher().0.load(Ordering::Acquire), 1);
+
+        // 5. Rejeição fail-closed por freio mecânico engajado.
+        let mut brake_dc = DualChannelCycleInput::nominal_at(70_000);
+        brake_dc.brake_state = BrakeState::Engaged;
+        executor
+            .safety_plane()
+            .set_dual_channel_override(Some(brake_dc));
+        let (p_brake, t_brake) = make_signed(4, 0);
+        let brake_dec = executor.execute(&p_brake, &t_brake, state_hash, 70_000_000);
+        assert_eq!(
+            brake_dec.blocked_code(),
+            Some(BlockedCode::BlockedSafetyViolation),
+            "freio engajado deve ser bloqueado fail-closed: {brake_dec:?}"
+        );
+        assert_eq!(executor.dispatcher().0.load(Ordering::Acquire), 1);
+
+        executor.shutdown().unwrap();
+        drop(executor);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+        cleanup_all(&db_path);
     }
 
     /// Helper de processo filho supervisor que dispara o kill switch cross-process.
@@ -989,9 +1200,12 @@ use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
-    Ed25519AuthorizationStore, ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode,
-    LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision,
-    SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    DualLatencyEnvelope, Ed25519AuthorizationStore, EffectReversibility, EnvelopeBreachKind,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, IrreversibleRecoveryOutcome,
+    LatencyTelemetrySample, LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand,
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
+    DEFAULT_MAX_CONTROL_LOOP_NS, DEFAULT_MAX_PERCEPTION_AGE_NS, DEFAULT_MIN_PERCEPTION_WINDOW_NS,
+    REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -1108,7 +1322,11 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-    let _ = std::fs::remove_file(journal_path_for_db(path));
+    let jpath = journal_path_for_db(path);
+    let _ = std::fs::remove_file(&jpath);
+    let _ = std::fs::remove_file(arkhe_kernel::rt_frame_shm::rt_frame_shm_path_for_journal(
+        &jpath,
+    ));
     let _ = std::fs::remove_file(kill_switch_shm_path_for_db(path));
 }
 
@@ -1412,6 +1630,174 @@ fn aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure() {
     assert_eq!(
         replay_after_restart.blocked_code(),
         Some(BlockedCode::BlockedReplayNonce)
+    );
+    assert_eq!(restarted.dispatcher().count(), 0);
+
+    drop(restarted);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn irreversible_actuator_command_rejects_memory_rollback_and_routes_safe_stop() {
+    let db_path = temp_db_path("aae3-irreversible-safe-stop");
+    let key = signing_key(0x79);
+    let state_hash = digest(34);
+    let nonce = digest(35);
+    let proposal = make_proposal(nonce, 25.0);
+    assert_eq!(
+        proposal.effect_reversibility(),
+        EffectReversibility::Irreversible,
+        "todo comando físico de atuador deve ser classificado como EffectReversibility::Irreversible"
+    );
+
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    {
+        let executor = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            default_mcu_client(),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            FailingDispatcher::new(),
+        )
+        .unwrap();
+        executor
+            .disengage_kill_switch(
+                &operator(),
+                "habilitando teste de reversibilidade irreversível",
+                1_000,
+            )
+            .unwrap();
+
+        // 1. Execução grava barreira pré-execução (Prepare/Uncertain) com EffectReversibility::Irreversible
+        //    e falha no despacho físico, preservando UNCERTAIN.
+        let failed = executor.execute(&proposal, &token, state_hash, 2_000);
+        assert_eq!(
+            failed.blocked_code(),
+            Some(BlockedCode::BlockedDispatchFailed)
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+
+        let uncertain = executor.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, nonce);
+        assert_eq!(
+            uncertain[0].reversibility,
+            EffectReversibility::Irreversible,
+            "registro UNCERTAIN de atuador deve persistir EffectReversibility::Irreversible"
+        );
+
+        // 2. Tentativa de rollback em memória após Prepare/Uncertain deve ser rejeitada fail-closed
+        //    e roteada obrigatoriamente para IrreversibleRecoveryOutcome::SafeStopRequired.
+        let rollback_outcome = executor
+            .attempt_in_memory_rollback(nonce, "tentativa indevida de rollback em memória")
+            .expect("tentativa de rollback deve retornar rota explícita SafeStopRequired");
+        match rollback_outcome {
+            IrreversibleRecoveryOutcome::SafeStopRequired {
+                nonce: out_nonce,
+                proposal_hash,
+                reversibility,
+                reason,
+            } => {
+                assert_eq!(out_nonce, nonce);
+                assert_eq!(proposal_hash, proposal.proposal_hash);
+                assert_eq!(reversibility, EffectReversibility::Irreversible);
+                assert!(
+                    reason.contains("parada segura física obrigatória"),
+                    "motivo inesperado: {reason}"
+                );
+            }
+            other => panic!("esperado SafeStopRequired, obtido: {other:?}"),
+        }
+
+        // 3. O registro UNCERTAIN e o bloqueio de replay permanecem intactos após a rejeição do rollback.
+        let still_uncertain = executor.list_uncertain().unwrap();
+        assert_eq!(still_uncertain.len(), 1);
+        assert_eq!(still_uncertain[0].nonce, nonce);
+
+        let replay_after_rollback_attempt = executor.execute(&proposal, &token, state_hash, 2_100);
+        assert_eq!(
+            replay_after_rollback_attempt.blocked_code(),
+            Some(BlockedCode::BlockedReplayNonce),
+            "rollback rejeitado nunca pode liberar o nonce para replay"
+        );
+        assert_eq!(executor.dispatcher().count(), 1);
+
+        // 4. Reconciliação explícita de parada segura física engaja kill switch e persiste ReconciledSafeStop.
+        let reconciled = executor
+            .reconcile_physical_safe_stop(
+                nonce,
+                &operator(),
+                "parada segura física confirmada após falha de despacho",
+                2_500,
+            )
+            .expect("reconciliação explícita de parada segura deve ter sucesso");
+        assert_eq!(
+            reconciled,
+            IrreversibleRecoveryOutcome::ReconciledPhysicalStop {
+                nonce,
+                proposal_hash: proposal.proposal_hash,
+                reversibility: EffectReversibility::Irreversible,
+                reconciled_by: operator().as_str().to_owned(),
+                reconciled_at_ns: 2_500,
+                reason: "parada segura física confirmada após falha de despacho".to_owned(),
+            }
+        );
+
+        let ks = executor.global_kill_switch_state().unwrap();
+        assert!(
+            ks.engaged,
+            "reconciliação de parada segura deve engajar o kill switch global"
+        );
+        assert!(
+            executor.list_uncertain().unwrap().is_empty(),
+            "ação reconciliada em parada segura não deve permanecer pendente em list_uncertain"
+        );
+
+        // Nova proposta com outro nonce é bloqueada no Gate 0 pelo kill switch engajado.
+        let next_proposal = make_proposal(digest(36), 10.0);
+        let next_token = sign_authorization_token(
+            &key,
+            next_proposal.proposal_hash,
+            state_hash,
+            next_proposal.nonce,
+            next_proposal.context_id,
+            100_000,
+        );
+        let blocked_by_ks = executor.execute(&next_proposal, &next_token, state_hash, 2_600);
+        assert_eq!(
+            blocked_by_ks.blocked_code(),
+            Some(BlockedCode::BlockedKillSwitch)
+        );
+        executor.shutdown().unwrap();
+    }
+
+    // 5. Após reinício e reabertura explícita do kill switch, o nonce reconciliado continua
+    //    permanentemente bloqueado contra replay e não reaparece como UNCERTAIN.
+    let restarted = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    assert!(restarted.list_uncertain().unwrap().is_empty());
+    restarted
+        .disengage_kill_switch(&operator(), "retomada pós-parada segura auditada", 3_000)
+        .unwrap();
+
+    let replay_after_reconcile = restarted.execute(&proposal, &token, state_hash, 3_100);
+    assert_eq!(
+        replay_after_reconcile.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce),
+        "nonce reconciliado em parada segura deve permanecer bloqueado contra replay após reinício"
     );
     assert_eq!(restarted.dispatcher().count(), 0);
 
@@ -1816,26 +2202,103 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
 
 #[cfg(feature = "test-utils")]
 #[test]
+fn aae6_1khz_budget() {
+    let db_path = temp_db_path("aae6-1khz-budget");
+    let key = signing_key(0xAB);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
+    let state_hash = digest(61);
+    let ops = 500usize;
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        store,
+        NoopDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "validação orçamento 1 kHz AAE-6", 1_000)
+        .unwrap();
+
+    // Aquecimento de sessão autenticada MCU.
+    let warm_prop = make_proposal(digest_u64(u64::MAX - 1), 20.0);
+    let warm_tok = sign_authorization_token(
+        &key,
+        warm_prop.proposal_hash,
+        state_hash,
+        warm_prop.nonce,
+        warm_prop.context_id,
+        i64::MAX,
+    );
+    let warm_dec = executor.execute(&warm_prop, &warm_tok, state_hash, 2_000);
+    assert!(warm_dec.is_approved());
+
+    let mut latencies_ns = Vec::with_capacity(ops);
+    for i in 0..ops {
+        let proposal = make_proposal(digest_u64(10_000 + i as u64), 35.0);
+        let token = sign_authorization_token(
+            &key,
+            proposal.proposal_hash,
+            state_hash,
+            proposal.nonce,
+            proposal.context_id,
+            i64::MAX,
+        );
+        let start = Instant::now();
+        let decision = executor.execute(&proposal, &token, state_hash, 2_000);
+        latencies_ns.push(start.elapsed().as_nanos());
+        match decision {
+            ExecutionDecision::Approved(receipt) => {
+                assert!(
+                    receipt.dual_channel_receipt_hash.is_some(),
+                    "recibo de ciclo 1 kHz deve propagar dual_channel_receipt_hash ADR-001"
+                );
+            }
+            other => panic!("execução nominal 1 kHz falhou: {other:?}"),
+        }
+    }
+
+    latencies_ns.sort_unstable();
+    let p50_us = percentile_us(&latencies_ns, 0.50);
+    let p99_us = percentile_us(&latencies_ns, 0.99);
+    let max_us = (*latencies_ns.last().unwrap() as f64) / 1_000.0;
+    println!(
+        "=== aae6_1khz_budget ({ops} ops) === p50={p50_us:.2}us p99={p99_us:.2}us max={max_us:.2}us"
+    );
+
+    assert!(
+        p99_us <= 1_000.0,
+        "latência p99 ({p99_us:.2} us) violou o orçamento de 1 kHz (1000 us)"
+    );
+
+    executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
 fn gate0_rejects_action_after_rollback_manager_engages_kill_switch() {
-    use arkhe_kernel::authorized_action_executor::{crc32c, kill_switch_shm_path_for_db};
+    use arkhe_kernel::authorized_action_executor::crc32c;
     use arkhe_kernel::kill_switch_shm::{
-        KillSwitchShm, KS_SHM_DISENGAGED, KS_SHM_ENGAGED, KS_SHM_PAGE_BYTES,
+        KillSwitchShm, KS_SHM_DISENGAGED as KS_DISENGAGED, KS_SHM_ENGAGED as KS_ENGAGED,
+        KS_SHM_PAGE_BYTES,
     };
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::process::Command;
 
-    let db_path = temp_db_path("rollback-shm");
+    let db_path = std::env::temp_dir().join(format!(
+        "arkhe-aae-rollback-shm-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
     let shm_path = kill_switch_shm_path_for_db(&db_path);
-    let key = signing_key(0x55);
+    let key = SigningKey::from_bytes(&[0x55; 32]);
     let store = Ed25519AuthorizationStore::from_signing_key(&key);
-    let executor = AuthorizedActionExecutor::open_halted(
-        &db_path,
-        default_mcu_client(),
-        store,
-        RecordingDispatcher::new(),
-    )
-    .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
+    let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+    let executor =
+        AuthorizedActionExecutor::open_halted(&db_path, mcu, store, RecordingDispatcher::new())
+            .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
 
     let op = AuthenticatedOperator::from_verified_boundary("operator:gate0-test").unwrap();
     executor
@@ -1924,12 +2387,12 @@ except KillSwitchEngagedError:
     // Leitura via global_kill_switch_state() não pode sobrescrever SHM quando sqlite_epoch < shm_epoch.
     let shm_handle = KillSwitchShm::open_existing(&shm_path).unwrap();
     shm_handle
-        .write_state_monotonic(KS_SHM_ENGAGED, 50, 2_200)
+        .write_state_monotonic(KS_ENGAGED, 50, 2_200)
         .expect("avanço monotônico do SHM para epoch 50 deve ter sucesso");
     let _ = executor.global_kill_switch_state().unwrap();
     assert_eq!(
         shm_handle.read_state().unwrap(),
-        (KS_SHM_ENGAGED, 50),
+        (KS_ENGAGED, 50),
         "global_kill_switch_state() não deve sobrescrever epoch mais novo no SHM"
     );
 
@@ -1939,7 +2402,7 @@ except KillSwitchEngagedError:
         let mut regressed_page = [0u8; KS_SHM_PAGE_BYTES];
         regressed_page[0..8].copy_from_slice(b"ARKHKS01");
         regressed_page[8..12].copy_from_slice(&1u32.to_le_bytes());
-        regressed_page[12] = KS_SHM_DISENGAGED;
+        regressed_page[12] = KS_DISENGAGED;
         regressed_page[16..24].copy_from_slice(&1u64.to_le_bytes());
         regressed_page[24..32].copy_from_slice(&2_500i64.to_le_bytes());
         let checksum = crc32c(&regressed_page[0..60]);
@@ -1961,5 +2424,157 @@ except KillSwitchEngagedError:
     assert_eq!(executor.dispatcher().count(), 0);
 
     cleanup_db(&db_path);
-    let _ = std::fs::remove_file(&shm_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn aae_dual_latency_envelope_blocks_jitter_and_stale_perception_fail_closed() {
+    let db_path = temp_db_path("aae-dual-latency-envelope");
+    let key = signing_key(0x71);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
+    let state_hash = digest(91);
+    let nonce = digest(92);
+    let proposal = make_proposal(nonce, 22.5);
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        store,
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "habilitando teste dual-latency", 1_000)
+        .unwrap();
+
+    // Envelope padrão canônico: loop de controle <= 1 ms (1 kHz) e percepção 14..=25 ms.
+    let envelope = executor.dual_latency_envelope();
+    assert_eq!(envelope.max_control_loop_ns, DEFAULT_MAX_CONTROL_LOOP_NS);
+    assert_eq!(
+        envelope.min_perception_window_ns,
+        DEFAULT_MIN_PERCEPTION_WINDOW_NS
+    );
+    assert_eq!(
+        envelope.max_perception_age_ns,
+        DEFAULT_MAX_PERCEPTION_AGE_NS
+    );
+    assert!(!executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 0);
+
+    // 1. Jitter > 1 ms no loop de controle bloqueia fail-closed em O(1), sinaliza HOLD
+    //    e NÃO consome nonce nem despacha ao atuador.
+    let jitter_breach_sample =
+        LatencyTelemetrySample::from_elapsed_ns(DEFAULT_MAX_CONTROL_LOOP_NS + 1, 18_000_000);
+    let jitter_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_000,
+        jitter_breach_sample,
+    );
+    match &jitter_decision {
+        ExecutionDecision::Blocked { code, reason } => {
+            assert_eq!(*code, BlockedCode::BlockedEnvelopeBreach);
+            assert!(
+                reason.contains("HOLD"),
+                "motivo deve sinalizar transição para HOLD: {reason}"
+            );
+        }
+        other => panic!("esperado BlockedEnvelopeBreach para jitter > 1 ms, obtido {other:?}"),
+    }
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 1);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 2. Percepção obsoleta (> 25 ms) bloqueia fail-closed, mantém HOLD e NÃO consome nonce.
+    let stale_perception_sample =
+        LatencyTelemetrySample::from_elapsed_ns(900_000, DEFAULT_MAX_PERCEPTION_AGE_NS + 1);
+    let stale_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_100,
+        stale_perception_sample,
+    );
+    match &stale_decision {
+        ExecutionDecision::Blocked { code, reason } => {
+            assert_eq!(*code, BlockedCode::BlockedEnvelopeBreach);
+            assert!(
+                reason.contains("HOLD"),
+                "motivo deve sinalizar transição para HOLD: {reason}"
+            );
+        }
+        other => panic!("esperado BlockedEnvelopeBreach para percepção > 25 ms, obtido {other:?}"),
+    }
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 2);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 3. Regressão do relógio monotônico bloqueia fail-closed e NÃO consome nonce.
+    let regressed_clock_sample =
+        LatencyTelemetrySample::from_monotonic_timestamps(10_000_000, 10_000_001, 5_000_000);
+    let regression_decision = executor.execute_within_envelope(
+        &proposal,
+        &token,
+        state_hash,
+        2_200,
+        regressed_clock_sample,
+    );
+    assert_eq!(
+        regression_decision.blocked_code(),
+        Some(BlockedCode::BlockedEnvelopeBreach)
+    );
+    assert!(executor.is_envelope_hold_active());
+    assert_eq!(executor.envelope_breach_count(), 3);
+    assert_eq!(executor.dispatcher().count(), 0);
+
+    // 4. Configuração inconsistente do envelope sempre rejeita fail-closed.
+    let invalid_zero = DualLatencyEnvelope::new(0, 14_000_000, 25_000_000);
+    let invalid_band = DualLatencyEnvelope::new(1_000_000, 26_000_000, 25_000_000);
+    let nominal_sample = LatencyTelemetrySample::from_elapsed_ns(
+        DEFAULT_MAX_CONTROL_LOOP_NS,
+        DEFAULT_MAX_PERCEPTION_AGE_NS,
+    );
+    assert_eq!(
+        invalid_zero.validate_sample(nominal_sample),
+        Err(EnvelopeBreachKind::InvalidEnvelopeConfig)
+    );
+    assert_eq!(
+        invalid_band.validate_sample(nominal_sample),
+        Err(EnvelopeBreachKind::InvalidEnvelopeConfig)
+    );
+
+    // 5. Dentro do envelope nominal (limites inclusivos 1 ms e 25 ms), o MESMO nonce
+    //    é aprovado, comprovando que nenhuma rejeição anterior consumiu o nonce.
+    let approved_decision =
+        executor.execute_within_envelope(&proposal, &token, state_hash, 2_300, nominal_sample);
+    assert!(
+        approved_decision.is_approved(),
+        "amostra dentro do envelope nominal deveria aprovar com o mesmo nonce: {approved_decision:?}"
+    );
+    assert!(!executor.is_envelope_hold_active());
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    // 6. Replay subsequente com o mesmo nonce dentro do envelope nominal deve bloquear por replay.
+    let fresh_sample =
+        LatencyTelemetrySample::from_elapsed_ns(750_000, DEFAULT_MIN_PERCEPTION_WINDOW_NS);
+    let replay_decision =
+        executor.execute_within_envelope(&proposal, &token, state_hash, 2_400, fresh_sample);
+    assert_eq!(
+        replay_decision.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
+    );
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
 }

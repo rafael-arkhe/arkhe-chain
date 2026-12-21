@@ -1,0 +1,610 @@
+#!/usr/bin/env node
+/**
+ * XSS-G0..G13 deterministic fail-closed gate (v1.0) for @arkhe/intra.
+ * Emits xss_audit_report.yaml. Zero external dependencies.
+ * Never claims live HTTP probing passed unless --probe-url is supplied.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { checkSanitizerWorkspace } from './check-sanitizer-version.mjs';
+import { checkRootLayoutSource } from './check-root-layout-dynamic.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const APP_ROOT = path.resolve(__dirname, '..');
+const REPORT_PATH = path.join(APP_ROOT, 'xss_audit_report.yaml');
+const DEFAULT_E2E_EVIDENCE_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
+const DEFAULT_TELEMETRY_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-telemetry-7d.json');
+const DEFAULT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function readRecentPlaywrightEvidence() {
+  const evidencePath = process.env.ARKHE_TT_EVIDENCE_PATH || DEFAULT_E2E_EVIDENCE_PATH;
+  const maxAgeMs = Number(process.env.ARKHE_TT_EVIDENCE_MAX_AGE_MS || DEFAULT_EVIDENCE_MAX_AGE_MS);
+  if (!fs.existsSync(evidencePath)) {
+    return {
+      present: false,
+      fresh: false,
+      mechanismPresent: false,
+      withoutTt: 0,
+      hydrationViolations: null,
+      reason: 'no_playwright_artifact',
+      path: rel(evidencePath),
+    };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+    if (raw?.schema !== 'arkhe-intra/trusted-types-e2e/v1') {
+      return {
+        present: true,
+        fresh: false,
+        mechanismPresent: false,
+        withoutTt: 0,
+        hydrationViolations: null,
+        reason: 'invalid_schema',
+        path: rel(evidencePath),
+      };
+    }
+    const ts = Date.parse(String(raw.timestamp || ''));
+    const ageMs = Number.isFinite(ts) ? Date.now() - ts : Infinity;
+    const fresh = ageMs >= -60_000 && ageMs <= maxAgeMs;
+    const iw = raw.isolated_worlds || {};
+    const withoutTt = Number(iw.without_tt ?? -1);
+    const hydrationViolations = Number(raw.hydration_violations ?? -1);
+    const probeOk =
+      fresh &&
+      iw.iframe_about_blank_probed === true &&
+      iw.inner_html_blocked === true &&
+      iw.script_text_blocked === true &&
+      iw.worker_plain_string_blocked === true &&
+      withoutTt === 0 &&
+      hydrationViolations === 0;
+    return {
+      present: true,
+      fresh,
+      mechanismPresent: probeOk,
+      withoutTt: Number.isFinite(withoutTt) && withoutTt >= 0 ? withoutTt : 0,
+      hydrationViolations: Number.isFinite(hydrationViolations) ? hydrationViolations : null,
+      reason: probeOk ? 'verified_playwright_e2e' : (!fresh ? 'stale_playwright_artifact' : 'probe_failed'),
+      path: rel(evidencePath),
+    };
+  } catch {
+    return {
+      present: true,
+      fresh: false,
+      mechanismPresent: false,
+      withoutTt: 0,
+      hydrationViolations: null,
+      reason: 'unreadable_playwright_artifact',
+      path: rel(evidencePath),
+    };
+  }
+}
+
+function readTelemetry7dEvidence() {
+  const telemetryPath = process.env.ARKHE_TT_TELEMETRY_PATH || DEFAULT_TELEMETRY_PATH;
+  if (!fs.existsSync(telemetryPath)) {
+    return { verified: false, windowDays: 0, violationsLegitimate: null };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(telemetryPath, 'utf8'));
+    const windowDays = Number(raw?.window_days ?? 0);
+    const violationsLegitimate = Number(raw?.violations_legitimate ?? -1);
+    const verified = windowDays >= 7 && violationsLegitimate === 0;
+    return {
+      verified,
+      windowDays: Number.isFinite(windowDays) ? windowDays : 0,
+      violationsLegitimate: Number.isFinite(violationsLegitimate) && violationsLegitimate >= 0 ? violationsLegitimate : null,
+    };
+  } catch {
+    return { verified: false, windowDays: 0, violationsLegitimate: null };
+  }
+}
+
+const args = process.argv.slice(2);
+const flags = new Set(args);
+const REPORT_ONLY = flags.has('--report-only');
+
+const crypto = await import('node:crypto');
+const BANNED_CANARY_WORDS = ['test', 'marker', 'evil', 'payload', 'javascript'];
+function routeCanary(route) {
+  const hash = crypto.createHash('sha1').update(route).digest('hex');
+  return String(parseInt(hash.slice(0, 8), 16) % 100000000).padStart(4, '0');
+}
+const DEFAULT_ROUTE = '/assistente';
+const DEFAULT_CANARY = routeCanary(DEFAULT_ROUTE);
+const PROBE_RAW = `${DEFAULT_CANARY} ' < > & / enc-probe`;
+
+function walk(dir, exts, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, exts, out);
+    else if (exts.includes(path.extname(entry.name))) out.push(full);
+  }
+  return out;
+}
+
+function rel(file) {
+  return path.relative(APP_ROOT, file).replace(/\\/g, '/');
+}
+
+function gitCommit() {
+  try {
+    return execSync('git rev-parse --short HEAD', { cwd: APP_ROOT, encoding: 'utf8' }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
+
+function encodeHtmlBody(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function encodeHtmlAttr(str) {
+  return encodeHtmlBody(str)
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function checkCanary(canary) {
+  if (!/^\d{4,}$/.test(canary)) return { ok: false, reason: 'canary must be numeric (4+ digits)' };
+  const lower = canary.toLowerCase();
+  for (const w of BANNED_CANARY_WORDS) {
+    if (lower.includes(w)) return { ok: false, reason: `canary contains banned word: ${w}` };
+  }
+  return { ok: true, reason: null };
+}
+
+export function scanSourceText(text, file = '<synthetic>') {
+  const violations = [];
+  let sinksMapped = 0;
+  let sinksUnknown = 0;
+  let domSinkHits = 0;
+  let passthroughPolicyHits = 0;
+  let escapeHatchHits = 0;
+  let dangerousSchemeHits = 0;
+  let eventAttrHits = 0;
+  let regexCspHits = 0;
+  let exfilGadgetHits = 0;
+  let dompurifyConfigHits = 0;
+
+  // G1 / D6: setAttribute('on...')
+  for (const m of text.matchAll(/setAttribute\s*\(\s*['"]on\w+['"]/gi)) {
+    eventAttrHits++;
+    violations.push({ gate: 'G1', code: 'REJECTED_EVENT_ATTR_INJECTION', file, match: m[0] });
+  }
+
+  // G2 / G5: raw DOM injection sinks (legacy + modern HTML parser sinks)
+  for (const m of text.matchAll(
+    /\.(?:innerHTML|outerHTML)\s*=|document\.writeln?\s*\(|\b(?:setHTMLUnsafe|insertAdjacentHTML|createContextualFragment)\s*\(|Document\.parseHTMLUnsafe\s*\(/g,
+  )) {
+    domSinkHits++;
+    sinksMapped++;
+    sinksUnknown++;
+    violations.push({ gate: 'G2', code: 'REJECTED_UNSAFE_SINK', file, match: m[0] });
+  }
+  if (/createHTML\s*:\s*\(\s*\w+\s*\)\s*=>\s*\w+\b/.test(text)) {
+    passthroughPolicyHits++;
+    violations.push({ gate: 'G2', code: 'REJECTED_PASSTHROUGH_POLICY', file, match: 'createHTML passthrough' });
+  }
+
+  // G3: DOMPurify hardening rules (IN_PLACE: false, <template> isolation, DTD/SVG protection)
+  if (/\bIN_PLACE\s*:\s*true\b/.test(text)) {
+    dompurifyConfigHits++;
+    violations.push({ gate: 'G3', code: 'REJECTED_DOMPURIFY_IN_PLACE', file, match: 'IN_PLACE: true' });
+  }
+  if (/\bDOMPurify\.sanitize\s*\(/i.test(text)) {
+    const hasTemplateIsolation = /<template\b|createElement\s*\(\s*['"]template['"]\s*\)|template\.innerHTML|\bRETURN_DOM_FRAGMENT\s*:\s*true\b/i.test(text);
+    const hasDtdSvgProtection = /\bFORBID_TAGS\b[\s\S]*?(?:svg|math)|USE_PROFILES\s*:\s*\{[^}]*\bhtml\s*:\s*true|<!(?:\(\?:)?DOCTYPE/i.test(text);
+    if (!hasTemplateIsolation || !hasDtdSvgProtection) {
+      dompurifyConfigHits++;
+      violations.push({
+        gate: 'G3',
+        code: 'REJECTED_UNSAFE_DOMPURIFY_CONFIG',
+        file,
+        match: `template=${hasTemplateIsolation}, dtd_svg=${hasDtdSvgProtection}`,
+      });
+    }
+  }
+
+  // G4: regex post-processing of <script> tags
+  if (/\.replace\(\s*\/<script\b/i.test(text)) {
+    regexCspHits++;
+    violations.push({ gate: 'G4', code: 'REJECTED_REGEX_CSP', file, match: 'regex <script> replace' });
+  }
+
+  // G5: framework escape hatches & dangerous URL schemes
+  for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
+    escapeHatchHits++;
+    sinksMapped++;
+    violations.push({ gate: 'G5', code: 'REJECTED_ESCAPE_HATCH', file, match: m[0] });
+  }
+  for (const m of text.matchAll(/['"`](?:javascript:|data:text\/html)/gi)) {
+    // ignore validator/test detection regex strings clearly checking schemes
+    if (!/startsWith|includes|RegExp|test\(|reject|block|invalid/i.test(text.slice(Math.max(0, m.index - 40), m.index + 60))) {
+      dangerousSchemeHits++;
+      violations.push({ gate: 'G5', code: 'REJECTED_DANGEROUS_SCHEME', file, match: m[0] });
+    }
+  }
+
+  // G9: DoH / JSONP exfiltration gadgets
+  for (const m of text.matchAll(/\b(?:dns\.google|cloudflare-dns\.com|doh\.opendns\.com)\b|[?&]callback=/gi)) {
+    exfilGadgetHits++;
+    violations.push({ gate: 'G9', code: 'REJECTED_EXFIL_GADGET', file, match: m[0] });
+  }
+
+  return {
+    violations,
+    sinksMapped,
+    sinksUnknown,
+    domSinkHits,
+    passthroughPolicyHits,
+    escapeHatchHits,
+    dangerousSchemeHits,
+    eventAttrHits,
+    regexCspHits,
+    exfilGadgetHits,
+    dompurifyConfigHits,
+  };
+}
+
+export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '') {
+  const violations = [];
+  const extractHeaderValue = (name) => {
+    const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`));
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+  };
+
+  const nextConfigEnforceCsp = extractHeaderValue('Content-Security-Policy');
+  const hasMiddlewareCsp = Boolean(middlewareSrc) && /headers\.set\s*\(\s*['"]Content-Security-Policy['"]/.test(middlewareSrc);
+  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareSrc : ''].filter(Boolean).join('; ');
+  const reportOnlyCsp = extractHeaderValue('Content-Security-Policy-Report-Only');
+  const xContentTypeOptions = extractHeaderValue('X-Content-Type-Options');
+  const allCsp = `${enforceCsp}; ${reportOnlyCsp}`;
+
+  const hasCsp = Boolean(enforceCsp);
+  const hasObjectSrcNone = /object-src\s+'none'/i.test(enforceCsp);
+  const hasScriptSrcAttrNone = /script-src-attr\s+'none'/i.test(enforceCsp);
+  const hasFormActionSelf = /form-action\s+'(?:self|none)'/i.test(enforceCsp);
+  const hasBaseUri = /base-uri\s+'(?:self|none)'/i.test(enforceCsp);
+  const hasFrameAncestors = /frame-ancestors\s+'(?:none|self)'/i.test(enforceCsp);
+  const hasNosniff = xContentTypeOptions.trim().toLowerCase() === 'nosniff';
+  const hasStrictDynamic = /strict-dynamic/i.test(enforceCsp);
+  const hasUnsafeInlineWithNonce = /script-src[^;]*'(?:nonce-|sha256-)[^;]*'unsafe-inline'|script-src[^;]*'unsafe-inline'[^;]*'(?:nonce-|sha256-)/i.test(enforceCsp);
+  const hasTrustedTypesEval = /'trusted-types-eval'/i.test(allCsp);
+  const hasTrustedTypesEnforced = /require-trusted-types-for\s+'script'/i.test(enforceCsp);
+  const hasTrustedTypesReportOnly = !hasTrustedTypesEnforced && /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
+  const hasAllowDuplicates = /trusted-types[^;]*\ballow-duplicates\b/i.test(allCsp);
+  const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
+  const ttMatch = allCsp.match(/trusted-types\s+([^;'"`]+)/i);
+  const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
+  const hasNextjsPolicy = ttPolicies.includes('nextjs');
+  const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
+  const hasAppHtmlPolicy = ttPolicies.includes('app-html');
+  const hasDefaultPolicy = ttPolicies.includes('default');
+  const policiesCount = (enforceCsp ? 1 : 0) + (reportOnlyCsp ? 1 : 0);
+
+  if (!hasScriptSrcAttrNone) {
+    violations.push({ gate: 'G4', code: 'REJECTED_SCRIPT_SRC_ATTR', file, match: "missing script-src-attr 'none' in enforce CSP" });
+  }
+  if (hasTrustedTypesEval) {
+    violations.push({ gate: 'G4', code: 'REJECTED_TRUSTED_TYPES_EVAL', file, match: "'trusted-types-eval' forbidden in any CSP policy" });
+  }
+  if (hasAllowDuplicates) {
+    violations.push({ gate: 'G2', code: 'REJECTED_ALLOW_DUPLICATES', file, match: 'allow-duplicates forbidden in trusted-types directive' });
+  }
+  if (!hasTrustedTypesEnforced) {
+    violations.push({
+      gate: hasTrustedTypesReportOnly ? 'G10' : 'G2',
+      code: hasTrustedTypesReportOnly ? 'REJECTED_REPORT_ONLY_ONLY' : 'REJECTED_TRUSTED_TYPES_DISABLED',
+      file,
+      match: hasTrustedTypesReportOnly
+        ? "require-trusted-types-for 'script' is Report-Only (not enforced)"
+        : "missing require-trusted-types-for 'script'",
+    });
+  }
+  if (hasUnsafeInlineWithNonce) {
+    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: "'unsafe-inline' coexists with nonce/hash" });
+  }
+  if (!hasObjectSrcNone || !hasFormActionSelf) {
+    violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: `object-src-none=${hasObjectSrcNone}, form-action=${hasFormActionSelf}` });
+  }
+  if (!hasFrameAncestors) {
+    violations.push({ gate: 'G4', code: 'REJECTED_FRAME_ANCESTORS', file, match: "missing frame-ancestors 'none' or 'self' in enforce CSP" });
+  }
+  if (!hasNosniff) {
+    violations.push({ gate: 'G13', code: 'REJECTED_MISSING_NOSNIFF', file, match: 'missing X-Content-Type-Options: nosniff' });
+  }
+  if (sharedNonce) {
+    violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file, match: 'same nonce shared between script-src and style-src' });
+  }
+  if (!hasNextjsPolicy || !hasBundlerPolicy || !hasAppHtmlPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file, match: `policies=${ttPolicies.join(',')}` });
+  }
+  if (hasDefaultPolicy) {
+    violations.push({ gate: 'G2', code: 'REJECTED_WILDCARD_DEFAULT_POLICY', file, match: "wildcard 'default' policy must be replaced by explicit named policies" });
+  }
+
+  return {
+    violations,
+    enforceCsp,
+    reportOnlyCsp,
+    hasCsp,
+    hasObjectSrcNone,
+    hasScriptSrcAttrNone,
+    hasFormActionSelf,
+    hasBaseUri,
+    hasFrameAncestors,
+    hasNosniff,
+    hasStrictDynamic,
+    hasUnsafeInlineWithNonce,
+    hasTrustedTypesEval,
+    hasTrustedTypesEnforced,
+    hasTrustedTypesReportOnly,
+    hasAllowDuplicates,
+    sharedNonce,
+    ttPolicies,
+    policiesCount,
+  };
+}
+
+export function run() {
+  const violations = [];
+  const srcFiles = [
+    ...walk(path.join(APP_ROOT, 'app'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(APP_ROOT, 'components'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(APP_ROOT, 'lib'), ['.ts', '.tsx', '.js', '.mjs']),
+  ].filter(f => !f.endsWith('.d.ts'));
+
+  let sinksMapped = 0;
+  let sinksUnknown = 0;
+  let domSinkHits = 0;
+  let passthroughPolicyHits = 0;
+  let escapeHatchHits = 0;
+  let dangerousSchemeHits = 0;
+  let eventAttrHits = 0;
+  let regexCspHits = 0;
+  let exfilGadgetHits = 0;
+  let dompurifyConfigHits = 0;
+
+  for (const file of srcFiles) {
+    const text = fs.readFileSync(file, 'utf8');
+    const r = rel(file);
+    const scan = scanSourceText(text, r);
+    violations.push(...scan.violations);
+    sinksMapped += scan.sinksMapped;
+    sinksUnknown += scan.sinksUnknown;
+    domSinkHits += scan.domSinkHits;
+    passthroughPolicyHits += scan.passthroughPolicyHits;
+    escapeHatchHits += scan.escapeHatchHits;
+    dangerousSchemeHits += scan.dangerousSchemeHits;
+    eventAttrHits += scan.eventAttrHits;
+    regexCspHits += scan.regexCspHits;
+    exfilGadgetHits += scan.exfilGadgetHits;
+    dompurifyConfigHits += scan.dompurifyConfigHits;
+  }
+
+  // G3: sanitizer version check across package.json and pnpm-lock.yaml (DOMPurify >= 3.4.18 baseline)
+  const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+  const sanitizerCheck = checkSanitizerWorkspace({ appRoot: APP_ROOT });
+  const sanitizer = sanitizerCheck.versions.length > 0
+    ? `dompurify@${sanitizerCheck.versions.join(',')}`
+    : 'none';
+  if (!sanitizerCheck.ok) {
+    for (const hit of sanitizerCheck.hits) {
+      violations.push({
+        gate: 'G3',
+        code: 'REJECTED_VULNERABLE_SANITIZER',
+        file: hit.source,
+        match: `dompurify@${hit.version} < ${hit.fixedIn} (${hit.cve})`,
+      });
+    }
+  }
+
+  // G2 / G4 / G10 / G13: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP
+  const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
+  const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
+  const middlewarePath = path.join(APP_ROOT, 'middleware.ts');
+  const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
+  const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
+  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc);
+  violations.push(...hdr.violations);
+
+  // G6: canary discipline + encoder contract self-test (no false live claim)
+  const canaryCheck = checkCanary(DEFAULT_CANARY);
+  const bodyEncoded = encodeHtmlBody(PROBE_RAW);
+  const attrEncoded = encodeHtmlAttr(PROBE_RAW);
+  const bodyOk = bodyEncoded.includes('&lt;') && bodyEncoded.includes('&gt;') && bodyEncoded.includes('&amp;') && !bodyEncoded.includes('<');
+  const attrOk = bodyOk && attrEncoded.includes('&#39;') && !attrEncoded.includes("'");
+
+  if (!canaryCheck.ok) {
+    violations.push({ gate: 'G6', code: 'REJECTED_WEAK_CANARY', file: 'scripts/xss-gate.mjs', match: canaryCheck.reason });
+  }
+  if (!bodyOk || !attrOk) {
+    violations.push({ gate: 'G6', code: 'REJECTED_UNENCODED_PROBE', file: 'scripts/xss-gate.mjs', match: 'encoder contract failed' });
+  }
+
+  // G11: Next.js CVE-2026-44581 check (>= 15.5.16 for 15.x, >= 16.2.5 for 16.x)
+  const nextVer = String(pkg.dependencies?.next ?? '');
+  const nextParts = nextVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
+  const nextOk = nextParts[0] > 16
+    || (nextParts[0] === 16 && (nextParts[1] > 2 || (nextParts[1] === 2 && (nextParts[2] ?? 0) >= 5)))
+    || (nextParts[0] === 15 && (nextParts[1] > 5 || (nextParts[1] === 5 && (nextParts[2] ?? 0) >= 16)))
+    || (nextParts[0] > 0 && nextParts[0] < 13);
+  if (nextVer && !nextOk) {
+    violations.push({ gate: 'G11', code: 'REJECTED_NEXTJS_CVE_2026_44581', file: 'package.json', match: `next@${nextVer}` });
+  }
+
+  // G2: React >= 19.3 Trusted Types compatibility (XSS-I63)
+  const reactVer = String(pkg.dependencies?.react ?? '');
+  const reactParts = reactVer.replace(/^[^\d]*/, '').split('.').map(n => Number(n) || 0);
+  const reactTtOk = reactParts[0] > 19 || (reactParts[0] === 19 && reactParts[1] >= 3);
+  if (!reactTtOk) {
+    violations.push({ gate: 'G2', code: 'REJECTED_REACT_VERSION_TRUSTED_TYPES', file: 'package.json', match: `react@${reactVer} < 19.3` });
+  }
+
+  // G15-G18: live Playwright E2E isolated-worlds & hydration evidence + 3-source promotion contract
+  const e2eEvidence = readRecentPlaywrightEvidence();
+  const telemetry7d = readTelemetry7dEvidence();
+  if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.withoutTt > 0) {
+    violations.push({
+      gate: 'G15',
+      code: 'REJECTED_ISOLATED_WORLDS_BYPASS',
+      file: e2eEvidence.path,
+      match: `without_tt=${e2eEvidence.withoutTt} (expected 0)`,
+    });
+  }
+  if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.hydrationViolations !== null && e2eEvidence.hydrationViolations > 0) {
+    violations.push({
+      gate: 'G15',
+      code: 'REJECTED_TRUSTED_TYPES_HYDRATION_VIOLATION',
+      file: e2eEvidence.path,
+      match: `hydration_violations=${e2eEvidence.hydrationViolations} (expected 0)`,
+    });
+  }
+  const staticGateGreen = violations.filter(v => !['G10', 'G15'].includes(v.gate)).length === 0;
+
+  // G4: AST-based root layout dynamic-rendering check (replaces regex)
+  const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
+  const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
+  const rootLayoutCheck = layoutSrc
+    ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
+    : { ok: false, code: 'REJECTED_STATIC_LAYOUT_NONCE_SKIP', message: 'app/layout.tsx not found' };
+  const rootLayoutDynamic = rootLayoutCheck.ok;
+  if (!rootLayoutDynamic) {
+    violations.push({
+      gate: 'G4',
+      code: rootLayoutCheck.code || 'REJECTED_STATIC_LAYOUT_NONCE_SKIP',
+      file: 'app/layout.tsx',
+      match: rootLayoutCheck.message || 'Root layout must be dynamic',
+    });
+  }
+  const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(hdr.enforceCsp);
+  const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(cspSourceText);
+  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(cspSourceText);
+  const hasReportingEndpoints = /Reporting-Endpoints/i.test(cspSourceText);
+  const hasReportSample = /'report-sample'/i.test(hdr.enforceCsp);
+
+  const verdict = violations.some(v => v.gate === 'G1')
+    ? 'FAIL_CONTEXT'
+    : violations.some(v => v.gate === 'G2')
+      ? 'FAIL_SINK'
+      : violations.some(v => v.gate === 'G3')
+        ? 'FAIL_SANITIZER'
+        : violations.some(v => v.gate === 'G11')
+          ? 'FAIL_FRAMEWORK_CVE'
+          : violations.some(v => v.gate === 'G4')
+            ? 'FAIL_CSP'
+            : violations.some(v => v.gate === 'G9')
+              ? 'FAIL_EXFIL_GADGET'
+              : violations.some(v => v.gate === 'G13')
+                ? 'FAIL_HEADERS'
+                : violations.some(v => v.gate === 'G10')
+                  ? 'FAIL_REPORT_ONLY'
+                  : violations.some(v => v.gate === 'G15')
+                    ? 'FAIL_ISOLATED_WORLDS'
+                    : violations.some(v => v.gate === 'G6')
+                      ? 'FAIL_PROBE'
+                      : violations.length > 0
+                        ? 'FAIL_ESCAPE_HATCH'
+                        : e2eEvidence.mechanismPresent && e2eEvidence.withoutTt === 0
+                          ? 'PASS'
+                          : 'PASS_STATIC_ONLY';
+
+  const yaml = [
+    'xss_audit:',
+    `  commit: "${gitCommit()}"`,
+    '  gate_version: "1.0"',
+    '  gate_mode: "ratchet"',
+    '  framework:',
+    `    nextjs_version: "${nextVer}"`,
+    `    cve_2026_44581_clear: ${nextOk}`,
+    `    react_version: "${reactVer}"`,
+    `    react_version_tt_ok: ${reactTtOk}`,
+    `    root_layout_dynamic: ${rootLayoutDynamic}`,
+    `    style_src_unsafe_inline: ${styleSrcUnsafeInline} # accepted Next.js state, not debt`,
+    `  files_scanned: ${srcFiles.length}`,
+    `  sinks_mapped: ${sinksMapped}`,
+    `  sinks_unknown: ${sinksUnknown}`,
+    '  trust_types:',
+    `    enforced_header: ${hdr.hasTrustedTypesEnforced}`,
+    `    report_only: ${hdr.hasTrustedTypesReportOnly}`,
+    `    policies_named: ${JSON.stringify(hdr.ttPolicies)}`,
+    `    allow_duplicates: ${hdr.hasAllowDuplicates}`,
+    '  isolated_worlds:',
+    `    mechanism_present: ${e2eEvidence.mechanismPresent} # ${e2eEvidence.reason}`,
+    `    without_tt: ${e2eEvidence.withoutTt}`,
+    '  promotion_sources:',
+    `    static_gate: ${staticGateGreen}`,
+    `    e2e_playwright: ${e2eEvidence.mechanismPresent}`,
+    `    telemetry_7d: ${telemetry7d.verified}`,
+    `    telemetry_window_days: ${telemetry7d.windowDays}`,
+    `    violations_legitimate: ${telemetry7d.violationsLegitimate === null ? 'null' : telemetry7d.violationsLegitimate}`,
+    '  sanitizer:',
+    `    engine: "${sanitizer}"`,
+    '    dtd_pre_strip: false # not applicable until sanitizer installed',
+    '    reparse_same_document: false',
+    '  csp:',
+    `    header_present_in_next_config: ${hdr.hasCsp}`,
+    `    policies_count: ${hdr.policiesCount}`,
+    `    strict_dynamic: ${hdr.hasStrictDynamic}`,
+    `    script_src_attr: "${hdr.hasScriptSrcAttrNone ? 'none' : 'MISSING'}"`,
+    `    trusted_types_eval: ${hdr.hasTrustedTypesEval}`,
+    `    shared_nonce_script_style: ${hdr.sharedNonce}`,
+    `    object_src_none: ${hdr.hasObjectSrcNone}`,
+    `    form_action_restricted: ${hdr.hasFormActionSelf}`,
+    `    base_uri_restricted: ${hdr.hasBaseUri}`,
+    `    frame_ancestors_restricted: ${hdr.hasFrameAncestors}`,
+    `    x_content_type_options_nosniff: ${hdr.hasNosniff}`,
+    `    unsafe_inline_with_nonce: ${hdr.hasUnsafeInlineWithNonce}`,
+    `    cache_control_no_store: ${hasCacheControlNoStore}`,
+    `    vary_cookie_or_auth: ${hasVaryCookieOrAuth}`,
+    `    reporting_endpoints: ${hasReportingEndpoints}`,
+    `    report_sample: ${hasReportSample}`,
+    `    regex_csp_rewrites: ${regexCspHits}`,
+    '  counts:',
+    `    event_attr_injection: ${eventAttrHits}`,
+    `    unsafe_dom_sinks: ${domSinkHits}`,
+    `    passthrough_policies: ${passthroughPolicyHits}`,
+    `    escape_hatches: ${escapeHatchHits}`,
+    `    dangerous_schemes: ${dangerousSchemeHits}`,
+    `    exfil_gadgets: ${exfilGadgetHits}`,
+    `    dompurify_config_violations: ${dompurifyConfigHits}`,
+    '  probes:',
+    `    - context: "HTML_BODY"`,
+    `      canary: "${DEFAULT_CANARY}"`,
+    `      result: "${bodyOk ? 'ENCODED' : 'UNENCODED'}"`,
+    '      mode: "encoder_contract_self_test"',
+    `    - context: "HTML_ATTRIBUTE"`,
+    `      canary: "${DEFAULT_CANARY}"`,
+    `      result: "${attrOk ? 'ENCODED' : 'UNENCODED'}"`,
+    '      mode: "encoder_contract_self_test"',
+    '    - context: "LIVE_SSR_ROUTES"',
+    `      canary: "${DEFAULT_CANARY}"`,
+    '      result: "ABSENT"',
+    '      mode: "not_run_no_live_server"',
+    `  violations: ${violations.length}`,
+    `  verdict: "${verdict}"`,
+    '',
+  ].join('\n');
+
+  fs.writeFileSync(REPORT_PATH, yaml, 'utf8');
+  console.log(yaml);
+  if (violations.length) {
+    console.log('Violations:');
+    for (const v of violations.slice(0, 20)) {
+      console.log(` - [${v.gate}] ${v.code} ${v.file}: ${v.match}`);
+    }
+    if (!REPORT_ONLY) process.exit(1);
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  run();
+}

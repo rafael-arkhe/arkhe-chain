@@ -132,6 +132,64 @@ class RepoHygieneGuardTests(unittest.TestCase):
             )
             self.assertEqual(crh.main(["--root", str(repo)]), 0)
 
+    def test_check_telemetry_deps_passes_for_13_services_and_fails_on_missing_dep(self) -> None:
+        import check_telemetry_deps as ctd
+
+        self.assertEqual(len(ctd.RUNTIME_SERVICES), 13)
+        self.assertEqual(ctd.check_runtime_service_deps(), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            for rel_dir, is_http in ctd.RUNTIME_SERVICES:
+                manifest = tmp_root / rel_dir / "Cargo.toml"
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                tel_line = (
+                    'arkhe-telemetry = { workspace = true, features = ["http"] }\n'
+                    if is_http
+                    else "arkhe-telemetry = { workspace = true }\n"
+                )
+                obs_line = (
+                    "arkhe-observability = { workspace = true }\n"
+                    if is_http
+                    else "arkhe-observability = { workspace = true, default-features = false }\n"
+                )
+                manifest.write_text(
+                    f'[package]\nname = "svc"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                    f"[dependencies]\n{tel_line}{obs_line}",
+                    encoding="utf-8",
+                )
+
+            self.assertEqual(ctd.check_runtime_service_deps(tmp_root), [])
+
+            # Remover arkhe-observability de apps/arkhe-custody deve falhar o gate.
+            custody_manifest = tmp_root / "apps/arkhe-custody/Cargo.toml"
+            custody_manifest.write_text(
+                '[package]\nname = "arkhe-custody"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\narkhe-telemetry = { workspace = true, features = ["http"] }\n',
+                encoding="utf-8",
+            )
+            obs_errors = ctd.check_runtime_service_deps(tmp_root)
+            self.assertTrue(
+                any("apps/arkhe-custody" in e and "arkhe-observability" in e for e in obs_errors),
+                f"esperava erro de arkhe-observability ausente, obtido: {obs_errors}",
+            )
+
+            # Remover arkhe-telemetry de orchestration/arkhe-attestation-daemon deve falhar o gate.
+            att_manifest = tmp_root / "orchestration/arkhe-attestation-daemon/Cargo.toml"
+            att_manifest.write_text(
+                '[package]\nname = "arkhe-attestation-daemon"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                "[dependencies]\narkhe-observability = { workspace = true, default-features = false }\n",
+                encoding="utf-8",
+            )
+            tel_errors = ctd.check_runtime_service_deps(tmp_root)
+            self.assertTrue(
+                any(
+                    "orchestration/arkhe-attestation-daemon" in e and "arkhe-telemetry" in e
+                    for e in tel_errors
+                ),
+                f"esperava erro de arkhe-telemetry ausente, obtido: {tel_errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

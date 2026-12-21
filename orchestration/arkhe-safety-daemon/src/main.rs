@@ -96,6 +96,10 @@ struct Args {
     /// Caminho opcional de arquivo de E-stop de hardware para integração local.
     #[arg(long)]
     estop_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional para expor `/metrics` Prometheus em thread OS não-pinada (env `ARKHE_SAFETY_METRICS_BIND`).
+    #[arg(long)]
+    metrics_bind: Option<String>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -271,6 +275,21 @@ fn main() -> Result<(), String> {
         });
     }
 
+    // Inicia o servidor /metrics loopback ANTES de pin_current_thread_to_cpu para que a
+    // thread OS de scrapes herde a máscara não-pinada e nunca dispute o núcleo isolado nem
+    // o runtime Tokio single-threaded de segurança (CG-1).
+    let metrics_bind = arkhe_observability::resolve_loopback_metrics_bind(
+        args.metrics_bind.as_deref(),
+        Some("ARKHE_SAFETY_METRICS_BIND"),
+        None,
+    );
+    let metrics_handle = arkhe_observability::bootstrap_daemon_metrics_sync(
+        "arkhe-safety-daemon",
+        metrics_bind.as_deref(),
+    )
+    .map_err(|e| format!("falha ao iniciar servidor /metrics loopback: {e}"))?;
+    let metrics_addr = metrics_handle.as_ref().map(|h| h.local_addr().to_string());
+
     let isolcpus = read_system_isolcpus();
     let target_core = match args.cpu_core {
         Some(core) => core,
@@ -317,9 +336,14 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to build safety daemon runtime: {e}"))?;
 
-    rt.block_on(async move {
-        let telemetry =
-            arkhe_telemetry::init("arkhe-safety-daemon", "info,arkhe_safety_daemon=info").await?;
+    let run_result = rt.block_on(async move {
+        let telemetry = arkhe_telemetry::init_daemon_runtime(
+            arkhe_telemetry::RuntimeBootstrapConfig::new(
+                "arkhe-safety-daemon",
+                "info,arkhe_safety_daemon=info",
+            ),
+        )
+        .await?;
         let clock = Arc::new(SystemMonotonicClock::new());
         let ethercat_driver: Arc<dyn HardwareEStopDriver> =
             Arc::new(EtherCatHardwareEStopAdapter::new());
@@ -420,6 +444,7 @@ fn main() -> Result<(), String> {
                 "status": "ready",
                 "pinned_cpu": pinned_cpu as u64,
                 "socket": args.socket.display().to_string(),
+                "metrics_addr": metrics_addr,
                 "command_verifying_key_hex": hex::encode(command_verifying_key.as_bytes()),
                 "audit_verifying_key_hex": hex::encode(audit_signing_key.verifying_key().as_bytes()),
                 "audit_log": audit_log_path.display().to_string(),
@@ -429,5 +454,10 @@ fn main() -> Result<(), String> {
         arkhe_telemetry::shutdown_signal().await;
         telemetry.shutdown().await;
         Ok(())
-    })
+    });
+
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
+    }
+    run_result
 }

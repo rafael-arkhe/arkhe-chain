@@ -338,3 +338,58 @@ async fn axum_instrument_records_otlp_histograms_propagates_traceparent_and_pres
     tracer_provider.shutdown().unwrap();
     meter_provider.shutdown().unwrap();
 }
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn bootstrap_router_emits_ndjson_with_traceparent_trace_id_and_span_id() {
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let buffer = SharedBuffer::default();
+    let subscriber = tracing_subscriber::registry()
+        .with(JsonLogLayer::with_writer(
+            "bootstrap-http-test",
+            buffer.clone(),
+        ))
+        .with(
+            tracing_opentelemetry::layer()
+                .with_tracer(tracer_provider.tracer("bootstrap-http-test")),
+        );
+
+    let app = arkhe_telemetry::bootstrap_router(
+        Router::new().route("/v1/ping", get(|| async { "pong" })),
+    );
+
+    let resp = app
+        .oneshot(
+            Request::get("/v1/ping")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+    let raw = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let line = raw
+        .lines()
+        .find(|l| l.contains("http request completed"))
+        .expect("linha NDJSON de conclusão HTTP esperada");
+    let parsed: serde_json::Value = serde_json::from_str(line).expect("NDJSON válido");
+    assert_eq!(parsed["service"], "bootstrap-http-test");
+    assert_eq!(parsed["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    let span_id = parsed["span_id"].as_str().expect("span_id presente");
+    assert_eq!(span_id.len(), 16);
+
+    tracer_provider.shutdown().unwrap();
+}

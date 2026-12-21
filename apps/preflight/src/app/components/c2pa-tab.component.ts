@@ -122,12 +122,14 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
               <!-- Dynamic Manifest Inspector Body -->
               @if (card.inspectState === 'inspecting' || card.verified.integrity === 'scanning') {
-                <!-- Scanning State -->
+                <!-- Scanning State (structured loading contract) -->
                 <div
                   [attr.data-testid]="'c2pa-state-scanning-' + card.target"
-                  class="rounded-xl bg-slate-950/70 border border-amber-500/30 p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[240px]">
-                  <div class="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
-                    <mat-icon class="text-2xl animate-pulse" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
+                  data-loading-state="loading"
+                  aria-busy="true"
+                  class="craft-loading-panel rounded-xl p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-amber-950 border border-amber-500 flex items-center justify-center text-amber-300">
+                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
                   </div>
                   <div class="space-y-1">
                     <p class="text-sm font-semibold text-white">Analisando manifesto C2PA…</p>
@@ -138,6 +140,10 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                       }
                       .
                     </p>
+                  </div>
+                  <div class="w-full max-w-xs space-y-2 pt-2" aria-hidden="true">
+                    <span class="craft-skeleton w-full h-3"></span>
+                    <span class="craft-skeleton w-3/4 h-3 mx-auto"></span>
                   </div>
                 </div>
               } @else if (card.manifest; as manifest) {

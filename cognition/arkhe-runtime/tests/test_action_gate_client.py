@@ -157,14 +157,16 @@ def test_encode_execute_request_v2_calldata_encodes_htn_metadata_and_action_scop
     assert raw_exec[:4] == _EXECUTE_REQUEST_V2_SELECTOR
     assert (len(raw_exec) - 4) % 32 == 0
 
-    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 17..20 são actionScope..parentReceiptHash.
+    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 18..23 são actionScope..preregManifestDigest.
     body = raw_exec[4:]
     assert int.from_bytes(body[0:32], "big") == 32
     tuple_base = body[32:]
-    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
-    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
-    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 3
-    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == action_scope
+    assert "0x" + tuple_base[19 * 32 : 20 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big") == 3
+    assert "0x" + tuple_base[21 * 32 : 22 * 32].hex() == parent_receipt_hash
+    assert int.from_bytes(tuple_base[22 * 32 : 23 * 32], "big") == 0
+    assert "0x" + tuple_base[23 * 32 : 24 * 32].hex() == "0x" + ("00" * 32)
 
 
 def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatch: Any) -> None:
@@ -264,7 +266,56 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
     sent_raw = bytes.fromhex(send_call[0][2:])
     assert sent_raw[:4] == _EXECUTE_REQUEST_V2_SELECTOR
     tuple_base = sent_raw[4 + 32 :]
-    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
-    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
-    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 4
-    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == action_scope
+    assert "0x" + tuple_base[19 * 32 : 20 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big") == 4
+    assert "0x" + tuple_base[21 * 32 : 22 * 32].hex() == parent_receipt_hash
+    assert int.from_bytes(tuple_base[22 * 32 : 23 * 32], "big") == 0
+
+
+def test_encode_execute_action_with_bitllm_receipt_calldata_matches_g4_abi() -> None:
+    """Valida seletor e alinhamento ABI de `ActionGate.executeActionWithBitLlmReceipt` (G4)."""
+    from arkhe_runtime.action_gate_client import (
+        _EXECUTE_ACTION_WITH_BITLLM_RECEIPT_SELECTOR,
+        encode_execute_action_with_bitllm_receipt_calldata,
+    )
+    from arkhe_runtime.inference_envelope import (
+        BitLlmInferenceReceiptPayload,
+        compute_accounted_tokens,
+        compute_sha256_hex,
+    )
+
+    proposal_hash = keccak256_hex(b"proposal-bitllm-g4")
+    model_id = keccak256_hex(b"bitllm-model-v1")
+    weights = compute_sha256_hex(b"weights-v1")
+    response = b"bitllm-ok"
+    receipt = BitLlmInferenceReceiptPayload(
+        weights=weights,
+        response_bytes=response,
+        response_sha256=compute_sha256_hex(response),
+        prompt_tokens=80,
+        completion_tokens=20,
+        accounted_tokens=compute_accounted_tokens(80, 20),
+        client_signer="0x" + ("11" * 20),
+        server_signer="0x" + ("22" * 20),
+        client_sig=b"\x33" * 65,
+        server_sig=b"\x44" * 65,
+    )
+
+    calldata = encode_execute_action_with_bitllm_receipt_calldata(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=1,
+        prompt=b"prompt-g4",
+        signature=b"\x55" * 65,
+        pubkey=b"\x66" * 20,
+        bitllm_receipt=receipt,
+    )
+    raw = bytes.fromhex(calldata[2:])
+    assert raw[:4] == _EXECUTE_ACTION_WITH_BITLLM_RECEIPT_SELECTOR
+    assert (len(raw) - 4) % 32 == 0
+    body = raw[4:]
+    assert "0x" + body[0:32].hex() == proposal_hash
+    assert "0x" + body[32:64].hex() == model_id
+    assert int.from_bytes(body[64:96], "big") == 1
+    assert "0x" + body[6 * 32 : 7 * 32].hex() == SCHEME_ECDSA_SECP256K1_HEX

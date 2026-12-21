@@ -41,6 +41,7 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     let _ = std::fs::remove_file(journal_path_for_db(path));
+    let _ = std::fs::remove_file(format!("{}.rt-frame-shm", path.display()));
     let _ = std::fs::remove_file(kill_switch_shm_path_for_db(path));
 }
 
@@ -857,6 +858,7 @@ fn ethercat_aae_7_mismatched_joint_index_and_actuator_id_blocked_fail_closed() {
         applied_position_rad: 0.05,
         clamped: false,
         watchdog_stage: WatchdogStage::Nominal,
+        dual_channel_receipt_hash: None,
         payload: Vec::new(),
     };
     assert!(

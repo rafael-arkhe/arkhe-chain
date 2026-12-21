@@ -1,5 +1,6 @@
+use crate::bft::{EquivocationProof, ValidatorSet};
 use arkhe_core::Digest32;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use thiserror::Error;
@@ -13,6 +14,8 @@ pub const DEFAULT_MIN_VALIDATOR_BOND: u64 = 100_000;
 pub const DEFAULT_PROBATION_EPOCHS: u64 = 1;
 /// Tag de separação de domínio para o resumo canônico de snapshots de reputação.
 pub const REPUTATION_SNAPSHOT_DOMAIN: &str = "ARKHE:OPENCLAW:REPUTATION_SNAPSHOT:v1";
+/// Tag de separação de domínio para provas criptográficas de atualização de reputação anti-Sybil.
+pub const REPUTATION_PROOF_DOMAIN: &str = "ARKHE:OPENCLAW:REPUTATION_PROOF:v1";
 
 const DISPUTE_WEIGHT: u128 = 5;
 
@@ -45,6 +48,26 @@ pub enum ReputationError {
     SnapshotKeyMismatch,
     #[error("Erro de serialização CBOR canônica do snapshot de reputação: {0}")]
     SerializationError(String),
+    #[error("Chave pública Ed25519 inválida para o atestador da prova de reputação")]
+    InvalidAttestorPubkey,
+    #[error("Assinatura Ed25519 inválida ou corrompida na prova de reputação")]
+    InvalidProofSignature,
+    #[error(
+        "Auto-atestação proibida: o validador não pode assinar a própria elevação de reputação"
+    )]
+    SelfAttestationForbidden,
+    #[error("Contagem de eventos na prova de reputação deve ser estritamente maior que zero")]
+    ZeroProofCount,
+    #[error("Prova de equivocação rejeitada para atualização de reputação: {0}")]
+    EquivocationProofRejected(String),
+    #[error("Cadeia divergente na prova de reputação: esperado '{expected}', obtido '{actual}'")]
+    ProofChainMismatch { expected: String, actual: String },
+    #[error("Época divergente na prova de reputação: esperado {expected}, obtido {actual}")]
+    ProofEpochMismatch { expected: u64, actual: u64 },
+    #[error("Atestador não autorizado para assinar prova de reputação nesta época")]
+    UnauthorizedAttestor,
+    #[error("Prova de reputação {0} já foi aplicada anteriormente (replay bloqueado)")]
+    ReplayedReputationProof(Digest32),
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -444,6 +467,27 @@ impl AgentReputationTracker {
         self.reputations.get_mut(validator_pubkey)
     }
 
+    /// Aplica uma [`VerifiedReputationProof`] criptograficamente verificada ao registro
+    /// do validador inscrito, retornando referência imutável ao estado atualizado.
+    ///
+    /// Falha fechado se a prova falhar na revalidação ou se o validador não estiver inscrito.
+    pub fn apply_verified_proof(
+        &mut self,
+        proof: &VerifiedReputationProof,
+    ) -> Result<&AgentReputation, ReputationError> {
+        proof.verify()?;
+        let record = self
+            .reputations
+            .get_mut(proof.validator_pubkey())
+            .ok_or(ReputationError::ValidatorNotEnrolled)?;
+        match proof.kind() {
+            ReputationProofKind::InferenceSuccess { count } => record.record_successes(count),
+            ReputationProofKind::InferenceDispute { count } => record.record_disputes(count),
+            ReputationProofKind::EquivocationSlash => record.slash_equivocation(),
+        }
+        Ok(&*record)
+    }
+
     /// Retorna a reputação armazenada em bps ou `0` bps para chaves desconhecidas (fail-closed).
     pub fn reputation_bps_or_default(&self, validator_pubkey: &ValidatorPubkey) -> u32 {
         self.reputations
@@ -715,6 +759,298 @@ impl ReputationStateSnapshot {
 
     pub fn is_slashed(&self, validator_pubkey: &ValidatorPubkey) -> bool {
         self.equivocation_slashes(validator_pubkey) > 0
+    }
+}
+
+/// Amostra observacional de telemetria de peer (não assinada / não confiável).
+///
+/// Tipo estritamente disjunto de [`VerifiedReputationProof`]: serve exclusivamente
+/// para observabilidade operacional (latência, disponibilidade, contadores locais
+/// reportados) e **jamais** concede acesso à mutação de `reputation_bps` ou à
+/// elegibilidade anti-Sybil em votação BFT.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTelemetrySample {
+    pub peer_pubkey: ValidatorPubkey,
+    pub epoch: u64,
+    pub observed_latency_ms: u64,
+    pub reported_successes: u64,
+    pub reported_disputes: u64,
+    pub observed_at_unix: u64,
+}
+
+/// Classe de evento de reputação autenticado criptograficamente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReputationProofKind {
+    /// Inferências bem-sucedidas atestadas criptograficamente (`count >= 1`).
+    InferenceSuccess { count: u64 },
+    /// Inferências contestadas atestadas criptograficamente (`count >= 1`).
+    InferenceDispute { count: u64 },
+    /// Corte por equivocação BFT respaldado por [`EquivocationProof`] verificado.
+    EquivocationSlash,
+}
+
+#[derive(Serialize)]
+struct ReputationClaimSigningPayload<'a> {
+    chain_id: &'a str,
+    epoch: u64,
+    validator_pubkey: &'a ValidatorPubkey,
+    attestor_pubkey: &'a ValidatorPubkey,
+    kind: ReputationProofKind,
+    evidence_digest: &'a Digest32,
+    nonce: u64,
+}
+
+/// Declaração serializável de atualização de reputação assinada com Ed25519.
+///
+/// Por si só ainda representa entrada externa não verificada; deve ser validada
+/// por [`VerifiedReputationProof::verify_signed`] antes de alterar o estado anti-Sybil.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedReputationClaim {
+    pub chain_id: String,
+    pub epoch: u64,
+    pub validator_pubkey: ValidatorPubkey,
+    pub attestor_pubkey: ValidatorPubkey,
+    pub kind: ReputationProofKind,
+    pub evidence_digest: Digest32,
+    pub nonce: u64,
+    pub signature: Vec<u8>,
+}
+
+impl SignedReputationClaim {
+    /// Calcula o resumo canônico com separação de domínio [`REPUTATION_PROOF_DOMAIN`]
+    /// assinado pelo atestador Ed25519.
+    pub fn signing_digest(&self) -> Result<Digest32, ReputationError> {
+        let payload = ReputationClaimSigningPayload {
+            chain_id: &self.chain_id,
+            epoch: self.epoch,
+            validator_pubkey: &self.validator_pubkey,
+            attestor_pubkey: &self.attestor_pubkey,
+            kind: self.kind,
+            evidence_digest: &self.evidence_digest,
+            nonce: self.nonce,
+        };
+        let encoded = arkhe_core::to_canonical_cbor(&payload)
+            .map_err(|e| ReputationError::SerializationError(e.to_string()))?;
+        Ok(arkhe_core::hash_domain(REPUTATION_PROOF_DOMAIN, &encoded))
+    }
+
+    /// Constrói e assina uma declaração de reputação com a chave Ed25519 do atestador.
+    pub fn sign(
+        chain_id: impl Into<String>,
+        epoch: u64,
+        validator_pubkey: ValidatorPubkey,
+        kind: ReputationProofKind,
+        evidence_digest: Digest32,
+        nonce: u64,
+        attestor_key: &SigningKey,
+    ) -> Result<Self, ReputationError> {
+        let mut claim = Self {
+            chain_id: chain_id.into(),
+            epoch,
+            validator_pubkey,
+            attestor_pubkey: attestor_key.verifying_key().to_bytes(),
+            kind,
+            evidence_digest,
+            nonce,
+            signature: Vec::new(),
+        };
+        let digest = claim.signing_digest()?;
+        let sig: Signature = attestor_key.sign(digest.as_bytes());
+        claim.signature = sig.to_bytes().to_vec();
+        Ok(claim)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VerifiedReputationProofSource {
+    SignedClaim(SignedReputationClaim),
+    Equivocation(Box<EquivocationProof>),
+}
+
+/// Prova criptograficamente verificada para atualização de reputação anti-Sybil.
+///
+/// Tipo estritamente disjunto de [`PeerTelemetrySample`] e com campos privados:
+/// só pode ser instanciado após verificação estrita de assinatura Ed25519
+/// ([`Self::verify_signed`] / [`Self::sign_and_verify`]) ou verificação de
+/// [`EquivocationProof`] ([`Self::from_equivocation_proof`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedReputationProof {
+    chain_id: String,
+    epoch: u64,
+    validator_pubkey: ValidatorPubkey,
+    attestor_pubkey: Option<ValidatorPubkey>,
+    kind: ReputationProofKind,
+    evidence_digest: Digest32,
+    proof_digest: Digest32,
+    source: VerifiedReputationProofSource,
+}
+
+impl VerifiedReputationProof {
+    /// Verifica estritamente uma [`SignedReputationClaim`] Ed25519 e produz uma
+    /// [`VerifiedReputationProof`] imutável.
+    ///
+    /// Falha fechado se a chave do validador ou do atestador for inválida, se a
+    /// contagem for zero, se houver auto-atestação em [`ReputationProofKind::InferenceSuccess`],
+    /// se o tipo for [`ReputationProofKind::EquivocationSlash`] sem [`EquivocationProof`],
+    /// ou se `verify_strict` rejeitar a assinatura Ed25519.
+    pub fn verify_signed(claim: SignedReputationClaim) -> Result<Self, ReputationError> {
+        VerifyingKey::from_bytes(&claim.validator_pubkey)
+            .map_err(|_| ReputationError::InvalidValidatorPubkey)?;
+        let attestor_vk = VerifyingKey::from_bytes(&claim.attestor_pubkey)
+            .map_err(|_| ReputationError::InvalidAttestorPubkey)?;
+
+        match claim.kind {
+            ReputationProofKind::InferenceSuccess { count } => {
+                if count == 0 {
+                    return Err(ReputationError::ZeroProofCount);
+                }
+                if claim.attestor_pubkey == claim.validator_pubkey {
+                    return Err(ReputationError::SelfAttestationForbidden);
+                }
+            }
+            ReputationProofKind::InferenceDispute { count } => {
+                if count == 0 {
+                    return Err(ReputationError::ZeroProofCount);
+                }
+            }
+            ReputationProofKind::EquivocationSlash => {
+                return Err(ReputationError::EquivocationProofRejected(
+                    "corte por equivocação exige EquivocationProof verificado via from_equivocation_proof"
+                        .into(),
+                ));
+            }
+        }
+
+        let sig_bytes: [u8; 64] = claim
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| ReputationError::InvalidProofSignature)?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        let digest = claim.signing_digest()?;
+        attestor_vk
+            .verify_strict(digest.as_bytes(), &signature)
+            .map_err(|_| ReputationError::InvalidProofSignature)?;
+
+        Ok(Self {
+            chain_id: claim.chain_id.clone(),
+            epoch: claim.epoch,
+            validator_pubkey: claim.validator_pubkey,
+            attestor_pubkey: Some(claim.attestor_pubkey),
+            kind: claim.kind,
+            evidence_digest: claim.evidence_digest,
+            proof_digest: digest,
+            source: VerifiedReputationProofSource::SignedClaim(claim),
+        })
+    }
+
+    /// Assina e verifica imediatamente uma prova de reputação com a chave Ed25519 do atestador.
+    pub fn sign_and_verify(
+        chain_id: impl Into<String>,
+        epoch: u64,
+        validator_pubkey: ValidatorPubkey,
+        kind: ReputationProofKind,
+        evidence_digest: Digest32,
+        nonce: u64,
+        attestor_key: &SigningKey,
+    ) -> Result<Self, ReputationError> {
+        let claim = SignedReputationClaim::sign(
+            chain_id,
+            epoch,
+            validator_pubkey,
+            kind,
+            evidence_digest,
+            nonce,
+            attestor_key,
+        )?;
+        Self::verify_signed(claim)
+    }
+
+    /// Constrói uma [`VerifiedReputationProof`] a partir de uma [`EquivocationProof`]
+    /// validada contra `validator_set`.
+    pub fn from_equivocation_proof(
+        validator_set: &ValidatorSet,
+        proof: EquivocationProof,
+    ) -> Result<Self, ReputationError> {
+        proof
+            .verify(validator_set)
+            .map_err(|e| ReputationError::EquivocationProofRejected(e.to_string()))?;
+        let validator_pubkey =
+            *validator_set
+                .validators()
+                .get(&proof.voter_id)
+                .ok_or_else(|| {
+                    ReputationError::EquivocationProofRejected(format!(
+                        "validador '{}' ausente no ValidatorSet",
+                        proof.voter_id
+                    ))
+                })?;
+        Ok(Self {
+            chain_id: proof.chain_id.clone(),
+            epoch: proof.epoch,
+            validator_pubkey,
+            attestor_pubkey: None,
+            kind: ReputationProofKind::EquivocationSlash,
+            evidence_digest: proof.proof_hash,
+            proof_digest: proof.proof_hash,
+            source: VerifiedReputationProofSource::Equivocation(Box::new(proof)),
+        })
+    }
+
+    /// Revalida as invariantes criptográficas da prova em profundidade.
+    pub fn verify(&self) -> Result<(), ReputationError> {
+        match &self.source {
+            VerifiedReputationProofSource::SignedClaim(claim) => {
+                let rechecked = Self::verify_signed(claim.clone())?;
+                if rechecked.proof_digest != self.proof_digest {
+                    return Err(ReputationError::InvalidProofSignature);
+                }
+                Ok(())
+            }
+            VerifiedReputationProofSource::Equivocation(eq_proof) => {
+                if eq_proof.proof_hash != self.proof_digest {
+                    return Err(ReputationError::EquivocationProofRejected(
+                        "resumo da prova de equivocação divergente".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn chain_id(&self) -> &str {
+        &self.chain_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn validator_pubkey(&self) -> &ValidatorPubkey {
+        &self.validator_pubkey
+    }
+
+    pub fn attestor_pubkey(&self) -> Option<&ValidatorPubkey> {
+        self.attestor_pubkey.as_ref()
+    }
+
+    pub fn kind(&self) -> ReputationProofKind {
+        self.kind
+    }
+
+    pub fn evidence_digest(&self) -> Digest32 {
+        self.evidence_digest
+    }
+
+    pub fn proof_digest(&self) -> Digest32 {
+        self.proof_digest
+    }
+
+    pub fn equivocation_proof(&self) -> Option<&EquivocationProof> {
+        match &self.source {
+            VerifiedReputationProofSource::Equivocation(proof) => Some(proof),
+            VerifiedReputationProofSource::SignedClaim(_) => None,
+        }
     }
 }
 
@@ -995,5 +1331,94 @@ mod tests {
             tampered.validate(),
             Err(ReputationSnapshotError::ReputationStateRootMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn test_verified_reputation_proof_rejects_unsigned_forged_and_self_attested_claims() {
+        let validator_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let validator_pk = validator_sk.verifying_key().to_bytes();
+        let attestor_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+        let evidence = arkhe_core::hash_blake3(b"inference-evidence-1");
+
+        // 1. Declaração sem assinatura (telemetria / assinatura vazia) falha fechado
+        let unsigned_claim = SignedReputationClaim {
+            chain_id: "arkhe-test".into(),
+            epoch: 1,
+            validator_pubkey: validator_pk,
+            attestor_pubkey: attestor_sk.verifying_key().to_bytes(),
+            kind: ReputationProofKind::InferenceSuccess { count: 1 },
+            evidence_digest: evidence,
+            nonce: 1,
+            signature: Vec::new(),
+        };
+        assert_eq!(
+            VerifiedReputationProof::verify_signed(unsigned_claim),
+            Err(ReputationError::InvalidProofSignature)
+        );
+
+        // 2. Assinatura adulterada falha fechado
+        let mut tampered = SignedReputationClaim::sign(
+            "arkhe-test",
+            1,
+            validator_pk,
+            ReputationProofKind::InferenceSuccess { count: 1 },
+            evidence,
+            2,
+            &attestor_sk,
+        )
+        .unwrap();
+        tampered.signature[0] ^= 0xFF;
+        assert_eq!(
+            VerifiedReputationProof::verify_signed(tampered),
+            Err(ReputationError::InvalidProofSignature)
+        );
+
+        // 3. Auto-atestação do próprio validador para elevar reputação é bloqueada
+        assert_eq!(
+            VerifiedReputationProof::sign_and_verify(
+                "arkhe-test",
+                1,
+                validator_pk,
+                ReputationProofKind::InferenceSuccess { count: 5 },
+                evidence,
+                3,
+                &validator_sk,
+            ),
+            Err(ReputationError::SelfAttestationForbidden)
+        );
+
+        // 4. Contagem zero é rejeitada
+        assert_eq!(
+            VerifiedReputationProof::sign_and_verify(
+                "arkhe-test",
+                1,
+                validator_pk,
+                ReputationProofKind::InferenceSuccess { count: 0 },
+                evidence,
+                4,
+                &attestor_sk,
+            ),
+            Err(ReputationError::ZeroProofCount)
+        );
+
+        // 5. Prova válida assinada por atestador aplica corretamente no rastreador
+        let valid_proof = VerifiedReputationProof::sign_and_verify(
+            "arkhe-test",
+            1,
+            validator_pk,
+            ReputationProofKind::InferenceSuccess { count: 2 },
+            evidence,
+            5,
+            &attestor_sk,
+        )
+        .unwrap();
+
+        let mut tracker = AgentReputationTracker::new();
+        tracker
+            .enroll_validator(validator_pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        let updated = tracker.apply_verified_proof(&valid_proof).unwrap();
+        assert_eq!(updated.successful_inferences(), 2);
+        assert_eq!(updated.reputation_bps(), MAX_REPUTATION_BPS);
     }
 }

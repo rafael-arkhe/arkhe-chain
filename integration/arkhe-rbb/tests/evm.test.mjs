@@ -149,3 +149,35 @@ test('Rust signs a real hybrid checkpoint and its exact envelope is recorded by 
   assert.equal(event.args.checkpointId,'0x'+signed.checkpoint_id_hex);
   assert.equal(event.args.commitment,'0x'+signed.envelope_commitment_hex);
 });
+
+test('registry fixture rejects non-admin callers and non-1337 chainId',async t=>{
+  const {registry,operator,stranger,header}=await setup(t);
+  assert.equal(await registry.FIXTURE_CHAIN_ID(),1337n);
+  const unauthorizedSelector=registry.interface.getError('Unauthorized').selector;
+  const fixtureChainOnlySelector=registry.interface.getError('FixtureChainOnly').selector;
+  for(const caller of [stranger,operator]) {
+    await assert.rejects(
+      registry.connect(caller).setOrg.staticCall(header.org_id,await stranger.getAddress(),header.power,true),
+      err => (err?.data ?? err?.error?.data ?? '').startsWith(unauthorizedSelector)
+    );
+    await assert.rejects(
+      registry.connect(caller).setKeys.staticCall(header.org_id,1,header.ed25519_key_id,header.mldsa_key_id,1600000000,4102444800,true),
+      err => (err?.data ?? err?.error?.data ?? '').startsWith(unauthorizedSelector)
+    );
+  }
+  const wrongChain=ganache.provider({logging:{quiet:true},chain:{chainId:1338,hardfork:'shanghai'},wallet:{deterministic:true,totalAccounts:2}});
+  t.after(async()=>{ await wrongChain.disconnect(); });
+  const wrongProvider=new BrowserProvider(wrongChain);
+  const wrongAdmin=await wrongProvider.getSigner(0);
+  const wrongRegistry=await new ContractFactory(registryArtifact.abi,registryArtifact.evm.bytecode.object,wrongAdmin).deploy();
+  await wrongRegistry.waitForDeployment();
+  assert.equal(await wrongRegistry.admin(),await wrongAdmin.getAddress());
+  await assert.rejects(
+    wrongRegistry.setOrg.staticCall(header.org_id,await wrongAdmin.getAddress(),header.power,true),
+    err => (err?.data ?? err?.error?.data ?? '').startsWith(fixtureChainOnlySelector)
+  );
+  await assert.rejects(
+    wrongRegistry.setKeys.staticCall(header.org_id,1,header.ed25519_key_id,header.mldsa_key_id,1600000000,4102444800,true),
+    err => (err?.data ?? err?.error?.data ?? '').startsWith(fixtureChainOnlySelector)
+  );
+});

@@ -1019,8 +1019,6 @@ struct LedgerState {
     events: Vec<LedgerMeterEvent>,
     event_index: HashMap<(String, String), usize>,
     processed_webhooks: HashSet<String>,
-    #[allow(dead_code)]
-    processed_outcomes: BTreeMap<String, WebhookApplyOutcome>,
     invoices: BTreeMap<String, SettledInvoice>,
     accounts: BTreeMap<String, TenantBillingAccount>,
     customer_to_tenant: BTreeMap<String, String>,

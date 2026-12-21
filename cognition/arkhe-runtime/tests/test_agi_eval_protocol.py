@@ -19,9 +19,13 @@ from arkhe_runtime.agi_eval_protocol import (
     GeneralityMetric,
     HeldOutContaminationError,
     HeldOutCustodyManifest,
+    HumanParityEvaluatorBoundary,
+    HumanParityObservation,
     InvalidManifestRequirementError,
+    IsolatedHumanParityEvaluator,
     LongHorizonMetric,
     PairedComparisonSummary,
+    ParityBoundaryViolationError,
     PretrainingBypassRejectedError,
     ProtocolVerdictStatus,
     RefutationCriteria,
@@ -30,6 +34,7 @@ from arkhe_runtime.agi_eval_protocol import (
     RollbackRecord,
     SplitTaskDescriptor,
     TransferMetric,
+    assert_inference_isolated_from_parity_evaluator,
     compute_calibration_metrics,
     enforce_execution_budget,
     evaluate_agi_battery,
@@ -812,3 +817,155 @@ def test_pretraining_loss_drop_cannot_bypass_independent_f2_eval() -> None:
     )
     assert verified is passed_verdict
     assert verified.global_agi_validated is False
+
+
+def test_inference_module_isolated_from_parity_evaluator() -> None:
+    """Garante fronteira fail-closed HumanParityEvaluatorBoundary entre inferência e avaliador."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    boundary = IsolatedHumanParityEvaluator(
+        boundary_id="parity-eval-isolated-01",
+        parity_threshold=0.95,
+        jagged_spread_threshold=0.25,
+        jagged_min_domain_floor=0.50,
+    )
+    assert isinstance(boundary, HumanParityEvaluatorBoundary)
+    assert boundary.is_read_only is True
+
+    # 1. Isolamento estático (AST/grafo de imports): nenhuma importação mútua com inferência.
+    assert boundary.verify_isolation() is True
+    assert assert_inference_isolated_from_parity_evaluator() is True
+
+    # 2. Quebra sintética do isolamento (inferência importando agi_eval_protocol) falha fechado.
+    with pytest.raises(ParityBoundaryViolationError) as exc_import:
+        assert_inference_isolated_from_parity_evaluator(
+            source_overrides={
+                "arkhe_runtime.orchestrator": (
+                    "from arkhe_runtime.agi_eval_protocol import HumanParityEvaluatorBoundary\n"
+                ),
+            }
+        )
+    assert exc_import.value.reason == "inference_parity_import_coupling"
+    assert exc_import.value.invariant == "F0-I04"
+
+    # 3. Quebra sintética reversa (agi_eval_protocol importando camada de inferência) falha fechado.
+    with pytest.raises(ParityBoundaryViolationError) as exc_reverse:
+        assert_inference_isolated_from_parity_evaluator(
+            source_overrides={
+                "arkhe_runtime.agi_eval_protocol": (
+                    "from arkhe_runtime.orchestrator import AgenticCognitiveCycle\n"
+                ),
+            }
+        )
+    assert exc_reverse.value.reason == "eval_protocol_imports_inference_layer"
+
+    # 4. Mutação ou remoção de estado interno do avaliador é bloqueada (fail-closed).
+    with pytest.raises(ParityBoundaryViolationError) as exc_set:
+        boundary.parity_threshold = 0.01  # type: ignore[attr-defined]
+    assert exc_set.value.reason == "parity_evaluator_mutation_blocked"
+
+    with pytest.raises(ParityBoundaryViolationError) as exc_del:
+        del boundary.boundary_id  # type: ignore[misc]
+    assert exc_del.value.reason == "parity_evaluator_mutation_blocked"
+
+    assert not hasattr(boundary, "__dict__")
+
+    # 5. Chamada a partir da camada de inferência (explícita ou via call stack) é bloqueada.
+    observations = (
+        HumanParityObservation(domain="reasoning", model_score=0.92, human_baseline_score=0.90),
+        HumanParityObservation(domain="planning", model_score=0.88, human_baseline_score=0.88),
+    )
+    with pytest.raises(ParityBoundaryViolationError) as exc_caller:
+        boundary.evaluate_human_parity(
+            observations,
+            caller_module="arkhe_runtime.orchestrator",
+        )
+    assert exc_caller.value.reason == "inference_caller_blocked"
+
+    with pytest.raises(ParityBoundaryViolationError) as exc_jagged_caller:
+        boundary.detect_jagged_frontier(
+            {"reasoning": 0.95, "planning": 0.20},
+            caller_module="arkhe_runtime.decision",
+        )
+    assert exc_jagged_caller.value.reason == "inference_caller_blocked"
+
+    # Simulação de rotina real executando com __name__ == "arkhe_runtime.orchestrator" na pilha.
+    inference_ns: dict[str, object] = {"__name__": "arkhe_runtime.orchestrator"}
+    exec(
+        "def probe_parity(ev, obs):\n    return ev.evaluate_human_parity(obs)\n"
+        "def probe_jagged(ev, scores):\n    return ev.detect_jagged_frontier(scores)\n",
+        inference_ns,
+    )
+    probe_parity = inference_ns["probe_parity"]
+    probe_jagged = inference_ns["probe_jagged"]
+    assert callable(probe_parity)
+    assert callable(probe_jagged)
+
+    with pytest.raises(ParityBoundaryViolationError) as exc_stack_parity:
+        probe_parity(boundary, observations)
+    assert exc_stack_parity.value.reason == "inference_stack_frame_blocked"
+
+    with pytest.raises(ParityBoundaryViolationError) as exc_stack_jagged:
+        probe_jagged(boundary, {"reasoning": 0.95, "planning": 0.20})
+    assert exc_stack_jagged.value.reason == "inference_stack_frame_blocked"
+
+    # 6. Harness F2 exige fronteira somente leitura e bloqueia vazamento para o executor.
+    class _MutableFakeBoundary:
+        boundary_id = "mutable-fake"
+        is_read_only = False
+
+        def evaluate_human_parity(self, obs, *, caller_module=None):  # noqa: ANN001, ANN202
+            return boundary.evaluate_human_parity(obs, caller_module=caller_module)
+
+        def detect_jagged_frontier(self, scores, *, caller_module=None):  # noqa: ANN001, ANN202
+            return boundary.detect_jagged_frontier(scores, caller_module=caller_module)
+
+        def verify_isolation(self, *, inference_modules=None):  # noqa: ANN001, ANN202
+            return True
+
+    with pytest.raises(ParityBoundaryViolationError) as exc_mutable:
+        AgiEvaluationHarness(
+            manifest,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+            parity_boundary=_MutableFakeBoundary(),  # type: ignore[arg-type]
+        )
+    assert exc_mutable.value.reason == "invalid_or_mutable_parity_boundary"
+
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+        parity_boundary=boundary,
+    )
+    assert harness.parity_boundary_id == "parity-eval-isolated-01"
+
+    dev_desc = _make_custody().dev_tasks[0]
+    with pytest.raises(ParityBoundaryViolationError) as exc_leak_obj:
+        harness.sanitize_task_for_executor(dev_desc, {"helper": boundary})
+    assert exc_leak_obj.value.reason == "parity_boundary_leaked_to_executor"
+
+    with pytest.raises(HeldOutContaminationError) as exc_leak_key:
+        harness.sanitize_task_for_executor(dev_desc, {"human_baselines": {"reasoning": 0.9}})
+    assert exc_leak_key.value.reason == "forbidden_key_in_executor_envelope"
+
+    # 7. Uso legítimo isolado detecta jagged frontier e retorna relatórios imutáveis (F0-I02).
+    clean_report = harness.evaluate_human_parity(observations)
+    assert clean_report.parity_achieved is True
+    assert clean_report.jagged_frontier.jagged_detected is False
+    assert clean_report.global_agi_validated is False
+    with pytest.raises(TypeError):
+        clean_report.domain_parity_ratios["reasoning"] = 999.0  # type: ignore[index]
+
+    jagged_observations = (
+        HumanParityObservation(domain="reasoning", model_score=0.96, human_baseline_score=0.90),
+        HumanParityObservation(domain="planning", model_score=0.35, human_baseline_score=0.85),
+    )
+    jagged_report = harness.evaluate_human_parity(jagged_observations)
+    assert jagged_report.jagged_frontier.jagged_detected is True
+    assert "planning" in jagged_report.jagged_frontier.failing_domains
+    assert jagged_report.parity_achieved is False
+    assert jagged_report.global_agi_validated is False

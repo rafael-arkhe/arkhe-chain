@@ -85,9 +85,13 @@ def attach_signature_metadata(
     cosign_bundle_path: str | None = None,
     public_key_id: str | None = None,
     signature_hex: str | None = None,
+    git_commit: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Attach canonical signature envelope metadata (digest computed over canonical payload)."""
     bundle = {k: v for k, v in payload.items() if k != "signature"}
+    resolved_commit = git_commit or bundle.get("commit_sha") or bundle.get("target_commit_sha")
     sig: dict[str, Any] = {
         "schema": ev.SIGNATURE_SCHEMA,
         "signature_scheme": signature_scheme,
@@ -95,6 +99,12 @@ def attach_signature_metadata(
         "signer_identity": signer_identity,
         "signed_at_utc": signed_at_utc or _utc_now_iso(),
     }
+    if resolved_commit is not None:
+        sig["git_commit"] = resolved_commit
+    if workload_id is not None:
+        sig["workload_id"] = workload_id
+    if trusted_base_manifest_sha256 is not None:
+        sig["trusted_base_manifest_sha256"] = trusted_base_manifest_sha256
     if signature_scheme == "cosign-oidc-bundle-v0.3":
         if oidc_issuer:
             sig["oidc_issuer"] = oidc_issuer
@@ -125,7 +135,10 @@ def build_m1_bundle_from_report(
     signature_hex: str | None = None,
     signed_at_utc: str | None = None,
     packages_cognitive_modules: bool = False,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
     prereg_manifest_ref: dict[str, Any] | None = None,
+    trusted_base_manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate a submitted Gate 0 report via canonical verifier and build an M1 evidence bundle."""
     verifier = _load_canonical_gate0_verifier(root)
@@ -170,6 +183,8 @@ def build_m1_bundle_from_report(
     }
     if prereg_manifest_ref is not None:
         payload[ev.PREREG_MANIFEST_REF_KEY] = prereg_manifest_ref
+    if trusted_base_manifest is not None:
+        payload[ev.TRUSTED_BASE_MANIFEST_KEY] = trusted_base_manifest
     bundle = attach_signature_metadata(
         payload,
         signature_scheme=signature_scheme,
@@ -180,8 +195,79 @@ def build_m1_bundle_from_report(
         cosign_bundle_path=cosign_bundle_path,
         public_key_id=public_key_id,
         signature_hex=signature_hex,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
     return bundle, report_check
+
+
+def build_m4_bundle(
+    *,
+    invoice_id: str,
+    payer_organization: str,
+    payment_reference: str,
+    settlement_adapter: str,
+    settled_at_utc: str,
+    production_receipt_id: str,
+    trust_root_purpose: str,
+    witness: str,
+    prereg_manifest_ref: dict[str, Any],
+    trusted_base_manifest: dict[str, Any],
+    signature_scheme: str = "cosign-oidc-bundle-v0.3",
+    signer_identity: str = "",
+    oidc_issuer: str | None = None,
+    certificate_identity: str | None = None,
+    cosign_bundle_path: str | None = None,
+    public_key_id: str | None = None,
+    signature_hex: str | None = None,
+    signed_at_utc: str | None = None,
+    packages_cognitive_modules: bool = False,
+    acal_epistemic_attestation: dict[str, Any] | None = None,
+    epistemic_label: str | None = None,
+    git_commit: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Build an arkhe-evidence-m4-payment/v1 bundle with explicit TCB manifest and prereg ref."""
+    payload: dict[str, Any] = {
+        "schema": ev.SCHEMA_M4,
+        "authority": False,
+        "gate": "M4",
+        "invoice_id": invoice_id,
+        "invoice_status": "issued",
+        "collects_payment": True,
+        "payer_organization": payer_organization,
+        "payment_reference": payment_reference,
+        "settlement_adapter": settlement_adapter,
+        "settled_at_utc": settled_at_utc,
+        "production_receipt_id": production_receipt_id,
+        "production_receipt_overall": "PASS",
+        "trust_root_purpose": trust_root_purpose,
+        "reconcile_ok": True,
+        "witness": witness,
+        "packages_cognitive_modules": bool(packages_cognitive_modules),
+        ev.PREREG_MANIFEST_REF_KEY: prereg_manifest_ref,
+        ev.TRUSTED_BASE_MANIFEST_KEY: trusted_base_manifest,
+    }
+    if epistemic_label is not None:
+        payload["epistemic_label"] = epistemic_label
+    if acal_epistemic_attestation is not None:
+        payload["acal_epistemic_attestation"] = acal_epistemic_attestation
+    return attach_signature_metadata(
+        payload,
+        signature_scheme=signature_scheme,
+        signer_identity=signer_identity or witness,
+        signed_at_utc=signed_at_utc,
+        oidc_issuer=oidc_issuer,
+        certificate_identity=certificate_identity,
+        cosign_bundle_path=cosign_bundle_path,
+        public_key_id=public_key_id,
+        signature_hex=signature_hex,
+        git_commit=git_commit,
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
+    )
 
 
 def build_salesforce_bundle_from_validation(
@@ -194,6 +280,8 @@ def build_salesforce_bundle_from_validation(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-salesforce-sandbox/v1 bundle from validate-sandbox.py output."""
     raw = json.loads(validation_json.read_text(encoding="utf-8"))
@@ -225,6 +313,9 @@ def build_salesforce_bundle_from_validation(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -244,6 +335,8 @@ def build_windows_bundle(
     cosign_bundle_path: str | None = None,
     executed_at_utc: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-windows-release/v1 bundle from verified Windows release outputs."""
     payload: dict[str, Any] = {
@@ -269,6 +362,9 @@ def build_windows_bundle(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -286,6 +382,8 @@ def build_podman_bundle_from_report(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-podman-containment/v1 bundle from runtime_containment.py verify report."""
     raw = json.loads(report_json.read_text(encoding="utf-8"))
@@ -342,6 +440,9 @@ def build_podman_bundle_from_report(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -355,6 +456,8 @@ def build_onprem_staging_bundle(
     certificate_identity: str = "",
     cosign_bundle_path: str | None = None,
     signed_at_utc: str | None = None,
+    workload_id: str | None = None,
+    trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an ephemeral_staging on-prem rehearsal bundle (NEVER closes customer_production)."""
     rehearsals = json.loads(rehearsals_json.read_text(encoding="utf-8"))
@@ -379,6 +482,9 @@ def build_onprem_staging_bundle(
         oidc_issuer=oidc_issuer,
         certificate_identity=certificate_identity,
         cosign_bundle_path=cosign_bundle_path,
+        git_commit=payload["target_commit_sha"],
+        workload_id=workload_id,
+        trusted_base_manifest_sha256=trusted_base_manifest_sha256,
     )
 
 
@@ -483,6 +589,25 @@ def ingest_verified_bundle(
         if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
             sig["cosign_bundle_path"] = dest_sigstore.name
 
+    copied_repl_sigstore: str | None = None
+    repl = raw.get(ev.REPLICATION_BUNDLE_FIELD)
+    if isinstance(repl, dict):
+        repl_sig = repl.get("signature")
+        if (
+            isinstance(repl_sig, dict)
+            and repl_sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3"
+            and isinstance(repl_sig.get("cosign_bundle_path"), str)
+            and repl_sig["cosign_bundle_path"].strip()
+        ):
+            repl_rel = repl_sig["cosign_bundle_path"]
+            repl_src = (bundle_path.parent / repl_rel).resolve()
+            if repl_src.is_file():
+                repl_dest = (ledger_subdir / repl_rel).resolve()
+                if repl_dest.is_relative_to(ledger_subdir.resolve()):
+                    repl_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(repl_src, repl_dest)
+                    copied_repl_sigstore = repl_dest.relative_to(root).as_posix()
+
     dest_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # Re-verify in-place inside evidence/release-ledger/ (fail-closed rollback on any mismatch)
@@ -491,6 +616,8 @@ def ingest_verified_bundle(
         dest_path.unlink(missing_ok=True)
         if copied_sigstore:
             (root / copied_sigstore).unlink(missing_ok=True)
+        if copied_repl_sigstore:
+            (root / copied_repl_sigstore).unlink(missing_ok=True)
         return {
             "ok": False,
             "ingested_path": None,
@@ -559,9 +686,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_m1.add_argument("--report", type=Path, required=True)
     p_m1.add_argument("--results-md", type=Path, default=None)
+    p_m1.add_argument("--prereg-manifest-ref", type=Path, default=None)
+    p_m1.add_argument("--trusted-base-manifest", type=Path, default=None)
     p_m1.add_argument("--root", type=Path, default=ROOT)
     p_m1.add_argument("--out", type=Path, required=True)
     _add_signature_args(p_m1)
+
+    p_m4 = sub.add_parser(
+        "build-m4",
+        help="Emit an arkhe-evidence-m4-payment/v1 bundle with TCB manifest and prereg ref.",
+    )
+    p_m4.add_argument("--invoice-id", required=True)
+    p_m4.add_argument("--payer-organization", required=True)
+    p_m4.add_argument("--payment-reference", required=True)
+    p_m4.add_argument("--settlement-adapter", required=True)
+    p_m4.add_argument("--settled-at-utc", required=True)
+    p_m4.add_argument("--production-receipt-id", required=True)
+    p_m4.add_argument("--trust-root-purpose", required=True)
+    p_m4.add_argument("--witness", required=True)
+    p_m4.add_argument("--prereg-manifest-ref", type=Path, required=True)
+    p_m4.add_argument("--trusted-base-manifest", type=Path, required=True)
+    p_m4.add_argument("--out", type=Path, required=True)
+    _add_signature_args(p_m4)
 
     p_sf = sub.add_parser(
         "build-salesforce",
@@ -634,10 +780,45 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result["ok"] else 1
 
     if args.command == "build-m1":
+        prereg_ref = (
+            json.loads(args.prereg_manifest_ref.read_text(encoding="utf-8"))
+            if args.prereg_manifest_ref
+            else None
+        )
+        tcb_manifest = (
+            json.loads(args.trusted_base_manifest.read_text(encoding="utf-8"))
+            if args.trusted_base_manifest
+            else None
+        )
         bundle, _ = build_m1_bundle_from_report(
             args.report.resolve(),
             root=args.root.resolve(),
             results_md=args.results_md.resolve() if args.results_md else None,
+            signature_scheme=args.signature_scheme,
+            signer_identity=args.signer_identity,
+            oidc_issuer=args.oidc_issuer,
+            certificate_identity=args.certificate_identity,
+            cosign_bundle_path=args.cosign_bundle_path,
+            public_key_id=args.public_key_id,
+            signature_hex=args.signature_hex,
+            signed_at_utc=args.signed_at_utc,
+            prereg_manifest_ref=prereg_ref,
+            trusted_base_manifest=tcb_manifest,
+        )
+    elif args.command == "build-m4":
+        prereg_ref = json.loads(args.prereg_manifest_ref.read_text(encoding="utf-8"))
+        tcb_manifest = json.loads(args.trusted_base_manifest.read_text(encoding="utf-8"))
+        bundle = build_m4_bundle(
+            invoice_id=args.invoice_id,
+            payer_organization=args.payer_organization,
+            payment_reference=args.payment_reference,
+            settlement_adapter=args.settlement_adapter,
+            settled_at_utc=args.settled_at_utc,
+            production_receipt_id=args.production_receipt_id,
+            trust_root_purpose=args.trust_root_purpose,
+            witness=args.witness,
+            prereg_manifest_ref=prereg_ref,
+            trusted_base_manifest=tcb_manifest,
             signature_scheme=args.signature_scheme,
             signer_identity=args.signer_identity,
             oidc_issuer=args.oidc_issuer,
