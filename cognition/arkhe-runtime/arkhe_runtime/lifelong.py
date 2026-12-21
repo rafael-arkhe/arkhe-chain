@@ -19,13 +19,14 @@ three things, in this order:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 from urllib import request as urllib_request
 
 import numpy as np
@@ -618,6 +619,97 @@ class MetacognitiveGateSubmissionAdapter:
             "calldata_hex": "0x" + submission.calldata.hex(),
             "transport_result": transport_result,
         }
+
+
+def compute_task_schema_digest(
+    domain_id: str,
+    feature_names: Sequence[str],
+    *,
+    input_dim: int | None = None,
+    version: str = "v1",
+) -> str:
+    """Calcula o digest SHA-256 canônico do esquema de representação de uma tarefa."""
+    cleaned_domain = domain_id.strip() if isinstance(domain_id, str) else ""
+    if not cleaned_domain:
+        raise ValueError("`domain_id` deve ser uma string não vazia")
+    cleaned_features = tuple(str(name).strip() for name in feature_names if str(name).strip())
+    if not cleaned_features:
+        raise ValueError("`feature_names` deve conter ao menos um identificador de canal")
+    resolved_dim = len(cleaned_features) if input_dim is None else int(input_dim)
+    if resolved_dim <= 0:
+        raise ValueError("`input_dim` deve ser estritamente positivo")
+    cleaned_version = version.strip() if isinstance(version, str) else ""
+    if not cleaned_version:
+        raise ValueError("`version` deve ser uma string não vazia")
+    canonical = json.dumps(
+        {
+            "domain_id": cleaned_domain,
+            "feature_names": list(cleaned_features),
+            "input_dim": resolved_dim,
+            "version": cleaned_version,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class CanonicalTaskEmbedding:
+    """Representação canônica unificada cross-tarefa compartilhada entre módulos cognitivos."""
+
+    domain_id: str
+    vector: tuple[float, ...]
+    schema_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.domain_id, str) or not self.domain_id.strip():
+            raise ValueError("`domain_id` do CanonicalTaskEmbedding deve ser não vazio")
+        if not isinstance(self.schema_digest, str) or not self.schema_digest.strip():
+            raise ValueError("`schema_digest` do CanonicalTaskEmbedding deve ser não vazio")
+        arr = np.asarray(self.vector, dtype=float)
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError("`vector` do CanonicalTaskEmbedding deve ser um vetor 1D não vazio")
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(
+                "`vector` do CanonicalTaskEmbedding deve conter apenas valores finitos"
+            )
+        object.__setattr__(self, "domain_id", self.domain_id.strip())
+        object.__setattr__(self, "schema_digest", self.schema_digest.strip())
+        object.__setattr__(self, "vector", tuple(float(v) for v in arr.tolist()))
+
+    @property
+    def input_dim(self) -> int:
+        return len(self.vector)
+
+    def as_array(self) -> np.ndarray:
+        return np.asarray(self.vector, dtype=float)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "domain_id": self.domain_id,
+            "vector": list(self.vector),
+            "schema_digest": self.schema_digest,
+        }
+
+
+@runtime_checkable
+class TaskStateEncoder(Protocol):
+    """Protocolo injetável que codifica observações de qualquer domínio em `CanonicalTaskEmbedding`."""
+
+    @property
+    def domain_id(self) -> str: ...
+
+    @property
+    def input_dim(self) -> int: ...
+
+    @property
+    def schema_digest(self) -> str: ...
+
+    def encode(
+        self, observation: Mapping[str, Any] | Sequence[float] | np.ndarray
+    ) -> CanonicalTaskEmbedding: ...
 
 
 class LifelongProjector:
