@@ -2,8 +2,9 @@
 """Exporta ABIs JSON determinísticos e versionados do AGIEVM Stage 0 via `forge inspect`.
 
 Uso:
-  python3 contracts/agievm/scripts/export_abis.py          # regenera contracts/agievm/abi/
-  python3 contracts/agievm/scripts/export_abis.py --check  # valida ausência de drift em CI
+  python3 contracts/agievm/scripts/export_abis.py                              # regenera contracts/agievm/abi/
+  python3 contracts/agievm/scripts/export_abis.py --check                      # valida ausência de drift em CI
+  python3 contracts/agievm/scripts/export_abis.py --check-breaking origin/main # bloqueia quebra de ABI contra base_ref
 """
 
 from __future__ import annotations
@@ -418,6 +419,204 @@ def diff_abi_compatibility(
     return diffs
 
 
+def _extract_abi_entries(raw_json: str, source_label: str) -> list[dict]:
+    """Extrai a lista `abi` de um arquivo JSON versionado (ou lista ABI direta)."""
+    parsed = json.loads(raw_json)
+    if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
+        return parsed["abi"]
+    if isinstance(parsed, list):
+        return parsed
+    raise ValueError(f"formato ABI JSON inválido em {source_label}")
+
+
+def _resolve_git_repo_root(start_dir: Path) -> Path | None:
+    proc = subprocess.run(
+        ["git", "-C", str(start_dir), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    root = proc.stdout.strip()
+    return Path(root).resolve() if root else None
+
+
+def check_breaking_against_ref(
+    base_ref: str,
+    *,
+    allow_breaking: bool = False,
+    abi_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Compara ABIs atuais em `abi_dir` contra `<base_ref>` via git em modo fail-closed."""
+    target_abi_dir = (abi_dir or ABI_DIR).resolve()
+    resolved_repo_root = (
+        repo_root.resolve() if repo_root is not None else _resolve_git_repo_root(target_abi_dir)
+    )
+    if resolved_repo_root is None:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"repositório git não encontrado para resolver base_ref '{base_ref}'",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    verify_proc = subprocess.run(
+        ["git", "-C", str(resolved_repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_proc.returncode != 0:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"base_ref inválido ou inacessível no git: '{base_ref}'",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    try:
+        abi_rel_dir = target_abi_dir.relative_to(resolved_repo_root).as_posix()
+    except ValueError as exc:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"diretório ABI fora do repositório git: {exc}",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    ls_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(resolved_repo_root),
+            "ls-tree",
+            "--name-only",
+            base_ref,
+            "--",
+            f"{abi_rel_dir}/",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_proc.returncode != 0:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"falha ao listar ABIs em {base_ref}:{abi_rel_dir}: {ls_proc.stderr.strip()}",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
+
+    base_paths = [
+        line.strip()
+        for line in ls_proc.stdout.splitlines()
+        if line.strip().endswith(".json") and Path(line.strip()).name != "manifest.json"
+    ]
+
+    all_diffs: list[AbiBreakingDiff] = []
+    contracts_checked = 0
+
+    for rel_path in sorted(base_paths):
+        filename = Path(rel_path).name
+        contract_name = Path(filename).stem
+        contracts_checked += 1
+
+        show_proc = subprocess.run(
+            ["git", "-C", str(resolved_repo_root), "show", f"{base_ref}:{rel_path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if show_proc.returncode != 0:
+            all_diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_INVALID_BASE_REF",
+                    contract=contract_name,
+                    kind="contract",
+                    signature=rel_path,
+                    detail=f"falha ao ler {base_ref}:{rel_path}",
+                )
+            )
+            continue
+
+        head_file = target_abi_dir / filename
+        if not head_file.is_file():
+            all_diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_CONTRACT_REMOVED",
+                    contract=contract_name,
+                    kind="contract",
+                    signature=filename,
+                    detail=f"arquivo ABI removido em relação a {base_ref}: {rel_path}",
+                )
+            )
+            continue
+
+        base_abi = _extract_abi_entries(show_proc.stdout, f"{base_ref}:{rel_path}")
+        head_abi = _extract_abi_entries(head_file.read_text(encoding="utf-8"), str(head_file))
+        all_diffs.extend(diff_abi_compatibility(contract_name, base_abi, head_abi))
+
+    all_diffs.sort(key=lambda item: (item.contract, item.kind, item.signature, item.code))
+
+    if not all_diffs:
+        status = "ok"
+        rc = 0
+    elif allow_breaking:
+        status = "breaking_allowed"
+        rc = 0
+    else:
+        status = "breaking_rejected"
+        rc = 1
+
+    report: dict[str, object] = {
+        "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+        "status": status,
+        "base_ref": base_ref,
+        "allow_breaking": allow_breaking,
+        "contracts_checked": contracts_checked,
+        "breaking_changes": [item.to_dict() for item in all_diffs],
+    }
+    return rc, report
+
+
 def render_contract_payload(contract_name: str, abi: list[dict]) -> tuple[str, str]:
     """Gera o conteúdo JSON versionado de um contrato e seu SHA-256 canônico."""
     abi_sha256 = hashlib.sha256(canonical_abi_bytes(abi)).hexdigest()
@@ -750,7 +949,40 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Valida se os arquivos versionados em contracts/agievm/abi/ e README.md estão sem drift.",
     )
+    parser.add_argument(
+        "--check-breaking",
+        metavar="BASE_REF",
+        default=None,
+        help="Compara funções, eventos e erros das ABIs atuais contra BASE_REF e bloqueia quebras retroativas.",
+    )
+    parser.add_argument(
+        "--allow-breaking",
+        action="store_true",
+        help=(
+            "Dispensa explícita para quebras de ABI em --check-breaking "
+            f"(acionada em CI apenas com label `{BREAKING_OVERRIDE_LABEL}`)."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.check_breaking is not None and not args.check:
+        rc, report = check_breaking_against_ref(
+            args.check_breaking,
+            allow_breaking=args.allow_breaking,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        if rc != 0:
+            print(
+                f"Falha no gate de compatibilidade ABI AGIEVM contra {args.check_breaking} "
+                f"(use --allow-breaking / label `{BREAKING_OVERRIDE_LABEL}` para dispensa explícita).",
+                file=sys.stderr,
+            )
+        elif report["status"] == "breaking_allowed":
+            print(
+                f"AVISO: quebras de ABI AGIEVM dispensadas explicitamente via --allow-breaking ({BREAKING_OVERRIDE_LABEL}).",
+                file=sys.stderr,
+            )
+        return rc
 
     expected_outputs, manifest_contracts = render_all()
 
@@ -779,6 +1011,13 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"ABIs AGIEVM verificados sem drift ({', '.join(CONTRACTS)}, manifest, m4-fork-config.json, README.md)."
         )
+        if args.check_breaking is not None:
+            rc, report = check_breaking_against_ref(
+                args.check_breaking,
+                allow_breaking=args.allow_breaking,
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return rc
         return 0
 
     ABI_DIR.mkdir(parents=True, exist_ok=True)
