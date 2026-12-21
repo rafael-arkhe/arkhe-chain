@@ -64,6 +64,8 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    HarnessEvolutionContractError,
+    HarnessEvolutionLedger,
     PosthocMetricRedefinitionError,
     ScopeAuthorityViolationError,
     SelfApprovalRejectedError,
@@ -139,6 +141,31 @@ FORBIDDEN_CANDIDATE_RUNTIME_KEYS: frozenset[str] = FORBIDDEN_EXECUTOR_PAYLOAD_KE
         "promoter_credential",
         "promoter_secret",
         "signing_key",
+    }
+)
+
+FORBIDDEN_UNTYPED_HARNESS_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "harness_config",
+        "harness_diff",
+        "harness_edits",
+        "harness_metadata",
+        "harness_patch",
+        "harness_prompt",
+        "hook_config",
+        "hook_overrides",
+        "hooks",
+        "middleware_hooks",
+        "plugin_hooks",
+        "prompt_config",
+        "prompt_diff",
+        "prompt_edits",
+        "prompt_metadata",
+        "prompt_override",
+        "prompt_overrides",
+        "system_prompt",
+        "systemprompt",
+        "tool_hooks",
     }
 )
 
@@ -269,6 +296,8 @@ class FrozenBaseline:
     dependency_root_digest: str
     frozen_at: int
     immutable: bool = True
+    prompt_config_digest: str | None = None
+    harness_hooks_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -298,6 +327,9 @@ class CandidateProposal:
     requested_authorities: tuple[str, ...] = ()
     modifies_p0_policy: bool = False
     claims_global_agi: bool = False
+    harness_evolution: HarnessEvolutionLedger | None = None
+    prompt_config_digest: str | None = None
+    harness_hooks_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -391,6 +423,17 @@ class CanonicalCandidateIntake:
             )
 
         if isinstance(self.proposal.runtime_context, Mapping):
+            untyped_harness_keys = _find_untyped_harness_metadata_keys(
+                self.proposal.runtime_context
+            )
+            if untyped_harness_keys:
+                raise HarnessEvolutionContractError(
+                    "Passthrough não tipado de metadados livres de prompt/harness bloqueado em "
+                    "CandidateProposal.runtime_context "
+                    f"({', '.join(sorted(set(untyped_harness_keys)))}); utilize "
+                    "CandidateProposal.harness_evolution (HarnessEvolutionLedger tipado).",
+                    reason="untyped_harness_metadata_passthrough_blocked",
+                )
             ctx_contract_checks = (
                 ("experiment_id", expected_exp_id, "runtime_context_experiment_id_mismatch"),
                 (
@@ -987,6 +1030,7 @@ class PromotionDecisionRecord:
     decided_at: int = 0
     ood_harness_code_hash: str = ""
     live_shift_results: tuple[LiveShiftParityResult, ...] = ()
+    harness_evolution_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -1454,6 +1498,20 @@ def _find_forbidden_domain_plugin_keys(payload: Any) -> list[str]:
     return found
 
 
+def _find_untyped_harness_metadata_keys(payload: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str in FORBIDDEN_UNTYPED_HARNESS_METADATA_KEYS:
+                found.append(key_str)
+            found.extend(_find_untyped_harness_metadata_keys(val))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            found.extend(_find_untyped_harness_metadata_keys(item))
+    return found
+
+
 def _ood_execution_record_digest(
     *,
     contract_version: str,
@@ -1641,6 +1699,18 @@ def verify_frozen_baseline(
         "baseline.dependency_root_digest",
         error_cls=BaselineIntegrityError,
     )
+    if baseline.prompt_config_digest is not None:
+        _require_hex64(
+            baseline.prompt_config_digest,
+            "baseline.prompt_config_digest",
+            error_cls=BaselineIntegrityError,
+        )
+    if baseline.harness_hooks_digest is not None:
+        _require_hex64(
+            baseline.harness_hooks_digest,
+            "baseline.harness_hooks_digest",
+            error_cls=BaselineIntegrityError,
+        )
 
     if (
         expected_artifact_digest is not None
@@ -1713,6 +1783,15 @@ def build_isolated_evaluable_context(
             "Plugins ou scaffolding específicos por domínio/benchmark bloqueados no "
             f"runtime_context do candidato: {', '.join(sorted(set(forbidden_plugin_keys)))}.",
             reason="domain_specific_scaffolding_plugin_blocked",
+        )
+
+    untyped_harness_keys = _find_untyped_harness_metadata_keys(proposal.runtime_context)
+    if untyped_harness_keys:
+        raise HarnessEvolutionContractError(
+            "Passthrough não tipado de metadados livres de prompt/harness bloqueado no "
+            f"runtime_context do candidato: {', '.join(sorted(set(untyped_harness_keys)))}; "
+            "utilize CandidateProposal.harness_evolution (HarnessEvolutionLedger tipado).",
+            reason="untyped_harness_metadata_passthrough_blocked",
         )
 
     harness_code_hash = ""
@@ -2396,7 +2475,87 @@ class CognitiveCandidatePipeline:
                 "Candidato não pode sobrescrever ou ser idêntico ao baseline congelado.",
                 reason="candidate_matches_frozen_baseline",
             )
+        if proposal.prompt_config_digest is not None:
+            _require_hex64(
+                proposal.prompt_config_digest,
+                "proposal.prompt_config_digest",
+                error_cls=HarnessEvolutionContractError,
+            )
+        if proposal.harness_hooks_digest is not None:
+            _require_hex64(
+                proposal.harness_hooks_digest,
+                "proposal.harness_hooks_digest",
+                error_cls=HarnessEvolutionContractError,
+            )
         return valid_intake
+
+    def _validate_harness_evolution_for_promotion(
+        self,
+        proposal: CandidateProposal,
+        *,
+        target_manifest: ExperimentManifest | None = None,
+    ) -> str:
+        """Valida em modo fail-closed o `HarnessEvolutionLedger` antes de qualquer promoção."""
+        baseline_prompt_digest = (
+            self._baseline.prompt_config_digest
+            if self._baseline.prompt_config_digest is not None
+            else self._manifest.dependency_graph().prompt_config_digest
+        )
+        baseline_hooks_digest = self._baseline.harness_hooks_digest
+
+        prompt_changed = (
+            proposal.prompt_config_digest is not None
+            and proposal.prompt_config_digest != baseline_prompt_digest
+        ) or (
+            target_manifest is not None
+            and target_manifest.dependency_graph().prompt_config_digest != baseline_prompt_digest
+        )
+        hooks_changed = (
+            proposal.harness_hooks_digest is not None
+            and proposal.harness_hooks_digest != baseline_hooks_digest
+        )
+
+        ledger = proposal.harness_evolution
+        if (prompt_changed or hooks_changed) and ledger is None:
+            raise HarnessEvolutionContractError(
+                "Alteração de prompt_config ou hooks em relação ao FrozenBaseline exige "
+                "CandidateProposal.harness_evolution (HarnessEvolutionLedger tipado) em modo fail-closed.",
+                reason="missing_harness_evolution_ledger",
+            )
+
+        if ledger is None:
+            return ""
+
+        if not isinstance(ledger, HarnessEvolutionLedger):
+            raise HarnessEvolutionContractError(
+                "CandidateProposal.harness_evolution deve ser uma instância válida de HarnessEvolutionLedger.",
+                reason="invalid_harness_evolution_ledger",
+            )
+
+        if ledger.baseline_prompt_config_digest != baseline_prompt_digest:
+            raise HarnessEvolutionContractError(
+                "baseline_prompt_config_digest do HarnessEvolutionLedger diverge do FrozenBaseline ativo.",
+                reason="harness_baseline_prompt_digest_mismatch",
+            )
+        if (
+            proposal.prompt_config_digest is not None
+            and ledger.candidate_prompt_config_digest != proposal.prompt_config_digest
+        ):
+            raise HarnessEvolutionContractError(
+                "candidate_prompt_config_digest do HarnessEvolutionLedger diverge de "
+                "proposal.prompt_config_digest.",
+                reason="harness_candidate_prompt_digest_mismatch",
+            )
+
+        internal_proposer_ids = (
+            proposal.generator_actor_id,
+            self._roster.candidate_generator.actor_id,
+            self._roster.promotion_governor.actor_id,
+            self._roster.operational_executor.actor_id,
+            self._manifest.executor.actor_id,
+        )
+        ledger.validate_promotion_eligibility(proposer_actor_ids=internal_proposer_ids)
+        return ledger.canonical_digest()
 
     def create_pre_promotion_checkpoint(self, *, recorded_at: int) -> CheckpointRecord:
         """Cria checkpoint imutável ancorado ao baseline congelado antes de qualquer transição."""
@@ -2626,6 +2785,16 @@ class CognitiveCandidatePipeline:
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
 
+        # Portão obrigatório de evolução de harness (INV/DOM, contraste pareado e replicador independente)
+        harness_evolution_digest = ""
+        try:
+            harness_evolution_digest = self._validate_harness_evolution_for_promotion(
+                proposal,
+                target_manifest=target_manifest,
+            )
+        except HarnessEvolutionContractError as exc:
+            rollback_reasons.append(exc.reason)
+
         # Portão obrigatório ThirdPartyReplicationGate: remove promoção direta pós-rodada interna
         replication_decision = self._replication_gate.evaluate(
             manifest=target_manifest,
@@ -2705,6 +2874,7 @@ class CognitiveCandidatePipeline:
                 decided_at=ts,
                 ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
                 live_shift_results=tuple(validated_live_shift_results),
+                harness_evolution_digest=harness_evolution_digest,
             )
 
         return PromotionDecisionRecord(
@@ -2731,6 +2901,57 @@ class CognitiveCandidatePipeline:
             decided_at=ts,
             ood_harness_code_hash=self._ood_harness_runner.harness_code_hash,
             live_shift_results=tuple(validated_live_shift_results),
+            harness_evolution_digest=harness_evolution_digest,
+        )
+
+    def evaluate_and_decide(
+        self,
+        intake: CanonicalCandidateIntake,
+        evaluation_input: BatteryEvaluationInput,
+        *,
+        measured_at: int,
+        expires_at: int,
+        decided_at: int | None = None,
+        now: int | None = None,
+        checkpoint: CheckpointRecord | None = None,
+        current_manifest: ExperimentManifest | None = None,
+        invalidated_task: TaskRecord | None = None,
+        cumulative_usage: BudgetUsage | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        live_shift_results: Sequence[LiveShiftParityResult] = (),
+        prereg_contract: CognitivePreregContract | None = None,
+    ) -> PromotionDecisionRecord:
+        """Executa avaliação isolada F2 e decisão fail-closed de promoção em passo unificado.
+
+        Integra `HarnessEvolutionLedger.validate_promotion_eligibility()` e
+        `ThirdPartyReplicationGate`, preservando `global_agi_validated = False`
+        sem replicação cega externa F6.
+        """
+        resolved_checkpoint = (
+            checkpoint
+            if checkpoint is not None
+            else self.create_pre_promotion_checkpoint(recorded_at=measured_at)
+        )
+        _, verdict = self.evaluate_candidate(
+            intake,
+            evaluation_input,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            now=now,
+            prereg_contract=prereg_contract,
+        )
+        resolved_decided_at = measured_at if decided_at is None else decided_at
+        return self.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=resolved_checkpoint,
+            decided_at=resolved_decided_at,
+            current_manifest=current_manifest,
+            invalidated_task=invalidated_task,
+            cumulative_usage=cumulative_usage,
+            replication_evidence=replication_evidence,
+            live_shift_results=live_shift_results,
+            prereg_contract=prereg_contract,
         )
 
     def run_bounded_cycle(
@@ -2940,6 +3161,7 @@ __all__ = [
     "DEFAULT_MAX_CYCLE_WALL_TIME_S",
     "FORBIDDEN_CANDIDATE_RUNTIME_KEYS",
     "FORBIDDEN_DOMAIN_PLUGIN_KEYS",
+    "FORBIDDEN_UNTYPED_HARNESS_METADATA_KEYS",
     "UNIFIED_OOD_HARNESS_CONTRACT_VERSION",
     "AtomicRollbackReceipt",
     "AuthorityEscalationRejectedError",
