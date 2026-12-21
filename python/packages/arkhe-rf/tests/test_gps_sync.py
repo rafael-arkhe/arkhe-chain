@@ -3,6 +3,7 @@
 import math
 
 import pytest
+
 from arkhe_rf.gps_sync import GPSSync, pps_next_second
 
 

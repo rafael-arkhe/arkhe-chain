@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+
 from arkhe_rf.config import ELF_FEATURE_DIM, SCHUMANN_FUNDAMENTAL_HZ
 from arkhe_rf.elf_loop import ELFLoop, schumann_feature_vector_size
 
