@@ -1,0 +1,167 @@
+# Threat Model STRIDE — P2P, Consenso On-Chain, Bridges e Signatários
+
+**Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
+**Escopo:** `p2p/crates/*` (`arkhe-afir`, `arkhe-openclaw`, `arkhe-omninode-client`), `kernel/arkhe-chain`, `contracts/ArkheValidityBridge.sol`, `contracts/agievm`, `contracts/cosmwasm/xclock-heartbeat-supervisor` e superfície relayer em `rafael-arkhe/quadratic-agi` (`packages/arkhe-juno-relayer`).  
+**Referências relacionadas:** [`docs/P2P-ARCHITECTURE-REVIEW.md`](../P2P-ARCHITECTURE-REVIEW.md) | [`docs/seguranca_chaves.md`](../seguranca_chaves.md) | [`docs/security/THREAT-MODEL-API-RAG-HTTP.md`](THREAT-MODEL-API-RAG-HTTP.md)
+
+## 1. Superfície, Ativos e Fronteiras de Confiança
+
+Este threat model consolida a superfície distribuída P2P, consenso e liquidação do kernel `arkhe-chain`, contratos inteligentes EVM/CosmWasm e a custódia/operação de signatários e relayers cross-chain.
+
+- **Ativos protegidos:**
+  - Chaves de assinatura Ed25519 (proponente/validador e remetente), chaves pós-quânticas ML-DSA-65 (`arkhe-afir`), e chaves de governança/multisig EVM (`ArkheValidityBridge.sol` e `contracts/agievm`).
+  - Integridade do estado canônico da cadeia (`kernel/arkhe-chain`), tip de consenso BFT, snapshots (`AKGCHNS7`) e provas de inclusão MMR.
+  - Recibos criptográficos `AFIR` (`arkhe-afir`) e integridade de chunks de tensores/artefatos (`arkhe-omninode-client`, CIDv1/BLAKE3).
+  - Decisões fail-closed dos contratos on-chain (`ActionGate.sol`, `ECDSAVerifier.sol`, `AegisPolicyRegistry.sol`, `ArkheValidityBridge.sol` e `xclock-heartbeat-supervisor`).
+  - Consistência de ancoragem e reconciliação de falhas no relayer `quadratic-agi/packages/arkhe-juno-relayer`.
+- **Fronteiras de confiança:**
+  1. Peers remotos não confiáveis -> `p2p/crates/l1-distribution/arkhe-omninode-client` (busca de chunks e verificação de CIDv1/BLAKE3).
+  2. Provedores de inferência/dados -> `p2p/crates/l2-provenance/arkhe-afir` (recibos ML-DSA-65, separação de domínios e blindagem de salt).
+  3. Validadores bizantinos -> `p2p/crates/l4-governance/arkhe-openclaw` e `kernel/arkhe-chain` (quórum BFT > 2/3, detecção de equivocação e parada `emergency.halt`).
+  4. Relayers e chamadores externos (`quadratic-agi/packages/arkhe-juno-relayer`) -> contratos on-chain (`contracts/ArkheValidityBridge.sol`, `contracts/agievm`, `contracts/cosmwasm/xclock-heartbeat-supervisor`).
+  5. Processo do nó / operador -> material criptográfico de assinatura e política de contingência ZK (`hold_for_absent_verifier`).
+
+## 2. Matriz STRIDE Verificável
+
+| ID | Categoria STRIDE | Ponto de entrada | Mitigação / controle principal | Teste executável | Responsável |
+|---|---|---|---|---|---|
+| `P2P-S-01` | `Spoofing` | Mensagens de assinatura ECDSA/EIP-1271 (`contracts/agievm`), recibos `AFIR` ML-DSA-65 (`arkhe-afir`) e transações/blocos (`kernel/arkhe-chain`) | Verificação estrita de assinatura com low-s/v (`ECDSAVerifier.sol`), separação de domínio em `arkhe-afir` e rejeição de proponente/remetente não autorizado em `kernel/arkhe-chain` | `contracts/agievm/test/EIP1271Verifier.t.sol`, `p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs`, `kernel/arkhe-chain/tests/c2_canonical_vote.rs` | Engenharia de Protocolo / Criptografia |
+| `P2P-T-01` | `Tampering` | Chunks de rede (`arkhe-omninode-client`), propostas BFT (`arkhe-openclaw`), blocos/forks (`kernel/arkhe-chain`) e liquidação ZK (`ArkheValidityBridge.sol`) | Verificação content-addressed BLAKE3/CIDv1, quórum BFT estrito sem substituição silenciosa de fork, e verificação de prova Groth16 antes de registrar `settledBlocks` | `p2p/crates/l1-distribution/arkhe-omninode-client/tests/libp2p_fetch.rs`, `p2p/crates/l4-governance/arkhe-openclaw/tests/golden_vectors.rs`, `kernel/arkhe-chain/tests/c1_reorg.rs`, `kernel/arkhe-chain/tests/validity_bridge.rs` | Engenharia P2P / Smart Contracts |
+| `P2P-R-01` | `Repudiation` | Submissão de recibos `AFIR`, pacotes de auditoria de cadeia e eventos de reconciliação/replay (`kernel/arkhe-chain` e `arkhe-juno-relayer`) | Recibos assinados em domínio canônico (`arkhe-afir`), `audit_bundle` verificável e `replay_log` determinístico com detecção de divergência | `p2p/crates/l2-provenance/arkhe-afir/tests/invariant_receipt_proofs.rs`, `kernel/arkhe-chain/tests/audit_bundle.rs`, `kernel/arkhe-chain/tests/replay_log.rs` | Engenharia de Protocolo / Auditoria |
+| `P2P-I-01` | `Information Disclosure` | Parâmetros de query string e metadados de requisição/resposta em `arkhe-afir::afir_retrieval` e exposição de chaves de signatário | Rejeição fail-closed de parâmetros de credencial (`token`, `apikey`, `api_key`, `access_token`), blindagem por salt BLAKE3 de 32 bytes e separação estrita de contexto | `p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs` | Engenharia de Criptografia / Segurança |
+| `P2P-D-01` | `Denial of Service` | Saturação de mempool/limites de bloco (`kernel/arkhe-chain`), falha de verificador ZK, e exaustão de gás ou ausência de heartbeat em `xclock-heartbeat-supervisor` | Limites determinísticos de mempool/bloco (`limits`), parada de emergência fail-closed (`emergency.halt`), contingência `hold_for_absent_verifier` e `ClockEndBlock` O(1) com jail por TTL expirado | `kernel/arkhe-chain/tests/limits.rs`, `kernel/arkhe-chain/tests/halt.rs`, `kernel/arkhe-chain/tests/contingency.rs`, `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs`, `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs` | Engenharia de Protocolo / SRE |
+| `P2P-E-01` | `Elevation of Privilege` | Chamadas privilegiadas em `ArkheValidityBridge.sol` (`setVerifier`), bypass de `ActionGate.sol` / `AegisPolicyRegistry.sol` e tentativa de `unjail` indevido no supervisor `x/clock` | `governance` imutável em `ArkheValidityBridge.sol`, portão fail-closed `ActionGate.sol` (`REJECTED_INDETERMINATE`), política `AegisPolicyRegistry.sol` e recuperação restrita a `Sudo(unjail)` pré-verificado | `kernel/arkhe-chain/tests/validity_bridge.rs`, `contracts/agievm/test/ActionGate.t.sol`, `contracts/agievm/test/AegisSafetyPlane.t.sol`, `contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs` | Segurança de Smart Contracts / Governança |
+
+## 3. Contrato Estruturado (Auditado em CI)
+
+```json stride-threat-model
+{
+  "schema_version": "1.0",
+  "surface": "P2P (L1-L4), Consenso On-Chain, Bridges EVM/CosmWasm e Signatários/Relayers",
+  "assets": [
+    "Chaves Ed25519 de validador/remetente, chaves ML-DSA-65 (arkhe-afir) e endereço governance imutável da bridge EVM",
+    "Estado canônico da cadeia, snapshots persistidos e trilhas de replay/auditoria (kernel/arkhe-chain)",
+    "Chunks de tensores/artefatos endereçados por conteúdo BLAKE3/CIDv1 (arkhe-omninode-client)",
+    "Recibos de inferência e entrega AFIR (arkhe-afir) e quórum BFT de governança (arkhe-openclaw)",
+    "Integridade de liquidação e supervisão on-chain (ArkheValidityBridge.sol, contracts/agievm, xclock-heartbeat-supervisor e arkhe-juno-relayer)"
+  ],
+  "trust_boundaries": [
+    "Peers P2P não confiáveis -> p2p/crates/l1-distribution/arkhe-omninode-client (fetch e verificação CIDv1/BLAKE3)",
+    "Provedores de inferência -> p2p/crates/l2-provenance/arkhe-afir (recibos ML-DSA-65 e blindagem de salt)",
+    "Validadores potencialmente bizantinos -> p2p/crates/l4-governance/arkhe-openclaw e kernel/arkhe-chain (quórum BFT > 2/3)",
+    "Relayers off-chain (quadratic-agi/packages/arkhe-juno-relayer) -> contratos EVM/CosmWasm (ArkheValidityBridge, ActionGate, xclock-heartbeat-supervisor)",
+    "Operador / ambiente de execução -> material de assinatura em memória vs requisito de custódia KMS/HSM"
+  ],
+  "external_refs": [
+    "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/relayer.py",
+    "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/crypto.py",
+    "quadratic-agi/packages/arkhe-juno-relayer/tests/test_relayer_crash_reconciliation.py",
+    "quadratic-agi/packages/arkhe-juno-relayer/tests/test_crypto_and_mmr.py"
+  ],
+  "threats": [
+    {
+      "id": "P2P-S-01",
+      "stride_category": "Spoofing",
+      "entry_point": "Submissão de assinaturas forjadas ou maleáveis em contracts/agievm, recibos AFIR (arkhe-afir) e votos/transações em kernel/arkhe-chain",
+      "mitigation_ref": [
+        "contracts/agievm/src/ECDSAVerifier.sol",
+        "p2p/crates/l2-provenance/arkhe-afir/src/verifier.rs",
+        "kernel/arkhe-chain/src/tx.rs"
+      ],
+      "verification_test": [
+        "contracts/agievm/test/EIP1271Verifier.t.sol",
+        "p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs",
+        "kernel/arkhe-chain/tests/c2_canonical_vote.rs"
+      ],
+      "residual_risk": "O nó kernel/arkhe-chain ainda mantém a chave Ed25519 do proponente em memória de processo; custódia não exportável em HSM/KMS FIPS 140-3 permanece requisito operacional de produção.",
+      "owner_role": "Engenharia de Protocolo"
+    },
+    {
+      "id": "P2P-T-01",
+      "stride_category": "Tampering",
+      "entry_point": "Entrega de chunks adulterados via rede P2P (arkhe-omninode-client), equivocação BFT (arkhe-openclaw / kernel/arkhe-chain) e prova inválida em ArkheValidityBridge.sol",
+      "mitigation_ref": [
+        "p2p/crates/l1-distribution/arkhe-omninode-client/src/cid.rs",
+        "p2p/crates/l4-governance/arkhe-openclaw/src/bft.rs",
+        "contracts/ArkheValidityBridge.sol"
+      ],
+      "verification_test": [
+        "p2p/crates/l1-distribution/arkhe-omninode-client/tests/libp2p_fetch.rs",
+        "p2p/crates/l4-governance/arkhe-openclaw/tests/golden_vectors.rs",
+        "kernel/arkhe-chain/tests/c1_reorg.rs",
+        "kernel/arkhe-chain/tests/validity_bridge.rs"
+      ],
+      "residual_risk": "Verificação de integridade rejeita bytes corrompidos, mas não prova disponibilidade futura nem resistência a ataques Sybil/eclipse sem diversidade real de operadores e peers.",
+      "owner_role": "Engenharia P2P / Smart Contracts"
+    },
+    {
+      "id": "P2P-R-01",
+      "stride_category": "Repudiation",
+      "entry_point": "Contestação de recibos AFIR emitidos (arkhe-afir), histórico de blocos (kernel/arkhe-chain) e envios cross-chain do relayer (quadratic-agi/packages/arkhe-juno-relayer)",
+      "mitigation_ref": [
+        "p2p/crates/l2-provenance/arkhe-afir/src/signer.rs",
+        "kernel/arkhe-chain/src/audit_bundle.rs",
+        "kernel/arkhe-chain/src/replay_log.rs"
+      ],
+      "verification_test": [
+        "p2p/crates/l2-provenance/arkhe-afir/tests/invariant_receipt_proofs.rs",
+        "kernel/arkhe-chain/tests/audit_bundle.rs",
+        "kernel/arkhe-chain/tests/replay_log.rs"
+      ],
+      "residual_risk": "Reconciliação após falha do relayer depende da persistência íntegra do ledger local e da ancoragem verificada em cadeia externa.",
+      "owner_role": "Engenharia de Protocolo"
+    },
+    {
+      "id": "P2P-I-01",
+      "stride_category": "Information Disclosure",
+      "entry_point": "Vazamento de credenciais em URLs/query strings e payloads sensíveis nos recibos AFIR (arkhe-afir::afir_retrieval)",
+      "mitigation_ref": [
+        "p2p/crates/l2-provenance/arkhe-afir/src/afir_retrieval.rs"
+      ],
+      "verification_test": [
+        "p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs"
+      ],
+      "residual_risk": "Blindagem por salt protege os hashes do recibo contra correlação trivial, mas metadados de transporte (IP/timing) e credenciais fora da lista de chaves conhecidas exigem higiene no cliente.",
+      "owner_role": "Segurança de Criptografia"
+    },
+    {
+      "id": "P2P-D-01",
+      "stride_category": "Denial of Service",
+      "entry_point": "Inundação do mempool (kernel/arkhe-chain), indisponibilidade do verificador ZK/RPC e ausência de heartbeat ou estouro de gás em xclock-heartbeat-supervisor",
+      "mitigation_ref": [
+        "kernel/arkhe-chain/src/halt.rs",
+        "kernel/arkhe-chain/src/contingency.rs",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/src/contract.rs"
+      ],
+      "verification_test": [
+        "kernel/arkhe-chain/tests/limits.rs",
+        "kernel/arkhe-chain/tests/halt.rs",
+        "kernel/arkhe-chain/tests/contingency.rs",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs"
+      ],
+      "residual_risk": "Parada fail-closed e jail por TTL preservam segurança em detrimento de vivacidade; recuperação operacional exige intervenção coordenada e redundância de validadores/relayers.",
+      "owner_role": "Engenharia de Protocolo / SRE"
+    },
+    {
+      "id": "P2P-E-01",
+      "stride_category": "Elevation of Privilege",
+      "entry_point": "Tentativa de troca não autorizada de verificador em ArkheValidityBridge.sol, bypass de ActionGate.sol / AegisPolicyRegistry.sol ou unjail não autorizado em xclock-heartbeat-supervisor",
+      "mitigation_ref": [
+        "contracts/ArkheValidityBridge.sol",
+        "contracts/agievm/src/ActionGate.sol",
+        "contracts/agievm/src/AegisPolicyRegistry.sol",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/src/contract.rs"
+      ],
+      "verification_test": [
+        "kernel/arkhe-chain/tests/validity_bridge.rs",
+        "contracts/agievm/test/ActionGate.t.sol",
+        "contracts/agievm/test/AegisSafetyPlane.t.sol",
+        "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs"
+      ],
+      "residual_risk": "O endereço imutável governance da bridge deve ser um multisig com timelock em produção; uma chave única comprometeria a atualização do verificador ZK.",
+      "owner_role": "Segurança de Smart Contracts"
+    }
+  ]
+}
+```

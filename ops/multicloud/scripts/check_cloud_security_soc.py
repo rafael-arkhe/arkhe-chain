@@ -12,10 +12,12 @@ Audita de forma fail-closed:
    - Security Groups (AWS) e NSGs (Azure) (rejeita ingress `0.0.0.0/0`, `::/0`, `*` ou `Internet`
      em portas sensíveis/administrativas, permitindo apenas 80/443 em LB público);
    - postura privada de clusters EKS/AKS.
-3. Stack Falco/SIEM e Prometheus em `ops/prometheus/`:
+3. Stack Falco/SIEM, Prometheus, Alertmanager e Playbooks IR em `ops/`:
    - validade sintática e cobertura das 5 regras de detecção em runtime Falco;
-   - alertas Prometheus correspondentes em `soc-security-rules.yml`;
-   - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`.
+   - alertas Prometheus correspondentes em `soc-security-rules.yml`, incluindo `runbook_url`
+     apontando para seção existente em `ops/runbooks/ir-playbooks.md` e metas `mttd_target`/`mttr_target`;
+   - wiring de `rule_files` e scrape `falco-exporter` em `prometheus.yml`;
+   - rota dedicada `soc="true"` / `pager="oncall-soc"` e receivers `soc-webhook-*` em `alertmanager.yml`.
 """
 
 from __future__ import annotations
@@ -773,12 +775,65 @@ def audit_terraform_iam_and_sg(infra_dir: Path, *, base: Path = ROOT) -> list[Fi
     return findings
 
 
-def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -> list[Finding]:
-    """Audita regras Falco/SIEM, alertas Prometheus SOC e wiring em prometheus.yml."""
+IR_PLAYBOOK_REL_PATH = "ops/runbooks/ir-playbooks.md"
+
+
+def _normalize_matcher(matcher: Any) -> str:
+    return re.sub(r"\s+", "", str(matcher).strip())
+
+
+def _collect_route_receivers(route_obj: dict[str, Any]) -> list[str]:
+    receivers: list[str] = []
+    rec = route_obj.get("receiver")
+    if isinstance(rec, str) and rec.strip():
+        receivers.append(rec.strip())
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            receivers.extend(_collect_route_receivers(sub))
+    return receivers
+
+
+def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    raw_matchers = route_obj.get("matchers") or []
+    norm_matchers = {_normalize_matcher(m) for m in raw_matchers} if isinstance(raw_matchers, list) else set()
+    if 'soc="true"' in norm_matchers and 'pager="oncall-soc"' in norm_matchers:
+        matched.append(route_obj)
+    for sub in route_obj.get("routes") or []:
+        if isinstance(sub, dict):
+            matched.extend(_find_soc_routes(sub))
+    return matched
+
+
+def audit_falco_and_prometheus_soc(
+    prometheus_dir: Path,
+    *,
+    base: Path = ROOT,
+    runbooks_dir: Path | None = None,
+) -> list[Finding]:
+    """Audita regras Falco/SIEM, alertas Prometheus SOC, playbooks IR e Alertmanager SOC."""
     findings: list[Finding] = []
     falco_path = prometheus_dir / "falco/arkhe-runtime-rules.yaml"
     soc_rules_path = prometheus_dir / "soc-security-rules.yml"
     prom_path = prometheus_dir / "prometheus.yml"
+    am_path = prometheus_dir / "alertmanager.yml"
+    resolved_runbooks_dir = runbooks_dir if runbooks_dir is not None else prometheus_dir.parent / "runbooks"
+    ir_playbook_path = resolved_runbooks_dir / "ir-playbooks.md"
+
+    ir_playbook_sections: set[str] | None = None
+    if not ir_playbook_path.is_file():
+        findings.append(
+            Finding(
+                "IR_PLAYBOOK_MISSING",
+                _rel(ir_playbook_path, base),
+                "Playbook IR versionado (`ops/runbooks/ir-playbooks.md`) ausente.",
+            )
+        )
+    else:
+        playbook_text = ir_playbook_path.read_text(encoding="utf-8")
+        ir_playbook_sections = set(
+            re.findall(r"^##\s+([A-Za-z0-9_.-]+)\s*$", playbook_text, flags=re.MULTILINE)
+        )
 
     # 1. Regras Falco
     found_falco_rules: set[str] = set()
@@ -949,6 +1004,51 @@ def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -
                                 f"Alerta `{alert_name}` deve definir `summary` e `description`.",
                             )
                         )
+                    runbook_url = str(annotations.get("runbook_url", "")).strip()
+                    if not runbook_url:
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_RUNBOOK_URL_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.runbook_url`.",
+                            )
+                        )
+                    else:
+                        prefix = f"{IR_PLAYBOOK_REL_PATH}#"
+                        if not runbook_url.startswith(prefix) or len(runbook_url) == len(prefix):
+                            findings.append(
+                                Finding(
+                                    "PROM_SOC_RUNBOOK_URL_INVALID",
+                                    _rel(soc_rules_path, base),
+                                    (
+                                        f"Alerta `{alert_name}` possui `runbook_url` inválido (`{runbook_url}`); "
+                                        f"esperado `{prefix}<AlertName>`."
+                                    ),
+                                )
+                            )
+                        elif ir_playbook_sections is not None:
+                            anchor = runbook_url[len(prefix) :]
+                            if anchor not in ir_playbook_sections:
+                                findings.append(
+                                    Finding(
+                                        "PROM_SOC_RUNBOOK_SECTION_MISSING",
+                                        _rel(ir_playbook_path, base),
+                                        (
+                                            f"Seção `## {anchor}` referenciada por `{alert_name}` "
+                                            "não encontrada em `ops/runbooks/ir-playbooks.md`."
+                                        ),
+                                    )
+                                )
+                    if not str(annotations.get("mttd_target", "")).strip() or not str(
+                        annotations.get("mttr_target", "")
+                    ).strip():
+                        findings.append(
+                            Finding(
+                                "PROM_SOC_SLA_TARGET_MISSING",
+                                _rel(soc_rules_path, base),
+                                f"Alerta `{alert_name}` deve definir `annotations.mttd_target` e `annotations.mttr_target`.",
+                            )
+                        )
 
             joined_exprs = "\n".join(all_exprs)
             for req_rule in REQUIRED_FALCO_RULES:
@@ -1031,6 +1131,100 @@ def audit_falco_and_prometheus_soc(prometheus_dir: Path, *, base: Path = ROOT) -
                             "Job `falco-exporter` em prometheus.yml deve declarar targets válidos.",
                         )
                     )
+
+    # 4. Rota dedicada SOC e receivers no alertmanager.yml
+    if not am_path.is_file():
+        findings.append(
+            Finding(
+                "AM_CONFIG_MISSING",
+                _rel(am_path, base),
+                "ops/prometheus/alertmanager.yml ausente.",
+            )
+        )
+    else:
+        try:
+            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            findings.append(
+                Finding(
+                    "AM_CONFIG_INVALID_YAML",
+                    _rel(am_path, base),
+                    f"YAML inválido em alertmanager.yml: {exc}",
+                )
+            )
+            am_cfg = None
+
+        if isinstance(am_cfg, dict):
+            top_route = am_cfg.get("route")
+            soc_routes = _find_soc_routes(top_route) if isinstance(top_route, dict) else []
+            if not soc_routes:
+                findings.append(
+                    Finding(
+                        "AM_SOC_ROUTE_MISSING",
+                        _rel(am_path, base),
+                        (
+                            'ops/prometheus/alertmanager.yml deve definir rota dedicada com matchers '
+                            '`soc="true"` e `pager="oncall-soc"`.'
+                        ),
+                    )
+                )
+
+            receivers_list = am_cfg.get("receivers") or []
+            receivers_by_name: dict[str, dict[str, Any]] = {
+                str(r.get("name", "")).strip(): r
+                for r in receivers_list
+                if isinstance(r, dict) and str(r.get("name", "")).strip()
+            }
+
+            routed_soc_receivers = sorted(
+                {
+                    rec
+                    for r in soc_routes
+                    for rec in _collect_route_receivers(r)
+                    if rec.startswith("soc-webhook-")
+                }
+            )
+            defined_soc_receivers = sorted(
+                name for name in receivers_by_name if name.startswith("soc-webhook-")
+            )
+            if not routed_soc_receivers or not defined_soc_receivers:
+                findings.append(
+                    Finding(
+                        "AM_SOC_RECEIVER_MISSING",
+                        _rel(am_path, base),
+                        (
+                            "ops/prometheus/alertmanager.yml deve rotear alertas SOC para receivers "
+                            "dedicados `soc-webhook-*` definidos em `receivers`."
+                        ),
+                    )
+                )
+            else:
+                for rec_name in routed_soc_receivers:
+                    rec_cfg = receivers_by_name.get(rec_name)
+                    if not rec_cfg:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_MISSING",
+                                _rel(am_path, base),
+                                f"Receiver SOC roteado `{rec_name}` não está definido em `receivers`.",
+                            )
+                        )
+                        continue
+                    webhooks = rec_cfg.get("webhook_configs") or []
+                    has_http_url = any(
+                        isinstance(wh, dict)
+                        and isinstance(wh.get("url"), str)
+                        and wh["url"].startswith(("http://", "https://"))
+                        for wh in webhooks
+                    )
+                    if not has_http_url:
+                        findings.append(
+                            Finding(
+                                "AM_SOC_RECEIVER_INVALID",
+                                _rel(am_path, base),
+                                f"Receiver SOC `{rec_name}` deve configurar `webhook_configs` com URL HTTP(S).",
+                            )
+                        )
 
     return findings
 

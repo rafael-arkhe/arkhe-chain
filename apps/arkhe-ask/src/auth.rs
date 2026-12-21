@@ -35,10 +35,9 @@ impl KeycloakAuth {
         if realm.trim().is_empty() || audience.trim().is_empty() {
             return Err("Keycloak realm and audience are required".into());
         }
-        let server = Url::parse(server).map_err(|_| "invalid KEYCLOAK_URL")?;
-        if !matches!(server.scheme(), "http" | "https") || server.host_str().is_none() {
-            return Err("KEYCLOAK_URL must be an HTTP(S) base URL".into());
-        }
+        let validated = crate::validate_outbound_url(server, true)
+            .map_err(|e| format!("invalid KEYCLOAK_URL: {e}"))?;
+        let server = Url::parse(validated.as_str()).map_err(|_| "invalid KEYCLOAK_URL")?;
         let issuer = format!("{}/realms/{realm}", server.as_str().trim_end_matches('/'));
         let instance = Arc::new(KeycloakAuthInstance::new(
             KeycloakConfig::builder()
@@ -73,8 +72,11 @@ impl KeycloakAuth {
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| format!("{name} is required"))
         };
+        let url = required("KEYCLOAK_URL")?;
+        crate::validate_outbound_url(&url, crate::allow_loopback_upstreams_from_env())
+            .map_err(|e| format!("invalid KEYCLOAK_URL: {e}"))?;
         Self::connect(
-            &required("KEYCLOAK_URL")?,
+            &url,
             &required("KEYCLOAK_REALM")?,
             &required("KEYCLOAK_AUDIENCE")?,
         )

@@ -100,6 +100,16 @@ variable "enable_flow_logs" {
   description = "Habilita VPC Flow Logs para auditoria de tráfego inter-planos."
   default     = true
 }
+
+variable "cilium_encryption_mode" {
+  type        = string
+  default     = "wireguard"
+  description = "Modo de criptografia transparente nó-a-nó no Cilium eBPF."
+  validation {
+    condition     = contains(["wireguard", "ipsec"], var.cilium_encryption_mode)
+    error_message = "cilium_encryption_mode deve ser 'wireguard' ou 'ipsec'."
+  }
+}
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
   version = "20.37.2"
@@ -259,5 +269,15 @@ output "network_segmentation" {
     workload_security_group_id = aws_security_group.workload_plane.id
     data_security_group_id     = aws_security_group.data_plane.id
     flow_log_id                = var.enable_flow_logs ? aws_flow_log.this[0].id : null
+  }
+}
+output "network_layer" {
+  description = "Contrato da camada de rede eBPF/Cilium do cluster EKS."
+  value = {
+    cni                    = "cilium"
+    vpc_id                 = var.vpc_id
+    subnet_ids             = var.subnet_ids
+    transparent_encryption = var.cilium_encryption_mode
+    sidecarless            = true
   }
 }

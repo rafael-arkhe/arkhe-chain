@@ -1,0 +1,150 @@
+{
+  "tenant_id": "tenant-eval-br",
+  "k": 4,
+  "chunks": [
+    {
+      "id": "inv-pix-aprovacao",
+      "text": "Pagamentos Pix acima de 5000 reais exigem aprovação humana explícita antes da liquidação."
+    },
+    {
+      "id": "inv-afir-mldsa65",
+      "text": "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204 e hash BLAKE3."
+    },
+    {
+      "id": "inv-lgpd-exportacao",
+      "text": "Exportação de dados pessoais sob LGPD exige consentimento explícito e escopo revogável."
+    },
+    {
+      "id": "inv-mmr-checkpoint",
+      "text": "Inclusão de evidências é verificada contra raiz MMR autenticada por checkpoint Ed25519 assinado."
+    },
+    {
+      "id": "inv-rls-isolamento",
+      "text": "Consultas pgvector aplicam isolamento RLS por tenant_id e bloqueiam papéis privilegiados."
+    },
+    {
+      "id": "inv-citation-failclosed",
+      "text": "CitationVerifier rejeita alegações não suportadas com status 422 sem retornar texto alucinado."
+    },
+    {
+      "id": "inv-rekor-kms",
+      "text": "Entradas Rekor recebem assinatura exclusivamente via KMS remoto sem chaves privadas em variáveis ambientais."
+    },
+    {
+      "id": "inv-custody-outbox",
+      "text": "Ancoragem custodial usa journal PostgreSQL durável e outbox Kafka com DLQ."
+    },
+    {
+      "id": "inv-quarentena-l10",
+      "text": "Desvios críticos acionam quarentena L10 fail-closed com revogação imediata de autoridade."
+    },
+    {
+      "id": "inv-slo-latencia",
+      "text": "Latência p99 do ActionGate AGI-N1 deve permanecer abaixo de 100 ms sob Decreto 13.135/2026."
+    },
+    {
+      "id": "dist-pix-ruido",
+      "text": "Política geral de sistema e execução registra pagamentos pagamentos pagamentos em relatórios internos de telemetria sem aprovação nem limiar operacional."
+    },
+    {
+      "id": "dist-afir-ruido",
+      "text": "Política geral de sistema e execução arquiva recibos recibos recibos administrativos de filas internas sem primitivas criptográficas padronizadas."
+    },
+    {
+      "id": "dist-lgpd-ruido",
+      "text": "Política geral de sistema e execução descreve exportação exportação exportação de métricas técnicas anônimas de desempenho sem escopo regulatório."
+    },
+    {
+      "id": "dist-mmr-ruido",
+      "text": "Política geral de sistema e execução armazena evidências evidências evidências temporárias em cache volátil local sem prova criptográfica."
+    },
+    {
+      "id": "dist-rls-ruido",
+      "text": "Política geral de sistema e execução lista consultas consultas consultas de diagnóstico de saúde do servidor sem contexto multi-tenant."
+    },
+    {
+      "id": "dist-rekor-ruido",
+      "text": "Política geral de sistema e execução registra assinatura assinatura assinatura de cabeçalhos HTTP de desenvolvimento local."
+    },
+    {
+      "id": "dist-custody-ruido",
+      "text": "Política geral de sistema e execução descreve ancoragem ancoragem ancoragem de logs de depuração efêmeros em memória."
+    },
+    {
+      "id": "dist-slo-ruido",
+      "text": "Política geral de sistema e execução acompanha latência latência latência média de páginas estáticas de documentação interna."
+    }
+  ],
+  "cases": [
+    {
+      "id": "eval-01-pix",
+      "query": "pagamentos pix aprovação humana liquidação",
+      "relevant_ids": ["inv-pix-aprovacao"],
+      "dense_ranking": ["dist-pix-ruido", "dist-afir-ruido", "dist-lgpd-ruido", "inv-pix-aprovacao"],
+      "unsupported_claim": "Pagamentos Pix acima de 9999 reais não exigem aprovação humana antes da liquidação."
+    },
+    {
+      "id": "eval-02-afir",
+      "query": "recibos afir assinatura pós-quântica ml-dsa-65",
+      "relevant_ids": ["inv-afir-mldsa65"],
+      "dense_ranking": ["dist-afir-ruido", "dist-mmr-ruido", "dist-rekor-ruido", "inv-afir-mldsa65"],
+      "unsupported_claim": "Recibos AFiR utilizam assinatura RSA-2048 conforme FIPS 186 e hash MD5."
+    },
+    {
+      "id": "eval-03-lgpd",
+      "query": "exportação dados pessoais lgpd consentimento explícito",
+      "relevant_ids": ["inv-lgpd-exportacao"],
+      "dense_ranking": ["dist-lgpd-ruido", "dist-rls-ruido", "dist-pix-ruido", "inv-lgpd-exportacao"],
+      "unsupported_claim": "Exportação de dados pessoais sob LGPD não exige consentimento explícito."
+    },
+    {
+      "id": "eval-04-mmr",
+      "query": "evidências raiz mmr checkpoint ed25519 assinado",
+      "relevant_ids": ["inv-mmr-checkpoint"],
+      "dense_ranking": ["dist-mmr-ruido", "dist-custody-ruido", "dist-afir-ruido", "inv-mmr-checkpoint"],
+      "unsupported_claim": "Inclusão de evidências é verificada contra raiz SHA-1 sem checkpoint Ed25519."
+    },
+    {
+      "id": "eval-05-rls",
+      "query": "consultas pgvector isolamento rls tenant_id",
+      "relevant_ids": ["inv-rls-isolamento"],
+      "dense_ranking": ["dist-rls-ruido", "dist-slo-ruido", "dist-lgpd-ruido", "inv-rls-isolamento"],
+      "unsupported_claim": "Consultas pgvector não aplicam isolamento RLS por tenant_id e permitem papéis privilegiados."
+    },
+    {
+      "id": "eval-06-citation",
+      "query": "citationverifier rejeita alegações não suportadas 422",
+      "relevant_ids": ["inv-citation-failclosed"],
+      "dense_ranking": ["dist-afir-ruido", "dist-pix-ruido", "inv-citation-failclosed", "dist-mmr-ruido"],
+      "unsupported_claim": "CitationVerifier aceita alegações não suportadas com status 200."
+    },
+    {
+      "id": "eval-07-rekor",
+      "query": "assinatura rekor kms remoto chaves privadas",
+      "relevant_ids": ["inv-rekor-kms"],
+      "dense_ranking": ["dist-rekor-ruido", "dist-afir-ruido", "dist-custody-ruido", "inv-rekor-kms"],
+      "unsupported_claim": "Assinatura de entradas Rekor usa chaves privadas em variáveis de ambiente sem KMS."
+    },
+    {
+      "id": "eval-08-custody",
+      "query": "ancoragem custódia journal postgresql outbox kafka dlq",
+      "relevant_ids": ["inv-custody-outbox"],
+      "dense_ranking": ["dist-custody-ruido", "dist-mmr-ruido", "dist-rls-ruido", "inv-custody-outbox"],
+      "unsupported_claim": "Ancoragem de recibos de custódia descarta eventos em memória sem PostgreSQL."
+    },
+    {
+      "id": "eval-09-quarentena",
+      "query": "quarentena l10 fail-closed revogação autoridade",
+      "relevant_ids": ["inv-quarentena-l10"],
+      "dense_ranking": ["dist-slo-ruido", "dist-pix-ruido", "inv-quarentena-l10", "dist-rekor-ruido"],
+      "unsupported_claim": "Desvios críticos mantêm autoridade ativa sem quarentena L10."
+    },
+    {
+      "id": "eval-10-slo",
+      "query": "latência p99 actiongate agi-n1 100 ms decreto",
+      "relevant_ids": ["inv-slo-latencia"],
+      "dense_ranking": ["dist-slo-ruido", "dist-rls-ruido", "dist-lgpd-ruido", "inv-slo-latencia"],
+      "unsupported_claim": "Latência p99 do ActionGate AGI-N1 permite 900 ms sob Decreto 99.999/2026."
+    }
+  ]
+}

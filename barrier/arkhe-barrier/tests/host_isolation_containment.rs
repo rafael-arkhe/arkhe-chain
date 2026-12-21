@@ -627,3 +627,152 @@ fn test_production_sandbox_rejects_firecracker_and_landlock_without_permissive_f
         "Firecracker ausente deve falhar fechado em produção sem fallback, obtido: {fc_missing_err}"
     );
 }
+
+#[test]
+fn podman_container_spec_enforces_hardening_flags_and_fails_closed_when_weakened() {
+    use arkhe_barrier::container::MountSpec;
+
+    let image = format!("sha256:{}", "d".repeat(64));
+    let spec = ContainerIsolationSpec::hardened_default();
+    let args = spec.podman_args(&image, "arkhe-sandbox-test").unwrap();
+
+    // Presença obrigatória de flags de endurecimento no comando Podman.
+    for required in [
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--network=none",
+        "--ipc=none",
+        "10001:10001",
+    ] {
+        assert!(
+            args.iter().any(|a| a == required),
+            "flag obrigatória ausente em podman_args: {required}"
+        );
+    }
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("/tmp:rw,noexec,nosuid,size=")),
+        "/tmp deve montar com noexec,nosuid"
+    );
+
+    // Enfraquecer qualquer invariante de contenção deve falhar fechado.
+    type SpecMutator = fn(&mut ContainerIsolationSpec);
+    let weakened_cases: &[(&str, SpecMutator)] = &[
+        ("no_new_privileges=false", |s| s.no_new_privileges = false),
+        ("drop_all_caps=false", |s| s.drop_all_caps = false),
+        ("read_only_rootfs=false", |s| s.read_only_rootfs = false),
+        ("rootless=false", |s| s.rootless = false),
+        ("uid=0", |s| s.uid = 0),
+        ("gid=0", |s| s.gid = 0),
+        ("tmp_noexec=false", |s| s.tmp_noexec = false),
+        ("writable_host_mount", |s| {
+            s.filesystem_mounts.push(MountSpec {
+                host_path: PathBuf::from("/tmp/arkhe-ro"),
+                container_path: PathBuf::from("/input"),
+                read_only: false,
+            });
+        }),
+    ];
+
+    for &(label, mutate) in weakened_cases {
+        let mut weakened = spec.clone();
+        mutate(&mut weakened);
+        assert_eq!(
+            weakened.podman_args(&image, "arkhe-weakened"),
+            Err(HoldReason::ContainerIsolationNotVerified),
+            "enfraquecimento '{label}' deveria falhar fechado em podman_args"
+        );
+    }
+
+    // Imagem mutável (não pinada por sha256) também falha fechado.
+    assert_eq!(
+        spec.podman_args("docker.io/library/alpine:latest", "arkhe-mutable"),
+        Err(HoldReason::ContainerIsolationNotVerified)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_child_process_enforces_no_new_privileges_and_blocks_outside_dir_access() {
+    let abi = arkhe_barrier::host_isolation::probe_landlock_abi();
+    if abi.unwrap_or(0) < 1 {
+        let probe_policy = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![],
+            restrict_network: false,
+        });
+        let err = enforce_host_isolation(&probe_policy).unwrap_err();
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "sem Landlock no kernel, enforce_host_isolation deve falhar fechado: {err}"
+        );
+        eprintln!(
+            "SKIP_KERNEL_UNSUPPORTED: host Linux kernel sem Landlock ABI >= 1 (detectado: {abi:?}); \
+             enforce_host_isolation confirmado fail-closed"
+        );
+        return;
+    }
+
+    let base = std::env::temp_dir().join(format!("arkhe-landlock-fs-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let allowed_dir = base.join("allowed");
+    let forbidden_dir = base.join("forbidden");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&forbidden_dir).unwrap();
+    let allowed_file = allowed_dir.join("ok.txt");
+    let forbidden_file = forbidden_dir.join("secret.txt");
+    fs::write(&allowed_file, b"allowed-data").unwrap();
+    fs::write(&forbidden_file, b"forbidden-canary").unwrap();
+
+    let policy = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+        min_abi_version: 1,
+        allowed_read_paths: vec![allowed_dir.clone(), PathBuf::from("/proc/self")],
+        allowed_rw_paths: vec![],
+        restrict_network: false,
+    });
+
+    // Executa confinamento real em processo filho via fork() para não restringir o processo de teste.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork() falhou");
+    if pid == 0 {
+        let res = enforce_host_isolation(&policy);
+        if res.is_err() {
+            unsafe { libc::_exit(20) };
+        }
+        // 1. Verificar NoNewPrivs:\t1 em /proc/self/status
+        let status = match fs::read_to_string("/proc/self/status") {
+            Ok(s) => s,
+            Err(_) => unsafe { libc::_exit(21) },
+        };
+        if !status.contains("NoNewPrivs:\t1") {
+            unsafe { libc::_exit(22) };
+        }
+        // 2. Controle positivo: leitura dentro do diretório permitido funciona
+        if fs::read(&allowed_file).is_err() {
+            unsafe { libc::_exit(23) };
+        }
+        // 3. Acesso fora do diretório permitido DEVE falhar com EACCES
+        match fs::File::open(&forbidden_file) {
+            Ok(_) => unsafe { libc::_exit(24) },
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => unsafe { libc::_exit(0) },
+            Err(_) => unsafe { libc::_exit(25) },
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(waited, pid, "waitpid falhou");
+    assert!(
+        libc::WIFEXITED(status),
+        "processo filho Landlock encerrou anormalmente: status={status}"
+    );
+    assert_eq!(
+        libc::WEXITSTATUS(status),
+        0,
+        "processo filho Landlock falhou na verificação de contenção (exit={})",
+        libc::WEXITSTATUS(status)
+    );
+}

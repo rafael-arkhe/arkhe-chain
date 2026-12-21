@@ -148,6 +148,84 @@
         }
       }
     },
+    "rollout": {
+      "type": "object",
+      "required": ["strategy"],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["deployment", "canary", "blueGreen"]
+        },
+        "analysis": {
+          "type": "object",
+          "properties": {
+            "prometheusAddress": {
+              "type": "string"
+            },
+            "interval": {
+              "type": "string",
+              "minLength": 1
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "failureLimit": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "errorRatioThreshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "slowRatio250msThreshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "p99LatencySecondsThreshold": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "canary": {
+          "type": "object",
+          "properties": {
+            "maxSurge": {
+              "type": ["integer", "string"]
+            },
+            "maxUnavailable": {
+              "type": ["integer", "string"]
+            },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "blueGreen": {
+          "type": "object",
+          "properties": {
+            "autoPromotionEnabled": {
+              "type": "boolean"
+            },
+            "previewReplicaCount": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "scaleDownDelaySeconds": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
     "externalSecrets": {
       "type": "object",
       "properties": {
@@ -481,6 +559,141 @@
             "required": ["allowUnsafePermissive"],
             "properties": {
               "allowUnsafePermissive": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "ciliumL7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "encryptionMode": {
+          "type": "string",
+          "enum": ["wireguard", "ipsec"]
+        },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fromEndpoints": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "httpRules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["method", "path"],
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^/"
+                  },
+                  "headers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowDns": {
+              "type": "boolean"
+            },
+            "dnsNamespace": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dnsPodSelector": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "toFQDNs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["matchName"],
+                "properties": {
+                  "matchName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^*]+$"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "httpRules": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["method", "path"],
+                      "properties": {
+                        "method": {
+                          "type": "string",
+                          "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^/"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["encryptionMode", "ingress"],
+            "properties": {
+              "encryptionMode": {
+                "type": "string",
+                "enum": ["wireguard", "ipsec"]
+              },
+              "ingress": {
+                "type": "object",
+                "required": ["httpRules"],
+                "properties": {
+                  "httpRules": {
+                    "type": "array",
+                    "minItems": 1
+                  }
+                }
+              }
             }
           }
         }

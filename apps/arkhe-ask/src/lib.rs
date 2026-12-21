@@ -16,8 +16,10 @@ pub mod rls;
 pub mod telemetry;
 
 use auth::{KeycloakAuth, Tenant};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
+use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,6 +32,7 @@ use pipeline::{
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -37,6 +40,168 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::Instrument;
+
+/// Limite máximo de tamanho da consulta enviada em `POST /v1/ask` (16 KiB).
+pub const MAX_ASK_QUERY_BYTES: usize = 16 * 1024;
+
+/// Limite máximo de comprimento para `receipt_id` em rotas `/v1/ask/receipts/{receipt_id}` e `/v1/proofs/{receipt_id}`.
+pub const MAX_RECEIPT_ID_LEN: usize = 128;
+
+/// Retorna se `ARKHE_ALLOW_LOOPBACK_UPSTREAMS=1` está explicitamente habilitado (apenas dev/teste).
+pub fn allow_loopback_upstreams_from_env() -> bool {
+    matches!(
+        std::env::var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+/// Valida URL de saída contra SSRF (fail-closed) antes de qualquer requisição externa.
+///
+/// Rejeita sempre:
+/// - esquemas diferentes de `http` e `https` (`file://`, `gopher://`, `ftp://`, `data:`, etc.);
+/// - credenciais embutidas na URL (`user:pass@host`);
+/// - endereços de metadata de nuvem (`169.254.169.254`, `169.254.0.0/16`, `metadata.google.internal`, `fd00:ec2::254`, `fe80::/10`);
+/// - endereços não especificados (`0.0.0.0`, `::`).
+///
+/// Quando `allow_loopback == false` (modo estrito/produção), também rejeita loopback
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`) e redes privadas
+/// RFC1918/ULA (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`).
+pub fn validate_outbound_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL de saída ausente ou vazia".into());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("URL de saída contém caracteres de controle inválidos".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "URL de saída malformada".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "esquema de URL de saída não permitido: {}",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("credenciais embutidas na URL de saída não são permitidas".into());
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return Err("URL de saída sem host".into());
+    };
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "metadata.google.internal"
+        || host_lower == "metadata.goog"
+        || host_lower == "instance-data"
+    {
+        return Err(format!("host de metadata bloqueado por SSRF: {host_lower}"));
+    }
+    if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
+        return Err(format!("host loopback bloqueado por SSRF: {host_lower}"));
+    }
+
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        validate_outbound_ip(ip, allow_loopback)?;
+    }
+
+    Ok(parsed)
+}
+
+fn validate_outbound_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                return Err(format!("IP não especificado bloqueado por SSRF: {v4}"));
+            }
+            if v4.is_link_local() {
+                return Err(format!("IP link-local/metadata bloqueado por SSRF: {v4}"));
+            }
+            if !allow_loopback && (v4.is_loopback() || v4.is_private()) {
+                return Err(format!("IP interno/loopback bloqueado por SSRF: {v4}"));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_outbound_ip(IpAddr::V4(mapped), allow_loopback);
+            }
+            if v6.is_unspecified() {
+                return Err(format!("IPv6 não especificado bloqueado por SSRF: {v6}"));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if is_link_local || is_aws_ec2_metadata {
+                return Err(format!("IPv6 link-local/metadata bloqueado por SSRF: {v6}"));
+            }
+            if !allow_loopback && (v6.is_loopback() || is_ula) {
+                return Err(format!("IPv6 interno/loopback bloqueado por SSRF: {v6}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valida `receipt_id` contra path traversal, CRLF e metacaracteres de injeção.
+pub fn validate_receipt_id(receipt_id: &str) -> Result<(), &'static str> {
+    if receipt_id.is_empty() || receipt_id.len() > MAX_RECEIPT_ID_LEN {
+        return Err("invalid_receipt_id");
+    }
+    if receipt_id.contains("..") {
+        return Err("invalid_receipt_id");
+    }
+    if !receipt_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("invalid_receipt_id");
+    }
+    Ok(())
+}
+
+/// Valida `query` de `POST /v1/ask` contra bytes NUL/CRLF e payloads excessivos.
+pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
+    if query.len() > MAX_ASK_QUERY_BYTES {
+        return Err("query_too_large");
+    }
+    if query
+        .bytes()
+        .any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
+    {
+        return Err("invalid_query");
+    }
+    Ok(())
+}
+
+/// Middleware defensivo que aplica headers HTTP de segurança em todas as respostas do `arkhe-ask`.
+pub async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn finalize_router(app: Router) -> Router {
+    telemetry::instrument(app).layer(middleware::from_fn(security_headers))
+}
 
 /// Timeout padrão aplicado às sondas de prontidão (`/readyz`).
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -90,6 +255,9 @@ async fn ask(
     Extension(Tenant(tenant)): Extension<Tenant>,
     Json(req): Json<AskRequest>,
 ) -> Response {
+    if let Err(code) = validate_ask_query(&req.query) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+    }
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
@@ -346,6 +514,9 @@ async fn get_receipt(
     Extension(Tenant(tenant)): Extension<Tenant>,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    if let Err(code) = validate_receipt_id(&receipt_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+    }
     let Some(receipt_store) = &state.receipt_store else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -380,6 +551,9 @@ async fn get_proof(
     Extension(Tenant(tenant)): Extension<Tenant>,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    if let Err(code) = validate_receipt_id(&receipt_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response();
+    }
     let Some(custody) = &state.custody else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -425,7 +599,7 @@ pub fn router_with_stream_queue(
     llm: Box<dyn LlmProvider>,
     queue: StreamQueueConfig,
 ) -> Router {
-    telemetry::instrument(
+    finalize_router(
         routes_with_queue(store, llm, None, None, None, None, queue)
             .route_layer(middleware::from_fn(auth::dev_identity))
             .merge(public_routes(ReadinessState::default())),
@@ -438,7 +612,7 @@ pub fn router_with_auth(
     llm: Box<dyn LlmProvider>,
     auth: KeycloakAuth,
 ) -> Router {
-    telemetry::instrument(
+    finalize_router(
         routes(store, llm, None, None, None, None)
             .route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
             .merge(public_routes(ReadinessState::default())),
@@ -530,7 +704,7 @@ pub fn router_with_journal_and_snapshot_trust(
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
+    finalize_router(app.merge(public_routes(ReadinessState::default())))
 }
 
 /// Configuração alvo de [`router_with_custody`], suportando tanto recibos de custódia
@@ -634,7 +808,7 @@ where
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes(ReadinessState::default())))
+    finalize_router(app.merge(public_routes(ReadinessState::default())))
 }
 
 pub fn router_with_readiness(
@@ -661,7 +835,7 @@ pub fn router_with_readiness_and_receipts(
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes(readiness)))
+    finalize_router(app.merge(public_routes(readiness)))
 }
 
 pub fn router_with_readiness_and_custody(
@@ -679,7 +853,7 @@ pub fn router_with_readiness_and_custody(
     } else {
         app.route_layer(middleware::from_fn(auth::dev_identity))
     };
-    telemetry::instrument(app.merge(public_routes(readiness)))
+    finalize_router(app.merge(public_routes(readiness)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -109,17 +109,20 @@ def policy_args(
     connection: str,
     seccomp_profile: Path,
     seccomp_digest: str,
+    apparmor_profile: str | None = None,
 ):
-    payload = json.dumps(
-        {
-            "image": image,
-            "name": name,
-            "snapshot": str(snapshot),
-            "connection": connection or "arkhe-runtime",
-            "seccompProfile": str(seccomp_profile),
-            "seccompDigest": seccomp_digest,
-        }
-    )
+    payload_dict = {
+        "image": image,
+        "name": name,
+        "snapshot": str(snapshot),
+        "connection": connection or "arkhe-runtime",
+        "seccompProfile": str(seccomp_profile),
+        "seccompDigest": seccomp_digest,
+        "runtime": "runsc",
+    }
+    if apparmor_profile is not None:
+        payload_dict["apparmorProfile"] = apparmor_profile
+    payload = json.dumps(payload_dict)
     out = subprocess.run(
         ["node", str(ROOT / "scripts/export_sandbox_policy.mjs")],
         input=payload,
@@ -129,8 +132,21 @@ def policy_args(
         check=True,
     ).stdout
     args = json.loads(out)
-    if "--runtime=runsc" not in args:
-        raise RuntimeError("shared sandbox policy did not emit --runtime=runsc")
+    required_flags = (
+        "--runtime=runsc",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--security-opt=seccomp={seccomp_profile}",
+        "--network=none",
+    )
+    for flag in required_flags:
+        if flag not in args:
+            raise RuntimeError(f"shared sandbox policy missing required hardening flag: {flag}")
+    if apparmor_profile is not None and f"--security-opt=apparmor={apparmor_profile}" not in args:
+        raise RuntimeError(
+            f"shared sandbox policy missing required AppArmor flag for {apparmor_profile}"
+        )
     return args
 
 
