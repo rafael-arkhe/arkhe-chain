@@ -49,7 +49,7 @@ resource "cloudflare_load_balancer_monitor" "http" {
   type             = "https"
   port             = 443
   method           = "GET"
-  path             = "/healthz"
+  path             = var.health_path
   expected_codes   = "200"
   interval         = 30
   timeout          = 5
@@ -85,6 +85,25 @@ resource "cloudflare_load_balancer" "data" {
   proxied          = true
   default_pool_ids = [cloudflare_load_balancer_pool.cloud["aws"].id, cloudflare_load_balancer_pool.cloud["azure"].id]
   fallback_pool_id = cloudflare_load_balancer_pool.cloud["azure"].id
-  steering_policy  = var.active_active_reads ? "random" : "off"
+  steering_policy  = var.active_active_reads ? var.steering_policy : "off"
+  adaptive_routing {
+    failover_across_pools = true
+  }
+  location_strategy {
+    mode       = "pop"
+    prefer_ecs = var.steering_policy == "geo" ? "geo" : "proximity"
+  }
+}
+resource "cloudflare_record" "caa" {
+  for_each = var.enable_caa_records ? toset(var.caa_issuers) : toset([])
+  zone_id  = var.zone_id
+  name     = var.hostname
+  type     = "CAA"
+  ttl      = 3600
+  data {
+    flags = "0"
+    tag   = "issue"
+    value = each.value
+  }
 }
 # This is HTTP availability only; it must never be used as a writer election.
