@@ -136,6 +136,87 @@ reentrega. Só então agendar explicitamente `ArkheDeliverySchedule` com nome
 único e cron aprovado. Nenhum schedule é criado pelo deploy. Future não foi
 adicionado: este caso requer jobs rastreáveis, Queueable e recuperação durável.
 
+## Blueprint E2E, SLA/RPO-RTO, custódia e SLO da outbox
+
+### Diagrama de sequência E2E
+
+O fluxo completo ponta a ponta conecta a assinatura do produtor, a ancoragem no Bridge
+(protegida por `ExternalCheckpointWitness`), a emissão de `Arkhe_Write_Approval__c`,
+o gate transacional no Trigger do Lead, a outbox assíncrona e a confirmação idempotente
+no Receipt Receiver:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Produtor as Produtor (Ed25519)
+    participant Bridge as Arkhe CRM Bridge<br/>(SQLite + ExternalCheckpointWitness)
+    participant Deliver as deliver_write.py<br/>(delivery.sqlite)
+    participant Approval as Salesforce<br/>Arkhe_Write_Approval__c
+    participant Trigger as Salesforce Trigger<br/>(Lead + Flow Outbox)
+    participant Batch as ArkheDeliverySchedule<br/>(Batch + Queueable)
+    participant Receiver as Receipt Receiver<br/>(/oauth/token, /v1/receipts)
+
+    Produtor->>Bridge: Request assinado v2 (event_id, org, campo, valor)
+    Bridge->>Bridge: Valida monotonicidade (epoch, root_hash) na testemunha externa
+    alt Rollback ou divergência detectada
+        Bridge-->>Produtor: Rejeição fail-closed (ERR_ROLLBACK_DETECTED)
+    else Estado monotônico íntegro
+        Bridge->>Bridge: Grava evento + checkpoint na transação SQLite e registra na testemunha
+        Bridge-->>Produtor: Bundle v2 + prova MMR
+    end
+
+    Produtor->>Deliver: sign-write (WriteIntent com SystemModstamp esperado)
+    Deliver->>Deliver: Verifica bundle/intenção e persiste pendente em delivery.sqlite
+    Deliver->>Approval: Cria Arkhe_Write_Approval__c (Event_Id__c único, Request_Hash__c)
+    Deliver->>Trigger: PATCH Lead (campo aprovado)
+    Trigger->>Approval: SELECT ... FOR UPDATE, revalida escopo/versão/prazo e marca Consumed_At
+    Trigger->>Trigger: Flow Arkhe_Consumed_Approval_Outbox cria Arkhe_Delivery__c (mesma transação)
+    Trigger-->>Deliver: Commit atômico Lead + consumo + outbox
+
+    Batch->>Batch: Consulta Arkhe_Delivery__c (Pending/Retry vencidos, scope 50)
+    Batch->>Receiver: POST /oauth/token (External Credential OAuth 2.0)
+    Receiver-->>Batch: Access token com escopo restrito a receipts
+    Batch->>Receiver: POST /v1/receipts {schema:1, events:[...]} (sem PII de Lead)
+    alt Aceite durável (HTTP 204)
+        Receiver-->>Batch: HTTP 204 (deduplicado por event_id)
+        Batch->>Batch: Marca Arkhe_Delivery__c como Delivered
+    else Erro HTTP / timeout
+        Receiver-->>Batch: 4xx/5xx ou timeout
+        Batch->>Batch: Agenda retry (1, 4, 9, 16 min) até 5 tentativas -> Dead + alerta
+    end
+```
+
+### Tabela formal de RPO e RTO
+
+| Componente | RPO alvo | Mecanismo de proteção de dados | RTO alvo | Procedimento de recuperação |
+|---|---|---|---|---|
+| Banco SQLite do Bridge (`bridge.db` + WAL) | `<= 60 s` | Backup contínuo de segmentos WAL + registro monotônico em `ExternalCheckpointWitness` (falha fechada `ERR_ROLLBACK_DETECTED` em caso de snapshot antigo) | `<= 15 min` | Restaurar snapshot WAL mais recente, reconciliar `(epoch, root_hash)` com a testemunha externa e o CRM antes de retomar ancoragem |
+| Diário de entrega (`delivery.sqlite`) | `<= 60 s` | Backup WAL criptografado fora do host primário | `<= 15 min` | Restaurar diário e executar `deliver_write.py --reconcile-only` contra `Arkhe_Write_Approval__c` e `Lead` |
+| Banco SQLite do Receipt Receiver | `<= 60 s` | Backup WAL + armazenamento durável de recibos deduplicados | `<= 15 min` | Restaurar banco e permitir reentrega idempotente (HTTP 204) a partir da outbox Salesforce |
+| Metadados e registros Salesforce (`Arkhe_Write_Approval__c`, `Arkhe_Delivery__c`, Apex/Flow) | `0` (commit transacional) | Commit nativo Salesforce + backup obrigatório `evidence/predeploy` antes de promoção | `<= 30 min` | Suspender emissor/schedule e reimplantar `evidence/predeploy` ou commit anterior via `salesforce-promote.yml` |
+
+### Política de retenção e custódia de chaves
+
+- **Retenção de dados:**
+  - `bridge.db` (eventos v2, provas MMR e checkpoints assinados): retenção mínima de **5 anos** em armazenamento com controle de acesso restrito e verificação periódica de integridade.
+  - `delivery.sqlite` (diário com valores de negócio): mascaramento ou expurgo de valores de campo após **90 dias** do aceite final, preservando apenas identificadores de auditoria (`event_id`, hashes e timestamps) em conformidade com a LGPD.
+  - Banco do `receipt-receiver` (recibos deduplicados sem PII de Lead): retenção de **5 anos** alinhada à trilha de auditoria do Bridge.
+  - Logs operacionais (`ARKHE_METRICS`, `ARKHE_GATE_TRACE` e evidências de pipeline): retenção de **90 dias** em cofre de artefatos restrito, sem valores sensíveis em texto claro.
+- **Custódia, segregação e rotação de chaves:**
+  - Chaves privadas Ed25519 do produtor e do Bridge são **estritamente segregadas** em processos e cofres distintos (KMS/HSM ou cofre corporativo); nunca armazenar chaves em Git ou em volumes compartilhados sem ACL `0600`.
+  - A chave privada JWT do Salesforce (`SF_JWT_KEY`) e as credenciais OAuth do receptor permanecem exclusivamente em GitHub Environment Secrets / External Credentials da org, materializadas apenas em diretório temporário `0600` e apagadas ao término do job.
+  - **Rotação programada:** a cada **90 dias** para chaves Ed25519 e certificados JWT/OAuth, com procedimento explícito de migração de política (`policy_hash`) e janela de sobreposição validada em QA.
+  - **Revogação emergencial:** prazo máximo de **1 hora** a partir da detecção de comprometimento, suspendendo imediatamente o emissor e o `ArkheDeliverySchedule`, revogando o certificado na Connected App / External Credential e publicando nova política assinada.
+
+### SLO de drenagem da outbox (alinhado ao `prometheus-alerts.yml`)
+
+| Indicador / SLO | Meta operacional | Janela / Regra de alerta (`receipt-receiver/deploy/prometheus-alerts.yml`) | Severidade e ação |
+|---|---|---|---|
+| Latência de drenagem normal da outbox (1ª tentativa) | `p99 <= 5 min` após commit do consumo | Backoff de retry configurado em 1, 4, 9 e 16 min (máximo de 5 tentativas; drenagem completa `<= 35 min`) | Investigar backlog do `ArkheDeliverySchedule` (scope 50) e latência HTTP do receptor |
+| Taxa de eventos em fila `Dead` ou conflito de hash | `0` eventos / janela de 5 min | `ArkheReceiptDeadLetterAlert`: `increase(arkhe_receipt_dead_letter_alerts_total[5m]) > 0` (`for: 0m`) | `critical`: acionar plantão imediato, inspecionar fila `Dead` e reconciliar `event_id` / hashes |
+| Falhas de autenticação OAuth no receptor | `<= 10` falhas / janela de 5 min | `ArkheReceiptOAuthFailureSpike`: `increase(arkhe_receipt_oauth_auth_failures_total[5m]) > 10` (`for: 2m`) | `warning`: verificar rotação da External Credential OAuth 2.0 e validade do token |
+| Integridade de contrato / proteção contra PII | `0` lotes rejeitados por campos inesperados / 10 min | `ArkheReceiptForbiddenPayloadRejected`: `increase(arkhe_receipt_rejected_total{reason="forbidden_or_missing_event_fields"}[10m]) > 0` (`for: 0m`) | `critical`: suspender `ArkheDeliverySchedule` e auditar serializador da outbox contra vazamento de PII |
+
 ## Aceite na org e recuperação
 
 1. Executar check-only QA e guardar JSON, JUnit e cobertura. Confirmar todos os
@@ -150,8 +231,10 @@ adicionado: este caso requer jobs rastreáveis, Queueable e recuperação duráv
 4. Ensaiar escrita pelo entregador, perda de resposta após POST/PATCH, rollback
    por Flow/trigger posterior e reconciliação após restart. Validar precisão de
    SystemModstamp e null no roundtrip REST. Remover ou mascarar dados sensíveis.
-5. Ensaiar receptor OAuth e drain da outbox, fila Dead e alertas. Definir RPO/RTO,
-   retenção e custódia de chaves antes de aceitar produção.
+5. Ensaiar receptor OAuth, drenagem da outbox, fila `Dead` e alertas definidos em
+   `receipt-receiver/deploy/prometheus-alerts.yml`, confirmando aderência aos alvos
+   formais de RPO/RTO, retenção, custódia de chaves e SLO estabelecidos na seção
+   [Blueprint E2E, SLA/RPO-RTO, custódia e SLO da outbox](#blueprint-e2e-slarpo-rto-custódia-e-slo-da-outbox).
 
 Antes de promover, o script recupera metadados Arkhe existentes em
 `evidence/predeploy`. Falha no backup interrompe a promoção. Para primeira
