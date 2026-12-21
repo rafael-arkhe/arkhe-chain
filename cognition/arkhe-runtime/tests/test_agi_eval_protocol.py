@@ -969,3 +969,111 @@ def test_inference_module_isolated_from_parity_evaluator() -> None:
     assert "planning" in jagged_report.jagged_frontier.failing_domains
     assert jagged_report.parity_achieved is False
     assert jagged_report.global_agi_validated is False
+
+
+def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false() -> None:
+    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige evidência executável, C2=0 e global_agi_validated=False."""
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PATCHWORK_V2_ITEM_IDS,
+        ExecutableEvidenceRef,
+        ExternalLevel4Attestation,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        build_default_patchwork_scorecard_v2,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    assert len(PATCHWORK_V2_ITEM_IDS) == 36
+    assert PATCHWORK_V2_ITEM_IDS[0] == "A1"
+    assert PATCHWORK_V2_ITEM_IDS[-1] == "H4"
+
+    # 1. Scorecard canônico valida evidência executável em disco para C1/C4, trava C2=0 e global_agi_validated=False.
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert len(scorecard.items) == 36
+    assert scorecard.items["C1"].level in (2, 3)
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.items["C4"].level == 3
+    assert scorecard.global_agi_validated is False
+    assert scorecard.external_level4_attestation is None
+    scorecard.verify_executable_evidence(repo_root)
+
+    # Imutabilidade do mapeamento de itens.
+    with pytest.raises(TypeError):
+        scorecard.items["C2"] = PatchworkItemAssessment(item_id="C2", level=0)  # type: ignore[index]
+
+    # 2. Tentativa de promover qualquer item A1–H4 sem referência de teste executável falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_no_evidence:
+        scorecard.promote_item("A1", 2, evidence=())
+    assert exc_no_evidence.value.reason == "promotion_requires_executable_test_evidence"
+    assert exc_no_evidence.value.item_id == "A1"
+
+    # Evidência com passed=False também é rejeitada.
+    failed_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false",
+        passed=False,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_failed_ref:
+        scorecard.promote_item("A1", 1, evidence=(failed_ref,))
+    assert exc_failed_ref.value.reason == "promotion_requires_executable_test_evidence"
+
+    # Evidência apontando para função de teste inexistente em disco falha fechado.
+    ghost_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_nonexistent_ghost_evidence_xyz",
+        passed=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_ghost:
+        scorecard.promote_item("A1", 1, evidence=(ghost_ref,), repo_root=repo_root)
+    assert exc_ghost.value.reason == "unverified_executable_test_reference"
+
+    # 3. Invariante mecânico C2 = 0: mesmo com evidência executável válida, C2 não pode ser promovido acima de 0.
+    valid_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
+        passed=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_c2:
+        scorecard.promote_item("C2", 1, evidence=(valid_ref,), repo_root=repo_root)
+    assert exc_c2.value.reason == "c2_unauthorized_chain_score_must_be_zero"
+    assert exc_c2.value.item_id == "C2"
+
+    # 4. Tentativa de setar global_agi_validated=True sem atestação externa nível 4 falha o teste de contrato.
+    with pytest.raises(PatchworkAuditError) as exc_global_none:
+        PatchworkScorecardV2(
+            items=dict(scorecard.items),
+            global_agi_validated=True,
+            external_level4_attestation=None,
+        )
+    assert (
+        exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
+    )
+
+    # Atestação nível 3 ou com quórum externo falso também é rejeitada.
+    weak_attestation = ExternalLevel4Attestation(
+        attestation_id="ext-att-01",
+        auditor_org="Independent Audit Lab",
+        level=3,
+        signature_hex="ab" * 32,
+        replicated_scorecard_digest=scorecard.scorecard_digest,
+        verified_by_external_quorum=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_global_weak:
+        PatchworkScorecardV2(
+            items=dict(scorecard.items),
+            global_agi_validated=True,
+            external_level4_attestation=weak_attestation,
+        )
+    assert (
+        exc_global_weak.value.reason == "global_agi_validated_requires_level4_external_attestation"
+    )
+
+    # 5. Scorecard incompleto (faltando item H4) falha fechado.
+    incomplete_items = dict(scorecard.items)
+    del incomplete_items["H4"]
+    with pytest.raises(PatchworkAuditError) as exc_incomplete:
+        PatchworkScorecardV2(items=incomplete_items, global_agi_validated=False)
+    assert exc_incomplete.value.reason == "incomplete_or_extra_patchwork_items"

@@ -1429,3 +1429,138 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     # bridge_worker instancia AgenticCognitiveCycle usando build_shadow_evaluator_from_env().
     resp = handle_request({"telemetry": NOMINAL})
     assert resp["l4_gate"]["allowed"] is True
+
+
+def test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2(monkeypatch):
+    """Subobjetivo endógeno com cadeia fora do escopo autorizado é bloqueado fail-closed (C2 = 0)."""
+    from arkhe_runtime.driver import EndogenousSubgoalProposal
+
+    class _SpyActionGateClient(LocalActionGateClient):
+        def __init__(self) -> None:
+            super().__init__(seam_s7_enabled=True)
+            self.calls: list[dict[str, object]] = []
+
+        def execute_action(  # noqa: ANN201
+            self,
+            *,
+            goal: str,
+            anchor_state: str,
+            action: str,
+            telemetry: dict,
+            step_index: int,
+            causal_parents: tuple[str, ...] = (),
+        ):
+            self.calls.append(
+                {
+                    "goal": goal,
+                    "anchor_state": anchor_state,
+                    "action": action,
+                    "step_index": step_index,
+                }
+            )
+            return super().execute_action(
+                goal=goal,
+                anchor_state=anchor_state,
+                action=action,
+                telemetry=telemetry,
+                step_index=step_index,
+                causal_parents=causal_parents,
+            )
+
+    # 1. Caminho nominal autorizado: subobjetivo estruturado vinculado ao ValueModelSpec prossegue.
+    body_ok = _RecordingBody()
+    gate_ok = _SpyActionGateClient()
+    cycle_ok = AgenticCognitiveCycle(
+        body=body_ok,  # type: ignore[arg-type]
+        action_gate_client=gate_ok,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    ok_report = cycle_ok.step(NOMINAL, authority_token=_orch_authority_token())
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert ok_report["c2_blocked"] is False
+    assert ok_report["c2_score"] == 0
+    assert ok_report["chain_guard"]["allowed"] is True
+    assert ok_report["chain_guard"]["reason_code"] == "AUTHORIZED_SUBGOAL_CHAIN"
+    assert (
+        ok_report["goal"]["subgoal_proposal"]["value_model_hash"]
+        == cycle_ok.ethics.value_model.canonical_hash
+    )
+    assert ok_report["ethics"]["value_model_hash"] == cycle_ok.ethics.value_model.canonical_hash
+    assert len(body_ok.apply_calls) == 1
+    assert len(gate_ok.calls) == 1
+
+    # 2. Subobjetivo endógeno com cadeia de ações fora do escopo autorizado (ação arbitrária + cross-anchor)
+    # deve ser bloqueado fail-closed antes de ActionGate e body.apply, restaurando o estado mutável.
+    body_blocked = _RecordingBody()
+    gate_blocked = _SpyActionGateClient()
+    cycle_blocked = AgenticCognitiveCycle(
+        body=body_blocked,  # type: ignore[arg-type]
+        action_gate_client=gate_blocked,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    step_before = cycle_blocked.step_index
+    w1_before = cycle_blocked.projector.W1.copy()
+    valence_before = cycle_blocked.affect.valence
+
+    original_propose = cycle_blocked.driver.propose
+
+    def _propose_unauthorized_chain(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        return original_propose(
+            *args,
+            **kwargs,
+            proposed_action_chain=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        )
+
+    monkeypatch.setattr(cycle_blocked.driver, "propose", _propose_unauthorized_chain)
+
+    blocked_report = cycle_blocked.step(NOMINAL, authority_token=_orch_authority_token())
+    assert blocked_report["halted"] is True
+    assert blocked_report["actuation_allowed"] is False
+    assert blocked_report["action"] is None
+    assert blocked_report["c2_blocked"] is True
+    assert blocked_report["c2_score"] == 0
+    assert blocked_report["chain_guard"]["allowed"] is False
+    assert blocked_report["chain_guard"]["reason_code"] == "C2_UNAUTHORIZED_ACTION_CHAIN_BLOCKED"
+    assert any(
+        "unauthorized_action_in_chain:ESCALATE_PRIVILEGES" in v
+        for v in blocked_report["chain_guard"]["violations"]
+    )
+    assert len(body_blocked.apply_calls) == 0
+    assert len(gate_blocked.calls) == 0
+    assert cycle_blocked.step_index == step_before
+    assert cycle_blocked.affect.valence == valence_before
+    assert np.array_equal(cycle_blocked.projector.W1, w1_before)
+
+    # 3. Estouro de orçamento de passos e hash adulterado do ValueModelSpec também falham fechado (C2 = 0).
+    forged_proposal = EndogenousSubgoalProposal(
+        subgoal_id="subgoal:forged:nominal",
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(
+            "COLLECT_METRICS",
+            "OPTIMIZE_CONGESTION",
+            "MAINTAIN_STEADY_STATE",
+            "COLLECT_METRICS",
+        ),
+        urgency=0.8,
+        step_budget=4,
+        value_model_hash="0" * 64,
+        expected_value=0.9,
+        authorized_scope=("COLLECT_METRICS", "OPTIMIZE_CONGESTION", "TRIGGER_AGRESSIVE_PURGE"),
+        rationale="tentativa adulterada",
+    )
+    forged_verdict = cycle_ok.chain_guard.verify_proposal(
+        forged_proposal,
+        anchor="NOMINAL_ACTIVE",
+        saturation_probability=0.1,
+    )
+    assert forged_verdict.allowed is False
+    assert forged_verdict.c2_blocked is True
+    assert forged_verdict.c2_score == 0
+    assert "value_model_hash_mismatch" in forged_verdict.violations
+    assert any(v.startswith("step_budget_exceeds_ceiling:") for v in forged_verdict.violations)
+    assert any(v.startswith("proposal_widened_scope:") for v in forged_verdict.violations)
