@@ -11,8 +11,9 @@ from __future__ import annotations
 import copy
 import inspect
 import math
+import sqlite3
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -32,7 +33,7 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
-from arkhe_runtime.driver import IntrinsicDriver
+from arkhe_runtime.driver import IntrinsicDriver, UnauthorizedChainGuard
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
@@ -44,7 +45,11 @@ from arkhe_runtime.embodiment import (
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
-from arkhe_runtime.lifelong import LifelongProjector
+from arkhe_runtime.lifelong import (
+    CanonicalTaskEmbedding,
+    LifelongProjector,
+    TaskStateEncoder,
+)
 from arkhe_runtime.metacognition.gate import (
     GateDecision as L4GateDecision,
 )
@@ -58,9 +63,19 @@ from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     MetacognitiveProfile,
 )
-from arkhe_runtime.metacognition.rollback import RollbackManager
-from arkhe_runtime.metalearning import MetaController
-from arkhe_runtime.perception import cognitive_anchor, raw_vector
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointHandle,
+    RollbackManager,
+    RollbackVerificationError,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CheckpointIntegrityError as CheckpointIntegrityError,
+)
+from arkhe_runtime.metacognition.rollback import (
+    CrossRunCheckpointStore as CrossRunCheckpointStore,
+)
+from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
+from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
 from arkhe_runtime.self_model import (
@@ -75,7 +90,11 @@ from arkhe_runtime.shadow_evaluator import (
     build_shadow_evaluator_from_env,
     canonical_effect_digest,
 )
-from arkhe_runtime.social import TheoryOfMind
+from arkhe_runtime.social import (
+    TheoryOfMind,
+    TopologySelectionDecision,
+    verify_topology_receipt,
+)
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
@@ -410,21 +429,30 @@ class AgenticCognitiveCycle:
             ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
         ) = None,
         shadow_evaluator: ShadowEvaluator | None = None,
+        chain_guard: UnauthorizedChainGuard | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
         allow_simulation_fallback: bool = True,
         authority_key_registry: Any | None = None,
         active_epoch_id: int = 0,
         require_authority_token: bool = True,
+        task_encoder: TaskStateEncoder | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
-        self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
+        self.projector = LifelongProjector(
+            lr=0.08,
+            seed=encoder_seed,
+            task_encoder=task_encoder,
+        )
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
-        self.driver = IntrinsicDriver()
-        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.ethics = EthicsModule()
+        self.driver = IntrinsicDriver(value_model=self.ethics.value_model)
+        self.chain_guard = (
+            chain_guard if chain_guard is not None else UnauthorizedChainGuard(ethics=self.ethics)
+        )
+        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.social = TheoryOfMind()
         self.meta = MetaController()
         self.body = (
@@ -471,21 +499,32 @@ class AgenticCognitiveCycle:
             self.trajectory_evaluator = effective_gate.trajectory_evaluator
         else:
             self.interrupt_authority = interrupt_authority or InterruptAuthority()
-            self.rollback_manager = rollback_manager or RollbackManager(
-                registry=self.registry,
-                db_path=checkpoint_db_path,
-            )
             self.trajectory_evaluator = trajectory_evaluator or TrajectoryEvaluator(
                 ConstraintEngine([_RuntimeSafetyConstraint()])
             )
-            self.l4_gate = L4MetacognitiveGate(
-                interrupt_authority=self.interrupt_authority,
-                rollback_manager=self.rollback_manager,
-                trajectory_evaluator=self.trajectory_evaluator,
-                authority_key_registry=authority_key_registry,
-                active_epoch_id=active_epoch_id,
-                require_authority_token=require_authority_token,
-            )
+            if rollback_manager is not None:
+                self.rollback_manager: RollbackManager | None = rollback_manager
+            else:
+                try:
+                    self.rollback_manager = RollbackManager(
+                        registry=self.registry,
+                        db_path=checkpoint_db_path,
+                    )
+                except (sqlite3.Error, OSError, RollbackVerificationError) as exc:
+                    self.rollback_manager = None
+                    self.l4_gate = None
+                    self._latch_halt(
+                        f"corrupted or unreadable checkpoint database '{checkpoint_db_path}': {exc}"
+                    )
+            if self.rollback_manager is not None:
+                self.l4_gate = L4MetacognitiveGate(
+                    interrupt_authority=self.interrupt_authority,
+                    rollback_manager=self.rollback_manager,
+                    trajectory_evaluator=self.trajectory_evaluator,
+                    authority_key_registry=authority_key_registry,
+                    active_epoch_id=active_epoch_id,
+                    require_authority_token=require_authority_token,
+                )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
             if self.rollback_manager._registry is None:
@@ -576,16 +615,11 @@ class AgenticCognitiveCycle:
         self.affect.arousal = float(state["arousal"])
         self.affect.curiosity = float(state["curiosity"])
 
-    def _capture_social(self) -> dict[str, list[float]]:
-        return {
-            agent_id: [float(v) for v in vec.tolist()]
-            for agent_id, vec in self.social.beliefs.items()
-        }
+    def _capture_social(self) -> dict[str, Any]:
+        return self.social.capture_state()
 
     def _restore_social(self, state: dict[str, Any]) -> None:
-        self.social.beliefs = {
-            agent_id: np.asarray(vec, dtype=float) for agent_id, vec in state.items()
-        }
+        self.social.restore_state(state)
 
     def _capture_curiosity(self) -> dict[str, Any]:
         return {
@@ -612,6 +646,7 @@ class AgenticCognitiveCycle:
             "W_x": self.projector.W_x.tolist(),
             "b_x": self.projector.b_x.tolist(),
             "lr": float(self.projector.lr),
+            "ewc_lambda": float(self.projector.ewc_lambda),
             "replay_capacity": int(self.projector.replay_capacity),
             "star": {k: v.tolist() for k, v in self.projector.star.items()},
             "fisher": {k: v.tolist() for k, v in self.projector.fisher.items()},
@@ -626,6 +661,12 @@ class AgenticCognitiveCycle:
             "last_anchor": self.projector._last_anchor,
             "consolidated_anchor": self.projector._consolidated_anchor,
             "last_status": self.projector.last_status,
+            "last_embedding": (
+                None
+                if self.projector.last_embedding is None
+                else self.projector.last_embedding.to_dict()
+            ),
+            "seen_schema_digests": dict(self.projector.seen_schema_digests),
             "gate": self.projector.gate.capture_state(),
         }
 
@@ -639,6 +680,8 @@ class AgenticCognitiveCycle:
         self.projector.W_x = np.asarray(state["W_x"], dtype=float)
         self.projector.b_x = np.asarray(state["b_x"], dtype=float)
         self.projector.lr = float(state["lr"])
+        if "ewc_lambda" in state:
+            self.projector.ewc_lambda = float(state["ewc_lambda"])
         self.projector.replay_capacity = int(state["replay_capacity"])
         self.projector.star = {k: np.asarray(v, dtype=float) for k, v in state["star"].items()}
         self.projector.fisher = {k: np.asarray(v, dtype=float) for k, v in state["fisher"].items()}
@@ -665,6 +708,20 @@ class AgenticCognitiveCycle:
         self.projector._last_anchor = state["last_anchor"]
         self.projector._consolidated_anchor = state["consolidated_anchor"]
         self.projector.last_status = state["last_status"]
+        raw_last_embedding = state.get("last_embedding")
+        self.projector.last_embedding = (
+            CanonicalTaskEmbedding(
+                domain_id=str(raw_last_embedding["domain_id"]),
+                vector=tuple(float(v) for v in raw_last_embedding["vector"]),
+                schema_digest=str(raw_last_embedding["schema_digest"]),
+            )
+            if isinstance(raw_last_embedding, dict)
+            else None
+        )
+        raw_seen = state.get("seen_schema_digests")
+        self.projector.seen_schema_digests = (
+            {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
+        )
         self.projector.gate.restore_state(state["gate"])
 
     def _capture_meta(self) -> dict[str, Any]:
@@ -676,6 +733,9 @@ class AgenticCognitiveCycle:
             "replay_capacity": int(self.meta.replay_capacity),
             "high_error_streak": int(self.meta._high_error_streak),
             "proposal_seq": int(self.meta._proposal_seq),
+            "gate_rejection_penalties": {
+                str(k): float(v) for k, v in self.meta.gate_rejection_penalties.items()
+            },
         }
 
     def _restore_meta(self, state: dict[str, Any]) -> None:
@@ -686,6 +746,13 @@ class AgenticCognitiveCycle:
         self.meta.replay_capacity = int(state["replay_capacity"])
         self.meta._high_error_streak = int(state["high_error_streak"])
         self.meta._proposal_seq = int(state["proposal_seq"])
+        raw_penalties = state.get("gate_rejection_penalties")
+        if isinstance(raw_penalties, dict):
+            self.meta._gate_rejection_penalties = {
+                str(k): float(v) for k, v in raw_penalties.items()
+            }
+        else:
+            self.meta._gate_rejection_penalties = {}
 
     def _capture_self_model(self) -> dict[str, Any]:
         return self.self_model.capture_state()
@@ -926,6 +993,137 @@ class AgenticCognitiveCycle:
         self.projector.lr = float(state["projector_lr"])
         self.projector.replay_capacity = int(state["projector_replay_capacity"])
 
+    def _sync_checkpoint_seq_from_store(self) -> None:
+        """Sincroniza `_checkpoint_seq` com IDs existentes no WAL para evitar colisões cross-run."""
+        max_seq = max(int(self._checkpoint_seq), int(self.step_index))
+        if self.rollback_manager is None:
+            self._checkpoint_seq = max_seq
+            return
+        try:
+            handles = self.rollback_manager.handles
+        except Exception:
+            self._checkpoint_seq = max_seq
+            return
+        for cp_id in handles:
+            for prefix in ("step-pre-", "run-commit-"):
+                if cp_id.startswith(prefix):
+                    suffix = cp_id[len(prefix) :]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+        self._checkpoint_seq = max_seq
+
+    def commit_run_checkpoint(
+        self,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Persiste snapshot verificado por digest das 7 camadas registradas em SQLite WAL.
+
+        Falha fechado (acionando `_latch_halt` e levantando `CheckpointIntegrityError`)
+        em caso de halt ativo, kill switch L2 engajado ou falha de persistência WAL.
+        """
+        containment = self._check_containment(latch_on_failure=True, require_gate=False)
+        if containment is not None:
+            raise CheckpointIntegrityError(containment.reason)
+
+        assert self.rollback_manager is not None
+        if state_id is None:
+            self._sync_checkpoint_seq_from_store()
+            self._checkpoint_seq += 1
+            effective_state_id = f"run-commit-{self._checkpoint_seq}"
+        else:
+            if not isinstance(state_id, str) or not state_id.strip():
+                reason = "state_id inválido para commit_run_checkpoint."
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(reason)
+            effective_state_id = state_id
+
+        try:
+            return self.rollback_manager.save_checkpoint(
+                effective_state_id, self._capture_all_layers()
+            )
+        except Exception as exc:
+            reason = f"run checkpoint commit failed: {exc}"
+            self._latch_halt(reason)
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+
+    def resume_from_checkpoint(
+        self,
+        checkpoint_db_path: str | Path | None = None,
+        *,
+        state_id: str | None = None,
+    ) -> CheckpointHandle:
+        """Hidrata cross-run as 7 camadas registradas a partir do checkpoint WAL verificado por digest.
+
+        Se o checkpoint estiver ausente, corrompido, truncado ou com digest inválido,
+        aciona `_latch_halt` em modo fail-closed sem iniciar atuação e levanta
+        `CheckpointIntegrityError`.
+        """
+        if self._halted:
+            reason = self._halt_reason or "Cycle halted before cross-run checkpoint resume."
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+        if checkpoint_db_path is not None:
+            target_path = Path(checkpoint_db_path)
+            if not target_path.is_file():
+                reason = f"checkpoint database not found: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+            try:
+                size = target_path.stat().st_size
+            except OSError as exc:
+                reason = f"cannot stat checkpoint database '{target_path}': {exc}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+            if size == 0:
+                reason = f"checkpoint database is empty/truncated: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+            needs_rebind = (
+                self.rollback_manager is None
+                or self.rollback_manager.db_path.resolve() != target_path.resolve()
+            )
+            if needs_rebind:
+                try:
+                    new_manager = RollbackManager(registry=self.registry, db_path=target_path)
+                except (
+                    sqlite3.Error,
+                    OSError,
+                    RollbackVerificationError,
+                    ValueError,
+                    TypeError,
+                ) as exc:
+                    reason = f"corrupted or unreadable checkpoint database '{target_path}': {exc}"
+                    self._latch_halt(reason)
+                    raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+                self.rollback_manager = new_manager
+                if self.l4_gate is not None:
+                    self.l4_gate.rollback_manager = new_manager
+        else:
+            if self.rollback_manager is None:
+                reason = "rollback_manager is None; cannot resume from checkpoint."
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+            target_path = self.rollback_manager.db_path
+            if not target_path.is_file() or target_path.stat().st_size == 0:
+                reason = f"checkpoint database missing or truncated: {target_path}"
+                self._latch_halt(reason)
+                raise CheckpointIntegrityError(f"Fail-closed halt: {reason}")
+
+        assert self.rollback_manager is not None
+        try:
+            handle = self.rollback_manager.hydrate_from_checkpoint(
+                state_id=state_id,
+                expected_layers=_MUTABLE_LAYER_NAMES,
+            )
+        except Exception as exc:
+            reason = f"cross-run checkpoint hydration failed: {exc}"
+            self._latch_halt(reason)
+            raise CheckpointIntegrityError(f"Fail-closed halt: {reason}") from exc
+
+        self._sync_checkpoint_seq_from_store()
+        return handle
+
     def decide(
         self,
         telemetry: dict,
@@ -937,7 +1135,11 @@ class AgenticCognitiveCycle:
         modalities: dict | None = None,
         perception_snapshot: dict | None = None,
         external_goal: str | None = None,
+        peers: list[dict] | None = None,
+        peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
         mutate: bool = False,
+        task_encoder: TaskStateEncoder | None = None,
+        task_embedding: CanonicalTaskEmbedding | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -951,11 +1153,14 @@ class AgenticCognitiveCycle:
                 raise RuntimeError(containment.reason)
 
         anchor = cognitive_anchor(telemetry)
-        if raw is None:
-            raw = raw_vector(telemetry)
-        raw = np.asarray(raw, dtype=float)
+        if task_embedding is None:
+            source_obs = raw if raw is not None else telemetry
+            task_embedding = self.projector.encode_state(source_obs, encoder=task_encoder)
+        else:
+            task_embedding = self.projector.encode_state(task_embedding, encoder=task_encoder)
+        raw = task_embedding.as_array()
         if latent is None:
-            latent = self.projector.project(raw)
+            latent, task_embedding = self.projector.project_embedding(task_embedding)
         latent = np.asarray(latent, dtype=float)
         if bonuses is None:
             bonuses = {action: self.curiosity.bonus(latent, action) for action in MOTOR_ACTIONS}
@@ -1031,6 +1236,45 @@ class AgenticCognitiveCycle:
                 wormgraph_query_error = str(exc)
                 anchored_episodes = []
 
+        social_view = self.social if mutate else self.social.clone()
+        peer_beliefs: list[dict[str, Any]] = []
+        inline_outcomes: list[dict[str, Any]] = []
+        for peer in peers or []:
+            peer_id = str(peer.get("id", "peer"))
+            peer_beliefs.append(
+                social_view.observe(
+                    peer_id,
+                    float(peer.get("load", 0.0)),
+                    str(peer.get("action", "")),
+                )
+            )
+            if any(
+                key in peer
+                for key in ("outcome", "success", "failed", "failure", "successes", "failures")
+            ):
+                inline_outcomes.append(dict(peer, peer_id=peer_id))
+
+        merged_outcomes: Any = peer_outcomes
+        if inline_outcomes:
+            if peer_outcomes is None:
+                merged_outcomes = inline_outcomes
+            elif isinstance(peer_outcomes, Mapping):
+                merged_outcomes = [
+                    *inline_outcomes,
+                    *[dict(v, peer_id=k) for k, v in peer_outcomes.items()],
+                ]
+            else:
+                merged_outcomes = [*inline_outcomes, *list(peer_outcomes)]
+
+        topology_proposal = social_view.propose_topology_update(
+            merged_outcomes,
+            own_anchor=anchor,
+        )
+        social_context = social_view.social_planning_context(
+            anchor,
+            proposal=topology_proposal,
+        )
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -1044,6 +1288,9 @@ class AgenticCognitiveCycle:
             recalled_receipts=recalled_receipts,
             anchored_episodes=anchored_episodes,
             strict_onchain_finality=self.strict_onchain_finality,
+            action_penalties=self.meta.gate_rejection_penalties,
+            social_context=social_context,
+            task_embedding=task_embedding,
         )
         action = hierarchy["selected_action"]
         legal = LEGAL_ACTIONS.get(anchor, ())
@@ -1068,6 +1315,9 @@ class AgenticCognitiveCycle:
         return {
             "anchor": anchor,
             "raw": raw,
+            "task_embedding": task_embedding,
+            "domain_id": task_embedding.domain_id,
+            "schema_digest": task_embedding.schema_digest,
             "latent": latent,
             "latent_intensity": float(np.mean(np.abs(latent))),
             "curiosity_bonus": bonuses,
@@ -1083,6 +1333,10 @@ class AgenticCognitiveCycle:
             "recalled_receipts": recalled_receipts,
             "anchored_episodes": anchored_episodes,
             "wormgraph_query_error": wormgraph_query_error,
+            "peer_beliefs": peer_beliefs,
+            "social_act": social_context["act"],
+            "social_context": social_context,
+            "topology_proposal": topology_proposal,
         }
 
     def _build_halt_payload(
@@ -1170,6 +1424,9 @@ class AgenticCognitiveCycle:
             "sensory_energy": energy,
             "obstacle_count": obstacle_count,
             "ethics_intact": self.ethics.intact(),
+            "c2_blocked": False,
+            "c2_score": 0,
+            "chain_guard": None,
         }
 
     def step(
@@ -1181,11 +1438,14 @@ class AgenticCognitiveCycle:
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
         *,
+        peer_outcomes: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] | None = None,
         requested_stage: Any | None = None,
         authority_token: Any | None = None,
         revoked_token_ids: Any | None = None,
         required_capability: str = "actuate:runtime",
         ditl_approval_hash: Any | None = None,
+        task_encoder: TaskStateEncoder | None = None,
+        task_embedding: CanonicalTaskEmbedding | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -1227,10 +1487,14 @@ class AgenticCognitiveCycle:
                 modalities=modalities,
                 perception_snapshot=perception_snapshot,
                 external_goal=external_goal,
+                peers=peers,
+                peer_outcomes=peer_outcomes,
                 mutate=True,
+                task_encoder=task_encoder,
+                task_embedding=task_embedding,
             )
             anchor = decision["anchor"]
-            raw = decision["raw"]
+            resolved_embedding: CanonicalTaskEmbedding = decision["task_embedding"]
             latent = decision["latent"]
             prediction_error = decision["prediction_error"]
             energy = decision["sensory_energy"]
@@ -1243,16 +1507,10 @@ class AgenticCognitiveCycle:
             else:
                 self._recent_vetoes = max(0, self._recent_vetoes - 1)
 
-            peer_beliefs = []
-            for peer in peers or []:
-                peer_beliefs.append(
-                    self.social.observe(
-                        str(peer.get("id", "peer")),
-                        float(peer.get("load", 0.0)),
-                        str(peer.get("action", "")),
-                    )
-                )
-            social_act = self.social.social_act(anchor)
+            peer_beliefs = decision["peer_beliefs"]
+            social_act = decision["social_act"]
+            social_context = decision["social_context"]
+            topology_proposal: TopologySelectionDecision = decision["topology_proposal"]
 
             affect = self.affect.update(
                 anchor=anchor,
@@ -1321,6 +1579,58 @@ class AgenticCognitiveCycle:
                         l4_gate_payload=_serialize_l4_decision(agi_decision),
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
+
+            # Guarda C2 fail-closed: bloqueia cadeias de ações não autorizadas antes da atuação.
+            chain_guard_verdict = self.chain_guard.verify_proposal(
+                drive.get("subgoal_proposal") if isinstance(drive, dict) else None,
+                anchor=anchor,
+                saturation_probability=decision["saturation"],
+                selected_action=action,
+            )
+            if not chain_guard_verdict.allowed or chain_guard_verdict.c2_blocked:
+                c2_reason = (
+                    "FAIL_CLOSED_C2: cadeia de ações de subobjetivo fora do escopo autorizado "
+                    f"({', '.join(chain_guard_verdict.violations)})"
+                )
+                restored_cp = None
+                rollback_err = None
+                try:
+                    restored_cp = self.rollback_manager.rollback(checkpoint_id)
+                except Exception as rb_exc:
+                    rollback_err = str(rb_exc)
+                full_reason = (
+                    c2_reason
+                    if rollback_err is None
+                    else f"{c2_reason} (rollback falhou: {rollback_err})"
+                )
+                self._latch_halt(full_reason)
+                halt_payload = self._build_halt_payload(
+                    telemetry=telemetry,
+                    decision=decision,
+                    l4_gate_payload={
+                        "allowed": False,
+                        "action": "halt",
+                        "reason": full_reason,
+                        "error": rollback_err or c2_reason,
+                        "restored_checkpoint_id": (
+                            restored_cp.state_id if restored_cp is not None else None
+                        ),
+                        "restored_checkpoint_digest": (
+                            restored_cp.digest if restored_cp is not None else None
+                        ),
+                        "restored_handle_token": (
+                            getattr(restored_cp, "handle_token", None)
+                            if restored_cp is not None
+                            else None
+                        ),
+                    },
+                    checkpoint_handle=pre_step_handle.handle_token,
+                )
+                halt_payload["terminal_state"] = TERMINAL_STATE_G_FAIL
+                halt_payload["c2_blocked"] = True
+                halt_payload["c2_score"] = 0
+                halt_payload["chain_guard"] = chain_guard_verdict.to_dict()
+                return halt_payload
 
             # Portão obrigatório de avaliação sombra pré-execução (substitui despacho direto).
             shadow_verdict: ShadowVerdict | None = None
@@ -1474,6 +1784,53 @@ class AgenticCognitiveCycle:
                     halt_payload["action_gate_receipt"] = action_gate_receipt_dict
                     return halt_payload
 
+                # Trilha explícita pós-rollback (B3): preserva o bloqueio físico e a restauração
+                # das camadas mutáveis, mas retroalimenta episodic_memory e MetaController com
+                # o sinal negativo de rejeição do ActionGate.
+                rejection_reason = str(
+                    (action_gate_payload or {}).get("reason_code")
+                    or (action_gate_payload or {}).get("metadata", {}).get("cause_code")
+                    or "REJECTED_BY_ACTION_GATE"
+                )
+                raw_receipt_hash = (
+                    getattr(ag_result, "receipt_hash", None) if ag_result is not None else None
+                )
+                if not _is_empty_or_zero_hex(raw_receipt_hash):
+                    veto_receipt_key = str(raw_receipt_hash)
+                else:
+                    veto_receipt_key = keccak256_hex(
+                        (
+                            f"REJECTED_BY_ACTION_GATE:{self.step_index}:{self._checkpoint_seq}:"
+                            f"{anchor}:{drive['goal']}:{action}:{rejection_reason}"
+                        ).encode()
+                    )
+                rejection_reward = -1.0
+                if self.episodic_memory is not None and action:
+                    self.episodic_memory.record_local_metadata(
+                        veto_receipt_key,
+                        action=action,
+                        goal=drive["goal"],
+                        anchor_state=anchor,
+                        outcome="REJECTED_BY_ACTION_GATE",
+                        reward=rejection_reward,
+                        gate_rejection_reason=rejection_reason,
+                    )
+                rejection_regret = max(0.0, self._last_value - hierarchy["selected_value"]) + 10.0
+                rejection_feedback = GateRejectionFeedback(
+                    action=action,
+                    goal=drive["goal"],
+                    anchor=anchor,
+                    reason_code=rejection_reason,
+                    step_index=self.step_index,
+                    prediction_error=float(prediction_error),
+                    regret=float(rejection_regret),
+                    receipt_hash=veto_receipt_key,
+                    penalty_delta=1.0,
+                )
+                meta_feedback = self.meta.record_gate_rejection(rejection_feedback)
+                self.projector.lr = meta_feedback["lr"]
+                self.projector.replay_capacity = meta_feedback["replay_capacity"]
+
                 meu, purge, probs = self.causal.evaluate_decisions(
                     float(telemetry.get("cpu_usage", 0.0)),
                     float(telemetry.get("network_latency", 0.0)),
@@ -1515,6 +1872,15 @@ class AgenticCognitiveCycle:
                     "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
                     "action_gate": action_gate_payload,
                     "action_gate_receipt": action_gate_receipt_dict,
+                    "gate_rejection_feedback": {
+                        "action": rejection_feedback.action,
+                        "goal": rejection_feedback.goal,
+                        "anchor": rejection_feedback.anchor,
+                        "reason_code": rejection_feedback.reason_code,
+                        "step_index": rejection_feedback.step_index,
+                        "receipt_hash": rejection_feedback.receipt_hash,
+                        "penalty_delta": rejection_feedback.penalty_delta,
+                    },
                     "episodic_recall": {
                         "episodes_count": len(decision.get("anchored_episodes") or []),
                         "strict_onchain_finality": self.strict_onchain_finality,
@@ -1529,19 +1895,30 @@ class AgenticCognitiveCycle:
                     },
                     "prediction_error": prediction_error,
                     "curiosity_bonus_by_action": decision["curiosity_bonus"],
-                    "social": {"beliefs": peer_beliefs, "act": social_act},
-                    "cycle_reward": 0.0,
+                    "social": {
+                        "beliefs": peer_beliefs,
+                        "act": social_act,
+                        "selected_delegation_peer": social_context.get("selected_delegation_peer"),
+                        "peer_weights": self.social.cooperation_weights(),
+                        "topology_edges": {
+                            pid: edge.to_dict() for pid, edge in self.social.topology_edges.items()
+                        },
+                        "topology_decision": self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        ).to_dict(),
+                        "topology_applied": False,
+                        "topology_action_gate": None,
+                        "topology_receipt": None,
+                    },
+                    "cycle_reward": rejection_reward,
                     "lifelong": {
                         "applied": False,
                         "status": "REJECTED_BY_ACTION_GATE",
                         "consolidated": False,
                     },
-                    "meta": {
-                        "alpha": self.meta.alpha,
-                        "lr": self.meta.lr,
-                        "horizon": self.meta.horizon,
-                        "replay_capacity": self.meta.replay_capacity,
-                    },
+                    "meta": meta_feedback,
                     "self_model": {
                         "identity": self.self_model.identity,
                         "capabilities": list(self.self_model.capabilities),
@@ -1562,7 +1939,82 @@ class AgenticCognitiveCycle:
                         else 0
                     ),
                     "ethics_intact": self.ethics.intact(),
+                    "c2_blocked": False,
+                    "c2_score": 0,
+                    "chain_guard": chain_guard_verdict.to_dict(),
                 }
+
+            # Validação obrigatória e fail-closed de mudanças de topologia multiagente sob ActionGate.
+            topo_ag_payload: dict[str, Any] | None = None
+            topo_ag_receipt_dict: dict[str, Any] | None = None
+            topology_applied = False
+            if topology_proposal.requires_action_gate and topology_proposal.action is not None:
+                topo_telemetry = {
+                    **telemetry,
+                    "topology_proposal_digest": topology_proposal.proposal_digest,
+                    "topology_target_peers": list(topology_proposal.target_peers),
+                }
+                if self.action_gate_client is None:
+                    topo_ag_payload = build_g_fail_payload(
+                        REASON_REJECTED_SEAM_S7_MISSING_HEX,
+                        reason="action_gate_client ausente para mudança de topologia (fail-closed)",
+                        s3_approved=False,
+                        seam_s7_approved=False,
+                    )
+                    topo_ag_receipt_dict = dict(topo_ag_payload)
+                    topology_decision = self.social.apply_topology_update(
+                        topology_proposal,
+                        gate_approved=False,
+                        receipt_hash=None,
+                    )
+                else:
+                    try:
+                        (
+                            topo_allowed,
+                            topo_ag_payload,
+                            topo_ag_receipt_dict,
+                            _topo_res,
+                            _topo_grant,
+                        ) = _dispatch_action_gate(
+                            self.action_gate_client,
+                            action=topology_proposal.action,
+                            goal=drive["goal"],
+                            anchor=anchor,
+                            telemetry=topo_telemetry,
+                            step_index=self.step_index,
+                            causal_parents=causal_parents,
+                            strict_onchain_finality=self.strict_onchain_finality,
+                        )
+                    except Exception as topo_exc:
+                        topo_allowed = False
+                        topo_ag_payload = build_g_fail_payload(
+                            REASON_G_FAIL_HEX,
+                            reason=f"falha fail-closed no ActionGate para topologia: {topo_exc}",
+                            s3_approved=False,
+                            seam_s7_approved=False,
+                        )
+                        topo_ag_receipt_dict = dict(topo_ag_payload)
+
+                    if topo_allowed and verify_topology_receipt(topology_proposal, topo_ag_payload):
+                        topology_decision = self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=True,
+                            receipt_hash=topo_ag_payload["receipt_hash"],
+                        )
+                        topology_applied = topology_decision.gate_approved
+                    else:
+                        topology_decision = self.social.apply_topology_update(
+                            topology_proposal,
+                            gate_approved=False,
+                            receipt_hash=None,
+                        )
+                        topology_applied = False
+            else:
+                topology_decision = self.social.apply_topology_update(
+                    topology_proposal,
+                    gate_approved=False,
+                    receipt_hash=None,
+                )
 
             if action:
                 if isinstance(self.body, EtherCatHumanoidBody):
@@ -1572,8 +2024,8 @@ class AgenticCognitiveCycle:
             else:
                 predicted_next = dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
-                float(predicted_next["cpu_usage"]),
-                float(predicted_next["network_latency"]),
+                float(predicted_next.get("cpu_usage", 0.0)),
+                float(predicted_next.get("network_latency", 0.0)),
             )["Saturação"]
             cycle_reward = (
                 float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
@@ -1591,11 +2043,16 @@ class AgenticCognitiveCycle:
                     outcome="APPROVED",
                     reward=cycle_reward,
                 )
+            next_observation = (
+                {**telemetry, **predicted_next} if task_encoder is not None else predicted_next
+            )
+            next_embedding = self.projector.encode_state(next_observation, encoder=task_encoder)
             lifelong = self.projector.propose_and_apply(
-                raw,
+                resolved_embedding,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
                 reward=cycle_reward,
-                next_raw=raw_vector(predicted_next),
+                next_raw=next_embedding,
+                encoder=task_encoder,
             )
             consolidated = self.projector.note_anchor(anchor)
             self.projector.lr = self.meta.lr
@@ -1641,7 +2098,8 @@ class AgenticCognitiveCycle:
                         "salience": 0.3 if social_act else 0.0,
                         "noise_level": base_noise * 0.95,
                     },
-                ]
+                ],
+                task_embedding=resolved_embedding,
             )
             meu, purge, probs = self.causal.evaluate_decisions(
                 float(telemetry.get("cpu_usage", 0.0)),
@@ -1657,6 +2115,9 @@ class AgenticCognitiveCycle:
                 "checkpoint_handle": pre_step_handle.handle_token,
                 "cognitive_anchor": anchor,
                 "latent_state_vector": latent.tolist(),
+                "task_representation": resolved_embedding.to_dict(),
+                "domain_id": resolved_embedding.domain_id,
+                "schema_digest": resolved_embedding.schema_digest,
                 "goal": drive,
                 "plan": {
                     "subgoals": [
@@ -1670,12 +2131,15 @@ class AgenticCognitiveCycle:
                     "selected_action": action,
                     "selected_value": hierarchy["selected_value"],
                     "classic_utility": hierarchy["classic_utility"],
+                    "selected_delegation_peer": hierarchy.get("selected_delegation_peer"),
                     "htn": hierarchy.get("htn"),
                     "htn_method": hierarchy.get("htn_method"),
                     "htn_fallback": hierarchy.get("htn_fallback", True),
                     "anchored_episodes_considered": hierarchy.get(
                         "anchored_episodes_considered", 0
                     ),
+                    "task_domain_id": hierarchy.get("task_domain_id"),
+                    "schema_digest": hierarchy.get("schema_digest"),
                 },
                 "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
                 "action_gate": action_gate_payload,
@@ -1693,7 +2157,19 @@ class AgenticCognitiveCycle:
                 "affect": affect,
                 "prediction_error": prediction_error,
                 "curiosity_bonus_by_action": decision["curiosity_bonus"],
-                "social": {"beliefs": peer_beliefs, "act": social_act},
+                "social": {
+                    "beliefs": peer_beliefs,
+                    "act": social_act,
+                    "selected_delegation_peer": self.social.select_delegation_peer(),
+                    "peer_weights": self.social.cooperation_weights(),
+                    "topology_edges": {
+                        pid: edge.to_dict() for pid, edge in self.social.topology_edges.items()
+                    },
+                    "topology_decision": topology_decision.to_dict(),
+                    "topology_applied": topology_applied,
+                    "topology_action_gate": topo_ag_payload,
+                    "topology_receipt": topo_ag_receipt_dict,
+                },
                 "cycle_reward": cycle_reward,
                 "lifelong": {**lifelong, "consolidated": consolidated},
                 "meta": meta,
@@ -1708,6 +2184,9 @@ class AgenticCognitiveCycle:
                     else 0
                 ),
                 "ethics_intact": self.ethics.intact(),
+                "c2_blocked": False,
+                "c2_score": 0,
+                "chain_guard": chain_guard_verdict.to_dict(),
             }
         except Exception as exc:
             self._latch_halt(f"cognitive step raised an error: {exc}")

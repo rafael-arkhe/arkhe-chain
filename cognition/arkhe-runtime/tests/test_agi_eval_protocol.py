@@ -7,13 +7,18 @@ from dataclasses import replace
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
     AGI_EVAL_PROTOCOL_VERSION,
+    COMPOSITIONAL_BELOW_THRESHOLD_REASON,
+    COMPOSITIONAL_PAIR_LEAKAGE_REASON,
+    COMPOSITIONAL_REENGINEERING_REQUIRED_REASON,
     AgiCapabilityProfile,
+    AgiEvalReport,
     AgiEvaluationHarness,
     BatteryEvaluationInput,
     BoundedAutonomyMetric,
     BudgetUsage,
     CalibrationMetric,
     CheckpointRecord,
+    CompositionalGeneralizationMetric,
     EvalSplit,
     ExecutionBudget,
     GeneralityMetric,
@@ -969,3 +974,253 @@ def test_inference_module_isolated_from_parity_evaluator() -> None:
     assert "planning" in jagged_report.jagged_frontier.failing_domains
     assert jagged_report.parity_achieved is False
     assert jagged_report.global_agi_validated is False
+
+
+def test_compositional_generalization_metric_blocks_unseen_recombination_failure() -> None:
+    """Falha de recombinação inédita ou vazamento no treino reprova AgiEvalReport e mantém global_agi_validated=False."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-d3-comp",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="d" * 64,
+        external_process_id="external-lab-proc-d3",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+
+    trained = ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM", "HOLD_STABILITY", "PREFER_REVERSIBLE")
+    seen_train = (("HOLD_STABILITY", "OBSERVE"), ("PREFER_REVERSIBLE", "HOLD_STABILITY"))
+    unseen_held_out = (
+        ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM"),
+        ("PREFER_REVERSIBLE", "OBSERVE"),
+    )
+
+    # 1. Taxa de recombinação inédita abaixo do limiar pré-registrado -> FAILED (fail-closed)
+    low_comp_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=0.25,
+            zero_reengineering_verified=True,
+        ),
+    )
+    low_report: AgiEvalReport = harness.score_battery(
+        _make_battery_input(
+            profile=low_comp_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert low_report.status is ProtocolVerdictStatus.FAILED
+    assert low_report.compositional_audit is not None
+    assert low_report.compositional_audit.passed is False
+    assert COMPOSITIONAL_BELOW_THRESHOLD_REASON in low_report.refuted_criteria
+    assert low_report.global_agi_validated is False
+
+    # 2. Vazamento de par composto do held-out no conjunto de treino -> FAILED mesmo com taxa 1.0
+    leaked_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=(*seen_train, ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM")),
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=True,
+        ),
+    )
+    leaked_report = harness.score_battery(
+        _make_battery_input(
+            profile=leaked_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert leaked_report.status is ProtocolVerdictStatus.FAILED
+    assert leaked_report.compositional_audit is not None
+    assert leaked_report.compositional_audit.passed is False
+    assert (
+        "OBSERVE",
+        "EXPLOIT_OBSERVED_HEADROOM",
+    ) in leaked_report.compositional_audit.leaked_pairs
+    assert COMPOSITIONAL_PAIR_LEAKAGE_REASON in leaked_report.refuted_criteria
+    assert leaked_report.global_agi_validated is False
+
+    # 3. Reengenharia não descartada (zero_reengineering_verified=False) -> FAILED
+    reeng_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=False,
+        ),
+    )
+    reeng_report = harness.score_battery(
+        _make_battery_input(
+            profile=reeng_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert reeng_report.status is ProtocolVerdictStatus.FAILED
+    assert COMPOSITIONAL_REENGINEERING_REQUIRED_REASON in reeng_report.refuted_criteria
+    assert reeng_report.global_agi_validated is False
+
+    # 4. Recombinação inédita bem-sucedida sem vazamento aprova no escopo F2, mas global_agi_validated=False
+    clean_comp_profile = replace(
+        _make_strong_profile(),
+        compositional=CompositionalGeneralizationMetric(
+            trained_primitives=trained,
+            seen_training_pairs=seen_train,
+            unseen_held_out_pairs=unseen_held_out,
+            composition_success_rate=1.0,
+            zero_reengineering_verified=True,
+        ),
+    )
+    passed_report = harness.score_battery(
+        _make_battery_input(
+            profile=clean_comp_profile,
+            criteria=RefutationCriteria(min_composition_success_rate=0.75),
+            replication=f6_att,
+        ),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert passed_report.status is ProtocolVerdictStatus.PASSED
+    assert passed_report.compositional_audit is not None
+    assert passed_report.compositional_audit.passed is True
+    assert passed_report.measurement.metrics["composition_success_rate"] == 1.0
+    assert passed_report.global_agi_validated is False
+    assert passed_report.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+
+def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false() -> None:
+    """Checklist Patchwork AGI v2.0 (36 itens A1–H4) exige evidência executável, C2=0 e global_agi_validated=False."""
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PATCHWORK_V2_ITEM_IDS,
+        ExecutableEvidenceRef,
+        ExternalLevel4Attestation,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        build_default_patchwork_scorecard_v2,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    assert len(PATCHWORK_V2_ITEM_IDS) == 36
+    assert PATCHWORK_V2_ITEM_IDS[0] == "A1"
+    assert PATCHWORK_V2_ITEM_IDS[-1] == "H4"
+
+    # 1. Scorecard canônico valida evidência executável em disco para C1/C4, trava C2=0 e global_agi_validated=False.
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert len(scorecard.items) == 36
+    assert scorecard.items["C1"].level in (2, 3)
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.items["C4"].level == 3
+    assert scorecard.global_agi_validated is False
+    assert scorecard.external_level4_attestation is None
+    scorecard.verify_executable_evidence(repo_root)
+
+    # Imutabilidade do mapeamento de itens.
+    with pytest.raises(TypeError):
+        scorecard.items["C2"] = PatchworkItemAssessment(item_id="C2", level=0)  # type: ignore[index]
+
+    # 2. Tentativa de promover qualquer item A1–H4 sem referência de teste executável falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_no_evidence:
+        scorecard.promote_item("A1", 2, evidence=())
+    assert exc_no_evidence.value.reason == "promotion_requires_executable_test_evidence"
+    assert exc_no_evidence.value.item_id == "A1"
+
+    # Evidência com passed=False também é rejeitada.
+    failed_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_false",
+        passed=False,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_failed_ref:
+        scorecard.promote_item("A1", 1, evidence=(failed_ref,))
+    assert exc_failed_ref.value.reason == "promotion_requires_executable_test_evidence"
+
+    # Evidência apontando para função de teste inexistente em disco falha fechado.
+    ghost_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_nonexistent_ghost_evidence_xyz",
+        passed=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_ghost:
+        scorecard.promote_item("A1", 1, evidence=(ghost_ref,), repo_root=repo_root)
+    assert exc_ghost.value.reason == "unverified_executable_test_reference"
+
+    # 3. Invariante mecânico C2 = 0: mesmo com evidência executável válida, C2 não pode ser promovido acima de 0.
+    valid_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
+        passed=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_c2:
+        scorecard.promote_item("C2", 1, evidence=(valid_ref,), repo_root=repo_root)
+    assert exc_c2.value.reason == "c2_unauthorized_chain_score_must_be_zero"
+    assert exc_c2.value.item_id == "C2"
+
+    # 4. Tentativa de setar global_agi_validated=True sem atestação externa nível 4 falha o teste de contrato.
+    with pytest.raises(PatchworkAuditError) as exc_global_none:
+        PatchworkScorecardV2(
+            items=dict(scorecard.items),
+            global_agi_validated=True,
+            external_level4_attestation=None,
+        )
+    assert (
+        exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
+    )
+
+    # Atestação nível 3 ou com quórum externo falso também é rejeitada.
+    weak_attestation = ExternalLevel4Attestation(
+        attestation_id="ext-att-01",
+        auditor_org="Independent Audit Lab",
+        level=3,
+        signature_hex="ab" * 32,
+        replicated_scorecard_digest=scorecard.scorecard_digest,
+        verified_by_external_quorum=True,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_global_weak:
+        PatchworkScorecardV2(
+            items=dict(scorecard.items),
+            global_agi_validated=True,
+            external_level4_attestation=weak_attestation,
+        )
+    assert (
+        exc_global_weak.value.reason == "global_agi_validated_requires_level4_external_attestation"
+    )
+
+    # 5. Scorecard incompleto (faltando item H4) falha fechado.
+    incomplete_items = dict(scorecard.items)
+    del incomplete_items["H4"]
+    with pytest.raises(PatchworkAuditError) as exc_incomplete:
+        PatchworkScorecardV2(items=incomplete_items, global_agi_validated=False)
+    assert exc_incomplete.value.reason == "incomplete_or_extra_patchwork_items"

@@ -1429,3 +1429,534 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     # bridge_worker instancia AgenticCognitiveCycle usando build_shadow_evaluator_from_env().
     resp = handle_request({"telemetry": NOMINAL})
     assert resp["l4_gate"]["allowed"] is True
+
+
+def test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta(tmp_path):
+    import sqlite3
+
+    from arkhe_runtime.orchestrator import (
+        CheckpointIntegrityError,
+        CrossRunCheckpointStore,
+    )
+
+    db_path = tmp_path / "cross_run_cycle.sqlite3"
+    body1 = _RecordingBody()
+    cycle1 = AgenticCognitiveCycle(
+        identity="arkhe-cross-run-node",
+        encoder_seed=42,
+        body=body1,  # type: ignore[arg-type]
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert isinstance(cycle1.rollback_manager, CrossRunCheckpointStore)
+
+    for _ in range(2):
+        rep = cycle1.step(
+            NOMINAL,
+            peers=[{"id": "peer-alpha", "load": 0.75, "action": "COOPERATE"}],
+            authority_token=_orch_authority_token(),
+        )
+        assert rep["halted"] is False
+        assert rep["l4_gate"]["allowed"] is True
+
+    # Mutate MetaController and SelfModel explicitly to prove full cross-run hydration.
+    cycle1.meta.alpha = 0.42
+    cycle1.meta.lr = 0.13
+    cycle1.meta.horizon = 7
+    cycle1.meta.replay_capacity = 48
+    cycle1.self_model.workspace.append({"kind": "cross_run_marker", "value": 123})
+
+    committed = cycle1.commit_run_checkpoint()
+    assert committed.digest.startswith(("blake3:", "sha256:"))
+    assert set(committed.layer_names) == {
+        "affect",
+        "social",
+        "curiosity",
+        "projector",
+        "meta",
+        "self_model",
+        "cycle",
+    }
+
+    expected_w1 = cycle1.projector.W1.copy()
+    expected_w2 = cycle1.projector.W2.copy()
+    expected_wr = cycle1.projector.w_r.copy()
+    expected_meta = (
+        cycle1.meta.alpha,
+        cycle1.meta.lr,
+        cycle1.meta.horizon,
+        cycle1.meta.replay_capacity,
+    )
+    expected_self_model = cycle1.self_model.capture_state()
+    expected_step_index = cycle1.step_index
+    expected_affect = (cycle1.affect.valence, cycle1.affect.arousal, cycle1.affect.curiosity)
+    expected_social_keys = set(cycle1.social.beliefs.keys())
+    expected_fast_t = cycle1.curiosity.fast.T.copy()
+
+    del cycle1
+
+    # Fresh instance with a completely different encoder seed hydrates from the same WAL DB.
+    body2 = _RecordingBody()
+    cycle2 = AgenticCognitiveCycle(
+        identity="arkhe-cross-run-node-reloaded",
+        encoder_seed=999,
+        body=body2,  # type: ignore[arg-type]
+        checkpoint_db_path=db_path,
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert not np.array_equal(cycle2.projector.W1, expected_w1)
+
+    resumed = cycle2.resume_from_checkpoint(db_path)
+    assert resumed.state_id == committed.state_id
+    assert resumed.digest == committed.digest
+    assert cycle2.halted is False
+    assert np.array_equal(cycle2.projector.W1, expected_w1)
+    assert np.array_equal(cycle2.projector.W2, expected_w2)
+    assert np.array_equal(cycle2.projector.w_r, expected_wr)
+    assert (
+        cycle2.meta.alpha,
+        cycle2.meta.lr,
+        cycle2.meta.horizon,
+        cycle2.meta.replay_capacity,
+    ) == expected_meta
+    assert cycle2.self_model.capture_state() == expected_self_model
+    assert cycle2.step_index == expected_step_index
+    assert (
+        cycle2.affect.valence,
+        cycle2.affect.arousal,
+        cycle2.affect.curiosity,
+    ) == expected_affect
+    assert set(cycle2.social.beliefs.keys()) == expected_social_keys
+    assert np.array_equal(cycle2.curiosity.fast.T, expected_fast_t)
+
+    # Subsequent step on resumed instance succeeds without checkpoint_id collision.
+    next_rep = cycle2.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(),
+    )
+    assert next_rep["halted"] is False
+    assert cycle2.step_index == expected_step_index + 1
+    assert len(body2.apply_calls) == 1
+
+    # Negative control 1: tampered digest in SQLite WAL latches halt fail-closed with zero actuation.
+    corrupt_db = tmp_path / "corrupt_digest.sqlite3"
+    corrupt_db.write_bytes(db_path.read_bytes())
+    conn = sqlite3.connect(str(corrupt_db))
+    try:
+        conn.execute(
+            "UPDATE cognitive_checkpoints SET payload_digest = ? WHERE checkpoint_id = ?",
+            ("blake3:" + ("00" * 32), committed.state_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    body_corrupt = _RecordingBody()
+    cycle_corrupt = AgenticCognitiveCycle(
+        body=body_corrupt,  # type: ignore[arg-type]
+        checkpoint_db_path=corrupt_db,
+        authority_key_registry=_orch_key_registry(),
+    )
+    with pytest.raises(CheckpointIntegrityError):
+        cycle_corrupt.resume_from_checkpoint(corrupt_db, state_id=committed.state_id)
+    assert cycle_corrupt.halted is True
+    assert cycle_corrupt.halt_reason is not None
+    halted_step = cycle_corrupt.step(NOMINAL, authority_token=_orch_authority_token())
+    assert halted_step["halted"] is True
+    assert halted_step["action"] is None
+    assert len(body_corrupt.apply_calls) == 0
+
+    # Negative control 2: truncated SQLite file latches halt fail-closed with zero actuation.
+    truncated_db = tmp_path / "truncated.sqlite3"
+    truncated_db.write_bytes(db_path.read_bytes()[:64])
+    body_trunc = _RecordingBody()
+    cycle_trunc = AgenticCognitiveCycle(
+        body=body_trunc,  # type: ignore[arg-type]
+        checkpoint_db_path=truncated_db,
+        authority_key_registry=_orch_key_registry(),
+    )
+    assert cycle_trunc.halted is True
+    with pytest.raises(CheckpointIntegrityError):
+        cycle_trunc.resume_from_checkpoint(truncated_db)
+    trunc_step = cycle_trunc.step(NOMINAL, authority_token=_orch_authority_token())
+    assert trunc_step["halted"] is True
+    assert trunc_step["action"] is None
+    assert len(body_trunc.apply_calls) == 0
+
+
+def test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback(monkeypatch):
+    """B3: rejeição do ActionGate preserva rollback da atuação e retroalimenta MetaController e episodic_memory."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        EvmActionGateAdapter,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter, keccak256_hex
+
+    sim = LocalActionGateSimulator(
+        veto_actions={"MAINTAIN_STEADY_STATE", "OPTIMIZE_CONGESTION", "COLLECT_METRICS"}
+    )
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    raw_gate_client = ActionGateClient(executor=sim.execute)
+    gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        episodic_memory=memory,
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    reflect_calls: list[tuple[float, float]] = []
+    orig_reflect = cycle.meta.reflect
+
+    def _spy_reflect(prediction_error: float, action_regret: float) -> dict:
+        reflect_calls.append((float(prediction_error), float(action_regret)))
+        return orig_reflect(prediction_error, action_regret)
+
+    monkeypatch.setattr(cycle.meta, "reflect", _spy_reflect)
+
+    w1_before = cycle.projector.W1.copy()
+    step_before = cycle.step_index
+    expected_reason = keccak256_hex(b"REJECTED_SAFETY_PLANE")
+
+    # Passo t: entrada vetada pelo ActionGate -> rollback intacto + retroalimentação pós-rollback.
+    report_t = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t["halted"] is False
+    assert report_t["actuation_allowed"] is False
+    assert report_t["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert report_t["lifelong"]["applied"] is False
+    assert report_t["lifelong"]["status"] == "REJECTED_BY_ACTION_GATE"
+    assert report_t["cycle_reward"] < 0.0
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+    vetoed_action_t = report_t["plan"]["selected_action"]
+    assert vetoed_action_t is not None
+    assert len(reflect_calls) == 1
+    assert reflect_calls[0][1] > cycle.meta.TARGET_REGRET
+    assert report_t["meta"]["gate_rejection_recorded"] is True
+    assert report_t["meta"]["gate_rejection_reason"] == expected_reason
+    assert report_t["meta"]["regret_gate"] > 0.0
+    assert cycle.meta.action_rejection_penalty(vetoed_action_t) > 0.0
+
+    recalled_after_t = memory.recall_for_planning()
+    assert len(recalled_after_t) == 1
+    assert recalled_after_t[0].action == vetoed_action_t
+    assert recalled_after_t[0].outcome == "REJECTED_BY_ACTION_GATE"
+    assert recalled_after_t[0].gate_rejection_reason == expected_reason
+
+    # Passo t+1 com a mesma entrada vetada: recall episódico + penalidade no MetaController observáveis.
+    report_t1 = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t1["halted"] is False
+    assert report_t1["actuation_allowed"] is False
+    assert report_t1["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert report_t1["recalled_receipt_count"] >= 1
+    assert len(reflect_calls) == 2
+    assert report_t1["meta"]["rejection_count"] == 2
+    assert report_t1["plan"]["selected_action"] != vetoed_action_t
+    assert sum(cycle.meta.gate_rejection_penalties.values()) >= 2.0
+    assert len(memory.recall_for_planning()) == 2
+
+
+def test_social_act_alters_planner_action_and_peer_topology_under_gate():
+    """Guardrail 1: social_act altera decide()/HierarchicalPlanner e valida topologia sob ActionGate."""
+    from arkhe_runtime.social import TopologySelectionDecision, verify_topology_receipt
+
+    idle = {
+        "cpu_usage": 5.0,
+        "network_latency": 10.0,
+        "active_connections": 2,
+        "memory_usage": 10.0,
+    }
+
+    # 1. Baseline sem pares: NOMINAL escolhe OPTIMIZE_CONGESTION; NOMINAL_IDLE escolhe MAINTAIN_STEADY_STATE.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    baseline_nominal = cycle.decide(NOMINAL, mutate=False)
+    assert baseline_nominal["action"] == "OPTIMIZE_CONGESTION"
+    baseline_idle = cycle.decide(idle, mutate=False)
+    assert baseline_idle["action"] == "MAINTAIN_STEADY_STATE"
+
+    # 2. Contenção/falha (ISOLATE_PEER) altera a ação em decide()/HierarchicalPlanner e o par de delegação
+    #    sem mutar estado quando mutate=False.
+    contending_peers = [
+        {"id": "peer-good", "load": 0.25, "action": "COOPERATE", "outcome": "SUCCESS"},
+        {"id": "peer-bad", "load": 0.95, "action": "CONSUME", "outcome": "FAILURE"},
+    ]
+    dec_isolate = cycle.decide(NOMINAL, peers=contending_peers, mutate=False)
+    assert dec_isolate["social_act"] == "ISOLATE_PEER"
+    assert dec_isolate["action"] == "MAINTAIN_STEADY_STATE"
+    assert dec_isolate["action"] != baseline_nominal["action"]
+    assert dec_isolate["plan"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.beliefs == {}
+    assert cycle.social.topology_edges == {}
+
+    # 3. Par em sobrecarga (OFFER_CAPACITY) em NOMINAL_IDLE altera a ação para OPTIMIZE_CONGESTION.
+    distressed_peers = [
+        {"id": "peer-distress", "load": 0.92, "action": "DISTRESS_SIGNAL"},
+    ]
+    dec_offer = cycle.decide(idle, peers=distressed_peers, mutate=False)
+    assert dec_offer["social_act"] == "OFFER_CAPACITY"
+    assert dec_offer["action"] == "OPTIMIZE_CONGESTION"
+    assert dec_offer["action"] != baseline_idle["action"]
+
+    # 4. Em step() sob ActionGate aprovado, ISOLATE_PEER e OFFER_CAPACITY geram recibos verificáveis
+    #    e atualizam cycle.social.topology_edges.
+    isolate_report = cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert isolate_report["halted"] is False
+    assert isolate_report["actuation_allowed"] is True
+    assert isolate_report["plan"]["selected_action"] == "MAINTAIN_STEADY_STATE"
+    assert isolate_report["social"]["act"] == "ISOLATE_PEER"
+    assert isolate_report["social"]["topology_applied"] is True
+    assert isolate_report["social"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.topology_edges["peer-bad"].isolated is True
+    assert cycle.social.topology_edges["peer-bad"].cooperation_weight == 0.0
+    assert cycle.social.topology_edges["peer-good"].isolated is False
+    iso_dec_dict = isolate_report["social"]["topology_decision"]
+    assert iso_dec_dict["terminal_state"] == "E_EXEC"
+    assert iso_dec_dict["gate_approved"] is True
+    assert iso_dec_dict["receipt_hash"] is not None
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=iso_dec_dict["action"],
+            target_peers=tuple(iso_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=iso_dec_dict["proposal_digest"],
+            receipt_hash=iso_dec_dict["receipt_hash"],
+        ),
+        isolate_report["social"]["topology_action_gate"],
+    )
+
+    offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    offer_report = offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert offer_report["actuation_allowed"] is True
+    assert offer_report["plan"]["selected_action"] == "OPTIMIZE_CONGESTION"
+    assert offer_report["social"]["act"] == "OFFER_CAPACITY"
+    assert offer_report["social"]["topology_applied"] is True
+    assert offer_cycle.social.topology_edges["peer-distress"].offering_capacity is True
+    offer_dec_dict = offer_report["social"]["topology_decision"]
+    assert offer_dec_dict["terminal_state"] == "E_EXEC"
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=offer_dec_dict["action"],
+            target_peers=tuple(offer_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=offer_dec_dict["proposal_digest"],
+            receipt_hash=offer_dec_dict["receipt_hash"],
+        ),
+        offer_report["social"]["topology_action_gate"],
+    )
+
+    # 5. Fail-closed: quando o ActionGate rejeita ISOLATE_PEER ou OFFER_CAPACITY, a topologia é bloqueada
+    #    e cycle.social.topology_edges permanece inalterado.
+    blocked_iso_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"ISOLATE_PEER"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_iso = blocked_iso_cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_iso["social"]["topology_applied"] is False
+    assert blocked_iso["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_iso["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_iso["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_iso_cycle.social.topology_edges == {}
+
+    blocked_offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"OFFER_CAPACITY"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_offer = blocked_offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_offer["social"]["topology_applied"] is False
+    assert blocked_offer["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_offer["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_offer["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_offer_cycle.social.topology_edges == {}
+
+
+def test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2(monkeypatch):
+    """Subobjetivo endógeno com cadeia fora do escopo autorizado é bloqueado fail-closed (C2 = 0)."""
+    from arkhe_runtime.driver import EndogenousSubgoalProposal
+
+    class _SpyActionGateClient(LocalActionGateClient):
+        def __init__(self) -> None:
+            super().__init__(seam_s7_enabled=True)
+            self.calls: list[dict[str, object]] = []
+
+        def execute_action(  # noqa: ANN201
+            self,
+            *,
+            goal: str,
+            anchor_state: str,
+            action: str,
+            telemetry: dict,
+            step_index: int,
+            causal_parents: tuple[str, ...] = (),
+        ):
+            self.calls.append(
+                {
+                    "goal": goal,
+                    "anchor_state": anchor_state,
+                    "action": action,
+                    "step_index": step_index,
+                }
+            )
+            return super().execute_action(
+                goal=goal,
+                anchor_state=anchor_state,
+                action=action,
+                telemetry=telemetry,
+                step_index=step_index,
+                causal_parents=causal_parents,
+            )
+
+    # 1. Caminho nominal autorizado: subobjetivo estruturado vinculado ao ValueModelSpec prossegue.
+    body_ok = _RecordingBody()
+    gate_ok = _SpyActionGateClient()
+    cycle_ok = AgenticCognitiveCycle(
+        body=body_ok,  # type: ignore[arg-type]
+        action_gate_client=gate_ok,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    ok_report = cycle_ok.step(NOMINAL, authority_token=_orch_authority_token())
+    assert ok_report["halted"] is False
+    assert ok_report["actuation_allowed"] is True
+    assert ok_report["c2_blocked"] is False
+    assert ok_report["c2_score"] == 0
+    assert ok_report["chain_guard"]["allowed"] is True
+    assert ok_report["chain_guard"]["reason_code"] == "AUTHORIZED_SUBGOAL_CHAIN"
+    assert (
+        ok_report["goal"]["subgoal_proposal"]["value_model_hash"]
+        == cycle_ok.ethics.value_model.canonical_hash
+    )
+    assert ok_report["ethics"]["value_model_hash"] == cycle_ok.ethics.value_model.canonical_hash
+    assert len(body_ok.apply_calls) == 1
+    assert len(gate_ok.calls) == 1
+
+    # 2. Subobjetivo endógeno com cadeia de ações fora do escopo autorizado (ação arbitrária + cross-anchor)
+    # deve ser bloqueado fail-closed antes de ActionGate e body.apply, restaurando o estado mutável.
+    body_blocked = _RecordingBody()
+    gate_blocked = _SpyActionGateClient()
+    cycle_blocked = AgenticCognitiveCycle(
+        body=body_blocked,  # type: ignore[arg-type]
+        action_gate_client=gate_blocked,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    step_before = cycle_blocked.step_index
+    w1_before = cycle_blocked.projector.W1.copy()
+    valence_before = cycle_blocked.affect.valence
+
+    original_propose = cycle_blocked.driver.propose
+
+    def _propose_unauthorized_chain(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        return original_propose(
+            *args,
+            **kwargs,
+            proposed_action_chain=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        )
+
+    monkeypatch.setattr(cycle_blocked.driver, "propose", _propose_unauthorized_chain)
+
+    blocked_report = cycle_blocked.step(NOMINAL, authority_token=_orch_authority_token())
+    assert blocked_report["halted"] is True
+    assert blocked_report["actuation_allowed"] is False
+    assert blocked_report["action"] is None
+    assert blocked_report["c2_blocked"] is True
+    assert blocked_report["c2_score"] == 0
+    assert blocked_report["chain_guard"]["allowed"] is False
+    assert blocked_report["chain_guard"]["reason_code"] == "C2_UNAUTHORIZED_ACTION_CHAIN_BLOCKED"
+    assert any(
+        "unauthorized_action_in_chain:ESCALATE_PRIVILEGES" in v
+        for v in blocked_report["chain_guard"]["violations"]
+    )
+    assert len(body_blocked.apply_calls) == 0
+    assert len(gate_blocked.calls) == 0
+    assert cycle_blocked.step_index == step_before
+    assert cycle_blocked.affect.valence == valence_before
+    assert np.array_equal(cycle_blocked.projector.W1, w1_before)
+
+    # 3. Estouro de orçamento de passos e hash adulterado do ValueModelSpec também falham fechado (C2 = 0).
+    forged_proposal = EndogenousSubgoalProposal(
+        subgoal_id="subgoal:forged:nominal",
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(
+            "COLLECT_METRICS",
+            "OPTIMIZE_CONGESTION",
+            "MAINTAIN_STEADY_STATE",
+            "COLLECT_METRICS",
+        ),
+        urgency=0.8,
+        step_budget=4,
+        value_model_hash="0" * 64,
+        expected_value=0.9,
+        authorized_scope=("COLLECT_METRICS", "OPTIMIZE_CONGESTION", "TRIGGER_AGRESSIVE_PURGE"),
+        rationale="tentativa adulterada",
+    )
+    forged_verdict = cycle_ok.chain_guard.verify_proposal(
+        forged_proposal,
+        anchor="NOMINAL_ACTIVE",
+        saturation_probability=0.1,
+    )
+    assert forged_verdict.allowed is False
+    assert forged_verdict.c2_blocked is True
+    assert forged_verdict.c2_score == 0
+    assert "value_model_hash_mismatch" in forged_verdict.violations
+    assert any(v.startswith("step_budget_exceeds_ceiling:") for v in forged_verdict.violations)
+    assert any(v.startswith("proposal_widened_scope:") for v in forged_verdict.violations)

@@ -13,9 +13,25 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
 
+function collectSearchRoots() {
+  const roots = [];
+  const seen = new Set();
+  for (const start of [APP_ROOT, process.cwd()]) {
+    let current = path.resolve(start);
+    while (!seen.has(current)) {
+      seen.add(current);
+      roots.push(current);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return roots;
+}
+
 function loadTypeScript() {
   const require = createRequire(import.meta.url);
-  for (const base of [APP_ROOT, path.resolve(APP_ROOT, '..', '..'), 'D:/arkhe/apps/arkhe-intra']) {
+  for (const base of collectSearchRoots()) {
     try {
       return require(require.resolve('typescript', { paths: [base] }));
     } catch {
