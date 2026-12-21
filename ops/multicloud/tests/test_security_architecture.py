@@ -46,11 +46,13 @@ def _build_synthetic_repo(base: Path) -> None:
     """Cria um repositório sintético mínimo válido com os 2 threat models STRIDE."""
     src_file = base / "src/control.py"
     src_file.parent.mkdir(parents=True, exist_ok=True)
-    src_file.write_text("# synthetic control\n", encoding="utf-8")
+    src_file.write_text("# synthetic control\ndef enforce() -> None:\n    pass\n", encoding="utf-8")
 
     test_file = base / "tests/test_control.py"
     test_file.parent.mkdir(parents=True, exist_ok=True)
-    test_file.write_text("# synthetic test\n", encoding="utf-8")
+    test_file.write_text(
+        "# synthetic test\ndef test_enforce() -> None:\n    pass\n", encoding="utf-8"
+    )
 
     for idx, rel_doc in enumerate(stride.REQUIRED_THREAT_MODELS, start=1):
         doc_path = base / rel_doc
@@ -185,6 +187,105 @@ def test_deleting_stride_threat_model_or_dropping_category_fails_audit() -> None
         assert stride.main(["--root", str(repo)]) == 1
 
 
+def test_stride_audit_fails_on_broken_symbol_ref() -> None:
+    """Teste consumidor fail-closed: arquivo existente com `::simbolo_inexistente` deve falhar com STRIDE_SYMBOL_NOT_FOUND."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        existing_rs = repo / "src/caminho_existente.rs"
+        existing_rs.parent.mkdir(parents=True, exist_ok=True)
+        existing_rs.write_text("pub fn simbolo_real() {}\n", encoding="utf-8")
+
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(text)
+        assert match is not None
+        payload = json.loads(match.group(1))
+        payload["threats"][0]["mitigation_ref"] = ["src/caminho_existente.rs::simbolo_inexistente"]
+        mutated = (
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :]
+        )
+        target_doc.write_text(mutated, encoding="utf-8")
+
+        findings = stride.audit_stride_threat_models(repo)
+        codes = {f.code for f in findings}
+        assert stride.STRIDE_SYMBOL_NOT_FOUND in codes, (
+            f"Esperado {stride.STRIDE_SYMBOL_NOT_FOUND} para símbolo ausente, obtido: {findings}"
+        )
+        assert stride.main(["--root", str(repo)]) == 1
+
+
+def test_stride_audit_validates_external_refs_when_root_provided() -> None:
+    """Valida `external_refs` prefixados com `quadratic-agi/` quando `--quadratic-agi-root` é informado."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root_tmp = Path(tmp)
+        repo = root_tmp / "arkhe-chain"
+        qagi_root = root_tmp / "quadratic-agi"
+        _build_synthetic_repo(repo)
+
+        sidecar_ipc = qagi_root / "arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs"
+        sidecar_ipc.parent.mkdir(parents=True, exist_ok=True)
+        sidecar_ipc.write_text("pub fn validate_loopback_otlp_endpoint() {}\n", encoding="utf-8")
+
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(text)
+        assert match is not None
+        payload = json.loads(match.group(1))
+        payload["external_refs"] = [
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::validate_loopback_otlp_endpoint"
+        ]
+        target_doc.write_text(
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :],
+            encoding="utf-8",
+        )
+
+        # Caso 1: external_ref válido passa com quadratic_agi_root informado
+        assert stride.audit_stride_threat_models(repo, quadratic_agi_root=qagi_root) == []
+        assert stride.main(["--root", str(repo), "--quadratic-agi-root", str(qagi_root)]) == 0
+
+        # Caso 2: símbolo inexistente em external_ref falha com STRIDE_SYMBOL_NOT_FOUND
+        payload["external_refs"] = [
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs::simbolo_inexistente"
+        ]
+        target_doc.write_text(
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :],
+            encoding="utf-8",
+        )
+        # Sem --quadratic-agi-root, external_refs permanece opcional
+        assert stride.audit_stride_threat_models(repo) == []
+
+        findings_symbol = stride.audit_stride_threat_models(repo, quadratic_agi_root=qagi_root)
+        codes_symbol = {f.code for f in findings_symbol}
+        assert stride.STRIDE_SYMBOL_NOT_FOUND in codes_symbol, (
+            f"Esperado {stride.STRIDE_SYMBOL_NOT_FOUND} em external_refs, obtido: {findings_symbol}"
+        )
+        assert stride.main(["--root", str(repo), "--quadratic-agi-root", str(qagi_root)]) == 1
+
+        # Caso 3: arquivo inexistente em external_ref falha com STRIDE_EXTERNAL_REF_NOT_FOUND
+        payload["external_refs"] = [
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/inexistente.rs"
+        ]
+        target_doc.write_text(
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :],
+            encoding="utf-8",
+        )
+        findings_missing = stride.audit_stride_threat_models(repo, quadratic_agi_root=qagi_root)
+        codes_missing = {f.code for f in findings_missing}
+        assert stride.STRIDE_EXTERNAL_REF_NOT_FOUND in codes_missing, (
+            f"Esperado {stride.STRIDE_EXTERNAL_REF_NOT_FOUND} em external_refs, obtido: {findings_missing}"
+        )
+        assert stride.main(["--root", str(repo), "--quadratic-agi-root", str(qagi_root)]) == 1
+
+
 def test_pr_template_and_matrix_link_ir_playbooks() -> None:
     """Garante que PULL_REQUEST_TEMPLATE.md e ZERO-TRUST-PKI-PQC-MATRIX.md apontam IR para ir-playbooks.md."""
     pr_tpl_text = (ROOT / soc.PR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
@@ -310,6 +411,12 @@ class SecurityArchitectureTests(unittest.TestCase):
 
     def test_deleting_stride_threat_model_or_dropping_category_fails_audit(self) -> None:
         test_deleting_stride_threat_model_or_dropping_category_fails_audit()
+
+    def test_stride_audit_fails_on_broken_symbol_ref(self) -> None:
+        test_stride_audit_fails_on_broken_symbol_ref()
+
+    def test_stride_audit_validates_external_refs_when_root_provided(self) -> None:
+        test_stride_audit_validates_external_refs_when_root_provided()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
