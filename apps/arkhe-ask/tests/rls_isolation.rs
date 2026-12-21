@@ -1005,3 +1005,108 @@ fn test_rls_pool_transaction_pooling_disables_statement_cache() {
         "LazyPgVectorStore under PgBouncer transaction pooling",
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL with arkhe_ask_app non-superuser role"]
+async fn test_kafka_quarantine_redacts_sensitive_headers_and_purges_expired() {
+    use arkhe_ask::events::{serialize_kafka_headers, REDACTED_KAFKA_HEADER_VALUE};
+    use std::collections::BTreeMap;
+
+    let (journal, admin, schema) = support::fixture().await;
+    let pool = journal.pool();
+
+    // 1. Sensitive headers must be redacted before persistence into ask_kafka_quarantine.
+    let mut raw_headers = BTreeMap::new();
+    raw_headers.insert(
+        "Authorization".to_string(),
+        b"Bearer top-secret-token".to_vec(),
+    );
+    raw_headers.insert("cookie".to_string(), b"session=secret-cookie".to_vec());
+    raw_headers.insert("x-api-key".to_string(), b"key-secret-value".to_vec());
+    raw_headers.insert("traceparent".to_string(), b"00-trace-id-01".to_vec());
+    let sanitized_headers = serialize_kafka_headers(&raw_headers);
+
+    assert_eq!(
+        sanitized_headers["Authorization"].as_str(),
+        Some(REDACTED_KAFKA_HEADER_VALUE)
+    );
+    assert_eq!(
+        sanitized_headers["cookie"].as_str(),
+        Some(REDACTED_KAFKA_HEADER_VALUE)
+    );
+    assert_eq!(
+        sanitized_headers["x-api-key"].as_str(),
+        Some(REDACTED_KAFKA_HEADER_VALUE)
+    );
+    assert_eq!(
+        sanitized_headers["traceparent"].as_str(),
+        Some("00-trace-id-01")
+    );
+
+    // 2. Unscoped arkhe_ask_app must not execute ask_quarantine_purge_expired directly.
+    let unscoped_purge: Result<(i64,), _> =
+        sqlx::query_as("SELECT ask_quarantine_purge_expired(NOW())")
+            .fetch_one(pool)
+            .await;
+    assert!(
+        unscoped_purge.is_err(),
+        "arkhe_ask_app must not execute ask_quarantine_purge_expired without SET LOCAL ROLE arkhe_ask_quarantine_worker"
+    );
+
+    // 3. Persist two quarantined records under arkhe_ask_quarantine_worker.
+    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
+    for (offset, detail) in [(10i64, "expired-row"), (11i64, "active-row")] {
+        sqlx::query(
+            "SELECT ask_quarantine_record('rls-retention-topic', 0, $1, $2, $3, $4, 'invalid_json', $5)",
+        )
+        .bind(offset)
+        .bind(b"key".as_slice())
+        .bind(b"{bad".as_slice())
+        .bind(&sanitized_headers)
+        .bind(detail)
+        .execute(qtx.conn())
+        .await
+        .expect("arkhe_ask_quarantine_worker must execute ask_quarantine_record");
+    }
+    qtx.commit().await.unwrap();
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 2);
+
+    // Verify stored headers contain no raw secret values and backdate offset 10 past TTL.
+    let (stored_headers,): (serde_json::Value,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT headers FROM {schema}.ask_kafka_quarantine WHERE topic = 'rls-retention-topic' AND kafka_offset = 10"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    let stored_str = stored_headers.to_string();
+    assert!(!stored_str.contains("top-secret-token"));
+    assert!(!stored_str.contains("secret-cookie"));
+    assert!(!stored_str.contains("key-secret-value"));
+    assert_eq!(
+        stored_headers["Authorization"].as_str(),
+        Some(REDACTED_KAFKA_HEADER_VALUE)
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_kafka_quarantine \
+         SET expires_at = to_timestamp(1_000_000) \
+         WHERE topic = 'rls-retention-topic' AND kafka_offset = 10"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // 4. Purge at a timestamp past offset 10's expires_at but before offset 11's 30-day TTL.
+    let deleted = journal.purge_expired_quarantine(1_000_001).await.unwrap();
+    assert_eq!(
+        deleted, 1,
+        "exactly one expired quarantine row must be purged"
+    );
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 1);
+
+    // Second purge at the same timestamp is idempotent.
+    let deleted_again = journal.purge_expired_quarantine(1_000_001).await.unwrap();
+    assert_eq!(deleted_again, 0);
+
+    support::cleanup(&journal, admin, schema).await;
+}
