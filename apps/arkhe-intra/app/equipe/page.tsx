@@ -1,6 +1,7 @@
 'use client';
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
@@ -35,6 +36,19 @@ import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/co
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
+import { useAnnounce } from '@/components/providers';
+import { triggerBlobDownload } from '@/lib/audit-client.mjs';
+import {
+  TEAM_HUB_TABS,
+  applyTeamHubFilterChange,
+  formatTeamMembersCsv,
+  parseTeamHubQuery,
+  serializeTeamHubQuery,
+  type TeamHubQueryState,
+  type TeamHubTab,
+  type TeamMemberRoleFilter,
+  type TeamMemberStatusFilter,
+} from '@/lib/team-hub-view';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -146,7 +160,6 @@ type CredentialsOverview = {
   requests: RequestRow[];
 };
 
-type EquipeTab = 'members' | 'invitations' | 'activations';
 type EquipeConfirmAction =
   | { kind: 'revoke-invitation'; id: string; email: string; role: 'author' | 'reviewer' }
   | {
@@ -156,7 +169,6 @@ type EquipeConfirmAction =
       email: string;
       role: 'author' | 'reviewer';
     };
-const EQUIPE_TABS: readonly EquipeTab[] = ['members', 'invitations', 'activations'];
 
 function roleLabel(role: string): string {
   if (role === 'owner') return 'Governança';
@@ -186,22 +198,28 @@ function formatDateShort(iso: string | null): string {
   });
 }
 
-export default function EquipePage() {
+function EquipeContent() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = canAccessRoute('/equipe', user.data?.role);
 
-  const [activeTab, setActiveTab] = useState<EquipeTab>('members');
+  const [initialQuery] = useState<TeamHubQueryState>(() => parseTeamHubQuery(searchParams));
+  const [activeTab, setActiveTab] = useState<TeamHubTab>(initialQuery.tab);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
   const lastBatchTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  // Members filters & pagination
-  const [memberSearch, setMemberSearch] = useState('');
-  const [memberRole, setMemberRole] = useState('all');
-  const [memberStatus, setMemberStatus] = useState('all');
-  const [memberPage, setMemberPage] = useState(1);
+  // Members filters & pagination (URL-synchronized)
+  const [memberSearchInput, setMemberSearchInput] = useState(initialQuery.q);
+  const [debouncedMemberSearch, setDebouncedMemberSearch] = useState(initialQuery.q);
+  const [memberRole, setMemberRole] = useState<TeamMemberRoleFilter>(initialQuery.role);
+  const [memberStatus, setMemberStatus] = useState<TeamMemberStatusFilter>(initialQuery.status);
+  const [memberPage, setMemberPage] = useState(initialQuery.page);
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   // Invitations filters & pagination
   const [inviteSearch, setInviteSearch] = useState('');
@@ -210,7 +228,9 @@ export default function EquipePage() {
   const [invitePage, setInvitePage] = useState(1);
 
   // Batch invite composer state
-  const [showBatchForm, setShowBatchForm] = useState(false);
+  const [showBatchForm, setShowBatchForm] = useState(
+    () => searchParams.get('action') === 'batch',
+  );
   const batchToggleRef = useRef<HTMLButtonElement>(null);
   const [batchRows, setBatchRows] = useState<BulkInviteRow[]>([
     { email: '', role: 'author' },
@@ -249,30 +269,74 @@ export default function EquipePage() {
   const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [copiedId, setCopiedId] = useState('');
 
-  // Read optional query params (?tab=activations or ?action=batch) on mount
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const tabParam = params.get('tab');
-    if (tabParam === 'invitations' || tabParam === 'activations' || tabParam === 'members') {
-      setActiveTab(tabParam);
-    }
-    if (params.get('action') === 'batch') {
-      setShowBatchForm(true);
-    }
-  }, []);
+    const trimmed = memberSearchInput.trim();
+    if (trimmed === debouncedMemberSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedMemberSearch(trimmed);
+      setMemberPage(1);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [memberSearchInput, debouncedMemberSearch]);
 
-  const memberParams = new URLSearchParams({
-    page: String(memberPage),
-    pageSize: '20',
-    role: memberRole,
-    status: memberStatus,
-    ...(memberSearch.trim() ? { q: memberSearch.trim() } : {}),
-  });
+  const urlQueryString = useMemo(
+    () =>
+      serializeTeamHubQuery({
+        tab: activeTab,
+        q: debouncedMemberSearch,
+        role: memberRole,
+        status: memberStatus,
+        page: memberPage,
+      }),
+    [activeTab, debouncedMemberSearch, memberRole, memberStatus, memberPage],
+  );
+
+  const currentSearchString = searchParams.toString();
+  const prevSearchParamsRef = useRef<string>(currentSearchString);
+  const inFlightQueriesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (currentSearchString !== prevSearchParamsRef.current) {
+      prevSearchParamsRef.current = currentSearchString;
+      if (inFlightQueriesRef.current.has(currentSearchString)) {
+        inFlightQueriesRef.current.delete(currentSearchString);
+      } else if (currentSearchString !== urlQueryString) {
+        const parsed = parseTeamHubQuery(searchParams);
+        setActiveTab(parsed.tab);
+        setMemberSearchInput(parsed.q);
+        setDebouncedMemberSearch(parsed.q);
+        setMemberRole(parsed.role);
+        setMemberStatus(parsed.status);
+        setMemberPage(parsed.page);
+        if (searchParams.get('action') === 'batch') {
+          setShowBatchForm(true);
+        }
+        return;
+      }
+    }
+
+    if (urlQueryString !== currentSearchString && !inFlightQueriesRef.current.has(urlQueryString)) {
+      inFlightQueriesRef.current.add(urlQueryString);
+      const nextUrl = urlQueryString ? `/equipe?${urlQueryString}` : '/equipe';
+      router.replace(nextUrl, { scroll: false });
+    }
+  }, [currentSearchString, searchParams, urlQueryString, router]);
+
+  const memberParams = useMemo(
+    () =>
+      new URLSearchParams({
+        page: String(memberPage),
+        pageSize: '20',
+        role: memberRole,
+        status: memberStatus,
+        ...(debouncedMemberSearch ? { q: debouncedMemberSearch } : {}),
+      }).toString(),
+    [memberPage, memberRole, memberStatus, debouncedMemberSearch],
+  );
 
   const membersQuery = useQuery({
-    queryKey: ['team', 'members', memberSearch, memberRole, memberStatus, memberPage],
-    queryFn: () => api<MembersResponse>(`team/members?${memberParams.toString()}`),
+    queryKey: ['team', 'members', debouncedMemberSearch, memberRole, memberStatus, memberPage],
+    queryFn: () => api<MembersResponse>(`team/members?${memberParams}`),
     enabled: isOwner,
   });
 
@@ -454,15 +518,81 @@ export default function EquipePage() {
 
   function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
     let nextIndex: number | null = null;
-    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % EQUIPE_TABS.length;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % TEAM_HUB_TABS.length;
     else if (event.key === 'ArrowLeft')
-      nextIndex = (currentIndex - 1 + EQUIPE_TABS.length) % EQUIPE_TABS.length;
+      nextIndex = (currentIndex - 1 + TEAM_HUB_TABS.length) % TEAM_HUB_TABS.length;
     else if (event.key === 'Home') nextIndex = 0;
-    else if (event.key === 'End') nextIndex = EQUIPE_TABS.length - 1;
+    else if (event.key === 'End') nextIndex = TEAM_HUB_TABS.length - 1;
     if (nextIndex === null) return;
     event.preventDefault();
-    setActiveTab(EQUIPE_TABS[nextIndex]);
+    setActiveTab(TEAM_HUB_TABS[nextIndex]);
     tabRefs.current[nextIndex]?.focus();
+  }
+
+  async function handleExportMembersCsv() {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    setError('');
+    setSuccess('');
+    try {
+      const currentData = membersQuery.data;
+      let rows: TeamMember[] = [];
+
+      if (
+        currentData &&
+        currentData.totalPages <= 1 &&
+        currentData.members.length === currentData.total
+      ) {
+        rows = currentData.members;
+      } else {
+        const collected: TeamMember[] = [];
+        let page = 1;
+        let totalPages = 1;
+        do {
+          const params = new URLSearchParams({
+            page: String(page),
+            pageSize: '100',
+            role: memberRole,
+            status: memberStatus,
+            ...(debouncedMemberSearch ? { q: debouncedMemberSearch } : {}),
+          });
+          const res = await api<MembersResponse>(`team/members?${params.toString()}`);
+          collected.push(...res.members);
+          totalPages = res.totalPages;
+          page += 1;
+        } while (page <= totalPages && page <= 100);
+        rows = collected;
+      }
+
+      if (rows.length === 0) {
+        const emptyMsg = 'Nenhum membro encontrado para exportar com os filtros atuais.';
+        setError(emptyMsg);
+        announce(emptyMsg);
+        return;
+      }
+
+      const csv = formatTeamMembersCsv(rows);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const filename = `arkhe-equipe-membros-${dateStamp}.csv`;
+      const downloaded = triggerBlobDownload(csv, 'text/csv;charset=utf-8;', filename);
+      if (!downloaded) {
+        throw new Error('Não foi possível iniciar o download do arquivo CSV neste navegador.');
+      }
+
+      const message =
+        rows.length === 1
+          ? 'Diretório filtrado exportado em CSV (1 membro).'
+          : `Diretório filtrado exportado em CSV (${rows.length} membros).`;
+      setSuccess(message);
+      announce(message);
+    } catch (cause) {
+      const message =
+        (cause as Error).message || 'Não foi possível exportar o diretório de membros em CSV.';
+      setError(message);
+      announce(message);
+    } finally {
+      setExportingCsv(false);
+    }
   }
 
   if (user.isPending) return <LoadingCards />;
@@ -893,10 +1023,9 @@ export default function EquipePage() {
                   type="search"
                   aria-label="Filtrar membros"
                   placeholder="Filtrar membros por nome, e-mail ou fingerprint…"
-                  value={memberSearch}
+                  value={memberSearchInput}
                   onChange={event => {
-                    setMemberSearch(event.target.value);
-                    setMemberPage(1);
+                    setMemberSearchInput(event.target.value);
                   }}
                 />
               </div>
@@ -904,8 +1033,18 @@ export default function EquipePage() {
                 aria-label="Filtrar por papel"
                 value={memberRole}
                 onChange={event => {
-                  setMemberRole(event.target.value);
-                  setMemberPage(1);
+                  const next = applyTeamHubFilterChange(
+                    {
+                      tab: activeTab,
+                      q: debouncedMemberSearch,
+                      role: memberRole,
+                      status: memberStatus,
+                      page: memberPage,
+                    },
+                    { role: event.target.value as TeamMemberRoleFilter },
+                  );
+                  setMemberRole(next.role);
+                  setMemberPage(next.page);
                 }}
               >
                 <option value="all">Papel: Todos</option>
@@ -917,14 +1056,38 @@ export default function EquipePage() {
                 aria-label="Filtrar por status"
                 value={memberStatus}
                 onChange={event => {
-                  setMemberStatus(event.target.value);
-                  setMemberPage(1);
+                  const next = applyTeamHubFilterChange(
+                    {
+                      tab: activeTab,
+                      q: debouncedMemberSearch,
+                      role: memberRole,
+                      status: memberStatus,
+                      page: memberPage,
+                    },
+                    { status: event.target.value as TeamMemberStatusFilter },
+                  );
+                  setMemberStatus(next.status);
+                  setMemberPage(next.page);
                 }}
               >
                 <option value="all">Status: Todas</option>
                 <option value="active">Status: Ativas</option>
                 <option value="revoked">Status: Revogada</option>
               </select>
+              <button
+                type="button"
+                className="button secondary equipe-export-btn"
+                aria-label="Exportar diretório filtrado de membros em CSV"
+                disabled={
+                  exportingCsv ||
+                  membersQuery.isPending ||
+                  (membersQuery.data?.total ?? 0) === 0
+                }
+                onClick={() => void handleExportMembersCsv()}
+              >
+                <Download size={15} aria-hidden="true" />
+                <span>{exportingCsv ? 'Exportando CSV…' : 'Exportar CSV'}</span>
+              </button>
             </div>
 
             {membersQuery.isPending ? (
@@ -1807,5 +1970,13 @@ export default function EquipePage() {
         onConfirm={executeConfirmAction}
       />
     </>
+  );
+}
+
+export default function EquipePage() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <EquipeContent />
+    </Suspense>
   );
 }
