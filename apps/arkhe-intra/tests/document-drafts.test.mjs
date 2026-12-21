@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   buildDocumentListQuery,
   clearLocalDraft,
@@ -10,14 +13,18 @@ import {
   DRAFT_AUTOSAVE_DEBOUNCE_MS,
   filterDocuments,
   formatDraftSavedTime,
+  getDepartmentOptions,
   getDraftStorageKey,
   hasActiveDocumentListFilters,
   isDraftDirty,
+  isSaveDraftShortcut,
   parseDocumentListQuery,
   readLocalDraft,
   serializeDocumentListQuery,
   writeLocalDraft,
 } from '../lib/document-drafts.ts';
+
+const appRoot = fileURLToPath(new URL('..', import.meta.url));
 
 function createMemoryStorage() {
   const map = new Map();
@@ -380,4 +387,95 @@ test('filterDocuments filters by query, state, department, legal scope, and sort
 
   // Input array must not be mutated
   assert.deepEqual(docs.map(d => d.id), originalIds);
+});
+
+test('isSaveDraftShortcut matches Ctrl+S and Cmd+S while rejecting modified or unrelated keys', () => {
+  assert.equal(isSaveDraftShortcut({ key: 's', ctrlKey: true }), true);
+  assert.equal(isSaveDraftShortcut({ key: 'S', ctrlKey: true }), true);
+  assert.equal(isSaveDraftShortcut({ key: 's', metaKey: true }), true);
+  assert.equal(isSaveDraftShortcut({ key: 'S', metaKey: true }), true);
+
+  assert.equal(isSaveDraftShortcut({ key: 's' }), false);
+  assert.equal(isSaveDraftShortcut({ key: 's', ctrlKey: true, shiftKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: 's', ctrlKey: true, altKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: 's', metaKey: true, shiftKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: 's', metaKey: true, altKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: 'k', ctrlKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: 'Enter', ctrlKey: true }), false);
+  assert.equal(isSaveDraftShortcut({ key: '', ctrlKey: true }), false);
+});
+
+test('getDepartmentOptions returns canonical DOCUMENT_DEPARTMENTS and preserves legacy values without duplicates', () => {
+  assert.deepEqual(getDepartmentOptions(), [...DOCUMENT_DEPARTMENTS]);
+  assert.deepEqual(getDepartmentOptions(''), [...DOCUMENT_DEPARTMENTS]);
+  assert.deepEqual(getDepartmentOptions('   '), [...DOCUMENT_DEPARTMENTS]);
+  assert.deepEqual(getDepartmentOptions('Tecnologia'), [...DOCUMENT_DEPARTMENTS]);
+  assert.deepEqual(getDepartmentOptions('  Governança  '), [...DOCUMENT_DEPARTMENTS]);
+
+  const withLegacy = getDepartmentOptions('Auditoria Interna');
+  assert.deepEqual(withLegacy, [...DOCUMENT_DEPARTMENTS, 'Auditoria Interna']);
+  assert.equal(DOCUMENT_DEPARTMENTS.includes('Auditoria Interna'), false);
+
+  const trimmedLegacy = getDepartmentOptions('  Diretoria Financeira  ');
+  assert.deepEqual(trimmedLegacy, [...DOCUMENT_DEPARTMENTS, 'Diretoria Financeira']);
+});
+
+test('InlineDraftEditor replaces free-text department input with canonical select and binds Ctrl/Cmd+S', () => {
+  const detailSrc = readFileSync(join(appRoot, 'components/document-detail.tsx'), 'utf8');
+  const editorIdx = detailSrc.indexOf('function InlineDraftEditor(');
+  assert.notEqual(editorIdx, -1, 'InlineDraftEditor must exist in components/document-detail.tsx');
+  const editorSrc = detailSrc.slice(editorIdx);
+
+  assert.equal(
+    /<input\b[^>]*name="department"/.test(editorSrc),
+    false,
+    'InlineDraftEditor must remove the free-text <input name="department">',
+  );
+  assert.match(
+    editorSrc,
+    /<select\b[^>]*name="department"/,
+    'InlineDraftEditor must render <select name="department">',
+  );
+  assert.ok(
+    editorSrc.includes('getDepartmentOptions(department)'),
+    'InlineDraftEditor must populate department options via getDepartmentOptions(department)',
+  );
+  assert.ok(
+    editorSrc.includes('isSaveDraftShortcut'),
+    'InlineDraftEditor must wire isSaveDraftShortcut for Ctrl/Cmd+S saving',
+  );
+  assert.match(
+    editorSrc,
+    /if\s*\(!isSaveDraftShortcut\(event\)\)\s*return;[\s\S]*?event\.preventDefault\(\)/,
+    'InlineDraftEditor shortcut handler must prevent default browser save dialog',
+  );
+  assert.match(
+    editorSrc,
+    /if\s*\([^)]*\bbusy\b[^)]*\)\s*return;/,
+    'InlineDraftEditor shortcut handler must guard against double-firing while busy',
+  );
+});
+
+test('documentos/novo binds Ctrl/Cmd+S shortcut with preventDefault, double-fire guard, and visual hint', () => {
+  const novoSrc = readFileSync(join(appRoot, 'app/documentos/novo/page.tsx'), 'utf8');
+
+  assert.ok(
+    novoSrc.includes('isSaveDraftShortcut'),
+    'app/documentos/novo/page.tsx must import and use isSaveDraftShortcut',
+  );
+  assert.match(
+    novoSrc,
+    /if\s*\(!isSaveDraftShortcut\(event\)\)\s*return;[\s\S]*?event\.preventDefault\(\)/,
+    'app/documentos/novo/page.tsx must call event.preventDefault() on Ctrl/Cmd+S',
+  );
+  assert.match(
+    novoSrc,
+    /if\s*\([^)]*\bbusy\b[^)]*\)\s*return;/,
+    'app/documentos/novo/page.tsx must prevent double-firing while busy',
+  );
+  assert.match(
+    novoSrc,
+    /Ctrl\+S[\s\S]*Cmd\+S/,
+    'app/documentos/novo/page.tsx must display a discrete Ctrl+S / Cmd+S shortcut hint near the save button',
+  );
 });

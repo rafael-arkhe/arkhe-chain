@@ -1,6 +1,6 @@
 use crate::handshake::{
-    read_handshake_v2, HandshakeError, IpConnectionLimiter, P2pHandshakeV2, P2pHandshakeValidator,
-    DEFAULT_MAX_TOTAL_CONNECTIONS,
+    read_handshake_v2, HandshakeError, HandshakeNonceCache, IpConnectionLimiter, P2pHandshakeV2,
+    P2pHandshakeValidator, DEFAULT_MAX_TOTAL_CONNECTIONS,
 };
 use crate::health::HyperspaceHealthMonitor;
 use crate::keystore::{
@@ -840,6 +840,7 @@ pub struct MysticetiConsensusEngine {
     submitter_acl: SubmitterAcl,
     rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
     handshake_rate_limiter: TokenBucketRateLimiter<IpAddr>,
+    handshake_nonce_cache: HandshakeNonceCache,
     worker_pool: BoundedWorkerPool,
     trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
     trusted_mmr_pqc_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
@@ -874,6 +875,17 @@ impl P2pHandshakeValidator for MysticetiConsensusEngine {
             return Err(HandshakeError::Unauthorized);
         }
         handshake.verify_signature()?;
+        let nonce_ttl_secs = self
+            .replay_policy
+            .max_age_secs
+            .saturating_add(self.replay_policy.max_future_skew_secs);
+        self.handshake_nonce_cache.check_and_record(
+            handshake.sender_pubkey,
+            handshake.nonce,
+            handshake.timestamp_secs,
+            now_secs,
+            nonce_ttl_secs,
+        )?;
         if !self
             .rate_limiter
             .check_and_consume(&handshake.sender_pubkey)
@@ -902,6 +914,22 @@ impl P2pHandshakeValidator for MysticetiConsensusEngine {
         }
         if let Err(err) = handshake.verify_signature() {
             self.ip_limiter.record_signature_failure(source_ip);
+            return Err(err);
+        }
+        let nonce_ttl_secs = self
+            .replay_policy
+            .max_age_secs
+            .saturating_add(self.replay_policy.max_future_skew_secs);
+        if let Err(err) = self.handshake_nonce_cache.check_and_record(
+            handshake.sender_pubkey,
+            handshake.nonce,
+            handshake.timestamp_secs,
+            now_secs,
+            nonce_ttl_secs,
+        ) {
+            if matches!(err, HandshakeError::ReplayedNonce) {
+                self.ip_limiter.record_signature_failure(source_ip);
+            }
             return Err(err);
         }
         if !self
@@ -1081,6 +1109,7 @@ impl MysticetiConsensusEngine {
                 DEFAULT_HANDSHAKE_RATE_LIMIT_REFILL_PER_SEC,
                 guard_policy.rate_limit_max_buckets,
             ),
+            handshake_nonce_cache: HandshakeNonceCache::default(),
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
             trusted_mmr_pqc_keys: Arc::new(Mutex::new(Vec::new())),
@@ -4775,5 +4804,144 @@ mod tests {
             matches!(err, HandshakeError::RateLimited),
             "esperado HandshakeError::RateLimited após esgotar burst legítimo, obteve {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_replayed_p2p_handshake_v2_is_rejected_without_draining_peer_rate_limit() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut engine = MysticetiConsensusEngine::new("node-handshake-anti-replay".into());
+        // Balde autenticado do validador com exatamente 2 tokens e sem recarga:
+        // - token 1: handshake inicial legítimo
+        // - token 2: handshake fresco subsequente do validador
+        // Qualquer débito por replay esgotaria o balde e bloquearia o validador legítimo.
+        engine.rate_limiter = TokenBucketRateLimiter::new(2, 0.0);
+
+        let validator_sk = SigningKey::generate(&mut OsRng);
+        let validator_pubkey = validator_sk.verifying_key().to_bytes();
+        engine.submitter_acl.allow_peer(validator_pubkey);
+        let initial_permits = engine.worker_pool_available_permits();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let initial_hs = P2pHandshakeV2::new_signed(&validator_sk, now, [0x7A; 16]);
+        let captured_bytes = initial_hs.to_bytes();
+        assert_eq!(
+            captured_bytes.len(),
+            crate::handshake::HANDSHAKE_V2_FRAME_LEN
+        );
+
+        // 1. Primeira conexão TCP legítima do validador: handshake aceito (consome token 1).
+        let validator_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10));
+        let server_engine = engine.clone();
+        let first_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let res = server_engine.handle_connection(stream, validator_ip).await;
+            (listener, res)
+        });
+
+        let mut client1 = TcpStream::connect(addr).await.unwrap();
+        client1.write_all(&captured_bytes).await.unwrap();
+        client1.flush().await.unwrap();
+        drop(client1);
+
+        let (listener, first_res) = first_server.await.unwrap();
+        first_res.expect("handshake inicial legítimo deve ser aceito");
+
+        // 2. Atacantes de IPs distintos reenviam exatamente os 128 bytes capturados dentro de
+        // max_age_secs em novas conexões TCP. Cada replay deve falhar com ReplayedNonce,
+        // penalizar o IP atacante e preservar integralmente o rate_limiter do validador.
+        let mut listener = listener;
+        for idx in 0..4u8 {
+            let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20 + idx));
+            let replay_engine = engine.clone();
+            let replay_server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let res = replay_engine.handle_connection(stream, attacker_ip).await;
+                (listener, res)
+            });
+
+            let mut attacker = TcpStream::connect(addr).await.unwrap();
+            attacker.write_all(&captured_bytes).await.unwrap();
+            attacker.flush().await.unwrap();
+
+            let mut probe = [0u8; 32];
+            let read_res =
+                tokio::time::timeout(Duration::from_millis(500), attacker.read(&mut probe))
+                    .await
+                    .expect("conexão com handshake retransmitido deve ser encerrada imediatamente");
+            assert!(
+                matches!(read_res, Ok(0)) || read_res.is_err(),
+                "replay #{idx} não pode receber payload autenticado: {read_res:?}"
+            );
+
+            let (returned_listener, replay_res) = replay_server.await.unwrap();
+            listener = returned_listener;
+            let err = replay_res.expect_err("replay de P2pHandshakeV2 deve ser rejeitado");
+            assert!(
+                matches!(err, P2pError::Handshake(HandshakeError::ReplayedNonce)),
+                "replay #{idx} deveria falhar com HandshakeError::ReplayedNonce, obteve {err:?}"
+            );
+            assert_eq!(
+                engine.ip_limiter.signature_failures_for_ip(attacker_ip),
+                1,
+                "replay #{idx} deve contabilizar falha para o IP atacante"
+            );
+        }
+
+        // Chamada direta a validate_handshake também rejeita o replay sem debitar rate_limiter.
+        let direct_replay_err = engine
+            .validate_handshake(&initial_hs, now)
+            .expect_err("validate_handshake deve rejeitar replay de nonce");
+        assert!(matches!(direct_replay_err, HandshakeError::ReplayedNonce));
+        assert_eq!(engine.worker_pool_available_permits(), initial_permits);
+        assert_eq!(engine.ip_limiter.signature_failures_for_ip(validator_ip), 0);
+
+        // 3. Handshake fresco do validador legítimo em nova conexão TCP passa imediatamente
+        // (token 2 ainda intacto) e recebe resposta autenticada Status.
+        let fresh_hs = P2pHandshakeV2::new_signed(&validator_sk, now, [0x7B; 16]);
+        let fresh_engine = engine.clone();
+        let fresh_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            fresh_engine.handle_connection(stream, validator_ip).await
+        });
+
+        let mut client2 = TcpStream::connect(addr).await.unwrap();
+        client2.write_all(&fresh_hs.to_bytes()).await.unwrap();
+        client2.flush().await.unwrap();
+
+        let status_frame = sign_frame(
+            "validator-legit",
+            &validator_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        write_frame(&mut client2, &status_frame).await.unwrap();
+        let resp_frame = read_frame(&mut client2).await.unwrap();
+        let resp: HyperspaceResponse = serde_json::from_slice(&resp_frame.payload).unwrap();
+        assert!(
+            matches!(
+                resp,
+                HyperspaceResponse::Status { ref node_id, .. }
+                    if node_id == "node-handshake-anti-replay"
+            ),
+            "validador legítimo deve receber Status após replays de terceiros, obteve {resp:?}"
+        );
+        drop(client2);
+        fresh_server
+            .await
+            .unwrap()
+            .expect("segunda conexão legítima deve encerrar limpo após EOF");
+
+        // 4. Confirma que os 2 tokens exatos foram consumidos apenas pelos 2 handshakes legítimos
+        // e o 3º handshake fresco atinge RateLimited.
+        let over_budget = P2pHandshakeV2::new_signed(&validator_sk, now, [0x7C; 16]);
+        let over_err = engine
+            .validate_handshake(&over_budget, now)
+            .expect_err("após os 2 tokens legítimos, próximo handshake deve atingir RateLimited");
+        assert!(matches!(over_err, HandshakeError::RateLimited));
     }
 }

@@ -418,3 +418,29 @@ export function formatDraftSavedTime(updatedAt: string): string {
   if (Number.isNaN(parsed.getTime())) return '';
   return parsed.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
+
+export interface SaveDraftShortcutEvent {
+  readonly key: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+}
+
+export function isSaveDraftShortcut(event: SaveDraftShortcutEvent): boolean {
+  return Boolean(
+    (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      typeof event.key === 'string' &&
+      event.key.toLowerCase() === 's',
+  );
+}
+
+export function getDepartmentOptions(currentDepartment?: string): readonly string[] {
+  const trimmed = typeof currentDepartment === 'string' ? currentDepartment.trim() : '';
+  if (!trimmed || VALID_DOCUMENT_DEPARTMENTS.has(trimmed)) {
+    return [...DOCUMENT_DEPARTMENTS];
+  }
+  return [...DOCUMENT_DEPARTMENTS, trimmed];
+}

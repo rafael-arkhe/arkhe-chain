@@ -16,6 +16,10 @@ from dataclasses import replace
 
 import pytest
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    PRETRAINING_1B_PLUS_VOCAB_RANGE,
+    PRETRAINING_SUB_1B_VOCAB_RANGE,
+)
 from arkhe_runtime.independent_assurance import (
     AssuranceGateStatus,
     PretrainingPromotionBundle,
@@ -26,12 +30,14 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifestError,
     ModelRegistryLifecycleAdapter,
     ModelRegistryLifecycleError,
+    sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
 from arkhe_runtime.pretraining_pipeline import (
     CANONICAL_SCALE_LADDER,
     REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,
     REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,
+    SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
     run_pretraining_ladder_10m_to_1b,
 )
@@ -577,3 +583,93 @@ def test_fail_closed_promote_rejects_mismatched_shard_or_mup_digest_against_mani
     with pytest.raises(ModelRegistryLifecycleError) as exc_unpromoted:
         registry.resolve(model_id)
     assert exc_unpromoted.value.reason == "model_not_promoted"
+
+
+def test_1b_blueprint_satisfies_f1_vocab_band_and_rejects_32k_manifest() -> None:
+    """Garante que o blueprint 1B respeita a faixa F1 [64k, 128k] e rejeita manifesto 1B com vocab_size=32_000."""
+    blueprint_1b = SCALE_TIER_BLUEPRINTS["1B"]
+    assert blueprint_1b.target_total_params == 1_000_000_000
+    assert (
+        PRETRAINING_1B_PLUS_VOCAB_RANGE[0]
+        <= blueprint_1b.vocab_size
+        <= PRETRAINING_1B_PLUS_VOCAB_RANGE[1]
+    )
+    assert blueprint_1b.vocab_size == 64_000
+
+    for sub_1b_tier in ("10M", "100M"):
+        sub_bp = SCALE_TIER_BLUEPRINTS[sub_1b_tier]
+        assert sub_bp.target_total_params < 1_000_000_000
+        assert (
+            PRETRAINING_SUB_1B_VOCAB_RANGE[0]
+            <= sub_bp.vocab_size
+            <= PRETRAINING_SUB_1B_VOCAB_RANGE[1]
+        )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-vocab-band",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-07",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    assert artifact_1b.manifest.architecture.total_params == 1_000_000_000
+    assert artifact_1b.manifest.architecture.vocab_size == 64_000
+
+    # Manifesto 1B com vocab_size=32_000 deve falhar fechado na validação, assinatura, verificação e pin
+    bad_arch_32k = replace(artifact_1b.manifest.architecture, vocab_size=32_000)
+    with pytest.raises(ModelArtifactManifestError) as exc_arch_32k:
+        bad_arch_32k.to_canonical_dict()
+    assert exc_arch_32k.value.reason == "vocab_size_out_of_scale_band"
+    assert exc_arch_32k.value.invariant == MODEL_ARTIFACT_INVARIANT
+
+    bad_manifest_32k = replace(artifact_1b.manifest, architecture=bad_arch_32k)
+    with pytest.raises(ModelArtifactManifestError) as exc_sign_32k:
+        sign_model_artifact_manifest(
+            bad_manifest_32k,
+            private_key_hex=priv_hex,
+            signer_id="arkhe-pretrain-builder-07",
+            signed_at=FIXED_NOW,
+        )
+    assert exc_sign_32k.value.reason == "vocab_size_out_of_scale_band"
+
+    with pytest.raises(ModelArtifactManifestError) as exc_verify_32k:
+        verify_model_artifact_manifest(
+            bad_manifest_32k,
+            key_registry=key_registry,
+            weights_bytes=artifact_1b.weights_bytes,
+        )
+    assert exc_verify_32k.value.reason == "vocab_size_out_of_scale_band"
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_32k:
+        registry.pin(
+            bad_manifest_32k,
+            actor_id="pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_pin_32k.value.reason == "vocab_size_out_of_scale_band"
+    assert exc_pin_32k.value.invariant == MODEL_ARTIFACT_INVARIANT
+
+    # Limites superiores e faixa <1B também devem falhar fechado
+    bad_arch_1b_high = replace(artifact_1b.manifest.architecture, vocab_size=128_001)
+    with pytest.raises(ModelArtifactManifestError) as exc_1b_high:
+        bad_arch_1b_high.to_canonical_dict()
+    assert exc_1b_high.value.reason == "vocab_size_out_of_scale_band"
+
+    artifact_10m = ladder.stage_by_tier("10M")
+    for invalid_sub1b_vocab in (16_000, 64_001):
+        bad_sub1b_arch = replace(
+            artifact_10m.manifest.architecture,
+            vocab_size=invalid_sub1b_vocab,
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_sub1b:
+            bad_sub1b_arch.to_canonical_dict()
+        assert exc_sub1b.value.reason == "vocab_size_out_of_scale_band"

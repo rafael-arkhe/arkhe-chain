@@ -4,7 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { shouldSubmitAssistantShortcut, validateRecoveryPasswordPair } from '../lib/client.ts';
+import {
+  buildInviteRegistrationLink,
+  resolveCredentialsTab,
+  shouldSubmitAssistantShortcut,
+  validateRecoveryPasswordPair,
+} from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -1025,6 +1030,37 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
   );
 });
 
+test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+
+  assert.match(
+    registrationSrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/registro deve importar PasswordField de @/components/ui',
+  );
+  assert.equal(
+    /<input\b[^>]*name=["']confirmation["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']confirmation["']/.test(
+      registrationSrc,
+    ),
+    false,
+    '/registro não deve renderizar <input name="confirmation" type="password"> cru',
+  );
+  assert.ok(
+    (registrationSrc.match(/<PasswordField\b/g) || []).length >= 2,
+    '/registro deve renderizar PasswordField para senha e confirmação de senha',
+  );
+  assert.match(
+    registrationSrc,
+    /<PasswordField\b[^>]*id=["']registration-confirmation["'][^>]*label=["']Confirme a senha["'][^>]*inputProps=\{\{[^}]*name:\s*['"]confirmation['"][^}]*\}\}/,
+    '/registro deve usar PasswordField com id="registration-confirmation", label="Confirme a senha" e name: \'confirmation\'',
+  );
+  assert.match(
+    registrationSrc,
+    /accept=["']\.pem["'][^>]*onChange=\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]/,
+    '/registro deve limpar event.target.value = \'\' no onChange do input .pem',
+  );
+});
+
 test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de departamento e cópia acessível', () => {
   const documentListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
   const editorDraftsCss = readFileSync(join(root, 'app/editor-drafts.css'), 'utf8');
@@ -1072,6 +1108,75 @@ test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de de
   assert.ok(
     editorDraftsCss.includes('.library-tools-actions .button:focus-visible'),
     'editor-drafts.css deve manter foco visível :focus-visible na barra de ações',
+  );
+});
+
+test('credenciais tab URL sync and invite link copy', () => {
+  // 1. Contrato puro resolveCredentialsTab: valores permitidos e fallback determinístico para 'human'
+  assert.equal(resolveCredentialsTab('human'), 'human');
+  assert.equal(resolveCredentialsTab('api-keys'), 'api-keys');
+  assert.equal(resolveCredentialsTab('  API-KEYS  '), 'api-keys');
+  assert.equal(resolveCredentialsTab(null), 'human');
+  assert.equal(resolveCredentialsTab(undefined), 'human');
+  assert.equal(resolveCredentialsTab(''), 'human');
+  assert.equal(resolveCredentialsTab('invalid-tab'), 'human');
+
+  // 2. Contrato de construção do link completo de registro reutilizado por /credenciais
+  assert.equal(
+    buildInviteRegistrationLink('https://intra.arkhe.local/', 'tok-123'),
+    'https://intra.arkhe.local/registro#token=tok-123',
+  );
+
+  // 3. Superfície /credenciais: <Suspense>, sincronização ?tab= via useSearchParams/router.replace e back/forward via useEffect
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  assert.match(
+    credenciaisSrc,
+    /<Suspense\b[^>]*>[\s\S]*?<\/Suspense>/,
+    '/credenciais deve envolver o conteúdo que usa useSearchParams() em <Suspense>',
+  );
+  assert.ok(
+    credenciaisSrc.includes('useSearchParams'),
+    '/credenciais deve ler o parâmetro ?tab= via useSearchParams',
+  );
+  assert.ok(
+    credenciaisSrc.includes('useRouter'),
+    '/credenciais deve usar useRouter para sincronizar a aba na URL',
+  );
+  assert.ok(
+    credenciaisSrc.includes('resolveCredentialsTab'),
+    '/credenciais deve validar a aba via resolveCredentialsTab',
+  );
+  assert.match(
+    credenciaisSrc,
+    /const\s+\[activeTab\s*,\s*setActiveTab\]\s*=\s*useState<CredentialsTab>\([\s\S]*?resolveCredentialsTab\(searchParams\.get\(['"]tab['"]\)\)/,
+    '/credenciais deve inicializar o único estado activeTab via resolveCredentialsTab(searchParams.get("tab"))',
+  );
+  assert.match(
+    credenciaisSrc,
+    /router\.replace\([\s\S]*?\{\s*scroll:\s*false\s*\}\)/,
+    '/credenciais deve sincronizar trocas de aba na URL via router.replace(..., { scroll: false })',
+  );
+  assert.match(
+    credenciaisSrc,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?resolveCredentialsTab\(searchParams\.get\(['"]tab['"]\)\)[\s\S]*?\},\s*\[searchParams\]\)/,
+    '/credenciais deve refletir navegação back/forward via useEffect sobre searchParams',
+  );
+
+  // 4. Cópia em 1 clique do link completo de registro via CopyButton + buildInviteRegistrationLink
+  assert.ok(
+    credenciaisSrc.includes('buildInviteRegistrationLink'),
+    '/credenciais deve montar o link completo de registro com buildInviteRegistrationLink',
+  );
+  assert.ok(
+    credenciaisSrc.includes('<CopyButton') &&
+      credenciaisSrc.includes('label="Copiar link de convite"'),
+    '/credenciais deve renderizar CopyButton com label="Copiar link de convite"',
+  );
+  assert.equal(
+    credenciaisSrc.includes('navigator.clipboard.writeText(invite.token)'),
+    false,
+    '/credenciais não deve manter cópia manual do token bruto sem o controle unificado CopyButton',
   );
 });
 

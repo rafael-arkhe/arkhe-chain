@@ -33,6 +33,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     ShardManifestEntry,
     TokenizerFertilityBenchmarkReport,
     TokenizerFertilityEntry,
+    measure_bpe_tokenizer_fertility,
 )
 
 DEFAULT_CORPUS_PATH = (
@@ -193,12 +194,21 @@ def train_byte_level_bpe_tokenizer(
     vocab_size: int,
     min_frequency: int = 2,
     special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
+    split_digits: bool = True,
 ) -> tuple[Any, bytes, str]:
     """Treina um tokenizer BPE byte-level com `tokenizers` e congela `tokenizer.json`."""
     Tokenizer, decoders, models, pre_tokenizers, processors, trainers = _import_hf_tokenizers()
 
     tokenizer = Tokenizer(models.BPE(unk_token="<|unk|>"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    if split_digits:
+        tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Digits(individual_digits=True),
+                pre_tokenizers.ByteLevel(add_prefix_space=False),
+            ]
+        )
+    else:
+        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
 
@@ -258,6 +268,7 @@ def run_bpe_fertility_benchmark(
     selected_vocab_size: int | None = None,
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY,
     min_frequency: int = 2,
+    require_single_digit_split: bool = True,
 ) -> tuple[TokenizerFertilityBenchmarkReport, FrozenBpeTokenizerSpec, dict[str, Path]]:
     """Executa o benchmark comparativo 32k/64k/128k e grava artefatos congelados em disco."""
     if not vocab_sizes:
@@ -274,6 +285,7 @@ def run_bpe_fertility_benchmark(
 
     results: list[TokenizerFertilityEntry] = []
     frozen_bytes_by_vocab: dict[int, bytes] = {}
+    tokenizers_by_vocab: dict[int, Any] = {}
     artifact_paths: dict[str, Path] = {}
 
     for vocab_size in vocab_sizes:
@@ -282,11 +294,13 @@ def run_bpe_fertility_benchmark(
             training_texts,
             vocab_size=vocab_size,
             min_frequency=min_frequency,
+            split_digits=require_single_digit_split,
         )
         tokenizer_file = output_dir / f"tokenizer_{label}.json"
         tokenizer_file.write_bytes(frozen_bytes)
         artifact_paths[label] = tokenizer_file
         frozen_bytes_by_vocab[vocab_size] = frozen_bytes
+        tokenizers_by_vocab[vocab_size] = tokenizer
 
         pt_br_fertility = compute_fertility(tokenizer, pt_br_texts)
         code_fertility = compute_fertility(tokenizer, code_texts)
@@ -318,7 +332,20 @@ def run_bpe_fertility_benchmark(
         model_scale_billions=model_scale_billions,
     )
     canonical_report = report.to_canonical_dict()
-    spec = report.selected_tokenizer_spec(max_pt_br_fertility=max_pt_br_fertility)
+    winner_tokenizer = tokenizers_by_vocab[chosen_vocab]
+    measured_report = measure_bpe_tokenizer_fertility(
+        lambda text: winner_tokenizer.encode(text).tokens,
+        corpus_path=corpus_path,
+        expected_corpus_sha256=corpus_sha256,
+        vocab_size=chosen_vocab,
+    )
+    spec = report.selected_tokenizer_spec(
+        max_pt_br_fertility=max_pt_br_fertility,
+        measured_report=measured_report,
+        require_single_digit_split=require_single_digit_split,
+    )
+    canonical_report["selected_tokenizer_spec"] = spec.to_canonical_dict()
+    canonical_report["measured_fertility_report"] = measured_report.to_canonical_dict()
 
     selected_tokenizer_path = output_dir / "tokenizer.json"
     selected_tokenizer_path.write_bytes(frozen_bytes_by_vocab[chosen_vocab])

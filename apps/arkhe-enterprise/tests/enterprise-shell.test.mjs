@@ -4,6 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  PROFILE_PREFERENCE_STORAGE_KEY,
+  filterEnterpriseProfiles,
+  persistProfilePreference,
+} from '../lib/onboarding-draft.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(root, '../..');
@@ -184,5 +189,173 @@ test('Arkhe Enterprise next.config.mjs enforces XSS-Gate CSP directives and Trus
   assert.match(
     nextConfig,
     /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler/,
+  );
+});
+
+test('perfis search filter', () => {
+  const sampleProfiles = [
+    {
+      id: 'technology',
+      slug: 'tech-software',
+      name: 'Tecnologia & Software',
+      description: 'Integridade de artefatos e trilhas técnicas.',
+    },
+    {
+      id: 'healthcare',
+      slug: 'saude-clinica',
+      name: 'Saúde & Clínicas',
+      description: 'Prontuários médicos e conformidade LGPD.',
+    },
+    {
+      id: 'generic',
+      slug: 'generico',
+      name: 'Genérico',
+      description: 'Configuração padrão para implantação corporativa.',
+    },
+  ];
+
+  // Busca vazia ou apenas espaços devolve todos os perfis sem mutar a entrada.
+  assert.equal(filterEnterpriseProfiles(sampleProfiles, '').length, 3);
+  assert.equal(filterEnterpriseProfiles(sampleProfiles, '   ').length, 3);
+
+  // Busca case-insensitive e sem acentos (NFD) por nome, slug/id e descrição.
+  assert.deepEqual(
+    filterEnterpriseProfiles(sampleProfiles, 'SAUDE').map(item => item.id),
+    ['healthcare'],
+  );
+  assert.deepEqual(
+    filterEnterpriseProfiles(sampleProfiles, 'generico').map(item => item.id),
+    ['generic'],
+  );
+  assert.deepEqual(
+    filterEnterpriseProfiles(sampleProfiles, 'tech-software').map(item => item.id),
+    ['technology'],
+  );
+  assert.deepEqual(
+    filterEnterpriseProfiles(sampleProfiles, 'prontuarios').map(item => item.id),
+    ['healthcare'],
+  );
+  assert.deepEqual(filterEnterpriseProfiles(sampleProfiles, 'setor-inexistente'), []);
+
+  // Verifica contrato re-exportado e consumo na página /perfis.
+  const ctxSource = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.match(
+    ctxSource,
+    /export\s*\{[\s\S]*filterEnterpriseProfiles[\s\S]*\}/,
+    'enterprise-context.tsx must export filterEnterpriseProfiles',
+  );
+
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+  assert.match(
+    perfisSource,
+    /filterEnterpriseProfiles/,
+    'app/perfis/page.tsx must use filterEnterpriseProfiles',
+  );
+  assert.match(
+    perfisSource,
+    /type="search"/,
+    'app/perfis/page.tsx must render an <input type="search"> control',
+  );
+  assert.match(
+    perfisSource,
+    /<label\s+htmlFor="perfis-search"/,
+    'app/perfis/page.tsx must associate an accessible <label> with the search input',
+  );
+  assert.match(
+    perfisSource,
+    /Limpar busca/,
+    'app/perfis/page.tsx must render an empty state with a "Limpar busca" action',
+  );
+});
+
+test('perfis save feedback status', () => {
+  const stored = new Map();
+  const memoryStorage = {
+    getItem(key) {
+      return stored.has(key) ? stored.get(key) : null;
+    },
+    setItem(key, value) {
+      stored.set(key, String(value));
+    },
+    removeItem(key) {
+      stored.delete(key);
+    },
+  };
+
+  const okResult = persistProfilePreference(
+    { available: ['compliance', 'engineering'], active: 'compliance' },
+    memoryStorage,
+  );
+  assert.equal(okResult.persisted, true);
+  assert.equal(okResult.error, undefined);
+  assert.deepEqual(JSON.parse(stored.get(PROFILE_PREFERENCE_STORAGE_KEY)), {
+    available: ['compliance', 'engineering'],
+    active: 'compliance',
+  });
+
+  // Erro de quota/modo privado não pode ser descartado silenciosamente.
+  const quotaStorage = {
+    getItem() {
+      return null;
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {},
+  };
+  const failResult = persistProfilePreference(
+    { available: ['compliance'], active: 'compliance' },
+    quotaStorage,
+  );
+  assert.equal(failResult.persisted, false);
+  assert.equal(failResult.appliedInSession, true);
+  assert.match(failResult.error ?? '', /QuotaExceededError/);
+
+  // Storage ausente também retorna erro estruturado.
+  const missingResult = persistProfilePreference(
+    { available: ['compliance'], active: 'compliance' },
+    null,
+  );
+  assert.equal(missingResult.persisted, false);
+  assert.ok(missingResult.error);
+
+  // Contrato estruturado no EnterpriseContext e feedback acessível role="status" em /perfis.
+  const ctxSource = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.match(
+    ctxSource,
+    /Promise<ProfileSaveResult>/,
+    'enterprise-context.tsx save contract must return Promise<ProfileSaveResult>',
+  );
+  assert.match(
+    ctxSource,
+    /persistProfilePreference/,
+    'enterprise-context.tsx must persist preferences via persistProfilePreference',
+  );
+  assert.equal(
+    /catch\s*\{\s*\}/.test(ctxSource),
+    false,
+    'enterprise-context.tsx must not contain silent empty catch blocks',
+  );
+
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+  assert.match(
+    perfisSource,
+    /role="status"/,
+    'app/perfis/page.tsx must render an accessible role="status" live region',
+  );
+  assert.match(
+    perfisSource,
+    /aria-live="polite"/,
+    'app/perfis/page.tsx must set aria-live="polite" on the save feedback region',
+  );
+  assert.match(
+    perfisSource,
+    /aplicado e salvo/,
+    'app/perfis/page.tsx must confirm when the profile is applied and saved',
+  );
+  assert.match(
+    perfisSource,
+    /Perfil aplicado nesta sessão, mas não foi possível salvar no navegador\./,
+    'app/perfis/page.tsx must display an actionable fallback notice when browser storage fails',
   );
 });
