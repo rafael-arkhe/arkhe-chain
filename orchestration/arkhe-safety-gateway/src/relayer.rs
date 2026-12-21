@@ -18,9 +18,13 @@ use arkhe_federation_proto::{
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
-    encode_record_heartbeat_calldata, solidity_selector, CosmWasmXClockObserver, DistributorError,
-    EvmJsonRpcSafetyPlaneClient, EvmSafetyPlaneState, SafetyPlaneEvmClient, XClockHeartbeatState,
-    XClockObserver,
+    encode_approve_recovery_action_calldata, encode_disarm_circuit_breaker_calldata,
+    encode_place_proposal_hold_calldata, encode_record_heartbeat_calldata,
+    encode_release_proposal_hold_calldata, solidity_selector, CosmWasmXClockObserver,
+    DistributorError, EvmJsonRpcSafetyPlaneClient, EvmSafetyPlaneState,
+    OnChainEnvelopeRecoveryProof, SafetyPlaneEvmClient, XClockHeartbeatState, XClockObserver,
+    APPROVE_RECOVERY_ACTION_SIG, DISARM_CIRCUIT_BREAKER_SIG, PLACE_PROPOSAL_HOLD_SIG,
+    RELEASE_PROPOSAL_HOLD_SIG,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures_util::stream::{self, StreamExt};
@@ -521,6 +525,44 @@ impl SafetyPlaneEvmClient for UnconfiguredSafetyPlaneClient {
             "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
         ))
     }
+
+    async fn place_proposal_hold(
+        &self,
+        _proposal_hash: [u8; 32],
+        _reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        _action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        _proposal_hash: [u8; 32],
+        _proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
+
+    async fn disarm_circuit_breaker(
+        &self,
+        _proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
 }
 
 /// Relayer embutido que conecta `xclock-heartbeat-supervisor`, `SafetyPlane.sol`
@@ -592,6 +634,44 @@ impl HeartbeatRelayer {
     #[must_use]
     pub fn estop_ipc_error_count(&self) -> u64 {
         self.estop_ipc_errors.load(Ordering::SeqCst)
+    }
+
+    /// Despacha `SafetyPlane.placeProposalHold(proposalHash, reasonCode)` via `SafetyPlaneEvmClient`.
+    pub async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.onchain
+            .place_proposal_hold(proposal_hash, reason_code)
+            .await
+    }
+
+    /// Despacha `SafetyPlane.approveRecoveryAction(actionHash)` via `SafetyPlaneEvmClient`.
+    pub async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.onchain.approve_recovery_action(action_hash).await
+    }
+
+    /// Despacha `SafetyPlane.releaseProposalHold(proposalHash, proof)` via `SafetyPlaneEvmClient`.
+    pub async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        self.onchain
+            .release_proposal_hold(proposal_hash, proof)
+            .await
+    }
+
+    /// Despacha `SafetyPlane.disarmCircuitBreaker(proof)` via `SafetyPlaneEvmClient`.
+    pub async fn disarm_circuit_breaker(
+        &self,
+        proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        self.onchain.disarm_circuit_breaker(proof).await
     }
 
     fn record_tick_outcome(outcome: &RelayerTickOutcome) {
@@ -1136,6 +1216,36 @@ mod tests {
             _proof_hash: [u8; 32],
         ) -> Result<String, DistributorError> {
             Ok("0xstub".into())
+        }
+
+        async fn place_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _reason_code: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xstub-hold".into())
+        }
+
+        async fn approve_recovery_action(
+            &self,
+            _action_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xstub-approve".into())
+        }
+
+        async fn release_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _proof: &OnChainEnvelopeRecoveryProof,
+        ) -> Result<String, DistributorError> {
+            Ok("0xstub-release".into())
+        }
+
+        async fn disarm_circuit_breaker(
+            &self,
+            _proof: &OnChainEnvelopeRecoveryProof,
+        ) -> Result<String, DistributorError> {
+            Ok("0xstub-disarm".into())
         }
     }
 

@@ -111,7 +111,6 @@ contract DeployStage3 {
 
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(router);
-        safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.commitAtomicPolicyEpoch(
             ISafetyPlane.AtomicPolicyEpoch({
                 epochId: 1,
@@ -145,6 +144,7 @@ contract DeployStage3 {
         gate.setHtnStepVerifier(htnStepVerifier);
 
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
 
         SeamS6AxiomaticCore seamS6 = new SeamS6AxiomaticCore(CANONICAL_CONSTITUTIONAL_ROOT, guardian);
         gate.setSeamS6(seamS6);
