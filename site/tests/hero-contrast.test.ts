@@ -337,11 +337,7 @@ test('enforces skip-link to #main-content, >= 3:1 <details> border contrast, and
     skipLinkMatch.index < headerIndex,
     'Expected skip-link <a href="#main-content"> to appear before <header> (WCAG 2.2 SC 2.4.1)',
   );
-  assert.match(
-    skipLinkMatch[0],
-    /\bsr-only\b/,
-    'Expected skip-link to use sr-only when unfocused',
-  );
+  assert.match(skipLinkMatch[0], /\bsr-only\b/, 'Expected skip-link to use sr-only when unfocused');
   assert.match(
     skipLinkMatch[0],
     /\bfocus:not-sr-only\b/,

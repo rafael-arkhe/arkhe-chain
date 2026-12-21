@@ -92,6 +92,12 @@ function SiteContent() {
 
   return (
     <div className="min-h-dvh bg-surface text-fg">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-brand focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-brand focus:shadow-lg"
+      >
+        {t('a11y.skipToMain')}
+      </a>
       <header className="relative min-h-[100dvh] overflow-hidden">
         <div
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_80%_60%_at_70%_20%,rgba(34,211,238,0.12),transparent_55%)]"
@@ -155,7 +161,7 @@ function SiteContent() {
             </a>
           </div>
 
-          <details className="group mt-6 max-w-md rounded-lg border border-border-strong bg-surface/80 backdrop-blur-sm">
+          <details className="group mt-6 max-w-md rounded-lg border border-[var(--border-control)] bg-surface/80 backdrop-blur-sm">
             <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-fg-muted transition-colors hover:text-fg [&::-webkit-details-marker]:hidden">
               <span className="flex items-center justify-between gap-2">
                 <span>{t('hero.technical.summary')}</span>
@@ -177,7 +183,7 @@ function SiteContent() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-5 py-20">
+      <main id="main-content" tabIndex={-1} className="mx-auto max-w-3xl px-5 py-20">
         <section className="border-t border-border-strong pt-16" aria-labelledby="gates-heading">
           <h2 id="gates-heading" className="text-2xl font-semibold text-fg">
             {t('gates.heading')}
@@ -186,7 +192,7 @@ function SiteContent() {
             {t('gates.summary')}
           </p>
 
-          <details className="group mt-6 rounded-lg border border-border-strong bg-surface">
+          <details className="group mt-6 rounded-lg border border-[var(--border-control)] bg-surface">
             <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-fg transition-colors hover:text-brand [&::-webkit-details-marker]:hidden">
               <span className="flex items-center justify-between gap-2">
                 <span>{t('details.toggle')}</span>
@@ -311,7 +317,7 @@ function SiteContent() {
             <li>{t('limits.item3')}</li>
             <li>{t('limits.item4')}</li>
           </ul>
-          <details className="group mt-6 rounded-lg border border-border-strong bg-surface">
+          <details className="group mt-6 rounded-lg border border-[var(--border-control)] bg-surface">
             <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-fg transition-colors hover:text-brand [&::-webkit-details-marker]:hidden">
               <span className="flex items-center justify-between gap-2">
                 <span>{t('limits.technical.summary')}</span>

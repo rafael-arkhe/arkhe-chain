@@ -26,6 +26,14 @@
   ::selection {
     background: color-mix(in srgb, var(--brand) 35%, transparent);
   }
+
+  a:focus-visible,
+  summary:focus-visible,
+  button:focus-visible,
+  [tabindex="-1"]:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   *,
