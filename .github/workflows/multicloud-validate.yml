@@ -137,6 +137,38 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
+            if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud.yaml"; then
+              echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
+              exit 1
+            fi
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set gpu.enabled=true
+            helm template arkhe-service "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set gpu.enabled=true \
+              > "/tmp/arkhe-$cloud-gpu.yaml"
+            grep -q 'nvidia\.com/gpu: "1"' "/tmp/arkhe-$cloud-gpu.yaml"
+            grep -q "runtimeClassName: nvidia" "/tmp/arkhe-$cloud-gpu.yaml"
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set gpu.enabled=true \
+              --set gpu.count=2
+            helm template arkhe-service "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set gpu.enabled=true \
+              --set gpu.count=2 \
+              > "/tmp/arkhe-$cloud-gpu2.yaml"
+            grep -q 'nvidia\.com/gpu: "2"' "/tmp/arkhe-$cloud-gpu2.yaml"
+            grep -q "runtimeClassName: nvidia" "/tmp/arkhe-$cloud-gpu2.yaml"
             helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true
             helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true > "/tmp/arkhe-$cloud-hpa.yaml"
             grep -q "kind: HorizontalPodAutoscaler" "/tmp/arkhe-$cloud-hpa.yaml"
