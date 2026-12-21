@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.experiment_contract import ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     PretrainingPromotionBundle,
     PretrainingPromotionError,
@@ -76,6 +77,7 @@ QAT_SCHEME_LABEL = "1.58-bit/BitLLM"
 QAT_WEIGHT_BITS = 1.58
 REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH = "shard_report_digest_manifest_mismatch"
 REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH = "mup_evidence_digest_manifest_mismatch"
+REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH = "tokenizer_digest_manifest_mismatch"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -573,6 +575,7 @@ def run_pretraining_tier(
     model_version: str,
     dataset_manifest_blake3: str,
     shard_report_digest: str,
+    tokenizer_digest: str,
     signing_private_key_hex: str,
     signer_id: str,
     mup_spec: MuPCoordinateCheckSpec | None = None,
@@ -766,6 +769,7 @@ def run_pretraining_tier(
         mup_coordinate_digest=resolved_mup.evidence_digest,
         shard_report_digest=shard_report_digest,
         arch_contract_digest=arch_contract.contract_digest(),
+        tokenizer_digest=tokenizer_digest,
         seed=seed,
     )
     signed_manifest = sign_model_artifact_manifest(
@@ -795,6 +799,7 @@ def run_pretraining_ladder_10m_to_1b(
     model_version: str,
     dataset_manifest_blake3: str,
     shard_report_digest: str,
+    tokenizer_digest: str,
     signing_private_key_hex: str,
     signer_id: str,
     seed: int = DEFAULT_SEED,
@@ -832,6 +837,7 @@ def run_pretraining_ladder_10m_to_1b(
             model_version=f"{model_version}-{tier_slug}",
             dataset_manifest_blake3=dataset_manifest_blake3,
             shard_report_digest=shard_report_digest,
+            tokenizer_digest=tokenizer_digest,
             signing_private_key_hex=signing_private_key_hex,
             signer_id=signer_id,
             mup_spec=shared_mup_spec,
@@ -857,7 +863,9 @@ class PretrainingModelRegistry:
       `weights_sha256` adulterado, quando `promotion_bundle.shard_report_digest` divergir de
       `pinned_manifest.shard_report_digest` (`shard_report_digest_manifest_mismatch`), quando
       `promotion_bundle.mup_evidence_digest` divergir de `pinned_manifest.mup_coordinate_digest`
-      (`mup_evidence_digest_manifest_mismatch`) ou quando o `PretrainingPromotionGate` rejeitar
+      (`mup_evidence_digest_manifest_mismatch`), quando `pinned_manifest.tokenizer_digest` divergir
+      de `f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256`
+      (`tokenizer_digest_manifest_mismatch`) ou quando o `PretrainingPromotionGate` rejeitar
       o bundle.
     - `resolve` rejeita aliases mutáveis (`latest`, `main`, etc.) e retorna exclusivamente um
       modelo pinado, promovido e com assinatura + `weights_sha256` verificados.
@@ -963,15 +971,17 @@ class PretrainingModelRegistry:
         actor_id: str,
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
+        f1_manifest: ExperimentManifest | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
         """Promove modelo pinado exclusivamente após verificação de assinatura, hash, digests F1/μP e `PretrainingPromotionGate`.
 
         Antes de acionar o `PretrainingPromotionGate`, valida em tempo constante (`hmac.compare_digest`)
-        o cruzamento dos digests do `PretrainingPromotionBundle` contra o `ModelArtifactManifest` pinado,
-        rejeitando divergências com `ModelRegistryLifecycleError` (`INV-ARKHE-09`) e os reason codes
-        canônicos `shard_report_digest_manifest_mismatch` e `mup_evidence_digest_manifest_mismatch`.
+        o cruzamento dos digests do `PretrainingPromotionBundle` e do `f1_manifest` contra o
+        `ModelArtifactManifest` pinado, rejeitando divergências com `ModelRegistryLifecycleError`
+        (`INV-ARKHE-09`) e os reason codes canônicos `shard_report_digest_manifest_mismatch`,
+        `mup_evidence_digest_manifest_mismatch` e `tokenizer_digest_manifest_mismatch`.
         """
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise ModelRegistryLifecycleError(
@@ -1044,8 +1054,27 @@ class PretrainingModelRegistry:
                 reason="missing_promotion_bundle",
             )
 
+        extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
+        extra_kwargs.pop("expected_weights_sha256", None)
+        extra_kwargs.pop("now", None)
+        gate_f1_manifest = extra_kwargs.pop("f1_manifest", None)
+        if (
+            f1_manifest is not None
+            and gate_f1_manifest is not None
+            and f1_manifest != gate_f1_manifest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: f1_manifest conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_f1_manifest_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_f1_manifest = f1_manifest if f1_manifest is not None else gate_f1_manifest
+        if effective_f1_manifest is not None:
+            extra_kwargs["f1_manifest"] = effective_f1_manifest
+
         pinned_shard_digest = _normalize_digest_hex(pinned_manifest.shard_report_digest)
         pinned_mup_digest = _normalize_digest_hex(pinned_manifest.mup_coordinate_digest)
+        pinned_tokenizer_digest = _normalize_digest_hex(pinned_manifest.tokenizer_digest)
         digest_mismatch_reasons: list[str] = []
 
         if promotion_bundle.shard_report_digest is not None:
@@ -1066,19 +1095,35 @@ class PretrainingModelRegistry:
             ):
                 digest_mismatch_reasons.append(REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH)
 
+        if (
+            effective_f1_manifest is not None
+            and isinstance(effective_f1_manifest, ExperimentManifest)
+            and effective_f1_manifest.pretraining_data_contract is not None
+        ):
+            f1_tokenizer_digest = _normalize_digest_hex(
+                getattr(
+                    getattr(effective_f1_manifest.pretraining_data_contract, "tokenizer", None),
+                    "frozen_sha256",
+                    None,
+                )
+            )
+            if (
+                pinned_tokenizer_digest is None
+                or f1_tokenizer_digest is None
+                or not hmac.compare_digest(f1_tokenizer_digest, pinned_tokenizer_digest)
+            ):
+                digest_mismatch_reasons.append(REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH)
+
         if digest_mismatch_reasons:
             raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09: digests de shards/μP do PretrainingPromotionBundle divergem do "
-                f"ModelArtifactManifest pinado: {', '.join(digest_mismatch_reasons)}.",
+                "INV-ARKHE-09: digests de shards/μP/tokenizer do bundle ou manifesto F1 divergem "
+                f"do ModelArtifactManifest pinado: {', '.join(digest_mismatch_reasons)}.",
                 reason=digest_mismatch_reasons[0],
                 reasons=tuple(digest_mismatch_reasons),
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
         effective_now = int(time.time()) if now is None else int(now)
-        extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
-        extra_kwargs.pop("expected_weights_sha256", None)
-        extra_kwargs.pop("now", None)
 
         try:
             decision = self._promotion_gate.assert_eligible(
@@ -1198,6 +1243,7 @@ __all__ = [
     "QAT_WEIGHT_BITS",
     "REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH",
     "REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH",
+    "REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH",
     "SCALE_TIER_BLUEPRINTS",
     "PretrainingLadderResult",
     "PretrainingModelRegistry",
