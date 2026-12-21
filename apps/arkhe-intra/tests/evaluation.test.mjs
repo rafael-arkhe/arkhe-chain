@@ -995,6 +995,107 @@ test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async
   }
 });
 
+test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
+  const {
+    HumanParityFloorReport,
+    HUMAN_PARITY_COLLAPSE_REASON,
+    computeHumanParityFloor,
+    evaluatorIdentity,
+  }=await import('../lib/evaluation-core.mjs');
+  const {buildCycleReport,evaluationChallenge,evaluationOverview}=await import('../lib/evaluations.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+
+  assert.equal(HumanParityFloorReport.failureReason,'jagged-frontier-collapse');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.humanParityFloorContractVersion,HumanParityFloorReport.contractVersion);
+
+  const tasks=makeTasks('parity-retention','parity-cycle');
+  // Baseline fails on fresh:reasoning and fresh:planning so candidate achieves strong paired gain
+  const baselineOutcomes=Object.fromEntries(tasks.map(row=>[row.id,!(row.split==='fresh'&&(row.domain==='reasoning'||row.domain==='planning'))]));
+  const incumbentOutcomes={...baselineOutcomes};
+
+  // Candidate has high global mean (~92.2%) across 12 split/domain subtasks,
+  // but collapses on a single subtask (fresh:tools -> 1/16 = 6.25%) under rule shift.
+  const collapsedCandidateOutcomes=Object.fromEntries(tasks.map(row=>[row.id,true]));
+  const freshTools=tasks.filter(row=>row.split==='fresh'&&row.domain==='tools');
+  for(const item of freshTools.slice(1)) collapsedCandidateOutcomes[item.id]=false;
+
+  const parityOptions={humanBaseline:0.85,floor:0.75};
+  const study={
+    id:randomUUID(),
+    state:'ready',
+    baseline:'b'.repeat(64),
+    head:'b'.repeat(64),
+    revision:0,
+    image:'arkhe-eval-sandbox:test',
+    evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),
+    baselineReportDigest:'baseline-report-parity',
+  };
+
+  const collapsedReport=buildCycleReport({
+    tasks,
+    baselineOutcomes,
+    incumbentOutcomes,
+    candidateOutcomes:collapsedCandidateOutcomes,
+    alpha:0.025,
+    study,
+    candidate:'c'.repeat(64),
+    humanParityOptions:parityOptions,
+  });
+
+  // High global mean must NOT mask subtask collapse
+  assert.ok(collapsedReport.humanParityFloor.globalMean>0.9);
+  assert.ok(collapsedReport.humanParityFloor.minSubtaskRatio<parityOptions.floor);
+  assert.ok(collapsedReport.humanParityFloor.jaggednessIndex>0.5);
+  assert.equal(collapsedReport.humanParityFloor.collapsedSubtasks.length,1);
+  assert.equal(collapsedReport.humanParityFloor.collapsedSubtasks[0].id,'fresh:tools');
+  assert.equal(collapsedReport.humanParityFloor.eligible,false);
+  assert.equal(collapsedReport.humanParityFloor.reason,HUMAN_PARITY_COLLAPSE_REASON);
+  assert.equal(collapsedReport.comparison.eligible,false);
+  assert.ok(collapsedReport.comparison.reasons.includes('jagged-frontier-collapse'));
+
+  // Fail-closed promotion gate in evaluations.mjs blocks even if comparison.eligible were forged true
+  const owner={id:'owner-parity',role:'owner'};
+  db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  const forgedReport={...collapsedReport,comparison:{...collapsedReport.comparison,eligible:true}};
+  const forgedCycle={
+    id:randomUUID(),
+    studyId:study.id,
+    state:'eligible',
+    incumbent:study.head,
+    candidate:'c'.repeat(64),
+    revision:0,
+    report:forgedReport,
+    evidenceDigest:hash(forgedReport),
+  };
+  db().prepare('INSERT INTO evaluation_cycles(id,study_id,value) VALUES(?,?,?)').run(forgedCycle.id,study.id,JSON.stringify(forgedCycle));
+  assert.throws(()=>evaluationChallenge(owner,{studyId:study.id,cycleId:forgedCycle.id,action:'promote'}),/elegível/);
+
+  // Balanced candidate passing all subtasks above the parity floor is eligible with zero jaggedness
+  const balancedCandidateOutcomes=Object.fromEntries(tasks.map(row=>[row.id,true]));
+  const balancedReport=buildCycleReport({
+    tasks,
+    baselineOutcomes,
+    incumbentOutcomes,
+    candidateOutcomes:balancedCandidateOutcomes,
+    alpha:0.025,
+    study,
+    candidate:'d'.repeat(64),
+    humanParityOptions:parityOptions,
+  });
+  assert.equal(balancedReport.humanParityFloor.eligible,true);
+  assert.equal(balancedReport.humanParityFloor.collapsedSubtasks.length,0);
+  assert.equal(balancedReport.humanParityFloor.jaggednessIndex,0);
+  assert.ok(balancedReport.humanParityFloor.minSubtaskRatio>=parityOptions.floor);
+  assert.equal(balancedReport.comparison.eligible,true);
+
+  // Empty metrics fail closed; invalid floor throws
+  const emptyReport=computeHumanParityFloor({},parityOptions);
+  assert.equal(emptyReport.eligible,false);
+  assert.equal(emptyReport.reason,'jagged-frontier-collapse');
+  assert.throws(()=>computeHumanParityFloor(balancedReport.comparison.candidate,{floor:0}),/Piso de paridade humana inválido/);
+});
+
 test('test_worker_aborts_on_threshold_mutation_post_lock',async()=>{
   const { spawn } = await import('node:child_process');
   const {
