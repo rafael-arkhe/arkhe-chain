@@ -40,6 +40,8 @@ pub const DEFAULT_PG_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_HTTP_PG_MAX_CONNECTIONS: u32 = 5;
 /// Default maximum connections for the isolated background outbox worker Postgres pool.
 pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
+/// Default SQLx prepared statement cache capacity (`0` for PgBouncer transaction pooling compatibility).
+pub const DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0;
 /// Default bounded timeout for external KMS, RFC 3161 TSA, and Rekor HTTP calls.
 pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
@@ -64,6 +66,12 @@ fn parse_env_u32(name: &str) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
+fn parse_env_usize_allow_zero(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
 fn parse_env_duration_ms(name: &str) -> Option<Duration> {
     std::env::var(name)
         .ok()
@@ -86,6 +94,7 @@ pub struct PgPoolConfig {
     pub http_acquire_timeout: Duration,
     pub worker_max_connections: u32,
     pub worker_acquire_timeout: Duration,
+    pub statement_cache_capacity: usize,
 }
 
 impl Default for PgPoolConfig {
@@ -95,6 +104,7 @@ impl Default for PgPoolConfig {
             http_acquire_timeout: DEFAULT_PG_ACQUIRE_TIMEOUT,
             worker_max_connections: DEFAULT_WORKER_PG_MAX_CONNECTIONS,
             worker_acquire_timeout: DEFAULT_PG_ACQUIRE_TIMEOUT,
+            statement_cache_capacity: DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
         }
     }
 }
@@ -112,7 +122,20 @@ impl PgPoolConfig {
                 .unwrap_or(DEFAULT_WORKER_PG_MAX_CONNECTIONS),
             worker_acquire_timeout: parse_env_duration_ms("ARKHE_WORKER_PG_ACQUIRE_TIMEOUT_MS")
                 .unwrap_or(shared_timeout),
+            statement_cache_capacity: parse_env_usize_allow_zero(
+                "ARKHE_PG_STATEMENT_CACHE_CAPACITY",
+            )
+            .unwrap_or(DEFAULT_PG_STATEMENT_CACHE_CAPACITY),
         }
+    }
+
+    pub fn connect_options(
+        &self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        Ok(database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .statement_cache_capacity(self.statement_cache_capacity))
     }
 
     pub fn http_pool_options(&self) -> sqlx::postgres::PgPoolOptions {
@@ -126,13 +149,28 @@ impl PgPoolConfig {
             .max_connections(self.worker_max_connections)
             .acquire_timeout(self.worker_acquire_timeout)
     }
+
+    pub async fn connect_http(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.http_pool_options().connect_with(connect_options).await
+    }
+
+    pub async fn connect_worker(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.worker_pool_options()
+            .connect_with(connect_options)
+            .await
+    }
 }
 
-/// Configurable PostgreSQL connection pool sizing and acquire timeout.
+/// Configurable PostgreSQL connection pool sizing, acquire timeout, and
+/// prepared statement cache capacity (defaults to `0` for PgBouncer
+/// transaction pooling compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbPoolConfig {
     pub max_connections: u32,
     pub acquire_timeout: Duration,
+    pub statement_cache_capacity: usize,
 }
 
 impl DbPoolConfig {
@@ -140,6 +178,7 @@ impl DbPoolConfig {
         Self {
             max_connections: 10,
             acquire_timeout: Duration::from_secs(2),
+            statement_cache_capacity: DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
         }
     }
 
@@ -147,6 +186,7 @@ impl DbPoolConfig {
         Self {
             max_connections: 4,
             acquire_timeout: Duration::from_secs(5),
+            statement_cache_capacity: DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
         }
     }
 
@@ -178,16 +218,39 @@ impl DbPoolConfig {
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
             .unwrap_or(default.acquire_timeout);
+        let statement_cache_capacity =
+            parse_env_usize_allow_zero("ARKHE_ASK_DB_STATEMENT_CACHE_CAPACITY")
+                .unwrap_or(default.statement_cache_capacity);
         Self {
             max_connections,
             acquire_timeout,
+            statement_cache_capacity,
         }
+    }
+
+    pub const fn with_statement_cache_capacity(mut self, statement_cache_capacity: usize) -> Self {
+        self.statement_cache_capacity = statement_cache_capacity;
+        self
+    }
+
+    pub fn connect_options(
+        self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        Ok(database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .statement_cache_capacity(self.statement_cache_capacity))
     }
 
     pub fn options(self) -> sqlx::postgres::PgPoolOptions {
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
+    }
+
+    pub async fn connect(self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.options().connect_with(connect_options).await
     }
 }
 

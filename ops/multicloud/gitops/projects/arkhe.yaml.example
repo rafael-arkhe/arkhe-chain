@@ -20,3 +20,6 @@ spec:
     - { group: argoproj.io, kind: AnalysisTemplate }
     - { group: policy, kind: PodDisruptionBudget }
     - { group: networking.k8s.io, kind: Ingress }
+    - { group: postgresql.cnpg.io, kind: Cluster }
+    - { group: postgresql.cnpg.io, kind: Pooler }
+    - { group: postgresql.cnpg.io, kind: ScheduledBackup }

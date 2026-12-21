@@ -498,6 +498,158 @@
           }
         }
       ]
+    },
+    "cnpg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "clusterName": {
+          "type": "string"
+        },
+        "instances": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "imageName": {
+          "type": "string"
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "storageClass": {
+              "type": "string"
+            }
+          }
+        },
+        "backup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": ["s3", "azure"]
+            },
+            "destinationPath": {
+              "type": "string"
+            },
+            "retentionPolicy": {
+              "type": "string",
+              "minLength": 1
+            },
+            "walCompression": {
+              "type": "string",
+              "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+            },
+            "dataCompression": {
+              "type": "string",
+              "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+            }
+          }
+        },
+        "pooler": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": ["rw", "ro"]
+            },
+            "instances": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "poolMode": {
+              "type": "string",
+              "enum": ["transaction", "session"]
+            },
+            "maxClientConn": {
+              "type": "integer",
+              "minimum": 10
+            },
+            "defaultPoolSize": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          },
+          "then": {
+            "required": ["clusterName", "instances", "imageName", "storage", "backup", "pooler"],
+            "properties": {
+              "clusterName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "instances": {
+                "type": "integer",
+                "minimum": 2
+              },
+              "imageName": {
+                "type": "string",
+                "minLength": 1
+              },
+              "backup": {
+                "type": "object",
+                "required": ["provider", "destinationPath", "retentionPolicy", "walCompression"],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": ["s3", "azure"]
+                  },
+                  "destinationPath": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "retentionPolicy": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "walCompression": {
+                    "type": "string",
+                    "enum": ["gzip", "bzip2", "snappy", "lz4", "zstd"]
+                  }
+                }
+              },
+              "pooler": {
+                "type": "object",
+                "required": ["enabled", "name", "type", "instances", "poolMode", "maxClientConn", "defaultPoolSize"],
+                "properties": {
+                  "enabled": { "const": true },
+                  "name": { "type": "string", "minLength": 1 },
+                  "type": { "type": "string", "enum": ["rw", "ro"] },
+                  "instances": { "type": "integer", "minimum": 1 },
+                  "poolMode": { "const": "transaction" },
+                  "maxClientConn": { "type": "integer", "minimum": 10 },
+                  "defaultPoolSize": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
