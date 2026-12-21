@@ -1,7 +1,9 @@
+import importlib.util
 import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,9 @@ ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
 ENVOY_MTLS_CONFIG = ROOT / "ops/otel/envoy-mtls.yaml"
 GLOBAL_LB_TF = ROOT / "ops/multicloud/infra/modules/global-lb/main.tf"
 ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
+MULTICLOUD_ARCH_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
+CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
+CONSISTENT_HASH_SCRIPT = ROOT / "ops/multicloud/scripts/consistent_hash.py"
 PROMETHEUS_DIR = ROOT / "ops/prometheus"
 ENTERPRISE_DIR = ROOT / "ops/enterprise"
 TESTNET_SYSTEMD_DIR = ROOT / "testnet/systemd"
@@ -567,6 +572,224 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_src)
         self.assertIn("http_pool_cfg\n            .connect(&database_url)", main_src)
         self.assertIn("DbPoolConfig::http_from_env()", pgvector_src)
+
+    def test_global_lb_cdn_cache_rules_and_purge_contract(self):
+        self.assertTrue(GLOBAL_LB_TF.is_file(), f"Módulo ausente: {GLOBAL_LB_TF}")
+        self.assertTrue(ROUTING_ENV_TF.is_file(), f"Ambiente ausente: {ROUTING_ENV_TF}")
+        self.assertTrue(CADDYFILE.is_file(), f"Caddyfile ausente: {CADDYFILE}")
+        self.assertTrue(
+            MULTICLOUD_ARCH_DOC.is_file(), f"ARCHITECTURE.md ausente: {MULTICLOUD_ARCH_DOC}"
+        )
+
+        raw_global_lb = GLOBAL_LB_TF.read_bytes()
+        raw_routing_env = ROUTING_ENV_TF.read_bytes()
+        self.assertNotIn(b"\r\n", raw_global_lb, "global-lb/main.tf não pode conter CRLF")
+        self.assertNotIn(b"\r\n", raw_routing_env, "routing/main.tf não pode conter CRLF")
+
+        global_lb = raw_global_lb.decode("utf-8")
+        routing_env = raw_routing_env.decode("utf-8")
+        caddyfile = CADDYFILE.read_text(encoding="utf-8")
+        arch_doc = MULTICLOUD_ARCH_DOC.read_text(encoding="utf-8")
+
+        # 1. Alinhamento com ops/enterprise/Caddyfile (no-store em /api/* e immutable em /assets/*)
+        self.assertIn("@api path /api/*", caddyfile)
+        self.assertIn('Cache-Control "no-store"', caddyfile)
+        self.assertIn("@assets path /assets/*", caddyfile)
+        self.assertIn('Cache-Control "public, max-age=31536000, immutable"', caddyfile)
+
+        # 2. Variáveis de contrato declaradas e propagadas no módulo e no ambiente routing
+        for var_name in ("enable_cdn_cache_rules", "cdn_bypass_paths", "cdn_immutable_prefixes"):
+            self.assertRegex(
+                global_lb,
+                rf'variable\s+"{var_name}"',
+                f"modules/global-lb/main.tf deve declarar variable {var_name}",
+            )
+            self.assertRegex(
+                routing_env,
+                rf'variable\s+"{var_name}"',
+                f"environments/routing/main.tf deve declarar variable {var_name}",
+            )
+            self.assertRegex(
+                routing_env,
+                rf"{var_name}\s*=\s*var\.{var_name}",
+                f"environments/routing/main.tf deve propagar {var_name} para module.routing",
+            )
+
+        for output_name in ("cdn_cache_policy", "cdn_cache_ruleset_id"):
+            self.assertRegex(
+                global_lb,
+                rf'output\s+"{output_name}"',
+                f"modules/global-lb/main.tf deve expor output {output_name}",
+            )
+            self.assertRegex(
+                routing_env,
+                rf'output\s+"{output_name}"',
+                f"environments/routing/main.tf deve expor output {output_name}",
+            )
+
+        bypass_var = re.search(
+            r'variable\s+"cdn_bypass_paths"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(bypass_var)
+        self.assertIn('"/api/"', bypass_var.group("body"))
+        self.assertIn("validation {", bypass_var.group("body"))
+
+        immutable_var = re.search(
+            r'variable\s+"cdn_immutable_prefixes"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(immutable_var)
+        self.assertIn('"/assets/"', immutable_var.group("body"))
+        self.assertIn("validation {", immutable_var.group("body"))
+        self.assertIn('!startswith(p, "/api")', immutable_var.group("body"))
+
+        # 3. Recurso cloudflare_ruleset.cdn_cache com phase http_request_cache_settings
+        ruleset_match = re.search(
+            r'resource\s+"cloudflare_ruleset"\s+"cdn_cache"\s*\{(?P<body>.*?)\n\}',
+            global_lb,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            ruleset_match,
+            'Recurso obrigatório resource "cloudflare_ruleset" "cdn_cache" ausente em global-lb/main.tf',
+        )
+        ruleset_body = ruleset_match.group("body")
+        self.assertIn("var.enable_cdn_cache_rules", ruleset_body)
+        self.assertRegex(ruleset_body, r'kind\s*=\s*"zone"')
+        self.assertRegex(ruleset_body, r'phase\s*=\s*"http_request_cache_settings"')
+        self.assertIn("var.cdn_bypass_paths", ruleset_body)
+        self.assertIn("var.cdn_immutable_prefixes", ruleset_body)
+
+        # Precedência Cloudflare Ruleset Engine: bypass de /api/* deve ser avaliado por último
+        # com cache = false (eligible=false / no-store) para nunca ser sobrescrito por /assets/*
+        immutable_pos = ruleset_body.find("var.cdn_immutable_prefixes")
+        bypass_pos = ruleset_body.find("var.cdn_bypass_paths")
+        self.assertGreater(
+            bypass_pos,
+            immutable_pos,
+            "Regra de bypass (/api/*) deve aparecer após cdn_immutable_prefixes para prevalecer fail-closed no Cloudflare Ruleset Engine",
+        )
+        bypass_tail = ruleset_body[bypass_pos:]
+        self.assertRegex(
+            bypass_tail,
+            r"cache\s*=\s*false",
+            "Regra de bypass /api/* deve declarar cache = false (eligible=false / no-store)",
+        )
+        self.assertRegex(
+            ruleset_body[immutable_pos:bypass_pos],
+            r"cache\s*=\s*true",
+            "Regra de ativos imutáveis /assets/* deve declarar cache = true",
+        )
+        self.assertIn(
+            "31536000",
+            ruleset_body[immutable_pos:bypass_pos],
+            "Regra de ativos imutáveis /assets/* deve alinhar TTL de 31536000s com Caddyfile",
+        )
+
+        # Output cdn_cache_ruleset_id deve referenciar o recurso real
+        self.assertIn("cloudflare_ruleset.cdn_cache[0].id", global_lb)
+
+        # 4. Runbook determinístico de purge por tag/prefixo documentado em ARCHITECTURE.md
+        for required_term in (
+            "http_request_cache_settings",
+            "purge_cache",
+            "prefixes",
+            "tags",
+            "/api/*",
+            "/assets/*",
+            "no-store",
+        ):
+            self.assertIn(
+                required_term,
+                arch_doc,
+                f"ops/multicloud/docs/ARCHITECTURE.md deve documentar '{required_term}' no procedimento de cache/purge CDN",
+            )
+
+    def test_consistent_hash_router_stability_and_fail_closed(self):
+        self.assertTrue(
+            CONSISTENT_HASH_SCRIPT.is_file(),
+            f"Módulo de consistent hashing ausente: {CONSISTENT_HASH_SCRIPT}",
+        )
+        spec = importlib.util.spec_from_file_location("consistent_hash", CONSISTENT_HASH_SCRIPT)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["consistent_hash"] = mod
+        spec.loader.exec_module(mod)
+
+        # 1. Fail-closed para entradas inválidas
+        with self.assertRaises(ValueError):
+            mod.ConsistentHashRouter([])
+        with self.assertRaises(ValueError):
+            mod.ConsistentHashRouter(["shard-a", "shard-a"])
+        with self.assertRaises(ValueError):
+            mod.ConsistentHashRouter(["  "])
+        with self.assertRaises(ValueError):
+            mod.jump_consistent_hash("key-1", 0)
+        with self.assertRaises(ValueError):
+            mod.jump_consistent_hash("key-1", True)  # type: ignore[arg-type]
+
+        # 2. Estabilidade de redistribuição no Rendezvous Hashing (HRW) ao adicionar nó
+        initial_nodes = [f"worker-{i}" for i in range(5)]
+        expanded_nodes = [*initial_nodes, "worker-5"]
+        router_n = mod.ConsistentHashRouter(initial_nodes)
+        router_n1 = router_n.add_node("worker-5")
+        self.assertEqual(router_n1.nodes, tuple(expanded_nodes))
+
+        keys = [f"tenant-stream-key-{i}" for i in range(5000)]
+        before = {k: router_n.route(k) for k in keys}
+        after = {k: router_n1.route(k) for k in keys}
+
+        # Determinismo absoluto
+        self.assertEqual(before, {k: router_n.route(k) for k in keys})
+
+        moved_keys = [k for k in keys if before[k] != after[k]]
+        lateral_churn = [k for k in moved_keys if after[k] != "worker-5"]
+        self.assertEqual(
+            lateral_churn,
+            [],
+            "Ao adicionar nó, nenhuma chave pode migrar entre nós pré-existentes",
+        )
+        # Limite teórico esperado 1/(N+1) = 1/6 (~16.67%) com margem estatística estreita
+        n = len(initial_nodes)
+        moved_ratio = len(moved_keys) / len(keys)
+        self.assertLessEqual(
+            moved_ratio,
+            (1 / (n + 1)) + 0.02,
+            f"Redistribuição excessiva ao adicionar nó: {moved_ratio:.4f} vs 1/(N+1)={1 / (n + 1):.4f}",
+        )
+        self.assertGreater(moved_ratio, 0.10, "Novo nó deve receber parcela equilibrada das chaves")
+
+        # 3. Estabilidade no Jump Consistent Hashing ao escalar de N para N+1 shards
+        jump_before = [mod.jump_consistent_hash(k, n) for k in keys]
+        jump_after = [mod.jump_consistent_hash(k, n + 1) for k in keys]
+        jump_moved = [i for i in range(len(keys)) if jump_before[i] != jump_after[i]]
+        jump_lateral = [i for i in jump_moved if jump_after[i] != n]
+        self.assertEqual(
+            jump_lateral,
+            [],
+            "Jump Consistent Hash não pode mover chaves entre shards pré-existentes",
+        )
+        jump_ratio = len(jump_moved) / len(keys)
+        self.assertLessEqual(
+            jump_ratio,
+            (1 / (n + 1)) + 0.02,
+            f"Redistribuição excessiva no Jump Consistent Hash: {jump_ratio:.4f}",
+        )
+
+        # 4. Réplicas distintas e remoção fail-closed
+        replicas = router_n1.route_replicas("tenant-stream-key-42", 3)
+        self.assertEqual(len(replicas), 3)
+        self.assertEqual(len(set(replicas)), 3)
+        self.assertEqual(replicas[0], router_n1.route("tenant-stream-key-42"))
+
+        router_back = router_n1.remove_node("worker-5")
+        self.assertEqual({k: router_back.route(k) for k in keys}, before)
+        with self.assertRaises(ValueError):
+            mod.ConsistentHashRouter(["only-node"]).remove_node("only-node")
 
 
 if __name__ == "__main__":
