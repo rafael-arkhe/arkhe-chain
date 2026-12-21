@@ -63,15 +63,95 @@ pub struct SolanaSwapStoreStats {
     pub mmr_root_hex: Option<String>,
 }
 
+/// Fase transacional persistida de uma intenção de liquidação no Solana Swap Gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapSettlementPhase {
+    Prepared,
+    Dispatched,
+    ReconciliationRequired,
+    Committed,
+    Compensated,
+}
+
+impl SwapSettlementPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prepared => "PREPARED",
+            Self::Dispatched => "DISPATCHED",
+            Self::ReconciliationRequired => "RECONCILIATION_REQUIRED",
+            Self::Committed => "COMMITTED",
+            Self::Compensated => "COMPENSATED",
+        }
+    }
+
+    pub fn from_str_value(raw: &str) -> Result<Self, String> {
+        match raw {
+            "PREPARED" => Ok(Self::Prepared),
+            "DISPATCHED" => Ok(Self::Dispatched),
+            "RECONCILIATION_REQUIRED" => Ok(Self::ReconciliationRequired),
+            "COMMITTED" => Ok(Self::Committed),
+            "COMPENSATED" => Ok(Self::Compensated),
+            other => Err(format!("invalid swap settlement phase '{other}'")),
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Committed | Self::Compensated)
+    }
+
+    pub fn blocks_redispatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Dispatched | Self::ReconciliationRequired | Self::Committed | Self::Compensated
+        )
+    }
+
+    pub fn can_transition_to(&self, next: Self) -> bool {
+        match self {
+            Self::Prepared => matches!(
+                next,
+                Self::Prepared
+                    | Self::Dispatched
+                    | Self::ReconciliationRequired
+                    | Self::Compensated
+            ),
+            Self::Dispatched => matches!(
+                next,
+                Self::Dispatched
+                    | Self::ReconciliationRequired
+                    | Self::Committed
+                    | Self::Compensated
+            ),
+            Self::ReconciliationRequired => matches!(
+                next,
+                Self::ReconciliationRequired | Self::Committed | Self::Compensated
+            ),
+            Self::Committed => matches!(next, Self::Committed),
+            Self::Compensated => matches!(next, Self::Compensated),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReconciliationRow {
+    pub idempotency_key: String,
     pub receipt_id: String,
     pub tx_signature: String,
+    pub phase: SwapSettlementPhase,
     pub enqueued_at: i64,
+    pub updated_at: i64,
     pub attempts: u64,
     pub last_error: Option<String>,
     pub completed: bool,
     pub completed_at: Option<i64>,
+}
+
+/// Resultado de `upsert_idempotent_settlement`, indicando se uma nova intenção
+/// foi criada ou se um estado existente foi reutilizado/transicionado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentSettlementOutcome {
+    pub created: bool,
+    pub row: PendingReconciliationRow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,6 +770,20 @@ impl SqliteSolanaSwapStore {
         })
     }
 
+    /// Persiste ou transiciona atomicamente uma intenção de liquidação identificada
+    /// por `idempotency_key` única no SQLite WAL.
+    pub fn upsert_idempotent_settlement(
+        &mut self,
+        _idempotency_key: &str,
+        _receipt_id: &str,
+        _tx_signature: &str,
+        _phase: SwapSettlementPhase,
+        _now_unix_seconds: i64,
+        _last_error: Option<&str>,
+    ) -> Result<IdempotentSettlementOutcome, String> {
+        Err("upsert_idempotent_settlement not yet implemented".to_string())
+    }
+
     pub fn enqueue_pending_reconciliation(
         &mut self,
         receipt_id: &str,
@@ -728,14 +822,25 @@ impl SqliteSolanaSwapStore {
             .map_err(|e| format!("sqlite prepare pending_reconciliations failed: {e}"))?;
         let rows = stmt
             .query_map(params![clamped], |r| {
+                let receipt_id: String = r.get(0)?;
+                let enqueued_at: i64 = r.get(2)?;
+                let completed = r.get::<_, i64>(5)? != 0;
+                let completed_at: Option<i64> = r.get(6)?;
                 Ok(PendingReconciliationRow {
-                    receipt_id: r.get(0)?,
+                    idempotency_key: format!("legacy:{receipt_id}"),
+                    receipt_id,
                     tx_signature: r.get(1)?,
-                    enqueued_at: r.get(2)?,
+                    phase: if completed {
+                        SwapSettlementPhase::Committed
+                    } else {
+                        SwapSettlementPhase::Dispatched
+                    },
+                    enqueued_at,
+                    updated_at: completed_at.unwrap_or(enqueued_at),
                     attempts: r.get::<_, i64>(3)? as u64,
                     last_error: r.get(4)?,
-                    completed: r.get::<_, i64>(5)? != 0,
-                    completed_at: r.get(6)?,
+                    completed,
+                    completed_at,
                 })
             })
             .map_err(|e| format!("sqlite query pending_reconciliations failed: {e}"))?;
