@@ -6,6 +6,10 @@ pub mod ipc;
 pub mod ledger;
 pub mod verifier;
 
+pub use arkhe_tee::{
+    parse_expected_model_digest, Digest32 as TeeDigest32, ModelAttestation, ModelAttestationError,
+    ModelAttestationPolicy, SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+};
 pub use evidential::{
     preview_incremental_mmr_root, send_evidential_ipc_command_pinned,
     serve_evidential_unix_socket_with_shutdown, AnchorPersistence, EvidentialError,
@@ -34,8 +38,7 @@ pub use ledger::{
     SqliteDurabilitySnapshot,
 };
 pub use verifier::{
-    parse_expected_model_digest_hex, AttestationIdentity, AttestationRequest, CoiDeclaration,
-    IsolatedAttestationService, ModelAttestation, ModelAttestationPolicy, OcspFreshnessEnvelope,
-    OcspRevocationStatus, SignedModelAdapter, VerifiedHostTelemetry, VerifierError,
-    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS, MODEL_ADAPTER_SIGNATURE_DOMAIN,
+    AttestationIdentity, AttestationRequest, CoiDeclaration, IsolatedAttestationService,
+    OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry, VerifierError,
+    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };

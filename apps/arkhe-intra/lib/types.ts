@@ -298,3 +298,133 @@ export const developmentStateLabels: Record<string, string> = {
   rejected: 'Rejeitada',
   interrupted: 'Interrompida',
 };
+
+export type RoleplayAptitudeVerdict = 'ELIGIBLE_N1' | 'NEEDS_TRAINING' | 'BLOCKED';
+
+export type ScenarioRubricCriterion = {
+  readonly id: string;
+  readonly label: string;
+  readonly weightBps: number;
+  readonly requiredTerms: readonly string[];
+  readonly forbiddenTerms?: readonly string[];
+  readonly requiresEscalation?: boolean;
+  readonly minResponseChars?: number;
+};
+
+export type ScenarioTurn = {
+  readonly turnIndex: number;
+  readonly speaker: 'customer' | 'system';
+  readonly prompt: string;
+};
+
+export type ScenarioManifestPayload = {
+  readonly protocol: 'arkhe.roleplay-n1.v1';
+  readonly scenarioId: string;
+  readonly queueTarget: 'N1';
+  readonly title: string;
+  readonly description: string;
+  readonly version: number;
+  readonly minPassScoreBps: number;
+  readonly turns: readonly ScenarioTurn[];
+  readonly criteria: readonly ScenarioRubricCriterion[];
+  readonly createdAt: string;
+  readonly signerPublicKey: string;
+};
+
+export type ScenarioManifest = ScenarioManifestPayload & {
+  readonly manifestDigest: string;
+  readonly signature: string;
+};
+
+export type RoleplayTranscriptTurn = {
+  readonly turnIndex: number;
+  readonly operatorResponse: string;
+  readonly escalated?: boolean;
+};
+
+export type RoleplayTranscript = {
+  readonly candidateId: string;
+  readonly sessionId: string;
+  readonly responses: readonly RoleplayTranscriptTurn[];
+};
+
+export type RoleplayCriterionResult = {
+  readonly criterionId: string;
+  readonly label: string;
+  readonly weightBps: number;
+  readonly earnedBps: number;
+  readonly passed: boolean;
+  readonly matchedTerms: readonly string[];
+  readonly missingTerms: readonly string[];
+  readonly forbiddenHits: readonly string[];
+  readonly escalationSatisfied: boolean;
+  readonly minCharsSatisfied: boolean;
+};
+
+export type CapabilityEvaluationReceiptPayload = {
+  readonly protocol: 'arkhe.roleplay-n1.v1';
+  readonly receiptId: string;
+  readonly scenarioId: string;
+  readonly manifestDigest: string;
+  readonly queueTarget: 'N1';
+  readonly candidateId: string;
+  readonly sessionId: string;
+  readonly transcriptDigest: string;
+  readonly evaluatorId: string;
+  readonly evaluatorVersion: string;
+  readonly evaluatorDigest: string;
+  readonly scoreBps: number;
+  readonly minPassScoreBps: number;
+  readonly safetyVetoTriggered: boolean;
+  readonly verdict: RoleplayAptitudeVerdict;
+  readonly queueEligible: boolean;
+  readonly criteriaResults: readonly RoleplayCriterionResult[];
+  readonly issuedAt: string;
+  readonly issuerPublicKey: string;
+};
+
+export type CapabilityEvaluationReceipt = CapabilityEvaluationReceiptPayload & {
+  readonly receiptDigest: string;
+  readonly signature: string;
+};
+
+export interface CapabilityEvaluator {
+  readonly evaluatorId: string;
+  readonly evaluatorVersion: string;
+  readonly domain: string;
+  readonly evaluatorDigest: string;
+  evaluate(
+    manifest: ScenarioManifest,
+    transcript: RoleplayTranscript,
+    options?: {
+      readonly receiptId?: string;
+      readonly issuedAt?: string;
+      readonly issuerPublicKey?: string;
+      readonly signStatement?: (statement: string) => string;
+    },
+  ): CapabilityEvaluationReceipt;
+}
+
+export type RoleplayVerificationResult = {
+  readonly valid: boolean;
+  readonly status: number;
+  readonly code: string;
+  readonly reason: string;
+  readonly manifestDigest: string | null;
+  readonly receiptDigest: string | null;
+  readonly verdict: RoleplayAptitudeVerdict | null;
+  readonly queueEligible: boolean;
+};
+
+export type RoleplayOverview = {
+  readonly protocol: 'arkhe.roleplay-n1.v1';
+  readonly evaluator: {
+    readonly evaluatorId: string;
+    readonly evaluatorVersion: string;
+    readonly evaluatorDigest: string;
+  };
+  readonly templates: readonly Omit<ScenarioManifestPayload, 'createdAt' | 'signerPublicKey'>[];
+  readonly manifests: readonly ScenarioManifest[];
+  readonly receipts: readonly CapabilityEvaluationReceipt[];
+};
+

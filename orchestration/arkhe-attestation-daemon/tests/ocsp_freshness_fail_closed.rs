@@ -13,9 +13,8 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationLedger, AttestationRequest, AuthorIdentity,
-    IsolatedAttestationService, ModelAttestation, ModelAttestationPolicy, OcspFreshnessEnvelope,
-    OcspRevocationStatus, PersistedFormalState, ThirdPartyAttestationHeader, VerifierError,
-    DEFAULT_WINDOW_SECS,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    ThirdPartyAttestationHeader, VerifierError, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -27,9 +26,6 @@ use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState};
 use ed25519_dalek::SigningKey;
 use tokio::sync::oneshot;
-
-const TEST_BASE_MODEL_SHA256: &str =
-    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
 fn build_service(db_path: &Path) -> Arc<IsolatedAttestationService> {
     let ledger = AttestationLedger::open(db_path).expect("abrir ledger SQLite");
@@ -53,11 +49,7 @@ fn build_service(db_path: &Path) -> Arc<IsolatedAttestationService> {
             ledger,
             DEFAULT_WINDOW_SECS,
         )
-        .with_agi_gate(AgiGateBinding::embedded_wasm())
-        .with_model_attestation_policy(
-            ModelAttestationPolicy::from_expected_digest_hex(TEST_BASE_MODEL_SHA256)
-                .expect("digest de modelo de teste válido"),
-        ),
+        .with_agi_gate(AgiGateBinding::embedded_wasm()),
     )
 }
 
@@ -129,11 +121,7 @@ fn build_request_with_ocsp(
         rsi_step_delta: None,
         now_epoch: Some(now_epoch),
         ocsp_freshness_envelope,
-        model_attestation: Some(ModelAttestation {
-            base_model_sha256: TEST_BASE_MODEL_SHA256.into(),
-            active_adapters: Vec::new(),
-            memory_patch_guard_enabled: true,
-        }),
+        model_attestation: None,
     }
 }
 

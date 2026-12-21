@@ -20,6 +20,11 @@ on:
         required: false
         type: string
         default: ''
+      downstream_ref:
+        description: 'Branch, tag ou commit SHA opcional de rafael-arkhe/quadratic-agi para o gate de simulação downstream (vazio usa a branch padrão)'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -57,6 +62,7 @@ jobs:
           extra-paths: |
             contracts/*.sol
             contracts/agievm/**
+            contracts/agi-n1/abi/**
             contracts/ArkheValidityBridge.sol
             contracts/Groth16Verifier.sol
             contracts/cosmwasm/**
@@ -81,6 +87,85 @@ jobs:
       forge_test_args: '-vv --no-match-path "test/fork/*"'
       check_abi_export_script: contracts/agievm/scripts/export_abis.py
       timeout_minutes: 15
+
+  agievm-downstream-quadratic-agi:
+    name: Downstream Cross-Repo Simulation (quadratic-agi ABI Drift & Python Suites)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate arkhe-chain revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate ephemeral GitHub App credentials for quadratic-agi (fail-closed)
+        env:
+          APP_ID: ${{ secrets.AGI_CORE_APP_ID }}
+          APP_KEY: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_ID}" ] || [ -z "${APP_KEY}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.AGI_CORE_APP_ID e secrets.AGI_CORE_APP_PRIVATE_KEY para executar o gate downstream de rafael-arkhe/quadratic-agi."
+            exit 1
+          fi
+
+      - name: Mint ephemeral GitHub App token for quadratic-agi read
+        id: quadratic_agi_app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AGI_CORE_APP_ID }}
+          private-key: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
+          owner: rafael-arkhe
+          repositories: quadratic-agi
+          permission-contents: read
+
+      - name: Checkout downstream rafael-arkhe/quadratic-agi
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/quadratic-agi
+          ref: ${{ inputs.downstream_ref || vars.QUADRATIC_AGI_DOWNSTREAM_REF || '' }}
+          token: ${{ steps.quadratic_agi_app_token.outputs.token }}
+          path: .downstream/quadratic-agi
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check downstream AGIEVM and AGI-N1 ABI drift against candidate PR manifest
+        working-directory: .downstream/quadratic-agi
+        env:
+          CANONICAL_MANIFEST: ${{ github.workspace }}/contracts/agievm/abi/manifest.json
+        run: |
+          set -euo pipefail
+          python3 scripts/check_agievm_abi_drift.py --canonical-manifest "${CANONICAL_MANIFEST}"
+
+      - name: Run downstream agievm_verifier Python suite (isolated TCB venv without web3)
+        working-directory: .downstream/quadratic-agi
+        run: |
+          set -euo pipefail
+          VENV_DIR="${RUNNER_TEMP}/venv-agievm-verifier"
+          python3 -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir --upgrade pip==25.0.1
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir pytest==8.3.5
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir -e tools/agievm_verifier
+          "${VENV_DIR}/bin/python" -m pytest tools/agievm_verifier/tests/ -v
+
+      - name: Run downstream agievm-client Python suite (isolated venv)
+        working-directory: .downstream/quadratic-agi
+        run: |
+          set -euo pipefail
+          VENV_DIR="${RUNNER_TEMP}/venv-agievm-client"
+          python3 -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir --upgrade pip==25.0.1
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir pytest==8.3.5
+          "${VENV_DIR}/bin/python" -m pip install --no-cache-dir -e tools/agievm_verifier -e packages/agievm-client
+          "${VENV_DIR}/bin/python" -m pytest packages/agievm-client/tests/ -v
 
   agievm-unified-tee-and-golden-vectors:
     name: Unified TEE Verifier, Cross-VM Golden Vectors & Runtime Anvil E2E

@@ -33,7 +33,8 @@ use arkhe_kernel::{
     },
     constitutional::default_constitutional_enforcer,
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use arkhe_tee::{Digest32 as TeeDigest32, ModelAttestation, ModelAttestationPolicy};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -47,267 +48,6 @@ pub const MIN_UTILITY_E6: u64 = 700_000;
 pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
 /// Raio padrão de sonda de perturbação adversarial (em milionésimos = `0.025`).
 pub const DEFAULT_PERTURBATION_RADIUS_E6: u64 = 25_000;
-/// Domínio canônico de assinatura Ed25519 para adaptadores ativos em [`ModelAttestation`].
-pub const MODEL_ADAPTER_SIGNATURE_DOMAIN: &[u8] = b"AKG:ATTESTATION:MODEL-ADAPTER:v1\0";
-
-/// Analisa e valida um digest SHA-256 hexadecimal (32 bytes = 64 caracteres hex, não nulo)
-/// utilizado por `--expected-model-digest`, `base_model_sha256` e `adapter_sha256`.
-pub fn parse_expected_model_digest_hex(raw: &str) -> Result<[u8; 32], VerifierError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(VerifierError::ModelAttestationRejected(
-            "digest SHA-256 de modelo ausente ou vazio".into(),
-        ));
-    }
-    let bytes = hex::decode(trimmed).map_err(|err| {
-        VerifierError::ModelAttestationRejected(format!(
-            "digest SHA-256 de modelo inválido (hexadecimal malformado): {err}"
-        ))
-    })?;
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-        VerifierError::ModelAttestationRejected(
-            "digest SHA-256 de modelo deve ter exatamente 32 bytes (64 caracteres hex)".into(),
-        )
-    })?;
-    if arr == [0u8; 32] {
-        return Err(VerifierError::ModelAttestationRejected(
-            "digest SHA-256 de modelo nulo (todos zeros) rejeitado".into(),
-        ));
-    }
-    Ok(arr)
-}
-
-fn push_model_len_prefixed(buf: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-/// Adaptador ativo (ex.: LoRA/PEFT) carregado em memória sobre o modelo base,
-/// acompanhado de sua assinatura Ed25519 vinculada ao `base_model_sha256`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SignedModelAdapter {
-    /// Identificador lógico não vazio do adaptador ativo.
-    pub adapter_id: String,
-    /// Digest SHA-256 hexadecimal (32 bytes) dos pesos do adaptador.
-    pub adapter_sha256: String,
-    /// Chave pública Ed25519 (32 bytes em hexadecimal) do signatário do adaptador.
-    pub signer_pubkey_hex: String,
-    /// Assinatura Ed25519 (64 bytes em hexadecimal) sobre [`Self::signing_digest`].
-    pub signature_hex: String,
-}
-
-impl SignedModelAdapter {
-    /// Calcula o resumo canônico com separação de domínio assinado pelo emissor do adaptador,
-    /// vinculando `base_model_sha256`, `adapter_id`, `adapter_sha256` e `signer_vk`.
-    pub fn signing_digest(
-        base_model_sha256: &str,
-        adapter_id: &str,
-        adapter_sha256: &str,
-        signer_vk: &VerifyingKey,
-    ) -> Result<Digest32, VerifierError> {
-        let base_bytes = parse_expected_model_digest_hex(base_model_sha256)?;
-        let adapter_bytes = parse_expected_model_digest_hex(adapter_sha256)?;
-        if adapter_id.trim().is_empty() {
-            return Err(VerifierError::ModelAttestationRejected(
-                "adapter_id vazio em SignedModelAdapter".into(),
-            ));
-        }
-        let mut preimage = Vec::new();
-        preimage.extend_from_slice(&base_bytes);
-        push_model_len_prefixed(&mut preimage, adapter_id.trim());
-        preimage.extend_from_slice(&adapter_bytes);
-        preimage.extend_from_slice(&signer_vk.to_bytes());
-        Ok(Digest32::blake3(MODEL_ADAPTER_SIGNATURE_DOMAIN, &preimage))
-    }
-
-    /// Constrói e assina um [`SignedModelAdapter`] com a chave privada Ed25519 fornecida.
-    pub fn sign(
-        base_model_sha256: &str,
-        adapter_id: impl Into<String>,
-        adapter_sha256: impl Into<String>,
-        signing_key: &SigningKey,
-    ) -> Result<Self, VerifierError> {
-        let adapter_id = adapter_id.into();
-        let adapter_sha256 = adapter_sha256.into();
-        let signer_vk = signing_key.verifying_key();
-        let digest =
-            Self::signing_digest(base_model_sha256, &adapter_id, &adapter_sha256, &signer_vk)?;
-        let signature: Signature = signing_key.sign(&digest.0);
-        Ok(Self {
-            adapter_id,
-            adapter_sha256,
-            signer_pubkey_hex: hex::encode(signer_vk.to_bytes()),
-            signature_hex: hex::encode(signature.to_bytes()),
-        })
-    }
-
-    /// Verifica a assinatura Ed25519 e a confiabilidade da chave do adaptador em modo fail-closed.
-    pub fn verify(
-        &self,
-        base_model_sha256: &str,
-        trusted_adapter_keys: &[VerifyingKey],
-    ) -> Result<(), VerifierError> {
-        if self.adapter_id.trim().is_empty() {
-            return Err(VerifierError::ModelAttestationRejected(
-                "adapter_id vazio ou ausente em active_adapters".into(),
-            ));
-        }
-
-        let _ = parse_expected_model_digest_hex(&self.adapter_sha256)?;
-
-        let signer_vk_bytes = hex::decode(self.signer_pubkey_hex.trim()).map_err(|err| {
-            VerifierError::ModelAttestationRejected(format!(
-                "signer_pubkey_hex inválido para adaptador '{}': {err}",
-                self.adapter_id
-            ))
-        })?;
-        let signer_vk_arr: [u8; 32] = signer_vk_bytes.try_into().map_err(|_| {
-            VerifierError::ModelAttestationRejected(format!(
-                "signer_pubkey_hex do adaptador '{}' deve ter exatamente 32 bytes (64 caracteres hex)",
-                self.adapter_id
-            ))
-        })?;
-        let signer_vk = VerifyingKey::from_bytes(&signer_vk_arr).map_err(|err| {
-            VerifierError::ModelAttestationRejected(format!(
-                "ponto Ed25519 inválido em signer_pubkey_hex do adaptador '{}': {err}",
-                self.adapter_id
-            ))
-        })?;
-        if signer_vk.is_weak() {
-            return Err(VerifierError::ModelAttestationRejected(format!(
-                "chave pública Ed25519 de ordem fraca rejeitada para adaptador '{}'",
-                self.adapter_id
-            )));
-        }
-
-        let is_trusted = trusted_adapter_keys
-            .iter()
-            .any(|trusted| trusted.to_bytes() == signer_vk.to_bytes());
-        if !is_trusted {
-            return Err(VerifierError::ModelAttestationRejected(format!(
-                "chave pública Ed25519 do adaptador '{}' não consta em trusted_adapter_keys",
-                self.adapter_id
-            )));
-        }
-
-        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|err| {
-            VerifierError::ModelAttestationRejected(format!(
-                "assinatura Ed25519 malformada para adaptador '{}': {err}",
-                self.adapter_id
-            ))
-        })?;
-        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-            VerifierError::ModelAttestationRejected(format!(
-                "assinatura Ed25519 do adaptador '{}' deve ter exatamente 64 bytes (128 caracteres hex)",
-                self.adapter_id
-            ))
-        })?;
-        let signature = Signature::from_bytes(&sig_arr);
-
-        let digest = Self::signing_digest(
-            base_model_sha256,
-            &self.adapter_id,
-            &self.adapter_sha256,
-            &signer_vk,
-        )?;
-        signer_vk
-            .verify_strict(&digest.0, &signature)
-            .map_err(|err| {
-                VerifierError::ModelAttestationRejected(format!(
-                    "assinatura Ed25519 inválida para adaptador '{}': {err}",
-                    self.adapter_id
-                ))
-            })
-    }
-}
-
-/// Contrato de atestação de integridade do modelo em tempo de execução contra
-/// ataques de *runtime weight patching* / *abliteration* em memória.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelAttestation {
-    /// Digest SHA-256 hexadecimal (32 bytes) dos pesos do modelo base efetivamente carregado.
-    pub base_model_sha256: String,
-    /// Lista de adaptadores ativos em memória, cada um exigindo assinatura Ed25519 confiável.
-    #[serde(default)]
-    pub active_adapters: Vec<SignedModelAdapter>,
-    /// Indica se o guarda de proteção contra alteração de pesos em memória está habilitado.
-    pub memory_patch_guard_enabled: bool,
-}
-
-/// Política esperada de atestação de modelo configurada na fronteira verificadora
-/// (via CLI `--expected-model-digest` e `--trusted-adapter-pubkey` ou API Rust).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelAttestationPolicy {
-    /// Digest SHA-256 esperado (32 bytes) dos pesos do modelo base.
-    pub expected_model_digest: [u8; 32],
-    /// Chaves públicas Ed25519 confiáveis autorizadas a assinar adaptadores em `active_adapters`.
-    pub trusted_adapter_keys: Vec<VerifyingKey>,
-}
-
-impl ModelAttestationPolicy {
-    /// Constrói a política a partir do digest SHA-256 hexadecimal esperado (`--expected-model-digest`).
-    pub fn from_expected_digest_hex(expected_digest_hex: &str) -> Result<Self, VerifierError> {
-        let expected_model_digest = parse_expected_model_digest_hex(expected_digest_hex)?;
-        Ok(Self {
-            expected_model_digest,
-            trusted_adapter_keys: Vec::new(),
-        })
-    }
-
-    /// Adiciona uma chave pública Ed25519 confiável para assinatura de adaptadores ativos.
-    #[must_use]
-    pub fn with_trusted_adapter_key(mut self, key: VerifyingKey) -> Self {
-        self.trusted_adapter_keys.push(key);
-        self
-    }
-
-    /// Adiciona múltiplas chaves públicas Ed25519 confiáveis para assinatura de adaptadores ativos.
-    #[must_use]
-    pub fn with_trusted_adapter_keys(
-        mut self,
-        keys: impl IntoIterator<Item = VerifyingKey>,
-    ) -> Self {
-        self.trusted_adapter_keys.extend(keys);
-        self
-    }
-
-    /// Retorna o digest SHA-256 esperado em hexadecimal minúsculo.
-    #[must_use]
-    pub fn expected_model_digest_hex(&self) -> String {
-        hex::encode(self.expected_model_digest)
-    }
-}
-
-impl ModelAttestation {
-    /// Valida em modo fail-closed o digest do modelo base frente a `policy.expected_model_digest`,
-    /// todas as assinaturas Ed25519 em `active_adapters` e `memory_patch_guard_enabled == true`.
-    pub fn validate(&self, policy: &ModelAttestationPolicy) -> Result<(), VerifierError> {
-        if !self.memory_patch_guard_enabled {
-            return Err(VerifierError::ModelAttestationRejected(
-                "memory_patch_guard_enabled está desabilitado (false); proteção contra patching de pesos em memória é obrigatória".into(),
-            ));
-        }
-
-        let actual_digest = parse_expected_model_digest_hex(&self.base_model_sha256)?;
-        if actual_digest != policy.expected_model_digest {
-            return Err(VerifierError::ModelAttestationRejected(format!(
-                "divergência de base_model_sha256: esperado={}, recebido={}",
-                policy.expected_model_digest_hex(),
-                hex::encode(actual_digest)
-            )));
-        }
-
-        for adapter in &self.active_adapters {
-            adapter.verify(&self.base_model_sha256, &policy.trusted_adapter_keys)?;
-        }
-
-        Ok(())
-    }
-}
 
 /// Declaração explícita de conflito de interesse (COI) para replicação independente por terceiros.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +203,9 @@ pub struct AttestationRequest {
     pub now_epoch: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocsp_freshness_envelope: Option<OcspFreshnessEnvelope>,
-    /// Atestação de integridade do modelo base, adaptadores assinados e guarda de memória.
+    /// Atestação criptográfica opcional do estado do modelo em runtime (`base_model_sha256`,
+    /// `active_adapters` assinados com Ed25519 e `memory_patch_guard_enabled`).
+    /// Obrigatória em modo fail-closed quando `--expected-model-digest` está configurado.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_attestation: Option<ModelAttestation>,
 }
@@ -509,7 +251,7 @@ pub enum VerifierError {
         "FAIL_CLOSED: envelope de frescor/revogação OCSP/C2PA ausente, revogado ou expirado: {0}"
     )]
     StaleOrMissingRevocationEnvelope(String),
-    #[error("FAIL_CLOSED: atestação de integridade de modelo (ModelAttestation) rejeitada: {0}")]
+    #[error("FAIL_CLOSED: atestação de modelo rejeitada: {0}")]
     ModelAttestationRejected(String),
     #[error("FAIL_CLOSED: erro de assinatura da atestação: {0}")]
     Signing(String),
@@ -527,7 +269,7 @@ pub struct IsolatedAttestationService {
     agi_gate: AgiGateBinding,
     enforcer: ConstitutionalEnforcer,
     max_epoch_window_secs: i64,
-    model_attestation_policy: Option<ModelAttestationPolicy>,
+    model_attestation_policy: ModelAttestationPolicy,
 }
 
 impl IsolatedAttestationService {
@@ -544,7 +286,7 @@ impl IsolatedAttestationService {
             agi_gate: AgiGateBinding::from_env_if_configured(),
             enforcer: default_constitutional_enforcer(),
             max_epoch_window_secs: max_epoch_window_secs.max(1),
-            model_attestation_policy: None,
+            model_attestation_policy: ModelAttestationPolicy::default(),
         }
     }
 
@@ -554,17 +296,28 @@ impl IsolatedAttestationService {
         self
     }
 
-    /// Configura a política esperada de [`ModelAttestation`] (`--expected-model-digest` e
-    /// chaves Ed25519 confiáveis para adaptadores) aplicada em modo fail-closed.
+    /// Configura a política explícita de verificação de [`ModelAttestation`].
     pub fn with_model_attestation_policy(mut self, policy: ModelAttestationPolicy) -> Self {
-        self.model_attestation_policy = Some(policy);
+        self.model_attestation_policy = policy;
         self
     }
 
-    /// Retorna a política de atestação de modelo configurada, se houver.
+    /// Configura o digest SHA-256 esperado do modelo base (`--expected-model-digest`),
+    /// tornando [`ModelAttestation`] obrigatório em modo fail-closed.
+    pub fn with_expected_model_digest(
+        mut self,
+        expected_model_digest: TeeDigest32,
+    ) -> Result<Self, VerifierError> {
+        self.model_attestation_policy =
+            ModelAttestationPolicy::with_expected_model_digest(expected_model_digest)
+                .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))?;
+        Ok(self)
+    }
+
+    /// Retorna a política de verificação de [`ModelAttestation`] atualmente configurada.
     #[must_use]
-    pub fn model_attestation_policy(&self) -> Option<&ModelAttestationPolicy> {
-        self.model_attestation_policy.as_ref()
+    pub fn model_attestation_policy(&self) -> &ModelAttestationPolicy {
+        &self.model_attestation_policy
     }
 
     /// Retorna somente a chave pública Ed25519 para configuração no `ContainmentGate`.
@@ -628,18 +381,8 @@ impl IsolatedAttestationService {
         })?;
         ocsp_envelope.validate(now_epoch)?;
 
-        // 1c. Validar integridade do modelo base, adaptadores Ed25519 e guarda de memória (fail-closed).
-        let model_policy = self.model_attestation_policy.as_ref().ok_or_else(|| {
-            VerifierError::ModelAttestationRejected(
-                "política de atestação de modelo (--expected-model-digest) não configurada no verificador".into(),
-            )
-        })?;
-        let model_attestation = req.model_attestation.as_ref().ok_or_else(|| {
-            VerifierError::ModelAttestationRejected(
-                "ModelAttestation ausente na requisição de inferência".into(),
-            )
-        })?;
-        model_attestation.validate(model_policy)?;
+        // 1c. Validar ModelAttestation (base_model_sha256, adaptadores Ed25519 e memory_patch_guard).
+        self.validate_model_attestation(req)?;
 
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self
@@ -735,6 +478,12 @@ impl IsolatedAttestationService {
         };
         SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))
+    }
+
+    fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
+        self.model_attestation_policy
+            .verify_optional(req.model_attestation.as_ref())
+            .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
     }
 
     fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {

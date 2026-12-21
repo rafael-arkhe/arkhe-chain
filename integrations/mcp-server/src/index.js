@@ -2,18 +2,32 @@ import http from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CONTAINMENT_GATE_TIMEOUT,
   ContainmentMediationError,
   DEFAULT_CONTAINMENT_ENDPOINT,
+  DEFAULT_CONTAINMENT_TIMEOUT_MS,
   HEADER_FENCING_EPOCH,
   MCP_AUTHORITY_MODE,
   MCP_MEDIATION_POLICY,
   RUNTIME_SCOPE_WORK_SUBMIT,
   assertContainmentDecision,
+  normalizeContainmentTimeoutMs,
   signDelegatedRuntimeToken,
   validateMediationRequest,
 } from "./containment-contract.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
+
+function isTimeoutOrAbortError(err) {
+  const name = err?.name;
+  const causeName = err?.cause?.name;
+  return (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    causeName === "TimeoutError" ||
+    causeName === "AbortError"
+  );
+}
 
 /**
  * Cliente canônico autenticado (HMAC-SHA256 delegado `v1.*`) que encaminha
@@ -25,6 +39,7 @@ export function createRuntimeContainmentClient({
   issuer = "arkhe-agi-mcp",
   endpoint = DEFAULT_CONTAINMENT_ENDPOINT,
   fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_CONTAINMENT_TIMEOUT_MS,
 } = {}) {
   const normalizedUrl = String(runtimeUrl ?? "").trim().replace(/\/+$/, "");
   if (!normalizedUrl) {
@@ -51,10 +66,12 @@ export function createRuntimeContainmentClient({
       503,
     );
   }
+  const resolvedTimeoutMs = normalizeContainmentTimeoutMs(timeoutMs);
 
   return {
     runtimeUrl: normalizedUrl,
     endpoint,
+    timeoutMs: resolvedTimeoutMs,
     async authorize(mediatedRequest) {
       const token = signDelegatedRuntimeToken(
         {
@@ -82,8 +99,16 @@ export function createRuntimeContainmentClient({
             [HEADER_FENCING_EPOCH]: String(mediatedRequest.fencingEpoch),
           },
           body: JSON.stringify(body),
+          signal: AbortSignal.timeout(resolvedTimeoutMs),
         });
       } catch (err) {
+        if (isTimeoutOrAbortError(err)) {
+          throw new ContainmentMediationError(
+            CONTAINMENT_GATE_TIMEOUT,
+            `FAIL_CLOSED: timeout ao aguardar ContainmentGate após ${resolvedTimeoutMs}ms`,
+            504,
+          );
+        }
         throw new ContainmentMediationError(
           "CONTAINMENT_GATE_UNAVAILABLE",
           `FAIL_CLOSED: falha ao contatar ContainmentGate (${err?.message ?? err})`,
@@ -94,7 +119,14 @@ export function createRuntimeContainmentClient({
       let parsed = null;
       try {
         parsed = await response.json();
-      } catch {
+      } catch (err) {
+        if (isTimeoutOrAbortError(err)) {
+          throw new ContainmentMediationError(
+            CONTAINMENT_GATE_TIMEOUT,
+            `FAIL_CLOSED: timeout ao ler resposta do ContainmentGate após ${resolvedTimeoutMs}ms`,
+            504,
+          );
+        }
         parsed = null;
       }
 
@@ -182,6 +214,10 @@ function resolveContainmentClient(options = {}) {
       issuer: options.issuer ?? process.env.ARKHE_MCP_ISSUER ?? "arkhe-agi-mcp",
       endpoint: options.endpoint ?? DEFAULT_CONTAINMENT_ENDPOINT,
       fetchImpl: options.fetchImpl ?? globalThis.fetch,
+      timeoutMs:
+        options.timeoutMs ??
+        process.env.ARKHE_CONTAINMENT_TIMEOUT_MS ??
+        DEFAULT_CONTAINMENT_TIMEOUT_MS,
     });
   }
   return null;

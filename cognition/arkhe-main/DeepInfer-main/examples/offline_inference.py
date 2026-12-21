@@ -19,6 +19,11 @@ parser.add_argument("--long_context", action="store_true", help="Use 16389 input
 parser.add_argument(
     "--check_structured_output", action="store_true", help="Validate structured output using the same LLM after PPL generation"
 )
+parser.add_argument(
+    "--expected-model-digest",
+    default=None,
+    help="Digest SHA-256 esperado do checkpoint do modelo para verificação estática no boot (fail-closed)",
+)
 args = parser.parse_args()
 
 model_name = args.model_name
@@ -54,6 +59,7 @@ def main(dp_size: int, dp_rank: int) -> None:
         max_num_seqs=4,
         gpu_memory_utilization=0.85,
         lookahead_tokens=min(1, int(os.getenv("DEEPINFER_USE_NEXTN_DECODE", "5"))),
+        expected_model_digest=args.expected_model_digest,
     )
 
     from _prompts import OFFLINE_INPUT_LEN, OFFLINE_OUTPUT_LEN, lengthen_offline_prompts, prepare_offline_prompts

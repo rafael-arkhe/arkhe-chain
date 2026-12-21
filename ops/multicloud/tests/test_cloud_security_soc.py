@@ -208,6 +208,76 @@ resource "azurerm_network_security_group" "unsafe" {
             self.assertIn("PROM_SOC_RULE_FILE_NOT_WIRED", codes)
             self.assertIn("PROM_FALCO_SCRAPE_MISSING", codes)
 
+    def test_missing_ir_playbook_section_or_soc_alertmanager_route_fails_audit(self) -> None:
+        runbooks = ROOT / "ops/runbooks"
+
+        # 1. Remover seção do playbook IR referenciada por runbook_url deve falhar (fail-closed)
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            ir_path = runbooks_copy / "ir-playbooks.md"
+            text = ir_path.read_text(encoding="utf-8")
+            mutated_text = text.replace(
+                "## ArkheSocFalcoShellInContainer",
+                "## SecaoRemovidaIntencionalmente",
+            )
+            ir_path.write_text(mutated_text, encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("PROM_SOC_RUNBOOK_SECTION_MISSING", codes)
+
+        # 2. Remover rota `oncall-soc` e receivers `soc-webhook-*` no Alertmanager deve falhar
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            am_path = prom_copy / "alertmanager.yml"
+            am_cfg = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+            am_cfg["route"]["routes"] = [
+                r
+                for r in am_cfg["route"].get("routes", [])
+                if not any('soc="true"' in str(m).replace(" ", "") for m in r.get("matchers", []))
+            ]
+            am_cfg["receivers"] = [
+                rec
+                for rec in am_cfg.get("receivers", [])
+                if not str(rec.get("name", "")).startswith("soc-webhook-")
+            ]
+            am_path.write_text(yaml.safe_dump(am_cfg), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("AM_SOC_ROUTE_MISSING", codes)
+            self.assertIn("AM_SOC_RECEIVER_MISSING", codes)
+
+        # 3. Remover `runbook_url` de uma regra em soc-security-rules.yml deve falhar
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            soc_rules_path = prom_copy / "soc-security-rules.yml"
+            soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
+            soc_doc["groups"][0]["rules"][0]["annotations"].pop("runbook_url", None)
+            soc_rules_path.write_text(yaml.safe_dump(soc_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            self.assertIn("PROM_SOC_RUNBOOK_URL_MISSING", codes)
+
     def test_helm_network_policy_fail_closed_disable_when_helm_available(self) -> None:
         helm = shutil.which("helm")
         if not helm:

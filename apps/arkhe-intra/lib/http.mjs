@@ -16,6 +16,7 @@ import { overview as developmentOverview, startRun, readRun, reviewChallenge, de
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
+import { roleplayOverview, roleplayManifestChallenge, registerSignedScenarioManifest, evaluateRoleplayN1, verifyRoleplayReceipt } from './roleplay-n1.mjs';
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
@@ -32,7 +33,14 @@ function cookieDomainAttr() {
   return domain ? `; Domain=${domain}` : '';
 }
 export function cookie(request) { return /(?:^|;\s*)arkhe_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get('cookie') || '')?.[1]; }
-function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } }); }
+export const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  'Cache-Control': 'no-store',
+});
+function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
   const reader = request.body?.getReader(); demand(reader, 400, 'Corpo ausente.');
@@ -119,6 +127,11 @@ async function dispatch(request, segments = []) {
     if (path === 'evaluations/replay' && method === 'POST') return json(await replayBaseline(user,await body(request)));
     if (path === 'evaluations/challenge' && method === 'POST') return json(evaluationChallenge(user,await body(request)));
     if (path === 'evaluations/decide' && method === 'POST') return json(decideEvaluation(user,await body(request)));
+    if (path === 'evaluations/roleplay' && method === 'GET') return json(roleplayOverview(user));
+    if (path === 'evaluations/roleplay/manifest/challenge' && method === 'POST') return json(roleplayManifestChallenge(user, await body(request)));
+    if (path === 'evaluations/roleplay/manifests' && method === 'POST') return json(registerSignedScenarioManifest(user, await body(request)), 201);
+    if (path === 'evaluations/roleplay/evaluate' && method === 'POST') return json(evaluateRoleplayN1(user, await body(request)));
+    if (path === 'evaluations/roleplay/verify' && method === 'POST') return json(verifyRoleplayReceipt(user, await body(request)));
     if (segments[0] === 'evaluations' && segments[1] === 'studies' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'GET') return json(readEvaluation(user,segments[2]),200,{'Content-Disposition':`attachment; filename="arkhe-evaluation-${segments[2]}.json"`});
     if (path === 'development' && method === 'GET') return json(developmentOverview(user));
     if (path === 'development/runs' && method === 'POST') return json(await startRun(user, await body(request)), 202);
@@ -216,9 +229,9 @@ async function dispatch(request, segments = []) {
         return new Response(artifact.body, {
           status: 200,
           headers: {
+            ...SECURITY_HEADERS,
             'Content-Type': artifact.contentType,
             'Content-Disposition': `attachment; filename="${artifact.fileName}"`,
-            'Cache-Control': 'no-store',
           },
         });
       }

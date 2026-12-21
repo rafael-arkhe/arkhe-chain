@@ -50,7 +50,7 @@ persistência WORM ou uma plataforma completa de knowledge graph.
 Arquivos implementados: src/constitution_graph.rs, src/er_backend.rs,
 src/fellegi_sunter.rs, src/invariant_resolver.rs, tests/invariant_resolver.rs.
 Integração: módulos exportados em src/lib.rs; dependências/features no Cargo.toml.
-Revisão técnica: ADR-0001-invariant-resolver.md.
+Revisão técnica: [ADR-004-invariant-resolver.md](../../../docs/adr/ADR-004-invariant-resolver.md) *(legado: ADR-0001)*.
 Avaliação da vaga: JOB-SKILLS-ASSESSMENT.md.
 
 ## Revisão de conflitos múltiplos — histórico anterior ao snapshot
@@ -102,7 +102,7 @@ caso também foi repetido na configuração DuckDB.
 Escopo: invariantes, sem arestas/cobertura de um ConstitutionGraph completo.
 Não há persistência de snapshots, reader CBOR, bindings de replay no registro,
 executor de replay ou demonstração de igualdade numérica entre plataformas.
-Ver ADR-0002-ontology-snapshot.md para o contrato e as pendências.
+Ver [ADR-005-ontology-snapshot.md](../../../docs/adr/ADR-005-ontology-snapshot.md) *(legado: ADR-0002)* para o contrato e as pendências.
 
 ## Seis bindings / Frente A — histórico anterior à normalização de zero
 
@@ -133,7 +133,7 @@ suportada explicitamente; implementações desconhecidas falham antes de executa
 
 A entrada resolve(candidate, existing) continua disponível e cria um snapshot;
 resolve_snapshot é o caminho compartilhado. Record literals e matches exaustivos
-de LogFailure exigem migração para os campos novos. Ver ADR-0003 para detalhes.
+de LogFailure exigem migração para os campos novos. Ver [ADR-006](../../../docs/adr/ADR-006-resolution-bindings.md) *(legado: ADR-0003)* para detalhes.
 
 A checagem verify_record_inputs não reexecuta nem autentica decisões. Perfil do
 grafo completo (Frente B), executor/artefatos de replay, armazenamento durável e
@@ -152,7 +152,7 @@ O perfil passou a resolver-params-ieee754-canonical-zero-v2, domínio
 AKG:ONTO:RESOLVER-PARAMS:v2 com NUL final. Isso altera o digest de parâmetros e
 do registro mesmo em configurações sem zeros, por versionamento explícito da
 regra. O schema/domínio do registro continua v2; parâmetros v1 não são
-reinterpretados nem migrados silenciosamente. Ver ADR-0003.
+reinterpretados nem migrados silenciosamente. Ver [ADR-006](../../../docs/adr/ADR-006-resolution-bindings.md) *(legado: ADR-0003)*.
 
 | Comando executado | Resultado |
 |---|---|

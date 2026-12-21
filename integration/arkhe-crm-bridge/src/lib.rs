@@ -6,6 +6,7 @@ use serde_json::Value;
 pub mod salesforce;
 pub mod storage;
 pub mod v2;
+pub mod witness;
 
 /// A single field observation, not an attestation by the named source.
 #[derive(Debug, Clone, Serialize, Deserialize)]

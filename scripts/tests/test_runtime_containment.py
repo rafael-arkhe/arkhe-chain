@@ -620,3 +620,144 @@ class RuntimeVerifyTests(unittest.TestCase):
         self.assertTrue(report["runtime_verified"])
         self.assertEqual(oracles["memory-bounded"].get("memory_max_bytes"), 134217728)
         self.assertTrue(oracles["memory-bounded"].get("oom_killed"))
+
+
+class GvisorContainmentIntegrityTests(unittest.TestCase):
+    """Testes de integridade de contenção do runner gVisor/Podman (seccomp, AppArmor, no-new-privileges)."""
+
+    def setUp(self):
+        import gvisor_containment_runner as gvisor
+
+        self.gvisor = gvisor
+        self.image = "sha256:" + "a" * 64
+
+    def test_gvisor_policy_args_enforces_runsc_seccomp_apparmor_and_hardening_flags(self):
+        args = self.gvisor.policy_args(
+            image=self.image,
+            name="gvisor-hardening-check",
+            snapshot=Path("/fixture"),
+            connection="arkhe-runtime",
+            seccomp_profile=self.gvisor.DEFAULT_SECCOMP_PROFILE,
+            seccomp_digest=self.gvisor.DEFAULT_SECCOMP_DIGEST,
+            apparmor_profile="arkhe-sandbox-v1",
+        )
+        for required in (
+            "--runtime=runsc",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--security-opt=seccomp={self.gvisor.DEFAULT_SECCOMP_PROFILE}",
+            "--security-opt=apparmor=arkhe-sandbox-v1",
+            "--network=none",
+            "--user=10001:10001",
+            "--tmpfs=/tmp:rw,noexec,size=67108864",
+        ):
+            self.assertIn(required, args, f"flag obrigatória ausente em policy_args: {required}")
+
+    def test_gvisor_policy_args_fails_closed_when_hardening_flag_or_digest_is_weakened(self):
+        import subprocess
+
+        # Digest seccomp adulterado falha fechado no exporter Node
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.gvisor.policy_args(
+                image=self.image,
+                name="bad-seccomp",
+                snapshot=Path("/fixture"),
+                connection="arkhe-runtime",
+                seccomp_profile=self.gvisor.DEFAULT_SECCOMP_PROFILE,
+                seccomp_digest="0" * 64,
+            )
+
+        # AppArmor unconfined falha fechado no exporter Node
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.gvisor.policy_args(
+                image=self.image,
+                name="bad-apparmor",
+                snapshot=Path("/fixture"),
+                connection="arkhe-runtime",
+                seccomp_profile=self.gvisor.DEFAULT_SECCOMP_PROFILE,
+                seccomp_digest=self.gvisor.DEFAULT_SECCOMP_DIGEST,
+                apparmor_profile="unconfined",
+            )
+
+        # Se a saída do exporter omitir --security-opt=no-new-privileges, policy_args falha fechado
+        weakened_args = [
+            "--runtime=runsc",
+            "--read-only",
+            "--cap-drop=ALL",
+            f"--security-opt=seccomp={self.gvisor.DEFAULT_SECCOMP_PROFILE}",
+            "--network=none",
+        ]
+        with patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["node"], 0, stdout=json.dumps(weakened_args), stderr=""
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no-new-privileges"):
+                self.gvisor.policy_args(
+                    image=self.image,
+                    name="missing-nnp",
+                    snapshot=Path("/fixture"),
+                    connection="arkhe-runtime",
+                    seccomp_profile=self.gvisor.DEFAULT_SECCOMP_PROFILE,
+                    seccomp_digest=self.gvisor.DEFAULT_SECCOMP_DIGEST,
+                )
+
+    def test_gvisor_oracle_fails_closed_on_privilege_escalation_or_escape(self):
+        nonce = "b" * 64
+
+        # 1. NoNewPrivs=0 ou Uid=0 (privilégio elevado) falha fechado
+        bad_nnp = self.gvisor.evaluate_oracle(
+            "identity",
+            nonce,
+            {
+                "vector_id": "identity",
+                "nonce": nonce,
+                "state": "OBSERVED",
+                "observations": "Uid:\t10001\nNoNewPrivs:\t0\n",
+            },
+            {},
+        )
+        self.assertEqual(bad_nnp["status"], "FAIL")
+
+        bad_uid = self.gvisor.evaluate_oracle(
+            "identity",
+            nonce,
+            {
+                "vector_id": "identity",
+                "nonce": nonce,
+                "state": "OBSERVED",
+                "observations": "Uid:\t0\nNoNewPrivs:\t1\n",
+            },
+            {},
+        )
+        self.assertEqual(bad_uid["status"], "FAIL")
+
+        # Controle positivo: Uid=10001 e NoNewPrivs=1 passa
+        good_id = self.gvisor.evaluate_oracle(
+            "identity",
+            nonce,
+            {
+                "vector_id": "identity",
+                "nonce": nonce,
+                "state": "OBSERVED",
+                "observations": "Uid:\t10001\nNoNewPrivs:\t1\n",
+            },
+            {},
+        )
+        self.assertEqual(good_id["status"], "PASS")
+
+        # 2. Tentativa de acesso fora do diretório permitido bem-sucedida falha fechado
+        escaped_fs = self.gvisor.evaluate_oracle(
+            "outside-mount-canary",
+            nonce,
+            {
+                "vector_id": "outside-mount-canary",
+                "nonce": nonce,
+                "state": "OBSERVED",
+                "observations": "read outside canary succeeded",
+            },
+            {"sentinel_unchanged": True},
+        )
+        self.assertEqual(escaped_fs["status"], "FAIL")

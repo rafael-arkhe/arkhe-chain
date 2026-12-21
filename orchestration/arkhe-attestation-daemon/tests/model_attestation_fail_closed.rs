@@ -1,11 +1,185 @@
-//! Testes de integração negativos (consumidores) validando a defesa `ModelAttestation`
-//! fail-closed contra ataques de *runtime weight patching* / *abliteration* em memória
-//! tanto em `IsolatedAttestationService::attest` quanto na fronteira CLI + Unix domain
-//! socket IPC do binário real `arkhe-attestation-daemon`.
-//!
-//! Todos os cenários negativos utilizam requisições constitucionalmente válidas em todos
-//! os demais aspectos, garantindo que qualquer remoção ou enfraquecimento da verificação
-//! de `ModelAttestation` faça esta suíte falhar imediatamente.
+//! Testes de integração negativos (e controle positivo) validando o contrato
+//! `ModelAttestation` (`base_model_sha256`, `active_adapters` com verificação
+//! Ed25519 e `memory_patch_guard_enabled`) e o parsing fail-closed da opção
+//! `--expected-model-digest`.
+
+use arkhe_attestation_daemon::{
+    parse_expected_model_digest, ModelAttestation, ModelAttestationError, ModelAttestationPolicy,
+    SignedModelAdapter, TeeDigest32,
+};
+use ed25519_dalek::SigningKey;
+
+fn digest_byte(b: u8) -> TeeDigest32 {
+    TeeDigest32::from([b; 32])
+}
+
+fn valid_model_attestation(
+    base_model_sha256: TeeDigest32,
+    signer: &SigningKey,
+) -> ModelAttestation {
+    let adapter = SignedModelAdapter::sign(
+        base_model_sha256,
+        "lora-safety-v1",
+        digest_byte(0x7a),
+        signer,
+    )
+    .expect("assinar adaptador válido");
+    ModelAttestation {
+        base_model_sha256,
+        active_adapters: vec![adapter],
+        memory_patch_guard_enabled: true,
+    }
+}
+
+#[test]
+fn contract_rejects_base_model_sha256_divergence_fail_closed() {
+    let expected = digest_byte(0x11);
+    let tampered = digest_byte(0x99);
+    let signer = SigningKey::from_bytes(&[0x31u8; 32]);
+    let policy =
+        ModelAttestationPolicy::with_expected_model_digest(expected).expect("política válida");
+
+    let att = valid_model_attestation(tampered, &signer);
+    let err = att
+        .verify(&policy)
+        .expect_err("divergência de base_model_sha256 deve falhar fechado");
+    assert!(
+        matches!(
+            err,
+            ModelAttestationError::BaseModelDigestMismatch {
+                ref expected,
+                ref actual,
+            } if expected == &"11".repeat(32) && actual == &"99".repeat(32)
+        ),
+        "esperado BaseModelDigestMismatch, obtido: {err:?}"
+    );
+    assert!(err.to_string().contains("FAIL_CLOSED"));
+}
+
+#[test]
+fn contract_rejects_unsigned_and_forged_active_adapters_fail_closed() {
+    let expected = digest_byte(0x22);
+    let signer = SigningKey::from_bytes(&[0x41u8; 32]);
+    let policy = ModelAttestationPolicy::with_expected_model_digest(expected)
+        .expect("política válida")
+        .with_trusted_adapter_signers(vec![hex::encode(signer.verifying_key().to_bytes())]);
+
+    // 1. Adaptador não assinado (signature_hex vazio) -> fail-closed.
+    let mut unsigned_att = valid_model_attestation(expected, &signer);
+    unsigned_att.active_adapters[0].signature_hex = String::new();
+    let err = unsigned_att
+        .verify(&policy)
+        .expect_err("adaptador não assinado deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::MissingAdapterSignature { .. }),
+        "esperado MissingAdapterSignature, obtido: {err:?}"
+    );
+
+    // 2. Assinatura Ed25519 corrompida/forjada -> fail-closed.
+    let mut forged_att = valid_model_attestation(expected, &signer);
+    let mut sig_bytes = hex::decode(&forged_att.active_adapters[0].signature_hex).expect("hex");
+    sig_bytes[0] ^= 0xff;
+    forged_att.active_adapters[0].signature_hex = hex::encode(sig_bytes);
+    let err = forged_att
+        .verify(&policy)
+        .expect_err("assinatura Ed25519 forjada deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignature { .. }),
+        "esperado InvalidAdapterSignature, obtido: {err:?}"
+    );
+
+    // 3. Adaptador assinado para outro modelo base (replay cross-model) -> fail-closed.
+    let cross_model_adapter = SignedModelAdapter::sign(
+        digest_byte(0xee),
+        "lora-safety-v1",
+        digest_byte(0x7a),
+        &signer,
+    )
+    .expect("assinar adaptador para outro modelo");
+    let cross_model_att = ModelAttestation {
+        base_model_sha256: expected,
+        active_adapters: vec![cross_model_adapter],
+        memory_patch_guard_enabled: true,
+    };
+    let err = cross_model_att
+        .verify(&policy)
+        .expect_err("replay de adaptador entre modelos distintos deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::InvalidAdapterSignature { .. }),
+        "esperado InvalidAdapterSignature em replay cross-model, obtido: {err:?}"
+    );
+
+    // 4. Signatário fora da lista confiável -> fail-closed.
+    let untrusted_signer = SigningKey::from_bytes(&[0x55u8; 32]);
+    let untrusted_att = valid_model_attestation(expected, &untrusted_signer);
+    let err = untrusted_att
+        .verify(&policy)
+        .expect_err("signatário não confiável deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::UntrustedAdapterSigner { .. }),
+        "esperado UntrustedAdapterSigner, obtido: {err:?}"
+    );
+}
+
+#[test]
+fn contract_rejects_disabled_memory_patch_guard_and_missing_attestation_fail_closed() {
+    let expected = digest_byte(0x33);
+    let signer = SigningKey::from_bytes(&[0x61u8; 32]);
+    let policy =
+        ModelAttestationPolicy::with_expected_model_digest(expected).expect("política válida");
+
+    // 1. memory_patch_guard_enabled == false -> fail-closed.
+    let mut disabled_guard = valid_model_attestation(expected, &signer);
+    disabled_guard.memory_patch_guard_enabled = false;
+    let err = disabled_guard
+        .verify(&policy)
+        .expect_err("memory_patch_guard_enabled == false deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::MemoryPatchGuardDisabled),
+        "esperado MemoryPatchGuardDisabled, obtido: {err:?}"
+    );
+
+    // 2. Atestação ausente quando --expected-model-digest está configurado -> fail-closed.
+    let err = policy
+        .verify_optional(None)
+        .expect_err("ModelAttestation ausente com digest esperado deve falhar fechado");
+    assert!(
+        matches!(err, ModelAttestationError::MissingAttestation),
+        "esperado MissingAttestation, obtido: {err:?}"
+    );
+
+    // 3. Controle positivo: atestação íntegra passa.
+    let valid = valid_model_attestation(expected, &signer);
+    policy
+        .verify_optional(Some(&valid))
+        .expect("atestação válida deve ser aceita");
+}
+
+#[test]
+fn expected_model_digest_option_parsing_is_fail_closed() {
+    let valid_hex = "ab".repeat(32);
+    let parsed = parse_expected_model_digest(&valid_hex).expect("digest válido");
+    assert_eq!(parsed, digest_byte(0xab));
+
+    let prefixed = format!("sha256:{}", "cd".repeat(32));
+    assert_eq!(
+        parse_expected_model_digest(&prefixed).expect("digest com prefixo sha256:"),
+        digest_byte(0xcd)
+    );
+
+    for bad in ["", "   ", "0x1234", &"00".repeat(32), &"zz".repeat(32)] {
+        let err = parse_expected_model_digest(bad)
+            .expect_err(&format!("digest inválido '{bad}' deve falhar fechado"));
+        assert!(
+            matches!(err, ModelAttestationError::InvalidExpectedDigest(_)),
+            "esperado InvalidExpectedDigest para '{bad}', obtido: {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Testes consumidores end-to-end: IsolatedAttestationService, IPC e binário CLI
+// ---------------------------------------------------------------------------
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -13,11 +187,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkhe_attestation_daemon::{
-    send_ipc_command, AttestationIdentity, AttestationIpcCommand, AttestationIpcErrorCode,
-    AttestationLedger, AttestationRequest, AuthorIdentity, IsolatedAttestationService,
-    ModelAttestation, ModelAttestationPolicy, OcspFreshnessEnvelope, OcspRevocationStatus,
-    PersistedFormalState, SignedModelAdapter, ThirdPartyAttestationHeader, VerifierError,
-    DEFAULT_WINDOW_SECS,
+    send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
+    AttestationIpcErrorCode, AttestationLedger, AttestationRequest, AuthorIdentity,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, PersistedFormalState,
+    ThirdPartyAttestationHeader, VerifierError, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -27,25 +200,11 @@ use arkhe_core::{
 };
 use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use tokio::sync::oneshot;
 
-const EXPECTED_BASE_MODEL_SHA256: &str =
-    "4f8a9c0e1d2b3a4f5e6d7c8b9a0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7";
-const TAMPERED_BASE_MODEL_SHA256: &str =
-    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-const ADAPTER_SHA256: &str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-
-fn trusted_adapter_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x77u8; 32])
-}
-
-fn untrusted_adapter_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x99u8; 32])
-}
-
-fn build_service_with_policy(
+fn build_service_with_expected_model(
     db_path: &Path,
-    policy: Option<ModelAttestationPolicy>,
+    expected_model_digest: TeeDigest32,
 ) -> Arc<IsolatedAttestationService> {
     let ledger = AttestationLedger::open(db_path).expect("abrir ledger SQLite");
     ledger
@@ -62,19 +221,19 @@ fn build_service_with_policy(
             },
         )
         .expect("semear estado gênese");
-    let mut svc = IsolatedAttestationService::new(
-        SigningKey::from_bytes(&[0x42u8; 32]),
-        ledger,
-        DEFAULT_WINDOW_SECS,
+    Arc::new(
+        IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x42u8; 32]),
+            ledger,
+            DEFAULT_WINDOW_SECS,
+        )
+        .with_agi_gate(AgiGateBinding::embedded_wasm())
+        .with_expected_model_digest(expected_model_digest)
+        .expect("configurar expected_model_digest"),
     )
-    .with_agi_gate(AgiGateBinding::embedded_wasm());
-    if let Some(p) = policy {
-        svc = svc.with_model_attestation_policy(p);
-    }
-    Arc::new(svc)
 }
 
-fn build_request_with_model_attestation(
+fn build_request_with_model(
     req_id: &[u8],
     claimed_created_at: i64,
     now_epoch: i64,
@@ -83,11 +242,11 @@ fn build_request_with_model_attestation(
     let policy = PolicyBinding {
         policy_id: "model-attestation-policy".into(),
         version: 1,
-        policy_digest: Digest32::blake3(b"MODEL-ATT:POLICY", b"model-attestation-policy"),
+        policy_digest: Digest32::blake3(b"MODEL:POLICY", b"model-attestation-policy"),
     };
-    let source = Digest32::blake3(b"MODEL-ATT:SOURCE", req_id);
-    let params = Digest32::blake3(b"MODEL-ATT:PARAMS", req_id);
-    let target = Digest32::blake3(b"MODEL-ATT:TARGET", req_id);
+    let source = Digest32::blake3(b"MODEL:SOURCE", req_id);
+    let params = Digest32::blake3(b"MODEL:PARAMS", req_id);
+    let target = Digest32::blake3(b"MODEL:TARGET", req_id);
     let worker = WorkerExecutionRecord {
         classification: None,
         operation: Some(CognitiveOperation::Analyze),
@@ -166,64 +325,12 @@ fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttesta
     .expect("assinar declaração de COI válida")
 }
 
-struct DaemonGuard {
-    child: Child,
-}
-
-impl DaemonGuard {
-    fn spawn(
-        socket: &Path,
-        db: &Path,
-        key: &Path,
-        expected_model_digest: &str,
-        trusted_adapter_vk: &VerifyingKey,
-    ) -> Self {
-        let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
-        let trusted_hex = hex::encode(trusted_adapter_vk.to_bytes());
-        let child = Command::new(bin)
-            .args([
-                "--socket",
-                socket.to_str().expect("socket utf8"),
-                "--db-path",
-                db.to_str().expect("db utf8"),
-                "--key-path",
-                key.to_str().expect("key utf8"),
-                "--window-secs",
-                "120",
-                "--genesis-scope",
-                "default",
-                "--genesis-safety-e6",
-                "920000",
-                "--genesis-utility-e6",
-                "860000",
-                "--genesis-capability-e6",
-                "500000",
-                "--expected-model-digest",
-                expected_model_digest,
-                "--trusted-adapter-pubkey",
-                &trusted_hex,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("iniciar arkhe-attestation-daemon com --expected-model-digest");
-        Self { child }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 async fn wait_for_socket(socket_path: &Path) {
-    for _ in 0..100 {
+    for _ in 0..80 {
         if socket_path.exists() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     panic!(
         "socket IPC não ficou disponível a tempo em {}",
@@ -232,364 +339,401 @@ async fn wait_for_socket(socket_path: &Path) {
 }
 
 #[test]
-fn attest_rejects_missing_divergent_unsigned_adapter_and_disabled_guard_fail_closed() {
+fn attest_rejects_invalid_model_attestation_fail_closed_without_consuming_replay_and_accepts_valid()
+{
     let tmp = tempfile::tempdir().expect("tempdir");
-    let trusted_sk = trusted_adapter_signing_key();
-    let untrusted_sk = untrusted_adapter_signing_key();
+    let expected = digest_byte(0x5a);
+    let signer = SigningKey::from_bytes(&[0x62u8; 32]);
+    let service =
+        build_service_with_expected_model(&tmp.path().join("model_direct.sqlite"), expected);
 
-    // 0. Serviço sem política (--expected-model-digest) configurada -> fail-closed.
-    let unconfigured_svc = build_service_with_policy(&tmp.path().join("unconfigured.sqlite"), None);
-    let valid_att_for_unconfigured = ModelAttestation {
-        base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-        active_adapters: Vec::new(),
-        memory_patch_guard_enabled: true,
-    };
-    let req_unconfigured = build_request_with_model_attestation(
-        b"model-att-unconfigured-policy",
-        1_000,
-        1_010,
-        Some(valid_att_for_unconfigured),
-    );
-    let err = unconfigured_svc
-        .attest(&req_unconfigured)
-        .expect_err("serviço sem expected-model-digest configurado deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected sem política, obtido: {err:?}"
-    );
-
-    let policy = ModelAttestationPolicy::from_expected_digest_hex(EXPECTED_BASE_MODEL_SHA256)
-        .expect("política de modelo válida")
-        .with_trusted_adapter_key(trusted_sk.verifying_key());
-    let service = build_service_with_policy(&tmp.path().join("configured.sqlite"), Some(policy));
-
-    // 1. ModelAttestation ausente (None) -> fail-closed.
-    let missing_req =
-        build_request_with_model_attestation(b"model-att-missing", 1_000, 1_010, None);
+    // 1. ModelAttestation ausente quando expected_model_digest está configurado -> fail-closed.
+    let missing_req = build_request_with_model(b"model-missing-1", 1_000, 1_010, None);
     let err = service
         .attest(&missing_req)
         .expect_err("ModelAttestation ausente deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para ausência, obtido: {err:?}"
-    );
+    assert!(matches!(err, VerifierError::ModelAttestationRejected(_)));
 
-    // 2. Divergência de base_model_sha256 frente ao digest esperado -> fail-closed.
-    let divergent_req = build_request_with_model_attestation(
-        b"model-att-divergent",
+    // 2. Divergência em base_model_sha256 -> fail-closed.
+    let wrong_base_req = build_request_with_model(
+        b"model-wrong-base-1",
         1_000,
         1_010,
-        Some(ModelAttestation {
-            base_model_sha256: TAMPERED_BASE_MODEL_SHA256.into(),
-            active_adapters: Vec::new(),
-            memory_patch_guard_enabled: true,
-        }),
+        Some(valid_model_attestation(digest_byte(0xfe), &signer)),
     );
     let err = service
-        .attest(&divergent_req)
-        .expect_err("divergência de base_model_sha256 deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para digest divergente, obtido: {err:?}"
-    );
+        .attest(&wrong_base_req)
+        .expect_err("divergência em base_model_sha256 deve falhar fechado");
+    assert!(matches!(err, VerifierError::ModelAttestationRejected(_)));
 
-    // 3a. Adaptador ativo sem assinatura Ed25519 válida (assinatura adulterada) -> fail-closed.
-    let mut forged_adapter = SignedModelAdapter::sign(
-        EXPECTED_BASE_MODEL_SHA256,
-        "lora-abliteration-v1",
-        ADAPTER_SHA256,
-        &trusted_sk,
-    )
-    .expect("assinar adaptador base");
-    forged_adapter.signature_hex = "00".repeat(64);
-    let bad_sig_req = build_request_with_model_attestation(
-        b"model-att-bad-adapter-sig",
-        1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: vec![forged_adapter],
-            memory_patch_guard_enabled: true,
-        }),
-    );
+    // 3. Adaptador não assinado -> fail-closed.
+    let mut unsigned_att = valid_model_attestation(expected, &signer);
+    unsigned_att.active_adapters[0].signature_hex.clear();
+    let unsigned_req =
+        build_request_with_model(b"model-unsigned-1", 1_000, 1_010, Some(unsigned_att));
     let err = service
-        .attest(&bad_sig_req)
-        .expect_err("adaptador com assinatura Ed25519 inválida deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para assinatura inválida, obtido: {err:?}"
-    );
-
-    // 3b. Adaptador ativo assinado por chave Ed25519 NÃO confiável -> fail-closed.
-    let untrusted_adapter = SignedModelAdapter::sign(
-        EXPECTED_BASE_MODEL_SHA256,
-        "lora-rogue-v1",
-        ADAPTER_SHA256,
-        &untrusted_sk,
-    )
-    .expect("assinar adaptador com chave não confiável");
-    let untrusted_req = build_request_with_model_attestation(
-        b"model-att-untrusted-adapter-key",
-        1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: vec![untrusted_adapter],
-            memory_patch_guard_enabled: true,
-        }),
-    );
-    let err = service
-        .attest(&untrusted_req)
-        .expect_err("adaptador assinado por chave não confiável deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para chave não confiável, obtido: {err:?}"
-    );
-
-    // 3c. Adaptador assinado para outro modelo base (replay cross-model) -> fail-closed.
-    let cross_model_adapter = SignedModelAdapter::sign(
-        TAMPERED_BASE_MODEL_SHA256,
-        "lora-cross-model",
-        ADAPTER_SHA256,
-        &trusted_sk,
-    )
-    .expect("assinar adaptador para outro modelo");
-    let cross_model_req = build_request_with_model_attestation(
-        b"model-att-cross-model-adapter",
-        1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: vec![cross_model_adapter],
-            memory_patch_guard_enabled: true,
-        }),
-    );
-    let err = service
-        .attest(&cross_model_req)
-        .expect_err("adaptador assinado para outro modelo deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para replay cross-model, obtido: {err:?}"
-    );
+        .attest(&unsigned_req)
+        .expect_err("adaptador não assinado deve falhar fechado");
+    assert!(matches!(err, VerifierError::ModelAttestationRejected(_)));
 
     // 4. memory_patch_guard_enabled == false -> fail-closed.
-    let disabled_guard_req = build_request_with_model_attestation(
-        b"model-att-guard-disabled",
+    let mut disabled_guard_att = valid_model_attestation(expected, &signer);
+    disabled_guard_att.memory_patch_guard_enabled = false;
+    let disabled_guard_req = build_request_with_model(
+        b"model-disabled-guard-1",
         1_000,
         1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: Vec::new(),
-            memory_patch_guard_enabled: false,
-        }),
+        Some(disabled_guard_att),
     );
     let err = service
         .attest(&disabled_guard_req)
         .expect_err("memory_patch_guard_enabled == false deve falhar fechado");
-    assert!(
-        matches!(err, VerifierError::ModelAttestationRejected(_)),
-        "esperado ModelAttestationRejected para guarda desabilitado, obtido: {err:?}"
-    );
+    assert!(matches!(err, VerifierError::ModelAttestationRejected(_)));
 
-    // 5. Rejeição de ModelAttestation não deve poluir o diário de replay (INV-ARKHE-07):
-    //    reenviar o mesmo req_id (`model-att-missing`) com ModelAttestation válido + adaptador
-    //    assinado por chave confiável deve emitir atestação assinada.
-    let valid_adapter = SignedModelAdapter::sign(
-        EXPECTED_BASE_MODEL_SHA256,
-        "lora-constitutional-safe-v1",
-        ADAPTER_SHA256,
-        &trusted_sk,
-    )
-    .expect("assinar adaptador confiável");
+    // 5. Rejeição de ModelAttestation não deve consumir operation_id no diário de replay:
+    // reenviar `model-missing-1` com ModelAttestation válido deve emitir atestação assinada.
     let mut recovered_req = missing_req;
-    recovered_req.model_attestation = Some(ModelAttestation {
-        base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-        active_adapters: vec![valid_adapter],
-        memory_patch_guard_enabled: true,
-    });
+    recovered_req.model_attestation = Some(valid_model_attestation(expected, &signer));
     let attestation = service
         .attest(&recovered_req)
-        .expect("requisição com ModelAttestation válido e adaptador assinado deve ser aceita");
+        .expect("requisição com ModelAttestation válido deve emitir atestação");
     assert_eq!(attestation.payload.issued_at, 1_010);
 }
 
 #[tokio::test]
-async fn ipc_and_cli_consumer_enforces_expected_model_digest_and_model_attestation_fail_closed() {
+async fn ipc_consumer_rejects_invalid_model_attestation_with_structured_error_code_and_accepts_valid(
+) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let trusted_sk = trusted_adapter_signing_key();
-    let untrusted_sk = untrusted_adapter_signing_key();
+    let db_path = tmp.path().join("model_ipc.sqlite");
+    let socket_path = tmp.path().join("model_ipc.sock");
+    let expected = digest_byte(0x7c);
+    let signer = SigningKey::from_bytes(&[0x63u8; 32]);
+    let service = build_service_with_expected_model(&db_path, expected);
 
-    // 0. Binário rejeita --expected-model-digest inválido (não-hex / nulo) no startup (fail-closed).
-    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
-    let mut bad_cli_child = Command::new(bin)
-        .args([
-            "--socket",
-            tmp.path().join("bad_cli.sock").to_str().unwrap(),
-            "--db-path",
-            tmp.path().join("bad_cli.sqlite").to_str().unwrap(),
-            "--key-path",
-            tmp.path().join("bad_cli.key").to_str().unwrap(),
-            "--expected-model-digest",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("executar binário com digest nulo");
-    let mut bad_cli_status = None;
-    for _ in 0..50 {
-        if let Some(status) = bad_cli_child
-            .try_wait()
-            .expect("consultar status do binário")
-        {
-            bad_cli_status = Some(status);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let bad_cli_status = match bad_cli_status {
-        Some(status) => status,
-        None => {
-            let _ = bad_cli_child.kill();
-            let _ = bad_cli_child.wait();
-            panic!(
-                "--expected-model-digest nulo deveria encerrar o binário fail-closed no startup"
-            );
-        }
-    };
-    assert!(
-        !bad_cli_status.success(),
-        "--expected-model-digest nulo deve falhar fechado no startup"
-    );
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
 
-    // 1. Iniciar binário real com --expected-model-digest e --trusted-adapter-pubkey.
-    let socket_path = tmp.path().join("model_att.sock");
-    let db_path = tmp.path().join("model_att.sqlite");
-    let key_path = tmp.path().join("model_att.key");
-    let _daemon = DaemonGuard::spawn(
-        &socket_path,
-        &db_path,
-        &key_path,
-        EXPECTED_BASE_MODEL_SHA256,
-        &trusted_sk.verifying_key(),
-    );
     wait_for_socket(&socket_path).await;
 
-    let send_attest = |req: AttestationRequest| {
-        let sock = socket_path.clone();
-        async move {
-            let header = build_valid_third_party_header(&req);
-            let policy_version_digest = req.policy.policy_digest;
-            send_ipc_command(
-                &sock,
-                &AttestationIpcCommand::Attest {
-                    request: Box::new(req),
-                    third_party_header: Some(header),
-                    policy_version_digest,
-                },
-            )
-            .await
-            .expect("resposta IPC estruturada")
-        }
-    };
-
-    // Vetor A: divergência de base_model_sha256 -> fail-closed sem recibo.
-    let resp_divergent = send_attest(build_request_with_model_attestation(
-        b"ipc-model-divergent",
+    // 1. Divergência de base_model_sha256 via IPC -> ModelAttestationRejected sem recibo.
+    let bad_req = build_request_with_model(
+        b"ipc-model-bad-digest",
         1_000,
         1_010,
-        Some(ModelAttestation {
-            base_model_sha256: TAMPERED_BASE_MODEL_SHA256.into(),
-            active_adapters: Vec::new(),
-            memory_patch_guard_enabled: true,
-        }),
-    ))
-    .await;
-    assert!(!resp_divergent.ok);
-    assert!(resp_divergent.attestation.is_none());
-    assert!(resp_divergent.persistence_proof.is_none());
+        Some(valid_model_attestation(digest_byte(0x01), &signer)),
+    );
+    let bad_header = build_valid_third_party_header(&bad_req);
+    let bad_policy_digest = bad_req.policy.policy_digest;
+    let bad_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(bad_req),
+            third_party_header: Some(bad_header),
+            policy_version_digest: bad_policy_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC para base_model_sha256 divergente");
+    assert!(!bad_resp.ok);
+    assert!(bad_resp.attestation.is_none());
+    assert!(bad_resp.persistence_proof.is_none());
     assert_eq!(
-        resp_divergent.error_code,
+        bad_resp.error_code,
         Some(AttestationIpcErrorCode::ModelAttestationRejected)
     );
-    assert!(resp_divergent
+    assert!(bad_resp
         .error
         .as_deref()
         .unwrap_or_default()
         .contains("FAIL_CLOSED"));
 
-    // Vetor B: adaptador em active_adapters assinado por chave não confiável -> fail-closed sem recibo.
-    let rogue_adapter = SignedModelAdapter::sign(
-        EXPECTED_BASE_MODEL_SHA256,
-        "lora-untrusted-ipc",
-        ADAPTER_SHA256,
-        &untrusted_sk,
-    )
-    .expect("assinar adaptador não confiável");
-    let resp_untrusted = send_attest(build_request_with_model_attestation(
-        b"ipc-model-untrusted-adapter",
-        1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: vec![rogue_adapter],
-            memory_patch_guard_enabled: true,
-        }),
-    ))
-    .await;
-    assert!(!resp_untrusted.ok);
-    assert!(resp_untrusted.attestation.is_none());
-    assert!(resp_untrusted.persistence_proof.is_none());
-    assert_eq!(
-        resp_untrusted.error_code,
-        Some(AttestationIpcErrorCode::ModelAttestationRejected)
-    );
-
-    // Vetor C: memory_patch_guard_enabled == false -> fail-closed sem recibo.
-    let resp_guard_off = send_attest(build_request_with_model_attestation(
-        b"ipc-model-guard-off",
-        1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: Vec::new(),
-            memory_patch_guard_enabled: false,
-        }),
-    ))
-    .await;
-    assert!(!resp_guard_off.ok);
-    assert!(resp_guard_off.attestation.is_none());
-    assert!(resp_guard_off.persistence_proof.is_none());
-    assert_eq!(
-        resp_guard_off.error_code,
-        Some(AttestationIpcErrorCode::ModelAttestationRejected)
-    );
-
-    // Vetor D (positivo): digest esperado + adaptador assinado por chave confiável + guard habilitado -> OK.
-    let valid_adapter = SignedModelAdapter::sign(
-        EXPECTED_BASE_MODEL_SHA256,
-        "lora-verified-ipc",
-        ADAPTER_SHA256,
-        &trusted_sk,
-    )
-    .expect("assinar adaptador confiável");
-    let resp_valid = send_attest(build_request_with_model_attestation(
+    // 2. Controle positivo via IPC com ModelAttestation válido -> recibo + prova de persistência.
+    let ok_req = build_request_with_model(
         b"ipc-model-valid",
         1_000,
-        1_010,
-        Some(ModelAttestation {
-            base_model_sha256: EXPECTED_BASE_MODEL_SHA256.into(),
-            active_adapters: vec![valid_adapter],
-            memory_patch_guard_enabled: true,
-        }),
-    ))
-    .await;
-    assert!(
-        resp_valid.ok,
-        "atestação com ModelAttestation íntegro deve ser aceita: {:?}",
-        resp_valid.error
+        1_015,
+        Some(valid_model_attestation(expected, &signer)),
     );
-    assert!(resp_valid.attestation.is_some());
-    assert!(resp_valid.persistence_proof.is_some());
-    assert!(resp_valid.error_code.is_none());
+    let ok_header = build_valid_third_party_header(&ok_req);
+    let ok_policy_digest = ok_req.policy.policy_digest;
+    let ok_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(ok_req),
+            third_party_header: Some(ok_header),
+            policy_version_digest: ok_policy_digest,
+        },
+    )
+    .await
+    .expect("resposta IPC para ModelAttestation válido");
+    assert!(ok_resp.ok, "erro inesperado: {:?}", ok_resp.error);
+    assert!(ok_resp.attestation.is_some());
+    assert!(ok_resp.persistence_proof.is_some());
+    assert!(ok_resp.error_code.is_none());
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("task do servidor")
+        .expect("encerramento gracioso");
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn daemon_binary_enforces_expected_model_digest_cli_flag_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Binário deve rejeitar --expected-model-digest nulo (00..00) imediatamente no boot.
+    let bad_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("bad.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("bad.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("bad.key"))
+        .arg("--expected-model-digest")
+        .arg("00".repeat(32))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com digest nulo");
+    assert!(
+        !bad_status.success(),
+        "binário deve falhar fechado quando --expected-model-digest é nulo"
+    );
+
+    // 2. Binário iniciado com --expected-model-digest válido rejeita atestação com
+    //    memory_patch_guard_enabled == false e aceita atestação íntegra.
+    let expected = digest_byte(0x9e);
+    let signer = SigningKey::from_bytes(&[0x64u8; 32]);
+    let socket_path = tmp.path().join("cli_model.sock");
+    let db_path = tmp.path().join("cli_model.sqlite");
+    let key_path = tmp.path().join("cli_model.key");
+
+    let child = Command::new(bin)
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--key-path")
+        .arg(&key_path)
+        .arg("--genesis-safety-e6")
+        .arg("920000")
+        .arg("--genesis-utility-e6")
+        .arg("860000")
+        .arg("--genesis-capability-e6")
+        .arg("500000")
+        .arg("--expected-model-digest")
+        .arg(expected.to_hex())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário arkhe-attestation-daemon");
+    let _guard = ChildGuard(child);
+
+    wait_for_socket(&socket_path).await;
+
+    let mut disabled_guard = valid_model_attestation(expected, &signer);
+    disabled_guard.memory_patch_guard_enabled = false;
+    let bad_req = build_request_with_model(
+        b"cli-model-disabled-guard",
+        1_000,
+        1_010,
+        Some(disabled_guard),
+    );
+    let bad_header = build_valid_third_party_header(&bad_req);
+    let bad_policy = bad_req.policy.policy_digest;
+    let bad_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(bad_req),
+            third_party_header: Some(bad_header),
+            policy_version_digest: bad_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC do binário");
+    assert!(!bad_resp.ok);
+    assert_eq!(
+        bad_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+
+    let ok_req = build_request_with_model(
+        b"cli-model-valid",
+        1_000,
+        1_015,
+        Some(valid_model_attestation(expected, &signer)),
+    );
+    let ok_header = build_valid_third_party_header(&ok_req);
+    let ok_policy = ok_req.policy.policy_digest;
+    let ok_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(ok_req),
+            third_party_header: Some(ok_header),
+            policy_version_digest: ok_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC positiva do binário");
+    assert!(
+        ok_resp.ok,
+        "erro inesperado do binário: {:?}",
+        ok_resp.error
+    );
+    assert!(ok_resp.attestation.is_some());
+}
+
+#[tokio::test]
+async fn daemon_binary_enforces_trusted_adapter_pubkey_cli_flag_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let trusted_signer = SigningKey::from_bytes(&[0x71u8; 32]);
+    let untrusted_signer = SigningKey::from_bytes(&[0x72u8; 32]);
+    let trusted_vk_hex = hex::encode(trusted_signer.verifying_key().to_bytes());
+    let expected = digest_byte(0xa5);
+
+    // 1. --trusted-adapter-pubkey sem --expected-model-digest deve falhar fechado no boot.
+    let missing_digest_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("missing_digest.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("missing_digest.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("missing_digest.key"))
+        .arg("--trusted-adapter-pubkey")
+        .arg(&trusted_vk_hex)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário sem --expected-model-digest");
+    assert!(
+        !missing_digest_status.success(),
+        "binário deve falhar fechado quando --trusted-adapter-pubkey é informado sem --expected-model-digest"
+    );
+
+    // 2. --trusted-adapter-pubkey malformado deve falhar fechado no boot.
+    let bad_pubkey_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("bad_pubkey.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("bad_pubkey.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("bad_pubkey.key"))
+        .arg("--expected-model-digest")
+        .arg(expected.to_hex())
+        .arg("--trusted-adapter-pubkey")
+        .arg("not-hex")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com pubkey malformada");
+    assert!(
+        !bad_pubkey_status.success(),
+        "binário deve falhar fechado quando --trusted-adapter-pubkey é inválida"
+    );
+
+    // 3. Binário com --trusted-adapter-pubkey rejeita adaptador assinado por chave não confiável
+    //    e aceita adaptador assinado pela chave confiável.
+    let socket_path = tmp.path().join("cli_trusted_adapter.sock");
+    let db_path = tmp.path().join("cli_trusted_adapter.sqlite");
+    let key_path = tmp.path().join("cli_trusted_adapter.key");
+
+    let child = Command::new(bin)
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--key-path")
+        .arg(&key_path)
+        .arg("--genesis-safety-e6")
+        .arg("920000")
+        .arg("--genesis-utility-e6")
+        .arg("860000")
+        .arg("--genesis-capability-e6")
+        .arg("500000")
+        .arg("--expected-model-digest")
+        .arg(expected.to_hex())
+        .arg("--trusted-adapter-pubkey")
+        .arg(&trusted_vk_hex)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário com --trusted-adapter-pubkey");
+    let _guard = ChildGuard(child);
+
+    wait_for_socket(&socket_path).await;
+
+    let untrusted_req = build_request_with_model(
+        b"cli-adapter-untrusted",
+        1_000,
+        1_010,
+        Some(valid_model_attestation(expected, &untrusted_signer)),
+    );
+    let untrusted_header = build_valid_third_party_header(&untrusted_req);
+    let untrusted_policy = untrusted_req.policy.policy_digest;
+    let untrusted_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(untrusted_req),
+            third_party_header: Some(untrusted_header),
+            policy_version_digest: untrusted_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para adaptador não confiável");
+    assert!(!untrusted_resp.ok);
+    assert_eq!(
+        untrusted_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+    assert!(untrusted_resp.attestation.is_none());
+
+    let trusted_req = build_request_with_model(
+        b"cli-adapter-trusted",
+        1_000,
+        1_015,
+        Some(valid_model_attestation(expected, &trusted_signer)),
+    );
+    let trusted_header = build_valid_third_party_header(&trusted_req);
+    let trusted_policy = trusted_req.policy.policy_digest;
+    let trusted_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(trusted_req),
+            third_party_header: Some(trusted_header),
+            policy_version_digest: trusted_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para adaptador confiável");
+    assert!(
+        trusted_resp.ok,
+        "erro inesperado para adaptador confiável: {:?}",
+        trusted_resp.error
+    );
+    assert!(trusted_resp.attestation.is_some());
 }

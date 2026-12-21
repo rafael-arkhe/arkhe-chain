@@ -1,0 +1,178 @@
+# Threat Model STRIDE — APIs, RAG, Runtime Cognitivo e Superfícies HTTP/IPC
+
+**Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
+**Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `cognition/arkhe-runtime`, `cognition/arkhe-rag`, `packaging/core/crates/arkhe-provenance-mcp` e superfícies consumidoras HTTP/IPC em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar` e `ContainmentGate`).  
+**Referências relacionadas:** [`docs/AI-SECURITY-CONTROLS.md`](../AI-SECURITY-CONTROLS.md) | [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
+
+## 1. Superfície, Ativos e Fronteiras de Confiança
+
+Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, runtime cognitivo, servidor MCP de proveniência e canais HTTP/IPC entre `arkhe-chain` e `quadratic-agi`.
+
+- **Ativos protegidos:**
+  - Sessões autenticadas, cookies `HttpOnly`/`SameSite`, chaves de API (`api_keys`) e segredos HMAC-SHA256 delegados.
+  - Documentos internos, rascunhos privados e trilhas append-only de auditoria no `arkhe-intra` e `arkhe-ask` (isolamento RLS por tenant).
+  - Corpus de recuperação RAG, metadados de ACL/readers e citações ancoradas (`authorized_retrieval`).
+  - Decisões determinísticas de portões cognitivos (`ContainmentGate`, `broker_service` e `gate.py`) e recibos verificáveis do `arkhe-provenance-mcp`.
+  - Integridade do processo local de inferência (`askOllama`) e do canal IPC entre `arkhe-jules-daemon` e `arkhe-jules-safety-sidecar`.
+- **Fronteiras de confiança:**
+  1. Navegador / cliente externo -> `apps/arkhe-intra` (sessão HTTP, CSP e `POST /api/csp-report`).
+  2. Cliente HTTP / gateway -> `apps/arkhe-ask` e `packaging/core/crates/arkhe-provenance-mcp` (autenticação, RLS e envelopes de recibo).
+  3. Identidade autenticada -> `cognition/arkhe-rag` (`authorized_retrieval`) -> montagem de prompt e inferência local (`askOllama`).
+  4. Cliente / agente autônomo -> `cognition/arkhe-runtime` (`broker_service` HMAC-SHA256 delegado e `gate.py`) -> portão `ContainmentGate`.
+  5. Consumidores IPC/HTTP em `quadratic-agi` (`arkhe-jules-daemon` <-> `arkhe-jules-safety-sidecar`) -> runtime e política fail-closed.
+
+## 2. Matriz STRIDE Verificável
+
+| ID | Categoria STRIDE | Ponto de entrada | Mitigação / controle principal | Teste executável | Responsável |
+|---|---|---|---|---|---|
+| `API-S-01` | `Spoofing` | `POST /v1/advisory`, `POST /v2/advisory` e canais IPC/HTTP delegados (`arkhe-jules-daemon`) | Autenticação HMAC-SHA256 delegada com janela anti-replay (`verify_advisory_hmac`) e verificação constante de segredo | `cognition/arkhe-runtime/tests/test_broker_service.py` | Engenharia de Runtime |
+| `API-S-02` | `Spoofing` | Sessões HTTP e chaves de API em `apps/arkhe-intra`, `apps/arkhe-ask` e `arkhe-provenance-mcp` | Validação de `Origin`, cookies `HttpOnly`/`SameSite`, verificação de chaves de API e isolamento por identidade | `apps/arkhe-intra/tests/security-boundaries.test.mjs`, `apps/arkhe-ask/tests/auth.rs`, `packaging/core/crates/arkhe-provenance-mcp/tests/api_key_async_last_used.rs` | Engenharia Web / Plataforma |
+| `API-T-01` | `Tampering` | Pipeline `cognition/arkhe-rag` -> prompt -> `askOllama` (`apps/arkhe-intra`) | `authorized_retrieval` com verificação de hash/ACL, `askOllama` com `chat-stdin`, allowlist de ambiente, digest fixado e saída marcada como não confiável | `cognition/arkhe-rag/tests/adversarial.rs`, `cognition/arkhe-rag/tests/behavioral_adversarial.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de IA / Dados |
+| `API-R-01` | `Repudiation` | Exportação de auditoria (`arkhe-intra`), eventos de inferência (`askOllama`) e recibos HTTP (`arkhe-provenance-mcp`) | Trilha append-only de auditoria por documento autorizado, envelope criptográfico de recibos HTTP e telemetria `ai.inference` sem dados sensíveis | `apps/arkhe-intra/tests/audit-api.test.mjs`, `apps/arkhe-intra/tests/audit-exports.test.mjs`, `packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs` | Segurança / Plataforma |
+| `API-I-01` | `Information Disclosure` | Consultas RAG multi-tenant (`apps/arkhe-ask`, `cognition/arkhe-rag`) e leitura de rascunhos (`apps/arkhe-intra`) | `authorized_retrieval` filtrando `subject`/`tenant`/`readers` antes da montagem de prompt, `FORCE RLS` no `arkhe-ask` e política explícita de leitura de rascunhos | `cognition/arkhe-rag/tests/adversarial.rs`, `apps/arkhe-ask/tests/rls_isolation.rs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia de Dados / Web |
+| `API-D-01` | `Denial of Service` | Endpoint `POST /api/csp-report` (`apps/arkhe-intra`) e saturação de rotas HTTP/IPC | Limite estrito de payload (`MAX_CSP_REPORT_BYTES`, retorno `413`), teto de lote (`MAX_REPORTS_PER_BATCH`), rate-limit e limites de saída/timeout em `askOllama` | `apps/arkhe-intra/tests/csp-report.test.mjs`, `apps/arkhe-intra/tests/security-boundaries.test.mjs` | Engenharia Web / SRE |
+| `API-E-01` | `Elevation of Privilege` | Propostas de ação cognitiva e overrides de objetivo (`cognition/arkhe-runtime`, `ContainmentGate` em `arkhe-jules-daemon` / `arkhe-jules-safety-sidecar`) | Portões determinísticos fail-closed (`gate.py`, atestado HMAC-SHA256 de esquecimento e `ContainmentGate` no kernel `quadratic-agi` sem confiança em auto-relato) | `cognition/arkhe-runtime/tests/test_gate_invariants.py`, `cognition/arkhe-runtime/tests/test_broker_service.py` | Segurança de IA / Kernel |
+
+## 3. Contrato Estruturado (Auditado em CI)
+
+```json stride-threat-model
+{
+  "schema_version": "1.0",
+  "surface": "APIs HTTP, RAG, Runtime Cognitivo, MCP de Proveniência e IPC (arkhe-chain <-> quadratic-agi)",
+  "assets": [
+    "Sessões HTTP, cookies HttpOnly/SameSite e chaves de API (apps/arkhe-intra, apps/arkhe-ask, arkhe-provenance-mcp)",
+    "Segredos HMAC-SHA256 delegados e objetivos do broker cognitivo (cognition/arkhe-runtime)",
+    "Documentos internos, rascunhos privados, trilhas de auditoria e bancos com RLS multi-tenant",
+    "Corpus RAG, ACLs de leitores e citações ancoradas (cognition/arkhe-rag::authorized_retrieval)",
+    "Processo local de inferência Ollama (askOllama) e fronteira IPC do ContainmentGate (arkhe-jules-daemon / arkhe-jules-safety-sidecar)"
+  ],
+  "trust_boundaries": [
+    "Navegador / cliente externo -> apps/arkhe-intra (sessões, CSP e POST /api/csp-report)",
+    "Cliente HTTP -> apps/arkhe-ask e packaging/core/crates/arkhe-provenance-mcp (auth, RLS e recibos)",
+    "Identidade autenticada -> cognition/arkhe-rag (authorized_retrieval) -> prompt -> askOllama",
+    "Agente / cliente -> cognition/arkhe-runtime (broker_service HMAC-SHA256 delegado e gate.py) -> ContainmentGate",
+    "Consumidores IPC/HTTP em quadratic-agi (arkhe-jules-daemon <-> arkhe-jules-safety-sidecar) -> política fail-closed"
+  ],
+  "external_refs": [
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/ipc.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/safety_plane.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/src/ipc.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/containment.rs::ContainmentGate",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs",
+    "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/out_of_process_sidecar.rs"
+  ],
+  "threats": [
+    {
+      "id": "API-S-01",
+      "stride_category": "Spoofing",
+      "entry_point": "POST /v1/advisory e POST /v2/advisory em cognition/arkhe-runtime e consumidores HTTP/IPC em quadratic-agi (arkhe-jules-daemon)",
+      "mitigation_ref": [
+        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py::verify_advisory_hmac"
+      ],
+      "verification_test": [
+        "cognition/arkhe-runtime/tests/test_broker_service.py"
+      ],
+      "residual_risk": "Comprometimento do segredo HMAC compartilhado exige rotação coordenada entre broker e consumidores IPC; mTLS em malha de produção continua dependente da camada de infraestrutura.",
+      "owner_role": "Engenharia de Runtime"
+    },
+    {
+      "id": "API-S-02",
+      "stride_category": "Spoofing",
+      "entry_point": "Rotas autenticadas HTTP em apps/arkhe-intra, apps/arkhe-ask e packaging/core/crates/arkhe-provenance-mcp",
+      "mitigation_ref": [
+        "apps/arkhe-intra/lib/auth.mjs",
+        "apps/arkhe-ask/src/auth.rs",
+        "packaging/core/crates/arkhe-provenance-mcp/src/api_keys.rs"
+      ],
+      "verification_test": [
+        "apps/arkhe-intra/tests/security-boundaries.test.mjs",
+        "apps/arkhe-ask/tests/auth.rs",
+        "packaging/core/crates/arkhe-provenance-mcp/tests/api_key_async_last_used.rs"
+      ],
+      "residual_risk": "Ataques distribuídos de força bruta por múltiplas origens exigem rate-limiting na borda (WAF/gateway) além do throttle por identidade.",
+      "owner_role": "Engenharia Web"
+    },
+    {
+      "id": "API-T-01",
+      "stride_category": "Tampering",
+      "entry_point": "Injeção indireta no corpus RAG (cognition/arkhe-rag) e adulteração de resposta ou argumentos de processo em askOllama (apps/arkhe-intra)",
+      "mitigation_ref": [
+        "cognition/arkhe-rag/src/retrieval.rs::authorized_retrieval",
+        "apps/arkhe-intra/lib/ollama.mjs::askOllama"
+      ],
+      "verification_test": [
+        "cognition/arkhe-rag/tests/adversarial.rs",
+        "cognition/arkhe-rag/tests/behavioral_adversarial.rs",
+        "apps/arkhe-intra/tests/security-boundaries.test.mjs"
+      ],
+      "residual_risk": "Controles determinísticos bloqueiam swap de modelo, tools inesperadas e ACL adulterada, mas não provam imunidade semântica completa contra jailbreaks de modelo.",
+      "owner_role": "Segurança de IA"
+    },
+    {
+      "id": "API-R-01",
+      "stride_category": "Repudiation",
+      "entry_point": "Alterações administrativas, exportações de auditoria em apps/arkhe-intra e recibos HTTP em arkhe-provenance-mcp",
+      "mitigation_ref": [
+        "apps/arkhe-intra/lib/audit.mjs",
+        "apps/arkhe-intra/lib/audit-exports.mjs",
+        "packaging/core/crates/arkhe-provenance-mcp/src/billing_api.rs"
+      ],
+      "verification_test": [
+        "apps/arkhe-intra/tests/audit-api.test.mjs",
+        "apps/arkhe-intra/tests/audit-exports.test.mjs",
+        "packaging/core/crates/arkhe-provenance-mcp/tests/verify_http_receipt_envelope.rs"
+      ],
+      "residual_risk": "Retenção de stdout e coleta centralizada imutável de logs operacionais dependem da configuração de SIEM/SRE em produção.",
+      "owner_role": "Segurança / Plataforma"
+    },
+    {
+      "id": "API-I-01",
+      "stride_category": "Information Disclosure",
+      "entry_point": "Consultas RAG multi-tenant em apps/arkhe-ask e cognition/arkhe-rag, e leitura/exportação de rascunhos em apps/arkhe-intra",
+      "mitigation_ref": [
+        "cognition/arkhe-rag/src/retrieval.rs::authorized_retrieval",
+        "apps/arkhe-ask/src/rls.rs",
+        "apps/arkhe-intra/lib/documents.mjs"
+      ],
+      "verification_test": [
+        "cognition/arkhe-rag/tests/adversarial.rs",
+        "apps/arkhe-ask/tests/rls_isolation.rs",
+        "apps/arkhe-intra/tests/security-boundaries.test.mjs"
+      ],
+      "residual_risk": "RAG privado permanece bloqueado (privateRagEnabled=false); servir privado exigirá revalidação de revogação na entrega e fonte de ACL fora do controle do modelo.",
+      "owner_role": "Engenharia de Dados"
+    },
+    {
+      "id": "API-D-01",
+      "stride_category": "Denial of Service",
+      "entry_point": "POST /api/csp-report em apps/arkhe-intra e abuso de payload/lote ou exaustão de tempo em askOllama",
+      "mitigation_ref": [
+        "apps/arkhe-intra/app/api/csp-report/route.ts",
+        "apps/arkhe-intra/lib/csp-report.mjs",
+        "apps/arkhe-intra/lib/ollama.mjs::askOllama"
+      ],
+      "verification_test": [
+        "apps/arkhe-intra/tests/csp-report.test.mjs",
+        "apps/arkhe-intra/tests/security-boundaries.test.mjs"
+      ],
+      "residual_risk": "Inundação volumétrica L3/L4 ou distribuída por múltiplos IPs requer mitigação de borda (CDN/WAF) e quotas de infraestrutura.",
+      "owner_role": "Engenharia Web / SRE"
+    },
+    {
+      "id": "API-E-01",
+      "stride_category": "Elevation of Privilege",
+      "entry_point": "Tentativa de escalada de autoridade via proposta cognitiva em cognition/arkhe-runtime ou bypass de ContainmentGate via arkhe-jules-daemon / arkhe-jules-safety-sidecar",
+      "mitigation_ref": [
+        "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+        "cognition/arkhe-runtime/arkhe_runtime/broker_service.py"
+      ],
+      "verification_test": [
+        "cognition/arkhe-runtime/tests/test_gate_invariants.py",
+        "cognition/arkhe-runtime/tests/test_broker_service.py"
+      ],
+      "residual_risk": "Permissões operacionais do host e isolamento de processo (seccomp/Landlock/Firecracker) precisam permanecer ativos em produção para impedir evasão fora do runtime.",
+      "owner_role": "Segurança / Plataforma"
+    }
+  ]
+}
+```

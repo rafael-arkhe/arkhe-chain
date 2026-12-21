@@ -2,7 +2,7 @@
 //! and mTLS PSP adapter (`CERTPIC`) for operator-managed Pix gateways and trust brokers.
 //!
 //! Application nodes that must remain key-free should depend only on `arkhe-pix-bcb`.
-//! Per `ADR-001-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
+//! Per `docs/adr/ADR-011-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
 //! `arkhe-pix-receipt` remain strictly distinct from PSP settlement proofs.
 
 use std::sync::{Arc, RwLock};

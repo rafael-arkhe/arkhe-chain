@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
-    serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
-    AttestationLedger, EvidentialService, EvidentialSigningKey, FileAnchorStore,
-    IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy, PersistedFormalState,
-    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
+    parse_expected_model_digest, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
+    serve_unix_socket_with_shutdown, AttestationLedger, EvidentialService, EvidentialSigningKey,
+    FileAnchorStore, IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy,
+    PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
@@ -70,7 +70,8 @@ struct Args {
     /// Endereço loopback opcional para expor `/metrics` Prometheus (ex.: `127.0.0.1:9107`; env `ARKHE_ATTESTATION_METRICS_BIND`).
     #[arg(long)]
     metrics_bind: Option<String>,
-    /// Digest SHA-256 esperado (64 caracteres hex) dos pesos do modelo base para verificação fail-closed de `ModelAttestation`.
+    /// Resumo SHA-256 esperado do modelo base (64 caracteres hexadecimais, opcionalmente com prefixo `sha256:` ou `0x`).
+    /// Quando informado, exige `ModelAttestation` válido em modo fail-closed em toda requisição.
     #[arg(long = "expected-model-digest")]
     expected_model_digest: Option<String>,
     /// Chaves públicas Ed25519 confiáveis (64 caracteres hex, repetível) autorizadas a assinar `active_adapters`.
@@ -178,16 +179,16 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let mut service = IsolatedAttestationService::new(signing_key, ledger, args.window_secs);
+    let mut service_inner = IsolatedAttestationService::new(signing_key, ledger, args.window_secs);
     if !args.trusted_adapter_pubkeys.is_empty() && args.expected_model_digest.is_none() {
         return Err(
             "FAIL_CLOSED: --trusted-adapter-pubkey exige --expected-model-digest configurado"
                 .into(),
         );
     }
-    if let Some(expected_digest) = args.expected_model_digest.as_deref() {
-        let mut policy = ModelAttestationPolicy::from_expected_digest_hex(expected_digest)
-            .map_err(|err| format!("FAIL_CLOSED: --expected-model-digest inválido: {err}"))?;
+    if let Some(raw_digest) = args.expected_model_digest.as_deref() {
+        let expected_digest = parse_expected_model_digest(raw_digest)?;
+        let mut trusted_signers = Vec::with_capacity(args.trusted_adapter_pubkeys.len());
         for raw_key in &args.trusted_adapter_pubkeys {
             let bytes = hex::decode(raw_key.trim()).map_err(|err| {
                 format!("FAIL_CLOSED: --trusted-adapter-pubkey hexadecimal inválido: {err}")
@@ -205,11 +206,18 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            policy = policy.with_trusted_adapter_key(vk);
+            trusted_signers.push(hex::encode(vk.to_bytes()));
         }
-        service = service.with_model_attestation_policy(policy);
+        let policy = ModelAttestationPolicy::with_expected_model_digest(expected_digest)?
+            .with_trusted_adapter_signers(trusted_signers);
+        service_inner = service_inner.with_model_attestation_policy(policy);
+        tracing::info!(
+            expected_model_digest = %expected_digest.to_hex(),
+            trusted_adapter_signers = args.trusted_adapter_pubkeys.len(),
+            "verificação fail-closed de ModelAttestation habilitada via --expected-model-digest"
+        );
     }
-    let service = Arc::new(service);
+    let service = Arc::new(service_inner);
     let vk_hex = hex::encode(service.verifying_key().to_bytes());
     tracing::info!(
         socket = %args.socket.display(),

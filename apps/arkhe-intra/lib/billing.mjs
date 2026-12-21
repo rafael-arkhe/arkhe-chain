@@ -1225,6 +1225,92 @@ export async function billingInvoices(params = {}) {
   };
 }
 
+function isBlockedSsrfHost(rawHost) {
+  const host = String(rawHost || '').trim().replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data'
+  ) {
+    return true;
+  }
+  const ip = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  // IPv4-mapped IPv6 (ex.: ::ffff:127.0.0.1 ou ::ffff:7f00:1)
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice('::ffff:'.length);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
+      return isBlockedSsrfHost(mapped);
+    }
+    const hexParts = mapped.split(':');
+    if (hexParts.length === 2) {
+      const hi = parseInt(hexParts[0], 16);
+      const lo = parseInt(hexParts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isBlockedSsrfHost(ipv4);
+      }
+    }
+    return true;
+  }
+  // IPv4 literal
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  // IPv6 literal (loopback ::1, unspecified ::, link-local fe80::/10, ULA fc00::/7, AWS EC2 metadata fd00:ec2::254)
+  if (ip.includes(':')) {
+    if (ip === '::1' || ip === '::' || ip === '0:0:0:0:0:0:0:1' || ip === '0:0:0:0:0:0:0:0') {
+      return true;
+    }
+    const firstHextet = parseInt(ip.split(':')[0] || '0', 16);
+    if (Number.isFinite(firstHextet)) {
+      if ((firstHextet & 0xffc0) === 0xfe80) return true;
+      if ((firstHextet & 0xfe00) === 0xfc00) return true;
+    }
+  }
+  return false;
+}
+
+export function validateSafeWebhookUrl(destination) {
+  const dest = String(destination || '').trim();
+  check(
+    Boolean(dest) && !/[\x00-\x1f\x7f]/.test(dest),
+    400,
+    'Informe uma URL HTTP(S) válida para webhook de cota.',
+  );
+  let parsed;
+  try {
+    parsed = new URL(dest);
+  } catch {
+    check(false, 400, 'Informe uma URL HTTP(S) válida para webhook de cota.');
+  }
+  check(
+    ['http:', 'https:'].includes(parsed.protocol) && Boolean(parsed.hostname),
+    400,
+    'Webhook de cota deve usar HTTP ou HTTPS.',
+  );
+  check(
+    !parsed.username && !parsed.password,
+    400,
+    'Webhook de cota não permite credenciais embutidas na URL.',
+  );
+  check(
+    !isBlockedSsrfHost(parsed.hostname),
+    400,
+    'Webhook de cota rejeitado por proteção SSRF (endereço interno, loopback ou metadata).',
+  );
+  return parsed.toString();
+}
+
 function validateAlertDestination(channel, destination) {
   const dest = String(destination || '').trim();
   if (channel === 'email') {
@@ -1236,18 +1322,7 @@ function validateAlertDestination(channel, destination) {
     return dest;
   }
   if (channel === 'webhook') {
-    let parsed;
-    try {
-      parsed = new URL(dest);
-    } catch {
-      check(false, 400, 'Informe uma URL HTTP(S) válida para webhook de cota.');
-    }
-    check(
-      ['http:', 'https:'].includes(parsed.protocol) && Boolean(parsed.hostname),
-      400,
-      'Webhook de cota deve usar HTTP ou HTTPS.',
-    );
-    return parsed.toString();
+    return validateSafeWebhookUrl(dest);
   }
   check(false, 400, 'Canal de alerta inválido; use email ou webhook.');
 }

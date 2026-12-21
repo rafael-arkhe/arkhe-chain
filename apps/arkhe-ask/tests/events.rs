@@ -758,6 +758,7 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
         http_acquire_timeout: Duration::from_secs(2),
         worker_max_connections: 1,
         worker_acquire_timeout: Duration::from_millis(150),
+        statement_cache_capacity: 0,
     };
     let http_path = search_path.clone();
     let http_pool = pool_cfg
@@ -951,6 +952,7 @@ async fn stalled_kafka_publish_does_not_starve_readyz_or_ask_with_isolated_pools
     let http_cfg = DbPoolConfig {
         max_connections: 2,
         acquire_timeout: Duration::from_millis(500),
+        statement_cache_capacity: 0,
     };
     let http_path = path.clone();
     let http_pool = http_cfg
@@ -969,6 +971,7 @@ async fn stalled_kafka_publish_does_not_starve_readyz_or_ask_with_isolated_pools
     let worker_cfg = DbPoolConfig {
         max_connections: 1,
         acquire_timeout: Duration::from_millis(500),
+        statement_cache_capacity: 0,
     };
     let worker_path = path.clone();
     let worker_pool = worker_cfg
