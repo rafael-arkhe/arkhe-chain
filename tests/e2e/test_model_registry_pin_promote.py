@@ -16,6 +16,25 @@ from dataclasses import replace
 
 import pytest
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    PRETRAINING_1B_PLUS_VOCAB_RANGE,
+    PRETRAINING_SUB_1B_VOCAB_RANGE,
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    ContaminationFilterSpec,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    FrozenBpeTokenizerSpec,
+    MinHashLshConfig,
+    ModelIdentity,
+    OperationalLimits,
+    PretrainingDataTokenizerContract,
+    PromptConfigIdentity,
+    ShardManifestEntry,
+    TokenizerFertilityReport,
+)
 from arkhe_runtime.independent_assurance import (
     AssuranceGateStatus,
     PretrainingPromotionBundle,
@@ -26,12 +45,15 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifestError,
     ModelRegistryLifecycleAdapter,
     ModelRegistryLifecycleError,
+    sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
 from arkhe_runtime.pretraining_pipeline import (
     CANONICAL_SCALE_LADDER,
     REASON_MUP_EVIDENCE_DIGEST_MANIFEST_MISMATCH,
     REASON_SHARD_REPORT_DIGEST_MANIFEST_MISMATCH,
+    REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,
+    SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
     run_pretraining_ladder_10m_to_1b,
 )
@@ -41,6 +63,7 @@ DATASET_MANIFEST_BLAKE3 = "a" * 64
 SHARD_REPORT_DIGEST = "b" * 64
 F1_EXPERIMENT_HASH = "c" * 64
 F2_INDEPENDENT_EVAL_DIGEST = "d" * 64
+TOKENIZER_DIGEST = "e" * 64
 
 
 def _flip_first_byte(data: bytes) -> bytes:
@@ -83,6 +106,7 @@ def test_pretraining_ladder_10m_to_1b_reproducible_signed_manifest() -> None:
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-01",
         seed=20260419,
@@ -93,6 +117,7 @@ def test_pretraining_ladder_10m_to_1b_reproducible_signed_manifest() -> None:
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-01",
         seed=20260419,
@@ -116,6 +141,7 @@ def test_pretraining_ladder_10m_to_1b_reproducible_signed_manifest() -> None:
         assert stage_1.manifest.mup_coordinate_digest == run_1.mup_spec.evidence_digest
         assert stage_1.manifest.dataset_manifest_blake3 == DATASET_MANIFEST_BLAKE3
         assert stage_1.manifest.shard_report_digest == SHARD_REPORT_DIGEST
+        assert stage_1.manifest.tokenizer_digest == TOKENIZER_DIGEST
 
         arch = stage_1.manifest.architecture
         assert arch.attention_type == "GQA"
@@ -161,6 +187,7 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
         model_version="2.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-02",
         seed=20260419,
@@ -234,6 +261,7 @@ def test_fail_closed_promote_rejects_unsigned_forged_or_revoked_manifest() -> No
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-03",
         seed=20260419,
@@ -275,6 +303,7 @@ def test_fail_closed_promote_rejects_unsigned_forged_or_revoked_manifest() -> No
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=untrusted_priv,
         signer_id="rogue-builder",
         seed=20260419,
@@ -323,6 +352,7 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-04",
         seed=20260419,
@@ -407,6 +437,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-05",
         seed=20260419,
@@ -498,6 +529,7 @@ def test_fail_closed_promote_rejects_mismatched_shard_or_mup_digest_against_mani
         model_version="1.0.0",
         dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
         shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
         signing_private_key_hex=priv_hex,
         signer_id="arkhe-pretrain-builder-06",
         seed=20260419,
@@ -577,3 +609,265 @@ def test_fail_closed_promote_rejects_mismatched_shard_or_mup_digest_against_mani
     with pytest.raises(ModelRegistryLifecycleError) as exc_unpromoted:
         registry.resolve(model_id)
     assert exc_unpromoted.value.reason == "model_not_promoted"
+
+
+def _make_f1_pretraining_manifest(
+    *,
+    tokenizer_frozen_sha256: str,
+    arch_contract: object,
+    vocab_size: int = 64_000,
+    model_scale_billions: float = 1.0,
+) -> ExperimentManifest:
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    fertility_draft = TokenizerFertilityReport(
+        corpus_sha256="1" * 64,
+        pt_br_fertility=1.35,
+        code_fertility=1.18,
+        single_digit_split_rate=1.0,
+        vocab_size=vocab_size,
+        report_digest="0" * 64,
+    )
+    measured_fertility = replace(
+        fertility_draft,
+        report_digest=fertility_draft.expected_report_digest(),
+    )
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=model_scale_billions,
+        shards=(
+            ShardManifestEntry(
+                shard_id="shard-ptbr-0001",
+                sha256="2" * 64,
+                token_count=1_000_000,
+            ),
+            ShardManifestEntry(
+                shard_id="shard-code-0002",
+                sha256="3" * 64,
+                token_count=1_000_000,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-agi-eval-battery-v1", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256="4" * 64,
+        ),
+        tokenizer=FrozenBpeTokenizerSpec.from_measured_report(
+            measured_fertility,
+            frozen_sha256=tokenizer_frozen_sha256,
+            supported_domains=("pt-BR", "code", "en"),
+            max_pt_br_fertility=2.0,
+        ),
+    )
+    return ExperimentManifest(
+        experiment_id="exp-f1-pretrain-1b-tokenizer-check",
+        model=ModelIdentity(
+            model_id="arkhe-w3-1b-candidate", model_digest="5" * 64, version="1.0.0"
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="32cd05002751cf426329ffdff26543ef39eba796",
+            code_digest="6" * 64,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest="7" * 64,
+            config_digest="8" * 64,
+            tools=("read", "calculate"),
+            parameters={"temperature": 0.0, "max_tokens": 512},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="arkhe-pretrain-1b-v1",
+            dataset_digest=DATASET_MANIFEST_BLAKE3,
+            split="train",
+            seeds=(20260419,),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest="9" * 64,
+            hardware_spec="x86_64-linux-cpu-8c-16g",
+            hardware_digest="f" * 64,
+            limits=OperationalLimits(
+                max_budget_usd=50.0,
+                max_wall_time_secs=3600.0,
+                checkpoint_policy="immutable-sha256",
+                rollback_policy="verified-baseline-only",
+                authorization_scope=("pretrain.read_only",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="executor-pretrain-01",
+            role="executor",
+            version="1.0.0",
+            credential_id=exec_pub,
+            process_id="sandbox-pretrain-01",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="isolated-evaluator-01",
+            role="evaluator",
+            version="1.0.0",
+            credential_id=eval_pub,
+            process_id="host-evaluator-01",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id="arkhe-f1-pretrain-1b",
+            protocol_version="1.0.0",
+            approval_conditions=("heldout_score>=0.80", "zero_regression_on_retention"),
+            refutation_conditions=("heldout_score<0.80", "forgetting_estimate>0.15"),
+            declared_scope="bounded_technical_task",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=FIXED_NOW,
+        is_pretraining=True,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=arch_contract,  # type: ignore[arg-type]
+    )
+
+
+def test_1b_blueprint_satisfies_f1_vocab_band_and_rejects_32k_manifest() -> None:
+    """Valida que o blueprint 1B atende a faixa F1 [64_000, 128_000] e que manifestos >=1B com 32k falham fechado."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    min_sub_1b, max_sub_1b = PRETRAINING_SUB_1B_VOCAB_RANGE
+    min_1b_plus, max_1b_plus = PRETRAINING_1B_PLUS_VOCAB_RANGE
+    assert SCALE_TIER_BLUEPRINTS["1B"].vocab_size == 64_000
+    assert min_1b_plus <= SCALE_TIER_BLUEPRINTS["1B"].vocab_size <= max_1b_plus
+    assert min_sub_1b <= SCALE_TIER_BLUEPRINTS["10M"].vocab_size <= max_sub_1b
+    assert min_sub_1b <= SCALE_TIER_BLUEPRINTS["100M"].vocab_size <= max_sub_1b
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-vocab-band",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-07",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    assert artifact_1b.manifest.architecture.vocab_size == 64_000
+    assert artifact_1b.manifest.tokenizer_digest == TOKENIZER_DIGEST
+
+    # Manifesto >=1B com vocab_size=32_000 deve ser rejeitado fail-closed em to_canonical_dict, assinatura e pin
+    bad_arch_32k = replace(artifact_1b.manifest.architecture, vocab_size=32_000)
+    with pytest.raises(ModelArtifactManifestError) as exc_32k:
+        bad_arch_32k.to_canonical_dict()
+    assert exc_32k.value.reason == "vocab_size_out_of_scale_band"
+
+    bad_manifest_32k = replace(artifact_1b.manifest, architecture=bad_arch_32k, provenance=None)
+    with pytest.raises(ModelArtifactManifestError) as exc_sign_32k:
+        sign_model_artifact_manifest(
+            bad_manifest_32k,
+            private_key_hex=priv_hex,
+            signer_id="arkhe-pretrain-builder-07",
+            signed_at=FIXED_NOW,
+        )
+    assert exc_sign_32k.value.reason == "vocab_size_out_of_scale_band"
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_32k:
+        registry.pin(
+            replace(artifact_1b.manifest, architecture=bad_arch_32k),
+            actor_id="pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW,
+        )
+    assert exc_pin_32k.value.reason == "vocab_size_out_of_scale_band"
+
+    # Manifesto >=1B acima do teto (128_001) e manifesto <1B fora da faixa (16_000) também falham fechado
+    with pytest.raises(ModelArtifactManifestError) as exc_over_128k:
+        replace(artifact_1b.manifest.architecture, vocab_size=128_001).to_canonical_dict()
+    assert exc_over_128k.value.reason == "vocab_size_out_of_scale_band"
+
+    artifact_10m = ladder.stage_by_tier("10M")
+    with pytest.raises(ModelArtifactManifestError) as exc_sub1b_low:
+        replace(artifact_10m.manifest.architecture, vocab_size=16_000).to_canonical_dict()
+    assert exc_sub1b_low.value.reason == "vocab_size_out_of_scale_band"
+
+
+def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
+    """Bloqueia fail-closed (`INV-ARKHE-09`) quando tokenizer_digest do manifesto diverge de f1_manifest.pretraining_data_contract.tokenizer.frozen_sha256."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-tokenizer-check",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-08",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW,
+    )
+
+    # 1. f1_manifest com tokenizer.frozen_sha256 divergente -> promote rejeita com tokenizer_digest_manifest_mismatch
+    f1_mismatched = _make_f1_pretraining_manifest(
+        tokenizer_frozen_sha256=_flip_hex_char(TOKENIZER_DIGEST),
+        arch_contract=artifact_1b.arch_contract,
+    )
+    bundle_mismatched = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        ),
+        f1_experiment_hash=f1_mismatched.artifact_digest(),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_tok:
+        registry.promote(
+            model_id,
+            promotion_bundle=bundle_mismatched,
+            actor_id="promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            gate_kwargs={"f1_manifest": f1_mismatched},
+            now=FIXED_NOW + 10,
+        )
+    assert exc_tok.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
+    assert exc_tok.value.reasons == (REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH,)
+    assert exc_tok.value.invariant == MODEL_ARTIFACT_INVARIANT
+    assert registry.active_model_id is None
+
+    # 2. f1_manifest com tokenizer.frozen_sha256 idêntico -> promote aprova e resolve retorna o manifesto íntegro
+    f1_matching = _make_f1_pretraining_manifest(
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+        arch_contract=artifact_1b.arch_contract,
+    )
+    bundle_matching = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        ),
+        f1_experiment_hash=f1_matching.artifact_digest(),
+    )
+    promo_record = registry.promote(
+        model_id,
+        promotion_bundle=bundle_matching,
+        actor_id="promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        gate_kwargs={"f1_manifest": f1_matching},
+        now=FIXED_NOW + 20,
+    )
+    assert promo_record.model_id == model_id
+    assert registry.active_model_id == model_id
+
+    resolved = registry.resolve(model_id)
+    assert resolved.verified is True
+    assert resolved.manifest.tokenizer_digest == TOKENIZER_DIGEST

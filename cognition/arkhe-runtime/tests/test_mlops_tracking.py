@@ -94,6 +94,7 @@ def _sample_model_manifest() -> ModelArtifactManifest:
         mup_coordinate_digest=_hex64("2"),
         shard_report_digest=_hex64("3"),
         arch_contract_digest=_hex64("4"),
+        tokenizer_digest=_hex64("5"),
         seed=42,
     )
 
