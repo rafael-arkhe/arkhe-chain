@@ -1,0 +1,111 @@
+{{- $name := .Release.Name -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $enabled := true -}}
+{{- if hasKey $np "enabled" -}}
+  {{- $enabled = $np.enabled -}}
+{{- end -}}
+{{- $allowUnsafeDisable := false -}}
+{{- if hasKey $np "allowUnsafeDisable" -}}
+  {{- $allowUnsafeDisable = $np.allowUnsafeDisable -}}
+{{- end -}}
+{{- if not $enabled -}}
+  {{- if not $allowUnsafeDisable -}}
+    {{- fail "networkPolicy.enabled=false requires explicit networkPolicy.allowUnsafeDisable=true" -}}
+  {{- end -}}
+{{- else -}}
+{{- $defaultDeny := true -}}
+{{- if hasKey $np "defaultDeny" -}}
+  {{- $defaultDeny = $np.defaultDeny -}}
+{{- end -}}
+{{- if not $defaultDeny -}}
+  {{- fail "networkPolicy.defaultDeny must be true when networkPolicy.enabled=true" -}}
+{{- end -}}
+{{- $ingress := $np.ingress | default dict -}}
+{{- $egress := $np.egress | default dict -}}
+{{- range $idx, $rule := ($ingress.extraRules | default list) -}}
+  {{- range $pidx, $peer := ($rule.from | default list) -}}
+    {{- if and $peer.ipBlock (or (eq $peer.ipBlock.cidr "0.0.0.0/0") (eq $peer.ipBlock.cidr "::/0")) (eq (len ($peer.ipBlock.except | default list)) 0) -}}
+      {{- fail (printf "networkPolicy.ingress.extraRules[%d].from[%d].ipBlock.cidr must not allow unrestricted %s" $idx $pidx $peer.ipBlock.cidr) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $idx, $rule := ($egress.extraRules | default list) -}}
+  {{- range $pidx, $peer := ($rule.to | default list) -}}
+    {{- if and $peer.ipBlock (or (eq $peer.ipBlock.cidr "0.0.0.0/0") (eq $peer.ipBlock.cidr "::/0")) (eq (len ($peer.ipBlock.except | default list)) 0) -}}
+      {{- fail (printf "networkPolicy.egress.extraRules[%d].to[%d].ipBlock.cidr must not allow unrestricted %s" $idx $pidx $peer.ipBlock.cidr) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-default-deny" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/policy: default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-allow-explicit" $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    security.arkhe.io/policy: allow-explicit
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- if (default true $ingress.allowServicePort) }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml ($ingress.fromNamespaceSelector | default (dict "kubernetes.io/metadata.name" "ingress-nginx")) | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.port }}
+    {{- end }}
+    {{- if or $ingress.allowMetricsPort .Values.healthSidecar.enabled }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml ($ingress.metricsNamespaceSelector | default (dict "kubernetes.io/metadata.name" "monitoring")) | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ int (default .Values.healthSidecar.port $ingress.metricsPort) }}
+    {{- end }}
+    {{- with $ingress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    {{- if (default true $egress.allowDns) }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml ($egress.dnsNamespaceSelector | default (dict "kubernetes.io/metadata.name" "kube-system")) | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml ($egress.dnsPodSelector | default (dict "k8s-app" "kube-dns")) | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with $egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

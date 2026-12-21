@@ -144,6 +144,7 @@ services:
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
+      - "./ops/prometheus/soc-security-rules.yml:/etc/prometheus/soc-security-rules.yml:ro"
       - "./ops/local:/etc/prometheus/targets:ro"
     depends_on:
       otel-collector:
