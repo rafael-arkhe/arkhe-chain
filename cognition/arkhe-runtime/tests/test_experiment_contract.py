@@ -1736,6 +1736,9 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     script_path = (
         repo_root / "cognition" / "arkhe-runtime" / "scripts" / "benchmark_bpe_fertility.py"
     )
+    assert corpus_path.is_file(), f"Corpus congelado ausente: {corpus_path}"
+    assert script_path.is_file(), f"Script de benchmark ausente: {script_path}"
+
     spec_loader = importlib.util.spec_from_file_location("benchmark_bpe_fertility", script_path)
     assert spec_loader is not None and spec_loader.loader is not None
     bench_mod = importlib.util.module_from_spec(spec_loader)
@@ -1749,32 +1752,18 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     ]
     ptbr_shard = tmp_path / "f1_shard_ptbr.jsonl"
     code_shard = tmp_path / "f1_shard_code.txt"
-    ptbr_shard.write_text(
-        "\n".join(
-            [
-                json.dumps({"text": rec["text"]}, ensure_ascii=False)
-                for rec in corpus_records
-                if str(rec["domain"]).strip().lower() == "pt-br"
-            ]
-            * 4
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    code_shard.write_text(
-        "\n".join(
-            [
-                rec["text"]
-                for rec in corpus_records
-                if str(rec["domain"]).strip().lower() == "code"
-            ]
-            * 4
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    ptbr_lines = [
+        json.dumps({"text": rec["text"]}, ensure_ascii=False)
+        for rec in corpus_records
+        if str(rec["domain"]).strip().lower() == "pt-br"
+    ] * 4
+    ptbr_shard.write_text("\n".join(ptbr_lines) + "\n", encoding="utf-8")
+    code_lines = [
+        rec["text"] for rec in corpus_records if str(rec["domain"]).strip().lower() == "code"
+    ] * 4
+    code_shard.write_text("\n".join(code_lines) + "\n", encoding="utf-8")
 
-    report, emitted_spec, _artifacts = bench_mod.run_bpe_fertility_benchmark(
+    report, emitted_spec, artifacts = bench_mod.run_bpe_fertility_benchmark(
         shard_paths=(ptbr_shard, code_shard),
         output_dir=tmp_path / "bench_out",
         corpus_path=corpus_path,
@@ -1788,7 +1777,18 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     assert selected_spec.measured_from_report is True
     assert selected_spec.fertility_report_digest is not None
     assert selected_spec.corpus_sha256 == DEFAULT_PTBR_FERTILITY_CORPUS_SHA256
+    assert selected_spec.code_fertility is not None and selected_spec.code_fertility > 0.0
     assert selected_spec.single_digit_split_rate == 1.0
+
+    report_json = json.loads(artifacts["report"].read_text(encoding="utf-8"))
+    assert (
+        report_json["selected_tokenizer_spec"]["fertility_report_digest"]
+        == selected_spec.fertility_report_digest
+    )
+    assert (
+        report_json["measured_fertility_report"]["report_digest"]
+        == selected_spec.fertility_report_digest
+    )
 
     # Contrato: TokenizerFertilityEntry.to_frozen_spec(require_measured=True) falha fechado sem medição
     unmeasured_entry = TokenizerFertilityEntry(
@@ -1806,6 +1806,28 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     with pytest.raises(ExperimentContractError) as exc_partial:
         partial_entry.to_frozen_spec()
     assert exc_partial.value.reason == "incomplete_measured_fertility_report"
+
+    # Verifica falhas fail-closed do adaptador to_measured_frozen_spec()
+    selected_entry = report.selected_entry()
+    with pytest.raises(ExperimentContractError) as exc_wrong_type:
+        selected_entry.to_measured_frozen_spec("not-a-report")  # type: ignore[arg-type]
+    assert exc_wrong_type.value.reason == "invalid_tokenizer_fertility_report"
+
+    mismatched_report = TokenizerFertilityReport(
+        corpus_sha256=DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        pt_br_fertility=1.25,
+        code_fertility=1.40,
+        single_digit_split_rate=1.0,
+        vocab_size=32_000,
+        report_digest="0" * 64,
+    )
+    mismatched_report = replace(
+        mismatched_report,
+        report_digest=mismatched_report.expected_report_digest(),
+    )
+    with pytest.raises(ExperimentContractError) as exc_vocab:
+        selected_entry.to_measured_frozen_spec(mismatched_report)
+    assert exc_vocab.value.reason == "fertility_report_vocab_size_mismatch"
 
     # Monta ExperimentManifest F1 real e submete ao consumidor PretrainingPromotionGate.evaluate()
     _, eval_pub = generate_evaluator_keypair()
@@ -1911,6 +1933,8 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     # 1. Caminho positivo: spec medido emitido pelo benchmark é aprovado no PretrainingPromotionGate
     ok_decision = _evaluate_with_tokenizer(selected_spec)
     assert ok_decision.eligible is True
+    assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert "unmeasured_tokenizer_fertility" not in ok_decision.reasons
     assert ok_decision.global_agi_validated is False
 
     # 2. Adulteração de fertility_report_digest -> rejeição fail-closed
@@ -1937,4 +1961,3 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
     unmeasured_decision = _evaluate_with_tokenizer(stripped_spec)
     assert unmeasured_decision.eligible is False
     assert "unmeasured_tokenizer_fertility" in unmeasured_decision.reasons
-

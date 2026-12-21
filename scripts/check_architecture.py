@@ -1104,6 +1104,33 @@ def independent_paths(root, architecture, members):
     return paths
 
 
+RUST_CRATE_ROOTS = (
+    "apps",
+    "kernel",
+    "cognition",
+    "governance",
+    "work",
+    "evidence",
+    "orchestration",
+    "storage",
+    "verification",
+    "integration",
+    "integrations",
+    "barrier",
+    "state",
+    "probes",
+    "models",
+    "formal",
+    "eval",
+    "p2p",
+    "contracts",
+    "firmware",
+    "packaging",
+    "python",
+    "fuzz",
+)
+
+
 def discover_crates(root, layers, vendors):
     found = set()
     for layer in layers:
@@ -1213,30 +1240,7 @@ def main():
     excluded_paths = {(ROOT / p).resolve() for p in workspace.get("exclude", [])}
     discovered_crates = discover_crates(
         ROOT,
-        [
-            "apps",
-            "kernel",
-            "cognition",
-            "governance",
-            "work",
-            "evidence",
-            "orchestration",
-            "storage",
-            "verification",
-            "integration",
-            "integrations",
-            "barrier",
-            "state",
-            "probes",
-            "models",
-            "formal",
-            "eval",
-            "p2p",
-            "contracts",
-            "firmware",
-            "packaging",
-            "python",
-        ],
+        RUST_CRATE_ROOTS,
         vendors | excluded_paths,
     )
     unwaived_discovered = {

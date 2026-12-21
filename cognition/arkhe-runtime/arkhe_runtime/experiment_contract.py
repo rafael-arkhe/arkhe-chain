@@ -1420,6 +1420,41 @@ class TokenizerFertilityEntry:
         spec.to_canonical_dict()
         return spec
 
+    def to_measured_frozen_spec(
+        self,
+        report: TokenizerFertilityReport,
+        *,
+        max_pt_br_fertility: float | None = None,
+        require_single_digit_split: bool = True,
+    ) -> FrozenBpeTokenizerSpec:
+        """Converte o candidato avaliado em `FrozenBpeTokenizerSpec` ancorado em relatório medido."""
+        if not isinstance(report, TokenizerFertilityReport):
+            raise ExperimentContractError(
+                "report deve ser instância válida de TokenizerFertilityReport.",
+                reason="invalid_tokenizer_fertility_report",
+                invariant="F0-I03",
+            )
+        report_dict = report.to_canonical_dict()
+        entry_vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
+        if report_dict["vocab_size"] != entry_vocab_size:
+            raise ExperimentContractError(
+                f"vocab_size do TokenizerFertilityReport ({report_dict['vocab_size']}) "
+                f"diverge do candidato ({entry_vocab_size}).",
+                reason="fertility_report_vocab_size_mismatch",
+                invariant="F0-I03",
+            )
+        resolved_max = (
+            self.max_pt_br_fertility if max_pt_br_fertility is None else max_pt_br_fertility
+        )
+        return FrozenBpeTokenizerSpec.from_measured_report(
+            report,
+            frozen_sha256=self.frozen_sha256,
+            supported_domains=self.supported_domains,
+            kind=REQUIRED_TOKENIZER_KIND,
+            max_pt_br_fertility=resolved_max,
+            require_single_digit_split=require_single_digit_split,
+        )
+
     def to_canonical_dict(self) -> dict[str, Any]:
         vocab_label = _require_non_empty_str(self.vocab_label, "vocab_label")
         vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
@@ -1522,6 +1557,7 @@ class TokenizerFertilityBenchmarkReport:
         *,
         max_pt_br_fertility: float | None = None,
         require_measured: bool = False,
+        measured_report: TokenizerFertilityReport | None = None,
         require_single_digit_split: bool = True,
     ) -> FrozenBpeTokenizerSpec:
         """Emite `FrozenBpeTokenizerSpec` validado e compatível com a faixa de escala do modelo."""
@@ -1529,11 +1565,18 @@ class TokenizerFertilityBenchmarkReport:
             self.model_scale_billions, "model_scale_billions", strictly_positive=True
         )
         entry = self.selected_entry()
-        spec = entry.to_frozen_spec(
-            max_pt_br_fertility=max_pt_br_fertility,
-            require_measured=require_measured,
-            require_single_digit_split=require_single_digit_split,
-        )
+        if measured_report is not None:
+            spec = entry.to_measured_frozen_spec(
+                measured_report,
+                max_pt_br_fertility=max_pt_br_fertility,
+                require_single_digit_split=require_single_digit_split,
+            )
+        else:
+            spec = entry.to_frozen_spec(
+                max_pt_br_fertility=max_pt_br_fertility,
+                require_measured=require_measured,
+                require_single_digit_split=require_single_digit_split,
+            )
         min_vocab, max_vocab = (
             PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
         )

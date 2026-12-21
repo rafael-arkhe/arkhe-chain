@@ -135,6 +135,46 @@ class GuardrailPreflightCiParityTests(unittest.TestCase):
             )
             self.assertEqual(gp.check_ci_guardrail_parity(repo), [])
 
+    def test_duplicate_precommit_hook_ids_fail_closed(self) -> None:
+        self.assertEqual(gp.check_precommit_hook_uniqueness(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_files(
+                repo,
+                {
+                    ".pre-commit-config.yaml": (
+                        "repos:\n"
+                        "  - repo: local\n"
+                        "    hooks:\n"
+                        "      - id: check-binary-hardening\n"
+                        "        name: Hardening canonico\n"
+                        "        entry: python3 scripts/check_binary_hardening.py\n"
+                        "        language: system\n"
+                        "      - id: check-binary-hardening\n"
+                        "        name: Hardening duplicado\n"
+                        "        entry: python3 scripts/check_binary_hardening.py\n"
+                        "        language: system\n"
+                    ),
+                    "AGENTS.md": "# AGENTS\n",
+                },
+            )
+            violations = gp.check_precommit_hook_uniqueness(repo)
+            self.assertEqual(len(violations), 1)
+            self.assertEqual(violations[0].category, "precommit")
+            self.assertEqual(violations[0].file, ".pre-commit-config.yaml")
+            self.assertEqual(violations[0].line, 8)
+            self.assertEqual(violations[0].script, "check-binary-hardening")
+            self.assertIn("linha 4", violations[0].message)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = gp.main(["--root", str(repo), "--only-ci-parity"])
+            self.assertEqual(rc, 1)
+            self.assertIn("[precommit]", stderr.getvalue())
+            self.assertIn("check-binary-hardening", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

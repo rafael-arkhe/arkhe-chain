@@ -218,3 +218,86 @@ export function clearOnboardingDraft(storage?: StorageLike | null): void {
     // Ignore storage removal errors in restricted browsing modes.
   }
 }
+
+export const PROFILE_PREFERENCE_STORAGE_KEY = 'arkhe.enterprise.profile.preference.v1';
+
+export type ProfileSaveResult = {
+  persisted: boolean;
+  error?: string;
+  appliedInSession?: boolean;
+};
+
+export type SearchableEnterpriseProfile = {
+  id?: string;
+  slug?: string;
+  name: string;
+  description?: string;
+  retention?: string;
+  keys?: string;
+  anchors?: string;
+};
+
+function normalizeProfileSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function filterEnterpriseProfiles<T extends SearchableEnterpriseProfile>(
+  profiles: readonly T[],
+  query: string,
+): T[] {
+  const normalizedQuery = normalizeProfileSearchText(query);
+  if (!normalizedQuery) return [...profiles];
+  return profiles.filter(profile => {
+    const searchableFields = [
+      profile.name,
+      profile.slug,
+      profile.id,
+      profile.description,
+      profile.retention,
+      profile.keys,
+      profile.anchors,
+    ];
+    return searchableFields.some(
+      field =>
+        typeof field === 'string' &&
+        normalizeProfileSearchText(field).includes(normalizedQuery),
+    );
+  });
+}
+
+export function persistProfilePreference(
+  preferences: { available: readonly string[]; active: string },
+  storage?: StorageLike | null,
+): ProfileSaveResult {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof globalThis.localStorage !== 'undefined'
+          ? globalThis.localStorage
+          : null;
+    if (!target) {
+      return {
+        persisted: false,
+        appliedInSession: true,
+        error: 'Armazenamento local indisponível no navegador.',
+      };
+    }
+    target.setItem(PROFILE_PREFERENCE_STORAGE_KEY, JSON.stringify(preferences));
+    return { persisted: true, appliedInSession: true };
+  } catch (err) {
+    const message =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : 'Não foi possível gravar as preferências no armazenamento local.';
+    return {
+      persisted: false,
+      appliedInSession: true,
+      error: message,
+    };
+  }
+}

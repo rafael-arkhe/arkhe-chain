@@ -12,12 +12,27 @@ import {
 import { api } from '@intra/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
 import type { User } from '@intra/lib/types';
-import { clearOnboardingDraft } from '@/lib/onboarding-draft';
+import {
+  clearOnboardingDraft,
+  filterEnterpriseProfiles,
+  persistProfilePreference,
+  PROFILE_PREFERENCE_STORAGE_KEY,
+  type ProfileSaveResult,
+  type SearchableEnterpriseProfile,
+} from '@/lib/onboarding-draft';
+
+export {
+  filterEnterpriseProfiles,
+  persistProfilePreference,
+  PROFILE_PREFERENCE_STORAGE_KEY,
+  type ProfileSaveResult,
+  type SearchableEnterpriseProfile,
+};
 
 type Context = {
   data: EnterpriseState;
   persona: Persona;
-  save: (value: Preferences) => void;
+  save: (value: Preferences) => Promise<ProfileSaveResult>;
   saving: boolean;
 };
 
@@ -158,6 +173,23 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       ),
   });
 
+  const savePreferences = async (value: Preferences): Promise<ProfileSaveResult> => {
+    try {
+      const saved = await mutation.mutateAsync(value);
+      return persistProfilePreference(saved);
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : 'Não foi possível salvar as preferências do perfil.';
+      return {
+        persisted: false,
+        appliedInSession: false,
+        error: message,
+      };
+    }
+  };
+
   if (userQuery.isPending) {
     return (
       <main className="loading" role="status">
@@ -238,7 +270,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           disabled={mutation.isPending}
           value={persona.id}
           onChange={event =>
-            mutation.mutate({ ...data.preferences, active: event.target.value })
+            void savePreferences({ ...data.preferences, active: event.target.value })
           }
         >
           {data.personas
@@ -276,7 +308,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
 
   return (
     <EnterpriseContext.Provider
-      value={{ data, persona, save: value => mutation.mutate(value), saving: mutation.isPending }}
+      value={{ data, persona, save: savePreferences, saving: mutation.isPending }}
     >
       <div className="ent-shell">
         <a className="skip" href="#conteudo">
