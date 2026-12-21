@@ -295,7 +295,6 @@ fn coverage_gaps_are_reported_separately_from_checkpoint_authenticity() {
 }
 
 #[test]
-#[allow(unexpected_cfgs)]
 fn rejects_legacy_profile_1_without_feature_flag_and_verifies_when_enabled() {
     let (mut e, k, a, v, t) = fixture();
     e.header.profile_id = PROFILE_ID_LEGACY_MLDSA44;

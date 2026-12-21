@@ -37,7 +37,15 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 10)
+        self.assertIn(
+            (
+                "arkhe-runtime",
+                "async_dispatch_e2e",
+                "postgres_concurrent_enqueue_and_work_status_e2e",
+            ),
+            {t.key for t in covered},
+        )
+        self.assertEqual(len(allowlisted), 9)
         self.assertIn(
             (
                 "arkhe-spdx-prover",
@@ -62,6 +70,14 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             gate.ALLOWLIST,
         )
+        self.assertNotIn(
+            (
+                "arkhe-runtime",
+                "async_dispatch_e2e",
+                "postgres_concurrent_enqueue_and_work_status_e2e",
+            ),
+            gate.ALLOWLIST,
+        )
         self.assertEqual(
             {t.function for t in allowlisted},
             {
@@ -73,7 +89,6 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
                 "bench_16_writers_16_readers_solana_swap_gateway",
                 "bench_concurrent_route_inference_and_chain_status",
-                "postgres_concurrent_enqueue_and_work_status_e2e",
                 "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
             },
         )
@@ -95,7 +110,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 10)
+            self.assertEqual(len(allowlisted), 9)
             self.assertGreaterEqual(len(covered), 41)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
@@ -114,6 +129,32 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                         "arkhe-runtime",
                         "pg_broker_postgres",
                         "crash_recovery_reconciles_or_escalates_uncertain_slots_with_monotonic_fence",
+                    ),
+                ],
+            )
+            self.assertEqual(gate.main(["--workflow", str(tmp_workflow)]), 1)
+
+    def test_fails_when_async_dispatch_e2e_removed_from_workflow(self):
+        workflow_text = gate.DEFAULT_CI_WORKFLOW.read_text(encoding="utf-8")
+        modified = "\n".join(
+            line for line in workflow_text.splitlines() if "async_dispatch_e2e" not in line
+        )
+        self.assertNotEqual(workflow_text, modified)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_workflow = Path(tmp) / "ci.yml"
+            tmp_workflow.write_text(modified, encoding="utf-8")
+
+            _, allowlisted, uncovered, stale = gate.evaluate_inventory(workflow_path=tmp_workflow)
+            self.assertEqual(stale, [])
+            self.assertEqual(len(allowlisted), 9)
+            self.assertEqual(
+                [(t.package, t.target, t.function) for t in uncovered],
+                [
+                    (
+                        "arkhe-runtime",
+                        "async_dispatch_e2e",
+                        "postgres_concurrent_enqueue_and_work_status_e2e",
                     ),
                 ],
             )

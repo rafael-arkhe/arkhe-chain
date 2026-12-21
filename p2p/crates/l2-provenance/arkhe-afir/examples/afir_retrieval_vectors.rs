@@ -5,8 +5,14 @@ use arkhe_afir::afir_retrieval::{
 };
 use arkhe_crypto::MlDsa65KeyPair;
 
+/// Semente determinística exclusiva para o vetor dourado de recuperação AFiR v1.
+const TEST_SEED: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+];
+
 fn main() {
-    let keypair = MlDsa65KeyPair::generate();
+    let keypair = MlDsa65KeyPair::from_seed(&TEST_SEED);
     let base_url = "https://api.eulerpool.com/api/1";
     let source_fp = source_fingerprint(base_url);
 
@@ -57,6 +63,8 @@ fn main() {
     let vector = serde_json::json!({
         "status": "PASS",
         "profile": "AFIR_RETRIEVAL_MLDSA65_V1",
+        "seed_hex": hex::encode(TEST_SEED),
+        "public_key_hex": hex::encode(&keypair.public.key_bytes),
         "receipt": receipt.to_json(),
         "verified_payload_hex": hex::encode(verified.payload()),
         "source_base_url": base_url,

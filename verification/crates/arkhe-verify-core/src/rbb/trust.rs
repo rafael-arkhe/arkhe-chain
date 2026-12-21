@@ -44,9 +44,8 @@ pub struct HybridKey {
     pub mldsa: Vec<u8>,
 }
 
-/// Verifies a hybrid Ed25519 + ML-DSA signature for an explicit [`SuiteId`]
-/// under an explicit [`SuitePolicy`], dispatching through
-/// `arkhe-verify-primitives`.
+/// Verifica assinatura híbrida Ed25519 + ML-DSA para um [`SuiteId`] explícito
+/// sob uma [`SuitePolicy`] explícita, delegando para [`crate::pqc::verify_mldsa_with_policy`].
 pub fn verify_hybrid_with_policy(
     key: &HybridKey,
     digest: &[u8; 32],
@@ -350,9 +349,9 @@ pub fn verify_attested_checkpoint(
     )
 }
 
-/// Verifies checkpoint identity, hybrid signatures and attested institutional/anchor binding
-/// under an explicit [`SuitePolicy`].
-/// Does not claim to verify a WER or MMR inclusion: use mmr::verify for those properties.
+/// Verifica identidade de checkpoint, assinaturas híbridas e vinculação atestada
+/// de instituição/âncora sob uma [`SuitePolicy`] explícita.
+/// Não reivindica verificação de inclusão WER ou MMR: utilize `mmr::verify` para essas propriedades.
 pub fn verify_attested_checkpoint_with_policy(
     env: &Envelope,
     keyset: &Keyset,
