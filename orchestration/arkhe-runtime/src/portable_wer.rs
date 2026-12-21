@@ -33,7 +33,7 @@ use sqlx::{PgPool, Row};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1533,8 +1533,7 @@ impl Drop for Lock {
 }
 
 fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<Mmr> {
-    let mut hashes = Vec::with_capacity(rows.len());
-    let mut accumulated = Mmr::new();
+    let mut mmr = Mmr::new();
     let mut historical_trust = trust.clone();
     historical_trust.checkpoint.minimum_leaf_count = 1;
     let mut seen_exec_ids = HashSet::with_capacity(rows.len());
@@ -1549,11 +1548,9 @@ fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<Mmr> {
         if idx > 0 && rows[idx - 1].checkpoint.issued_at > row.checkpoint.issued_at {
             return Err("checkpoint time regression".into());
         }
-        hashes.push(row.record_hash);
-        accumulated.append(row.record_hash.0);
-        let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
-        if row.checkpoint.root != mmr.root.0
-            || row.checkpoint.peaks != mmr.peaks.iter().map(|p| p.0).collect::<Vec<_>>()
+        mmr.append(row.record_hash.0);
+        if row.checkpoint.root != mmr.root()
+            || row.checkpoint.peaks != mmr.peaks()
             || row.checkpoint.covered_up_to != row.record_hash.0
         {
             return Err("journal prefix mismatch".into());
@@ -1564,7 +1561,7 @@ fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<Mmr> {
     } else if trust.checkpoint.minimum_leaf_count > 1 {
         return Err("journal below retained floor".into());
     }
-    Ok(accumulated)
+    Ok(mmr)
 }
 
 fn read_log_with_mmr(path: &Path, trust: &WerTrust) -> Result<(Vec<PortableWer>, Mmr)> {
@@ -1664,7 +1661,7 @@ async fn build_signed_bundle_from_peaks(
 /// TEE remote attestation, k-of-n external witnesses, and external timestamps.
 #[allow(clippy::too_many_arguments)]
 async fn build_signed_bundle(
-    existing_hashes: &[Digest32],
+    mut mmr: Mmr,
     intent: WorkIntent,
     worker: WorkerExecutionRecord,
     worker_signer: &dyn WerSigner,
@@ -1686,17 +1683,16 @@ async fn build_signed_bundle(
     signed_wer.verify_with_trust(trust, issued_at)?;
 
     let record_hash = signed_wer.record_hash();
-    let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
-    hashes.extend_from_slice(existing_hashes);
-    hashes.push(record_hash);
-    let mmr = rebuild(&hashes).map_err(|e| format!("{e:?}"))?;
+    let leaf_index = mmr.len();
+    mmr.append(record_hash.0);
+    let (root, proof) = mmr.root_and_proof(leaf_index).map_err(|e| e.to_string())?;
     let binding = CheckpointBinding {
         tenant_id: trust.checkpoint.tenant_id.clone(),
         stream_id: trust.checkpoint.stream_id.clone(),
-        leaf_count: mmr.leaf_count,
-        mmr_size: mmr.mmr_size,
-        root: mmr.root,
-        peaks: mmr.peaks,
+        leaf_count: mmr.leaf_count(),
+        mmr_size: mmr.node_count() as u64,
+        root: Digest32(root),
+        peaks: mmr.peaks().into_iter().map(Digest32).collect(),
         profile_digest: Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap()),
         covered_up_to: record_hash,
     };
@@ -1708,20 +1704,10 @@ async fn build_signed_bundle(
         checkpoint.timestamp_proof = Some(tsa.timestamp_checkpoint(&checkpoint).await?);
     }
 
-    let mut mmr_v2 = Mmr::new();
-    for h in &hashes {
-        mmr_v2.append(h.0);
-    }
-    let (root, proof) = mmr_v2
-        .root_and_proof(existing_hashes.len())
-        .map_err(|e| e.to_string())?;
-    if root != checkpoint.root {
-        return Err("MMR implementations disagree".into());
-    }
     let bundle = PortableWer {
         signed_wer,
         record_hash,
-        leaf_index: existing_hashes.len(),
+        leaf_index,
         proof,
         checkpoint,
         tee_attestation: None,
@@ -1751,7 +1737,7 @@ pub async fn append_with_signer(
         .open(&lock_path)
         .map_err(|e| format!("journal lock: {e}"))?;
     let _lock = Lock(lock_path);
-    let old = read_log(path, trust)?;
+    let (old, mmr) = read_log_with_mmr(path, trust)?;
     if old.len() >= MAX_LEAVES
         || old
             .iter()
@@ -1765,9 +1751,8 @@ pub async fn append_with_signer(
     {
         return Err("checkpoint time regression".into());
     }
-    let existing_hashes: Vec<Digest32> = old.iter().map(|r| r.record_hash).collect();
     let bundle = build_signed_bundle(
-        &existing_hashes,
+        mmr,
         intent,
         worker,
         worker_signer,
@@ -1791,8 +1776,22 @@ pub async fn append_with_signer(
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|e| e.to_string())?;
-    let rows = read_log(path, trust)?;
-    if rows.last().map(|r| r.record_hash) != Some(bundle.record_hash) {
+    let mut readback = Vec::with_capacity(bytes.len());
+    let mut verify_file = fs::File::open(path).map_err(|e| e.to_string())?;
+    verify_file
+        .seek(SeekFrom::Start(existing_len))
+        .and_then(|_| verify_file.read_to_end(&mut readback))
+        .map_err(|e| e.to_string())?;
+    if !readback.ends_with(b"\n") {
+        return Err("partial journal tail; manual recovery required".into());
+    }
+    let decoded: PortableWer =
+        serde_json::from_slice(&readback[..readback.len() - 1]).map_err(|e| e.to_string())?;
+    decoded.verify(trust)?;
+    if decoded.record_hash != bundle.record_hash
+        || decoded.leaf_index != bundle.leaf_index
+        || decoded.checkpoint.root != bundle.checkpoint.root
+    {
         return Err("journal readback mismatch".into());
     }
     Ok(bundle)
