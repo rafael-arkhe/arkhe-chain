@@ -14,10 +14,176 @@ import re
 import subprocess
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TOML_ERR_LINE_RE = re.compile(r"\(at line (\d+)")
+CI_PYTHON_GUARDRAIL_RE = re.compile(
+    r"\bpython3?\s+((?:tools/scripts|scripts(?:/ci)?)/(?:check_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_guard\.py))\b([^\n]*)"
+)
+CI_PARITY_DYNAMIC_TOKENS: tuple[str, ...] = (
+    "$",
+    "${{",
+    "/tmp/",
+    "--output",
+    "--emit-matrix",
+    "--base",
+    "--behavioral-report",
+    "--nightly-report",
+)
+
+
+@dataclass(frozen=True)
+class CiParityViolation:
+    """Violação de paridade CI-para-local espelhando a regra `[ci-parity]` do hub."""
+
+    file: str
+    line: int
+    script: str
+    target: str
+    message: str
+    category: str = "ci-parity"
+
+    def format_annotation(self) -> str:
+        return f"::error file={self.file},line={self.line}::[{self.category}] {self.message}"
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] in {"'", '"'}:
+        quote = text[0]
+        end_idx = text.find(quote, 1)
+        if end_idx != -1:
+            return text[1:end_idx]
+    if " #" in text:
+        text = text.split(" #", 1)[0].strip()
+    elif text.startswith("#"):
+        return ""
+    return text.strip("'\"")
+
+
+def _join_continued_lines(text: str) -> list[tuple[int, str]]:
+    """Une continuações de linha shell (`\\`) preservando o número de linha inicial (1-based)."""
+    joined: list[tuple[int, str]] = []
+    pending = ""
+    pending_line = 0
+
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if stripped.startswith("#"):
+            if pending:
+                joined.append((pending_line, pending))
+                pending = ""
+                pending_line = 0
+            continue
+        if pending:
+            combined = f"{pending} {stripped}"
+        else:
+            combined = stripped
+            pending_line = idx
+        if combined.endswith("\\"):
+            pending = combined[:-1].rstrip()
+        else:
+            joined.append((pending_line, combined))
+            pending = ""
+            pending_line = 0
+
+    if pending:
+        joined.append((pending_line, pending))
+    return joined
+
+
+def discover_ci_python_guardrails(
+    repo_root: Path,
+    workflows_rel: str = ".github/workflows",
+) -> dict[str, tuple[str, int]]:
+    """Descobre scripts Python rápidos de guardrail invocados em `.github/workflows/*.yml`."""
+    workflows_dir = repo_root / workflows_rel
+    discovered: dict[str, tuple[str, int]] = {}
+    if not workflows_dir.is_dir():
+        return discovered
+
+    for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+        if wf_path.suffix not in {".yml", ".yaml"}:
+            continue
+        wf_rel = wf_path.relative_to(repo_root).as_posix()
+        text = wf_path.read_text(encoding="utf-8")
+        for line_no, cmd_line in _join_continued_lines(text):
+            for match in CI_PYTHON_GUARDRAIL_RE.finditer(cmd_line):
+                script_rel = match.group(1)
+                rest = match.group(2)
+                if not (repo_root / script_rel).is_file():
+                    continue
+                if any(token in rest for token in CI_PARITY_DYNAMIC_TOKENS):
+                    continue
+                discovered.setdefault(script_rel, (wf_rel, line_no))
+
+    return discovered
+
+
+def _extract_precommit_entries(precommit_path: Path) -> list[str]:
+    entries: list[str] = []
+    if not precommit_path.is_file():
+        return entries
+    for raw_line in precommit_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("entry:"):
+            entries.append(_strip_yaml_scalar(stripped[len("entry:") :]))
+    return entries
+
+
+def check_ci_guardrail_parity(
+    repo_root: Path,
+    *,
+    workflows_rel: str = ".github/workflows",
+    precommit_rel: str = ".pre-commit-config.yaml",
+    agents_rel: str = "AGENTS.md",
+) -> list[CiParityViolation]:
+    """Verifica paridade `[ci-parity]` entre workflows de CI, `.pre-commit-config.yaml` e `AGENTS.md`."""
+    violations: list[CiParityViolation] = []
+    ci_scripts = discover_ci_python_guardrails(repo_root, workflows_rel)
+    if not ci_scripts:
+        return violations
+
+    precommit_entries = _extract_precommit_entries(repo_root / precommit_rel)
+    agents_path = repo_root / agents_rel
+    agents_text = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
+
+    for script_rel, (wf_rel, wf_line) in sorted(ci_scripts.items()):
+        in_precommit = any(script_rel in entry for entry in precommit_entries)
+        if not in_precommit:
+            violations.append(
+                CiParityViolation(
+                    file=wf_rel,
+                    line=wf_line,
+                    script=script_rel,
+                    target=precommit_rel,
+                    message=(
+                        f"Guardrail Python de CI '{script_rel}' não está registrado em "
+                        f"'{precommit_rel}'."
+                    ),
+                )
+            )
+
+        if script_rel not in agents_text:
+            violations.append(
+                CiParityViolation(
+                    file=wf_rel,
+                    line=wf_line,
+                    script=script_rel,
+                    target=agents_rel,
+                    message=(
+                        f"Guardrail Python de CI '{script_rel}' não está documentado em "
+                        f"'{agents_rel}'."
+                    ),
+                )
+            )
+
+    return violations
+
 
 PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
     ("architecture", [sys.executable, "scripts/check_architecture.py"]),
@@ -98,9 +264,7 @@ def main() -> int:
         )
         return 1
 
-    print(
-        f"ok: guardrail-preflight passed (toml-preflight + {len(PREFLIGHT_STEPS)} check(s))."
-    )
+    print(f"ok: guardrail-preflight passed (toml-preflight + {len(PREFLIGHT_STEPS)} check(s)).")
     return 0
 
 
