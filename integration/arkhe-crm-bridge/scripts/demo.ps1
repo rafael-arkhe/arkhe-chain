@@ -24,6 +24,7 @@ try {
     $requestPath = Join-Path $OutputDirectory 'request.json'
     $proofPath = Join-Path $OutputDirectory 'proof.json'
     $database = Join-Path $OutputDirectory 'bridge.db'
+    $witnessPath = Join-Path $OutputDirectory 'bridge.witness.json'
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     @{
         schema = 2; log_id = 'demo-log'; bridge_public_key = "$bridgePublic"
@@ -36,12 +37,12 @@ try {
         issued_at = $now; expires_at = $now + 300; record = $record
     } | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 $eventPath
     Invoke-Bridge @('sign', '--input', $eventPath, '--secret', $producerSecret) | Set-Content -Encoding utf8 $requestPath
-    $anchorArgs = @('anchor', '--input', $requestPath, '--database', $database, '--policy', $policyPath, '--secret', $bridgeSecret)
+    $anchorArgs = @('anchor', '--input', $requestPath, '--database', $database, '--witness', $witnessPath, '--policy', $policyPath, '--secret', $bridgeSecret)
     Invoke-Bridge $anchorArgs | Set-Content -Encoding utf8 $proofPath
     $verified = Invoke-Bridge @('verify', '--proof', $proofPath, '--policy', $policyPath)
     $retry = Invoke-Bridge $anchorArgs
     if (($retry -join "`n") -ne ((Get-Content $proofPath) -join "`n")) { throw 'Retry changed the committed proof' }
-    $exported = Invoke-Bridge @('export', '--event-id', 'demo-event-1', '--database', $database, '--policy', $policyPath)
+    $exported = Invoke-Bridge @('export', '--event-id', 'demo-event-1', '--database', $database, '--witness', $witnessPath, '--policy', $policyPath)
     if (($exported -join "`n") -ne ((Get-Content $proofPath) -join "`n")) { throw 'Export differs from committed proof' }
     Write-Output "Verification: $verified; exact retry and export matched. Artifacts: $OutputDirectory"
 } finally { Pop-Location }

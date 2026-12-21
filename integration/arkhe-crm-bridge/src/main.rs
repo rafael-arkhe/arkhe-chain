@@ -3,14 +3,19 @@ use arkhe_crm_bridge_cli::{
     salesforce::WriteIntent,
     storage::Store,
     v2::{self, Bundle, Event, Policy, Request},
+    witness::FileCheckpointWitness,
 };
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
+
+const WITNESS_ENV_VAR: &str = "ARKHE_CRM_WITNESS_PATH";
+const ERR_WITNESS_REQUIRED: &str = "ERR_WITNESS_REQUIRED";
 
 #[derive(Parser)]
 #[command(about = "Signed CRM provenance bridge, protocol v2")]
@@ -104,6 +109,40 @@ fn print<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
+fn resolve_witness_path(cli_witness: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(path) = cli_witness {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty(),
+            "{ERR_WITNESS_REQUIRED}: caminho da testemunha externa (--witness) não pode ser vazio"
+        );
+        return Ok(Some(path));
+    }
+    match std::env::var_os(WITNESS_ENV_VAR) {
+        Some(value) => {
+            anyhow::ensure!(
+                !value.is_empty() && !value.to_string_lossy().trim().is_empty(),
+                "{ERR_WITNESS_REQUIRED}: variável {WITNESS_ENV_VAR} não pode ser vazia"
+            );
+            Ok(Some(PathBuf::from(value)))
+        }
+        None => Ok(None),
+    }
+}
+fn open_store_with_policy(
+    database: &Path,
+    witness_path: Option<PathBuf>,
+    allow_unwitnessed: bool,
+) -> Result<Store> {
+    if let Some(path) = resolve_witness_path(witness_path)? {
+        let witness = Arc::new(FileCheckpointWitness::new(path));
+        return Store::open_with_witness(database, witness);
+    }
+    anyhow::ensure!(
+        allow_unwitnessed,
+        "{ERR_WITNESS_REQUIRED}: --witness ou {WITNESS_ENV_VAR} é obrigatório em modo fail-closed (use --allow-unwitnessed-dev apenas em desenvolvimento local)"
+    );
+    Store::open(database)
+}
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::SignWrite {
@@ -167,14 +206,15 @@ fn main() -> Result<()> {
             database,
             policy,
             secret,
-            witness: _witness,
-            allow_unwitnessed_dev: _allow_unwitnessed_dev,
+            witness,
+            allow_unwitnessed_dev,
         } => {
             let policy: Policy = read(policy)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            print(&Store::open(&database)?.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
+            let mut store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            print(&store.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
         }
         Command::Verify { proof, policy } => {
             v2::verify(&read::<Bundle>(proof)?, &read::<Policy>(policy)?)?;
@@ -184,9 +224,12 @@ fn main() -> Result<()> {
             event_id,
             database,
             policy,
-            witness: _witness,
-            allow_unwitnessed_dev: _allow_unwitnessed_dev,
-        } => print(&Store::open(&database)?.export(&event_id, &read::<Policy>(policy)?)?)?,
+            witness,
+            allow_unwitnessed_dev,
+        } => {
+            let store = open_store_with_policy(&database, witness, allow_unwitnessed_dev)?;
+            print(&store.export(&event_id, &read::<Policy>(policy)?)?)?;
+        }
     }
     Ok(())
 }
