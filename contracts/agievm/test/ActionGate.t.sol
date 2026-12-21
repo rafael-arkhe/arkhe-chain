@@ -1298,7 +1298,8 @@ contract ActionGateTest is Test {
             planId: bytes32(0),
             stepIndex: 0,
             parentReceiptHash: bytes32(0),
-            policyEpoch: safetyPlane.currentPolicyEpoch().epochId
+            policyEpoch: safetyPlane.currentPolicyEpoch().epochId,
+            preregManifestDigest: bytes32(0)
         });
         messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
