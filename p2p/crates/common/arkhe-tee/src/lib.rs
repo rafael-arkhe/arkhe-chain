@@ -43,6 +43,8 @@ pub mod collateral_cache;
 pub mod error;
 #[cfg(feature = "tdx")]
 pub mod invariant;
+#[cfg(feature = "model-attestation")]
+pub mod model_attestation;
 #[cfg(feature = "tdx")]
 pub mod quote_meta;
 pub mod report_data;
@@ -73,6 +75,11 @@ pub use collateral_cache::{
 #[cfg(feature = "tdx")]
 pub use dcap_qvl::QuoteCollateralV3;
 pub use error::{TeeError, TeeResult};
+#[cfg(feature = "model-attestation")]
+pub use model_attestation::{
+    parse_expected_model_digest, ModelAttestation, ModelAttestationError, ModelAttestationPolicy,
+    SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+};
 #[cfg(feature = "tdx")]
 pub use quote_meta::{parse_tdx_quote, TdReportKind, TdxQuoteMetadata, TEE_TYPE_SGX, TEE_TYPE_TDX};
 pub use report_data::{

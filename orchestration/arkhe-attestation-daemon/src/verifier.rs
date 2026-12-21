@@ -33,6 +33,7 @@ use arkhe_kernel::{
     },
     constitutional::default_constitutional_enforcer,
 };
+use arkhe_tee::{Digest32 as TeeDigest32, ModelAttestation, ModelAttestationPolicy};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -202,6 +203,11 @@ pub struct AttestationRequest {
     pub now_epoch: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocsp_freshness_envelope: Option<OcspFreshnessEnvelope>,
+    /// Atestação criptográfica opcional do estado do modelo em runtime (`base_model_sha256`,
+    /// `active_adapters` assinados com Ed25519 e `memory_patch_guard_enabled`).
+    /// Obrigatória em modo fail-closed quando `--expected-model-digest` está configurado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_attestation: Option<ModelAttestation>,
 }
 
 /// Telemetria canônica calculada internamente pelo serviço verificador isolado.
@@ -245,6 +251,8 @@ pub enum VerifierError {
         "FAIL_CLOSED: envelope de frescor/revogação OCSP/C2PA ausente, revogado ou expirado: {0}"
     )]
     StaleOrMissingRevocationEnvelope(String),
+    #[error("FAIL_CLOSED: atestação de modelo rejeitada: {0}")]
+    ModelAttestationRejected(String),
     #[error("FAIL_CLOSED: erro de assinatura da atestação: {0}")]
     Signing(String),
     #[error(transparent)]
@@ -261,6 +269,7 @@ pub struct IsolatedAttestationService {
     agi_gate: AgiGateBinding,
     enforcer: ConstitutionalEnforcer,
     max_epoch_window_secs: i64,
+    model_attestation_policy: ModelAttestationPolicy,
 }
 
 impl IsolatedAttestationService {
@@ -277,6 +286,7 @@ impl IsolatedAttestationService {
             agi_gate: AgiGateBinding::from_env_if_configured(),
             enforcer: default_constitutional_enforcer(),
             max_epoch_window_secs: max_epoch_window_secs.max(1),
+            model_attestation_policy: ModelAttestationPolicy::default(),
         }
     }
 
@@ -284,6 +294,30 @@ impl IsolatedAttestationService {
     pub fn with_agi_gate(mut self, agi_gate: AgiGateBinding) -> Self {
         self.agi_gate = agi_gate;
         self
+    }
+
+    /// Configura a política explícita de verificação de [`ModelAttestation`].
+    pub fn with_model_attestation_policy(mut self, policy: ModelAttestationPolicy) -> Self {
+        self.model_attestation_policy = policy;
+        self
+    }
+
+    /// Configura o digest SHA-256 esperado do modelo base (`--expected-model-digest`),
+    /// tornando [`ModelAttestation`] obrigatório em modo fail-closed.
+    pub fn with_expected_model_digest(
+        mut self,
+        expected_model_digest: TeeDigest32,
+    ) -> Result<Self, VerifierError> {
+        self.model_attestation_policy =
+            ModelAttestationPolicy::with_expected_model_digest(expected_model_digest)
+                .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))?;
+        Ok(self)
+    }
+
+    /// Retorna a política de verificação de [`ModelAttestation`] atualmente configurada.
+    #[must_use]
+    pub fn model_attestation_policy(&self) -> &ModelAttestationPolicy {
+        &self.model_attestation_policy
     }
 
     /// Retorna somente a chave pública Ed25519 para configuração no `ContainmentGate`.

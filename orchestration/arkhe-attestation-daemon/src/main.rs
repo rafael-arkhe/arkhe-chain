@@ -70,6 +70,10 @@ struct Args {
     /// Endereço loopback opcional para expor `/metrics` Prometheus (ex.: `127.0.0.1:9107`; env `ARKHE_ATTESTATION_METRICS_BIND`).
     #[arg(long)]
     metrics_bind: Option<String>,
+    /// Resumo SHA-256 esperado do modelo base (64 caracteres hexadecimais, opcionalmente com prefixo `sha256:` ou `0x`).
+    /// Quando informado, exige `ModelAttestation` válido em modo fail-closed em toda requisição.
+    #[arg(long = "expected-model-digest")]
+    expected_model_digest: Option<String>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {

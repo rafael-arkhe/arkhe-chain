@@ -476,6 +476,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await
@@ -576,6 +577,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await
@@ -689,6 +691,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await
@@ -722,6 +725,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await
@@ -760,6 +764,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await
@@ -792,6 +797,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_staleness_secs: 60,
                 revocation_status: OcspRevocationStatus::Good,
             }),
+            model_attestation: None,
         },
     )
     .await

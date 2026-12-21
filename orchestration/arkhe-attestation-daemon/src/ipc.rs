@@ -331,6 +331,7 @@ pub enum AttestationIpcErrorCode {
     MmrPersistenceIo,
     CoiViolation,
     ConflictOfInterestRejected,
+    ModelAttestationRejected,
     AttestationRejected,
     SerializationError,
 }
