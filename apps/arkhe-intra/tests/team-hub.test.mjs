@@ -25,6 +25,14 @@ const {
   parseBulkInviteInput,
   formatIssuedInvitesBulkCopy,
 } = await import('../lib/client.ts');
+const {
+  DEFAULT_TEAM_HUB_QUERY,
+  TEAM_MEMBERS_CSV_HEADERS,
+  parseTeamHubQuery,
+  serializeTeamHubQuery,
+  applyTeamHubFilterChange,
+  formatTeamMembersCsv,
+} = await import('../lib/team-hub-view.ts');
 
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
 const ownerKey = readFileSync(join(dataDir, 'owner.private.pem'));
@@ -424,4 +432,168 @@ test('formatIssuedInvitesBulkCopy formats safe #token= links without query strin
     assert.equal(parsed.search, '');
     assert.ok(parsed.hash.startsWith('#token='));
   }
+});
+
+test('parseTeamHubQuery parses valid query params and falls back safely on invalid values', () => {
+  assert.deepEqual(parseTeamHubQuery(''), DEFAULT_TEAM_HUB_QUERY);
+  assert.deepEqual(parseTeamHubQuery(null), DEFAULT_TEAM_HUB_QUERY);
+
+  const valid = parseTeamHubQuery(
+    new URLSearchParams('tab=invitations&q=%20ana%40corp.com%20&role=reviewer&status=revoked&page=3'),
+  );
+  assert.deepEqual(valid, {
+    tab: 'invitations',
+    q: 'ana@corp.com',
+    role: 'reviewer',
+    status: 'revoked',
+    page: 3,
+  });
+
+  const activations = parseTeamHubQuery('?tab=ACTIVATIONS&role=OWNER&status=ACTIVE&page=2');
+  assert.deepEqual(activations, {
+    tab: 'activations',
+    q: '',
+    role: 'owner',
+    status: 'active',
+    page: 2,
+  });
+
+  const invalid = parseTeamHubQuery(
+    'tab=unknown&role=superadmin&status=deleted&page=0',
+  );
+  assert.deepEqual(invalid, DEFAULT_TEAM_HUB_QUERY);
+
+  assert.equal(parseTeamHubQuery('page=-2').page, 1);
+  assert.equal(parseTeamHubQuery('page=abc').page, 1);
+  assert.equal(parseTeamHubQuery('page=1.5').page, 1);
+  assert.equal(parseTeamHubQuery('page=99999').page, 1);
+});
+
+test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets page on filter change', () => {
+  assert.equal(serializeTeamHubQuery(DEFAULT_TEAM_HUB_QUERY), '');
+
+  const serialized = serializeTeamHubQuery({
+    tab: 'activations',
+    q: '  maria@corp.com  ',
+    role: 'author',
+    status: 'active',
+    page: 4,
+  });
+  assert.equal(serialized, 'tab=activations&q=maria%40corp.com&role=author&status=active&page=4');
+
+  // Round-trip through parseTeamHubQuery
+  assert.deepEqual(parseTeamHubQuery(serialized), {
+    tab: 'activations',
+    q: 'maria@corp.com',
+    role: 'author',
+    status: 'active',
+    page: 4,
+  });
+
+  // Invalid values fall back to defaults and are omitted
+  assert.equal(
+    serializeTeamHubQuery({
+      tab: 'invalid-tab',
+      q: '   ',
+      role: 'root',
+      status: 'archived',
+      page: -10,
+    }),
+    '',
+  );
+
+  // Changing any member filter (q, role, status) resets page to 1
+  const previous = {
+    tab: 'members',
+    q: 'ana',
+    role: 'author',
+    status: 'active',
+    page: 3,
+  };
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, role: 'reviewer' }, previous),
+    'q=ana&role=reviewer&status=active',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, status: 'revoked' }, previous),
+    'q=ana&role=author&status=revoked',
+  );
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, q: 'bruno' }, previous),
+    'q=bruno&role=author&status=active',
+  );
+
+  // Changing only tab preserves page when filters are unchanged
+  assert.equal(
+    serializeTeamHubQuery({ ...previous, tab: 'invitations' }, previous),
+    'tab=invitations&q=ana&role=author&status=active&page=3',
+  );
+
+  // applyTeamHubFilterChange resets page to 1 when filters change
+  assert.deepEqual(
+    applyTeamHubFilterChange(previous, { role: 'owner' }),
+    {
+      tab: 'members',
+      q: 'ana',
+      role: 'owner',
+      status: 'active',
+      page: 1,
+    },
+  );
+  assert.deepEqual(
+    applyTeamHubFilterChange(previous, { page: 5 }),
+    {
+      tab: 'members',
+      q: 'ana',
+      role: 'author',
+      status: 'active',
+      page: 5,
+    },
+  );
+});
+
+test('formatTeamMembersCsv outputs expected columns, pt-BR labels, and neutralizes CSV formula injection', () => {
+  const csv = formatTeamMembersCsv([
+    {
+      name: 'Ana, "Líder"',
+      email: 'ana@corp.com',
+      role: 'owner',
+      status: 'active',
+      fingerprint: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    },
+    {
+      name: '=HYPERLINK("http://evil.test","Clique")',
+      email: '+cmd@corp.com',
+      role: 'reviewer',
+      status: 'revoked',
+      fingerprint: '-deadbeef',
+    },
+    {
+      name: '@admin',
+      email: '\t=1+1@corp.com',
+      role: 'author',
+      status: 'active',
+      fingerprint: 'b3fingerprint001',
+    },
+  ]);
+
+  const lines = csv.split('\r\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], TEAM_MEMBERS_CSV_HEADERS.join(','));
+  assert.equal(lines[0], 'Nome,E-mail,Papel,Status,Impressão digital BLAKE3');
+  assert.equal(
+    lines[1],
+    '"Ana, ""Líder""",ana@corp.com,Governança,Ativa,a1b2c3d4e5f60718293a4b5c6d7e8f90',
+  );
+  assert.equal(
+    lines[2],
+    `"'=HYPERLINK(""http://evil.test"",""Clique"")",'+cmd@corp.com,Revisão,Revogada,'-deadbeef`,
+  );
+  assert.equal(
+    lines[3],
+    `'@admin,'\t=1+1@corp.com,Autoria,Ativa,b3fingerprint001`,
+  );
+
+  // Empty directory still emits the header row
+  assert.equal(formatTeamMembersCsv([]), 'Nome,E-mail,Papel,Status,Impressão digital BLAKE3');
 });
