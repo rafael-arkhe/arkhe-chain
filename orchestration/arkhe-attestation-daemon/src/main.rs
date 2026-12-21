@@ -11,12 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arkhe_attestation_daemon::{
     serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
     AttestationLedger, EvidentialService, EvidentialSigningKey, FileAnchorStore,
-    IsolatedAttestationService, PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT,
-    DEFAULT_WINDOW_SECS,
+    IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy, PersistedFormalState,
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 
 #[derive(Debug, Parser)]
@@ -178,11 +178,38 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let service = Arc::new(IsolatedAttestationService::new(
-        signing_key,
-        ledger,
-        args.window_secs,
-    ));
+    let mut service = IsolatedAttestationService::new(signing_key, ledger, args.window_secs);
+    if !args.trusted_adapter_pubkeys.is_empty() && args.expected_model_digest.is_none() {
+        return Err(
+            "FAIL_CLOSED: --trusted-adapter-pubkey exige --expected-model-digest configurado"
+                .into(),
+        );
+    }
+    if let Some(expected_digest) = args.expected_model_digest.as_deref() {
+        let mut policy = ModelAttestationPolicy::from_expected_digest_hex(expected_digest)
+            .map_err(|err| format!("FAIL_CLOSED: --expected-model-digest inválido: {err}"))?;
+        for raw_key in &args.trusted_adapter_pubkeys {
+            let bytes = hex::decode(raw_key.trim()).map_err(|err| {
+                format!("FAIL_CLOSED: --trusted-adapter-pubkey hexadecimal inválido: {err}")
+            })?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                "FAIL_CLOSED: --trusted-adapter-pubkey deve ter exatamente 32 bytes (64 caracteres hex)"
+                    .to_string()
+            })?;
+            let vk = VerifyingKey::from_bytes(&arr).map_err(|err| {
+                format!("FAIL_CLOSED: ponto Ed25519 inválido em --trusted-adapter-pubkey: {err}")
+            })?;
+            if vk.is_weak() {
+                return Err(
+                    "FAIL_CLOSED: chave Ed25519 de ordem fraca rejeitada em --trusted-adapter-pubkey"
+                        .into(),
+                );
+            }
+            policy = policy.with_trusted_adapter_key(vk);
+        }
+        service = service.with_model_attestation_policy(policy);
+    }
+    let service = Arc::new(service);
     let vk_hex = hex::encode(service.verifying_key().to_bytes());
     tracing::info!(
         socket = %args.socket.display(),

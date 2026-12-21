@@ -147,11 +147,80 @@ impl SignedModelAdapter {
     /// Verifica a assinatura Ed25519 e a confiabilidade da chave do adaptador em modo fail-closed.
     pub fn verify(
         &self,
-        _base_model_sha256: &str,
-        _trusted_adapter_keys: &[VerifyingKey],
+        base_model_sha256: &str,
+        trusted_adapter_keys: &[VerifyingKey],
     ) -> Result<(), VerifierError> {
-        // Implementado no Commit 2.
-        Ok(())
+        if self.adapter_id.trim().is_empty() {
+            return Err(VerifierError::ModelAttestationRejected(
+                "adapter_id vazio ou ausente em active_adapters".into(),
+            ));
+        }
+
+        let _ = parse_expected_model_digest_hex(&self.adapter_sha256)?;
+
+        let signer_vk_bytes = hex::decode(self.signer_pubkey_hex.trim()).map_err(|err| {
+            VerifierError::ModelAttestationRejected(format!(
+                "signer_pubkey_hex inválido para adaptador '{}': {err}",
+                self.adapter_id
+            ))
+        })?;
+        let signer_vk_arr: [u8; 32] = signer_vk_bytes.try_into().map_err(|_| {
+            VerifierError::ModelAttestationRejected(format!(
+                "signer_pubkey_hex do adaptador '{}' deve ter exatamente 32 bytes (64 caracteres hex)",
+                self.adapter_id
+            ))
+        })?;
+        let signer_vk = VerifyingKey::from_bytes(&signer_vk_arr).map_err(|err| {
+            VerifierError::ModelAttestationRejected(format!(
+                "ponto Ed25519 inválido em signer_pubkey_hex do adaptador '{}': {err}",
+                self.adapter_id
+            ))
+        })?;
+        if signer_vk.is_weak() {
+            return Err(VerifierError::ModelAttestationRejected(format!(
+                "chave pública Ed25519 de ordem fraca rejeitada para adaptador '{}'",
+                self.adapter_id
+            )));
+        }
+
+        let is_trusted = trusted_adapter_keys
+            .iter()
+            .any(|trusted| trusted.to_bytes() == signer_vk.to_bytes());
+        if !is_trusted {
+            return Err(VerifierError::ModelAttestationRejected(format!(
+                "chave pública Ed25519 do adaptador '{}' não consta em trusted_adapter_keys",
+                self.adapter_id
+            )));
+        }
+
+        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|err| {
+            VerifierError::ModelAttestationRejected(format!(
+                "assinatura Ed25519 malformada para adaptador '{}': {err}",
+                self.adapter_id
+            ))
+        })?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            VerifierError::ModelAttestationRejected(format!(
+                "assinatura Ed25519 do adaptador '{}' deve ter exatamente 64 bytes (128 caracteres hex)",
+                self.adapter_id
+            ))
+        })?;
+        let signature = Signature::from_bytes(&sig_arr);
+
+        let digest = Self::signing_digest(
+            base_model_sha256,
+            &self.adapter_id,
+            &self.adapter_sha256,
+            &signer_vk,
+        )?;
+        signer_vk
+            .verify_strict(&digest.0, &signature)
+            .map_err(|err| {
+                VerifierError::ModelAttestationRejected(format!(
+                    "assinatura Ed25519 inválida para adaptador '{}': {err}",
+                    self.adapter_id
+                ))
+            })
     }
 }
 
@@ -216,8 +285,26 @@ impl ModelAttestationPolicy {
 impl ModelAttestation {
     /// Valida em modo fail-closed o digest do modelo base frente a `policy.expected_model_digest`,
     /// todas as assinaturas Ed25519 em `active_adapters` e `memory_patch_guard_enabled == true`.
-    pub fn validate(&self, _policy: &ModelAttestationPolicy) -> Result<(), VerifierError> {
-        // Implementado no Commit 2.
+    pub fn validate(&self, policy: &ModelAttestationPolicy) -> Result<(), VerifierError> {
+        if !self.memory_patch_guard_enabled {
+            return Err(VerifierError::ModelAttestationRejected(
+                "memory_patch_guard_enabled está desabilitado (false); proteção contra patching de pesos em memória é obrigatória".into(),
+            ));
+        }
+
+        let actual_digest = parse_expected_model_digest_hex(&self.base_model_sha256)?;
+        if actual_digest != policy.expected_model_digest {
+            return Err(VerifierError::ModelAttestationRejected(format!(
+                "divergência de base_model_sha256: esperado={}, recebido={}",
+                policy.expected_model_digest_hex(),
+                hex::encode(actual_digest)
+            )));
+        }
+
+        for adapter in &self.active_adapters {
+            adapter.verify(&self.base_model_sha256, &policy.trusted_adapter_keys)?;
+        }
+
         Ok(())
     }
 }
@@ -540,6 +627,19 @@ impl IsolatedAttestationService {
             )
         })?;
         ocsp_envelope.validate(now_epoch)?;
+
+        // 1c. Validar integridade do modelo base, adaptadores Ed25519 e guarda de memória (fail-closed).
+        let model_policy = self.model_attestation_policy.as_ref().ok_or_else(|| {
+            VerifierError::ModelAttestationRejected(
+                "política de atestação de modelo (--expected-model-digest) não configurada no verificador".into(),
+            )
+        })?;
+        let model_attestation = req.model_attestation.as_ref().ok_or_else(|| {
+            VerifierError::ModelAttestationRejected(
+                "ModelAttestation ausente na requisição de inferência".into(),
+            )
+        })?;
+        model_attestation.validate(model_policy)?;
 
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self
