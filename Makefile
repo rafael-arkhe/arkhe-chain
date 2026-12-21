@@ -1,8 +1,21 @@
-.PHONY: doctor bootstrap verify-static verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check
+.PHONY: doctor bootstrap verify-static verify-kernel fmt test cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor
 RUNTIME_ARGS ?= --engine docker
+SCAFFOLD_ARGS ?=
 
 doctor:
 	python3 scripts/dev_doctor.py
+
+scaffold-doctor:
+	python3 scripts/scaffold.py doctor
+
+scaffold-rust:
+	python3 scripts/scaffold.py rust $(SCAFFOLD_ARGS)
+
+scaffold-python:
+	python3 scripts/scaffold.py python $(SCAFFOLD_ARGS)
+
+scaffold-update:
+	python3 scripts/scaffold.py update $(SCAFFOLD_ARGS)
 
 bootstrap: doctor
 	uv sync --frozen
