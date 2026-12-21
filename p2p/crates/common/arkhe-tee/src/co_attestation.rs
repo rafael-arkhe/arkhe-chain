@@ -303,13 +303,14 @@ pub struct TeeCoAttestationBundle {
     pub issued_at_secs: u64,
 }
 
-/// Deriva o `report_data` canônico V2 de 64 bytes vinculando `scheme_tag`,
+/// Deriva o `report_data` V2 de 64 bytes sem `workload_id`, vinculando `scheme_tag`,
 /// `action_digest` e `proof_digest`:
 /// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`
 /// nos primeiros 32 bytes, preenchido com zeros nos 32 bytes finais.
 ///
-/// Compatível byte-a-byte com o pré-compilado nativo `sha256` (0x02) da EVM em
-/// `WavsSgxTeeVerifier.sol` e com `proof-scheme-router` em CosmWasm.
+/// Atenção: esta variante omite `workload_id` e **não** substitui a variante com
+/// vínculo de `workload_id` ([`derive_co_attestation_report_data_with_workload_bytes`]),
+/// exigida em `WavsSgxTeeVerifier.sol` (EVM) e em `proof-scheme-router` (CosmWasm).
 pub fn derive_co_attestation_report_data_bytes(
     scheme_tag: &[u8],
     action_digest: &[u8; 32],
@@ -325,6 +326,48 @@ pub fn derive_co_attestation_report_data_bytes(
     let mut out = [0u8; REPORT_DATA_LEN];
     out[..32].copy_from_slice(&digest);
     out
+}
+
+/// Deriva o `report_data` canônico V2 de 64 bytes com vínculo explícito de `workload_id`:
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest || workload_id)`
+/// nos primeiros 32 bytes, preenchido com zeros nos 32 bytes finais.
+///
+/// Compatível byte-a-byte com o pré-compilado nativo `sha256` (0x02) da EVM em
+/// `WavsSgxTeeVerifier.sol` (`computeReportDataDigest` / `computeReportDataDigestByTag`)
+/// e com `proof-scheme-router` em CosmWasm.
+pub fn derive_co_attestation_report_data_with_workload_bytes(
+    scheme_tag: &[u8],
+    action_digest: &[u8; 32],
+    proof_digest: &[u8; 32],
+    workload_id: &[u8; 32],
+) -> [u8; REPORT_DATA_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(CO_ATTESTATION_DOMAIN);
+    hasher.update(scheme_tag);
+    hasher.update(action_digest);
+    hasher.update(proof_digest);
+    hasher.update(workload_id);
+    let digest = hasher.finalize();
+
+    let mut out = [0u8; REPORT_DATA_LEN];
+    out[..32].copy_from_slice(&digest);
+    out
+}
+
+/// Deriva o `report_data` canônico V2 de 64 bytes com vínculo explícito de `workload_id`
+/// para um [`ProofSchemeId`], `action_digest`, `proof_digest` e `workload_id`.
+pub fn derive_co_attestation_report_data_with_workload(
+    scheme: ProofSchemeId,
+    action_digest: &Digest32,
+    proof_digest: &Digest32,
+    workload_id: &Digest32,
+) -> [u8; REPORT_DATA_LEN] {
+    derive_co_attestation_report_data_with_workload_bytes(
+        scheme.as_tag().as_bytes(),
+        action_digest.as_bytes(),
+        proof_digest.as_bytes(),
+        workload_id.as_bytes(),
+    )
 }
 
 /// Deriva o `report_data` canônico V2 de 64 bytes para um [`ProofSchemeId`],
