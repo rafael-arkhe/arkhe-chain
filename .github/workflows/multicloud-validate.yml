@@ -137,6 +137,9 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true > "/tmp/arkhe-$cloud-hpa.yaml"
+            grep -q "kind: HorizontalPodAutoscaler" "/tmp/arkhe-$cloud-hpa.yaml"
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
               --set image.repository=example/arkhe \
               --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -207,6 +210,11 @@ jobs:
           # Negative check: wildcard identity MUST fail helm template
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set 'admissionPolicy.authorities[0].keyless.identities[0].subject=https://github.com/rafael-arkhe/*' >/dev/null 2>&1; then
             echo "FAIL: helm template unexpectedly accepted wildcard identity" >&2
+            exit 1
+          fi
+          # Negative check: autoscaling with maxReplicas < minReplicas MUST fail helm template
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true --set autoscaling.minReplicas=5 --set autoscaling.maxReplicas=3 >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted maxReplicas < minReplicas" >&2
             exit 1
           fi
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
