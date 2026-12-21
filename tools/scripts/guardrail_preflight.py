@@ -10,6 +10,7 @@ Uses only the Python 3.10+ standard library.
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -245,15 +246,54 @@ def validate_cargo_tomls(root: Path) -> int:
     return 0
 
 
-def main() -> int:
+def validate_ci_guardrail_parity(root: Path) -> int:
+    violations = check_ci_guardrail_parity(root)
+    if violations:
+        for violation in violations:
+            print(violation.format_annotation(), file=sys.stderr)
+        print(
+            f"FAIL: ci-parity found {len(violations)} violation(s).",
+            file=sys.stderr,
+        )
+        return 1
+    discovered = discover_ci_python_guardrails(root)
+    print(f"ok: ci-parity validated {len(discovered)} CI Python guardrail script(s).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Unified fast local preflight gate for rafael-arkhe/arkhe-chain."
+    )
+    parser.add_argument(
+        "--root",
+        default=str(ROOT),
+        help="Repository root path (defaults to current repository root).",
+    )
+    parser.add_argument(
+        "--only-ci-parity",
+        action="store_true",
+        help="Run only the local [ci-parity] check and exit.",
+    )
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+
+    if args.only_ci_parity:
+        print("[guardrail-preflight] running ci-parity...")
+        return validate_ci_guardrail_parity(root)
+
     print("[guardrail-preflight] running toml-preflight...")
-    if validate_cargo_tomls(ROOT) != 0:
+    if validate_cargo_tomls(root) != 0:
+        return 1
+
+    print("[guardrail-preflight] running ci-parity...")
+    if validate_ci_guardrail_parity(root) != 0:
         return 1
 
     failed: list[str] = []
     for name, cmd in PREFLIGHT_STEPS:
         print(f"[guardrail-preflight] running {name}...")
-        proc = subprocess.run(cmd, cwd=ROOT, check=False)
+        proc = subprocess.run(cmd, cwd=root, check=False)
         if proc.returncode != 0:
             failed.append(name)
 
@@ -264,7 +304,9 @@ def main() -> int:
         )
         return 1
 
-    print(f"ok: guardrail-preflight passed (toml-preflight + {len(PREFLIGHT_STEPS)} check(s)).")
+    print(
+        f"ok: guardrail-preflight passed (toml-preflight + ci-parity + {len(PREFLIGHT_STEPS)} check(s))."
+    )
     return 0
 
 

@@ -87,6 +87,21 @@ repos:
         entry: python3 scripts/check_formal_lockfile.py
         language: system
         pass_filenames: false
+      - id: check-binary-hardening
+        name: Verificador de hardening binário (Full RELRO, PIE, NX) em .cargo/config.toml
+        entry: python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+        language: system
+        pass_filenames: false
+      - id: check-sensitive-port-exposure
+        name: Verificador de exposição de portas sensíveis em manifestos Compose e Kubernetes
+        entry: python3 scripts/check_sensitive_port_exposure.py
+        language: system
+        pass_filenames: false
+      - id: check-sql-migrations-zero-downtime
+        name: Verificador de migrações SQL PostgreSQL zero-downtime
+        entry: python3 scripts/check_sql_migrations_zero_downtime.py
+        language: system
+        pass_filenames: false
       - id: python-undefined-names
         name: Verificador estático de nomes indefinidos em scripts Python
         entry: python3 scripts/check_python_undefined_names.py
