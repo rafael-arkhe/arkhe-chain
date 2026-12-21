@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Auditor automático de gargalos da fila de PRs nos 5 repositórios Arkhe.
 
-Contrato de interface e limiares de SLA para detecção de:
+Detecta e classifica gargalos operacionais de entrega:
 - CONFLICTING: PR com conflito de merge (`dirty` / `CONFLICTING` / `mergeable=False`).
 - STALE_GT_48H: PR sem atividade há mais de 48 horas (até 7 dias).
 - STALE_GT_7D: PR sem atividade há mais de 168 horas (7 dias) — revisão de fechamento/rebase.
@@ -10,9 +10,17 @@ Contrato de interface e limiares de SLA para detecção de:
 
 from __future__ import annotations
 
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 # Limiares explícitos de SLA da fila de PRs
@@ -51,6 +59,9 @@ DEFAULT_REPOS: tuple[str, ...] = (
     "rafael-arkhe/quadratic-agi",
     "rafael-arkhe/rbb-arkhe",
 )
+
+_NON_BLOCKING_CI_CONCLUSIONS: frozenset[str] = frozenset({"success", "skipped", "neutral"})
+_CONFLICTING_MERGE_STATES: frozenset[str] = frozenset({"dirty", "conflicting"})
 
 
 @dataclass(frozen=True)
@@ -148,9 +159,197 @@ class PrQueueReport:
         }
 
 
+def _parse_iso_utc(raw: Any, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Campo temporal obrigatório ausente ou inválido: {field_name}")
+    normalized = raw.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"Timestamp ISO-8601 inválido em '{field_name}': {raw!r}") from exc
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _extract_labels(raw_labels: Any) -> tuple[str, ...]:
+    if not isinstance(raw_labels, list):
+        return ()
+    extracted: list[str] = []
+    for item in raw_labels:
+        if isinstance(item, str) and item.strip():
+            extracted.append(item.strip())
+        elif isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                extracted.append(name.strip())
+    return tuple(dict.fromkeys(extracted))
+
+
+def _extract_author(pr_payload: dict[str, Any]) -> str:
+    author = pr_payload.get("author")
+    if isinstance(author, str) and author.strip():
+        return author.strip()
+    if isinstance(author, dict) and isinstance(author.get("login"), str):
+        return author["login"].strip()
+    user = pr_payload.get("user")
+    if isinstance(user, dict) and isinstance(user.get("login"), str):
+        return user["login"].strip()
+    return "desconhecido"
+
+
+def _normalize_mergeable_state(pr_payload: dict[str, Any]) -> str:
+    raw_state = pr_payload.get("mergeable_state")
+    if isinstance(raw_state, str) and raw_state.strip():
+        return raw_state.strip().lower()
+    mergeable = pr_payload.get("mergeable")
+    if isinstance(mergeable, str) and mergeable.strip():
+        return mergeable.strip().lower()
+    if mergeable is False:
+        return "conflicting"
+    if mergeable is True:
+        return "clean"
+    return "unknown"
+
+
+def _is_conflicting(pr_payload: dict[str, Any]) -> bool:
+    mergeable = pr_payload.get("mergeable")
+    if mergeable is False:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().lower() in _CONFLICTING_MERGE_STATES:
+        return True
+    raw_state = pr_payload.get("mergeable_state")
+    if isinstance(raw_state, str) and raw_state.strip().lower() in _CONFLICTING_MERGE_STATES:
+        return True
+    return False
+
+
+def _is_ci_infra_blocked(pr_payload: dict[str, Any]) -> bool:
+    for key in ("jobs", "check_runs", "ci_jobs"):
+        entries = pr_payload.get(key)
+        if not isinstance(entries, list):
+            continue
+        for job in entries:
+            if not isinstance(job, dict):
+                continue
+            steps = job.get("steps")
+            if not isinstance(steps, list) or len(steps) > 0:
+                continue
+            conclusion = str(job.get("conclusion") or "").strip().lower()
+            if conclusion not in _NON_BLOCKING_CI_CONCLUSIONS:
+                return True
+    return False
+
+
+def _recommended_action(bottlenecks: tuple[str, ...]) -> str:
+    has_conflict = BOTTLENECK_CONFLICTING in bottlenecks
+    has_7d = BOTTLENECK_STALE_GT_7D in bottlenecks
+    has_ci = BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks
+    has_48h = BOTTLENECK_STALE_GT_48H in bottlenecks
+
+    if has_conflict and has_7d:
+        return "revisao-fechamento-ou-rebase (aplicar needs-rebase)"
+    if has_7d:
+        return "revisao-fechamento-ou-rebase"
+    if has_conflict:
+        return "rebase-necessario (aplicar needs-rebase)"
+    if has_ci:
+        return "verificar-infra-ci (steps vazio)"
+    if has_48h:
+        return "destravar-revisao (>48h sem atividade)"
+    return "nenhuma"
+
+
 def classify_pr(pr_payload: dict[str, Any], *, now: datetime) -> PrQueueEntry:
     """Classifica um PR aberto quanto aos 4 estados de gargalo e alertas de SLA."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    if not isinstance(pr_payload, dict):
+        raise ValueError("Cada entrada de PR deve ser um objeto JSON (dict).")
+
+    repo = pr_payload.get("repo")
+    if not isinstance(repo, str) or "/" not in repo.strip():
+        raise ValueError(f"Campo 'repo' inválido no payload do PR: {repo!r}")
+    repo = repo.strip()
+
+    number = pr_payload.get("number")
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        raise ValueError(f"Campo 'number' inválido no payload do PR ({repo}): {number!r}")
+
+    title = str(pr_payload.get("title") or f"PR #{number}").strip()
+    url = str(
+        pr_payload.get("html_url")
+        or pr_payload.get("url")
+        or f"https://github.com/{repo}/pull/{number}"
+    ).strip()
+    author = _extract_author(pr_payload)
+
+    created_dt = _parse_iso_utc(pr_payload.get("created_at"), field_name="created_at")
+    updated_raw = pr_payload.get("updated_at") or pr_payload.get("created_at")
+    updated_dt = _parse_iso_utc(updated_raw, field_name="updated_at")
+    now_utc = now.astimezone(UTC)
+
+    age_hours = round(max(0.0, (now_utc - created_dt).total_seconds() / 3600.0), 2)
+    inactive_hours = round(max(0.0, (now_utc - updated_dt).total_seconds() / 3600.0), 2)
+
+    labels = _extract_labels(pr_payload.get("labels"))
+    mergeable_state = _normalize_mergeable_state(pr_payload)
+
+    bottlenecks_list: list[str] = []
+    if _is_conflicting(pr_payload):
+        bottlenecks_list.append(BOTTLENECK_CONFLICTING)
+    if inactive_hours > STALE_CRIT_HOURS:
+        bottlenecks_list.append(BOTTLENECK_STALE_GT_7D)
+    elif inactive_hours > STALE_WARN_HOURS:
+        bottlenecks_list.append(BOTTLENECK_STALE_GT_48H)
+    if _is_ci_infra_blocked(pr_payload):
+        bottlenecks_list.append(BOTTLENECK_CI_INFRA_BLOCKED)
+
+    bottlenecks = tuple(bottlenecks_list)
+
+    sla_alerts_list: list[str] = []
+    if BOTTLENECK_CONFLICTING in bottlenecks and inactive_hours > CONFLICT_ALERT_HOURS:
+        sla_alerts_list.append(SLA_ALERT_CONFLICT_GT_24H)
+    if BOTTLENECK_STALE_GT_7D in bottlenecks:
+        sla_alerts_list.append(SLA_ALERT_STALE_REVIEW_REQUIRED)
+    sla_alerts = tuple(sla_alerts_list)
+
+    severity = 0
+    if BOTTLENECK_CONFLICTING in bottlenecks:
+        severity += 40
+    if BOTTLENECK_STALE_GT_7D in bottlenecks:
+        severity += 35
+    if BOTTLENECK_CI_INFRA_BLOCKED in bottlenecks:
+        severity += 25
+    if BOTTLENECK_STALE_GT_48H in bottlenecks:
+        severity += 15
+    if SLA_ALERT_CONFLICT_GT_24H in sla_alerts:
+        severity += 10
+
+    needs_rebase = BOTTLENECK_CONFLICTING in bottlenecks and NEEDS_REBASE_LABEL not in labels
+
+    return PrQueueEntry(
+        repo=repo,
+        number=number,
+        title=title,
+        url=url,
+        author=author,
+        created_at=_format_iso_utc(created_dt),
+        updated_at=_format_iso_utc(updated_dt),
+        age_hours=age_hours,
+        inactive_hours=inactive_hours,
+        mergeable_state=mergeable_state,
+        labels=labels,
+        bottlenecks=bottlenecks,
+        sla_alerts=sla_alerts,
+        severity_score=severity,
+        recommended_action=_recommended_action(bottlenecks),
+        needs_rebase_label=needs_rebase,
+    )
 
 
 def analyze_queue_snapshot(
@@ -160,7 +359,101 @@ def analyze_queue_snapshot(
     now: datetime | None = None,
 ) -> PrQueueReport:
     """Analisa um snapshot de PRs abertos e produz um PrQueueReport consolidado."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    if not isinstance(prs, Sequence) or isinstance(prs, (str, bytes)):
+        raise ValueError("O snapshot de PRs deve ser uma lista de objetos JSON.")
+
+    now_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    entries = [classify_pr(pr, now=now_utc) for pr in prs]
+
+    ordered_repos: list[str] = list(dict.fromkeys(r.strip() for r in repos if r.strip()))
+    for entry in entries:
+        if entry.repo not in ordered_repos:
+            ordered_repos.append(entry.repo)
+
+    entries_by_repo: dict[str, list[PrQueueEntry]] = {repo: [] for repo in ordered_repos}
+    for entry in entries:
+        entries_by_repo[entry.repo].append(entry)
+
+    repo_summaries: list[RepoQueueSummary] = []
+    for repo in ordered_repos:
+        repo_entries = entries_by_repo[repo]
+        open_count = len(repo_entries)
+        conflicting = sum(1 for e in repo_entries if BOTTLENECK_CONFLICTING in e.bottlenecks)
+        stale_48h = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
+        stale_7d = sum(1 for e in repo_entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
+        ci_blocked = sum(1 for e in repo_entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
+        ratio = round(conflicting / open_count, 4) if open_count > 0 else 0.0
+        repo_summaries.append(
+            RepoQueueSummary(
+                repo=repo,
+                open_prs=open_count,
+                conflicting_prs=conflicting,
+                stale_gt_48h_prs=stale_48h,
+                stale_gt_7d_prs=stale_7d,
+                ci_infra_blocked_prs=ci_blocked,
+                conflict_ratio=ratio,
+                conflict_ratio_alert=ratio > CONFLICT_RATIO_WARN,
+            )
+        )
+
+    total_open = len(entries)
+    total_conflicting = sum(1 for e in entries if BOTTLENECK_CONFLICTING in e.bottlenecks)
+    total_stale_48h = sum(1 for e in entries if BOTTLENECK_STALE_GT_48H in e.bottlenecks)
+    total_stale_7d = sum(1 for e in entries if BOTTLENECK_STALE_GT_7D in e.bottlenecks)
+    total_ci_blocked = sum(1 for e in entries if BOTTLENECK_CI_INFRA_BLOCKED in e.bottlenecks)
+    global_ratio = round(total_conflicting / total_open, 4) if total_open > 0 else 0.0
+
+    blocked_entries = [e for e in entries if e.bottlenecks]
+    blocked_entries.sort(
+        key=lambda e: (-e.severity_score, -e.inactive_hours, e.repo, e.number),
+    )
+
+    return PrQueueReport(
+        generated_at=_format_iso_utc(now_utc),
+        repos=tuple(ordered_repos),
+        total_open_prs=total_open,
+        total_conflicting_prs=total_conflicting,
+        total_stale_gt_48h_prs=total_stale_48h,
+        total_stale_gt_7d_prs=total_stale_7d,
+        total_ci_infra_blocked_prs=total_ci_blocked,
+        conflict_ratio=global_ratio,
+        conflict_ratio_alert=global_ratio > CONFLICT_RATIO_WARN,
+        conflict_ratio_below_target=global_ratio < CONFLICT_RATIO_TARGET,
+        repo_summaries=tuple(repo_summaries),
+        ranked_bottlenecks=tuple(blocked_entries),
+    )
+
+
+def _github_request_json(
+    url: str,
+    *,
+    token: str | None = None,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout_seconds: int = 20,
+) -> Any:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "arkhe-pr-queue-bottlenecks/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data: bytes | None = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            body = response.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"Erro HTTP {exc.code} ao consultar {url}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Falha de rede ao consultar {url}: {exc.reason}") from exc
 
 
 def collect_github_queue(
@@ -171,7 +464,64 @@ def collect_github_queue(
     timeout_seconds: int = 20,
 ) -> list[dict[str, Any]]:
     """Coleta PRs abertos e jobs de CI via GitHub REST API para os repositórios alvo."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    base = api_base.rstrip("/")
+    collected: list[dict[str, Any]] = []
+
+    for repo in repos:
+        pulls_url = f"{base}/repos/{repo}/pulls?state=open&per_page=100"
+        pulls = _github_request_json(pulls_url, token=token, timeout_seconds=timeout_seconds)
+        if not isinstance(pulls, list):
+            raise RuntimeError(f"Resposta inesperada ao listar PRs abertos de {repo}.")
+
+        for summary_pr in pulls:
+            number = summary_pr["number"]
+            detail_url = f"{base}/repos/{repo}/pulls/{number}"
+            detail = _github_request_json(detail_url, token=token, timeout_seconds=timeout_seconds)
+
+            jobs: list[dict[str, Any]] = []
+            head_sha = (detail.get("head") or {}).get("sha")
+            if isinstance(head_sha, str) and head_sha:
+                query = urllib.parse.urlencode({"head_sha": head_sha, "per_page": 20})
+                runs_url = f"{base}/repos/{repo}/actions/runs?{query}"
+                runs_resp = _github_request_json(
+                    runs_url, token=token, timeout_seconds=timeout_seconds
+                )
+                for run in (runs_resp.get("workflow_runs") or [])[:5]:
+                    run_id = run.get("id")
+                    if not run_id:
+                        continue
+                    jobs_url = f"{base}/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+                    jobs_resp = _github_request_json(
+                        jobs_url, token=token, timeout_seconds=timeout_seconds
+                    )
+                    for job in jobs_resp.get("jobs") or []:
+                        if isinstance(job, dict):
+                            jobs.append(
+                                {
+                                    "name": job.get("name"),
+                                    "status": job.get("status"),
+                                    "conclusion": job.get("conclusion"),
+                                    "steps": job.get("steps") or [],
+                                }
+                            )
+
+            collected.append(
+                {
+                    "repo": repo,
+                    "number": number,
+                    "title": detail.get("title") or summary_pr.get("title") or "",
+                    "html_url": detail.get("html_url") or summary_pr.get("html_url") or "",
+                    "user": detail.get("user") or summary_pr.get("user") or {},
+                    "created_at": detail.get("created_at") or summary_pr.get("created_at"),
+                    "updated_at": detail.get("updated_at") or summary_pr.get("updated_at"),
+                    "mergeable": detail.get("mergeable"),
+                    "mergeable_state": detail.get("mergeable_state"),
+                    "labels": detail.get("labels") or summary_pr.get("labels") or [],
+                    "jobs": jobs,
+                }
+            )
+
+    return collected
 
 
 def apply_needs_rebase_labels(
@@ -183,17 +533,243 @@ def apply_needs_rebase_labels(
     label_poster: Callable[[str, int, str], None] | None = None,
 ) -> list[str]:
     """Aplica o rótulo não destrutivo `needs-rebase` em PRs conflitantes sem o rótulo."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    targets = [entry for entry in report.ranked_bottlenecks if entry.needs_rebase_label]
+    if not targets:
+        return []
+
+    if not dry_run and label_poster is None and not token:
+        raise ValueError(
+            "GITHUB_TOKEN é obrigatório para aplicar rótulos não destrutivos (--apply-label)."
+        )
+
+    base = api_base.rstrip("/")
+    applied: list[str] = []
+
+    for entry in targets:
+        ref = f"{entry.repo}#{entry.number}"
+        if dry_run:
+            applied.append(ref)
+            continue
+        if label_poster is not None:
+            label_poster(entry.repo, entry.number, NEEDS_REBASE_LABEL)
+        else:
+            url = f"{base}/repos/{entry.repo}/issues/{entry.number}/labels"
+            _github_request_json(
+                url,
+                token=token,
+                method="POST",
+                payload={"labels": [NEEDS_REBASE_LABEL]},
+            )
+        applied.append(ref)
+
+    return applied
 
 
 def render_markdown_summary(report: PrQueueReport) -> str:
     """Renderiza o relatório consolidado em Markdown (`pt-BR`) para o Step Summary."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    ratio_pct = report.conflict_ratio * 100.0
+    warn_pct = CONFLICT_RATIO_WARN * 100.0
+    target_pct = CONFLICT_RATIO_TARGET * 100.0
+
+    if report.conflict_ratio_alert:
+        sla_status = f"ALERTA ({ratio_pct:.1f}% > {warn_pct:.0f}%)"
+    elif report.conflict_ratio_below_target:
+        sla_status = f"SAUDÁVEL ({ratio_pct:.1f}% < meta {target_pct:.0f}%)"
+    else:
+        sla_status = f"ATENÇÃO ({ratio_pct:.1f}% — meta < {target_pct:.0f}%)"
+
+    lines: list[str] = [
+        "## Auditoria de Gargalos da Fila de PRs (5 Repositórios Arkhe)",
+        "",
+        f"- **Gerado em (UTC):** `{report.generated_at}`",
+        f"- **PRs abertos:** `{report.total_open_prs}`",
+        (
+            f"- **Conflitantes (`CONFLICTING`):** "
+            f"`{report.total_conflicting_prs}/{report.total_open_prs}` ({ratio_pct:.1f}%) — **{sla_status}**"
+        ),
+        f"- **Inativos > 48h (`STALE_GT_48H`):** `{report.total_stale_gt_48h_prs}`",
+        f"- **Inativos > 7d (`STALE_GT_7D`):** `{report.total_stale_gt_7d_prs}`",
+        f"- **Bloqueados por infra de CI (`CI_INFRA_BLOCKED`):** `{report.total_ci_infra_blocked_prs}`",
+        (
+            f"- **Limiares de SLA:** conflito > `{CONFLICT_ALERT_HOURS}h` (alerta), "
+            f"inatividade > `{STALE_WARN_HOURS}h` (aviso), > `{STALE_CRIT_HOURS}h` (revisão de fechamento/rebase), "
+            f"taxa de conflito > `{warn_pct:.0f}%` (alerta) / meta `< {target_pct:.0f}%`."
+        ),
+        "",
+        "### Resumo por Repositório",
+        "",
+        "| Repositório | Abertos | Conflitantes | >48h | >7d | CI Infra (`steps: []`) | Taxa Conflito |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    for summary in report.repo_summaries:
+        marker = " ⚠️" if summary.conflict_ratio_alert else ""
+        lines.append(
+            f"| `{summary.repo}` | {summary.open_prs} | {summary.conflicting_prs} | "
+            f"{summary.stale_gt_48h_prs} | {summary.stale_gt_7d_prs} | "
+            f"{summary.ci_infra_blocked_prs} | {summary.conflict_ratio * 100.0:.1f}%{marker} |"
+        )
+
+    lines.extend(["", "### Ranking de PRs Bloqueados", ""])
+    if not report.ranked_bottlenecks:
+        lines.append("Nenhum PR bloqueado detectado no snapshot atual.")
+    else:
+        lines.append(
+            "| # | Repositório | PR | Gargalos | Inativo (h) | Alertas SLA | Ação Recomendada |"
+        )
+        lines.append("| ---: | --- | --- | --- | ---: | --- | --- |")
+        for idx, entry in enumerate(report.ranked_bottlenecks, start=1):
+            bottlenecks_str = ", ".join(entry.bottlenecks)
+            alerts_str = ", ".join(entry.sla_alerts) if entry.sla_alerts else "—"
+            lines.append(
+                f"| {idx} | `{entry.repo}` | [#{entry.number}]({entry.url}) | "
+                f"`{bottlenecks_str}` | {entry.inactive_hours:.1f} | "
+                f"`{alerts_str}` | {entry.recommended_action} |"
+            )
+
+    if report.labeled_prs:
+        lines.extend(
+            [
+                "",
+                f"### Rótulo `{NEEDS_REBASE_LABEL}` Aplicado (Não Destrutivo)",
+                "",
+                ", ".join(f"`{ref}`" for ref in report.labeled_prs),
+            ]
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _load_snapshot_file(path: Path) -> tuple[list[dict[str, Any]], list[str] | None]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Falha ao carregar snapshot JSON '{path}': {exc}") from exc
+
+    if isinstance(raw, list):
+        return raw, None
+    if isinstance(raw, dict) and isinstance(raw.get("prs"), list):
+        repos = raw.get("repos")
+        parsed_repos = [str(r) for r in repos] if isinstance(repos, list) else None
+        return raw["prs"], parsed_repos
+    raise ValueError(
+        "Formato de snapshot inválido: esperado lista de PRs ou objeto com chave 'prs'."
+    )
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Auditor automático de gargalos da fila de PRs nos 5 repositórios Arkhe."
+    )
+    parser.add_argument(
+        "--repos",
+        nargs="+",
+        default=None,
+        help="Lista de repositórios no formato owner/repo (padrão: os 5 repositórios Arkhe).",
+    )
+    parser.add_argument(
+        "--input-json",
+        type=Path,
+        default=None,
+        help="Arquivo JSON de snapshot de fila de PRs para execução offline determinística.",
+    )
+    parser.add_argument(
+        "--now",
+        default=None,
+        help="Timestamp UTC ISO-8601 de referência para cálculo de inatividade (ex.: 2026-12-21T01:41:00Z).",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Caminho de saída para gravar o relatório JSON PrQueueReport.",
+    )
+    parser.add_argument(
+        "--summary-md",
+        type=Path,
+        default=None,
+        help="Caminho de saída para gravar o resumo consolidado em Markdown (ex.: $GITHUB_STEP_SUMMARY).",
+    )
+    parser.add_argument(
+        "--apply-label",
+        action="store_true",
+        help="Aplica o rótulo não destrutivo 'needs-rebase' em PRs conflitantes sem o rótulo.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simula a aplicação do rótulo 'needs-rebase' sem mutar PRs remotos.",
+    )
+    parser.add_argument(
+        "--fail-on-sla-breach",
+        action="store_true",
+        help="Retorna código de saída 2 quando houver violação de SLA de conflito ou PR > 7 dias.",
+    )
+    return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do auditor de gargalos da fila de PRs."""
-    raise NotImplementedError("Implementação pendente no Commit 2.")
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        now = _parse_iso_utc(args.now, field_name="--now") if args.now else datetime.now(UTC)
+        repos: Sequence[str] = args.repos if args.repos else DEFAULT_REPOS
+
+        if args.input_json is not None:
+            prs, snapshot_repos = _load_snapshot_file(args.input_json)
+            if args.repos is None and snapshot_repos:
+                repos = snapshot_repos
+        else:
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            prs = collect_github_queue(repos=repos, token=token)
+
+        report = analyze_queue_snapshot(prs, repos=repos, now=now)
+
+        if args.apply_label:
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
+            report = PrQueueReport(
+                generated_at=report.generated_at,
+                repos=report.repos,
+                total_open_prs=report.total_open_prs,
+                total_conflicting_prs=report.total_conflicting_prs,
+                total_stale_gt_48h_prs=report.total_stale_gt_48h_prs,
+                total_stale_gt_7d_prs=report.total_stale_gt_7d_prs,
+                total_ci_infra_blocked_prs=report.total_ci_infra_blocked_prs,
+                conflict_ratio=report.conflict_ratio,
+                conflict_ratio_alert=report.conflict_ratio_alert,
+                conflict_ratio_below_target=report.conflict_ratio_below_target,
+                sla_thresholds=report.sla_thresholds,
+                repo_summaries=report.repo_summaries,
+                ranked_bottlenecks=report.ranked_bottlenecks,
+                labeled_prs=tuple(labeled),
+            )
+
+        report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        if args.output_json is not None:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(report_json + "\n", encoding="utf-8")
+        else:
+            print(report_json)
+
+        if args.summary_md is not None:
+            args.summary_md.parent.mkdir(parents=True, exist_ok=True)
+            markdown = render_markdown_summary(report)
+            args.summary_md.write_text(markdown, encoding="utf-8")
+
+        if args.fail_on_sla_breach and (
+            report.conflict_ratio_alert
+            or report.total_stale_gt_7d_prs > 0
+            or any(SLA_ALERT_CONFLICT_GT_24H in e.sla_alerts for e in report.ranked_bottlenecks)
+        ):
+            return 2
+        return 0
+    except (ValueError, RuntimeError) as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
