@@ -18,6 +18,86 @@ use ed25519_dalek::{Signature as Ed25519Signature, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 const CUSTODY_COMMIT_DOMAIN: &[u8] = b"ARKHE:CUSTODY:COMMIT:v1\0";
+const CUSTODY_COMPENSATE_DOMAIN: &[u8] = b"ARKHE:CUSTODY:COMPENSATE:v1\0";
+
+/// Estado explícito da máquina de estados Saga/ancoragem de um recibo de custódia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustodySagaStatus {
+    #[default]
+    CustodyCommitted,
+    Anchored,
+    PartiallyAnchored,
+    CompensationRequired,
+    Compensated,
+}
+
+impl CustodySagaStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CustodyCommitted => "custody_committed",
+            Self::Anchored => "anchored",
+            Self::PartiallyAnchored => "partially_anchored",
+            Self::CompensationRequired => "compensation_required",
+            Self::Compensated => "compensated",
+        }
+    }
+}
+
+/// Tombstone assinado e imutável de compensação semântica para âncoras públicas append-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompensationTombstone {
+    /// Chave de idempotência ponta a ponta (`commitment_digest_hex`).
+    pub saga_id: String,
+    pub receipt_id: String,
+    pub stage: String,
+    pub reason: String,
+    pub recorded_at_unix: i64,
+    pub tombstone_digest_hex: String,
+    pub kms_signature_b64: String,
+    pub kms_key_id: String,
+}
+
+/// Requisição idempotente para `POST /v1/custody/proofs/{receipt_id}/compensate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyCompensateRequest {
+    /// Chave de idempotência ponta a ponta (`commitment_digest_hex`).
+    pub saga_id: String,
+    /// Estágio de baixa cardinalidade onde ocorreu a divergência (ex.: `ask_outbox_reconcile`).
+    pub stage: String,
+    /// Motivo estruturado da compensação semântica.
+    pub reason: String,
+}
+
+/// Resposta idempotente de `POST /v1/custody/proofs/{receipt_id}/compensate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyCompensateResponse {
+    pub receipt_id: String,
+    pub saga_id: String,
+    pub saga_status: CustodySagaStatus,
+    pub already_compensated: bool,
+    pub tombstone: CompensationTombstone,
+}
+
+/// Calcula o resumo criptográfico determinístico (BLAKE3, 32 bytes) de um tombstone de compensação.
+pub fn canonical_tombstone_digest(
+    saga_id: &str,
+    receipt_id: &str,
+    stage: &str,
+    reason: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CUSTODY_COMPENSATE_DOMAIN);
+    hasher.update(&(saga_id.len() as u32).to_be_bytes());
+    hasher.update(saga_id.as_bytes());
+    hasher.update(&(receipt_id.len() as u32).to_be_bytes());
+    hasher.update(receipt_id.as_bytes());
+    hasher.update(&(stage.len() as u32).to_be_bytes());
+    hasher.update(stage.as_bytes());
+    hasher.update(&(reason.len() as u32).to_be_bytes());
+    hasher.update(reason.as_bytes());
+    *hasher.finalize().as_bytes()
+}
 
 /// Digest-only custody commit request sent by `arkhe-ask` to `arkhe-custody`.
 /// Never carries raw query text, raw answer text, or raw document chunks.
@@ -111,6 +191,12 @@ pub struct MultiRailCustodyBundle {
     /// Live Bitcoin `OP_RETURN` broadcast + SPV proof (when anchored to Bitcoin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitcoin_anchor: Option<BitcoinAnchorReceipt>,
+    /// Estado explícito da máquina de estados Saga/ancoragem do recibo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saga_status: Option<CustodySagaStatus>,
+    /// Tombstone assinado de compensação semântica/quarentena quando aplicável.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensation_tombstone: Option<CompensationTombstone>,
 }
 
 /// Compact receipt returned synchronously to `arkhe-ask` on `POST /v1/custody/commit`.

@@ -39,7 +39,8 @@
         "20261220000013_outbox_drop_pending_idx_concurrently.sql": "94d7ca46fbe3f03d8e1f7a594ac2bbd20954501298511bfde3bcf716235c21ec",
         "20261220000014_outbox_drop_claimable_idx_concurrently.sql": "be96f906736289baafa47d5f1e83df1827e8bfa7d2aa86ba66d7af1a72183789",
         "20261220000015_outbox_drop_orphan_lease_columns.sql": "cd7984b5feae00cd83facdaab3287e422aed009b89ed59269322c4a13fae45f3",
-        "20261220000016_partition_chunks_hash_tenant_hnsw.sql": "54d3ca6841ca9a4375d23ef5d6e17f15a8ac2b5727751bd9c380d79d5e4da3a2"
+        "20261220000016_partition_chunks_hash_tenant_hnsw.sql": "54d3ca6841ca9a4375d23ef5d6e17f15a8ac2b5727751bd9c380d79d5e4da3a2",
+        "20261221000016_outbox_saga_state.sql": "8072541a1974390d078a6aaccbed9d6ea0472472b8b60ce4c02b78e6c7fb90ba"
       }
     },
     "arkhe-custody": {

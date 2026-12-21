@@ -1,8 +1,9 @@
 //! `arkhe-custody` service orchestration, pluggable rail adapters, and authenticated Axum router.
 
 use crate::bundle::{
-    decode_hex32, BitcoinAnchorReceipt, CustodyCommitRequest, CustodyCommitResponse,
-    MultiRailCustodyBundle,
+    canonical_tombstone_digest, decode_hex32, BitcoinAnchorReceipt, CompensationTombstone,
+    CustodyCommitRequest, CustodyCommitResponse, CustodyCompensateRequest,
+    CustodyCompensateResponse, CustodySagaStatus, MultiRailCustodyBundle,
 };
 use crate::revocation::{embed_revocation_collateral_into_token, RevocationFetcher};
 use crate::store::CustodyStore;
@@ -537,16 +538,30 @@ impl CustodyService {
                 let rekor_was_started = rekor_started.load(Ordering::Relaxed);
                 let bitcoin_was_started = bitcoin_started.load(Ordering::Relaxed);
                 if rekor_was_started || bitcoin_was_started {
+                    let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+                    arkhe_observability::record_saga_compensation(
+                        "custody_commit_fanout",
+                        "partial_external_anchor_abort",
+                    );
                     tracing::warn!(
-                        commitment_digest_hex = %commitment_digest_hex,
+                        saga_id = %commitment_digest_hex,
+                        traceparent = %traceparent,
                         rekor_started = rekor_was_started,
                         bitcoin_started = bitcoin_was_started,
                         error = %err,
-                        "custody commit aborted during parallel fan-out after external anchoring started; audit for orphaned public ledger writes"
+                        "custody commit aborted during parallel fan-out after external anchoring started; Saga compensation required"
                     );
                 }
                 return Err(err);
             }
+        };
+
+        let all_configured_rails_anchored = (self.rekor_rail.is_none() || rekor_witness.is_some())
+            && (self.bitcoin_rail.is_none() || bitcoin_anchor.is_some());
+        let initial_saga_status = if all_configured_rails_anchored {
+            CustodySagaStatus::Anchored
+        } else {
+            CustodySagaStatus::CustodyCommitted
         };
 
         let bundle = MultiRailCustodyBundle {
@@ -564,9 +579,29 @@ impl CustodyService {
             revocation_collateral,
             rekor_witness,
             bitcoin_anchor,
+            saga_status: Some(initial_saga_status),
+            compensation_tombstone: None,
         };
 
-        self.store.insert_bundle(&bundle).await?;
+        if let Err(err) = self.store.insert_bundle(&bundle).await {
+            if bundle.rekor_witness.is_some() || bundle.bitcoin_anchor.is_some() {
+                let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+                arkhe_observability::record_saga_compensation(
+                    "custody_insert_bundle",
+                    "store_persist_failed_after_anchor",
+                );
+                tracing::error!(
+                    saga_id = %bundle.commitment_digest_hex,
+                    receipt_id = %bundle.receipt_id,
+                    traceparent = %traceparent,
+                    rekor_anchored = bundle.rekor_witness.is_some(),
+                    bitcoin_anchored = bundle.bitcoin_anchor.is_some(),
+                    error = %err,
+                    "custody bundle persistence failed after external rail anchoring; Saga compensation required"
+                );
+            }
+            return Err(err);
+        }
 
         if !self.eager_external_anchoring && self.has_external_rails() {
             if let Some(ref sender) = self.anchor_sender {
@@ -671,12 +706,175 @@ impl CustodyService {
         }
 
         if changed {
+            let all_configured_anchored = (self.rekor_rail.is_none()
+                || bundle.rekor_witness.is_some())
+                && (self.bitcoin_rail.is_none() || bundle.bitcoin_anchor.is_some());
+            bundle.saga_status = Some(if first_err.is_none() && all_configured_anchored {
+                CustodySagaStatus::Anchored
+            } else {
+                CustodySagaStatus::PartiallyAnchored
+            });
             self.store.update_bundle(&bundle).await?;
         }
         if let Some(err) = first_err {
             return Err(err);
         }
         Ok(bundle)
+    }
+
+    async fn build_signed_tombstone(
+        &self,
+        bundle: &MultiRailCustodyBundle,
+        stage: &str,
+        reason: &str,
+    ) -> Result<CompensationTombstone, CustodyError> {
+        let digest = canonical_tombstone_digest(
+            &bundle.commitment_digest_hex,
+            &bundle.receipt_id,
+            stage,
+            reason,
+        );
+        let (kms_signature_b64, kms_key_id) = self.kms_signer.sign_commitment(&digest).await?;
+        Ok(CompensationTombstone {
+            saga_id: bundle.commitment_digest_hex.clone(),
+            receipt_id: bundle.receipt_id.clone(),
+            stage: stage.to_string(),
+            reason: reason.to_string(),
+            recorded_at_unix: chrono::Utc::now().timestamp(),
+            tombstone_digest_hex: hex::encode(digest),
+            kms_signature_b64,
+            kms_key_id,
+        })
+    }
+
+    /// Registra compensação semântica idempotente (tombstone assinado) para um recibo de custódia.
+    pub async fn compensate_proof(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+        req: CustodyCompensateRequest,
+    ) -> Result<CustodyCompensateResponse, CustodyError> {
+        let receipt_lock = self.acquire_anchoring_lock(tenant_id, receipt_id).await;
+        let _lock_guard = receipt_lock.lock().await;
+
+        let mut bundle = self
+            .store
+            .get_bundle(tenant_id, receipt_id)
+            .await?
+            .ok_or_else(|| CustodyError::NotFound(receipt_id.to_string()))?;
+
+        if !req
+            .saga_id
+            .trim()
+            .eq_ignore_ascii_case(&bundle.commitment_digest_hex)
+        {
+            return Err(CustodyError::InvalidRequest(
+                "saga_id does not match bundle commitment_digest_hex".into(),
+            ));
+        }
+
+        if bundle.saga_status == Some(CustodySagaStatus::Compensated) {
+            if let Some(existing) = bundle.compensation_tombstone.clone() {
+                return Ok(CustodyCompensateResponse {
+                    receipt_id: bundle.receipt_id,
+                    saga_id: bundle.commitment_digest_hex,
+                    saga_status: CustodySagaStatus::Compensated,
+                    already_compensated: true,
+                    tombstone: existing,
+                });
+            }
+        }
+
+        let stage = if req.stage.trim().is_empty() {
+            "custody_compensate"
+        } else {
+            req.stage.trim()
+        };
+        let reason = if req.reason.trim().is_empty() {
+            "semantic_compensation"
+        } else {
+            req.reason.trim()
+        };
+
+        let tombstone = match bundle.compensation_tombstone.clone() {
+            Some(existing) => existing,
+            None => self.build_signed_tombstone(&bundle, stage, reason).await?,
+        };
+
+        bundle.saga_status = Some(CustodySagaStatus::Compensated);
+        bundle.compensation_tombstone = Some(tombstone.clone());
+        self.store.update_bundle(&bundle).await?;
+
+        let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+        arkhe_observability::record_saga_compensation(
+            "custody_compensate",
+            "semantic_tombstone_recorded",
+        );
+        tracing::warn!(
+            saga_id = %bundle.commitment_digest_hex,
+            receipt_id = %bundle.receipt_id,
+            stage = %stage,
+            reason = %reason,
+            traceparent = %traceparent,
+            "semantic compensation tombstone recorded for custody bundle"
+        );
+
+        Ok(CustodyCompensateResponse {
+            receipt_id: bundle.receipt_id,
+            saga_id: bundle.commitment_digest_hex,
+            saga_status: CustodySagaStatus::Compensated,
+            already_compensated: false,
+            tombstone,
+        })
+    }
+
+    /// Transiciona um recibo com falha parcial de ancoragem para `CompensationRequired`,
+    /// anexando um tombstone assinado de quarentena, log estruturado com `traceparent`
+    /// e incremento da métrica `arkhe_saga_compensation_total{stage,reason}`.
+    pub async fn mark_compensation_required(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+        stage: &'static str,
+        reason: &'static str,
+    ) -> Result<CustodySagaStatus, CustodyError> {
+        let receipt_lock = self.acquire_anchoring_lock(tenant_id, receipt_id).await;
+        let _lock_guard = receipt_lock.lock().await;
+
+        let mut bundle = self
+            .store
+            .get_bundle(tenant_id, receipt_id)
+            .await?
+            .ok_or_else(|| CustodyError::NotFound(receipt_id.to_string()))?;
+
+        if let Some(
+            status @ (CustodySagaStatus::CompensationRequired | CustodySagaStatus::Compensated),
+        ) = bundle.saga_status
+        {
+            if bundle.compensation_tombstone.is_some() {
+                return Ok(status);
+            }
+        }
+
+        let tombstone = self.build_signed_tombstone(&bundle, stage, reason).await?;
+        bundle.saga_status = Some(CustodySagaStatus::CompensationRequired);
+        bundle.compensation_tombstone = Some(tombstone);
+        self.store.update_bundle(&bundle).await?;
+
+        let traceparent = arkhe_telemetry::current_traceparent().unwrap_or_default();
+        arkhe_observability::record_saga_compensation(stage, reason);
+        tracing::error!(
+            saga_id = %bundle.commitment_digest_hex,
+            receipt_id = %bundle.receipt_id,
+            stage = %stage,
+            reason = %reason,
+            traceparent = %traceparent,
+            rekor_anchored = bundle.rekor_witness.is_some(),
+            bitcoin_anchored = bundle.bitcoin_anchor.is_some(),
+            "custody bundle quarantined in CompensationRequired after external rail failure"
+        );
+
+        Ok(CustodySagaStatus::CompensationRequired)
     }
 
     /// Checks whether the backing custody store responds to a lightweight connectivity ping.
@@ -786,6 +984,10 @@ pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
         .route(
             "/v1/custody/proofs/{receipt_id}/anchor",
             post(anchor_proof_handler),
+        )
+        .route(
+            "/v1/custody/proofs/{receipt_id}/compensate",
+            post(compensate_proof_handler),
         )
         .with_state(state)
 }
@@ -906,6 +1108,35 @@ async fn anchor_proof_handler(
     };
     match state.service.anchor_existing(&tenant_id, &receipt_id).await {
         Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn compensate_proof_handler(
+    State(state): State<Arc<CustodyAppState>>,
+    headers: HeaderMap,
+    Path(receipt_id): Path<String>,
+    Json(req): Json<CustodyCompensateRequest>,
+) -> Response {
+    if !state.authorize(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "unauthorized".into(),
+            }),
+        )
+            .into_response();
+    }
+    let tenant_id = match extract_tenant_header(&headers) {
+        Ok(t) => t,
+        Err(err) => return error_response(err),
+    };
+    match state
+        .service
+        .compensate_proof(&tenant_id, &receipt_id, req)
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => error_response(err),
     }
 }

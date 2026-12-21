@@ -77,6 +77,8 @@ fn make_bundle(tenant_id: &str, receipt_id: &str, commitment_byte: u8) -> MultiR
         revocation_collateral: RevocationCollateral::default(),
         rekor_witness: None,
         bitcoin_anchor: None,
+        saga_status: None,
+        compensation_tombstone: None,
     }
 }
 

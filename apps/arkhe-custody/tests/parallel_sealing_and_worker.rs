@@ -2,7 +2,8 @@ use arkhe_chain::{
     btc_op_return, synthetic_witness_for_digest, AnchorProof, RekorInclusionWitness,
 };
 use arkhe_custody::bundle::{
-    BitcoinAnchorReceipt, CustodyCommitRequest, CustodyCommitResponse, MultiRailCustodyBundle,
+    canonical_tombstone_digest, BitcoinAnchorReceipt, CustodyCommitRequest, CustodyCommitResponse,
+    CustodyCompensateRequest, CustodyCompensateResponse, CustodySagaStatus, MultiRailCustodyBundle,
 };
 use arkhe_custody::revocation::{HttpRevocationFetcher, RevocationCollateral, RevocationFetcher};
 use arkhe_custody::service::{
@@ -1043,4 +1044,238 @@ async fn latency_measurement_eager_vs_deferred_under_slow_external_rails() {
         "deferred parallel commit should complete in ~90ms, got {deferred_elapsed:?}"
     );
     assert!(deferred_elapsed * 2 < eager_elapsed);
+}
+
+struct AlwaysFailingBitcoinRail {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BitcoinRail for AlwaysFailingBitcoinRail {
+    async fn anchor_digest(
+        &self,
+        _commitment: &[u8; 32],
+    ) -> Result<BitcoinAnchorReceipt, CustodyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(CustodyError::Bitcoin(
+            "simulated permanent Bitcoin RPC outage".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn custody_worker_transitions_exhausted_partial_anchor_to_compensation_required() {
+    use ed25519_dalek::{Signature as Ed25519Signature, Verifier as _, VerifyingKey};
+
+    let snapshot_sk = SigningKey::from_bytes(&[0x71; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let kms_vk = kms_sk.verifying_key().to_bytes();
+    let (root_der, leaf_der, crl_der, gen_time) = make_tsa_fixtures([0x73; 32], [0x74; 32]);
+
+    let store = Arc::new(InMemoryCustodyStore::default());
+    let rekor_calls = Arc::new(AtomicUsize::new(0));
+    let btc_calls = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = AnchorWorker::channel(16);
+
+    let service = Arc::new(
+        CustodyService::new(
+            store.clone(),
+            snapshot_trust,
+            Arc::new(TimedKmsSigner {
+                sk: kms_sk,
+                delay: Duration::ZERO,
+                calls: Arc::new(AtomicUsize::new(0)),
+                shared_in_flight: None,
+            }),
+            Arc::new(TimedTsaClient {
+                root_der: root_der.clone(),
+                leaf_der,
+                leaf_seed: [0x74; 32],
+                gen_time,
+                delay: Duration::ZERO,
+                calls: Arc::new(AtomicUsize::new(0)),
+                shared_in_flight: None,
+            }),
+            vec![root_der],
+            Arc::new(TimedStaticCrlFetcher {
+                crl_der,
+                delay: Duration::ZERO,
+            }),
+            Some(Arc::new(TimedRekorRail {
+                delay: Duration::ZERO,
+                calls: Arc::clone(&rekor_calls),
+                fail_first_n: 0,
+                shared_in_flight: None,
+            })),
+            Some(Arc::new(AlwaysFailingBitcoinRail {
+                calls: Arc::clone(&btc_calls),
+            })),
+        )
+        .with_eager_external_anchoring(false)
+        .with_anchor_sender(tx),
+    );
+
+    let worker = AnchorWorker::spawn(
+        Arc::clone(&service),
+        rx,
+        AnchorWorkerConfig {
+            channel_capacity: 16,
+            max_concurrency: 2,
+            sweep_interval: Duration::from_millis(25),
+            sweep_batch_size: 16,
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+        },
+    );
+
+    let committed = service
+        .commit(make_request(&snapshot_sk, "tenant-saga", "partial-fail"))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut quarantined: Option<MultiRailCustodyBundle> = None;
+    while Instant::now() < deadline {
+        if let Some(bundle) = service
+            .get_proof("tenant-saga", &committed.receipt_id)
+            .await
+            .unwrap()
+        {
+            if bundle.saga_status == Some(CustodySagaStatus::CompensationRequired) {
+                quarantined = Some(bundle);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    worker.shutdown().await;
+
+    let bundle = quarantined
+        .expect("AnchorWorker must transition exhausted partial anchor to CompensationRequired");
+    assert!(
+        bundle.rekor_witness.is_some(),
+        "successful Rekor witness must be preserved on partial failure"
+    );
+    assert!(bundle.bitcoin_anchor.is_none());
+    assert!(btc_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        rekor_calls.load(Ordering::SeqCst),
+        1,
+        "Rekor must not be resubmitted once persisted"
+    );
+
+    let tombstone = bundle
+        .compensation_tombstone
+        .as_ref()
+        .expect("quarantined bundle must include a signed CompensationTombstone");
+    assert_eq!(tombstone.saga_id, bundle.commitment_digest_hex);
+    assert_eq!(tombstone.receipt_id, bundle.receipt_id);
+    let expected_digest = canonical_tombstone_digest(
+        &tombstone.saga_id,
+        &tombstone.receipt_id,
+        &tombstone.stage,
+        &tombstone.reason,
+    );
+    assert_eq!(tombstone.tombstone_digest_hex, hex::encode(expected_digest));
+    let sig_bytes = STANDARD.decode(&tombstone.kms_signature_b64).unwrap();
+    let sig = Ed25519Signature::from_slice(&sig_bytes).unwrap();
+    VerifyingKey::from_bytes(&kms_vk)
+        .unwrap()
+        .verify(&expected_digest, &sig)
+        .expect("quarantine tombstone KMS signature must verify offline");
+
+    // Registros quarentenados não devem reentrar na varredura de não-ancorados.
+    let unanchored = store.list_unanchored(true, true, 16).await.unwrap();
+    assert!(
+        !unanchored
+            .iter()
+            .any(|(_, rid)| rid == &committed.receipt_id),
+        "quarantined receipt must be excluded from list_unanchored"
+    );
+
+    // Verifica métrica Prometheus arkhe_saga_compensation_total e idempotência do endpoint /compensate.
+    let router = build_router(Arc::new(CustodyAppState {
+        service: Arc::clone(&service),
+        bearer_token: "custody-saga-token".into(),
+    }));
+    let metrics_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_body.contains("arkhe_saga_compensation_total"),
+        "expected arkhe_saga_compensation_total in /metrics, got:\n{metrics_body}"
+    );
+
+    let comp_req = CustodyCompensateRequest {
+        saga_id: committed.commitment_digest_hex.clone(),
+        stage: "anchor_worker".into(),
+        reason: "operator_semantic_tombstone".into(),
+    };
+    let comp_1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/v1/custody/proofs/{}/compensate",
+                    committed.receipt_id
+                ))
+                .header(header::AUTHORIZATION, "Bearer custody-saga-token")
+                .header("x-tenant-id", "tenant-saga")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&comp_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_1.status(), StatusCode::OK);
+    let body_1: CustodyCompensateResponse =
+        serde_json::from_slice(&comp_1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_1.saga_status, CustodySagaStatus::Compensated);
+
+    // Segunda chamada é idempotente e retorna o mesmo tombstone imutável.
+    let comp_2 = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/v1/custody/proofs/{}/compensate",
+                    committed.receipt_id
+                ))
+                .header(header::AUTHORIZATION, "Bearer custody-saga-token")
+                .header("x-tenant-id", "tenant-saga")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&comp_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_2.status(), StatusCode::OK);
+    let body_2: CustodyCompensateResponse =
+        serde_json::from_slice(&comp_2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body_2.already_compensated);
+    assert_eq!(body_1.tombstone, body_2.tombstone);
 }
