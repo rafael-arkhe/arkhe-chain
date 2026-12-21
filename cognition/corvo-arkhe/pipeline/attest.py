@@ -35,10 +35,11 @@ import sys
 
 from arkhe_attestation.bundle import (
     BUNDLE_VERSION,
-    build_wormgraph_node as build_node,
-    canonical_agent_identity as canonical_identity,
+    compute_ovb_mmr_root,
     verify_ovb_bundle,
 )
+from arkhe_attestation.bundle import build_wormgraph_node as build_node
+from arkhe_attestation.bundle import canonical_agent_identity as canonical_identity
 from arkhe_native import blake3_hex
 
 CREATOR_KEY_ID = "arkhe:corvo:creator:local"
@@ -49,9 +50,20 @@ def h(s):
     return blake3_hex(b)
 
 
-def verify(ovb, creator_key_id=CREATOR_KEY_ID):
+def verify(
+    ovb,
+    creator_key_id=CREATOR_KEY_ID,
+    *,
+    allow_unsigned_dryrun=True,
+    trusted_keys=None,
+):
     """Delega verificação fail-closed ao módulo unificado `arkhe_attestation.bundle`."""
-    return verify_ovb_bundle(ovb, creator_key_id=creator_key_id)
+    return verify_ovb_bundle(
+        ovb,
+        creator_key_id=creator_key_id,
+        allow_unsigned_dryrun=allow_unsigned_dryrun,
+        trusted_keys=trusted_keys,
+    )
 
 
 def run(out_dir):
@@ -108,7 +120,7 @@ def run(out_dir):
         prev = nd["node_id"]
 
     agent_identity = canonical_identity(nodes)
-    mmr_root = h("".join(nd["node_id"] for nd in nodes))
+    mmr_root = compute_ovb_mmr_root([nd["node_id"] for nd in nodes])
     trust_root_id = "rekor:dryrun:" + h(mmr_root)
 
     with open(os.path.join(adir, "wormgraph.jsonl"), "w", encoding="utf-8") as fh:
