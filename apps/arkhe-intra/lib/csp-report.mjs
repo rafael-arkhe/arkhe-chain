@@ -100,13 +100,72 @@ export function normalizeReportEntry(item) {
  * @returns {Promise<BoundedJsonBodyResult>}
  */
 export async function readBoundedJsonBody(request, maxBytes = MAX_CSP_REPORT_BYTES) {
-  void request;
-  void maxBytes;
-  throw new Error('readBoundedJsonBody ainda não implementado');
+  const limit =
+    typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
+      ? maxBytes
+      : MAX_CSP_REPORT_BYTES;
+
+  const contentLengthHeader = request?.headers?.get?.('content-length');
+  if (typeof contentLengthHeader === 'string') {
+    const trimmed = contentLengthHeader.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > limit) {
+      await request.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: 'PAYLOAD_TOO_LARGE' };
+    }
+  }
+
+  if (!request?.body || typeof request.body.getReader !== 'function') {
+    return { ok: false, reason: 'INVALID_JSON' };
+  }
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      const chunk =
+        value instanceof Uint8Array
+          ? value
+          : new TextEncoder().encode(String(value));
+      totalBytes += chunk.byteLength;
+      if (totalBytes > limit) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: 'PAYLOAD_TOO_LARGE' };
+      }
+      chunks.push(chunk);
+    }
+  } catch {
+    return { ok: false, reason: 'INVALID_JSON' };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignora caso o reader já tenha sido liberado/cancelado
+    }
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const text = new TextDecoder().decode(combined);
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, reason: 'INVALID_JSON' };
+  }
 }
 
 export function normalizeCspReportPayload(raw) {
-  const entries = Array.isArray(raw) ? raw : [raw];
+  const entries = (Array.isArray(raw) ? raw : [raw]).slice(0, MAX_REPORTS_PER_BATCH);
   const normalized = [];
   for (const item of entries) {
     const entry = normalizeReportEntry(item);
