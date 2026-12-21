@@ -20,7 +20,9 @@ import {
   clearStaleDocumentDrafts,
   DRAFT_AUTOSAVE_DEBOUNCE_MS,
   formatDraftSavedTime,
+  getDepartmentOptions,
   isDraftDirty,
+  isSaveDraftShortcut,
   readLocalDraft,
   writeLocalDraft,
 } from '@/lib/document-drafts';
@@ -860,9 +862,11 @@ function InlineDraftEditor({
   const [hydrated, setHydrated] = useState(false);
   const [recoveredDraft, setRecoveredDraft] = useState<LocalDocumentDraft | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   const dirty = isDraftDirty({ title, department, body }, serverBaseline);
+  const departmentOptions = useMemo(() => getDepartmentOptions(department), [department]);
 
   useEffect(() => {
     clearStaleDocumentDrafts(doc.id, doc.revision);
@@ -901,6 +905,18 @@ function InlineDraftEditor({
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [dirty]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isSaveDraftShortcut(event)) return;
+      event.preventDefault();
+      if (event.repeat || busy) return;
+      formRef.current?.requestSubmit();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, busy]);
 
   function handleRestoreDraft() {
     const latest = readLocalDraft(scope) ?? recoveredDraft;
@@ -962,8 +978,10 @@ function InlineDraftEditor({
         </Notice>
       ) : null}
       <form
+        ref={formRef}
         onSubmit={event => {
           event.preventDefault();
+          if (busy) return;
           void onSave({ title, department, body, revision: doc.revision });
         }}
       >
@@ -981,14 +999,19 @@ function InlineDraftEditor({
         </label>
         <label>
           Departamento
-          <input
+          <select
             name="department"
             value={department}
             onChange={event => setDepartment(event.target.value)}
-            maxLength={80}
             required
             disabled={busy}
-          />
+          >
+            {departmentOptions.map(dept => (
+              <option key={dept} value={dept}>
+                {dept}
+              </option>
+            ))}
+          </select>
         </label>
         <label>
           Conteúdo
@@ -1010,10 +1033,15 @@ function InlineDraftEditor({
             <span>{body.length.toLocaleString('pt-BR')} / 50.000</span>
           </span>
         </label>
-        <button className="button" disabled={busy}>
-          <Save size={17} />
-          {doc.state === 'changes_requested' ? 'Salvar revisão e retornar ao rascunho' : 'Salvar revisão'}
-        </button>
+        <div className="draft-save-actions">
+          <button className="button" disabled={busy} aria-keyshortcuts="Control+S Meta+S">
+            <Save size={17} />
+            {doc.state === 'changes_requested' ? 'Salvar revisão e retornar ao rascunho' : 'Salvar revisão'}
+          </button>
+          <span className="draft-shortcut-hint" aria-hidden="true">
+            <kbd>Ctrl+S</kbd> / <kbd>Cmd+S</kbd>
+          </span>
+        </div>
       </form>
     </details>
   );

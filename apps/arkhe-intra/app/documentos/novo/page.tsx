@@ -12,6 +12,7 @@ import {
   DOCUMENT_TEMPLATES,
   DRAFT_AUTOSAVE_DEBOUNCE_MS,
   formatDraftSavedTime,
+  isSaveDraftShortcut,
   readLocalDraft,
   writeLocalDraft,
 } from '@/lib/document-drafts';
@@ -35,6 +36,7 @@ export default function NewDocument() {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [pendingTemplate, setPendingTemplate] = useState<DocumentTemplate | null>(null);
   const submittedRef = useRef(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const templateButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -86,6 +88,17 @@ export default function NewDocument() {
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasDraftContent]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isSaveDraftShortcut(event)) return;
+      event.preventDefault();
+      if (event.repeat || busy || submittedRef.current || !body.trim()) return;
+      formRef.current?.requestSubmit();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [busy, body]);
 
   function applyTemplate(template: DocumentTemplate, focusEditor = false) {
     setTitle(template.title);
@@ -140,9 +153,11 @@ export default function NewDocument() {
       </PageTitle>
       <div className="editor-layout">
         <form
+          ref={formRef}
           className="panel editor"
           onSubmit={async event => {
             event.preventDefault();
+            if (busy || submittedRef.current) return;
             setBusy(true);
             setError('');
             try {
@@ -277,10 +292,15 @@ export default function NewDocument() {
           {error ? <Notice error>{error}</Notice> : null}
           <div className="editor-actions">
             <small>Salvar cria um rascunho. Nenhuma assinatura ou publicação será realizada nesta etapa.</small>
-            <button className="button" disabled={busy || !body.trim()}>
-              <Save size={17} />
-              {busy ? 'Salvando…' : 'Salvar rascunho'}
-            </button>
+            <div className="draft-save-actions">
+              <span className="draft-shortcut-hint" aria-hidden="true">
+                <kbd>Ctrl+S</kbd> / <kbd>Cmd+S</kbd>
+              </span>
+              <button className="button" disabled={busy || !body.trim()} aria-keyshortcuts="Control+S Meta+S">
+                <Save size={17} />
+                {busy ? 'Salvando…' : 'Salvar rascunho'}
+              </button>
+            </div>
           </div>
         </form>
         <aside className="panel">
