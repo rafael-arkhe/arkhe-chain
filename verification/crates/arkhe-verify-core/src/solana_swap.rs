@@ -26,6 +26,31 @@ pub const ATA_RENT_EXEMPT_LAMPORTS: u64 = 2_039_280;
 pub const DEFAULT_CU_PER_INSTRUCTION: u64 = 200_000;
 pub const MAX_CU_LIMIT: u64 = 1_400_000;
 
+/// Protocol maximum serialized Solana transaction packet size in bytes (IPv6 MTU budget).
+pub const SOLANA_MAX_PACKET_DATA_SIZE: usize = 1232;
+
+/// Policy violation / error code emitted when a serialized Solana transaction exceeds
+/// [`SOLANA_MAX_PACKET_DATA_SIZE`] (1232 bytes).
+pub const TX_PACKET_SIZE_EXCEEDED: &str = "TX_PACKET_SIZE_EXCEEDED";
+
+fn compact_u16_len(v: u16) -> usize {
+    if v < 0x80 {
+        1
+    } else if v < 0x4000 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Computes the exact serialized Solana wire transaction size in bytes:
+/// `compact_u16_len(num_required_signatures) + 64 * num_required_signatures + message_len`.
+pub fn serialized_transaction_wire_size(num_required_signatures: u8, message_len: usize) -> usize {
+    compact_u16_len(u16::from(num_required_signatures))
+        .saturating_add(64usize.saturating_mul(usize::from(num_required_signatures)))
+        .saturating_add(message_len)
+}
+
 const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
 pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -256,8 +281,14 @@ impl<'a> WireReader<'a> {
 
 /// Deserialize a raw Solana v0 wire message (`VersionedMessage::V0` serialized bytes).
 pub fn parse_solana_message_v0(bytes: &[u8]) -> Result<ParsedMessageV0, String> {
-    if bytes.is_empty() || bytes.len() > 4096 {
-        return Err(format!("invalid Solana MessageV0 length: {}", bytes.len()));
+    if bytes.is_empty() {
+        return Err("invalid Solana MessageV0 length: 0".to_string());
+    }
+    if bytes.len() > SOLANA_MAX_PACKET_DATA_SIZE {
+        return Err(format!(
+            "{TX_PACKET_SIZE_EXCEEDED}: Solana MessageV0 ({} bytes) exceeds {SOLANA_MAX_PACKET_DATA_SIZE}-byte limit",
+            bytes.len()
+        ));
     }
     let mut r = WireReader::new(bytes);
     let prefix = r.read_u8()?;
@@ -272,6 +303,13 @@ pub fn parse_solana_message_v0(bytes: &[u8]) -> Result<ParsedMessageV0, String> 
         num_readonly_signed_accounts: r.read_u8()?,
         num_readonly_unsigned_accounts: r.read_u8()?,
     };
+
+    let tx_size = serialized_transaction_wire_size(header.num_required_signatures, bytes.len());
+    if tx_size > SOLANA_MAX_PACKET_DATA_SIZE {
+        return Err(format!(
+            "{TX_PACKET_SIZE_EXCEEDED}: serialized Solana transaction ({tx_size} bytes) exceeds {SOLANA_MAX_PACKET_DATA_SIZE}-byte limit"
+        ));
+    }
 
     let static_count = usize::from(r.read_compact_u16()?);
     if static_count > 256 {
@@ -873,6 +911,20 @@ pub fn evaluate_message_v0(
     let mut instruction_analysis: Vec<serde_json::Value> = Vec::new();
     let mut program_guarantees: Vec<ProgramGuaranteeRecord> = Vec::new();
     let mut verified_alt_snapshots: Vec<AltSnapshotVerificationReport> = Vec::new();
+
+    let serialized_tx_size = serialized_transaction_wire_size(
+        msg.header.num_required_signatures,
+        compiled_message_bytes.len(),
+    );
+    if serialized_tx_size > SOLANA_MAX_PACKET_DATA_SIZE {
+        violations.push(PolicyViolation {
+            code: TX_PACKET_SIZE_EXCEEDED.to_string(),
+            instruction_index: None,
+            detail: format!(
+                "serialized Solana transaction ({serialized_tx_size} bytes) exceeds {SOLANA_MAX_PACKET_DATA_SIZE}-byte limit"
+            ),
+        });
+    }
 
     if let Some(net) = &payload.network {
         if net != &policy.network {
@@ -2266,6 +2318,7 @@ pub struct CompiledMessageV0Artifact {
     pub sha256: String,
     pub blake3: String,
     pub byte_length: usize,
+    pub serialized_tx_byte_length: usize,
     pub static_account_count: usize,
     pub alt_lookup_count: usize,
 }
@@ -2448,10 +2501,16 @@ pub fn compile_solana_message_v0(
         buf.extend_from_slice(r_idxs);
     }
 
+    let byte_length = buf.len();
+    let serialized_tx_byte_length = serialized_transaction_wire_size(num_req_sigs, byte_length);
+    if serialized_tx_byte_length > SOLANA_MAX_PACKET_DATA_SIZE {
+        return Err(format!(
+            "{TX_PACKET_SIZE_EXCEEDED}: serialized Solana transaction ({serialized_tx_byte_length} bytes) exceeds {SOLANA_MAX_PACKET_DATA_SIZE}-byte limit"
+        ));
+    }
     let sha256 = hex::encode(Sha256::digest(&buf));
     let blake3 = hex::encode(crate::hash::blake3_256(&buf));
     let compiled_message_base64 = base64_encode(&buf);
-    let byte_length = buf.len();
 
     Ok(CompiledMessageV0Artifact {
         compiled_message_bytes: buf,
@@ -2459,6 +2518,7 @@ pub fn compile_solana_message_v0(
         sha256,
         blake3,
         byte_length,
+        serialized_tx_byte_length,
         static_account_count: static_strs.len(),
         alt_lookup_count: wire_lookups.len(),
     })
@@ -3588,5 +3648,128 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.code == "SWAP_GUARD_POLICY_UNSAFE"));
+    }
+
+    #[test]
+    fn solana_1232_byte_packet_limit_enforced_in_parse_compile_and_evaluate() {
+        assert_eq!(serialized_transaction_wire_size(0, 100), 101);
+        assert_eq!(
+            serialized_transaction_wire_size(1, 1167),
+            SOLANA_MAX_PACKET_DATA_SIZE
+        );
+        assert_eq!(
+            serialized_transaction_wire_size(1, 1168),
+            SOLANA_MAX_PACKET_DATA_SIZE + 1
+        );
+        assert_eq!(
+            serialized_transaction_wire_size(2, 1103),
+            SOLANA_MAX_PACKET_DATA_SIZE
+        );
+        assert_eq!(serialized_transaction_wire_size(128, 0), 2 + 64 * 128);
+
+        let taker = key_bytes(11);
+        let prog = key_bytes(31);
+        let taker_b58 = base58_encode(&taker);
+        let prog_b58 = base58_encode(&prog);
+        let bh_b58 = base58_encode(&[77u8; 32]);
+
+        let build_payload_with_data_len = |data_len: usize| Raw0xSwapPayload {
+            network: Some("solana-mainnet-beta".to_string()),
+            genesis_hash: Some(TEST_GENESIS.to_string()),
+            address_lookup_table_addresses: vec![],
+            instructions: vec![Raw0xInstruction {
+                program_id: prog_b58.clone(),
+                accounts: vec![Raw0xAccountMeta {
+                    pubkey: taker_b58.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                }],
+                data: base64_encode(&vec![0xaa; data_len]),
+            }],
+        };
+
+        // Measure base compiled message length for 256-byte data (2-byte compact-u16 length prefix)
+        let probe =
+            compile_solana_message_v0(&taker_b58, &bh_b58, &build_payload_with_data_len(256), &[])
+                .unwrap();
+        let overhead = probe.byte_length - 256;
+        let max_data_for_exact_1232 = SOLANA_MAX_PACKET_DATA_SIZE - (1 + 64) - overhead;
+
+        // 1. Exact 1232-byte serialized tx compiles and parses cleanly
+        let exact = compile_solana_message_v0(
+            &taker_b58,
+            &bh_b58,
+            &build_payload_with_data_len(max_data_for_exact_1232),
+            &[],
+        )
+        .expect("exact 1232-byte serialized tx must compile");
+        assert_eq!(exact.serialized_tx_byte_length, SOLANA_MAX_PACKET_DATA_SIZE);
+        assert_eq!(exact.byte_length, SOLANA_MAX_PACKET_DATA_SIZE - 65);
+        parse_solana_message_v0(&exact.compiled_message_bytes)
+            .expect("exact 1232-byte serialized tx must parse");
+
+        // 2. 1233-byte serialized tx is rejected by compile_solana_message_v0
+        let err_compile = compile_solana_message_v0(
+            &taker_b58,
+            &bh_b58,
+            &build_payload_with_data_len(max_data_for_exact_1232 + 1),
+            &[],
+        )
+        .expect_err("1233-byte serialized tx must fail to compile");
+        assert!(err_compile.contains(TX_PACKET_SIZE_EXCEEDED));
+        assert!(err_compile
+            .contains("serialized Solana transaction (1233 bytes) exceeds 1232-byte limit"));
+
+        // 3. Hand-crafted 1233-byte serialized tx (1 sig + 1168 message bytes) is rejected by
+        //    parse_solana_message_v0 and evaluate_message_v0 (fail-closed)
+        let mut oversized_wire = vec![0x80, 1, 0, 1];
+        encode_compact_u16_wire(2, &mut oversized_wire);
+        oversized_wire.extend_from_slice(&taker);
+        oversized_wire.extend_from_slice(&prog);
+        oversized_wire.extend_from_slice(&[77u8; 32]);
+        encode_compact_u16_wire(1, &mut oversized_wire);
+        oversized_wire.push(1); // program_id_index
+        encode_compact_u16_wire(1, &mut oversized_wire);
+        oversized_wire.push(0); // account_key_index
+        let data_for_1233 = max_data_for_exact_1232 + 1;
+        encode_compact_u16_wire(data_for_1233 as u16, &mut oversized_wire);
+        oversized_wire.extend(std::iter::repeat_n(0xbb, data_for_1233));
+        encode_compact_u16_wire(0, &mut oversized_wire); // 0 ALTs
+        assert_eq!(
+            serialized_transaction_wire_size(1, oversized_wire.len()),
+            SOLANA_MAX_PACKET_DATA_SIZE + 1
+        );
+
+        let err_parse = parse_solana_message_v0(&oversized_wire)
+            .expect_err("1233-byte serialized tx must fail to parse");
+        assert!(err_parse.contains(TX_PACKET_SIZE_EXCEEDED));
+
+        let err_eval = evaluate_message_v0(
+            &oversized_wire,
+            &EvaluationContext {
+                policy: SolanaSwapPolicy {
+                    policy_id: "size-limit-test".to_string(),
+                    network: "solana-mainnet-beta".to_string(),
+                    genesis_hash: Some(TEST_GENESIS.to_string()),
+                    taker: taker_b58.clone(),
+                    taker_input_token_account: base58_encode(&key_bytes(12)),
+                    authorized_recipient: taker_b58.clone(),
+                    authorized_destination_token_account: base58_encode(&key_bytes(14)),
+                    input_mint: base58_encode(&key_bytes(21)),
+                    output_mint: base58_encode(&key_bytes(22)),
+                    max_input_asset_debit: "100000000".to_string(),
+                    max_sol_ancillary_debit: "3000000".to_string(),
+                    max_total_sol_debit: None,
+                    min_output_net_credit: "95000000".to_string(),
+                    trusted_alt_attester_keys: BTreeMap::new(),
+                    covered_swap_programs: BTreeMap::new(),
+                    trusted_swap_guard_program: None,
+                },
+                address_lookup_tables: vec![],
+                swap_instructions_payload: build_payload_with_data_len(data_for_1233),
+            },
+        )
+        .expect_err("evaluate_message_v0 must reject oversized tx fail-closed");
+        assert!(err_eval.contains(TX_PACKET_SIZE_EXCEEDED));
     }
 }

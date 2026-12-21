@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import shutil
 import sys
@@ -12,14 +11,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+for _path in (str(SCRIPTS_DIR), str(TESTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import check_release_gates as rg  # noqa: E402
+import release_envelope_helpers as reh  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
-COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
-VALID_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+COMMIT_SHA = reh.DEFAULT_COMMIT_SHA
+VALID_SHA256 = reh.DEFAULT_ARTIFACT_SHA256
 
 
 def _copy_minimal_repo(tmp: Path) -> Path:
@@ -63,30 +65,6 @@ def _copy_minimal_repo(tmp: Path) -> Path:
     return tmp
 
 
-def _make_replication_bundle(cosign_bundle_path: str) -> dict:
-    repl = {
-        "replicator_org": "Independent Replication Lab",
-        "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
-        "no_coi_attestation": True,
-        "replicated_artifact_sha256": VALID_SHA256,
-        "reproduction_report_sha256": VALID_SHA256,
-    }
-    repl["signature"] = {
-        "schema": ev.SIGNATURE_SCHEMA,
-        "signature_scheme": "cosign-oidc-bundle-v0.3",
-        "payload_sha256": ev.compute_canonical_payload_sha256(repl),
-        "signer_identity": "replicator@independent-lab.org",
-        "signed_at_utc": "2026-12-12T12:04:00Z",
-        "git_commit": COMMIT_SHA,
-        "workload_id": VALID_SHA256,
-        "trusted_base_manifest_sha256": VALID_SHA256,
-        "oidc_issuer": "https://token.actions.githubusercontent.com",
-        "certificate_identity": "https://github.com/independent-lab/replication/.github/workflows/replicate.yml@refs/heads/main",
-        "cosign_bundle_path": cosign_bundle_path,
-    }
-    return repl
-
-
 def _sign_acal_bundle(
     cosign_bundle_path: str = "valid-acal.json.sigstore.json", **overrides
 ) -> dict:
@@ -117,45 +95,27 @@ def _sign_acal_bundle(
         "synthetic": False,
         "ablation_report_sha256": VALID_SHA256,
         "executed_at_utc": "2026-12-12T12:00:00Z",
-        "independent_replication_bundle": _make_replication_bundle(
-            f"{cosign_bundle_path}.replication.sigstore.json"
+        "independent_replication_bundle": reh.build_independent_replication_bundle(
+            signer_identity="replicator@independent-lab.org",
+            signed_at_utc="2026-12-12T12:04:00Z",
+            cosign_bundle_path=f"{cosign_bundle_path}.replication.sigstore.json",
+            replicator_org="Independent Replication Lab",
+            replicated_artifact_sha256=VALID_SHA256,
+            reproduction_report_sha256=VALID_SHA256,
         ),
     }
     payload.update(overrides)
-    digest = ev.compute_canonical_payload_sha256(payload)
-    payload["signature"] = {
-        "schema": ev.SIGNATURE_SCHEMA,
-        "signature_scheme": "cosign-oidc-bundle-v0.3",
-        "payload_sha256": digest,
-        "signer_identity": "github-actions[bot]@users.noreply.github.com",
-        "signed_at_utc": "2026-12-12T12:05:00Z",
-        "git_commit": payload["commit_sha"],
-        "workload_id": VALID_SHA256,
-        "trusted_base_manifest_sha256": VALID_SHA256,
-        "oidc_issuer": "https://token.actions.githubusercontent.com",
-        "certificate_identity": "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/release-train-gate.yml@refs/tags/v0.2.0",
-        "cosign_bundle_path": cosign_bundle_path,
-    }
-    return payload
-
-
-def _write_cosign_dsse(directory: Path, name: str, digest: str) -> None:
-    statement = {
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [{"name": name, "digest": {"sha256": digest}}],
-        "predicateType": "https://slsa.dev/provenance/v1",
-        "predicate": {},
-    }
-    cosign = {
-        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-        "verificationMaterial": {"certificate": {"rawBytes": ""}},
-        "dsseEnvelope": {
-            "payloadType": "application/vnd.in-toto+json",
-            "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
-            "signatures": [],
-        },
-    }
-    (directory / f"{name}.sigstore.json").write_text(json.dumps(cosign), encoding="utf-8")
+    return reh.build_signed_ledger_envelope(
+        payload,
+        signer_identity="github-actions[bot]@users.noreply.github.com",
+        signed_at_utc="2026-12-12T12:05:00Z",
+        certificate_identity=(
+            "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/release-train-gate.yml@refs/tags/v0.2.0"
+        ),
+        cosign_bundle_path=cosign_bundle_path,
+        workload_id=VALID_SHA256,
+        trusted_base_manifest_sha256=VALID_SHA256,
+    )
 
 
 class CheckReleaseGatesAcalTests(unittest.TestCase):
@@ -204,12 +164,16 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
             # Valid signed DERIVADO bundle closes acal_epistemic_qualification
             (acal_dir / "bad-hipotese.json").unlink()
             valid_acal = _sign_acal_bundle()
-            _write_cosign_dsse(
-                acal_dir, "valid-acal.json", valid_acal["signature"]["payload_sha256"]
+            reh.write_cosign_dsse(
+                acal_dir,
+                "valid-acal.json.sigstore.json",
+                "valid-acal.json",
+                valid_acal["signature"]["payload_sha256"],
             )
             repl_sig = valid_acal["independent_replication_bundle"]["signature"]
-            _write_cosign_dsse(
+            reh.write_cosign_dsse(
                 acal_dir,
+                repl_sig["cosign_bundle_path"],
                 repl_sig["cosign_bundle_path"].removesuffix(".sigstore.json"),
                 repl_sig["payload_sha256"],
             )

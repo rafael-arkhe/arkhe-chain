@@ -346,6 +346,17 @@ pub struct LazyPgVectorStore {
     search_config: PgVectorSearchConfig,
 }
 
+/// Parses `database_url` into [`sqlx::postgres::PgConnectOptions`] for pgvector connections,
+/// disabling the prepared statement cache (`statement_cache_capacity(0)`) when
+/// `ARKHE_PG_TRANSACTION_POOLING=true` (required by PgBouncer `pool_mode = transaction`).
+pub fn pgvector_connect_options(
+    database_url: &str,
+) -> Result<sqlx::postgres::PgConnectOptions, String> {
+    let capacity = crate::events::default_statement_cache_capacity();
+    crate::events::parse_pg_connect_options(database_url, capacity)
+        .map_err(|e| format!("parse DATABASE_URL: {e}"))
+}
+
 impl LazyPgVectorStore {
     /// Define a configuração HNSW (`hnsw.ef_search`) propagada ao `PgVectorStore`.
     pub fn with_search_config(mut self, search_config: PgVectorSearchConfig) -> Self {

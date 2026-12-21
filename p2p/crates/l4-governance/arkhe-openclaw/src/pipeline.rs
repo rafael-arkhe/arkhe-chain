@@ -139,18 +139,19 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self
     }
 
-    /// Configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
-    pub fn with_operational_envelope(mut self, envelope: BftOperationalEnvelope) -> Self {
-        self.bft.set_operational_envelope(envelope);
-        self
+    /// Valida e configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline,
+    /// falhando fechado com [`BftError::InvalidOperationalEnvelope`] caso alguma invariante
+    /// do envelope seja violada.
+    pub fn try_with_operational_envelope(
+        mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<Self, L4PipelineError> {
+        self.bft.try_set_operational_envelope(envelope)?;
+        Ok(self)
     }
 
     pub fn operational_envelope(&self) -> &BftOperationalEnvelope {
         self.bft.operational_envelope()
-    }
-
-    pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
-        self.bft.set_operational_envelope(envelope);
     }
 
     /// Valida e substitui o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
@@ -452,6 +453,12 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals`
     /// sem redefinir o estado de [`AgentReputationTracker`] (preservando cauções, cortes por
     /// equivocação e prazos probatórios).
+    ///
+    /// Preserva o piso mais restritivo de `min_active_validators` no
+    /// [`BftOperationalEnvelope`] (`prev_min.max(floor)`), entrando deterministamente em
+    /// [`BftRoundState::Hold`] (fail-closed) caso o novo `total_nodes` fique abaixo do piso
+    /// configurado pelo operador até reconfiguração explícita via
+    /// [`Self::try_set_operational_envelope`].
     pub fn advance_epoch(
         &mut self,
         byzantine_nodes: usize,
@@ -1034,11 +1041,12 @@ mod tests {
         )
         .unwrap()
         .with_gateway_policy(gw_policy)
-        .with_operational_envelope(BftOperationalEnvelope {
+        .try_with_operational_envelope(BftOperationalEnvelope {
             max_round_latency_ms: 1_500,
             min_active_validators: 4,
             partition_detected: false,
-        });
+        })
+        .unwrap();
 
         let prop = SelfImprovementProposal::new(
             "agent-hold-consumer".into(),
@@ -1088,7 +1096,7 @@ mod tests {
         // 1) Partição de rede detectada -> Hold determinístico e bloqueio fail-closed de permit e recibo.
         let mut partitioned = pipeline.operational_envelope().clone();
         partitioned.partition_detected = true;
-        pipeline.set_operational_envelope(partitioned);
+        pipeline.try_set_operational_envelope(partitioned).unwrap();
 
         assert!(matches!(
             pipeline.evaluate_proposal(&prop.proposal_id, 1),
@@ -1112,7 +1120,7 @@ mod tests {
         // 2) Partição sanada, mas latência observada acima do orçamento -> permanece em Hold e bloqueia permit/recibo.
         let mut healthy = pipeline.operational_envelope().clone();
         healthy.partition_detected = false;
-        pipeline.set_operational_envelope(healthy);
+        pipeline.try_set_operational_envelope(healthy).unwrap();
         pipeline.record_round_latency(prop.proposal_id, 1, 1_501);
 
         assert!(matches!(
@@ -1317,6 +1325,147 @@ mod tests {
                 proposal_id: prop.proposal_id,
                 round: 1,
             })
+        );
+    }
+
+    #[test]
+    fn pipeline_rejects_invalid_envelope_on_builder_and_preserves_stricter_floor_across_epoch_rotation(
+    ) {
+        let (vset, keys) = make_validators("arkhe-envelope-floor-test", 1, 7, 1);
+        let mut tracker = AgentReputationTracker::new();
+        for (_, sk) in &keys {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec!["trusted-pubkey".to_string()]);
+        let human_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human-1".to_string(), human_sk.verifying_key());
+
+        // 1a) Builder deve falhar fechado quando max_round_latency_ms == 0.
+        let err_zero_latency = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker.clone(),
+            policy.clone(),
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans.clone(),
+            1,
+        )
+        .unwrap()
+        .try_with_operational_envelope(BftOperationalEnvelope {
+            max_round_latency_ms: 0,
+            min_active_validators: 6,
+            partition_detected: false,
+        })
+        .err();
+        assert!(matches!(
+            err_zero_latency,
+            Some(L4PipelineError::Bft(BftError::InvalidOperationalEnvelope(
+                _
+            )))
+        ));
+
+        // 1b) Builder deve falhar fechado quando min_active_validators < 3f + 1 (f = 1 -> 3f + 1 = 4).
+        let err_below_floor = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker.clone(),
+            policy.clone(),
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans.clone(),
+            1,
+        )
+        .unwrap()
+        .try_with_operational_envelope(BftOperationalEnvelope {
+            max_round_latency_ms: 2_000,
+            min_active_validators: 3,
+            partition_detected: false,
+        })
+        .err();
+        assert!(matches!(
+            err_below_floor,
+            Some(L4PipelineError::Bft(BftError::InvalidOperationalEnvelope(
+                _
+            )))
+        ));
+
+        // 2) Piso mais restritivo configurado pelo operador (6 em 7 nós, f = 1, piso base = 5)
+        //    deve ser preservado após advance_epoch(1) (não rebaixado silenciosamente para o piso base).
+        let mut pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap()
+        .try_with_operational_envelope(BftOperationalEnvelope {
+            max_round_latency_ms: 2_000,
+            min_active_validators: 6,
+            partition_detected: false,
+        })
+        .unwrap();
+
+        assert_eq!(pipeline.operational_envelope().min_active_validators, 6);
+        pipeline.advance_epoch(1).unwrap();
+        assert!(
+            pipeline.operational_envelope().min_active_validators >= 6,
+            "advance_epoch não pode rebaixar silenciosamente o piso restritivo do operador"
+        );
+        assert_eq!(pipeline.operational_envelope().min_active_validators, 6);
+
+        // 3) Se o conjunto encolher abaixo do piso do operador (2 validadores punidos -> 5 nós < 6),
+        //    o piso 6 permanece preservado após advance_epoch(1) e a rodada entra deterministamente em Hold
+        //    até reconfiguração explícita via try_set_operational_envelope.
+        let epoch2_vset = pipeline.validator_set().clone();
+        for (voter_id, signing_key) in &keys[5..7] {
+            let eq_prop = arkhe_core::hash_blake3(voter_id.as_bytes());
+            let v_yes = BftVote::new_signed(
+                &epoch2_vset,
+                voter_id.clone(),
+                eq_prop,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            let v_no = BftVote::new_signed(
+                &epoch2_vset,
+                voter_id.clone(),
+                eq_prop,
+                false,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            let proof = EquivocationProof::new(&epoch2_vset, v_yes, v_no).unwrap();
+            pipeline.apply_equivocation_proof(proof).unwrap();
+        }
+
+        let epoch3_vset = pipeline.advance_epoch(1).unwrap();
+        assert_eq!(epoch3_vset.total_nodes(), 5);
+        assert_eq!(pipeline.operational_envelope().min_active_validators, 6);
+
+        let dummy_proposal = arkhe_core::hash_blake3(b"epoch3-hold-check");
+        assert!(
+            matches!(
+                pipeline.evaluate_proposal(&dummy_proposal, 1),
+                BftRoundState::Hold { .. }
+            ),
+            "quando total_nodes encolhe abaixo do piso do operador, a nova época deve entrar em Hold fail-closed"
+        );
+
+        // Reconfiguração explícita pelo operador para o piso compatível (5) libera o Hold.
+        let mut reconfigured = pipeline.operational_envelope().clone();
+        reconfigured.min_active_validators = 5;
+        pipeline.try_set_operational_envelope(reconfigured).unwrap();
+        assert_eq!(
+            pipeline.evaluate_proposal(&dummy_proposal, 1),
+            BftRoundState::InProgress
         );
     }
 }

@@ -57,3 +57,8 @@ arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features =
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[[bench]]
+name = "authenticated_dispatch_bench"
+harness = false
+required-features = ["sqlite-broker"]

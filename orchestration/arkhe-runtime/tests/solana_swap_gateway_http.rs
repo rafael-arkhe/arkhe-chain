@@ -32,9 +32,10 @@ use arkhe_verify_core::rfc9421::{
 };
 use arkhe_verify_core::solana_swap::{
     base58_decode_32, base58_encode, canonical_alt_snapshot_bytes,
-    default_allowed_spl_token_programs, normalize_raw_0x_payload, AddressLookupTableSnapshot,
-    AltSnapshotAttestation, CoveredSwapProgramProfile, Raw0xAccountMeta, Raw0xInstruction,
-    Raw0xSwapPayload, SolanaSwapPolicy, SwapGuardProgramProfile, ZEROX_SETTLER_PROGRAM_ID,
+    default_allowed_spl_token_programs, normalize_raw_0x_payload, serialized_transaction_wire_size,
+    AddressLookupTableSnapshot, AltSnapshotAttestation, CoveredSwapProgramProfile,
+    Raw0xAccountMeta, Raw0xInstruction, Raw0xSwapPayload, SolanaSwapPolicy,
+    SwapGuardProgramProfile, SOLANA_MAX_PACKET_DATA_SIZE, ZEROX_SETTLER_PROGRAM_ID,
 };
 use arkhe_verify_core::swap_guard_program::{
     execute_post_check, execute_pre_check, GuardError, GuardExecutionAccounts,
@@ -4062,5 +4063,255 @@ async fn wrap_0x_swap_rejects_untrusted_spl_owner_and_delegate_before_signing() 
     assert_eq!(st_ok, StatusCode::OK);
     assert_eq!(json_ok["instructionCount"], 3);
     assert!(json_ok["compiledMessageBase64"].as_str().is_some());
+    assert_eq!(state.real_signatures_produced.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wrap_with_guard_and_evaluate_reject_transactions_exceeding_1232_bytes() {
+    let sc = TestScenario::new();
+    let guard_prog = key_bytes(71);
+    let guard_pda = key_bytes(72);
+
+    let mut policy = sc.policy.clone();
+    policy.input_mint = "So11111111111111111111111111111111111111112".to_string();
+    policy.max_input_asset_debit = "150000000".to_string();
+    policy.max_total_sol_debit = Some("155000000".to_string());
+    policy.min_output_net_credit = "7000000".to_string();
+    policy.trusted_swap_guard_program = Some(SwapGuardProgramProfile {
+        program_id: base58_encode(&guard_prog),
+        pre_check_discriminator_hex: hex::encode(DEFAULT_PRE_CHECK_DISCRIMINATOR),
+        post_check_discriminator_hex: hex::encode(DEFAULT_POST_CHECK_DISCRIMINATOR),
+        guarantees: vec!["Atomic on-chain balance guard ArkheSwapGuardV1".to_string()],
+        allowed_token_programs: default_allowed_spl_token_programs(),
+        require_taker_authority: true,
+        forbid_token_delegate: true,
+        forbid_close_authority: true,
+    });
+
+    let tmp = TestTempDir::new("tx-1232-limit");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let state = open_gateway(&tmp.db_path(), policy.clone(), keys, clock);
+    let app = router(state.clone());
+
+    let blockhash = base58_encode(&[77u8; 32]);
+    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
+    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
+    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
+        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
+        b[0..32].copy_from_slice(&mint);
+        b[32..64].copy_from_slice(&owner);
+        b[64..72].copy_from_slice(&amt.to_le_bytes());
+        b
+    };
+    let src_clean = mk_spl(in_mint_b, sc.taker, 200_000_000);
+    let dst_clean = mk_spl(out_mint_b, sc.taker, 10_000_000);
+
+    // 1. Payload near the 1232-byte limit (~1100 serialized bytes) compiles alone,
+    //    but overflows 1232 bytes once wrap-with-guard injects PreCheck + PostCheck.
+    let near_limit_data = vec![0x42u8; 860];
+    let near_limit_payload = Raw0xSwapPayload {
+        network: Some("solana-mainnet-beta".to_string()),
+        genesis_hash: Some(GENESIS.to_string()),
+        address_lookup_table_addresses: vec![],
+        instructions: vec![Raw0xInstruction {
+            program_id: ZEROX_SETTLER_PROGRAM_ID.to_string(),
+            accounts: vec![
+                Raw0xAccountMeta {
+                    pubkey: policy.taker_input_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.authorized_destination_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.taker.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: TOKEN_PROGRAM_ID.to_string(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            data: base64_encode(&near_limit_data),
+        }],
+    };
+    let near_limit_b64 = base64_encode(&serde_json::to_vec(&near_limit_payload).unwrap());
+
+    let (st_compile_ok, json_compile_ok) = post_json(
+        &app,
+        "/v1/solana/swap/compile",
+        &json!({
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": near_limit_b64,
+            "addressLookupTables": [],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_compile_ok, StatusCode::OK);
+    let standalone_tx_size = json_compile_ok["serializedTxByteLength"]
+        .as_u64()
+        .expect("serializedTxByteLength present") as usize;
+    assert!(
+        standalone_tx_size <= SOLANA_MAX_PACKET_DATA_SIZE,
+        "standalone payload must fit within 1232 bytes, got {standalone_tx_size}"
+    );
+    assert!(
+        standalone_tx_size >= 1050,
+        "standalone payload should sit near the 1232-byte boundary, got {standalone_tx_size}"
+    );
+
+    let (st_wrap_overflow, json_wrap_overflow) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": near_limit_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_clean),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_wrap_overflow, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_wrap_overflow["code"],
+        "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT"
+    );
+    assert!(json_wrap_overflow.get("compiledMessageBase64").is_none());
+
+    // 2. Small wrapped payload succeeds and reports exact serializedTxByteLength.
+    let small_payload = Raw0xSwapPayload {
+        network: Some("solana-mainnet-beta".to_string()),
+        genesis_hash: Some(GENESIS.to_string()),
+        address_lookup_table_addresses: vec![],
+        instructions: vec![Raw0xInstruction {
+            program_id: ZEROX_SETTLER_PROGRAM_ID.to_string(),
+            accounts: vec![
+                Raw0xAccountMeta {
+                    pubkey: policy.taker_input_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.authorized_destination_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.taker.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: TOKEN_PROGRAM_ID.to_string(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            data: base64_encode(&[0x42u8; 48]),
+        }],
+    };
+    let (st_wrap_ok, json_wrap_ok) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": base64_encode(&serde_json::to_vec(&small_payload).unwrap()),
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_clean),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_wrap_ok, StatusCode::OK);
+    let wrapped_msg_len = json_wrap_ok["byteLength"].as_u64().unwrap() as usize;
+    let wrapped_tx_len = json_wrap_ok["serializedTxByteLength"].as_u64().unwrap() as usize;
+    assert_eq!(
+        wrapped_tx_len,
+        serialized_transaction_wire_size(1, wrapped_msg_len)
+    );
+    assert!(wrapped_tx_len <= SOLANA_MAX_PACKET_DATA_SIZE);
+
+    // 3. Direct POST /v1/solana/swap/evaluate with synthesized compiledMessageBase64
+    //    measuring exactly 1 + 64 + msg_len = 1233 bytes must be rejected fail-closed.
+    let (req_ev, res_ev, _) =
+        sc.build_signed_exchange(50_000_000, 96_000_000, sc.auth_dest_ata, "oversized-1233");
+    let mut oversized_wire = build_wire_v0(
+        (1, 0, 1),
+        &[sc.taker, sc.swap_program],
+        &[(1, &[0], &[])],
+        &[],
+    );
+    let base_len_with_empty_data = oversized_wire.len();
+    // Replacing 1-byte data len (0x00) with 2-byte compact-u16 data len (+1 byte)
+    let data_len_for_1233 =
+        (SOLANA_MAX_PACKET_DATA_SIZE + 1) - (1 + 64) - (base_len_with_empty_data + 1);
+    let data_1233 = vec![0x77u8; data_len_for_1233];
+    oversized_wire = build_wire_v0(
+        (1, 0, 1),
+        &[sc.taker, sc.swap_program],
+        &[(1, &[0], &data_1233)],
+        &[],
+    );
+    assert_eq!(
+        serialized_transaction_wire_size(1, oversized_wire.len()),
+        SOLANA_MAX_PACKET_DATA_SIZE + 1
+    );
+
+    let (st_eval_oversized, json_eval_oversized) = post_json(
+        &app,
+        "/v1/solana/swap/evaluate",
+        &json!({
+            "caseId": "tx-size-limit-1233",
+            "provenance": "test-fixture",
+            "request": req_ev,
+            "response": res_ev,
+            "compiledMessageBase64": base64_encode(&oversized_wire),
+            "addressLookupTables": [sc.alt_snapshot],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_eval_oversized, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_eval_oversized["code"],
+        "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT"
+    );
+    assert_ne!(json_eval_oversized["verdict"], "ELEGÍVEL");
     assert_eq!(state.real_signatures_produced.load(Ordering::SeqCst), 0);
 }
