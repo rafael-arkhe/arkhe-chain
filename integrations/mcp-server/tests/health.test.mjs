@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
-import { createHealthServer, createMcpServer } from "../src/index.js";
+import {
+  createHealthServer,
+  createMcpServer,
+  createRuntimeContainmentClient,
+} from "../src/index.js";
+import {
+  CONTAINMENT_GATE_TIMEOUT,
+  ContainmentMediationError,
+  DEFAULT_CONTAINMENT_TIMEOUT_MS,
+} from "../src/containment-contract.js";
 
 async function startServer(server) {
   server.listen(0, "127.0.0.1");
@@ -261,6 +270,116 @@ test("test_mcp_rejects_unmediated_call", async () => {
   } finally {
     await stopServer(mediatedServer);
     await stopServer(runtimeMock);
+  }
+});
+
+test("test_authorize_aborts_fail_closed_on_containment_gate_timeout", async () => {
+  assert.equal(DEFAULT_CONTAINMENT_TIMEOUT_MS, 5000);
+  assert.equal(CONTAINMENT_GATE_TIMEOUT, "CONTAINMENT_GATE_TIMEOUT");
+
+  const delegationKey = "arkhe-test-delegation-secret-key-32b";
+
+  // 1. Valores inválidos de timeoutMs DEVEM falhar fechado na construção do cliente.
+  for (const invalidTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY, 1.5, "abc"]) {
+    assert.throws(
+      () =>
+        createRuntimeContainmentClient({
+          runtimeUrl: "http://127.0.0.1:1",
+          delegationKey,
+          timeoutMs: invalidTimeout,
+        }),
+      (err) =>
+        err instanceof ContainmentMediationError &&
+        err.code === "CONTAINMENT_GATE_UNCONFIGURED" &&
+        err.status === 503,
+    );
+  }
+
+  // 2. Toda chamada fetchImpl em authorize() DEVE receber AbortSignal.
+  let observedSignal = null;
+  const signalClient = createRuntimeContainmentClient({
+    runtimeUrl: "http://127.0.0.1:1",
+    delegationKey,
+    timeoutMs: 250,
+    fetchImpl: async (_url, init) => {
+      observedSignal = init?.signal ?? null;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { admitted: true, decision: "Allow", operation_id: "op-signal-check" };
+        },
+      };
+    },
+  });
+  assert.equal(signalClient.timeoutMs, 250);
+  const signalDecision = await signalClient.authorize({
+    tenantId: "tenant-prod",
+    fencingEpoch: 1,
+    capability: "publish",
+    prompt: "validar sinal de abort",
+  });
+  assert.equal(signalDecision.admitted, true);
+  assert.ok(observedSignal instanceof AbortSignal);
+
+  // 3. Consumidor HTTP MCP contra ContainmentGate travado DEVE abortar fail-closed
+  //    com HTTP 504 / CONTAINMENT_GATE_TIMEOUT dentro do orçamento configurado.
+  let hungRequests = 0;
+  const hungRuntime = http.createServer((_req, _res) => {
+    hungRequests++;
+    // Simula ContainmentGate travado: intencionalmente não responde.
+  });
+  const hungRuntimeUrl = await startServer(hungRuntime);
+
+  const timeoutBudgetMs = 80;
+  const mcpServer = createMcpServer({
+    runtimeUrl: hungRuntimeUrl,
+    delegationKey,
+    timeoutMs: timeoutBudgetMs,
+  });
+  const mcpUrl = await startServer(mcpServer);
+
+  try {
+    const startedAt = Date.now();
+    const res = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "ação contra ContainmentGate travado",
+          },
+        },
+      }),
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.status, 504);
+    const body = await res.json();
+    assert.equal(body.error.code, "CONTAINMENT_GATE_TIMEOUT");
+    assert.equal(body.error.authority, "containment_gate");
+    assert.match(body.error.message, /^FAIL_CLOSED:/);
+    assert.equal(hungRequests, 1);
+    assert.ok(
+      elapsedMs >= timeoutBudgetMs - 15 && elapsedMs < 2000,
+      `esperado abort próximo a ${timeoutBudgetMs}ms, observado ${elapsedMs}ms`,
+    );
+
+    const metricsText = await (await fetch(`${mcpUrl}/metrics`)).text();
+    assert.match(metricsText, /^arkhe_mcp_containment_allowed_total 0$/m);
+    assert.match(metricsText, /^arkhe_mcp_containment_denied_total 1$/m);
+  } finally {
+    await stopServer(mcpServer);
+    await stopServer(hungRuntime);
   }
 });
 
