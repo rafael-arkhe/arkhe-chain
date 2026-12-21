@@ -32,9 +32,9 @@ respostas. As chaves geradas são de demonstração. O CLI pode ser usado assim:
 arkhe-crm-bridge-cli keygen --secret producer.key
 arkhe-crm-bridge-cli keygen --secret bridge.key
 arkhe-crm-bridge-cli sign --input event.json --secret producer.key > request.json
-arkhe-crm-bridge-cli anchor --input request.json --database bridge.db --policy policy.json --secret bridge.key > proof.json
+arkhe-crm-bridge-cli anchor --input request.json --database bridge.db --witness bridge.witness.json --policy policy.json --secret bridge.key > proof.json
 arkhe-crm-bridge-cli verify --proof proof.json --policy policy.json
-arkhe-crm-bridge-cli export --event-id evt-1 --database bridge.db --policy policy.json > recovered.json
+arkhe-crm-bridge-cli export --event-id evt-1 --database bridge.db --witness bridge.witness.json --policy policy.json > recovered.json
 ```
 
 `keygen` imprime a chave pública e recusa sobrescrever arquivos. A política
@@ -64,9 +64,14 @@ As provas autenticam declarações de chaves autorizadas; não demonstram que o
 valor seja verdadeiro. Um bundle isolado não garante completude, ausência de
 fork ou checkpoint mais recente. A proteção contra rollback completo do banco
 SQLite utiliza o contrato `ExternalCheckpointWitness` (`src/witness.rs`), integrado
-a `Store::open_with_witness` para validar monotonicidade `(epoch, root_hash)` na
-inicialização e a cada ancoragem, falhando fechado com `ERR_ROLLBACK_DETECTED`
-em caso de regressão ou divergência.
+a `Store::open_with_witness` e diretamente ao binário `arkhe-crm-bridge-cli` nos
+subcomandos `anchor` e `export` via `FileCheckpointWitness`. Por padrão o CLI opera
+em modo fail-closed exigindo `--witness <caminho>` ou a variável de ambiente
+`ARKHE_CRM_WITNESS_PATH` (em arquivo independente do banco SQLite), sem fallback
+silencioso para `Store::open`, rejeitando qualquer regressão de época ou divergência
+de raiz com `ERR_ROLLBACK_DETECTED`. A abertura sem testemunha externa só é permitida
+em desenvolvimento local mediante opt-in explícito `--allow-unwitnessed-dev` (que é
+rejeitado se combinado com `--witness` ou `ARKHE_CRM_WITNESS_PATH`).
 Rotação/revogação e migração de políticas também exigem trabalho adicional.
 
 Histórico é revalidado por reconstrução dos prefixos MMR a cada inserção, com

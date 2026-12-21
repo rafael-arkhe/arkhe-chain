@@ -64,6 +64,9 @@ O hash da intenção é persistido em `Request_Hash__c`; não é o hash do JSON.
 
 ```powershell
 cargo build --manifest-path native/Cargo.toml -p arkhe-crm-bridge-cli --locked
+# Ancorar e exportar no Bridge com testemunha externa obrigatória (--witness ou ARKHE_CRM_WITNESS_PATH):
+native/target/debug/arkhe-crm-bridge-cli anchor --input private/request.json --database private/bridge.db --witness private/bridge.witness.json --policy private/policy.json --secret private/bridge.key
+native/target/debug/arkhe-crm-bridge-cli export --event-id evt-1 --database private/bridge.db --witness private/bridge.witness.json --policy private/policy.json
 # Assinar no processo do produtor, com a versão efetivamente observada:
 native/target/debug/arkhe-crm-bridge-cli sign-write --proof private/proof.json --policy private/policy.json --expected-version 2026-10-25T12:00:00.123Z --secret private/producer.key
 # Salvar stdout como private/intent.json, preservando UTF-8.
@@ -71,6 +74,16 @@ python scripts/deliver_write.py --org validate-sandbox --intent private/intent.j
 # Recuperação após timeout ou reinício, sem mutação:
 python scripts/deliver_write.py --org validate-sandbox --intent private/intent.json --policy private/policy.json --bridge-bin native/target/debug/arkhe-crm-bridge-cli --journal private/delivery.sqlite --reconcile-only
 ```
+
+Nos subcomandos `anchor` e `export` de `arkhe-crm-bridge-cli`, a proteção contra rollback
+do SQLite é fail-closed por padrão: o operador DEVE fornecer `--witness <caminho>` ou
+configurar `ARKHE_CRM_WITNESS_PATH` apontando para um arquivo independente do banco
+`bridge.db` (armazenado fora do volume do SQLite). Não há fallback silencioso para
+`Store::open`: ausente a testemunha, o comando falha imediatamente; em caso de snapshot
+antigo ou divergência de raiz MMR, o binário encerra com código de saída diferente de
+zero contendo `ERR_ROLLBACK_DETECTED`. A flag `--allow-unwitnessed-dev` destina-se
+exclusivamente a desenvolvimento local isolado, é proibida em produção e é rejeitada
+caso seja combinada com `--witness` ou `ARKHE_CRM_WITNESS_PATH`.
 
 No Windows, o executável pode exigir o sufixo `.exe`. A política e o binário
 devem vir de origem confiável. O processo emissor precisa de OAuth/API, acesso
