@@ -1,18 +1,9 @@
-﻿{
+{
   "openapi": "3.1.0",
   "info": {
     "title": "Arkhe x 0x Solana Swap Governed HTTP Gateway",
     "version": "1.0.0",
     "description": "Governed Rust HTTP gateway enforcing RFC 9421 Ed25519 0x verification, Rust MessageV0 + ALT policy evaluation, single-use signing boundary, MMR decision receipts, and on-chain confirmation reconciliation (dry-run only: zero real signatures, zero network broadcasts)."
-  },
-  "components": {
-    "securitySchemes": {
-      "BearerAuth": {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Server-configured ARKHE_SOLANA_SWAP_TOKEN verified in constant time."
-      }
-    }
   },
   "security": [
     {
@@ -22,102 +13,2094 @@
   "paths": {
     "/v1/solana/swap/health": {
       "get": {
-        "summary": "Gateway health, SQLite WAL stats, MMR root, upstream flags, and safety counters"
+        "operationId": "getSolanaSwapHealth",
+        "summary": "Gateway health, SQLite WAL stats, MMR root, upstream flags, and safety counters",
+        "responses": {
+          "200": {
+            "description": "Gateway health and durable store statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Durable store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/metrics": {
       "get": {
-        "summary": "Prometheus text exposition metrics (text/plain; version=0.0.4)"
+        "operationId": "getSolanaSwapMetrics",
+        "summary": "Prometheus text exposition metrics (text/plain; version=0.0.4)",
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics text exposition",
+            "content": {
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Durable store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/openapi.json": {
       "get": {
-        "summary": "OpenAPI 3.1.0 specification document"
+        "operationId": "getSolanaSwapOpenApi",
+        "summary": "OpenAPI 3.1.0 specification document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.0 specification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenApiDocument"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/public-keys": {
       "get": {
-        "summary": "Pinned Ed25519 public keys (auth, receipt, checkpoint) and trusted 0x key IDs"
+        "operationId": "getSolanaSwapPublicKeys",
+        "summary": "Pinned Ed25519 public keys (auth, receipt, checkpoint) and trusted 0x key IDs",
+        "responses": {
+          "200": {
+            "description": "Pinned Ed25519 public keys document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicKeysDocument"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/policy": {
       "get": {
-        "summary": "Active server-pinned SolanaSwapPolicy and its BLAKE3 policyDigest"
+        "operationId": "getSolanaSwapPolicy",
+        "summary": "Active server-pinned SolanaSwapPolicy and its BLAKE3 policyDigest",
+        "responses": {
+          "200": {
+            "description": "Active server-pinned policy and digest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/checkpoint": {
       "get": {
-        "summary": "Latest Ed25519-signed BLAKE3 MMR checkpoint"
+        "operationId": "getSolanaSwapCheckpoint",
+        "summary": "Latest Ed25519-signed BLAKE3 MMR checkpoint",
+        "responses": {
+          "200": {
+            "description": "Latest signed MMR checkpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedSwapMmrCheckpoint"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No receipts committed yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/compile": {
       "post": {
-        "summary": "Pure-Rust Solana MessageV0 compiler with ALT compression"
+        "operationId": "compileSolanaMessageV0",
+        "summary": "Pure-Rust Solana MessageV0 compiler with ALT compression",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompileMessageRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Compiled MessageV0 artifact",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompiledMessageV0Artifact"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid compilation request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/wrap-with-guard": {
       "post": {
-        "summary": "Wrap 0x/Settler instructions in [ArkheSwapGuardV1.PreCheck, ..., PostCheck] using server-pinned policy caps and compile MessageV0"
+        "operationId": "wrapSolanaSwapWithGuard",
+        "summary": "Wrap 0x/Settler instructions in [ArkheSwapGuardV1.PreCheck, ..., PostCheck] using server-pinned policy caps and compile MessageV0",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WrapWithGuardRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Guard-wrapped MessageV0 artifact and enforced bounds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WrapWithGuardResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid wrap request or SPL token account pre-check failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Trusted swap guard program not configured in policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/evaluate": {
       "post": {
-        "summary": "Evaluate RFC 9421 0x response + MessageV0/ALTs against policy and emit signed MMR receipt"
+        "operationId": "evaluateSolanaSwap",
+        "summary": "Evaluate RFC 9421 0x response + MessageV0/ALTs against policy and emit signed MMR receipt",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluateSwapRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Policy evaluation decision, optional authorization, signed receipt, MMR proof, and checkpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateSwapResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid evaluation request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Replay detected or policy rejection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateSwapResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/shadow-quote-and-evaluate": {
       "post": {
-        "summary": "Shadow read-only 0x quote fetch + optional Solana RPC finalized ALT/blockhash fetch + evaluate"
+        "operationId": "shadowQuoteAndEvaluateSolanaSwap",
+        "summary": "Shadow read-only 0x quote fetch + optional Solana RPC finalized ALT/blockhash fetch + evaluate",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShadowQuoteAndEvaluateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Shadow quote evaluation response with signed receipt and MMR proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateSwapResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid shadow quote request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream 0x or Solana RPC client not configured or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/signing-boundary": {
       "post": {
-        "summary": "Verify Ed25519 authorization, exact SHA-256/BLAKE3 MessageV0 match, and consume single-use in SQLite WAL (dry-run sink)"
+        "operationId": "submitSolanaSwapSigningBoundary",
+        "summary": "Verify Ed25519 authorization, exact SHA-256/BLAKE3 MessageV0 match, and consume single-use in SQLite WAL (dry-run sink)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SigningBoundaryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signing boundary acceptance (dry-run sink)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SigningBoundaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid compiled message base64",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signing boundary rejected authorization or message digest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SigningBoundaryResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Single-use authorization already consumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SigningBoundaryResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/signing-boundary/events": {
       "get": {
-        "summary": "Query durable signing boundary audit log (optional ?authId=...)"
+        "operationId": "listSolanaSwapSigningBoundaryEvents",
+        "summary": "Query durable signing boundary audit log (optional ?authId=...)",
+        "parameters": [
+          {
+            "name": "authId",
+            "in": "query",
+            "required": false,
+            "description": "Optional authorization ID filter",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable signing boundary audit events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SigningBoundaryEventsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Durable store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts": {
       "get": {
-        "summary": "Paginated list of signed decision receipts (?limit=&offset=)"
+        "operationId": "listSolanaSwapReceipts",
+        "summary": "Paginated list of signed decision receipts (?limit=&offset=)",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of receipts to return (1..=200, default 50)",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Pagination offset (default 0)",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated decision receipts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptsListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Durable store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts/{receipt_id}/bundle": {
       "get": {
-        "summary": "Export self-contained offline verification bundle (receipt + Ed25519 + rbb::mmr proof + checkpoint)"
+        "operationId": "getSolanaSwapReceiptBundle",
+        "summary": "Export self-contained offline verification bundle (receipt + Ed25519 + rbb::mmr proof + checkpoint)",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Decision receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Offline-verifiable Solana swap bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SolanaSwapOfflineBundle"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receipt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts/{receipt_id}/confirm": {
       "post": {
-        "summary": "Evidence #3: Reconcile finalized on-chain confirmation evidence against authorized MessageV0 and policy bounds"
+        "operationId": "confirmSolanaSwapReceiptOnchain",
+        "summary": "Evidence #3: Reconcile finalized on-chain confirmation evidence against authorized MessageV0 and policy bounds",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Decision receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OnChainConfirmationEvidence"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ed25519-signed on-chain confirmation reconciliation receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedConfirmationReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receipt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "On-chain confirmation reconciliation failed or breached policy bounds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedConfirmationReceipt"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts/{receipt_id}/reconcile-rpc": {
       "post": {
-        "summary": "Evidence #3 via read-only Solana RPC getTransaction + reconcile against policy bounds"
+        "operationId": "reconcileSolanaSwapReceiptViaRpc",
+        "summary": "Evidence #3 via read-only Solana RPC getTransaction + reconcile against policy bounds",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Decision receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileRpcRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ed25519-signed on-chain confirmation reconciliation receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedConfirmationReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receipt or transaction not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Solana RPC client not configured or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts/{receipt_id}/track-tx": {
       "post": {
-        "summary": "Enqueue a Solana txSignature for automatic background finalized reconciliation (Evidence #3)"
+        "operationId": "trackSolanaSwapTransaction",
+        "summary": "Enqueue a Solana txSignature for automatic background finalized reconciliation (Evidence #3)",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Decision receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrackTransactionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Transaction enqueued for background finalized reconciliation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackTransactionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid transaction signature",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Receipt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Receipt cannot be tracked or is already tracked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/reconciliations/pending": {
       "get": {
-        "summary": "List incomplete transactions awaiting automatic finalized reconciliation"
+        "operationId": "listPendingSolanaSwapReconciliations",
+        "summary": "List incomplete transactions awaiting automatic finalized reconciliation",
+        "responses": {
+          "200": {
+            "description": "Pending reconciliations list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingReconciliationsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Durable store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/receipts/{receipt_id}/confirmation": {
       "get": {
-        "summary": "Retrieve persisted Ed25519-signed on-chain confirmation reconciliation receipt"
+        "operationId": "getSolanaSwapReceiptConfirmation",
+        "summary": "Retrieve persisted Ed25519-signed on-chain confirmation reconciliation receipt",
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "description": "Decision receipt identifier",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Persisted signed on-chain confirmation receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedConfirmationReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Confirmation receipt not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/solana/swap/verify-bundle": {
       "post": {
-        "summary": "Verify an exported SolanaSwapOfflineBundle against server public keys"
+        "operationId": "verifySolanaSwapOfflineBundle",
+        "summary": "Verify an exported SolanaSwapOfflineBundle against server public keys",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SolanaSwapOfflineBundle"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bundle verification result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyBundleResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Bundle cryptographic verification failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyBundleResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Server-configured ARKHE_SOLANA_SWAP_TOKEN verified in constant time."
+      }
+    },
+    "schemas": {
+      "HttpApiError": {
+        "type": "object",
+        "required": ["code", "error", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "decision": { "type": "string" },
+          "detail": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "OpenApiDocument": {
+        "type": "object",
+        "required": ["openapi", "info", "paths"],
+        "properties": {
+          "openapi": { "type": "string" },
+          "info": { "type": "object" },
+          "paths": { "type": "object" },
+          "components": { "type": "object" },
+          "security": { "type": "array" }
+        },
+        "additionalProperties": true
+      },
+      "UpstreamFlags": {
+        "type": "object",
+        "required": [
+          "zeroxConfigured",
+          "solanaRpcConfigured",
+          "solanaRpcEndpointCount",
+          "altQuorumMin",
+          "altObserverConfigured"
+        ],
+        "properties": {
+          "zeroxConfigured": { "type": "boolean" },
+          "solanaRpcConfigured": { "type": "boolean" },
+          "solanaRpcEndpointCount": { "type": "integer", "minimum": 0 },
+          "altQuorumMin": { "type": "integer", "minimum": 0 },
+          "altObserverConfigured": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "authority",
+          "network",
+          "policyDigest",
+          "receiptCount",
+          "consumed0xResponses",
+          "issuedAuthorizations",
+          "consumedAuthorizations",
+          "signingBoundaryEvents",
+          "onchainConfirmations",
+          "pendingReconciliations",
+          "mmrRootHex",
+          "signingSink",
+          "testSignerCalls",
+          "realSignaturesProduced",
+          "broadcastCalls",
+          "upstream"
+        ],
+        "properties": {
+          "status": { "type": "string" },
+          "authority": { "type": "string" },
+          "network": { "type": "string" },
+          "policyDigest": { "type": "string" },
+          "receiptCount": { "type": "integer", "minimum": 0 },
+          "consumed0xResponses": { "type": "integer", "minimum": 0 },
+          "issuedAuthorizations": { "type": "integer", "minimum": 0 },
+          "consumedAuthorizations": { "type": "integer", "minimum": 0 },
+          "signingBoundaryEvents": { "type": "integer", "minimum": 0 },
+          "onchainConfirmations": { "type": "integer", "minimum": 0 },
+          "pendingReconciliations": { "type": "integer", "minimum": 0 },
+          "mmrRootHex": { "type": ["string", "null"] },
+          "signingSink": { "type": "string" },
+          "testSignerCalls": { "type": "integer", "minimum": 0 },
+          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
+          "broadcastCalls": { "type": "integer", "minimum": 0 },
+          "upstream": { "$ref": "#/components/schemas/UpstreamFlags" }
+        },
+        "additionalProperties": false
+      },
+      "PublicKeysDocument": {
+        "type": "object",
+        "required": [
+          "schema",
+          "authority",
+          "network",
+          "policyDigest",
+          "authKeyId",
+          "authPublicKeyHex",
+          "receiptKeyId",
+          "receiptPublicKeyHex",
+          "checkpointKeyId",
+          "checkpointPublicKeyHex",
+          "trusted0xKeyIds"
+        ],
+        "properties": {
+          "schema": { "type": "string" },
+          "authority": { "type": "string" },
+          "network": { "type": "string" },
+          "policyDigest": { "type": "string" },
+          "authKeyId": { "type": "string" },
+          "authPublicKeyHex": { "type": "string" },
+          "receiptKeyId": { "type": "string" },
+          "receiptPublicKeyHex": { "type": "string" },
+          "checkpointKeyId": { "type": "string" },
+          "checkpointPublicKeyHex": { "type": "string" },
+          "trusted0xKeyIds": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "CoveredSwapProgramProfile": {
+        "type": "object",
+        "required": ["name", "discriminatorHex", "guarantees"],
+        "properties": {
+          "name": { "type": "string" },
+          "discriminatorHex": { "type": "string" },
+          "guarantees": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "SwapGuardProgramProfile": {
+        "type": "object",
+        "required": [
+          "programId",
+          "preCheckDiscriminatorHex",
+          "postCheckDiscriminatorHex",
+          "guarantees",
+          "allowedTokenPrograms",
+          "requireTakerAuthority",
+          "forbidTokenDelegate",
+          "forbidCloseAuthority"
+        ],
+        "properties": {
+          "programId": { "type": "string" },
+          "preCheckDiscriminatorHex": { "type": "string" },
+          "postCheckDiscriminatorHex": { "type": "string" },
+          "guarantees": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "allowedTokenPrograms": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "requireTakerAuthority": { "type": "boolean" },
+          "forbidTokenDelegate": { "type": "boolean" },
+          "forbidCloseAuthority": { "type": "boolean" }
+        }
+      },
+      "SolanaSwapPolicy": {
+        "type": "object",
+        "required": [
+          "policyId",
+          "network",
+          "taker",
+          "takerInputTokenAccount",
+          "authorizedRecipient",
+          "authorizedDestinationTokenAccount",
+          "inputMint",
+          "outputMint",
+          "maxInputAssetDebit",
+          "maxSolAncillaryDebit",
+          "minOutputNetCredit",
+          "trustedAltAttesterKeys",
+          "coveredSwapPrograms"
+        ],
+        "properties": {
+          "policyId": { "type": "string" },
+          "network": { "type": "string" },
+          "genesisHash": { "type": ["string", "null"] },
+          "taker": { "type": "string" },
+          "takerInputTokenAccount": { "type": "string" },
+          "authorizedRecipient": { "type": "string" },
+          "authorizedDestinationTokenAccount": { "type": "string" },
+          "inputMint": { "type": "string" },
+          "outputMint": { "type": "string" },
+          "maxInputAssetDebit": { "type": "string" },
+          "maxSolAncillaryDebit": { "type": "string" },
+          "maxTotalSolDebit": { "type": ["string", "null"] },
+          "minOutputNetCredit": { "type": "string" },
+          "trustedAltAttesterKeys": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "coveredSwapPrograms": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CoveredSwapProgramProfile"
+            }
+          },
+          "trustedSwapGuardProgram": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/SwapGuardProgramProfile" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "PolicyResponse": {
+        "type": "object",
+        "required": ["authority", "policyDigest", "policy"],
+        "properties": {
+          "authority": { "type": "string" },
+          "policyDigest": { "type": "string" },
+          "policy": { "$ref": "#/components/schemas/SolanaSwapPolicy" }
+        },
+        "additionalProperties": false
+      },
+      "SwapMmrCheckpointPayload": {
+        "type": "object",
+        "required": ["schema", "profile", "network", "leafCount", "rootHex", "issuedAt", "kid"],
+        "properties": {
+          "schema": { "type": "string" },
+          "profile": { "type": "string" },
+          "network": { "type": "string" },
+          "leafCount": { "type": "integer", "minimum": 0 },
+          "rootHex": { "type": "string" },
+          "issuedAt": { "type": "integer" },
+          "kid": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "SignedSwapMmrCheckpoint": {
+        "type": "object",
+        "required": ["payload", "signatureHex"],
+        "properties": {
+          "payload": { "$ref": "#/components/schemas/SwapMmrCheckpointPayload" },
+          "signatureHex": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "AltSnapshotAttestation": {
+        "type": "object",
+        "required": ["keyId", "signatureHex"],
+        "properties": {
+          "keyId": { "type": "string" },
+          "signatureHex": { "type": "string" }
+        }
+      },
+      "AddressLookupTableSnapshot": {
+        "type": "object",
+        "required": ["key", "addresses"],
+        "properties": {
+          "key": { "type": "string" },
+          "network": { "type": ["string", "null"] },
+          "genesisHash": { "type": ["string", "null"] },
+          "slot": { "type": ["integer", "null"] },
+          "deactivationSlot": { "type": ["string", "null"] },
+          "addresses": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "attestation": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/AltSnapshotAttestation" },
+              { "type": "null" }
+            ]
+          }
+        }
+      },
+      "CompileMessageRequest": {
+        "type": "object",
+        "required": ["recentBlockhash"],
+        "properties": {
+          "payer": { "type": ["string", "null"] },
+          "recentBlockhash": { "type": "string" },
+          "responseBodyBase64": { "type": ["string", "null"] },
+          "swapInstructionsPayload": { "type": ["object", "null"] },
+          "addressLookupTables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompiledMessageV0Artifact": {
+        "type": "object",
+        "required": [
+          "compiledMessageBase64",
+          "sha256",
+          "blake3",
+          "byteLength",
+          "serializedTxByteLength",
+          "staticAccountCount",
+          "altLookupCount"
+        ],
+        "properties": {
+          "compiledMessageBase64": { "type": "string" },
+          "sha256": { "type": "string" },
+          "blake3": { "type": "string" },
+          "byteLength": { "type": "integer", "minimum": 0 },
+          "serializedTxByteLength": { "type": "integer", "minimum": 0 },
+          "staticAccountCount": { "type": "integer", "minimum": 0 },
+          "altLookupCount": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      },
+      "SplTokenAccountSnapshot": {
+        "type": "object",
+        "required": ["pubkey", "programOwner", "dataBase64"],
+        "properties": {
+          "pubkey": { "type": "string" },
+          "programOwner": { "type": "string" },
+          "dataBase64": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "WrapWithGuardRequest": {
+        "type": "object",
+        "required": ["guardStatePda", "recentBlockhash"],
+        "properties": {
+          "guardStatePda": { "type": "string" },
+          "recentBlockhash": { "type": "string" },
+          "responseBodyBase64": { "type": ["string", "null"] },
+          "swapInstructionsPayload": { "type": ["object", "null"] },
+          "addressLookupTables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+          },
+          "splTokenAccounts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SplTokenAccountSnapshot" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "EnforcedGuardBounds": {
+        "type": "object",
+        "required": ["maxInputAssetDebit", "minOutputNetCredit", "maxTotalSolDebit"],
+        "properties": {
+          "maxInputAssetDebit": { "type": "string" },
+          "minOutputNetCredit": { "type": "string" },
+          "maxTotalSolDebit": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "WrapWithGuardResponse": {
+        "type": "object",
+        "required": [
+          "guardProgramId",
+          "guardStatePda",
+          "enforcedBounds",
+          "instructionCount",
+          "compiledMessageBase64",
+          "sha256",
+          "blake3",
+          "byteLength",
+          "serializedTxByteLength",
+          "staticAccountCount",
+          "altLookupCount"
+        ],
+        "properties": {
+          "guardProgramId": { "type": "string" },
+          "guardStatePda": { "type": "string" },
+          "enforcedBounds": { "$ref": "#/components/schemas/EnforcedGuardBounds" },
+          "instructionCount": { "type": "integer", "minimum": 0 },
+          "compiledMessageBase64": { "type": "string" },
+          "sha256": { "type": "string" },
+          "blake3": { "type": "string" },
+          "byteLength": { "type": "integer", "minimum": 0 },
+          "serializedTxByteLength": { "type": "integer", "minimum": 0 },
+          "staticAccountCount": { "type": "integer", "minimum": 0 },
+          "altLookupCount": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      },
+      "HttpRequestEvidence": {
+        "type": "object",
+        "required": ["method", "authority", "path", "headers", "bodyBase64"],
+        "properties": {
+          "method": { "type": "string" },
+          "authority": { "type": "string" },
+          "path": { "type": "string" },
+          "query": { "type": ["string", "null"] },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "bodyBase64": { "type": "string" }
+        }
+      },
+      "HttpResponseEvidence": {
+        "type": "object",
+        "required": ["status", "headers", "bodyBase64"],
+        "properties": {
+          "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "bodyBase64": { "type": "string" }
+        }
+      },
+      "EvaluateSwapRequest": {
+        "type": "object",
+        "required": ["caseId", "provenance", "request", "response"],
+        "properties": {
+          "caseId": { "type": "string" },
+          "provenance": { "type": "string", "enum": ["0x-official", "test-fixture"] },
+          "request": { "$ref": "#/components/schemas/HttpRequestEvidence" },
+          "response": { "$ref": "#/components/schemas/HttpResponseEvidence" },
+          "compiledMessageBase64": { "type": ["string", "null"] },
+          "recentBlockhash": { "type": ["string", "null"] },
+          "addressLookupTables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ShadowQuoteAndEvaluateRequest": {
+        "type": "object",
+        "required": ["caseId", "amountIn"],
+        "properties": {
+          "caseId": { "type": "string" },
+          "amountIn": { "type": "integer", "minimum": 0 },
+          "tokenIn": { "type": ["string", "null"] },
+          "tokenOut": { "type": ["string", "null"] },
+          "taker": { "type": ["string", "null"] },
+          "slippageBps": { "type": ["integer", "null"] },
+          "recentBlockhash": { "type": ["string", "null"] },
+          "fetchAlts": { "type": ["boolean", "null"] },
+          "addressLookupTables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AddressLookupTableSnapshot" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "Rfc9421VerificationResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "code",
+          "detail",
+          "requestBodySha256",
+          "responseBodySha256",
+          "nowUnixSeconds",
+          "coveredComponents"
+        ],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "code": { "type": "string" },
+          "detail": { "type": "string" },
+          "requestBodySha256": { "type": "string" },
+          "responseBodySha256": { "type": "string" },
+          "nowUnixSeconds": { "type": "integer" },
+          "keyId": { "type": ["string", "null"] },
+          "created": { "type": ["integer", "null"] },
+          "ageSeconds": { "type": ["integer", "null"] },
+          "coveredComponents": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "responseSignatureDigest": { "type": ["string", "null"] }
+        }
+      },
+      "PolicyViolation": {
+        "type": "object",
+        "required": ["code", "detail"],
+        "properties": {
+          "code": { "type": "string" },
+          "instructionIndex": { "type": ["integer", "null"] },
+          "detail": { "type": "string" }
+        }
+      },
+      "IndeterminateFactor": {
+        "type": "object",
+        "required": ["code", "accounts", "reason"],
+        "properties": {
+          "code": { "type": "string" },
+          "instructionIndex": { "type": ["integer", "null"] },
+          "programId": { "type": ["string", "null"] },
+          "accounts": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reason": { "type": "string" }
+        }
+      },
+      "ProgramGuaranteeRecord": {
+        "type": "object",
+        "required": ["instructionIndex", "programId", "programName", "guarantees"],
+        "properties": {
+          "instructionIndex": { "type": "integer" },
+          "programId": { "type": "string" },
+          "programName": { "type": "string" },
+          "guarantees": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "ResponseMatchReport": {
+        "type": "object",
+        "required": ["matches", "detail"],
+        "properties": {
+          "matches": { "type": "boolean" },
+          "detail": { "type": "string" }
+        }
+      },
+      "AltSnapshotVerificationReport": {
+        "type": "object",
+        "required": ["key", "snapshotDigestBlake3", "status", "detail"],
+        "properties": {
+          "key": { "type": "string" },
+          "network": { "type": ["string", "null"] },
+          "genesisHash": { "type": ["string", "null"] },
+          "slot": { "type": ["integer", "null"] },
+          "deactivationSlot": { "type": ["string", "null"] },
+          "snapshotDigestBlake3": { "type": "string" },
+          "attestedByKeyId": { "type": ["string", "null"] },
+          "status": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      },
+      "ResolvedAccount": {
+        "type": "object",
+        "required": ["index", "pubkey", "source", "isSigner", "isWritable"],
+        "properties": {
+          "index": { "type": "integer" },
+          "pubkey": { "type": "string" },
+          "source": { "type": "string" },
+          "altAddress": { "type": ["string", "null"] },
+          "altIndex": { "type": ["integer", "null"] },
+          "isSigner": { "type": "boolean" },
+          "isWritable": { "type": "boolean" }
+        }
+      },
+      "CompiledMessageReport": {
+        "type": "object",
+        "required": ["base64", "sha256", "blake3", "byteLength", "requiredSigners", "resolvedAccounts"],
+        "properties": {
+          "base64": { "type": "string" },
+          "sha256": { "type": "string" },
+          "blake3": { "type": "string" },
+          "byteLength": { "type": "integer" },
+          "requiredSigners": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "resolvedAccounts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ResolvedAccount" }
+          }
+        }
+      },
+      "SpendAccounting": {
+        "type": "object",
+        "required": [
+          "inputIsNativeSol",
+          "inputAssetDebit",
+          "maxInputAssetDebit",
+          "baseFeeLamports",
+          "priorityFeeLamports",
+          "ataCreationRentLamports",
+          "solAncillaryDebit",
+          "maxSolAncillaryDebit",
+          "totalSolDebit",
+          "enforcedMinOutputNetCredit",
+          "minOutputNetCredit"
+        ],
+        "properties": {
+          "inputIsNativeSol": { "type": "boolean" },
+          "inputAssetDebit": { "type": "string" },
+          "maxInputAssetDebit": { "type": "string" },
+          "baseFeeLamports": { "type": "string" },
+          "priorityFeeLamports": { "type": "string" },
+          "ataCreationRentLamports": { "type": "string" },
+          "solAncillaryDebit": { "type": "string" },
+          "maxSolAncillaryDebit": { "type": "string" },
+          "totalSolDebit": { "type": "string" },
+          "maxTotalSolDebit": { "type": ["string", "null"] },
+          "enforcedMinOutputNetCredit": { "type": "string" },
+          "minOutputNetCredit": { "type": "string" }
+        }
+      },
+      "SolanaSwapEvaluation": {
+        "type": "object",
+        "required": [
+          "authority",
+          "verdict",
+          "reasonCode",
+          "reasonDetail",
+          "violations",
+          "indeterminateFactors",
+          "programGuarantees",
+          "instructionAnalysis",
+          "responseMatch",
+          "verifiedAltSnapshots",
+          "compiledMessage",
+          "accounting"
+        ],
+        "properties": {
+          "authority": { "type": "string" },
+          "verdict": { "type": "string" },
+          "reasonCode": { "type": "string" },
+          "reasonDetail": { "type": "string" },
+          "violations": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyViolation" }
+          },
+          "indeterminateFactors": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/IndeterminateFactor" }
+          },
+          "programGuarantees": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProgramGuaranteeRecord" }
+          },
+          "instructionAnalysis": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "responseMatch": { "$ref": "#/components/schemas/ResponseMatchReport" },
+          "verifiedAltSnapshots": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AltSnapshotVerificationReport" }
+          },
+          "compiledMessage": { "$ref": "#/components/schemas/CompiledMessageReport" },
+          "accounting": { "$ref": "#/components/schemas/SpendAccounting" }
+        }
+      },
+      "SwapTestAuthorizationPayload": {
+        "type": "object",
+        "required": [
+          "schema",
+          "mode",
+          "authority",
+          "authId",
+          "network",
+          "verdict",
+          "policyDigest",
+          "requestBodySha256",
+          "responseBodySha256",
+          "compiledMessageSha256",
+          "compiledMessageBlake3",
+          "issuedAt",
+          "expiresAt",
+          "kid"
+        ],
+        "properties": {
+          "schema": { "type": "string" },
+          "mode": { "type": "string" },
+          "authority": { "type": "string" },
+          "authId": { "type": "string" },
+          "network": { "type": "string" },
+          "verdict": { "type": "string" },
+          "policyDigest": { "type": "string" },
+          "requestBodySha256": { "type": "string" },
+          "responseBodySha256": { "type": "string" },
+          "compiledMessageSha256": { "type": "string" },
+          "compiledMessageBlake3": { "type": "string" },
+          "issuedAt": { "type": "integer" },
+          "expiresAt": { "type": "integer" },
+          "kid": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "SignedSwapTestAuthorization": {
+        "type": "object",
+        "required": ["payload", "signatureHex"],
+        "properties": {
+          "payload": { "$ref": "#/components/schemas/SwapTestAuthorizationPayload" },
+          "signatureHex": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "SolanaSwapDecisionReceipt": {
+        "type": "object",
+        "required": [
+          "schema",
+          "receiptId",
+          "caseId",
+          "provenance",
+          "decisionAuthority",
+          "clockUnixSeconds",
+          "policyDigest",
+          "policyVerdict",
+          "signingBoundaryOutcome",
+          "finalOutcome",
+          "reasonCode",
+          "reasonDetail",
+          "httpVerification",
+          "receiptKid",
+          "realSignaturesProduced",
+          "broadcastCalls"
+        ],
+        "properties": {
+          "schema": { "type": "string" },
+          "receiptId": { "type": "string" },
+          "caseId": { "type": "string" },
+          "provenance": { "type": "string" },
+          "decisionAuthority": { "type": "string" },
+          "clockUnixSeconds": { "type": "integer" },
+          "policyDigest": { "type": "string" },
+          "policyVerdict": { "type": "string" },
+          "signingBoundaryOutcome": { "type": "string" },
+          "finalOutcome": { "type": "string" },
+          "reasonCode": { "type": "string" },
+          "reasonDetail": { "type": "string" },
+          "httpVerification": { "$ref": "#/components/schemas/Rfc9421VerificationResult" },
+          "evaluation": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/SolanaSwapEvaluation" },
+              { "type": "null" }
+            ]
+          },
+          "authorization": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/SignedSwapTestAuthorization" },
+              { "type": "null" }
+            ]
+          },
+          "receiptKid": { "type": "string" },
+          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
+          "broadcastCalls": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "MmrProof": {
+        "type": "object",
+        "description": "rbb::mmr inclusion proof",
+        "additionalProperties": true
+      },
+      "EvaluateSwapResponse": {
+        "type": "object",
+        "required": [
+          "receiptId",
+          "provenance",
+          "decisionAuthority",
+          "policyVerdict",
+          "finalOutcome",
+          "reasonCode",
+          "reasonDetail",
+          "httpSignatureValid",
+          "receipt",
+          "receiptSignatureHex",
+          "mmrProof",
+          "checkpoint",
+          "testSignerCalls",
+          "realSignaturesProduced",
+          "broadcastCalls"
+        ],
+        "properties": {
+          "receiptId": { "type": "string" },
+          "provenance": { "type": "string" },
+          "decisionAuthority": { "type": "string" },
+          "policyVerdict": { "type": "string" },
+          "finalOutcome": { "type": "string" },
+          "reasonCode": { "type": "string" },
+          "reasonDetail": { "type": "string" },
+          "httpSignatureValid": { "type": "boolean" },
+          "authorization": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/SignedSwapTestAuthorization" },
+              { "type": "null" }
+            ]
+          },
+          "receipt": { "$ref": "#/components/schemas/SolanaSwapDecisionReceipt" },
+          "receiptSignatureHex": { "type": "string" },
+          "mmrProof": { "$ref": "#/components/schemas/MmrProof" },
+          "checkpoint": { "$ref": "#/components/schemas/SignedSwapMmrCheckpoint" },
+          "testSignerCalls": { "type": "integer", "minimum": 0 },
+          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
+          "broadcastCalls": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "SigningBoundaryRequest": {
+        "type": "object",
+        "required": ["compiledMessageBase64", "authorization"],
+        "properties": {
+          "compiledMessageBase64": { "type": "string" },
+          "authorization": { "$ref": "#/components/schemas/SignedSwapTestAuthorization" }
+        },
+        "additionalProperties": false
+      },
+      "SigningBoundaryResponse": {
+        "type": "object",
+        "required": [
+          "accepted",
+          "signingBoundaryOutcome",
+          "receivedMessageSha256",
+          "receivedMessageBlake3",
+          "authorizedMessageSha256",
+          "exactMessageMatch",
+          "testSignerCalls",
+          "realSignaturesProduced",
+          "broadcastCalls"
+        ],
+        "properties": {
+          "accepted": { "type": "boolean" },
+          "signingBoundaryOutcome": { "type": "string" },
+          "rejectCode": { "type": ["string", "null"] },
+          "rejectDetail": { "type": ["string", "null"] },
+          "receivedMessageSha256": { "type": "string" },
+          "receivedMessageBlake3": { "type": "string" },
+          "authorizedMessageSha256": { "type": "string" },
+          "exactMessageMatch": { "type": "boolean" },
+          "testSignerCalls": { "type": "integer", "minimum": 0 },
+          "realSignaturesProduced": { "type": "integer", "minimum": 0 },
+          "broadcastCalls": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "SigningBoundaryEventItem": {
+        "type": "object",
+        "required": [
+          "seq",
+          "authId",
+          "accepted",
+          "receivedSha256",
+          "receivedBlake3",
+          "recordedAt"
+        ],
+        "properties": {
+          "seq": { "type": "integer" },
+          "authId": { "type": "string" },
+          "accepted": { "type": "boolean" },
+          "rejectCode": { "type": ["string", "null"] },
+          "receivedSha256": { "type": "string" },
+          "receivedBlake3": { "type": "string" },
+          "recordedAt": { "type": "integer" }
+        }
+      },
+      "SigningBoundaryEventsResponse": {
+        "type": "object",
+        "required": ["count", "events"],
+        "properties": {
+          "count": { "type": "integer", "minimum": 0 },
+          "events": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SigningBoundaryEventItem" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReceiptSummaryItem": {
+        "type": "object",
+        "required": ["seq", "receiptId", "leafDigest", "verdict", "finalOutcome"],
+        "properties": {
+          "seq": { "type": "integer" },
+          "receiptId": { "type": "string" },
+          "leafDigest": { "type": "string" },
+          "verdict": { "type": "string" },
+          "finalOutcome": { "type": "string" }
+        }
+      },
+      "ReceiptsListResponse": {
+        "type": "object",
+        "required": ["total", "mmrRootHex", "limit", "offset", "receipts"],
+        "properties": {
+          "total": { "type": "integer", "minimum": 0 },
+          "mmrRootHex": { "type": ["string", "null"] },
+          "limit": { "type": "integer", "minimum": 1 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "receipts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ReceiptSummaryItem" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "SolanaSwapOfflineBundle": {
+        "type": "object",
+        "required": [
+          "schema",
+          "receiptId",
+          "leafIndex",
+          "leafJsonBase64",
+          "receipt",
+          "receiptSignatureHex",
+          "mmrProof",
+          "checkpoint"
+        ],
+        "properties": {
+          "schema": { "type": "string" },
+          "receiptId": { "type": "string" },
+          "leafIndex": { "type": "integer", "minimum": 0 },
+          "leafJsonBase64": { "type": "string" },
+          "receipt": { "$ref": "#/components/schemas/SolanaSwapDecisionReceipt" },
+          "receiptSignatureHex": { "type": "string" },
+          "mmrProof": { "$ref": "#/components/schemas/MmrProof" },
+          "checkpoint": { "$ref": "#/components/schemas/SignedSwapMmrCheckpoint" }
+        }
+      },
+      "TokenBalanceSnapshot": {
+        "type": "object",
+        "required": ["accountIndex", "mint", "amount"],
+        "properties": {
+          "accountIndex": { "type": "integer", "minimum": 0 },
+          "mint": { "type": "string" },
+          "owner": { "type": ["string", "null"] },
+          "amount": { "type": "string" }
+        }
+      },
+      "OnChainConfirmationEvidence": {
+        "type": "object",
+        "required": [
+          "network",
+          "signature",
+          "slot",
+          "confirmationStatus",
+          "compiledMessageBase64",
+          "accountKeys",
+          "feeLamports",
+          "preBalances",
+          "postBalances"
+        ],
+        "properties": {
+          "network": { "type": "string" },
+          "signature": { "type": "string" },
+          "slot": { "type": "integer", "minimum": 0 },
+          "blockTime": { "type": ["integer", "null"] },
+          "confirmationStatus": { "type": "string" },
+          "err": {},
+          "compiledMessageBase64": { "type": "string" },
+          "accountKeys": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "feeLamports": { "type": "integer", "minimum": 0 },
+          "preBalances": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          },
+          "postBalances": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          },
+          "preTokenBalances": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TokenBalanceSnapshot" }
+          },
+          "postTokenBalances": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TokenBalanceSnapshot" }
+          }
+        }
+      },
+      "OnChainReconciliationReport": {
+        "type": "object",
+        "required": [
+          "authority",
+          "status",
+          "reasonCode",
+          "reasonDetail",
+          "txSignature",
+          "slot",
+          "confirmationStatus",
+          "confirmedMessageSha256",
+          "confirmedMessageBlake3",
+          "exactMessageMatch",
+          "actualFeeLamports",
+          "actualTakerSolDebitLamports",
+          "actualInputAssetDebit",
+          "actualOutputNetCredit",
+          "policyBreaches"
+        ],
+        "properties": {
+          "authority": { "type": "string" },
+          "status": { "type": "string" },
+          "reasonCode": { "type": "string" },
+          "reasonDetail": { "type": "string" },
+          "txSignature": { "type": "string" },
+          "slot": { "type": "integer", "minimum": 0 },
+          "blockTime": { "type": ["integer", "null"] },
+          "confirmationStatus": { "type": "string" },
+          "confirmedMessageSha256": { "type": "string" },
+          "confirmedMessageBlake3": { "type": "string" },
+          "exactMessageMatch": { "type": "boolean" },
+          "actualFeeLamports": { "type": "string" },
+          "actualTakerSolDebitLamports": { "type": "string" },
+          "actualInputAssetDebit": { "type": "string" },
+          "actualOutputNetCredit": { "type": "string" },
+          "policyBreaches": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyViolation" }
+          }
+        }
+      },
+      "SolanaSwapConfirmationReceipt": {
+        "type": "object",
+        "required": [
+          "schema",
+          "receiptId",
+          "authId",
+          "policyDigest",
+          "recordedAt",
+          "receiptKid",
+          "reconciliation"
+        ],
+        "properties": {
+          "schema": { "type": "string" },
+          "receiptId": { "type": "string" },
+          "authId": { "type": "string" },
+          "policyDigest": { "type": "string" },
+          "recordedAt": { "type": "integer" },
+          "receiptKid": { "type": "string" },
+          "reconciliation": { "$ref": "#/components/schemas/OnChainReconciliationReport" }
+        }
+      },
+      "SignedConfirmationReceipt": {
+        "type": "object",
+        "required": ["receipt", "receiptJsonBase64", "signatureHex"],
+        "properties": {
+          "receipt": { "$ref": "#/components/schemas/SolanaSwapConfirmationReceipt" },
+          "receiptJsonBase64": { "type": "string" },
+          "signatureHex": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "ReconcileRpcRequest": {
+        "type": "object",
+        "required": ["txSignature"],
+        "properties": {
+          "txSignature": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "TrackTransactionRequest": {
+        "type": "object",
+        "required": ["txSignature"],
+        "properties": {
+          "txSignature": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "TrackTransactionResponse": {
+        "type": "object",
+        "required": ["tracked", "receiptId", "txSignature", "enqueuedAt"],
+        "properties": {
+          "tracked": { "type": "boolean" },
+          "receiptId": { "type": "string" },
+          "txSignature": { "type": "string" },
+          "enqueuedAt": { "type": "integer" }
+        },
+        "additionalProperties": false
+      },
+      "PendingReconciliationItem": {
+        "type": "object",
+        "required": ["receiptId", "txSignature", "enqueuedAt", "attempts", "completed"],
+        "properties": {
+          "receiptId": { "type": "string" },
+          "txSignature": { "type": "string" },
+          "enqueuedAt": { "type": "integer" },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "lastError": { "type": ["string", "null"] },
+          "completed": { "type": "boolean" }
+        }
+      },
+      "PendingReconciliationsResponse": {
+        "type": "object",
+        "required": ["count", "pending"],
+        "properties": {
+          "count": { "type": "integer", "minimum": 0 },
+          "pending": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PendingReconciliationItem" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "VerifyBundleResponse": {
+        "type": "object",
+        "required": ["valid", "receiptId", "policyVerdict", "provenance"],
+        "properties": {
+          "valid": { "type": "boolean" },
+          "error": { "type": ["string", "null"] },
+          "receiptId": { "type": "string" },
+          "policyVerdict": { "type": "string" },
+          "provenance": { "type": "string" }
+        },
+        "additionalProperties": false
       }
     }
   }
