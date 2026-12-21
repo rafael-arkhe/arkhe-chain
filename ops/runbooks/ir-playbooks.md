@@ -25,10 +25,18 @@ A paridade entre cada alerta `ArkheSocFalco*`, sua anotação `runbook_url` e su
 ## Ciclo Completo de Resposta a Incidentes
 
 1. **Triagem:** Confirmar alerta, identificar `k8s_ns_name`, `k8s_pod_name`, `rule`, `category`, `cmdline` e correlacionar com deploys ou manutenções autorizadas. Nunca silenciar alertas críticos antes da confirmação documental.
-2. **Contenção / Quarentena:** Isolar o pod suspeito sem destruí-lo imediatamente (aplicar label de quarentena / NetworkPolicy *deny-all* para cortar ingress e egress; impedir tráfego de serviço removendo o pod dos endpoints).
+2. **Contenção / Quarentena:** Isolar o pod suspeito sem destruí-lo imediatamente (aplicar `NetworkPolicy` *deny-all* de quarentena, rotular o pod com `arkhe.io/quarantine=true` para exclusão imediata de todas as políticas de permissão via `matchExpressions` e remover o pod dos endpoints de `Service` via `app.kubernetes.io/name-`).
 3. **Coleta Forense:** Preservar logs do container e do Falco, árvore de processos, conexões abertas, digest da imagem e snapshot do filesystem/volumes antes de encerrar o pod. Registrar hashes SHA-256 dos artefatos coletados.
 4. **Erradicação / Rotação:** Encerrar o pod comprometido, reconstruir a carga apenas a partir de imagem assinada com digest imutável verificado, revogar e rotacionar tokens de ServiceAccount, segredos de aplicação e chaves potencialmente expostas.
 5. **Pós-Incidente:** Conduzir revisão *blameless* em até 48h úteis para SEV-1 (ou 5 dias úteis para SEV-2), medir MTTD/MTTR reais, atualizar regras Falco/NetworkPolicy e registrar ações preventivas rastreáveis.
+
+### Contrato de Labels de Quarentena Fail-Closed
+
+Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` e `AuthorizationPolicy`) compõem-se de forma **aditiva** (união das regras). Para evitar semântica *fail-open* durante a quarentena:
+
+- **Exclusão obrigatória em políticas de permissão (`arkhe.io/quarantine != "true"`):** todos os templates de permissão L3/L4/L7 do chart `arkhe-service` (`<name>-allow-explicit`, `<name>-cilium-l7`, `<name>-l7-allow-explicit`, `<name>-mesh-mtls` e `<name>-server`) devem declarar `matchExpressions: [{ key: arkhe.io/quarantine, operator: NotIn, values: ["true"] }]`.
+- **Retenção em políticas *default-deny*:** `<name>-default-deny` e `<name>-l7-default-deny` permanecem selecionando `app.kubernetes.io/name: <name>` sem exclusão, garantindo bloqueio integral enquanto o pod mantiver o label da aplicação.
+- **Desconexão de endpoints de `Service`:** `ops/multicloud/scripts/ir_quarantine_forensics.py` aplica a `NetworkPolicy` *deny-all* (`arkhe.io/quarantine=true`), rotula o pod com `arkhe.io/quarantine=true` e remove o seletor de roteamento (`kubectl label pod <pod> -n <ns> app.kubernetes.io/name- arkhe.io/quarantined-app=<service> --overwrite`), preservando a rastreabilidade forense em `arkhe.io/quarantined-app` e registrando o passo em `containment_actions`.
 
 ---
 

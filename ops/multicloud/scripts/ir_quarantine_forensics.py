@@ -4,7 +4,10 @@
 Contrato do pacote forense (bundle):
 - ``incident-metadata.json``: metadados do incidente, alerta sanitizado e resultado de drill.
 - ``quarantine-plan.json``: plano/manifesto de contenção (label ``arkhe.io/quarantine=true``,
-  ``NetworkPolicy`` com ``ingress: []`` e ``egress: []``, ou ``emergency.halt=true``).
+  exclusão ``arkhe.io/quarantine != "true"`` nas políticas de permissão do chart ``arkhe-service``,
+  remoção do seletor de ``Service`` via ``app.kubernetes.io/name-`` com preservação forense em
+  ``arkhe.io/quarantined-app=<service>``, ``NetworkPolicy`` com ``ingress: []`` e ``egress: []``,
+  ações estruturadas em ``containment_actions``, ou ``emergency.halt=true``).
 - ``logs-redacted.log``: logs capturados/redigidos sem segredos ou tokens literais.
 - ``process-socket-snapshot.json``: snapshot de processos e sockets (ou fixture em ``dry-run``).
 - ``timeline.json``: linha do tempo UTC (``detected_at``, ``alerted_at``, ``contained_at``,
@@ -33,6 +36,8 @@ DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
 QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
+SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
+QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
