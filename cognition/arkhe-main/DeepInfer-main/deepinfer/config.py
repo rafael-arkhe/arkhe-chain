@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Derived from vLLM; modified by DeepSeek.
 
+from pathlib import Path
+
 import torch
 
 from deepinfer import envs
@@ -80,6 +82,7 @@ class ModelConfig:
         self.engram_tokenizer = self.tokenizer
         self.engine_type = engine_type
 
+        self._verify_boot_model_digest()
         self._load_model_cfg()
 
     _GPT_RUNTIME_ATTRS = (
@@ -88,6 +91,17 @@ class ModelConfig:
         "runtime_max_model_len",
         "engine_type",
     )
+
+    def _verify_boot_model_digest(self) -> None:
+        if self.expected_model_digest is None:
+            return
+        from deepinfer.hugging_face import ModelDigestError, verify_hf_model_digest
+
+        if self.load_format == "dummy":
+            raise ModelDigestError("FAIL_CLOSED: --expected-model-digest não pode ser combinado com load_format='dummy'")
+        verified = verify_hf_model_digest(Path(self.model), self.expected_model_digest)
+        self.expected_model_digest = verified
+        self.verified_model_digest = verified
 
     def _load_model_cfg(self) -> None:
         self.model_cfg = load_model_config(self.model)
@@ -110,6 +124,7 @@ class ModelConfig:
     def __setstate__(self, newstate: dict) -> None:
         overrides = newstate.pop("_gpt_runtime_overrides", {})
         self.__dict__.update(newstate)
+        self._verify_boot_model_digest()
         self.model_cfg = load_model_config(self.model)
         self.architecture = self.model_cfg.architecture
         for key, value in overrides.items():
