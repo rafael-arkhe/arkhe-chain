@@ -239,72 +239,6 @@ services:
             - driver: nvidia
               count: ${ARKHE_GPU_COUNT:-1}
               capabilities: [gpu]
-  minio:
-    image: docker.io/minio/minio:RELEASE.2025-02-28T09-55-16Z
-    container_name: arkhe-live-minio
-    labels: {io.arkhe.environment: live-v1}
-    profiles: ["mlops"]
-    security_opt: ["no-new-privileges:true"]
-    entrypoint:
-      - "/bin/sh"
-      - "-ec"
-      - 'test -n "$${MINIO_ROOT_PASSWORD:-}" || { echo "Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops" >&2; exit 1; }; exec /usr/bin/docker-entrypoint.sh "$$@"'
-      - "--"
-    command: ["server", "/data", "--console-address", ":9001"]
-    environment:
-      MINIO_ROOT_USER: ${ARKHE_MINIO_ROOT_USER:-arkhe-minio}
-      MINIO_ROOT_PASSWORD: ${ARKHE_MINIO_ROOT_PASSWORD:-}
-    ports:
-      - "127.0.0.1:${ARKHE_MINIO_API_PORT:-9000}:9000"
-      - "127.0.0.1:${ARKHE_MINIO_CONSOLE_PORT:-9001}:9001"
-    volumes:
-      - "minio-data:/data"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
-      interval: 5s
-      timeout: 3s
-      retries: 15
-      start_period: 10s
-  mlflow:
-    image: ghcr.io/mlflow/mlflow:v2.20.3
-    container_name: arkhe-live-mlflow
-    labels: {io.arkhe.environment: live-v1}
-    profiles: ["mlops"]
-    security_opt: ["no-new-privileges:true"]
-    entrypoint:
-      - "/bin/sh"
-      - "-ec"
-      - 'test -n "$${AWS_SECRET_ACCESS_KEY:-}" || { echo "Defina ARKHE_MINIO_ROOT_PASSWORD para o perfil mlops" >&2; exit 1; }; exec "$$@"'
-      - "--"
-    command:
-      - "mlflow"
-      - "server"
-      - "--host"
-      - "0.0.0.0"
-      - "--port"
-      - "5000"
-      - "--backend-store-uri"
-      - "sqlite:////mlflow/mlflow.db"
-      - "--default-artifact-root"
-      - "s3://${ARKHE_MINIO_BUCKET:-arkhe-mlops}/mlflow"
-    environment:
-      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
-      AWS_ACCESS_KEY_ID: ${ARKHE_MINIO_ROOT_USER:-arkhe-minio}
-      AWS_SECRET_ACCESS_KEY: ${ARKHE_MINIO_ROOT_PASSWORD:-}
-      AWS_DEFAULT_REGION: ${ARKHE_MINIO_REGION:-us-east-1}
-    ports:
-      - "127.0.0.1:${ARKHE_MLFLOW_PORT:-5000}:5000"
-    volumes:
-      - "mlflow-data:/mlflow"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 15
-      start_period: 15s
-    depends_on:
-      minio:
-        condition: service_healthy
 networks:
   default:
     external: true
@@ -316,5 +250,3 @@ volumes:
   grafana-data:
   tempo-data:
   loki-data:
-  minio-data:
-  mlflow-data:

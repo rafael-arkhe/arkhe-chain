@@ -1194,15 +1194,24 @@ export class App {
     return lines.join('\n');
   }
 
-  copyCliText() {
-    const text = this.generateCliOutput();
-    navigator.clipboard.writeText(text);
-    this.notifications.success('Saída do terminal CLI copiada!');
+  async copyCliText(): Promise<boolean> {
+    return this.copyText(this.generateCliOutput(), 'Saída do terminal CLI');
   }
 
-  copyText(text: string, label: string) {
-    navigator.clipboard.writeText(text);
-    this.notifications.success(`${label} copiado!`);
+  async copyText(text: string, label: string): Promise<boolean> {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      this.notifications.error(`Não foi possível copiar ${label}. Verifique a permissão da área de transferência.`);
+      return false;
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+      this.notifications.success(`${label} copiado!`);
+      return true;
+    } catch {
+      this.notifications.error(`Não foi possível copiar ${label}. Verifique a permissão da área de transferência.`);
+      return false;
+    }
   }
 
   downloadPythonScript() {

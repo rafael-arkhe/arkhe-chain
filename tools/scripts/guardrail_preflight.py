@@ -136,6 +136,87 @@ def _extract_precommit_entries(precommit_path: Path) -> list[str]:
     return entries
 
 
+def check_precommit_hook_uniqueness(
+    repo_root: Path,
+    *,
+    precommit_rel: str = ".pre-commit-config.yaml",
+) -> list[CiParityViolation]:
+    """Verifica unicidade de `id` de hooks em `.pre-commit-config.yaml` (regra `[precommit]`)."""
+    violations: list[CiParityViolation] = []
+    precommit_path = repo_root / precommit_rel
+    if not precommit_path.is_file():
+        return violations
+
+    has_repos_root = False
+    in_hooks = False
+    in_repo = False
+    repo_indent: int | None = None
+    seen_hook_ids: dict[str, int] = {}
+
+    for idx, raw_line in enumerate(
+        precommit_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if "\t" in raw_line:
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            in_hooks = False
+            in_repo = False
+            repo_indent = None
+            if stripped.startswith("repos:"):
+                has_repos_root = True
+            continue
+
+        if not has_repos_root:
+            continue
+
+        if stripped.startswith("- repo:"):
+            in_repo = True
+            repo_indent = indent
+            in_hooks = False
+            continue
+
+        if not in_repo or repo_indent is None:
+            continue
+
+        if indent <= repo_indent and not stripped.startswith("- "):
+            in_hooks = False
+
+        if not in_hooks:
+            if stripped.startswith("hooks:"):
+                in_hooks = True
+            continue
+
+        if stripped.startswith("- id:"):
+            hook_id = _strip_yaml_scalar(stripped[len("- id:") :])
+            if not hook_id:
+                continue
+            if hook_id in seen_hook_ids:
+                violations.append(
+                    CiParityViolation(
+                        file=precommit_rel,
+                        line=idx,
+                        script=hook_id,
+                        target=precommit_rel,
+                        message=(
+                            f"Hook duplicado '{hook_id}' "
+                            f"(já declarado na linha {seen_hook_ids[hook_id]})."
+                        ),
+                        category="precommit",
+                    )
+                )
+            else:
+                seen_hook_ids[hook_id] = idx
+
+    return violations
+
+
 def check_ci_guardrail_parity(
     repo_root: Path,
     *,
@@ -247,7 +328,7 @@ def validate_cargo_tomls(root: Path) -> int:
 
 
 def validate_ci_guardrail_parity(root: Path) -> int:
-    violations = check_ci_guardrail_parity(root)
+    violations = check_ci_guardrail_parity(root) + check_precommit_hook_uniqueness(root)
     if violations:
         for violation in violations:
             print(violation.format_annotation(), file=sys.stderr)

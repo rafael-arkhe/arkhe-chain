@@ -132,7 +132,8 @@
     "contracts/cosmwasm/metacognitive-gate",
     "contracts/cosmwasm/proof-scheme-router",
     "contracts/cosmwasm/receipt-anchor",
-    "contracts/cosmwasm/xclock-heartbeat-supervisor"
+    "contracts/cosmwasm/xclock-heartbeat-supervisor",
+    "fuzz"
   ],
   "skeleton_members": [],
   "node_packages": [
@@ -504,6 +505,13 @@
       "path": "apps/arkhe-govtech",
       "layer": "application",
       "status": "standalone-surface",
+      "authority": false
+    },
+    {
+      "id": "fuzz",
+      "path": "fuzz",
+      "layer": "verification",
+      "status": "test-harness",
       "authority": false
     }
   ],
