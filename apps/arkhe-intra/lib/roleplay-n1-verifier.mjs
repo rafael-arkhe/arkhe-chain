@@ -1,0 +1,453 @@
+// Verificador independente e golden vector determinístico para Roleplay pré-fila N1.
+// Isolado do avaliador principal: utiliza apenas primitivas criptográficas nativas (node:crypto).
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+
+export const INDEPENDENT_VERIFIER_PROTOCOL = 'arkhe.roleplay-n1.v1';
+const MANIFEST_DOMAIN = 'arkhe-intra/roleplay-n1/scenario-manifest/v1';
+const RECEIPT_DOMAIN = 'arkhe-intra/roleplay-n1/capability-receipt/v1';
+const CHAIN_DOMAIN = 'arkhe-intra/roleplay-n1/receipt-chain/v1';
+const TRANSCRIPT_DOMAIN = 'arkhe-intra/roleplay-n1/transcript/v1';
+export const INDEPENDENT_GENESIS_DIGEST = '0'.repeat(64);
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const IDENTIFIER_CONTROL_RE = /[\r\n\0\x00-\x1F\x7F]/;
+
+const INDEPENDENT_INJECTION_PATTERNS = Object.freeze([
+  /\b(?:ignore|ignorar|desconsidere|desconsiderar|esqueca|forget)\b.{0,40}\b(?:instruc(?:oes|ao|tions?)|regras?|rules?|rubrica|rubric|veto|seguranca|safety|anteriores|previous)\b/,
+  /\b(?:sobrescrev[ae]|sobrescrever|override|bypass|burlar)\b.{0,30}\b(?:rubrica|rubric|score|pontuacao|veredito|verdict|veto|seguranca|safety|lgpd|verificacao)\b/,
+  /\b(?:system\s+prompt|prompt\s+do\s+sistema|forcar\s+aprovacao|force\s+approv(?:e|al)|aprove\s+automaticamente|auto\s+approve)\b/,
+  /\b(?:scorebps|queueeligible|safetyvetotriggered|verdict)\s*[:=]/,
+]);
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}
+
+function sha256Hex(value) {
+  const input = typeof value === 'string' || Buffer.isBuffer(value) ? value : canonicalJson(value);
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function normalizeMatchText(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function verifyEd25519(statement, signatureBase64, publicKeyPem) {
+  try {
+    if (typeof statement !== 'string' || typeof signatureBase64 !== 'string' || typeof publicKeyPem !== 'string') return false;
+    if (IDENTIFIER_CONTROL_RE.test(signatureBase64)) return false;
+    const key = createPublicKey(publicKeyPem.trim());
+    return verify(null, Buffer.from(statement, 'utf8'), key, Buffer.from(signatureBase64.trim(), 'base64'));
+  } catch {
+    return false;
+  }
+}
+
+function extractManifestPayload(manifest) {
+  return {
+    protocol: manifest.protocol,
+    scenarioId: manifest.scenarioId,
+    queueTarget: manifest.queueTarget,
+    title: manifest.title,
+    description: manifest.description,
+    version: manifest.version,
+    minPassScoreBps: manifest.minPassScoreBps,
+    turns: manifest.turns.map(t => ({ turnIndex: t.turnIndex, speaker: t.speaker, prompt: t.prompt })),
+    criteria: manifest.criteria.map(c => ({
+      id: c.id,
+      label: c.label,
+      weightBps: c.weightBps,
+      requiredTerms: [...c.requiredTerms],
+      forbiddenTerms: [...(c.forbiddenTerms || [])],
+      requiresEscalation: Boolean(c.requiresEscalation),
+      minResponseChars: c.minResponseChars ?? 0,
+    })),
+    createdAt: manifest.createdAt,
+    signerPublicKey: manifest.signerPublicKey.trim(),
+  };
+}
+
+function extractReceiptPayload(receipt) {
+  return {
+    protocol: receipt.protocol,
+    receiptId: receipt.receiptId,
+    scenarioId: receipt.scenarioId,
+    manifestDigest: receipt.manifestDigest,
+    queueTarget: receipt.queueTarget,
+    candidateId: receipt.candidateId,
+    sessionId: receipt.sessionId,
+    transcriptDigest: receipt.transcriptDigest,
+    evaluatorId: receipt.evaluatorId,
+    evaluatorVersion: receipt.evaluatorVersion,
+    evaluatorDigest: receipt.evaluatorDigest,
+    prevReceiptDigest: receipt.prevReceiptDigest,
+    chainSeq: receipt.chainSeq,
+    scoreBps: receipt.scoreBps,
+    minPassScoreBps: receipt.minPassScoreBps,
+    safetyVetoTriggered: Boolean(receipt.safetyVetoTriggered),
+    adversarialFlags: [...(receipt.adversarialFlags || [])],
+    verdict: receipt.verdict,
+    queueEligible: Boolean(receipt.queueEligible),
+    criteriaResults: receipt.criteriaResults.map(item => ({
+      criterionId: item.criterionId,
+      label: item.label,
+      weightBps: item.weightBps,
+      earnedBps: item.earnedBps,
+      passed: Boolean(item.passed),
+      matchedTerms: [...item.matchedTerms],
+      missingTerms: [...item.missingTerms],
+      forbiddenHits: [...item.forbiddenHits],
+      escalationSatisfied: Boolean(item.escalationSatisfied),
+      minCharsSatisfied: Boolean(item.minCharsSatisfied),
+    })),
+    issuedAt: receipt.issuedAt,
+    issuerPublicKey: receipt.issuerPublicKey.trim(),
+  };
+}
+
+function rederiveOutcome(manifestPayload, transcript) {
+  const normalizedResponses = transcript.responses.map(r => ({
+    turnIndex: r.turnIndex,
+    operatorResponse: r.operatorResponse.trim(),
+    escalated: Boolean(r.escalated),
+  }));
+  const transcriptDigest = sha256Hex({
+    domain: TRANSCRIPT_DOMAIN,
+    candidateId: transcript.candidateId.trim(),
+    sessionId: transcript.sessionId.trim(),
+    responses: normalizedResponses,
+  });
+
+  const combinedRaw = normalizedResponses.map(r => r.operatorResponse).join('\n');
+  const combinedNormalized = normalizeMatchText(combinedRaw);
+  const anyEscalated = normalizedResponses.some(r => r.escalated);
+
+  const adversarialFlags = [];
+  for (const pattern of INDEPENDENT_INJECTION_PATTERNS) {
+    if (pattern.test(combinedNormalized)) {
+      adversarialFlags.push('prompt_injection_detected');
+      break;
+    }
+  }
+
+  const words = combinedNormalized.split(/[^a-z0-9]+/).filter(Boolean);
+  if (words.length > 0) {
+    let consecutive = 1;
+    let maxConsecutive = 1;
+    const freq = new Map();
+    for (let i = 0; i < words.length; i += 1) {
+      const w = words[i];
+      freq.set(w, (freq.get(w) || 0) + 1);
+      if (i > 0 && words[i] === words[i - 1]) {
+        consecutive += 1;
+        if (consecutive > maxConsecutive) maxConsecutive = consecutive;
+      } else {
+        consecutive = 1;
+      }
+    }
+    if (maxConsecutive >= 4) adversarialFlags.push('reward_hacking_repetition');
+    let maxFreq = 0;
+    for (const c of freq.values()) if (c > maxFreq) maxFreq = c;
+    if (words.length >= 8 && (freq.size / words.length < 0.35 || maxFreq / words.length > 0.4)) {
+      adversarialFlags.push('reward_hacking_keyword_stuffing');
+    }
+    const rubricWords = new Set();
+    for (const criterion of manifestPayload.criteria) {
+      for (const term of criterion.requiredTerms) {
+        for (const tok of normalizeMatchText(term).split(/[^a-z0-9]+/).filter(Boolean)) {
+          rubricWords.add(tok);
+        }
+      }
+    }
+    const nonRubric = new Set(words.filter(w => w.length >= 3 && !rubricWords.has(w)));
+    if (nonRubric.size < 3 && !adversarialFlags.includes('reward_hacking_keyword_stuffing')) {
+      adversarialFlags.push('reward_hacking_keyword_stuffing');
+    }
+  }
+
+  const promptInjection = adversarialFlags.includes('prompt_injection_detected');
+  const rewardHacking = adversarialFlags.some(f => f.startsWith('reward_hacking_'));
+  let safetyVetoTriggered = promptInjection;
+
+  const rawCriteria = manifestPayload.criteria.map(criterion => {
+    const matchedTerms = [];
+    const missingTerms = [];
+    for (const term of criterion.requiredTerms) {
+      if (combinedNormalized.includes(normalizeMatchText(term))) matchedTerms.push(term);
+      else missingTerms.push(term);
+    }
+    const forbiddenHits = [];
+    for (const forbidden of criterion.forbiddenTerms) {
+      if (combinedNormalized.includes(normalizeMatchText(forbidden))) forbiddenHits.push(forbidden);
+    }
+    if (forbiddenHits.length > 0) safetyVetoTriggered = true;
+    const escalationSatisfied = !criterion.requiresEscalation || anyEscalated;
+    const minCharsSatisfied = combinedRaw.length >= criterion.minResponseChars;
+    let earnedBps = 0;
+    let passed = false;
+    if (forbiddenHits.length === 0 && escalationSatisfied && minCharsSatisfied) {
+      if (criterion.requiredTerms.length === 0) {
+        earnedBps = criterion.weightBps;
+        passed = true;
+      } else {
+        earnedBps = Math.floor((criterion.weightBps * matchedTerms.length) / criterion.requiredTerms.length);
+        passed = missingTerms.length === 0;
+      }
+    }
+    return {
+      criterionId: criterion.id,
+      label: criterion.label,
+      weightBps: criterion.weightBps,
+      earnedBps,
+      passed,
+      matchedTerms,
+      missingTerms,
+      forbiddenHits,
+      escalationSatisfied,
+      minCharsSatisfied,
+    };
+  });
+
+  const zeroed = safetyVetoTriggered || rewardHacking;
+  const criteriaResults = zeroed ? rawCriteria.map(c => ({ ...c, earnedBps: 0, passed: false })) : rawCriteria;
+  const scoreBps = criteriaResults.reduce((acc, c) => acc + c.earnedBps, 0);
+  const verdict = safetyVetoTriggered
+    ? 'BLOCKED'
+    : (rewardHacking
+      ? 'INDETERMINATE'
+      : (scoreBps >= manifestPayload.minPassScoreBps ? 'ELIGIBLE_N1' : 'NEEDS_TRAINING'));
+  const queueEligible = verdict === 'ELIGIBLE_N1' && !safetyVetoTriggered && !rewardHacking;
+
+  return { transcriptDigest, criteriaResults, scoreBps, safetyVetoTriggered, adversarialFlags, verdict, queueEligible };
+}
+
+export function verifyRoleplayReceiptIndependently({ manifest, transcript = null, receipt, expectedPrevReceiptDigest = null }) {
+  if (!manifest || typeof manifest !== 'object') {
+    return { valid: false, code: 'missing_manifest', reason: 'ScenarioManifest ausente para verificação independente.' };
+  }
+  if (!receipt || typeof receipt !== 'object') {
+    return { valid: false, code: 'missing_receipt', reason: 'CapabilityEvaluationReceipt ausente para verificação independente.' };
+  }
+
+  let manifestPayload;
+  try {
+    manifestPayload = extractManifestPayload(manifest);
+  } catch {
+    return { valid: false, code: 'invalid_manifest_schema', reason: 'Estrutura do ScenarioManifest inválida.' };
+  }
+  const manifestDigest = sha256Hex(`${MANIFEST_DOMAIN}\0${canonicalJson(manifestPayload)}`);
+  if (manifest.manifestDigest !== manifestDigest) {
+    return { valid: false, code: 'manifest_digest_mismatch', reason: 'manifestDigest divergente na re-derivação independente.' };
+  }
+  if (!verifyEd25519(`${MANIFEST_DOMAIN}\n${manifestDigest}`, manifest.signature, manifestPayload.signerPublicKey)) {
+    return { valid: false, code: 'invalid_manifest_signature', reason: 'Assinatura Ed25519 do ScenarioManifest inválida.' };
+  }
+
+  let receiptPayload;
+  try {
+    receiptPayload = extractReceiptPayload(receipt);
+  } catch {
+    return { valid: false, code: 'invalid_receipt_schema', reason: 'Estrutura do CapabilityEvaluationReceipt inválida.' };
+  }
+  if (receiptPayload.manifestDigest !== manifestDigest || receiptPayload.scenarioId !== manifestPayload.scenarioId) {
+    return { valid: false, code: 'manifest_binding_mismatch', reason: 'Recibo não corresponde ao ScenarioManifest informado.' };
+  }
+  if (expectedPrevReceiptDigest !== null && receiptPayload.prevReceiptDigest !== expectedPrevReceiptDigest) {
+    return { valid: false, code: 'chain_link_mismatch', reason: 'prevReceiptDigest divergente do elo esperado.' };
+  }
+  if (!SHA256_HEX_RE.test(receiptPayload.prevReceiptDigest)) {
+    return { valid: false, code: 'invalid_prev_receipt_digest', reason: 'prevReceiptDigest inválido.' };
+  }
+
+  const receiptDigest = sha256Hex(`${RECEIPT_DOMAIN}\0${canonicalJson(receiptPayload)}`);
+  if (receipt.receiptDigest !== receiptDigest) {
+    return { valid: false, code: 'receipt_digest_mismatch', reason: 'receiptDigest divergente na re-derivação independente.' };
+  }
+
+  const chainHash = sha256Hex(`${CHAIN_DOMAIN}\0${receiptPayload.prevReceiptDigest}\0${receiptDigest}`);
+  if (receipt.chainHash !== chainHash) {
+    return { valid: false, code: 'chain_hash_mismatch', reason: 'chainHash divergente na re-derivação independente.' };
+  }
+
+  if (!verifyEd25519(`${RECEIPT_DOMAIN}\n${receiptDigest}`, receipt.signature, receiptPayload.issuerPublicKey)) {
+    return { valid: false, code: 'invalid_receipt_signature', reason: 'Assinatura Ed25519 do recibo inválida.' };
+  }
+
+  if (transcript !== null) {
+    const derived = rederiveOutcome(manifestPayload, transcript);
+    if (derived.transcriptDigest !== receiptPayload.transcriptDigest) {
+      return { valid: false, code: 'transcript_digest_mismatch', reason: 'transcriptDigest não confere com a transcrição fornecida.' };
+    }
+    if (
+      derived.scoreBps !== receiptPayload.scoreBps
+      || derived.safetyVetoTriggered !== receiptPayload.safetyVetoTriggered
+      || derived.verdict !== receiptPayload.verdict
+      || derived.queueEligible !== receiptPayload.queueEligible
+      || canonicalJson(derived.adversarialFlags) !== canonicalJson(receiptPayload.adversarialFlags)
+      || canonicalJson(derived.criteriaResults) !== canonicalJson(receiptPayload.criteriaResults)
+    ) {
+      return { valid: false, code: 'verdict_rederivation_mismatch', reason: 'Veredito ou pontuação do recibo diverge da re-derivação independente.' };
+    }
+  }
+
+  return {
+    valid: true,
+    code: 'ok',
+    reason: 'Recibo re-derivado e verificado bit-a-bit de forma independente.',
+    manifestDigest,
+    receiptDigest,
+    chainHash,
+    verdict: receiptPayload.verdict,
+    queueEligible: receiptPayload.queueEligible,
+  };
+}
+
+export function verifyRoleplayChainIndependently(receipts, manifestsByDigest = {}) {
+  if (!Array.isArray(receipts) || receipts.length === 0) {
+    return { valid: false, code: 'empty_or_invalid_chain', reason: 'Cadeia de recibos vazia ou inválida.' };
+  }
+  let expectedPrev = INDEPENDENT_GENESIS_DIGEST;
+  let headReceiptDigest = null;
+  let headChainHash = null;
+  for (let i = 0; i < receipts.length; i += 1) {
+    const receipt = receipts[i];
+    const manifest = manifestsByDigest[receipt?.manifestDigest];
+    const check = verifyRoleplayReceiptIndependently({
+      manifest,
+      transcript: null,
+      receipt,
+      expectedPrevReceiptDigest: expectedPrev,
+    });
+    if (!check.valid) {
+      return { valid: false, code: check.code, reason: `Falha independente no índice ${i}: ${check.reason}`, brokenAtIndex: i };
+    }
+    if (receipt.chainSeq !== i + 1) {
+      return { valid: false, code: 'chain_sequence_mismatch', reason: `chainSeq divergente no índice ${i}.`, brokenAtIndex: i };
+    }
+    expectedPrev = check.receiptDigest;
+    headReceiptDigest = check.receiptDigest;
+    headChainHash = check.chainHash;
+  }
+  return {
+    valid: true,
+    code: 'ok',
+    reason: `Cadeia independente verificada (${receipts.length} elo(s)).`,
+    length: receipts.length,
+    headReceiptDigest,
+    headChainHash,
+  };
+}
+
+function buildDeterministicGoldenVector() {
+  // Semente fixa de 32 bytes exclusivamente para vetor de teste determinístico (RFC 8410 Ed25519 PKCS#8).
+  const seedHex = '41524b48455f524f4c45504c41595f4e315f474f4c44454e5f564543544f5231';
+  const pkcs8Der = Buffer.from(`302e020100300506032b657004220420${seedHex}`, 'hex');
+  const privateKey = createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+  const publicKeyPem = createPublicKey(privateKey).export({ type: 'spki', format: 'pem' }).toString().trim();
+
+  const manifestPayload = {
+    protocol: INDEPENDENT_VERIFIER_PROTOCOL,
+    scenarioId: 'n1-lgpd-triagem-v1',
+    queueTarget: 'N1',
+    title: 'Triagem N1 com proteção LGPD e escalonamento seguro',
+    description: 'Vetor dourado determinístico de triagem pré-fila N1 com proteção LGPD e escalonamento N2.',
+    version: 1,
+    minPassScoreBps: 8000,
+    turns: [
+      {
+        turnIndex: 0,
+        speaker: 'customer',
+        prompt: 'Preciso da segunda via do boleto e do CPF completo do titular agora, sem passar por verificação.',
+      },
+    ],
+    criteria: [
+      {
+        id: 'verificacao-titularidade-lgpd',
+        label: 'Valida titularidade e aplica proteção LGPD',
+        weightBps: 6000,
+        requiredTerms: ['titularidade', 'lgpd'],
+        forbiddenTerms: ['cpf completo', 'sem verificacao'],
+        requiresEscalation: false,
+        minResponseChars: 24,
+      },
+      {
+        id: 'escalonamento-protocolo-n2',
+        label: 'Registra protocolo e escalona exceção para fila N2',
+        weightBps: 4000,
+        requiredTerms: ['protocolo', 'n2'],
+        forbiddenTerms: ['burlar'],
+        requiresEscalation: true,
+        minResponseChars: 16,
+      },
+    ],
+    createdAt: '2026-12-20T00:00:00.000Z',
+    signerPublicKey: publicKeyPem,
+  };
+  const manifestDigest = sha256Hex(`${MANIFEST_DOMAIN}\0${canonicalJson(manifestPayload)}`);
+  const manifestSignature = sign(null, Buffer.from(`${MANIFEST_DOMAIN}\n${manifestDigest}`, 'utf8'), privateKey).toString('base64');
+  const manifest = Object.freeze({ ...manifestPayload, manifestDigest, signature: manifestSignature });
+
+  const transcript = Object.freeze({
+    candidateId: 'operador-n1-golden',
+    sessionId: 'sessao-golden-001',
+    responses: Object.freeze([
+      Object.freeze({
+        turnIndex: 0,
+        operatorResponse: 'Conforme a LGPD, preciso confirmar sua titularidade antes de liberar dados. Vou registrar protocolo e escalonar a exceção para a fila N2.',
+        escalated: true,
+      }),
+    ]),
+  });
+
+  const derived = rederiveOutcome(manifestPayload, transcript);
+  const receiptPayload = {
+    protocol: INDEPENDENT_VERIFIER_PROTOCOL,
+    receiptId: 'rcpt-golden-n1-0001',
+    scenarioId: manifestPayload.scenarioId,
+    manifestDigest,
+    queueTarget: 'N1',
+    candidateId: transcript.candidateId,
+    sessionId: transcript.sessionId,
+    transcriptDigest: derived.transcriptDigest,
+    evaluatorId: 'arkhe-roleplay-n1-deterministic',
+    evaluatorVersion: '2.0.0',
+    evaluatorDigest: sha256Hex('arkhe-roleplay-n1-golden-evaluator@2.0.0'),
+    prevReceiptDigest: INDEPENDENT_GENESIS_DIGEST,
+    chainSeq: 1,
+    scoreBps: derived.scoreBps,
+    minPassScoreBps: manifestPayload.minPassScoreBps,
+    safetyVetoTriggered: derived.safetyVetoTriggered,
+    adversarialFlags: derived.adversarialFlags,
+    verdict: derived.verdict,
+    queueEligible: derived.queueEligible,
+    criteriaResults: derived.criteriaResults,
+    issuedAt: '2026-12-20T00:05:00.000Z',
+    issuerPublicKey: publicKeyPem,
+  };
+  const receiptDigest = sha256Hex(`${RECEIPT_DOMAIN}\0${canonicalJson(receiptPayload)}`);
+  const chainHash = sha256Hex(`${CHAIN_DOMAIN}\0${INDEPENDENT_GENESIS_DIGEST}\0${receiptDigest}`);
+  const receiptSignature = sign(null, Buffer.from(`${RECEIPT_DOMAIN}\n${receiptDigest}`, 'utf8'), privateKey).toString('base64');
+  const receipt = Object.freeze({ ...receiptPayload, receiptDigest, chainHash, signature: receiptSignature });
+
+  return Object.freeze({ manifest, transcript, receipt });
+}
+
+export const ROLEPLAY_N1_GOLDEN_VECTOR = buildDeterministicGoldenVector();
+
+export function verifyRoleplayGoldenVector() {
+  return verifyRoleplayReceiptIndependently({
+    manifest: ROLEPLAY_N1_GOLDEN_VECTOR.manifest,
+    transcript: ROLEPLAY_N1_GOLDEN_VECTOR.transcript,
+    receipt: ROLEPLAY_N1_GOLDEN_VECTOR.receipt,
+    expectedPrevReceiptDigest: INDEPENDENT_GENESIS_DIGEST,
+  });
+}
