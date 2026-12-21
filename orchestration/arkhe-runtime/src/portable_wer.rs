@@ -32,8 +32,8 @@ use serde_json::json;
 use sqlx::{PgPool, Row};
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -826,6 +826,97 @@ impl ReplicatedWormObjectStore {
         }
         Ok(root.join(object_key))
     }
+
+    #[allow(dead_code)]
+    fn write_replica_sync(path: &Path, bytes: &[u8], digest: [u8; 32]) -> Result<String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if path.exists() {
+            let existing = fs::read(path).map_err(|e| e.to_string())?;
+            if sha256(&existing) != digest {
+                return Err(
+                    "WORM immutability violation: object already exists with different content"
+                        .into(),
+                );
+            }
+        } else {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("WORM write failed: {e}"))?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| format!("WORM sync failed: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = fs::Permissions::from_mode(0o444);
+                fs::set_permissions(path, perms)
+                    .map_err(|e| format!("WORM chmod read-only failed: {e}"))?;
+            }
+        }
+        Ok(format!("worm://{}", path.display()))
+    }
+
+    #[allow(dead_code)]
+    async fn put_replicas_blocking(
+        &self,
+        object_key: &str,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> Result<Vec<String>> {
+        let mut paths = Vec::with_capacity(self.replica_roots.len());
+        for root in &self.replica_roots {
+            paths.push(Self::safe_object_path(root, object_key)?);
+        }
+        let shared_bytes: Arc<[u8]> = Arc::from(bytes);
+        let mut handles = Vec::with_capacity(paths.len());
+        for path in paths {
+            let payload = Arc::clone(&shared_bytes);
+            handles.push(tokio::task::spawn_blocking(move || {
+                Self::write_replica_sync(&path, &payload, digest)
+            }));
+        }
+        let mut uris = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let uri = handle
+                .await
+                .map_err(|e| format!("WORM blocking task failed: {e}"))??;
+            uris.push(uri);
+        }
+        Ok(uris)
+    }
+
+    #[allow(dead_code)]
+    async fn get_verified_blocking(
+        &self,
+        object_key: &str,
+        expected_sha256: [u8; 32],
+    ) -> Result<Vec<u8>> {
+        let mut paths = Vec::with_capacity(self.replica_roots.len());
+        for root in &self.replica_roots {
+            paths.push(Self::safe_object_path(root, object_key)?);
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut last_err = "no WORM replicas configured".to_string();
+            for path in paths {
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        if sha256(&bytes) == expected_sha256 {
+                            return Ok(bytes);
+                        }
+                        last_err = "WORM replica SHA-256 verification failed".into();
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            Err(last_err)
+        })
+        .await
+        .map_err(|e| format!("WORM read blocking task failed: {e}"))?
+    }
 }
 
 #[async_trait]
@@ -1525,14 +1616,41 @@ pub async fn append_worm_production(
     Ok((bundle, receipt))
 }
 
-struct Lock(PathBuf);
+/// Estado verificado de um log JSONL de `PortableWer`, contendo as entradas
+/// validadas em sequência e o acumulador `Mmr` já populado.
+pub struct VerifiedLogState {
+    pub entries: Vec<PortableWer>,
+    pub mmr: Mmr,
+}
+
+struct Lock(Option<PathBuf>);
+impl Lock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let lock_path = path.with_extension("lock");
+        let _handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| format!("journal lock: {e}"))?;
+        Ok(Self(Some(lock_path)))
+    }
+
+    #[allow(dead_code)]
+    fn release(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
-fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<()> {
+fn verify_sequence(rows: Vec<PortableWer>, trust: &WerTrust) -> Result<VerifiedLogState> {
     let mut hashes = Vec::with_capacity(rows.len());
     let mut historical_trust = trust.clone();
     historical_trust.checkpoint.minimum_leaf_count = 1;
@@ -1562,13 +1680,21 @@ fn verify_sequence(rows: &[PortableWer], trust: &WerTrust) -> Result<()> {
     } else if trust.checkpoint.minimum_leaf_count > 1 {
         return Err("journal below retained floor".into());
     }
-    Ok(())
+    let mut mmr = Mmr::new();
+    for h in &hashes {
+        mmr.append(h.0);
+    }
+    Ok(VerifiedLogState { entries: rows, mmr })
 }
 
-/// Read and verify a local JSONL offline verification export.
-pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
+/// Lê e verifica um arquivo local JSONL de exportação offline, retornando
+/// as entradas verificadas e o estado `Mmr` correspondente.
+pub fn read_log_verified(path: &Path, trust: &WerTrust) -> Result<VerifiedLogState> {
     if !path.exists() {
-        return Ok(vec![]);
+        return Ok(VerifiedLogState {
+            entries: vec![],
+            mmr: Mmr::new(),
+        });
     }
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_LOG_BYTES {
         return Err("journal too large".into());
@@ -1585,8 +1711,93 @@ pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
         let row: PortableWer = serde_json::from_str(line).map_err(|e| e.to_string())?;
         rows.push(row);
     }
-    verify_sequence(&rows, trust)?;
-    Ok(rows)
+    verify_sequence(rows, trust)
+}
+
+/// Read and verify a local JSONL offline verification export.
+pub fn read_log(path: &Path, trust: &WerTrust) -> Result<Vec<PortableWer>> {
+    read_log_verified(path, trust).map(|state| state.entries)
+}
+
+#[allow(dead_code)]
+fn acquire_lock_and_read_log_sync(
+    path: &Path,
+    trust: &WerTrust,
+) -> Result<(Lock, VerifiedLogState)> {
+    let lock = Lock::acquire(path)?;
+    let state = read_log_verified(path, trust)?;
+    Ok((lock, state))
+}
+
+#[allow(dead_code)]
+async fn acquire_lock_and_read_log_blocking(
+    path: PathBuf,
+    trust: WerTrust,
+) -> Result<(Lock, VerifiedLogState)> {
+    tokio::task::spawn_blocking(move || acquire_lock_and_read_log_sync(&path, &trust))
+        .await
+        .map_err(|e| format!("journal read blocking task failed: {e}"))?
+}
+
+#[allow(dead_code)]
+fn append_bundle_line_sync(
+    path: &Path,
+    bytes: &[u8],
+    expected_record_hash: Digest32,
+) -> Result<()> {
+    let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let expected_len = existing_len
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| "journal size overflow".to_string())?;
+    if expected_len > MAX_LOG_BYTES {
+        return Err("journal too large".into());
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    drop(file);
+
+    let actual_len = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if actual_len != expected_len {
+        return Err("journal readback mismatch".into());
+    }
+    let mut tail_file = File::open(path).map_err(|e| e.to_string())?;
+    tail_file
+        .seek(SeekFrom::Start(existing_len))
+        .map_err(|e| e.to_string())?;
+    let mut tail = vec![0u8; bytes.len()];
+    tail_file.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    let tail_str = std::str::from_utf8(&tail).map_err(|e| e.to_string())?;
+    if !tail_str.ends_with('\n') {
+        return Err("journal readback mismatch".into());
+    }
+    let decoded: PortableWer =
+        serde_json::from_str(tail_str.trim_end_matches('\n')).map_err(|e| e.to_string())?;
+    if decoded.record_hash != expected_record_hash {
+        return Err("journal readback mismatch".into());
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+async fn append_bundle_line_blocking(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    expected_record_hash: Digest32,
+    lock: Lock,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let res = append_bundle_line_sync(&path, &bytes, expected_record_hash);
+        lock.release();
+        res
+    })
+    .await
+    .map_err(|e| format!("journal append blocking task failed: {e}"))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1738,13 +1949,7 @@ pub async fn append_with_signer(
     trust.verify_worker_signer_pinned(worker_signer, issued_at)?;
     trust.verify_log_signer_pinned(log_signer, issued_at)?;
 
-    let lock_path = path.with_extension("lock");
-    let _handle = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|e| format!("journal lock: {e}"))?;
-    let _lock = Lock(lock_path);
+    let _lock = Lock::acquire(path)?;
     let old = read_log(path, trust)?;
     if old.len() >= MAX_LEAVES
         || old
@@ -2076,8 +2281,8 @@ impl PgPortableWerStore {
             let bundle: PortableWer = serde_json::from_value(value).map_err(|e| e.to_string())?;
             bundles.push(bundle);
         }
-        verify_sequence(&bundles, trust)?;
-        Ok(bundles)
+        let verified = verify_sequence(bundles, trust)?;
+        Ok(verified.entries)
     }
 
     /// Export verified PostgreSQL custody records to a local JSONL file for offline verification only.
