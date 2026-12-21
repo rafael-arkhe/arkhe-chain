@@ -1,0 +1,25 @@
+{
+  "ci": {
+    "collect": {
+      "startServerCommand": "npm --prefix site run preview -- --host 127.0.0.1 --port 4173 --strictPort",
+      "startServerReadyPattern": "http://127.0.0.1:4173",
+      "url": ["http://127.0.0.1:4173/arkhe-chain/"],
+      "numberOfRuns": 1,
+      "settings": {
+        "chromeFlags": "--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage"
+      }
+    },
+    "assert": {
+      "assertions": {
+        "largest-contentful-paint": ["error", { "maxNumericValue": 2500 }],
+        "cumulative-layout-shift": ["error", { "maxNumericValue": 0.1 }],
+        "max-potential-fid": ["error", { "maxNumericValue": 200 }],
+        "categories:seo": ["error", { "minScore": 0.9 }]
+      }
+    },
+    "upload": {
+      "target": "filesystem",
+      "outputDir": "/tmp/lhci-arkhe-chain"
+    }
+  }
+}
