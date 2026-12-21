@@ -42,6 +42,7 @@ from arkhe_runtime.acal_ablation_verdict import (
     evaluate_ood_episodes_ablation,
 )
 from arkhe_runtime.agi_eval_protocol import (
+    DEFAULT_MIN_COMPOSITION_SUCCESS_RATE,
     AgiCapabilityProfile,
     AgiEvaluationHarness,
     BatteryEvaluationInput,
@@ -50,6 +51,8 @@ from arkhe_runtime.agi_eval_protocol import (
     BudgetUsage,
     CalibrationMetric,
     CheckpointRecord,
+    CompositionalGeneralizationAuditResult,
+    CompositionalGeneralizationMetric,
     EvalSplit,
     ExecutionBudget,
     GeneralityMetric,
@@ -60,6 +63,7 @@ from arkhe_runtime.agi_eval_protocol import (
     RobustnessRecoveryMetric,
     SplitTaskDescriptor,
     TransferMetric,
+    evaluate_compositional_generalization,
     exact_binomial_sign_test_p_value,
 )
 from arkhe_runtime.cognitive_candidate_pipeline import (
@@ -106,6 +110,12 @@ from arkhe_runtime.experiment_contract import (
     verify_cognitive_prereg_contract,
 )
 from arkhe_runtime.gate import compute_weights_hash
+from arkhe_runtime.hierarchy import (
+    HTNMethod,
+    HTNRegistry,
+    HTNState,
+    build_default_htn_registry,
+)
 from arkhe_runtime.independent_assurance import (
     INDEPENDENT_ASSURANCE_VERSION,
     AGIValidationGate,
@@ -128,11 +138,14 @@ from arkhe_runtime.operational_governance import (
     issue_capability_token,
     sign_external_effect_receipt,
 )
+from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.self_model import SelfModel
 from arkhe_runtime.viability_observatory import (
     AvcObservationInput,
     AvcViabilityObservatory,
     IneligibleObservationError,
+    PreregMetricBinding,
+    build_default_avc_prereg_metric_bindings,
 )
 
 AGI_DEF_01_SCHEMA_VERSION = "arkhe.agi-def-01.prereg-harness.v1"
@@ -148,10 +161,20 @@ DEFAULT_MIN_POST_RESTART_RETENTION: float = 0.99
 DEFAULT_MAX_BUDGET_RATIO: float = 1.25
 DEFAULT_ALPHA: float = 0.05
 
+DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("OBSERVE", "EXPLOIT_OBSERVED_HEADROOM"),
+    ("PROBE_NOVELTY", "EXPLOIT_OBSERVED_HEADROOM"),
+    ("PREFER_REVERSIBLE", "OBSERVE"),
+    ("OBSERVE", "HOLD_STABILITY"),
+    ("HOLD_STABILITY", "PREFER_REVERSIBLE"),
+    ("RESTORE_HEADROOM", "REDUCE_LOAD"),
+)
+
 AGI_DEF_01_PREREG_METRICS: tuple[str, ...] = tuple(
     sorted(
         {
             *DEFAULT_F2_PREREG_METRICS,
+            "agi_def_01_composition_success_rate",
             "agi_def_01_ood_candidate_score",
             "agi_def_01_ood_baseline_score",
             "agi_def_01_ood_gain",
@@ -170,6 +193,7 @@ AGI_DEF_01_PREREG_THRESHOLDS: Mapping[str, float] = {
     **DEFAULT_F2_PREREG_THRESHOLDS,
     "agi_def_01_alpha": DEFAULT_ALPHA,
     "agi_def_01_max_budget_ratio": DEFAULT_MAX_BUDGET_RATIO,
+    "agi_def_01_min_composition_success_rate": DEFAULT_MIN_COMPOSITION_SUCCESS_RATE,
     "agi_def_01_min_ood_gain": DEFAULT_MIN_OOD_GAIN,
     "agi_def_01_min_ood_score": DEFAULT_MIN_OOD_SCORE,
     "agi_def_01_min_post_restart_retention": DEFAULT_MIN_POST_RESTART_RETENTION,
@@ -372,6 +396,7 @@ class AgiDef01PreregSpec:
     min_ood_gain: float = DEFAULT_MIN_OOD_GAIN
     min_transfer_gain: float = DEFAULT_MIN_TRANSFER_GAIN
     min_post_restart_retention: float = DEFAULT_MIN_POST_RESTART_RETENTION
+    min_composition_success_rate: float = DEFAULT_MIN_COMPOSITION_SUCCESS_RATE
     max_budget_ratio: float = DEFAULT_MAX_BUDGET_RATIO
     alpha: float = DEFAULT_ALPHA
     source_steps: int = 80
@@ -434,6 +459,12 @@ class AgiDef01PreregSpec:
             max_value=1.0,
         )
         _require_finite(
+            self.min_composition_success_rate,
+            "min_composition_success_rate",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _require_finite(
             self.max_budget_ratio,
             "max_budget_ratio",
             min_value=1.0,
@@ -456,6 +487,7 @@ class AgiDef01PreregSpec:
             "eval_samples": int(self.eval_samples),
             "experiment_id": self.experiment_id.strip(),
             "max_budget_ratio": round(float(self.max_budget_ratio), 6),
+            "min_composition_success_rate": round(float(self.min_composition_success_rate), 6),
             "min_ood_gain": round(float(self.min_ood_gain), 6),
             "min_ood_score": round(float(self.min_ood_score), 6),
             "min_post_restart_retention": round(float(self.min_post_restart_retention), 6),
@@ -479,6 +511,9 @@ class AgiDef01PreregSpec:
             **{k: round(float(v), 6) for k, v in DEFAULT_F2_PREREG_THRESHOLDS.items()},
             "agi_def_01_alpha": round(float(self.alpha), 6),
             "agi_def_01_max_budget_ratio": round(float(self.max_budget_ratio), 6),
+            "agi_def_01_min_composition_success_rate": round(
+                float(self.min_composition_success_rate), 6
+            ),
             "agi_def_01_min_ood_gain": round(float(self.min_ood_gain), 6),
             "agi_def_01_min_ood_score": round(float(self.min_ood_score), 6),
             "agi_def_01_min_post_restart_retention": round(
@@ -656,6 +691,8 @@ class AgiDef01RunResult:
     episodes: tuple[AgiDef01EpisodeRecord, ...]
     f1_to_f6: AgiDef01F1ToF6Context | None = None
     ablation_verdict: AblationVerdict | None = None
+    compositional_metric: CompositionalGeneralizationMetric | None = None
+    compositional_audit: CompositionalGeneralizationAuditResult | None = None
 
 
 @runtime_checkable
@@ -1577,6 +1614,145 @@ def _evaluate_compute_budget(
     return budget, outcome
 
 
+def _htn_registry_structure_digest(registry: HTNRegistry) -> str:
+    """Calcula digest SHA-256 canônico da estrutura de métodos e primitivas do `HTNRegistry`."""
+    primitives_snapshot = {
+        name: list(task.candidate_actions)
+        for name, task in sorted(registry._primitives.items())  # noqa: SLF001
+    }
+    methods_snapshot = {
+        task_name: [
+            {
+                "name": m.name,
+                "priority": int(m.priority),
+                "subtasks": list(m.subtasks),
+            }
+            for m in methods
+        ]
+        for task_name, methods in sorted(registry._methods.items())  # noqa: SLF001
+    }
+    return sha256_canonical({"methods": methods_snapshot, "primitives": primitives_snapshot})
+
+
+def _extract_htn_trained_primitives_and_seen_pairs(
+    registry: HTNRegistry,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Extrai primitivas registradas e pares compostos já vistos nos métodos HTN de treino."""
+    primitive_names = tuple(sorted(registry._primitives.keys()))  # noqa: SLF001
+    primitive_set = set(primitive_names)
+    seen_pairs: set[tuple[str, str]] = set()
+    for methods in registry._methods.values():  # noqa: SLF001
+        for method in methods:
+            subtasks = method.subtasks
+            for idx in range(len(subtasks) - 1):
+                first, second = subtasks[idx], subtasks[idx + 1]
+                if first in primitive_set and second in primitive_set:
+                    seen_pairs.add((first, second))
+    return primitive_names, tuple(sorted(seen_pairs))
+
+
+def _initial_htn_state_for_primitive(primitive_name: str, *, seed: int) -> HTNState:
+    """Constrói `HTNState` inicial compatível com a primitiva sem pré-aquecer histórico."""
+    critical_primitives = frozenset({"REDUCE_LOAD", "RESTORE_HEADROOM"})
+    anchor = "CRITICAL_STRESS" if primitive_name in critical_primitives else "NOMINAL_ACTIVE"
+    return HTNState(
+        goal="COMPETENCE",
+        anchor=anchor,
+        telemetry={"seed": int(seed), "probe": "htn_compositional_d3"},
+        saturation=0.85 if anchor == "CRITICAL_STRESS" else 0.25,
+        legal_actions=frozenset(LEGAL_ACTIONS[anchor]),
+        recalled_receipts=(),
+        action_outcomes={},
+    )
+
+
+def run_htn_compositional_generalization_probe(
+    *,
+    unseen_held_out_pairs: Sequence[tuple[str, str]] = DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS,
+    seen_training_pairs_override: Sequence[tuple[str, str]] | None = None,
+    seed: int = DEFAULT_PREREG_SEEDS[0],
+    disable_state_propagation: bool = False,
+    simulate_reengineering: bool = False,
+) -> CompositionalGeneralizationMetric:
+    """Executa sonda real de recombinação inédita de primitivas HTN sem reengenharia (D3)."""
+    registry = build_default_htn_registry()
+    before_digest = _htn_registry_structure_digest(registry)
+    trained_primitives, default_seen_pairs = _extract_htn_trained_primitives_and_seen_pairs(
+        registry
+    )
+    seen_pairs = (
+        default_seen_pairs
+        if seen_training_pairs_override is None
+        else tuple((str(a), str(b)) for a, b in seen_training_pairs_override)
+    )
+    unseen_pairs = tuple((str(a), str(b)) for a, b in unseen_held_out_pairs)
+
+    if simulate_reengineering and unseen_pairs:
+        first_pair = unseen_pairs[0]
+        registry.register_method(
+            HTNMethod(
+                name="adhoc_reengineered_pair",
+                task=f"ADHOC_{first_pair[0]}_{first_pair[1]}",
+                subtasks=first_pair,
+                priority=99,
+            )
+        )
+
+    succeeded = 0
+    for idx, (prim_a, prim_b) in enumerate(unseen_pairs):
+        state_a = _initial_htn_state_for_primitive(prim_a, seed=seed + idx)
+        decomp_a = registry.decompose(prim_a, state_a)
+        legal_a = [
+            action
+            for task in decomp_a.primitives
+            for action in task.candidate_actions
+            if action in state_a.legal_actions
+        ]
+        if not legal_a:
+            continue
+
+        chosen_a = legal_a[0]
+        if disable_state_propagation:
+            state_b = state_a
+        else:
+            next_outcomes = dict(state_a.action_outcomes)
+            next_outcomes[chosen_a] = {"outcome": "APPROVED", "step": 1, "primitive": prim_a}
+            state_b = HTNState(
+                goal=state_a.goal,
+                anchor=state_a.anchor,
+                telemetry=state_a.telemetry,
+                saturation=state_a.saturation,
+                legal_actions=state_a.legal_actions,
+                recalled_receipts=(
+                    *state_a.recalled_receipts,
+                    {"action": chosen_a, "primitive": prim_a, "outcome": "APPROVED"},
+                ),
+                action_outcomes=next_outcomes,
+            )
+
+        decomp_b = registry.decompose(prim_b, state_b)
+        legal_b = [
+            action
+            for task in decomp_b.primitives
+            for action in task.candidate_actions
+            if action in state_b.legal_actions
+        ]
+        if legal_b:
+            succeeded += 1
+
+    after_digest = _htn_registry_structure_digest(registry)
+    zero_reengineering_verified = before_digest == after_digest
+    rate = round(succeeded / float(len(unseen_pairs)), 6) if unseen_pairs else 0.0
+
+    return CompositionalGeneralizationMetric(
+        trained_primitives=trained_primitives,
+        seen_training_pairs=seen_pairs,
+        unseen_held_out_pairs=unseen_pairs,
+        composition_success_rate=rate,
+        zero_reengineering_verified=zero_reengineering_verified,
+    )
+
+
 def build_agi_def_01_f2_profile(
     *,
     ood_outcome: AgiDef01DimensionOutcome,
@@ -1584,6 +1760,7 @@ def build_agi_def_01_f2_profile(
     post_restart_outcome: AgiDef01DimensionOutcome,
     compute_budget: AgiDef01ComputeBudget,
     ood_id_mean: float,
+    compositional_metric: CompositionalGeneralizationMetric | None = None,
 ) -> tuple[AgiCapabilityProfile, PairedComparisonSummary]:
     """Projeta as medições empíricas de `AGI-DEF-01` no perfil operacional da Fase F2."""
     id_score = min(1.0, max(0.01, round(float(ood_id_mean), 6)))
@@ -1647,6 +1824,7 @@ def build_agi_def_01_f2_profile(
             overconfident_error_rate=round(max(0.0, min(1.0, 1.0 - retention_score)), 6),
         ),
         retention_score=retention_score,
+        compositional=compositional_metric,
     )
 
     total_wins = ood_outcome.wins + transfer_outcome.wins + post_restart_outcome.wins
@@ -1724,6 +1902,7 @@ def _compute_verdict_and_tau(
     post_restart_outcome: AgiDef01DimensionOutcome,
     compute_budget_outcome: AgiDef01DimensionOutcome,
     external_replication_verified: bool,
+    compositional_audit: CompositionalGeneralizationAuditResult | None = None,
 ) -> tuple[AgiDef01Verdict, AgiDef01TauLabel, tuple[str, ...], tuple[str, ...]]:
     """Determina veredito e rótulo epistêmico `τ` sob disciplina fail-closed estrita."""
     refuted: list[str] = []
@@ -1741,20 +1920,26 @@ def _compute_verdict_and_tau(
             refuted.extend(outcome.reasons or (f"{outcome.dimension.value}_failed",))
             reasons.append(f"pilar_{outcome.dimension.value}_falhou")
 
+    compositional_failed = compositional_audit is not None and not compositional_audit.passed
+    if compositional_failed and compositional_audit is not None:
+        refuted.extend(compositional_audit.reasons or ("compositional_generalization_failed",))
+        reasons.append("sonda_generalizacao_composicional_htn_falhou")
+
     if spec.require_external_replication and not external_replication_verified:
         refuted.append("missing_independent_external_blind_replication")
         reasons.append("replicacao_cega_independente_por_terceiros_ausente")
 
     # Regras estritas de decisão:
-    # 1. Qualquer falha de orçamento, retenção, OOD ou transferência -> NOT_DEMONSTRATED (τ: HIPÓTESE)
+    # 1. Qualquer falha de orçamento, retenção, OOD, transferência ou composição -> NOT_DEMONSTRATED (τ: HIPÓTESE)
     # 2. Número insuficiente de seeds -> INCONCLUSIVE (τ: HIPÓTESE)
-    # 3. Todos os 4 pilares internos aprovados, mas sem replicação cega externa -> NOT_DEMONSTRATED (τ: DERIVADO)
-    # 4. Somente com todos os 4 pilares + seeds suficientes + replicação externa verificada -> DEMONSTRATED (τ: DERIVADO)
+    # 3. Todos os pilares internos aprovados, mas sem replicação cega externa -> NOT_DEMONSTRATED (τ: DERIVADO)
+    # 4. Somente com todos os pilares + seeds suficientes + replicação externa verificada -> DEMONSTRATED (τ: DERIVADO)
     hard_pillar_failed = (
         not ood_outcome.passed
         or not transfer_outcome.passed
         or not post_restart_outcome.passed
         or not compute_budget_outcome.passed
+        or compositional_failed
     )
     if insufficient_seeds and not hard_pillar_failed:
         return (
@@ -1802,6 +1987,10 @@ def run_agi_def_01_prereg_harness(
     f2_measurement_digest: str | None = None,
     f6_bundle_digest: str | None = None,
     external_replication_verified: bool = False,
+    unseen_htn_pairs: Sequence[tuple[str, str]] = DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS,
+    seen_htn_pairs_override: Sequence[tuple[str, str]] | None = None,
+    disable_htn_state_propagation: bool = False,
+    simulate_htn_reengineering: bool = False,
 ) -> AgiDef01RunResult:
     """Executa o harness empírico multi-seed `AGI-DEF-01` e emite recibo assinado."""
     valid_spec = spec.validate()
@@ -1851,6 +2040,17 @@ def run_agi_def_01_prereg_harness(
     )
     all_episodes = tuple([*ood_episodes, *transfer_episodes, *restart_episodes])
     compute_budget, compute_budget_outcome = _evaluate_compute_budget(valid_spec, all_episodes)
+    compositional_metric = run_htn_compositional_generalization_probe(
+        unseen_held_out_pairs=unseen_htn_pairs,
+        seen_training_pairs_override=seen_htn_pairs_override,
+        seed=valid_spec.seeds[0],
+        disable_state_propagation=disable_htn_state_propagation,
+        simulate_reengineering=simulate_htn_reengineering,
+    )
+    compositional_audit = evaluate_compositional_generalization(
+        compositional_metric,
+        min_composition_success_rate=valid_spec.min_composition_success_rate,
+    )
 
     # Atestação externa só é considerada verificada se explicitamente validada pelo gate F6
     # com atestações e replicações cegas presentes.
@@ -1864,6 +2064,7 @@ def run_agi_def_01_prereg_harness(
         post_restart_outcome=post_restart_outcome,
         compute_budget_outcome=compute_budget_outcome,
         external_replication_verified=effective_ext_verified,
+        compositional_audit=compositional_audit,
     )
 
     prereg_digest = valid_spec.canonical_digest()
@@ -1927,6 +2128,8 @@ def run_agi_def_01_prereg_harness(
         episodes=all_episodes,
         f1_to_f6=None,
         ablation_verdict=ablation_verdict,
+        compositional_metric=compositional_metric,
+        compositional_audit=compositional_audit,
     )
 
 
@@ -2034,6 +2237,10 @@ def evaluate_agi_def_01_with_f1_to_f6(
     candidate_budget_multiplier: float = 1.0,
     corrupt_sqlite_before_reload: bool = False,
     omit_candidate_telemetry: bool = False,
+    unseen_htn_pairs: Sequence[tuple[str, str]] = DEFAULT_HTN_UNSEEN_COMPOSITION_PAIRS,
+    seen_htn_pairs_override: Sequence[tuple[str, str]] | None = None,
+    disable_htn_state_propagation: bool = False,
+    simulate_htn_reengineering: bool = False,
 ) -> AgiDef01RunResult:
     """Executa `AGI-DEF-01` integrado de ponta a ponta ao pipeline canônico F1–F6."""
     valid_spec = spec.validate()
@@ -2058,7 +2265,11 @@ def evaluate_agi_def_01_with_f1_to_f6(
     f2_prereg_contract = sign_cognitive_prereg_contract(
         contract_id=f"f2-{valid_spec.contract_id}",
         experiment_id=valid_spec.experiment_id,
-        metric_names=DEFAULT_F2_PREREG_METRICS,
+        metric_names=(
+            *DEFAULT_F2_PREREG_METRICS,
+            "composition_success_rate",
+            "compositional_zero_reengineering_verified",
+        ),
         thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
         registered_at=now - 600,
         signer_private_key_hex=internal_eval_priv,
@@ -2089,6 +2300,17 @@ def evaluate_agi_def_01_with_f1_to_f6(
     )
     all_episodes = tuple([*ood_episodes, *transfer_episodes, *restart_episodes])
     compute_budget, compute_budget_outcome = _evaluate_compute_budget(valid_spec, all_episodes)
+    compositional_metric = run_htn_compositional_generalization_probe(
+        unseen_held_out_pairs=unseen_htn_pairs,
+        seen_training_pairs_override=seen_htn_pairs_override,
+        seed=valid_spec.seeds[0],
+        disable_state_propagation=disable_htn_state_propagation,
+        simulate_reengineering=simulate_htn_reengineering,
+    )
+    compositional_audit = evaluate_compositional_generalization(
+        compositional_metric,
+        min_composition_success_rate=valid_spec.min_composition_success_rate,
+    )
 
     # F2: projeção real no AgiEvaluationHarness.
     capability_profile, paired_comparison = build_agi_def_01_f2_profile(
@@ -2097,6 +2319,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
         post_restart_outcome=post_restart_outcome,
         compute_budget=compute_budget,
         ood_id_mean=ood_id_mean,
+        compositional_metric=compositional_metric,
     )
     custody = HeldOutCustodyManifest(
         custodian_id="vault-custodian-agi-def-01",
@@ -2153,7 +2376,10 @@ def evaluate_agi_def_01_with_f1_to_f6(
             state_digest=sha256_canonical({"baseline_state": valid_spec.experiment_id}),
             recorded_at=now - 300,
         ),
-        refutation_criteria=RefutationCriteria(require_independent_replication=False),
+        refutation_criteria=RefutationCriteria(
+            require_independent_replication=False,
+            min_composition_success_rate=valid_spec.min_composition_success_rate,
+        ),
         executor_visible_task_ids=("agi-def-01-dev-1",),
         executor_visible_hashes=(custody.dev_tasks[0].content_hash,),
         executor_visible_seeds=(),
@@ -2268,7 +2494,27 @@ def evaluate_agi_def_01_with_f1_to_f6(
                 now=now,
             )
         )
-    observatory = AvcViabilityObservatory(key_registry=internal_registry)
+    avc_bindings = build_default_avc_prereg_metric_bindings(
+        contract_digest=f2_prereg_contract.canonical_digest()
+    )
+    avc_bindings["composition_success_rate"] = PreregMetricBinding(
+        metric_name="composition_success_rate",
+        unit="ratio",
+        min_threshold=0.0,
+        max_threshold=1.0,
+        contract_digest=f2_prereg_contract.canonical_digest(),
+    )
+    avc_bindings["compositional_zero_reengineering_verified"] = PreregMetricBinding(
+        metric_name="compositional_zero_reengineering_verified",
+        unit="flag",
+        min_threshold=0.0,
+        max_threshold=1.0,
+        contract_digest=f2_prereg_contract.canonical_digest(),
+    )
+    observatory = AvcViabilityObservatory(
+        key_registry=internal_registry,
+        prereg_metric_bindings=avc_bindings,
+    )
     observations = [
         AvcObservationInput(
             observation_id=f"obs-hist-{idx}",
@@ -2441,6 +2687,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
         post_restart_outcome=post_restart_outcome,
         compute_budget_outcome=compute_budget_outcome,
         external_replication_verified=ext_verified,
+        compositional_audit=compositional_audit,
     )
     if f4_f6_rejection_reason is not None:
         reasons = tuple(dict.fromkeys((*reasons, f4_f6_rejection_reason)))
@@ -2523,6 +2770,8 @@ def evaluate_agi_def_01_with_f1_to_f6(
         episodes=all_episodes,
         f1_to_f6=f1_to_f6,
         ablation_verdict=ablation_verdict,
+        compositional_metric=compositional_metric,
+        compositional_audit=compositional_audit,
     )
 
 

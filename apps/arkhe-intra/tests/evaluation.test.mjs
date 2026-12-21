@@ -5,9 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-evaluation-unit-'));
-const {makeTasks,correct,toolResult,metrics,compare,hash,canonical,domains,policy}=await import('../lib/evaluation-core.mjs');
-const {freezeArtifact,checkoutArtifact,artifactManifest,evaluationTables}=await import('../lib/evaluation-artifacts.mjs');
+const {makeTasks,correct,toolResult,metrics,compare,hash,canonical,domains,policy,protocol,f2RefutationPolicy,computePreregDigest,signPreregisteredManifest,validatePreregisteredManifest}=await import('../lib/evaluation-core.mjs');
+const {freezeArtifact,checkoutArtifact,artifactManifest,exportArtifact,evaluationTables}=await import('../lib/evaluation-artifacts.mjs');
 const {db}=await import('../lib/store.mjs');
+function createSignedPreregManifest(overrides={}) {
+  const keys=overrides.keys||generateKeyPairSync('ed25519');
+  const base={
+    protocolId:protocol,
+    metricSchemaDigest:hash({domains,splits:['retention','fresh','generalization'],version:1}),
+    lockedThresholds:{minimumGain:policy.minimumGain,maximumP:policy.maximumP,minimumGeneralization:policy.minimumGeneralization},
+    refutationCriteria:f2RefutationPolicy,
+    signedAt:'2026-12-19T00:00:00.000Z',
+    signerPublicKey:keys.publicKey.export({type:'spki',format:'pem'}),
+    ...overrides.fields,
+  };
+  return {keys,manifest:signPreregisteredManifest(base,keys.privateKey)};
+}
 test('reserved task banks replay exactly; fresh banks rotate and retained tasks remain fixed',()=>{
   const first=makeTasks('retention-secret','cycle-one'),repeat=makeTasks('retention-secret','cycle-one'),next=makeTasks('retention-secret','cycle-two');
   assert.equal(first.length,192);assert.equal(hash(first),hash(repeat));assert.notEqual(hash(first),hash(next));
@@ -40,10 +53,10 @@ test('promotion requires gains, retention, OOD floor and paired evidence with al
 test('frozen content-addressed baselines reject overwrite, corrupt blobs and path escapes',()=>{
   evaluationTables();const source=mkdtempSync(join(tmpdir(),'arkhe-evaluation-files-'));
   mkdirSync(join(source,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(source,'cognition/arkhe-agent/src/lib.rs'),'// frozen');
-  const digest=hash('// frozen'),manifest={'cognition/arkhe-agent/src/lib.rs':digest},id=freezeArtifact(source,manifest);
+  const digest=hash('// frozen'),manifest={'cognition/arkhe-agent/src/lib.rs':digest},{manifest:prereg}=createSignedPreregManifest(),id=freezeArtifact(source,manifest,prereg);
   assert.deepEqual(artifactManifest(id),manifest);assert.throws(()=>db().prepare('UPDATE evaluation_artifacts SET value=? WHERE id=?').run('{}',id),/immutable/);
   const target=mkdtempSync(join(tmpdir(),'arkhe-evaluation-checkout-'));checkoutArtifact(id,target);assert.equal(readFileSync(join(target,'cognition/arkhe-agent/src/lib.rs'),'utf8'),'// frozen');
-  assert.throws(()=>freezeArtifact(source,{'../outside':digest}));
+  assert.throws(()=>freezeArtifact(source,{'../outside':digest},prereg));
   const blob=join(process.env.ARKHE_INTRA_DATA_DIR,'evaluation-artifacts',digest);chmodSync(blob,0o600);writeFileSync(blob,'corrupted');
   assert.throws(()=>checkoutArtifact(id,mkdtempSync(join(tmpdir(),'arkhe-corrupt-'))),/corrompido/);
 });
@@ -58,7 +71,7 @@ test('signed study promotion and rollback bind exact evidence, revision and prev
   const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
   const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
   const keys=generateKeyPairSync('ed25519'),owner={id:'owner-test',role:'owner',publicKey:keys.publicKey.export({type:'spki',format:'pem'})};
-  function artifact(content){const folder=mkdtempSync(join(tmpdir(),'arkhe-decision-artifact-'));mkdirSync(join(folder,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(folder,'cognition/arkhe-agent/src/lib.rs'),content);return freezeArtifact(folder,{'cognition/arkhe-agent/src/lib.rs':hash(content)});}
+  function artifact(content){const folder=mkdtempSync(join(tmpdir(),'arkhe-decision-artifact-'));mkdirSync(join(folder,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(folder,'cognition/arkhe-agent/src/lib.rs'),content);const {manifest:prereg}=createSignedPreregManifest({keys});return freezeArtifact(folder,{'cognition/arkhe-agent/src/lib.rs':hash(content)},prereg);}
   const baseline=artifact('// decision baseline'),candidate=artifact('// decision candidate'),unaccepted=artifact('// never accepted');
   const study={id:randomUUID(),state:'ready',baseline,head:baseline,revision:0,evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),seedCommitmentSha256:hash('decision-seeds'),computeAccounting:{tokens:128,gpuSeconds:0.5,wallTimeMs:250},baselineReportDigest:'baseline-report'};
   db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
@@ -819,6 +832,68 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
   assert.equal(globalClaim.status,ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED);
   assert.equal(globalClaim.globalAgiValidated,false);
 });
+test('test_export_rejects_unsigned_prereg_manifest',()=>{
+  evaluationTables();
+  const source=mkdtempSync(join(tmpdir(),'arkhe-prereg-seal-'));
+  mkdirSync(join(source,'cognition/arkhe-agent/src'),{recursive:true});
+  writeFileSync(join(source,'cognition/arkhe-agent/src/lib.rs'),'// prereg sealed artifact');
+  const fileDigest=hash('// prereg sealed artifact');
+  const filesManifest={'cognition/arkhe-agent/src/lib.rs':fileDigest};
+  const {keys,manifest:signedPrereg}=createSignedPreregManifest();
+
+  // 1. Congelar sem PreregisteredManifest ou sem assinatura falha fail-closed (422)
+  assert.throws(()=>freezeArtifact(source,filesManifest),err=>err.status===422);
+  const {signature:_omitted,...unsignedPrereg}=signedPrereg;
+  assert.throws(()=>freezeArtifact(source,filesManifest,unsignedPrereg),err=>err.status===422&&/Assinatura/.test(err.message));
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:''}),err=>err.status===422);
+
+  // 2. Campos obrigatórios ausentes ou inválidos falham fail-closed (422)
+  for(const field of ['protocolId','metricSchemaDigest','lockedThresholds','refutationCriteria','signedAt','signerPublicKey']) {
+    const broken={...signedPrereg};
+    delete broken[field];
+    assert.throws(()=>freezeArtifact(source,filesManifest,broken),err=>err.status===422,`${field} ausente deve falhar com 422`);
+  }
+
+  // 3. Assinatura inválida ou preregDigest divergente falham fail-closed (409)
+  const otherKeys=generateKeyPairSync('ed25519');
+  const wrongKeySig=sign(null,Buffer.from(`ARKHE:PREREGISTERED_MANIFEST:v1\0${signedPrereg.preregDigest}`,'utf8'),otherKeys.privateKey).toString('base64');
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:wrongKeySig}),err=>err.status===409);
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,signature:'not-a-valid-signature'}),err=>err.status===409);
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,preregDigest:'0'.repeat(64)}),err=>err.status===409&&/preregDigest/.test(err.message));
+  assert.throws(()=>freezeArtifact(source,filesManifest,{...signedPrereg,lockedThresholds:{...signedPrereg.lockedThresholds,minimumGain:0.99}}),err=>err.status===409);
+
+  // 4. Exportação de artefato legado/sem assinatura ou com preregDigest adulterado falha fail-closed (422/409)
+  const legacyId=hash(filesManifest);
+  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(legacyId,canonical(filesManifest));
+  assert.throws(()=>exportArtifact(legacyId),err=>err.status===422);
+  assert.throws(()=>artifactManifest(legacyId),err=>err.status===422);
+
+  const unsignedRecord={
+    schemaVersion:'arkhe.preregistered-manifest.v1',
+    files:filesManifest,
+    filesDigest:hash(filesManifest),
+    preregisteredManifest:unsignedPrereg,
+    preregDigest:computePreregDigest(unsignedPrereg),
+    cryptographicSeal:{algorithm:'ed25519',preregDigest:computePreregDigest(unsignedPrereg),filesDigest:hash(filesManifest),signerPublicKey:unsignedPrereg.signerPublicKey,signedAt:unsignedPrereg.signedAt,signature:''},
+  };
+  const unsignedRecordId=hash(unsignedRecord);
+  db().prepare('INSERT OR IGNORE INTO evaluation_artifacts(id,value) VALUES(?,?)').run(unsignedRecordId,canonical(unsignedRecord));
+  assert.throws(()=>exportArtifact(unsignedRecordId),err=>err.status===422);
+
+  // 5. Congelamento e exportação com PreregisteredManifest assinado expõem selo criptográfico verificável
+  const sealedId=freezeArtifact(source,filesManifest,signedPrereg);
+  const exported=exportArtifact(sealedId);
+  assert.equal(exported.artifactId,sealedId);
+  assert.equal(exported.preregDigest,computePreregDigest(signedPrereg));
+  assert.equal(exported.filesDigest,hash(filesManifest));
+  assert.deepEqual(exported.files,filesManifest);
+  assert.equal(exported.cryptographicSeal.algorithm,'ed25519');
+  assert.equal(exported.cryptographicSeal.preregDigest,signedPrereg.preregDigest);
+  assert.equal(exported.cryptographicSeal.signature,signedPrereg.signature);
+  assert.equal(exported.cryptographicSeal.signerPublicKey,keys.publicKey.export({type:'spki',format:'pem'}).trim());
+  assert.equal(validatePreregisteredManifest(exported.preregisteredManifest).valid,true);
+});
+
 test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async()=>{
   const {
     replicationBundleSchemaVersion,
@@ -918,6 +993,107 @@ test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async
     db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(badId,JSON.stringify({...item.study,id:badId}));
     assert.throws(()=>readEvaluation(owner,badId),item.pattern,`expected fail-closed rejection for ${item.label}`);
   }
+});
+
+test('test_jagged_frontier_floor_fails_on_subtask_collapse',async()=>{
+  const {
+    HumanParityFloorReport,
+    HUMAN_PARITY_COLLAPSE_REASON,
+    computeHumanParityFloor,
+    evaluatorIdentity,
+  }=await import('../lib/evaluation-core.mjs');
+  const {buildCycleReport,evaluationChallenge,evaluationOverview}=await import('../lib/evaluations.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+
+  assert.equal(HumanParityFloorReport.failureReason,'jagged-frontier-collapse');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.humanParityFloorContractVersion,HumanParityFloorReport.contractVersion);
+
+  const tasks=makeTasks('parity-retention','parity-cycle');
+  // Baseline fails on fresh:reasoning and fresh:planning so candidate achieves strong paired gain
+  const baselineOutcomes=Object.fromEntries(tasks.map(row=>[row.id,!(row.split==='fresh'&&(row.domain==='reasoning'||row.domain==='planning'))]));
+  const incumbentOutcomes={...baselineOutcomes};
+
+  // Candidate has high global mean (~92.2%) across 12 split/domain subtasks,
+  // but collapses on a single subtask (fresh:tools -> 1/16 = 6.25%) under rule shift.
+  const collapsedCandidateOutcomes=Object.fromEntries(tasks.map(row=>[row.id,true]));
+  const freshTools=tasks.filter(row=>row.split==='fresh'&&row.domain==='tools');
+  for(const item of freshTools.slice(1)) collapsedCandidateOutcomes[item.id]=false;
+
+  const parityOptions={humanBaseline:0.85,floor:0.75};
+  const study={
+    id:randomUUID(),
+    state:'ready',
+    baseline:'b'.repeat(64),
+    head:'b'.repeat(64),
+    revision:0,
+    image:'arkhe-eval-sandbox:test',
+    evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),
+    baselineReportDigest:'baseline-report-parity',
+  };
+
+  const collapsedReport=buildCycleReport({
+    tasks,
+    baselineOutcomes,
+    incumbentOutcomes,
+    candidateOutcomes:collapsedCandidateOutcomes,
+    alpha:0.025,
+    study,
+    candidate:'c'.repeat(64),
+    humanParityOptions:parityOptions,
+  });
+
+  // High global mean must NOT mask subtask collapse
+  assert.ok(collapsedReport.humanParityFloor.globalMean>0.9);
+  assert.ok(collapsedReport.humanParityFloor.minSubtaskRatio<parityOptions.floor);
+  assert.ok(collapsedReport.humanParityFloor.jaggednessIndex>0.5);
+  assert.equal(collapsedReport.humanParityFloor.collapsedSubtasks.length,1);
+  assert.equal(collapsedReport.humanParityFloor.collapsedSubtasks[0].id,'fresh:tools');
+  assert.equal(collapsedReport.humanParityFloor.eligible,false);
+  assert.equal(collapsedReport.humanParityFloor.reason,HUMAN_PARITY_COLLAPSE_REASON);
+  assert.equal(collapsedReport.comparison.eligible,false);
+  assert.ok(collapsedReport.comparison.reasons.includes('jagged-frontier-collapse'));
+
+  // Fail-closed promotion gate in evaluations.mjs blocks even if comparison.eligible were forged true
+  const owner={id:'owner-parity',role:'owner'};
+  db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  const forgedReport={...collapsedReport,comparison:{...collapsedReport.comparison,eligible:true}};
+  const forgedCycle={
+    id:randomUUID(),
+    studyId:study.id,
+    state:'eligible',
+    incumbent:study.head,
+    candidate:'c'.repeat(64),
+    revision:0,
+    report:forgedReport,
+    evidenceDigest:hash(forgedReport),
+  };
+  db().prepare('INSERT INTO evaluation_cycles(id,study_id,value) VALUES(?,?,?)').run(forgedCycle.id,study.id,JSON.stringify(forgedCycle));
+  assert.throws(()=>evaluationChallenge(owner,{studyId:study.id,cycleId:forgedCycle.id,action:'promote'}),/elegível/);
+
+  // Balanced candidate passing all subtasks above the parity floor is eligible with zero jaggedness
+  const balancedCandidateOutcomes=Object.fromEntries(tasks.map(row=>[row.id,true]));
+  const balancedReport=buildCycleReport({
+    tasks,
+    baselineOutcomes,
+    incumbentOutcomes,
+    candidateOutcomes:balancedCandidateOutcomes,
+    alpha:0.025,
+    study,
+    candidate:'d'.repeat(64),
+    humanParityOptions:parityOptions,
+  });
+  assert.equal(balancedReport.humanParityFloor.eligible,true);
+  assert.equal(balancedReport.humanParityFloor.collapsedSubtasks.length,0);
+  assert.equal(balancedReport.humanParityFloor.jaggednessIndex,0);
+  assert.ok(balancedReport.humanParityFloor.minSubtaskRatio>=parityOptions.floor);
+  assert.equal(balancedReport.comparison.eligible,true);
+
+  // Empty metrics fail closed; invalid floor throws
+  const emptyReport=computeHumanParityFloor({},parityOptions);
+  assert.equal(emptyReport.eligible,false);
+  assert.equal(emptyReport.reason,'jagged-frontier-collapse');
+  assert.throws(()=>computeHumanParityFloor(balancedReport.comparison.candidate,{floor:0}),/Piso de paridade humana inválido/);
 });
 
 test('test_worker_aborts_on_threshold_mutation_post_lock',async()=>{

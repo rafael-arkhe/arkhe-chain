@@ -34,6 +34,8 @@ class HTNState:
     legal_actions: frozenset[str]
     recalled_receipts: tuple[Any, ...] = ()
     action_outcomes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    task_domain_id: str | None = None
+    task_schema_digest: str | None = None
 
     def last_recalled_action(self) -> str | None:
         if not self.recalled_receipts:
@@ -61,6 +63,7 @@ class EpisodicRecordView:
     sequence: int = 0
     causal_parents: tuple[str, ...] = ()
     is_onchain_finalized: bool = False
+    gate_rejection_reason: str | None = None
 
 
 def normalize_episodic_record(record: Any) -> EpisodicRecordView:
@@ -97,6 +100,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             sequence=int(record.sequence),
             causal_parents=parents,
             is_onchain_finalized=is_finalized,
+            gate_rejection_reason=record.gate_rejection_reason,
         )
     if isinstance(record, Mapping):
         evm_tx = record.get("evm_tx_hash") or record.get("tx_hash")
@@ -125,6 +129,11 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             sequence=int(record.get("sequence") or record.get("mmr_leaf_count") or 0),
             causal_parents=tuple(str(p) for p in raw_parents),
             is_onchain_finalized=is_finalized,
+            gate_rejection_reason=(
+                None
+                if record.get("gate_rejection_reason") is None
+                else str(record["gate_rejection_reason"])
+            ),
         )
     evm_tx = getattr(record, "evm_tx_hash", None) or getattr(record, "tx_hash", None)
     mmr_root = getattr(record, "mmr_root", None)
@@ -150,6 +159,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
         ),
         causal_parents=tuple(str(p) for p in raw_parents),
         is_onchain_finalized=is_finalized,
+        gate_rejection_reason=getattr(record, "gate_rejection_reason", None),
     )
 
 
@@ -750,7 +760,32 @@ class HierarchicalPlanner:
         anchored_episodes: Sequence[AnchoredEpisode | AnchoredReceipt | Mapping[str, Any]]
         | None = None,
         strict_onchain_finality: bool = True,
+        action_penalties: Mapping[str, float] | None = None,
+        social_context: Mapping[str, Any] | None = None,
+        task_embedding: Any | None = None,
+        schema_digest: str | None = None,
     ) -> dict:
+        task_domain_id: str | None = None
+        resolved_schema_digest: str | None = None
+        if task_embedding is not None:
+            raw_domain = getattr(task_embedding, "domain_id", None)
+            raw_digest = getattr(task_embedding, "schema_digest", None)
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                raise ValueError("`task_embedding.domain_id` deve ser não vazio")
+            if not isinstance(raw_digest, str) or not raw_digest.strip():
+                raise ValueError("`task_embedding.schema_digest` deve ser não vazio")
+            task_domain_id = raw_domain.strip()
+            resolved_schema_digest = raw_digest.strip()
+        if schema_digest is not None:
+            cleaned_digest = schema_digest.strip() if isinstance(schema_digest, str) else ""
+            if not cleaned_digest:
+                raise ValueError("`schema_digest` deve ser uma string não vazia")
+            if resolved_schema_digest is not None and resolved_schema_digest != cleaned_digest:
+                raise ValueError(
+                    "`schema_digest` explícito diverge de `task_embedding.schema_digest`"
+                )
+            resolved_schema_digest = cleaned_digest
+
         effective_horizon = max(1, int(horizon))
         effective_depth = (
             self.max_htn_depth if max_htn_depth is None else max(1, int(max_htn_depth))
@@ -795,6 +830,8 @@ class HierarchicalPlanner:
             legal_actions=legal,
             recalled_receipts=combined_recalled,
             action_outcomes=action_outcomes,
+            task_domain_id=task_domain_id,
+            task_schema_digest=resolved_schema_digest,
         )
 
         htn_context = {
@@ -802,6 +839,8 @@ class HierarchicalPlanner:
             "anchor": anchor,
             "telemetry": telemetry,
             "saturation_now": saturation_now,
+            "task_domain_id": task_domain_id,
+            "task_schema_digest": resolved_schema_digest,
         }
         matched_method, htn_trace = self._select_htn_method(
             goal=goal,
@@ -858,6 +897,16 @@ class HierarchicalPlanner:
             htn_fallback = True
             htn_method_name = None
 
+        social_map = social_context if isinstance(social_context, Mapping) else {}
+        raw_social_bias = social_map.get("action_bias")
+        social_action_bias = raw_social_bias if isinstance(raw_social_bias, Mapping) else {}
+        social_act = social_map.get("act")
+        selected_delegation_peer = social_map.get("selected_delegation_peer")
+        raw_peer_weights = social_map.get("peer_weights")
+        peer_cooperation_weights = (
+            dict(raw_peer_weights) if isinstance(raw_peer_weights, Mapping) else {}
+        )
+
         tree = []
         selected = None
         for primitive in decomposition.primitives:
@@ -875,6 +924,7 @@ class HierarchicalPlanner:
                             "predicted_anchor_after": anchor,
                             "rollout_depth": effective_horizon,
                             "rollout_trajectory": [],
+                            "social_bonus": 0.0,
                         }
                     )
                     continue
@@ -885,6 +935,7 @@ class HierarchicalPlanner:
                 relief = 80.0 * (saturation_now - saturation_next)
                 anchor_after = cognitive_anchor(nxt)
                 bonus = alpha * curiosity_bonus.get(action, 0.0)
+                social_bonus = float(social_action_bias.get(action, 0.0))
                 continuation, horizon_sat, horizon_anchor, cont_trajectory = (
                     self._rollout_continuation(
                         nxt,
@@ -902,7 +953,18 @@ class HierarchicalPlanner:
                     },
                     *cont_trajectory,
                 ]
-                value = utility.get(action, 0.0) + relief + bonus + continuation - ethics["penalty"]
+                gate_penalty = (
+                    float(action_penalties.get(action, 0.0)) * 50.0 if action_penalties else 0.0
+                )
+                value = (
+                    utility.get(action, 0.0)
+                    + relief
+                    + bonus
+                    + continuation
+                    + social_bonus
+                    - ethics["penalty"]
+                    - gate_penalty
+                )
                 scored.append(
                     {
                         "action": action,
@@ -914,6 +976,7 @@ class HierarchicalPlanner:
                         "predicted_anchor_horizon": horizon_anchor,
                         "rollout_depth": effective_horizon,
                         "rollout_trajectory": rollout_trajectory,
+                        "social_bonus": float(social_bonus),
                     }
                 )
             scored.sort(key=lambda item: item["value"], reverse=True)
@@ -930,10 +993,15 @@ class HierarchicalPlanner:
             "selected_value": selected["value"] if selected else 0.0,
             "classic_utility": utility,
             "saturation_now": saturation_now,
+            "social_act": social_act,
+            "selected_delegation_peer": selected_delegation_peer,
+            "peer_cooperation_weights": peer_cooperation_weights,
             "htn_method": htn_method_name,
             "htn_fallback": htn_fallback,
             "htn_preconditions_trace": htn_trace,
             "anchored_episodes_considered": len(eligible_episodes),
+            "task_domain_id": task_domain_id,
+            "schema_digest": resolved_schema_digest,
             "htn": {
                 "applied_methods": list(decomposition.applied_methods),
                 "skipped_methods": list(decomposition.skipped_methods),
@@ -943,5 +1011,7 @@ class HierarchicalPlanner:
                 "recalled_receipt_count": len(recalled_tuple),
                 "anchored_episodes_considered": len(eligible_episodes),
                 "declarative_trace": htn_trace,
+                "task_domain_id": task_domain_id,
+                "schema_digest": resolved_schema_digest,
             },
         }

@@ -28,7 +28,15 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationAttestation,
+        ContaminationGuardCheck,
+        ContaminationGuardReport,
+        EvalSubmissionContaminationInput,
+    )
 
 from arkhe_runtime.agi_eval_protocol import (
     FORBIDDEN_EXECUTOR_PAYLOAD_KEYS,
@@ -67,6 +75,7 @@ from arkhe_runtime.experiment_contract import (
 )
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
+THIRD_PARTY_REPLICATION_GATE_VERSION = "arkhe.f3.third-party-replication-gate.v1"
 UNIFIED_OOD_HARNESS_CONTRACT_VERSION = "arkhe.f3.unified-ood-harness.v1"
 
 DEFAULT_MAX_CANDIDATE_ITERATIONS = 5
@@ -198,6 +207,20 @@ class IsolatedRuntimeViolationError(CognitivePipelineError):
 
     def __init__(self, message: str, *, reason: str = "isolated_runtime_violation") -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+class ThirdPartyReplicationRejectedError(CognitivePipelineError):
+    """Rejeição fail-closed por ausência ou invalidez da replicação independente de terceiros."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "third_party_replication_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I04")
+        self.reasons = reasons or (reason,)
 
 
 class OodHarnessContractError(CognitivePipelineError):
@@ -909,6 +932,37 @@ class AtomicRollbackReceipt:
 
 
 @dataclass(frozen=True)
+class ThirdPartyReplicationEvidence:
+    """Artefato de replicação independente de terceiros exigido antes de qualquer promoção F3."""
+
+    attestation: BlindReplicationAttestation
+    external_key_registry: EvaluatorKeyRegistry | None = None
+    coi_zero_certified: bool = False
+    coi_disclosures: tuple[str, ...] = ()
+    isolated_environment: bool = False
+    model_hash: str = ""
+    harness_hash: str = ""
+    seeds_hash: str = ""
+    cost_hash: str = ""
+    contamination_input: EvalSubmissionContaminationInput | None = None
+    expected_bundle_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class ThirdPartyReplicationGateDecision:
+    """Resultado determinístico e fail-closed emitido por `ThirdPartyReplicationGate`."""
+
+    gate_version: str
+    passed: bool
+    replication_id: str | None
+    evaluator_id: str | None
+    contamination_clean: bool
+    contamination_report: ContaminationGuardReport | None
+    reasons: tuple[str, ...]
+    evaluated_at: int
+
+
+@dataclass(frozen=True)
 class PromotionDecisionRecord:
     """Decisão imutável de promoção ou rollback de um candidato cognitivo (Fase F3)."""
 
@@ -954,6 +1008,349 @@ class CandidateCycleResult:
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
     ood_harness_code_hash: str = ""
+
+
+def _is_non_zero_hex64(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    norm = value.strip().lower()
+    if len(norm) != 64 or norm == "0" * 64:
+        return False
+    try:
+        bytes.fromhex(norm)
+    except ValueError:
+        return False
+    return True
+
+
+def compute_replication_seeds_hash(manifest: ExperimentManifest) -> str:
+    """Computa hash SHA-256 determinístico das seeds e identidade do dataset do manifesto F1."""
+    return sha256_canonical(
+        {
+            "dataset_digest": manifest.dataset.dataset_digest.strip().lower(),
+            "dataset_id": manifest.dataset.dataset_id.strip(),
+            "seeds": list(manifest.dataset.seeds),
+            "split": manifest.dataset.split.strip(),
+        }
+    )
+
+
+def compute_replication_cost_hash(usage: BudgetUsage) -> str:
+    """Computa hash SHA-256 determinístico do consumo/custo de execução (passos, tempo, tokens, USD)."""
+    return sha256_canonical(
+        {
+            "cost_usd": round(float(usage.cost_usd), 6),
+            "steps_used": int(usage.steps_used),
+            "tokens_used": int(usage.tokens_used),
+            "wall_time_s": round(float(usage.wall_time_s), 6),
+        }
+    )
+
+
+class ThirdPartyReplicationGate:
+    """Portão fail-closed que exige replicação independente de terceiros e auditoria anti-contaminação.
+
+    Consome `BlindReplicationAttestation` e `ContaminationGuardCheck` de
+    `independent_assurance.py` para bloquear promoções baseadas apenas na rodada
+    interna sem artefato assinado em Ed25519 por terceiro sem COI, ambiente isolado,
+    hashes de modelo/harness/seeds/custo conferidos e auditoria limpa de contaminação.
+    """
+
+    def __init__(
+        self,
+        *,
+        external_key_registry: EvaluatorKeyRegistry | None = None,
+        contamination_guard: ContaminationGuardCheck | None = None,
+        internal_organizations: Sequence[str] = (),
+    ) -> None:
+        self._external_key_registry = external_key_registry
+        self._contamination_guard = contamination_guard
+        self._internal_organizations = frozenset(
+            org.strip().lower()
+            for org in internal_organizations
+            if isinstance(org, str) and org.strip()
+        )
+
+    @property
+    def external_key_registry(self) -> EvaluatorKeyRegistry | None:
+        return self._external_key_registry
+
+    def evaluate(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        verdict: BatteryVerdict | None,
+        roster: RoleSeparationRoster,
+        evidence: ThirdPartyReplicationEvidence | None,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        now: int,
+    ) -> ThirdPartyReplicationGateDecision:
+        """Avalia em modo fail-closed todos os requisitos de replicação externa e contaminação."""
+        from arkhe_runtime.independent_assurance import (
+            BLIND_REPLICATION_SIGNATURE_DOMAIN,
+            AssuranceGateStatus,
+            BlindReplicationAttestation,
+            ContaminationGuardCheck,
+            ReplicationMode,
+            _verify_ed25519,
+        )
+
+        reasons: list[str] = []
+        replication_id: str | None = None
+        evaluator_id: str | None = None
+        contamination_report: ContaminationGuardReport | None = None
+        contamination_clean = False
+
+        guard = self._contamination_guard or ContaminationGuardCheck()
+        submission = (
+            evidence.contamination_input
+            if isinstance(evidence, ThirdPartyReplicationEvidence)
+            else None
+        )
+
+        # 1. Passagem obrigatória pelo ContaminationGuardCheck de independent_assurance.py
+        if isinstance(manifest, ExperimentManifest) and isinstance(verdict, BatteryVerdict):
+            contamination_report = guard.check_manifest_and_audit(
+                manifest=manifest,
+                battery_verdict=verdict,
+                submission=submission,
+            )
+            contamination_clean = contamination_report.clean
+            if not contamination_report.clean:
+                for c_reason in contamination_report.reasons:
+                    reasons.append(f"contamination_guard_failed:{c_reason}")
+        else:
+            reasons.append("missing_manifest_or_verdict_for_contamination_guard")
+
+        # 2. Presença obrigatória do artefato de replicação independente de terceiros
+        if not isinstance(evidence, ThirdPartyReplicationEvidence):
+            reasons.append("missing_third_party_replication_evidence")
+            return ThirdPartyReplicationGateDecision(
+                gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+                passed=False,
+                replication_id=None,
+                evaluator_id=None,
+                contamination_clean=contamination_clean,
+                contamination_report=contamination_report,
+                reasons=tuple(dict.fromkeys(reasons)),
+                evaluated_at=now,
+            )
+
+        attestation = evidence.attestation
+        if not isinstance(attestation, BlindReplicationAttestation):
+            reasons.append("missing_or_invalid_blind_replication_attestation")
+            return ThirdPartyReplicationGateDecision(
+                gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+                passed=False,
+                replication_id=None,
+                evaluator_id=None,
+                contamination_clean=contamination_clean,
+                contamination_report=contamination_report,
+                reasons=tuple(dict.fromkeys(reasons)),
+                evaluated_at=now,
+            )
+
+        replication_id = attestation.replication_id.strip() or None
+        evaluator = attestation.evaluator
+        evaluator_id = evaluator.evaluator_id.strip() or None
+
+        # 3. Registro de chaves externo confiável, isolamento de TCB e assinatura Ed25519
+        effective_ext_registry = (
+            self._external_key_registry
+            if self._external_key_registry is not None
+            else evidence.external_key_registry
+        )
+        pub_hex = evaluator.pubkey_hex.strip().lower()
+        if not isinstance(effective_ext_registry, EvaluatorKeyRegistry):
+            reasons.append("missing_external_key_registry")
+        else:
+            if effective_ext_registry.is_revoked(pub_hex):
+                reasons.append("revoked_third_party_replicator_key")
+            elif not effective_ext_registry.is_trusted(pub_hex):
+                reasons.append("untrusted_third_party_replicator_key")
+
+        if internal_key_registry is not None and (
+            internal_key_registry.is_trusted(pub_hex)
+            or pub_hex in internal_key_registry.trusted_pubkeys
+        ):
+            reasons.append("third_party_tcb_key_overlap")
+
+        if now < attestation.replicated_at or now > attestation.expires_at:
+            reasons.append("expired_blind_replication_attestation")
+
+        if not _verify_ed25519(
+            BLIND_REPLICATION_SIGNATURE_DOMAIN,
+            attestation.canonical_signing_payload(),
+            pub_hex,
+            attestation.signature_hex,
+        ):
+            reasons.append("invalid_blind_replication_signature")
+
+        # 4. Modo cego, veredito verificado, critérios satisfeitos e vínculo F1
+        if attestation.replication_mode is not ReplicationMode.BLIND:
+            reasons.append("non_blind_replication_mode")
+        if attestation.replicated_verdict is not AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE:
+            reasons.append("replication_verdict_not_verified")
+        if attestation.criteria_satisfied is not True:
+            reasons.append("replication_criteria_not_satisfied")
+
+        if not _is_non_zero_hex64(attestation.replicated_bundle_digest):
+            reasons.append("invalid_replicated_bundle_digest")
+        elif (
+            evidence.expected_bundle_digest is not None
+            and attestation.replicated_bundle_digest.strip().lower()
+            != evidence.expected_bundle_digest.strip().lower()
+        ):
+            reasons.append("replicated_bundle_digest_mismatch")
+
+        if isinstance(manifest, ExperimentManifest):
+            if attestation.replicated_artifact_digest.strip().lower() != manifest.artifact_digest():
+                reasons.append("replication_artifact_digest_mismatch")
+            if (
+                attestation.replicated_dependency_root_digest.strip().lower()
+                != manifest.dependency_graph().root_digest()
+            ):
+                reasons.append("replication_dependency_root_mismatch")
+
+        # 5. Independência de terceiros e COI estritamente zerado
+        if evidence.coi_zero_certified is not True:
+            reasons.append("coi_not_zero_certified")
+        non_empty_coi = [
+            str(item).strip() for item in evidence.coi_disclosures if str(item).strip()
+        ]
+        if non_empty_coi:
+            reasons.append("non_zero_coi_detected")
+
+        internal_actor_ids: set[str] = {
+            roster.candidate_generator.actor_id.strip().lower(),
+            roster.independent_evaluator.actor_id.strip().lower(),
+            roster.promotion_governor.actor_id.strip().lower(),
+            roster.operational_executor.actor_id.strip().lower(),
+        }
+        internal_cred_ids: set[str] = {
+            roster.candidate_generator.credential_id.strip().lower(),
+            roster.independent_evaluator.credential_id.strip().lower(),
+            roster.promotion_governor.credential_id.strip().lower(),
+            roster.operational_executor.credential_id.strip().lower(),
+        }
+        internal_proc_ids: set[str] = {
+            roster.candidate_generator.process_id.strip().lower(),
+            roster.independent_evaluator.process_id.strip().lower(),
+            roster.promotion_governor.process_id.strip().lower(),
+            roster.operational_executor.process_id.strip().lower(),
+        }
+        if isinstance(manifest, ExperimentManifest):
+            internal_actor_ids.update(
+                {
+                    manifest.executor.actor_id.strip().lower(),
+                    manifest.evaluator.actor_id.strip().lower(),
+                }
+            )
+            internal_cred_ids.update(
+                {
+                    manifest.executor.credential_id.strip().lower(),
+                    manifest.evaluator.credential_id.strip().lower(),
+                }
+            )
+            internal_proc_ids.update(
+                {
+                    manifest.executor.process_id.strip().lower(),
+                    manifest.evaluator.process_id.strip().lower(),
+                }
+            )
+        if isinstance(verdict, BatteryVerdict) and verdict.measurement is not None:
+            internal_actor_ids.add(verdict.measurement.evaluator.actor_id.strip().lower())
+            internal_cred_ids.add(verdict.measurement.evaluator.credential_id.strip().lower())
+            internal_proc_ids.add(verdict.measurement.evaluator.process_id.strip().lower())
+
+        if evaluator.evaluator_id.strip().lower() in internal_actor_ids:
+            reasons.append("third_party_coi_actor_collision")
+        if evaluator.credential_id.strip().lower() in internal_cred_ids:
+            reasons.append("third_party_coi_credential_collision")
+        if evaluator.process_id.strip().lower() in internal_proc_ids:
+            reasons.append("third_party_coi_process_collision")
+        if evaluator.organization.strip().lower() in self._internal_organizations:
+            reasons.append("third_party_coi_organization_collision")
+
+        # 6. Ambiente isolado
+        if evidence.isolated_environment is not True:
+            reasons.append("replication_environment_not_isolated")
+        if not _is_non_zero_hex64(attestation.environment_digest):
+            reasons.append("invalid_replication_environment_digest")
+
+        # 7. Hashes obrigatórios de modelo, harness, seeds e custo
+        if isinstance(manifest, ExperimentManifest):
+            if (
+                not _is_non_zero_hex64(evidence.model_hash)
+                or evidence.model_hash.strip().lower()
+                != manifest.model.model_digest.strip().lower()
+            ):
+                reasons.append("replication_model_hash_mismatch")
+            if (
+                not _is_non_zero_hex64(evidence.harness_hash)
+                or evidence.harness_hash.strip().lower()
+                != manifest.code.code_digest.strip().lower()
+            ):
+                reasons.append("replication_harness_hash_mismatch")
+            expected_seeds_hash = compute_replication_seeds_hash(manifest)
+            if (
+                not _is_non_zero_hex64(evidence.seeds_hash)
+                or evidence.seeds_hash.strip().lower() != expected_seeds_hash
+            ):
+                reasons.append("replication_seeds_hash_mismatch")
+
+        if isinstance(verdict, BatteryVerdict):
+            expected_cost_hash = compute_replication_cost_hash(verdict.budget_result.usage)
+            if (
+                not _is_non_zero_hex64(evidence.cost_hash)
+                or evidence.cost_hash.strip().lower() != expected_cost_hash
+            ):
+                reasons.append("replication_cost_hash_mismatch")
+        elif not _is_non_zero_hex64(evidence.cost_hash):
+            reasons.append("replication_cost_hash_mismatch")
+
+        dedup_reasons = tuple(dict.fromkeys(reasons))
+        return ThirdPartyReplicationGateDecision(
+            gate_version=THIRD_PARTY_REPLICATION_GATE_VERSION,
+            passed=len(dedup_reasons) == 0,
+            replication_id=replication_id,
+            evaluator_id=evaluator_id,
+            contamination_clean=contamination_clean,
+            contamination_report=contamination_report,
+            reasons=dedup_reasons,
+            evaluated_at=now,
+        )
+
+    def assert_passed(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        verdict: BatteryVerdict | None,
+        roster: RoleSeparationRoster,
+        evidence: ThirdPartyReplicationEvidence | None,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        now: int,
+    ) -> ThirdPartyReplicationGateDecision:
+        """Avalia o portão e lança `ThirdPartyReplicationRejectedError` em caso de bloqueio."""
+        decision = self.evaluate(
+            manifest=manifest,
+            verdict=verdict,
+            roster=roster,
+            evidence=evidence,
+            internal_key_registry=internal_key_registry,
+            now=now,
+        )
+        if not decision.passed:
+            primary = (
+                decision.reasons[0] if decision.reasons else "third_party_replication_rejected"
+            )
+            raise ThirdPartyReplicationRejectedError(
+                "ThirdPartyReplicationGate bloqueou promoção em modo fail-closed: "
+                + ", ".join(decision.reasons),
+                reason=primary,
+                reasons=decision.reasons,
+            )
+        return decision
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -1699,6 +2096,7 @@ class CognitiveCandidatePipeline:
         evaluator_private_key_hex: str,
         prereg_contract: CognitivePreregContract | None = None,
         require_pretraining_arch_contract: bool = False,
+        replication_gate: ThirdPartyReplicationGate | None = None,
         ood_harness_runner: UnifiedOodHarnessRunner | None = None,
         live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
         require_live_context_shift: bool = False,
@@ -1719,6 +2117,14 @@ class CognitiveCandidatePipeline:
                     reason="missing_pretraining_arch_contract",
                 )
             manifest.pretraining_arch_contract.validate(require_measured_mup_evidence=True)
+        if replication_gate is not None and not isinstance(
+            replication_gate, ThirdPartyReplicationGate
+        ):
+            raise CognitivePipelineError(
+                "replication_gate deve ser uma instância válida de ThirdPartyReplicationGate.",
+                reason="invalid_third_party_replication_gate",
+                invariant="F0-I04",
+            )
         if isinstance(live_shift_scenarios, (str, bytes)) or not isinstance(
             live_shift_scenarios, Sequence
         ):
@@ -1810,6 +2216,7 @@ class CognitiveCandidatePipeline:
         self._baseline = valid_baseline
         self._budget = valid_budget
         self._key_registry = key_registry
+        self._replication_gate = replication_gate or ThirdPartyReplicationGate()
         self._prereg_contract = resolved_prereg
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
         self._ood_harness_runner = valid_ood_runner
@@ -1850,6 +2257,10 @@ class CognitiveCandidatePipeline:
     @property
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
+
+    @property
+    def replication_gate(self) -> ThirdPartyReplicationGate:
+        return self._replication_gate
 
     @property
     def ood_harness_runner(self) -> UnifiedOodHarnessRunner:
@@ -2069,11 +2480,12 @@ class CognitiveCandidatePipeline:
         current_manifest: ExperimentManifest | None = None,
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
         ood_execution_record: OodHarnessExecutionRecord | None = None,
         live_shift_results: Sequence[LiveShiftParityResult] = (),
         prereg_contract: CognitivePreregContract | None = None,
     ) -> PromotionDecisionRecord:
-        """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
+        """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
         self._ood_harness_runner.validate()
@@ -2117,6 +2529,7 @@ class CognitiveCandidatePipeline:
                 rollback_reasons.append("cycle_max_cost_exceeded")
 
         verdict_status: ProtocolVerdictStatus | None = None
+        target_manifest = self._manifest
         if verdict is None or not isinstance(verdict, BatteryVerdict):
             rollback_reasons.append("missing_f2_battery_verdict")
         else:
@@ -2212,6 +2625,18 @@ class CognitiveCandidatePipeline:
                 rollback_reasons.append("f1_verdict_not_validated")
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
+
+        # Portão obrigatório ThirdPartyReplicationGate: remove promoção direta pós-rodada interna
+        replication_decision = self._replication_gate.evaluate(
+            manifest=target_manifest,
+            verdict=verdict if isinstance(verdict, BatteryVerdict) else None,
+            roster=self._roster,
+            evidence=replication_evidence,
+            internal_key_registry=self._key_registry,
+            now=ts,
+        )
+        if not replication_decision.passed:
+            rollback_reasons.extend(replication_decision.reasons)
 
         validated_live_shift_results: list[LiveShiftParityResult] = []
         scenario_by_id = {sc.scenario_id.strip(): sc for sc in self._live_shift_scenarios}
@@ -2318,6 +2743,11 @@ class CognitiveCandidatePipeline:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        replication_provider: Callable[
+            [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
+        ]
+        | None = None,
         live_shift_evaluator: (
             Callable[[IsolatedEvaluableContext, LiveContextShiftScenario], LiveShiftParityResult]
             | None
@@ -2413,12 +2843,18 @@ class CognitiveCandidatePipeline:
             )
 
             decided_ts = _require_int(now_fn(), "now_fn", min_value=0)
+            effective_replication = (
+                replication_provider(iteration, intake, verdict)
+                if replication_provider is not None
+                else replication_evidence
+            )
             decision = self.decide_promotion(
                 intake,
                 verdict,
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
                 cumulative_usage=cumulative,
+                replication_evidence=effective_replication,
                 live_shift_results=shift_results,
             )
             decisions.append(decision)
@@ -2496,6 +2932,7 @@ class CognitiveCandidatePipeline:
 
 __all__ = [
     "COGNITIVE_RUNTIME_INTEGRATION_VERSION",
+    "THIRD_PARTY_REPLICATION_GATE_VERSION",
     "DEFAULT_MAX_CANDIDATE_ITERATIONS",
     "DEFAULT_MAX_CYCLE_COST_USD",
     "DEFAULT_MAX_CYCLE_STEPS",
@@ -2527,9 +2964,15 @@ __all__ = [
     "PromotionDecisionRecord",
     "RoleSeparationRoster",
     "RoleSeparationViolationError",
+    "ThirdPartyReplicationEvidence",
+    "ThirdPartyReplicationGate",
+    "ThirdPartyReplicationGateDecision",
+    "ThirdPartyReplicationRejectedError",
     "UnifiedOodHarnessRunner",
     "assert_four_role_separation",
     "build_isolated_evaluable_context",
+    "compute_replication_cost_hash",
+    "compute_replication_seeds_hash",
     "evaluate_live_context_shift_parity",
     "execute_atomic_rollback",
     "verify_atomic_rollback_receipt",

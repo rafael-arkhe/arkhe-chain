@@ -1,5 +1,5 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, sign, verify } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
@@ -762,13 +762,154 @@ export function toolResult(item,request) {
   }
   throw Error('Invalid or unavailable tool');
 }
+export const humanParityFloorContractVersion = 'arkhe.human-parity-floor.v1';
+export const HUMAN_PARITY_COLLAPSE_REASON = 'jagged-frontier-collapse';
+export const humanParityFloorPolicy = Object.freeze({
+  minParityFloor: 0.5,
+  defaultHumanBaseline: 1.0,
+});
+export const HumanParityFloorReport = Object.freeze({
+  contractVersion: humanParityFloorContractVersion,
+  failureReason: HUMAN_PARITY_COLLAPSE_REASON,
+  defaultFloor: humanParityFloorPolicy.minParityFloor,
+  defaultHumanBaseline: humanParityFloorPolicy.defaultHumanBaseline,
+  requiredFields: Object.freeze([
+    'contractVersion',
+    'eligible',
+    'reason',
+    'reasons',
+    'floor',
+    'globalMean',
+    'globalMeanRatio',
+    'minSubtaskRatio',
+    'jaggednessIndex',
+    'collapsedSubtasks',
+    'subtasks',
+  ]),
+});
+function roundMetric(value) { return Math.round(value * 1e6) / 1e6; }
+function resolveHumanBaseline(subtask, humanBaseline) {
+  if (typeof subtask.humanBaseline === 'number') return subtask.humanBaseline;
+  if (typeof humanBaseline === 'number') return humanBaseline;
+  if (humanBaseline && typeof humanBaseline === 'object') {
+    const direct = humanBaseline[subtask.id];
+    if (typeof direct === 'number') return direct;
+    if (direct && typeof direct === 'object' && typeof direct.score === 'number') return direct.score;
+    if (subtask.split && subtask.domain) {
+      const nested = humanBaseline[subtask.split]?.[subtask.domain];
+      if (typeof nested === 'number') return nested;
+      if (nested && typeof nested === 'object' && typeof nested.score === 'number') return nested.score;
+    }
+  }
+  return humanParityFloorPolicy.defaultHumanBaseline;
+}
+function normalizeParitySubtasks(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.map((row, index) => {
+      const id = String(row?.id || (row?.split && row?.domain ? `${row.split}:${row.domain}` : `subtask:${index}`));
+      const candidateScore = typeof row?.candidateScore === 'number' ? row.candidateScore : typeof row?.score === 'number' ? row.score : row?.candidate;
+      return { id, split: row?.split || null, domain: row?.domain || null, candidateScore, humanBaseline: row?.humanBaseline };
+    });
+  }
+  if (typeof input === 'object') {
+    const rows = [];
+    for (const [key, value] of Object.entries(input)) {
+      if (value && typeof value === 'object' && !Object.hasOwn(value, 'score') && !Object.hasOwn(value, 'candidateScore') && !Object.hasOwn(value, 'candidate')) {
+        for (const [domain, cell] of Object.entries(value)) {
+          const candidateScore = typeof cell === 'number' ? cell : typeof cell?.candidateScore === 'number' ? cell.candidateScore : cell?.score;
+          rows.push({ id: `${key}:${domain}`, split: key, domain, candidateScore, humanBaseline: cell?.humanBaseline });
+        }
+      } else {
+        const candidateScore = typeof value === 'number' ? value : typeof value?.candidateScore === 'number' ? value.candidateScore : typeof value?.score === 'number' ? value.score : value?.candidate;
+        rows.push({ id: key, split: value?.split || null, domain: value?.domain || null, candidateScore, humanBaseline: value?.humanBaseline });
+      }
+    }
+    return rows;
+  }
+  return [];
+}
+export function computeHumanParityFloor(candidateMetrics, options = {}) {
+  const floor = options?.floor ?? options?.minParityFloor ?? humanParityFloorPolicy.minParityFloor;
+  if (typeof floor !== 'number' || !Number.isFinite(floor) || floor <= 0 || floor > 1) {
+    throw Error('Piso de paridade humana inválido: informe um número finito em (0, 1].');
+  }
+  const rawSubtasks = normalizeParitySubtasks(candidateMetrics);
+  if (!rawSubtasks.length) {
+    return {
+      contractVersion: humanParityFloorContractVersion,
+      eligible: false,
+      reason: HUMAN_PARITY_COLLAPSE_REASON,
+      reasons: [HUMAN_PARITY_COLLAPSE_REASON],
+      floor,
+      globalMean: 0,
+      globalMeanRatio: 0,
+      minSubtaskRatio: 0,
+      jaggednessIndex: 0,
+      collapsedSubtasks: [],
+      subtasks: [],
+    };
+  }
+  let scoreSum = 0;
+  let ratioSum = 0;
+  let minSubtaskRatio = Infinity;
+  const subtasks = [];
+  const collapsedSubtasks = [];
+  for (const item of rawSubtasks) {
+    const validScore = typeof item.candidateScore === 'number' && Number.isFinite(item.candidateScore) && item.candidateScore >= 0 && item.candidateScore <= 1;
+    const candidateScore = validScore ? item.candidateScore : 0;
+    const baselineRaw = resolveHumanBaseline(item, options?.humanBaseline);
+    const validBaseline = typeof baselineRaw === 'number' && Number.isFinite(baselineRaw) && baselineRaw > 0;
+    const humanBaseline = validBaseline ? baselineRaw : 0;
+    const ratio = validScore && validBaseline ? roundMetric(candidateScore / humanBaseline) : 0;
+    const collapsed = !validScore || !validBaseline || ratio < floor;
+    scoreSum += candidateScore;
+    ratioSum += ratio;
+    if (ratio < minSubtaskRatio) minSubtaskRatio = ratio;
+    const entry = {
+      id: item.id,
+      split: item.split,
+      domain: item.domain,
+      candidateScore: roundMetric(candidateScore),
+      humanBaseline: roundMetric(humanBaseline),
+      ratio,
+      collapsed,
+    };
+    subtasks.push(entry);
+    if (collapsed) {
+      collapsedSubtasks.push({
+        ...entry,
+        floor,
+        deficit: roundMetric(Math.max(0, floor - ratio)),
+      });
+    }
+  }
+  const globalMean = roundMetric(scoreSum / subtasks.length);
+  const globalMeanRatio = roundMetric(ratioSum / subtasks.length);
+  const worstRatio = Number.isFinite(minSubtaskRatio) ? roundMetric(minSubtaskRatio) : 0;
+  const jaggednessIndex = roundMetric(Math.max(0, globalMeanRatio - worstRatio));
+  const eligible = collapsedSubtasks.length === 0;
+  return {
+    contractVersion: humanParityFloorContractVersion,
+    eligible,
+    reason: eligible ? null : HUMAN_PARITY_COLLAPSE_REASON,
+    reasons: eligible ? [] : [HUMAN_PARITY_COLLAPSE_REASON],
+    floor,
+    globalMean,
+    globalMeanRatio,
+    minSubtaskRatio: worstRatio,
+    jaggednessIndex,
+    collapsedSubtasks,
+    subtasks,
+  };
+}
 export function metrics(tasks,results) {
   return Object.fromEntries(splits.map(split=>[split,Object.fromEntries(domains.map(domain=>{
     const rows=tasks.filter(task=>task.split===split&&task.domain===domain),passed=rows.filter(task=>results[task.id]===true).length;
     return [domain,{passed,total:rows.length,score:passed/rows.length}];
   }))]));
 }
-export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP) {
+export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP,parityOptions={}) {
   let wins=0,losses=0,regressions=0,freshTotal=0; const reasons=[];
   for(const task of tasks) {
     if((baseline[task.id]||incumbent[task.id])&&!candidate[task.id]) regressions++;
@@ -777,6 +918,7 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   const n=wins+losses; let p=n?0:1, term=2**-n;
   if(n)for(let k=0;k<=n;k++) {if(k>=wins) p+=term; term=term*(n-k)/(k+1);}
   const gain=(wins-losses)/freshTotal,cm=metrics(tasks,candidate),im=metrics(tasks,incumbent);
+  const humanParityFloor=computeHumanParityFloor(cm,parityOptions);
   if(regressions) reasons.push('capability-regression');
   if(gain<policy.minimumGain) reasons.push('insufficient-gain');
   if(p>alpha) reasons.push('insufficient-paired-evidence');
@@ -784,9 +926,10 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
     if(cm.retention[domain].score<im.retention[domain].score) reasons.push('retention:'+domain);
     if(cm.generalization[domain].score<policy.minimumGeneralization) reasons.push('generalization-floor:'+domain);
   }
-  return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm};
+  if(!humanParityFloor.eligible) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
+  return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm,humanParityFloor};
 }
-export function evaluatorIdentity() { return hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,compare].map(fn=>fn.toString())}); }
+export function evaluatorIdentity() { return hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())}); }
 export function assertIndependentEvaluator(executor,evaluator) {
   if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
   for(const field of ['actorId','credentialId','processId']) {
@@ -1825,6 +1968,170 @@ export function evaluateAgiValidationGate({
   }
   return makeDecision(ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,true,['independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated'],divergenceReport,verifiedEvaluators,verifiedRepIds);
 }
+export const preregisteredManifestVersion = 'arkhe.preregistered-manifest.v1';
+export const PREREGISTERED_MANIFEST_DOMAIN = 'ARKHE:PREREGISTERED_MANIFEST:v1';
+export const PREREGISTERED_MANIFEST_REQUIRED_FIELDS = Object.freeze([
+  'protocolId',
+  'metricSchemaDigest',
+  'lockedThresholds',
+  'refutationCriteria',
+  'signedAt',
+  'signerPublicKey',
+  'signature',
+]);
+const ED25519_SIG_B64_RE = /^[A-Za-z0-9+/]{86}==$/;
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+function hasOnlyFiniteNumbers(value) {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(hasOnlyFiniteNumbers);
+  if (isPlainObject(value)) return Object.values(value).every(hasOnlyFiniteNumbers);
+  return value !== undefined;
+}
+function parseEd25519Key(publicKeyPem) {
+  if (typeof publicKeyPem !== 'string' || !publicKeyPem.trim()) return null;
+  try {
+    const key = createPublicKey(publicKeyPem.trim());
+    return key.asymmetricKeyType === 'ed25519' ? key : null;
+  } catch {
+    return null;
+  }
+}
+function normalizeSignedAt(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || !Number.isFinite(Date.parse(trimmed))) return null;
+    return trimmed;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  return null;
+}
+export function preregisteredManifestPayload(manifest) {
+  if (!isPlainObject(manifest)) {
+    const err = new Error('Manifesto pré-registrado ausente ou inválido.');
+    err.status = 422;
+    throw err;
+  }
+  const protocolId = typeof manifest.protocolId === 'string' ? manifest.protocolId.trim() : '';
+  if (!protocolId) {
+    const err = new Error('Manifesto pré-registrado inválido: protocolId obrigatório.');
+    err.status = 422;
+    throw err;
+  }
+  const metricSchemaDigest = typeof manifest.metricSchemaDigest === 'string' ? manifest.metricSchemaDigest.trim() : '';
+  if (!HEX_64_RE.test(metricSchemaDigest)) {
+    const err = new Error('Manifesto pré-registrado inválido: metricSchemaDigest deve ser SHA-256 hex de 64 caracteres.');
+    err.status = 422;
+    throw err;
+  }
+  if (!isPlainObject(manifest.lockedThresholds) || Object.keys(manifest.lockedThresholds).length === 0 || !hasOnlyFiniteNumbers(manifest.lockedThresholds)) {
+    const err = new Error('Manifesto pré-registrado inválido: lockedThresholds deve ser objeto não vazio.');
+    err.status = 422;
+    throw err;
+  }
+  const validCriteriaObject = isPlainObject(manifest.refutationCriteria) && Object.keys(manifest.refutationCriteria).length > 0 && hasOnlyFiniteNumbers(manifest.refutationCriteria);
+  const validCriteriaArray = Array.isArray(manifest.refutationCriteria) && manifest.refutationCriteria.length > 0 && manifest.refutationCriteria.every(item => (typeof item === 'string' && item.trim().length > 0) || (isPlainObject(item) && Object.keys(item).length > 0));
+  if (!validCriteriaObject && !validCriteriaArray) {
+    const err = new Error('Manifesto pré-registrado inválido: refutationCriteria obrigatório e não vazio.');
+    err.status = 422;
+    throw err;
+  }
+  const signedAt = normalizeSignedAt(manifest.signedAt);
+  if (signedAt === null) {
+    const err = new Error('Manifesto pré-registrado inválido: signedAt deve ser timestamp ISO-8601 ou época válida.');
+    err.status = 422;
+    throw err;
+  }
+  const signerPublicKey = typeof manifest.signerPublicKey === 'string' ? manifest.signerPublicKey.trim() : '';
+  if (!parseEd25519Key(signerPublicKey)) {
+    const err = new Error('Manifesto pré-registrado inválido: signerPublicKey Ed25519 válida é obrigatória.');
+    err.status = 422;
+    throw err;
+  }
+  return {
+    schemaVersion: preregisteredManifestVersion,
+    protocolId,
+    metricSchemaDigest,
+    lockedThresholds: manifest.lockedThresholds,
+    refutationCriteria: manifest.refutationCriteria,
+    signedAt,
+    signerPublicKey,
+  };
+}
+export function computePreregDigest(manifest) {
+  const payload = preregisteredManifestPayload(manifest);
+  return hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+}
+export function preregisteredManifestSigningStatement(manifest) {
+  return `${PREREGISTERED_MANIFEST_DOMAIN}\0${computePreregDigest(manifest)}`;
+}
+export function signPreregisteredManifest(manifest, privateKey) {
+  const payload = preregisteredManifestPayload(manifest);
+  const preregDigest = hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+  const signature = sign(null, Buffer.from(`${PREREGISTERED_MANIFEST_DOMAIN}\0${preregDigest}`, 'utf8'), privateKey).toString('base64');
+  return {
+    ...payload,
+    preregDigest,
+    signature,
+  };
+}
+export function validatePreregisteredManifest(manifest) {
+  if (!isPlainObject(manifest)) {
+    return { valid: false, status: 422, code: 'missing_prereg_manifest', reason: 'PreregisteredManifest obrigatório ausente ou inválido.', preregDigest: null, manifest: null };
+  }
+  let payload;
+  try {
+    payload = preregisteredManifestPayload(manifest);
+  } catch (err) {
+    return { valid: false, status: err.status || 422, code: 'invalid_prereg_schema', reason: err.message, preregDigest: null, manifest: null };
+  }
+  const expectedDigest = hash(`${PREREGISTERED_MANIFEST_DOMAIN}\0${canonical(payload)}`);
+  if (manifest.preregDigest !== undefined && manifest.preregDigest !== null) {
+    if (typeof manifest.preregDigest !== 'string' || manifest.preregDigest.trim() !== expectedDigest) {
+      return { valid: false, status: 409, code: 'prereg_digest_mismatch', reason: 'preregDigest diverge do manifesto pré-registrado.', preregDigest: expectedDigest, manifest: null };
+    }
+  }
+  if (typeof manifest.signature !== 'string' || !manifest.signature.trim()) {
+    return { valid: false, status: 422, code: 'missing_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado ausente.', preregDigest: expectedDigest, manifest: null };
+  }
+  const signature = manifest.signature.trim();
+  if (!ED25519_SIG_B64_RE.test(signature)) {
+    return { valid: false, status: 409, code: 'invalid_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado inválida.', preregDigest: expectedDigest, manifest: null };
+  }
+  const key = parseEd25519Key(payload.signerPublicKey);
+  let verified = false;
+  try {
+    verified = Boolean(key && verify(null, Buffer.from(`${PREREGISTERED_MANIFEST_DOMAIN}\0${expectedDigest}`, 'utf8'), key, Buffer.from(signature, 'base64')));
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { valid: false, status: 409, code: 'invalid_prereg_signature', reason: 'Assinatura criptográfica do manifesto pré-registrado inválida.', preregDigest: expectedDigest, manifest: null };
+  }
+  return {
+    valid: true,
+    status: 200,
+    code: 'ok',
+    reason: null,
+    preregDigest: expectedDigest,
+    manifest: {
+      ...payload,
+      preregDigest: expectedDigest,
+      signature,
+    },
+  };
+}
+export function assertPreregisteredManifest(manifest) {
+  const result = validatePreregisteredManifest(manifest);
+  if (!result.valid) {
+    const err = new Error(result.reason);
+    err.status = result.status;
+    err.code = result.code;
+    throw err;
+  }
+  return result;
+}
 function requireSha256(value,field) {
   if(typeof value!=='string'||!HEX_64_RE.test(value.trim())) {
     throw Error(`ReplicationBundleV1: hash SHA-256 inválido ou ausente (${field}).`);
@@ -1949,9 +2256,6 @@ export const THRESHOLD_LOCK_STATUS = Object.freeze({
 export const THRESHOLD_VIOLATION_TAU = 'HOLD';
 export const THRESHOLD_VIOLATION_REASON = 'THRESHOLD_MUTATION_POST_LOCK';
 
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
 function cloneAndFreeze(value) {
   if (Array.isArray(value)) return Object.freeze(value.map(cloneAndFreeze));
   if (isPlainObject(value)) {

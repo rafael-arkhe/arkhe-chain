@@ -157,7 +157,7 @@ def test_encode_execute_request_v2_calldata_encodes_htn_metadata_and_action_scop
     assert raw_exec[:4] == _EXECUTE_REQUEST_V2_SELECTOR
     assert (len(raw_exec) - 4) % 32 == 0
 
-    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 18..22 são actionScope..policyEpoch.
+    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 18..23 são actionScope..preregManifestDigest.
     body = raw_exec[4:]
     assert int.from_bytes(body[0:32], "big") == 32
     tuple_base = body[32:]
@@ -166,6 +166,7 @@ def test_encode_execute_request_v2_calldata_encodes_htn_metadata_and_action_scop
     assert int.from_bytes(tuple_base[20 * 32 : 21 * 32], "big") == 3
     assert "0x" + tuple_base[21 * 32 : 22 * 32].hex() == parent_receipt_hash
     assert int.from_bytes(tuple_base[22 * 32 : 23 * 32], "big") == 0
+    assert "0x" + tuple_base[23 * 32 : 24 * 32].hex() == "0x" + ("00" * 32)
 
 
 def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatch: Any) -> None:

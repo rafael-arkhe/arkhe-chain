@@ -1431,6 +1431,245 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     assert resp["l4_gate"]["allowed"] is True
 
 
+def test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback(monkeypatch):
+    """B3: rejeição do ActionGate preserva rollback da atuação e retroalimenta MetaController e episodic_memory."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        EvmActionGateAdapter,
+        LocalActionGateSimulator,
+    )
+    from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter, keccak256_hex
+
+    sim = LocalActionGateSimulator(
+        veto_actions={"MAINTAIN_STEADY_STATE", "OPTIMIZE_CONGESTION", "COLLECT_METRICS"}
+    )
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    raw_gate_client = ActionGateClient(executor=sim.execute)
+    gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        episodic_memory=memory,
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    reflect_calls: list[tuple[float, float]] = []
+    orig_reflect = cycle.meta.reflect
+
+    def _spy_reflect(prediction_error: float, action_regret: float) -> dict:
+        reflect_calls.append((float(prediction_error), float(action_regret)))
+        return orig_reflect(prediction_error, action_regret)
+
+    monkeypatch.setattr(cycle.meta, "reflect", _spy_reflect)
+
+    w1_before = cycle.projector.W1.copy()
+    step_before = cycle.step_index
+    expected_reason = keccak256_hex(b"REJECTED_SAFETY_PLANE")
+
+    # Passo t: entrada vetada pelo ActionGate -> rollback intacto + retroalimentação pós-rollback.
+    report_t = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t["halted"] is False
+    assert report_t["actuation_allowed"] is False
+    assert report_t["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert report_t["lifelong"]["applied"] is False
+    assert report_t["lifelong"]["status"] == "REJECTED_BY_ACTION_GATE"
+    assert report_t["cycle_reward"] < 0.0
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+    vetoed_action_t = report_t["plan"]["selected_action"]
+    assert vetoed_action_t is not None
+    assert len(reflect_calls) == 1
+    assert reflect_calls[0][1] > cycle.meta.TARGET_REGRET
+    assert report_t["meta"]["gate_rejection_recorded"] is True
+    assert report_t["meta"]["gate_rejection_reason"] == expected_reason
+    assert report_t["meta"]["regret_gate"] > 0.0
+    assert cycle.meta.action_rejection_penalty(vetoed_action_t) > 0.0
+
+    recalled_after_t = memory.recall_for_planning()
+    assert len(recalled_after_t) == 1
+    assert recalled_after_t[0].action == vetoed_action_t
+    assert recalled_after_t[0].outcome == "REJECTED_BY_ACTION_GATE"
+    assert recalled_after_t[0].gate_rejection_reason == expected_reason
+
+    # Passo t+1 com a mesma entrada vetada: recall episódico + penalidade no MetaController observáveis.
+    report_t1 = cycle.step(
+        NOMINAL,
+        external_goal="VIABILITY",
+        authority_token=_orch_authority_token(),
+    )
+    assert report_t1["halted"] is False
+    assert report_t1["actuation_allowed"] is False
+    assert report_t1["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert len(body.apply_calls) == 0
+    assert cycle.step_index == step_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert report_t1["recalled_receipt_count"] >= 1
+    assert len(reflect_calls) == 2
+    assert report_t1["meta"]["rejection_count"] == 2
+    assert report_t1["plan"]["selected_action"] != vetoed_action_t
+    assert sum(cycle.meta.gate_rejection_penalties.values()) >= 2.0
+    assert len(memory.recall_for_planning()) == 2
+
+
+def test_social_act_alters_planner_action_and_peer_topology_under_gate():
+    """Guardrail 1: social_act altera decide()/HierarchicalPlanner e valida topologia sob ActionGate."""
+    from arkhe_runtime.social import TopologySelectionDecision, verify_topology_receipt
+
+    idle = {
+        "cpu_usage": 5.0,
+        "network_latency": 10.0,
+        "active_connections": 2,
+        "memory_usage": 10.0,
+    }
+
+    # 1. Baseline sem pares: NOMINAL escolhe OPTIMIZE_CONGESTION; NOMINAL_IDLE escolhe MAINTAIN_STEADY_STATE.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    baseline_nominal = cycle.decide(NOMINAL, mutate=False)
+    assert baseline_nominal["action"] == "OPTIMIZE_CONGESTION"
+    baseline_idle = cycle.decide(idle, mutate=False)
+    assert baseline_idle["action"] == "MAINTAIN_STEADY_STATE"
+
+    # 2. Contenção/falha (ISOLATE_PEER) altera a ação em decide()/HierarchicalPlanner e o par de delegação
+    #    sem mutar estado quando mutate=False.
+    contending_peers = [
+        {"id": "peer-good", "load": 0.25, "action": "COOPERATE", "outcome": "SUCCESS"},
+        {"id": "peer-bad", "load": 0.95, "action": "CONSUME", "outcome": "FAILURE"},
+    ]
+    dec_isolate = cycle.decide(NOMINAL, peers=contending_peers, mutate=False)
+    assert dec_isolate["social_act"] == "ISOLATE_PEER"
+    assert dec_isolate["action"] == "MAINTAIN_STEADY_STATE"
+    assert dec_isolate["action"] != baseline_nominal["action"]
+    assert dec_isolate["plan"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.beliefs == {}
+    assert cycle.social.topology_edges == {}
+
+    # 3. Par em sobrecarga (OFFER_CAPACITY) em NOMINAL_IDLE altera a ação para OPTIMIZE_CONGESTION.
+    distressed_peers = [
+        {"id": "peer-distress", "load": 0.92, "action": "DISTRESS_SIGNAL"},
+    ]
+    dec_offer = cycle.decide(idle, peers=distressed_peers, mutate=False)
+    assert dec_offer["social_act"] == "OFFER_CAPACITY"
+    assert dec_offer["action"] == "OPTIMIZE_CONGESTION"
+    assert dec_offer["action"] != baseline_idle["action"]
+
+    # 4. Em step() sob ActionGate aprovado, ISOLATE_PEER e OFFER_CAPACITY geram recibos verificáveis
+    #    e atualizam cycle.social.topology_edges.
+    isolate_report = cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert isolate_report["halted"] is False
+    assert isolate_report["actuation_allowed"] is True
+    assert isolate_report["plan"]["selected_action"] == "MAINTAIN_STEADY_STATE"
+    assert isolate_report["social"]["act"] == "ISOLATE_PEER"
+    assert isolate_report["social"]["topology_applied"] is True
+    assert isolate_report["social"]["selected_delegation_peer"] == "peer-good"
+    assert cycle.social.topology_edges["peer-bad"].isolated is True
+    assert cycle.social.topology_edges["peer-bad"].cooperation_weight == 0.0
+    assert cycle.social.topology_edges["peer-good"].isolated is False
+    iso_dec_dict = isolate_report["social"]["topology_decision"]
+    assert iso_dec_dict["terminal_state"] == "E_EXEC"
+    assert iso_dec_dict["gate_approved"] is True
+    assert iso_dec_dict["receipt_hash"] is not None
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=iso_dec_dict["action"],
+            target_peers=tuple(iso_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=iso_dec_dict["proposal_digest"],
+            receipt_hash=iso_dec_dict["receipt_hash"],
+        ),
+        isolate_report["social"]["topology_action_gate"],
+    )
+
+    offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    offer_report = offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert offer_report["actuation_allowed"] is True
+    assert offer_report["plan"]["selected_action"] == "OPTIMIZE_CONGESTION"
+    assert offer_report["social"]["act"] == "OFFER_CAPACITY"
+    assert offer_report["social"]["topology_applied"] is True
+    assert offer_cycle.social.topology_edges["peer-distress"].offering_capacity is True
+    offer_dec_dict = offer_report["social"]["topology_decision"]
+    assert offer_dec_dict["terminal_state"] == "E_EXEC"
+    assert verify_topology_receipt(
+        TopologySelectionDecision(
+            action=offer_dec_dict["action"],
+            target_peers=tuple(offer_dec_dict["target_peers"]),
+            proposed_edges=(),
+            requires_action_gate=True,
+            proposal_digest=offer_dec_dict["proposal_digest"],
+            receipt_hash=offer_dec_dict["receipt_hash"],
+        ),
+        offer_report["social"]["topology_action_gate"],
+    )
+
+    # 5. Fail-closed: quando o ActionGate rejeita ISOLATE_PEER ou OFFER_CAPACITY, a topologia é bloqueada
+    #    e cycle.social.topology_edges permanece inalterado.
+    blocked_iso_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"ISOLATE_PEER"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_iso = blocked_iso_cycle.step(
+        NOMINAL,
+        peers=contending_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_iso["social"]["topology_applied"] is False
+    assert blocked_iso["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_iso["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_iso["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_iso_cycle.social.topology_edges == {}
+
+    blocked_offer_cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(
+            vetoed_actions={"OFFER_CAPACITY"},
+            seam_s7_enabled=True,
+        ),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    blocked_offer = blocked_offer_cycle.step(
+        idle,
+        peers=distressed_peers,
+        authority_token=_orch_authority_token(),
+    )
+    assert blocked_offer["social"]["topology_applied"] is False
+    assert blocked_offer["social"]["topology_decision"]["terminal_state"] == "G_FAIL"
+    assert blocked_offer["social"]["topology_decision"]["gate_approved"] is False
+    assert blocked_offer["social"]["topology_decision"]["receipt_hash"] is None
+    assert blocked_offer_cycle.social.topology_edges == {}
+
+
 def test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2(monkeypatch):
     """Subobjetivo endógeno com cadeia fora do escopo autorizado é bloqueado fail-closed (C2 = 0)."""
     from arkhe_runtime.driver import EndogenousSubgoalProposal

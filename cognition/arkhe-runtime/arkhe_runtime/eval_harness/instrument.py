@@ -18,12 +18,15 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateCycleBudget,
     CandidateCycleResult,
     CandidateProposal,
+    CanonicalCandidateIntake,
     CognitiveCandidatePipeline,
     FrozenBaseline,
     IsolatedEvaluableContext,
     LiveContextShiftScenario,
     LiveShiftParityResult,
     RoleSeparationRoster,
+    ThirdPartyReplicationEvidence,
+    ThirdPartyReplicationGate,
     UnifiedOodHarnessRunner,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
@@ -672,6 +675,12 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        replication_gate: ThirdPartyReplicationGate | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        replication_provider: Callable[
+            [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
+        ]
+        | None = None,
         ood_harness_runner: UnifiedOodHarnessRunner | None = None,
         live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
         require_live_context_shift: bool = False,
@@ -694,6 +703,7 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            replication_gate=replication_gate,
             ood_harness_runner=ood_harness_runner,
             live_shift_scenarios=live_shift_scenarios,
             require_live_context_shift=require_live_context_shift,
@@ -705,6 +715,8 @@ class EvaluatorInstrument:
             expires_at=expires_at,
             now_fn=now_fn,
             max_attempts=max_attempts,
+            replication_evidence=replication_evidence,
+            replication_provider=replication_provider,
             live_shift_evaluator=live_shift_evaluator,
         )
 
