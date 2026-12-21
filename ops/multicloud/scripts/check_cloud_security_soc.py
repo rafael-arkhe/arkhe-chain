@@ -32,7 +32,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml  # type: ignore[import-untyped]
+except ModuleNotFoundError:  # pragma: no cover - fallback when running markdown-only audits
+    yaml = None
 
 ROOT = Path(__file__).resolve().parents[3]
 ALLOWLIST_MARKER = "soc-allowlist:"
@@ -79,6 +82,52 @@ REQUIRED_FALCO_RULES: tuple[str, ...] = (
     "Arkhe Write Below System Binary Dir",
     "Arkhe Unexpected Egress Connection",
     "Arkhe Container Privilege Escalation",
+)
+
+ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
+SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
+PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+
+REQUIRED_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
+    "Ingress Edge",
+    "Data Plane HTTP/API",
+    "IPC/Unix Socket & MCP",
+    "RAG & Cognition Boundary",
+    "Evidence Plane & WormGraph",
+    "P2P/Consensus & Signers",
+    "On-Chain EVM/CosmWasm & Relayers",
+)
+
+REQUIRED_ZERO_TRUST_COLUMNS: tuple[str, ...] = (
+    "Fronteira",
+    "Identidade de Workload",
+    "Custódia e Ciclo de Vida de Chaves",
+    "Domínios Criptográficos PQC",
+    "Estado Atual Comprovado",
+    "Lacuna Aberta",
+)
+
+REQUIRED_ZERO_TRUST_REFERENCES: tuple[str, ...] = (
+    "ExternalSecret",
+    "FIPS 204",
+    "KMS/HSM",
+    "mTLS",
+    "ContextPolicy::Strict",
+    "fips-204-contexts-v1.md",
+)
+
+REQUIRED_PR_TEMPLATE_SECTION = "Revisão Arquitetural de Segurança"
+
+REQUIRED_PR_TEMPLATE_ITEMS: tuple[tuple[str, str], ...] = (
+    ("STRIDE", "impacto no Threat Model STRIDE"),
+    ("Zero-Trust", "alteração de fronteira Zero-Trust"),
+    ("PKI", "alteração de PKI/identidade"),
+    ("KMS", "alteração de custódia KMS/HSM"),
+    ("FIPS 204", "alteração de contexto FIPS 204"),
+    ("Falco", "impacto em regras Falco"),
+    ("Prometheus", "impacto em alertas Prometheus"),
+    ("IR", "impacto em playbooks IR"),
+    ("teste negativo", "teste negativo/consumidor que falha se o controle for removido"),
 )
 
 
@@ -217,6 +266,8 @@ def audit_network_policy(
     chart_dir: Path, *, base: Path = ROOT, run_helm: bool = True
 ) -> list[Finding]:
     """Audita NetworkPolicy default-deny no Helm chart arkhe-service."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar NetworkPolicy do Helm chart.")
     findings: list[Finding] = []
     values_path = chart_dir / "values.yaml"
     schema_path = chart_dir / "values.schema.json"
@@ -796,7 +847,9 @@ def _collect_route_receivers(route_obj: dict[str, Any]) -> list[str]:
 def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
     matched: list[dict[str, Any]] = []
     raw_matchers = route_obj.get("matchers") or []
-    norm_matchers = {_normalize_matcher(m) for m in raw_matchers} if isinstance(raw_matchers, list) else set()
+    norm_matchers = (
+        {_normalize_matcher(m) for m in raw_matchers} if isinstance(raw_matchers, list) else set()
+    )
     if 'soc="true"' in norm_matchers and 'pager="oncall-soc"' in norm_matchers:
         matched.append(route_obj)
     for sub in route_obj.get("routes") or []:
@@ -812,12 +865,16 @@ def audit_falco_and_prometheus_soc(
     runbooks_dir: Path | None = None,
 ) -> list[Finding]:
     """Audita regras Falco/SIEM, alertas Prometheus SOC, playbooks IR e Alertmanager SOC."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar regras Falco/Prometheus SOC.")
     findings: list[Finding] = []
     falco_path = prometheus_dir / "falco/arkhe-runtime-rules.yaml"
     soc_rules_path = prometheus_dir / "soc-security-rules.yml"
     prom_path = prometheus_dir / "prometheus.yml"
     am_path = prometheus_dir / "alertmanager.yml"
-    resolved_runbooks_dir = runbooks_dir if runbooks_dir is not None else prometheus_dir.parent / "runbooks"
+    resolved_runbooks_dir = (
+        runbooks_dir if runbooks_dir is not None else prometheus_dir.parent / "runbooks"
+    )
     ir_playbook_path = resolved_runbooks_dir / "ir-playbooks.md"
 
     ir_playbook_sections: set[str] | None = None
@@ -1039,9 +1096,10 @@ def audit_falco_and_prometheus_soc(
                                         ),
                                     )
                                 )
-                    if not str(annotations.get("mttd_target", "")).strip() or not str(
-                        annotations.get("mttr_target", "")
-                    ).strip():
+                    if (
+                        not str(annotations.get("mttd_target", "")).strip()
+                        or not str(annotations.get("mttr_target", "")).strip()
+                    ):
                         findings.append(
                             Finding(
                                 "PROM_SOC_SLA_TARGET_MISSING",
@@ -1163,7 +1221,7 @@ def audit_falco_and_prometheus_soc(
                         "AM_SOC_ROUTE_MISSING",
                         _rel(am_path, base),
                         (
-                            'ops/prometheus/alertmanager.yml deve definir rota dedicada com matchers '
+                            "ops/prometheus/alertmanager.yml deve definir rota dedicada com matchers "
                             '`soc="true"` e `pager="oncall-soc"`.'
                         ),
                     )
@@ -1229,8 +1287,145 @@ def audit_falco_and_prometheus_soc(
     return findings
 
 
+def audit_zero_trust_matrix(root: Path, *, base: Path | None = None) -> list[Finding]:
+    """Audita a matriz canônica Zero-Trust/PKI/KMS/PQC e o vínculo em docs/SECURITY-MODEL.md."""
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    matrix_path = root / ZERO_TRUST_MATRIX_REL_PATH
+    security_model_path = root / SECURITY_MODEL_REL_PATH
+
+    if not matrix_path.is_file():
+        findings.append(
+            Finding(
+                "ZERO_TRUST_MATRIX_MISSING",
+                _rel(matrix_path, base_dir),
+                "Matriz canônica Zero-Trust/PKI/KMS/PQC ausente em docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md.",
+            )
+        )
+    else:
+        content = matrix_path.read_text(encoding="utf-8")
+        content_lower = content.lower()
+        table_header_lines = [
+            line
+            for line in content.splitlines()
+            if line.strip().startswith("|") and line.strip().endswith("|")
+        ]
+        joined_headers = "\n".join(table_header_lines).lower()
+
+        for col in REQUIRED_ZERO_TRUST_COLUMNS:
+            if col.lower() not in joined_headers:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_COLUMN_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Coluna obrigatória ausente na tabela da matriz Zero-Trust/PKI/PQC: `{col}`.",
+                    )
+                )
+
+        for boundary in REQUIRED_ZERO_TRUST_BOUNDARIES:
+            if boundary.lower() not in content_lower:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_BOUNDARY_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Fronteira crítica obrigatória ausente na matriz Zero-Trust/PKI/PQC: `{boundary}`.",
+                    )
+                )
+
+        for ref in REQUIRED_ZERO_TRUST_REFERENCES:
+            if ref.lower() not in content_lower:
+                findings.append(
+                    Finding(
+                        "ZERO_TRUST_MATRIX_REFERENCE_MISSING",
+                        _rel(matrix_path, base_dir),
+                        f"Referência obrigatória ausente na matriz Zero-Trust/PKI/PQC: `{ref}`.",
+                    )
+                )
+
+    if not security_model_path.is_file():
+        findings.append(
+            Finding(
+                "SECURITY_MODEL_MISSING",
+                _rel(security_model_path, base_dir),
+                "docs/SECURITY-MODEL.md ausente.",
+            )
+        )
+    else:
+        sm_content = security_model_path.read_text(encoding="utf-8")
+        if "ZERO-TRUST-PKI-PQC-MATRIX.md" not in sm_content:
+            findings.append(
+                Finding(
+                    "SECURITY_MODEL_MATRIX_LINK_MISSING",
+                    _rel(security_model_path, base_dir),
+                    "docs/SECURITY-MODEL.md deve referenciar a matriz canônica `docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md`.",
+                )
+            )
+
+    return findings
+
+
+def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[Finding]:
+    """Audita a presença do .github/PULL_REQUEST_TEMPLATE.md com checklist de revisão arquitetural."""
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    template_path = root / PR_TEMPLATE_REL_PATH
+
+    if not template_path.is_file():
+        return [
+            Finding(
+                "PR_TEMPLATE_MISSING",
+                _rel(template_path, base_dir),
+                "Template obrigatório de PR ausente em .github/PULL_REQUEST_TEMPLATE.md.",
+            )
+        ]
+
+    content = template_path.read_text(encoding="utf-8")
+    section_pattern = re.compile(
+        rf"^#{{2,3}}\s+.*{re.escape(REQUIRED_PR_TEMPLATE_SECTION)}",
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    match = section_pattern.search(content)
+    if not match:
+        findings.append(
+            Finding(
+                "PR_TEMPLATE_SECURITY_SECTION_MISSING",
+                _rel(template_path, base_dir),
+                f"Seção obrigatória `{REQUIRED_PR_TEMPLATE_SECTION}` ausente em .github/PULL_REQUEST_TEMPLATE.md.",
+            )
+        )
+        return findings
+
+    section_tail = content[match.start() :]
+    next_heading = re.search(r"^##\s+", section_tail[len(match.group(0)) :], flags=re.MULTILINE)
+    section_body = (
+        section_tail[: len(match.group(0)) + next_heading.start()] if next_heading else section_tail
+    )
+    section_lower = section_body.lower()
+
+    if "- [ ]" not in section_body:
+        findings.append(
+            Finding(
+                "PR_TEMPLATE_CHECKBOXES_MISSING",
+                _rel(template_path, base_dir),
+                f"Seção `{REQUIRED_PR_TEMPLATE_SECTION}` deve conter itens de checklist (`- [ ]`).",
+            )
+        )
+
+    for marker, description in REQUIRED_PR_TEMPLATE_ITEMS:
+        if marker.lower() not in section_lower:
+            findings.append(
+                Finding(
+                    "PR_TEMPLATE_SECURITY_ITEM_MISSING",
+                    _rel(template_path, base_dir),
+                    f"Checklist de `{REQUIRED_PR_TEMPLATE_SECTION}` sem referência obrigatória a `{marker}` ({description}).",
+                )
+            )
+
+    return findings
+
+
 def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]:
-    """Executa todas as auditorias Cloud Security & SOC contra o diretório raiz informado."""
+    """Executa todas as auditorias Cloud Security, SOC e Arquitetura de Segurança contra o diretório raiz informado."""
     findings: list[Finding] = []
     findings.extend(
         audit_network_policy(
@@ -1251,6 +1446,8 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
             base=root,
         )
     )
+    findings.extend(audit_zero_trust_matrix(root, base=root))
+    findings.extend(audit_pr_security_template(root, base=root))
     return findings
 
 
@@ -1292,8 +1489,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL [{f.code}] {f.path}: {f.message}", file=sys.stderr)
     else:
         print(
-            "OK: Cloud Security & SOC verificado (NetworkPolicy default-deny, "
-            "IAM/SG least-privilege, Falco/SIEM e Prometheus SOC)."
+            "OK: Cloud Security, SOC e Arquitetura de Segurança verificados "
+            "(NetworkPolicy default-deny, IAM/SG least-privilege, Falco/SIEM, "
+            "Prometheus SOC, Matriz Zero-Trust/PKI/PQC e template de PR)."
         )
     return 1 if findings else 0
 
