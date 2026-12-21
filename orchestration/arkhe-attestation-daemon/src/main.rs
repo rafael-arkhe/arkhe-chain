@@ -11,12 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arkhe_attestation_daemon::{
     parse_expected_model_digest, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
     serve_unix_socket_with_shutdown, AttestationLedger, EvidentialService, EvidentialSigningKey,
-    FileAnchorStore, IsolatedAttestationService, PeerAuthPolicy, PersistedFormalState,
-    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
+    FileAnchorStore, IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy,
+    PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 
 #[derive(Debug, Parser)]
@@ -74,6 +74,9 @@ struct Args {
     /// Quando informado, exige `ModelAttestation` válido em modo fail-closed em toda requisição.
     #[arg(long = "expected-model-digest")]
     expected_model_digest: Option<String>,
+    /// Chaves públicas Ed25519 confiáveis (64 caracteres hex, repetível) autorizadas a assinar `active_adapters`.
+    #[arg(long = "trusted-adapter-pubkey")]
+    trusted_adapter_pubkeys: Vec<String>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -177,11 +180,40 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut service_inner = IsolatedAttestationService::new(signing_key, ledger, args.window_secs);
+    if !args.trusted_adapter_pubkeys.is_empty() && args.expected_model_digest.is_none() {
+        return Err(
+            "FAIL_CLOSED: --trusted-adapter-pubkey exige --expected-model-digest configurado"
+                .into(),
+        );
+    }
     if let Some(raw_digest) = args.expected_model_digest.as_deref() {
         let expected_digest = parse_expected_model_digest(raw_digest)?;
-        service_inner = service_inner.with_expected_model_digest(expected_digest)?;
+        let mut trusted_signers = Vec::with_capacity(args.trusted_adapter_pubkeys.len());
+        for raw_key in &args.trusted_adapter_pubkeys {
+            let bytes = hex::decode(raw_key.trim()).map_err(|err| {
+                format!("FAIL_CLOSED: --trusted-adapter-pubkey hexadecimal inválido: {err}")
+            })?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                "FAIL_CLOSED: --trusted-adapter-pubkey deve ter exatamente 32 bytes (64 caracteres hex)"
+                    .to_string()
+            })?;
+            let vk = VerifyingKey::from_bytes(&arr).map_err(|err| {
+                format!("FAIL_CLOSED: ponto Ed25519 inválido em --trusted-adapter-pubkey: {err}")
+            })?;
+            if vk.is_weak() {
+                return Err(
+                    "FAIL_CLOSED: chave Ed25519 de ordem fraca rejeitada em --trusted-adapter-pubkey"
+                        .into(),
+                );
+            }
+            trusted_signers.push(hex::encode(vk.to_bytes()));
+        }
+        let policy = ModelAttestationPolicy::with_expected_model_digest(expected_digest)?
+            .with_trusted_adapter_signers(trusted_signers);
+        service_inner = service_inner.with_model_attestation_policy(policy);
         tracing::info!(
             expected_model_digest = %expected_digest.to_hex(),
+            trusted_adapter_signers = args.trusted_adapter_pubkeys.len(),
             "verificação fail-closed de ModelAttestation habilitada via --expected-model-digest"
         );
     }
