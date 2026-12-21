@@ -139,18 +139,19 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self
     }
 
-    /// Configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
-    pub fn with_operational_envelope(mut self, envelope: BftOperationalEnvelope) -> Self {
-        self.bft.set_operational_envelope(envelope);
-        self
+    /// Valida e configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline,
+    /// falhando fechado com [`BftError::InvalidOperationalEnvelope`] caso alguma invariante
+    /// do envelope seja violada.
+    pub fn try_with_operational_envelope(
+        mut self,
+        envelope: BftOperationalEnvelope,
+    ) -> Result<Self, L4PipelineError> {
+        self.bft.try_set_operational_envelope(envelope)?;
+        Ok(self)
     }
 
     pub fn operational_envelope(&self) -> &BftOperationalEnvelope {
         self.bft.operational_envelope()
-    }
-
-    pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
-        self.bft.set_operational_envelope(envelope);
     }
 
     /// Valida e substitui o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline.
@@ -452,6 +453,12 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals`
     /// sem redefinir o estado de [`AgentReputationTracker`] (preservando cauções, cortes por
     /// equivocação e prazos probatórios).
+    ///
+    /// Preserva o piso mais restritivo de `min_active_validators` no
+    /// [`BftOperationalEnvelope`] (`prev_min.max(floor)`), entrando deterministamente em
+    /// [`BftRoundState::Hold`] (fail-closed) caso o novo `total_nodes` fique abaixo do piso
+    /// configurado pelo operador até reconfiguração explícita via
+    /// [`Self::try_set_operational_envelope`].
     pub fn advance_epoch(
         &mut self,
         byzantine_nodes: usize,

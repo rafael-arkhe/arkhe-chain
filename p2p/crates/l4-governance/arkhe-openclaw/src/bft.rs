@@ -1509,6 +1509,13 @@ impl BftConsensusSimulator {
     /// [`Self::next_epoch_validator_set`], limpando votos, certificados, jails,
     /// provas de equivocação e `admitted_proposals`, enquanto preserva intacto o
     /// `AgentReputationTracker` (cauções, cortes por equivocação e prazos probatórios).
+    ///
+    /// No [`BftOperationalEnvelope`], `min_active_validators` preserva o piso mais
+    /// restritivo entre o valor previamente configurado pelo operador e o piso mínimo
+    /// da nova época (`prev_min.max(floor)`). Caso `total_nodes` da nova época encolha
+    /// abaixo do piso exigido pelo operador, a nova época entra deterministamente em
+    /// [`BftRoundState::Hold`] (fail-closed) até reconfiguração explícita via
+    /// [`Self::try_set_operational_envelope`].
     pub(crate) fn rotate_epoch(
         &mut self,
         byzantine_nodes: usize,
@@ -1529,11 +1536,6 @@ impl BftConsensusSimulator {
     /// Retorna o [`BftOperationalEnvelope`] atualmente configurado no simulador.
     pub fn operational_envelope(&self) -> &BftOperationalEnvelope {
         &self.operational_envelope
-    }
-
-    /// Substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada e emissão de recibos.
-    pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
-        self.operational_envelope = envelope;
     }
 
     /// Valida e substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada,
@@ -1897,6 +1899,12 @@ impl BftConsensusSimulator {
     /// penalizados ou inelegíveis do novo `ValidatorSet`, enquanto preserva integralmente
     /// o `AgentReputationTracker` (bonds e histórico de slashing), o verificador RSI
     /// (`rsi_verifier` / `require_rsi_admission`) e `min_reputation_bps`.
+    ///
+    /// No [`BftOperationalEnvelope`], `min_active_validators` preserva o piso mais
+    /// restritivo (`prev_min.max(floor)`), entrando deterministamente em
+    /// [`BftRoundState::Hold`] (fail-closed) caso o novo `total_nodes` fique abaixo do
+    /// piso configurado pelo operador até reconfiguração explícita via
+    /// [`Self::try_set_operational_envelope`].
     #[cfg(test)]
     pub fn advance_epoch(self, byzantine_nodes: usize) -> Result<Self, BftError> {
         let next_validator_set = self.next_epoch_validator_set(byzantine_nodes)?;
