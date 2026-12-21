@@ -138,21 +138,36 @@ class HpaManifestTests(unittest.TestCase):
         if not helm:
             self.skipTest("helm binary not installed in local environment")
 
-        invalid_cases = [
-            (
-                "maxReplicas < minReplicas",
+        # maxReplicas < minReplicas is enforced fail-closed by templates/hpa.yaml
+        # (Helm 3's `helm lint` logs template `fail` calls as [INFO], while `helm template` exits non-zero).
+        bounds_res = subprocess.run(
+            [
+                *_helm_base_args(helm, "template", "aws"),
+                "--set",
+                "autoscaling.enabled=true",
+                "--set",
+                "autoscaling.minReplicas=5",
+                "--set",
+                "autoscaling.maxReplicas=3",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(
+            bounds_res.returncode,
+            0,
+            "helm template must fail closed for maxReplicas < minReplicas",
+        )
+        self.assertIn(
+            "autoscaling.maxReplicas (3) must be >= autoscaling.minReplicas (5)", bounds_res.stderr
+        )
+
+        # minReplicas < 1 is enforced fail-closed by values.schema.json (both helm lint and helm template).
+        for subcmd in ("lint", "template"):
+            min_res = subprocess.run(
                 [
-                    "--set",
-                    "autoscaling.enabled=true",
-                    "--set",
-                    "autoscaling.minReplicas=5",
-                    "--set",
-                    "autoscaling.maxReplicas=3",
-                ],
-            ),
-            (
-                "minReplicas < 1",
-                [
+                    *_helm_base_args(helm, subcmd, "aws"),
                     "--set",
                     "autoscaling.enabled=true",
                     "--set",
@@ -160,22 +175,15 @@ class HpaManifestTests(unittest.TestCase):
                     "--set",
                     "autoscaling.maxReplicas=5",
                 ],
-            ),
-        ]
-
-        for label, extra_args in invalid_cases:
-            for subcmd in ("lint", "template"):
-                res = subprocess.run(
-                    [*_helm_base_args(helm, subcmd, "aws"), *extra_args],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(
-                    res.returncode,
-                    0,
-                    f"helm {subcmd} must fail closed for {label}",
-                )
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                min_res.returncode,
+                0,
+                f"helm {subcmd} must fail closed for minReplicas < 1",
+            )
 
 
 if __name__ == "__main__":
