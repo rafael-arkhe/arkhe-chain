@@ -1199,9 +1199,19 @@ export class App {
   }
 
   async copyText(text: string, label: string): Promise<boolean> {
-    navigator.clipboard.writeText(text);
-    this.notifications.success(`${label} copiado!`);
-    return true;
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      this.notifications.error(`Não foi possível copiar ${label}. Verifique a permissão da área de transferência.`);
+      return false;
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+      this.notifications.success(`${label} copiado!`);
+      return true;
+    } catch {
+      this.notifications.error(`Não foi possível copiar ${label}. Verifique a permissão da área de transferência.`);
+      return false;
+    }
   }
 
   downloadPythonScript() {
