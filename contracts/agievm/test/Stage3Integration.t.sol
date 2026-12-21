@@ -391,6 +391,9 @@ contract Stage3IntegrationTest {
             PROPOSAL_HASH, MODEL_ID, 1, PROMPT, gate.safetyPlane().currentPolicyEpoch().epochId
         );
         bytes memory sig = _signEcdsa(EOA_PK, digest);
+        address guardianBeta = address(0x60A2D1A2);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, guardianBeta);
+        vm.prank(guardianBeta);
         safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
         _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.SAFETY_HOLD);
     }

@@ -69,6 +69,11 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc IGuardianHierarchy
+    function canPerformContainment(address account, ContainmentDomain) external view override returns (bool) {
+        return account == deployer;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
     function getProposalHoldState(bytes32 proposalHash) external view override returns (ProposalHoldState) {
         return _proposalHoldState[proposalHash];
     }

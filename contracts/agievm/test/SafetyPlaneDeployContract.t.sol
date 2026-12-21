@@ -24,6 +24,7 @@ contract SafetyPlaneDeployContractTest is Test {
     uint256 private constant WARDEN2_PK = 0x2222;
     uint256 private constant WARDEN3_PK = 0x3333;
     uint256 private constant SIGNER_PK = 0xB0B;
+    address private constant GUARDIAN_BETA = address(0x60A2D1A2);
     address private constant GUARDIAN_GAMMA = address(0x60A2D1A3);
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-stage0-v0.1.0");
@@ -94,6 +95,7 @@ contract SafetyPlaneDeployContractTest is Test {
             })
         );
         prodPlane.setModelAllowed(MODEL_ID, true);
+        prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
 
@@ -319,6 +321,8 @@ contract SafetyPlaneDeployContractTest is Test {
         uint256 windowId;
         if (!isStub) {
             SafetyPlane prod = SafetyPlane(address(plane));
+            _approveQuorum(prod, prod.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(gate))));
+            vm.prank(warden2);
             prod.setAuthorizedGate(address(gate));
             prod.setWindowConfig(3600, 10);
             windowId = block.timestamp / prod.windowDuration();
@@ -411,10 +415,12 @@ contract SafetyPlaneDeployContractTest is Test {
     function test_triumvirate_quorum_releases_hold_and_restores_execution() public {
         ActionGate gate = new ActionGate(prodPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
+        _approveQuorum(prodPlane, prodPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(gate))));
+        vm.prank(warden2);
         prodPlane.setAuthorizedGate(address(gate));
 
-        // Guardian AI GAMMA suspende proposta em HOLD imediatamente (fail-closed).
-        vm.prank(GUARDIAN_GAMMA);
+        // Guardian AI BETA (domínio PROPOSAL_AND_ATTENDANT) suspende proposta em HOLD imediatamente (fail-closed).
+        vm.prank(GUARDIAN_BETA);
         prodPlane.placeProposalHold(PROPOSAL_GATE_APPROVED, ReasonCodes.SAFETY_HOLD);
         assertEq(
             uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),

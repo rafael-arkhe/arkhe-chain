@@ -63,7 +63,6 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(deployer, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.commitAtomicPolicyEpoch(
             ISafetyPlane.AtomicPolicyEpoch({
                 epochId: 1,
@@ -84,6 +83,7 @@ contract DeployLocal is Script {
         registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
         gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(deployer, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
 
         SeamS6AxiomaticCore seamS6 = new SeamS6AxiomaticCore(CANONICAL_CONSTITUTIONAL_ROOT, deployer);
         gate.setSeamS6(seamS6);

@@ -66,8 +66,8 @@ contract SafetyPlaneVetoHashContractTest is Test {
             })
         );
         prodPlane.setModelAllowed(MODEL_ID, true);
-        prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
         prodPlane.setSignatureVerifier(ecdsaVerifier);
+        prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
 
         // 2. SafetyPlaneStub (Stage 0)
         stubPlane = new SafetyPlaneStub();

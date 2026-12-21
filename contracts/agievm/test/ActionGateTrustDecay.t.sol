@@ -81,7 +81,6 @@ contract ActionGateTrustDecayTest is Test {
                 activatedAt: 0
             })
         );
-        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
 
@@ -93,6 +92,7 @@ contract ActionGateTrustDecayTest is Test {
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce)
@@ -274,17 +274,24 @@ contract ActionGateTrustDecayTest is Test {
             uint64(block.timestamp + 30 days),
             keccak256("policy-doc-2")
         );
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 2,
-                policyId: POLICY_ID,
-                policyVersion: 2,
-                requireRegisteredClaim: false,
-                requireActionScope: false,
-                policyBundleHash: keccak256("policy-doc-2"),
-                activatedAt: 0
-            })
+        ISafetyPlane.AtomicPolicyEpoch memory epoch2 = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 2,
+            policyId: POLICY_ID,
+            policyVersion: 2,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: keccak256("policy-doc-2"),
+            activatedAt: 0
+        });
+        bytes32 epoch2Hash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(epoch2)), safetyPlane.recoveryNonce()
         );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(epoch2Hash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(epoch2Hash);
+        vm.prank(address(0x2002));
+        safetyPlane.commitAtomicPolicyEpoch(epoch2);
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
         ActionGate.GateResult memory rUnlisted = gate.executeAction(
@@ -682,6 +689,16 @@ contract ActionGateTrustDecayTest is Test {
 
         // 9e. Heartbeat expirado no SafetyPlane continua curto-circuitando com REJECTED_INDETERMINATE antes do trust check.
         safetyPlane.setHeartbeatRelayer(address(this));
+        bytes32 hbHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(),
+            keccak256(abi.encode(true, uint64(60))),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(hbHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(hbHash);
+        vm.prank(address(0x2002));
         safetyPlane.setHeartbeatConfig(true, 60);
         safetyPlane.recordHeartbeat(1, uint64(block.timestamp), keccak256("juno-xclock-hb-1"));
         vm.warp(block.timestamp + 120);
