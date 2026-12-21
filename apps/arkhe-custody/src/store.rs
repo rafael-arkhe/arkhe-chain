@@ -170,6 +170,7 @@ impl CustodyStore for PgCustodyStore {
             .bitcoin_anchor
             .as_ref()
             .map(|a| a.proof.confirmations as i32);
+        let saga_status = bundle.saga_status.map(|s| s.as_str());
 
         let mut tx =
             self.pool.begin().await.map_err(|e| {
@@ -195,11 +196,12 @@ impl CustodyStore for PgCustodyStore {
                 rekor_log_index,
                 bitcoin_txid,
                 bitcoin_confirmations,
+                saga_status,
                 bundle_json,
                 created_at_unix,
                 updated_at_unix
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(&bundle.receipt_id)
@@ -213,6 +215,7 @@ impl CustodyStore for PgCustodyStore {
         .bind(rekor_log_index)
         .bind(bitcoin_txid)
         .bind(bitcoin_confirmations)
+        .bind(saga_status)
         .bind(bundle_json)
         .bind(bundle.created_at_unix)
         .bind(bundle.created_at_unix)
@@ -292,6 +295,7 @@ impl CustodyStore for PgCustodyStore {
             .bitcoin_anchor
             .as_ref()
             .map(|a| a.proof.confirmations as i32);
+        let saga_status = bundle.saga_status.map(|s| s.as_str());
         let now = chrono::Utc::now().timestamp();
 
         let mut tx =
@@ -310,8 +314,9 @@ impl CustodyStore for PgCustodyStore {
             SET rekor_log_index = $3,
                 bitcoin_txid = $4,
                 bitcoin_confirmations = $5,
-                bundle_json = $6,
-                updated_at_unix = $7
+                saga_status = $6,
+                bundle_json = $7,
+                updated_at_unix = $8
             WHERE tenant_id = $1 AND receipt_id = $2
             "#,
         )
@@ -320,6 +325,7 @@ impl CustodyStore for PgCustodyStore {
         .bind(rekor_log_index)
         .bind(bitcoin_txid)
         .bind(bitcoin_confirmations)
+        .bind(saga_status)
         .bind(bundle_json)
         .bind(now)
         .execute(&mut *tx)
@@ -349,52 +355,35 @@ impl CustodyStore for PgCustodyStore {
             let guard = self.sweep_tenants.read().await;
             guard.iter().cloned().collect()
         };
-        let mut pending = Vec::new();
-        for tenant_id in tenants {
-            if pending.len() >= limit {
-                break;
-            }
-            let remaining = (limit - pending.len()) as i64;
-            let mut tx = self.pool.begin().await.map_err(|e| {
-                CustodyError::Storage(format!("begin custody unanchored sweep tx failed: {e}"))
-            })?;
-            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-                .bind(&tenant_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| CustodyError::Storage(format!("set app.tenant_id failed: {e}")))?;
+        if tenants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit_i32 = i32::try_from(limit).unwrap_or(i32::MAX);
+        let rows = sqlx::query(
+            r#"
+            SELECT tenant_id, receipt_id
+            FROM custody_batch_list_unanchored($1, $2, $3, $4)
+            "#,
+        )
+        .bind(&tenants)
+        .bind(require_rekor)
+        .bind(require_bitcoin)
+        .bind(limit_i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            CustodyError::Storage(format!("sweep unanchored custody records failed: {e}"))
+        })?;
 
-            let rows = sqlx::query(
-                r#"
-                SELECT receipt_id
-                FROM custody_records
-                WHERE tenant_id = $1
-                  AND (($2 AND rekor_log_index IS NULL) OR ($3 AND bitcoin_txid IS NULL))
-                  AND COALESCE(bundle_json->>'saga_status', '') NOT IN ('compensation_required', 'compensated')
-                ORDER BY created_at_unix ASC, receipt_id ASC
-                LIMIT $4
-                "#,
-            )
-            .bind(&tenant_id)
-            .bind(require_rekor)
-            .bind(require_bitcoin)
-            .bind(remaining)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| {
-                CustodyError::Storage(format!("sweep unanchored custody records failed: {e}"))
+        let mut pending = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tenant_id: String = row.try_get("tenant_id").map_err(|e| {
+                CustodyError::Storage(format!("decode tenant_id column failed: {e}"))
             })?;
-
-            tx.commit().await.map_err(|e| {
-                CustodyError::Storage(format!("commit custody unanchored sweep tx failed: {e}"))
+            let receipt_id: String = row.try_get("receipt_id").map_err(|e| {
+                CustodyError::Storage(format!("decode receipt_id column failed: {e}"))
             })?;
-
-            for row in rows {
-                let receipt_id: String = row.try_get("receipt_id").map_err(|e| {
-                    CustodyError::Storage(format!("decode receipt_id column failed: {e}"))
-                })?;
-                pending.push((tenant_id.clone(), receipt_id));
-            }
+            pending.push((tenant_id, receipt_id));
         }
         Ok(pending)
     }
