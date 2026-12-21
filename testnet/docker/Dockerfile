@@ -7,7 +7,10 @@ COPY . .
 RUN cargo build --locked --release --bin arkhe-chain
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 arkhe
 WORKDIR /app
 COPY --from=builder /usr/src/arkhe/target/release/arkhe-chain /usr/local/bin/arkhe-chain
+RUN chown -R arkhe:arkhe /app
+USER arkhe
 ENTRYPOINT ["/usr/local/bin/arkhe-chain"]

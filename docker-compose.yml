@@ -91,7 +91,7 @@ services:
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://otel-collector:4318/v1/metrics
     ports: ["127.0.0.1:8787:8787"]
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8787/readyz"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
       retries: 10
