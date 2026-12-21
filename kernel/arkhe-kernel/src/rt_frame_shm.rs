@@ -363,14 +363,14 @@ impl RtFrameShm {
             let slot = &self.slots[idx];
 
             if slot.sequence.load(Ordering::Acquire) != next_pos + 1 {
-                if self.producer_ticket.load(Ordering::Acquire) <= next_pos {
+                if !out.is_empty() || self.producer_ticket.load(Ordering::Acquire) <= next_pos {
                     break;
                 }
                 // Produtor já reivindicou `next_pos` e está concluindo a escrita das 20 palavras.
                 let mut spins = 0u32;
                 while slot.sequence.load(Ordering::Acquire) != next_pos + 1 {
                     spins = spins.saturating_add(1);
-                    if spins < 128 {
+                    if spins < 256 {
                         std::hint::spin_loop();
                     } else {
                         std::thread::yield_now();
