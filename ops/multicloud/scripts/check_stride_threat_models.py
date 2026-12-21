@@ -13,7 +13,10 @@ Audita mecanicamente os artefatos STRIDE canônicos em `docs/security/`:
    `Spoofing`, `Tampering`, `Repudiation`, `Information Disclosure`,
    `Denial of Service` e `Elevation of Privilege`.
 4. Existência física no repositório de todo caminho citado em `mitigation_ref`
-   e `verification_test` (suportando sufixos opcionais `::simbolo_ou_teste`).
+   e `verification_test`, validando também a presença real do símbolo quando o
+   sufixo `::simbolo` estiver presente (fail-closed com `STRIDE_SYMBOL_NOT_FOUND`).
+5. Validação opcional de `external_refs` prefixados com `quadratic-agi/` quando
+   `--quadratic-agi-root` for informado, aplicando a mesma regra de arquivo + `::simbolo`.
 """
 
 from __future__ import annotations
@@ -93,22 +96,52 @@ def _normalize_ref_list(value: Any) -> list[str] | None:
     return None
 
 
-def _validate_repo_ref(ref: str, repo_root: Path) -> tuple[bool, str]:
-    """Valida que um caminho citado em `mitigation_ref`/`verification_test` existe no repo."""
-    file_part = ref.split("::", 1)[0].strip()
+def _validate_repo_ref(ref: str, repo_root: Path) -> tuple[bool, str, str | None]:
+    """Valida que um caminho (e opcionalmente `::simbolo`) existe no repositório."""
+    has_symbol = "::" in ref
+    if has_symbol:
+        file_part, symbol_part = ref.split("::", 1)
+        file_part = file_part.strip()
+        symbol = symbol_part.strip()
+    else:
+        file_part = ref.strip()
+        symbol = ""
+
     if not file_part:
-        return False, "referência vazia"
+        return False, "referência vazia", None
 
     rel_path = Path(file_part)
     if rel_path.is_absolute() or file_part.startswith("/"):
-        return False, f"caminho absoluto não permitido: `{ref}`"
+        return False, f"caminho absoluto não permitido: `{ref}`", None
     if ".." in rel_path.parts:
-        return False, f"path traversal (`..`) não permitido: `{ref}`"
+        return False, f"path traversal (`..`) não permitido: `{ref}`", None
 
     resolved = repo_root / rel_path
     if not resolved.exists():
-        return False, f"caminho inexistente no repositório: `{file_part}` (ref: `{ref}`)"
-    return True, ""
+        return False, f"caminho inexistente no repositório: `{file_part}` (ref: `{ref}`)", None
+
+    if has_symbol:
+        if not symbol:
+            return (
+                False,
+                f"símbolo vazio após `::` em `{ref}`",
+                STRIDE_SYMBOL_NOT_FOUND,
+            )
+        if not resolved.is_file():
+            return (
+                False,
+                f"caminho `{file_part}` não é um arquivo para validar o símbolo `{symbol}` (ref: `{ref}`)",
+                STRIDE_SYMBOL_NOT_FOUND,
+            )
+        content = resolved.read_text(encoding="utf-8", errors="replace")
+        if re.search(rf"\b{re.escape(symbol)}\b", content) is None:
+            return (
+                False,
+                f"símbolo `{symbol}` não encontrado em `{file_part}` (ref: `{ref}`)",
+                STRIDE_SYMBOL_NOT_FOUND,
+            )
+
+    return True, "", None
 
 
 def audit_stride_threat_model(
@@ -118,7 +151,6 @@ def audit_stride_threat_model(
     quadratic_agi_root: Path | None = None,
 ) -> list[Finding]:
     """Audita um único documento de threat model STRIDE em modo fail-closed."""
-    _ = quadratic_agi_root
     rel_doc = _rel(doc_path, repo_root)
     if not doc_path.is_file():
         return [
@@ -315,15 +347,42 @@ def audit_stride_threat_model(
                 )
                 continue
             for ref in refs:
-                ok, reason = _validate_repo_ref(ref, repo_root)
+                ok, reason, error_code = _validate_repo_ref(ref, repo_root)
                 if not ok:
                     findings.append(
                         Finding(
-                            code=missing_code,
+                            code=error_code or missing_code,
                             path=rel_doc,
                             message=f"{threat_label}.{ref_field}: {reason}",
                         )
                     )
+
+    if quadratic_agi_root is not None and "external_refs" in payload:
+        raw_ext = payload.get("external_refs")
+        if raw_ext != []:
+            ext_refs = _normalize_ref_list(raw_ext)
+            if ext_refs is None:
+                findings.append(
+                    Finding(
+                        code="STRIDE_FIELD_MISSING",
+                        path=rel_doc,
+                        message="Campo `external_refs` deve ser uma lista de strings não vazias.",
+                    )
+                )
+            else:
+                for ext_ref in ext_refs:
+                    if not ext_ref.startswith("quadratic-agi/"):
+                        continue
+                    inner_ref = ext_ref[len("quadratic-agi/") :]
+                    ok, reason, error_code = _validate_repo_ref(inner_ref, quadratic_agi_root)
+                    if not ok:
+                        findings.append(
+                            Finding(
+                                code=error_code or STRIDE_EXTERNAL_REF_NOT_FOUND,
+                                path=rel_doc,
+                                message=f"external_refs (`{ext_ref}`): {reason}",
+                            )
+                        )
 
     for category in REQUIRED_STRIDE_CATEGORIES:
         if category not in covered_categories:
