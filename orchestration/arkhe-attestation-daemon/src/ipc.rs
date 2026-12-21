@@ -1046,6 +1046,12 @@ async fn handle_connection(
                                     AttestationIpcErrorCode::CoiViolation,
                                     err.to_string(),
                                 ),
+                                Err(err @ VerifierError::ModelAttestationRejected(_)) => {
+                                    AttestationIpcResponse::fail_closed(
+                                        AttestationIpcErrorCode::ModelAttestationRejected,
+                                        err.to_string(),
+                                    )
+                                }
                                 Err(err) => AttestationIpcResponse::fail_closed(
                                     AttestationIpcErrorCode::AttestationRejected,
                                     err.to_string(),

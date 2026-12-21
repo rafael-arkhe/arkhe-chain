@@ -381,6 +381,9 @@ impl IsolatedAttestationService {
         })?;
         ocsp_envelope.validate(now_epoch)?;
 
+        // 1c. Validar ModelAttestation (base_model_sha256, adaptadores Ed25519 e memory_patch_guard).
+        self.validate_model_attestation(req)?;
+
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self
             .ledger
@@ -475,6 +478,12 @@ impl IsolatedAttestationService {
         };
         SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))
+    }
+
+    fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
+        self.model_attestation_policy
+            .verify_optional(req.model_attestation.as_ref())
+            .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
     }
 
     fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {

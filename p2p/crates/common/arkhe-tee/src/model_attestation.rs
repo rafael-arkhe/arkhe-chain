@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::types::Digest32;
+use crate::report_data::derive_report_data_with_domain;
+use crate::types::{Digest32, ReportData64};
+#[cfg(feature = "tdx")]
+use crate::{error::TeeError, error::TeeResult, quote_meta::TdxQuoteMetadata};
 
 /// Prefixo de separação de domínio para o resumo canônico de [`ModelAttestation`].
 pub const MODEL_ATTESTATION_DOMAIN: &[u8] = b"ARKHE-MODEL-ATTESTATION-V1";
@@ -395,6 +398,38 @@ pub fn parse_expected_model_digest(raw: &str) -> Result<Digest32, ModelAttestati
     }
 
     Ok(digest)
+}
+
+/// Deriva o campo `report_data` de 64 bytes vinculando o resumo canônico de [`ModelAttestation`]
+/// ao domínio [`MODEL_ATTESTATION_DOMAIN`] para inclusão em quotes TDX/SGX.
+#[must_use]
+pub fn derive_model_attestation_report_data(attestation: &ModelAttestation) -> ReportData64 {
+    let digest = attestation.digest();
+    ReportData64::from(derive_report_data_with_domain(
+        MODEL_ATTESTATION_DOMAIN,
+        digest.as_bytes(),
+    ))
+}
+
+/// Verifica em modo fail-closed uma [`ModelAttestation`] contra a política configurada e
+/// comprova que o `report_data` do quote TDX corresponde exatamente ao resumo derivado.
+#[cfg(feature = "tdx")]
+pub fn verify_model_attestation_quote(
+    meta: &TdxQuoteMetadata,
+    attestation: &ModelAttestation,
+    policy: &ModelAttestationPolicy,
+) -> TeeResult<()> {
+    attestation
+        .verify(policy)
+        .map_err(TeeError::verification_failed)?;
+    let expected = derive_model_attestation_report_data(attestation);
+    if meta.report_data != expected {
+        return Err(TeeError::ReportDataMismatch {
+            expected: expected.to_hex(),
+            observed: meta.report_data.to_hex(),
+        });
+    }
+    Ok(())
 }
 
 fn decode_verifying_key(
