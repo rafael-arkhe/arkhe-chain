@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateRecoveryPasswordPair } from '../lib/client.ts';
+import { shouldSubmitAssistantShortcut, validateRecoveryPasswordPair } from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -1072,5 +1072,97 @@ test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de de
   assert.ok(
     editorDraftsCss.includes('.library-tools-actions .button:focus-visible'),
     'editor-drafts.css deve manter foco visível :focus-visible na barra de ações',
+  );
+});
+
+test('assistente copy response and keyboard submit', () => {
+  // 1. Contrato puro de detecção de atalho Ctrl+Enter / Cmd+Enter
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', ctrlKey: true }, { busy: false, prompt: 'Explique integridade.' }),
+    true,
+    'Ctrl+Enter com prompt preenchido e fora de carregamento deve autorizar envio',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', metaKey: true }, { busy: false, prompt: 'Explique integridade.' }),
+    true,
+    'Cmd+Enter com prompt preenchido e fora de carregamento deve autorizar envio',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter' }, { busy: false, prompt: 'Explique integridade.' }),
+    false,
+    'Enter simples sem modificador deve manter quebra de linha no textarea',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', shiftKey: true }, { busy: false, prompt: 'Explique integridade.' }),
+    false,
+    'Shift+Enter deve manter quebra de linha no textarea',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', ctrlKey: true, altKey: true }, { busy: false, prompt: 'Explique integridade.' }),
+    false,
+    'Ctrl+Alt+Enter não deve disparar envio acidental',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', ctrlKey: true, isComposing: true }, { busy: false, prompt: 'Explique integridade.' }),
+    false,
+    'Ctrl+Enter durante composição IME não deve disparar envio',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', ctrlKey: true }, { busy: true, prompt: 'Explique integridade.' }),
+    false,
+    'Ctrl+Enter durante carregamento (busy) não deve permitir envio duplicado',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', metaKey: true }, { busy: true, prompt: 'Explique integridade.' }),
+    false,
+    'Cmd+Enter durante carregamento (busy) não deve permitir envio duplicado',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'Enter', ctrlKey: true }, { busy: false, prompt: '   \n\t  ' }),
+    false,
+    'Ctrl+Enter com prompt vazio ou apenas espaços não deve disparar envio',
+  );
+  assert.equal(
+    shouldSubmitAssistantShortcut({ key: 'a', ctrlKey: true }, { busy: false, prompt: 'Explique integridade.' }),
+    false,
+    'Outros atalhos com Ctrl não devem disparar envio',
+  );
+
+  // 2. Contrato consumidor em app/assistente/page.tsx: CopyButton acessível por resposta do assistente
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.match(
+    assistenteSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]\.\.\/\.\.\/components\/copy-button['"]/,
+    '/assistente deve importar CopyButton de ../../components/copy-button',
+  );
+  assert.match(
+    assistenteSrc,
+    /message\.role\s*===\s*'assistant'[\s\S]*?<CopyButton[\s\S]*?value=\{message\.text\}[\s\S]*?label="Copiar resposta"[\s\S]*?ariaLabel=/,
+    '/assistente deve renderizar CopyButton vinculado a message.text com label="Copiar resposta" e ariaLabel acessível em cada resposta do assistente',
+  );
+
+  // 3. Contrato consumidor em app/assistente/page.tsx: envio rápido via onKeyDown com Ctrl/Cmd+Enter
+  assert.match(
+    assistenteSrc,
+    /import\s*\{[^}]*\bshouldSubmitAssistantShortcut\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/assistente deve importar shouldSubmitAssistantShortcut de @/lib/client',
+  );
+  assert.match(
+    assistenteSrc,
+    /shouldSubmitAssistantShortcut\([\s\S]*?event\.ctrlKey[\s\S]*?event\.metaKey[\s\S]*?\{\s*busy,\s*prompt\s*\}/,
+    '/assistente deve validar Ctrl/Cmd+Enter via shouldSubmitAssistantShortcut respeitando busy e prompt',
+  );
+  assert.match(
+    assistenteSrc,
+    /<textarea[\s\S]*?onKeyDown=\{handlePromptKeyDown\}/,
+    '/assistente deve conectar onKeyDown={handlePromptKeyDown} ao textarea do prompt',
+  );
+  assert.ok(
+    assistenteSrc.includes('event.preventDefault()') && assistenteSrc.includes('requestSubmit()'),
+    '/assistente deve chamar event.preventDefault() e requestSubmit() ao acionar Ctrl/Cmd+Enter',
+  );
+  assert.ok(
+    assistenteSrc.includes('Ctrl+Enter') && assistenteSrc.includes('Cmd+Enter'),
+    '/assistente deve exibir dica discreta de atalho Ctrl+Enter / Cmd+Enter junto ao botão de envio',
   );
 });

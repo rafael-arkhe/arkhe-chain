@@ -281,3 +281,24 @@ export async function readGovernancePemFile(
     return { ok: false, error: 'Não foi possível ler a chave PEM selecionada.' };
   }
 }
+
+export type AssistantShortcutEventLike = {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+};
+
+export function shouldSubmitAssistantShortcut(
+  event: AssistantShortcutEventLike,
+  state: { busy: boolean; prompt: string },
+): boolean {
+  if (event.isComposing) return false;
+  if (event.key !== 'Enter') return false;
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (event.altKey) return false;
+  if (state.busy) return false;
+  return state.prompt.trim().length > 0;
+}
