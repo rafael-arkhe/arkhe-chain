@@ -1714,4 +1714,102 @@ describe('App (Arkhe Preflight Studio)', () => {
       (window as unknown as {AudioContext?: unknown}).AudioContext = originalAudioContext;
     }
   });
+
+  it('does not show success notification and reports error when clipboard writeText fails or is unavailable', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const setClipboard = (value: unknown) => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value,
+        configurable: true,
+        writable: true,
+      });
+    };
+
+    try {
+      const successSpy = vi.spyOn(app.notifications, 'success');
+      const errorSpy = vi.spyOn(app.notifications, 'error');
+
+      // 1) writeText rejects (e.g., permission denied)
+      const rejectingWriteText = vi.fn().mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+      setClipboard({writeText: rejectingWriteText});
+
+      const rejectedResult = await app.copyText('pubkey-123', 'Chave Pública');
+      expect(rejectedResult).toBe(false);
+      expect(rejectingWriteText).toHaveBeenCalledWith('pubkey-123');
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Não foi possível copiar Chave Pública. Verifique a permissão da área de transferência.'
+      );
+
+      successSpy.mockClear();
+      errorSpy.mockClear();
+      rejectingWriteText.mockClear();
+
+      const rejectedCliResult = await app.copyCliText();
+      expect(rejectedCliResult).toBe(false);
+      expect(rejectingWriteText).toHaveBeenCalledWith(app.generateCliOutput());
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Não foi possível copiar Saída do terminal CLI. Verifique a permissão da área de transferência.'
+      );
+
+      // 2) navigator.clipboard unavailable
+      successSpy.mockClear();
+      errorSpy.mockClear();
+      setClipboard(undefined);
+
+      const unavailableResult = await app.copyText('pubkey-123', 'Chave Pública');
+      expect(unavailableResult).toBe(false);
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Não foi possível copiar Chave Pública. Verifique a permissão da área de transferência.'
+      );
+
+      successSpy.mockClear();
+      errorSpy.mockClear();
+
+      const unavailableCliResult = await app.copyCliText();
+      expect(unavailableCliResult).toBe(false);
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Não foi possível copiar Saída do terminal CLI. Verifique a permissão da área de transferência.'
+      );
+
+      // 3) writeText resolves: success notification only after promise resolves
+      successSpy.mockClear();
+      errorSpy.mockClear();
+      let resolveWrite!: () => void;
+      const deferredWriteText = vi.fn(
+        () =>
+          new Promise<void>(resolve => {
+            resolveWrite = resolve;
+          })
+      );
+      setClipboard({writeText: deferredWriteText});
+
+      const pendingCopy = app.copyText('pubkey-456', 'Chave Pública');
+      expect(successSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      resolveWrite();
+      const resolvedResult = await pendingCopy;
+      expect(resolvedResult).toBe(true);
+      expect(deferredWriteText).toHaveBeenCalledWith('pubkey-456');
+      expect(successSpy).toHaveBeenCalledWith('Chave Pública copiado!');
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+      } else {
+        delete (navigator as unknown as {clipboard?: unknown}).clipboard;
+      }
+    }
+  });
 });
