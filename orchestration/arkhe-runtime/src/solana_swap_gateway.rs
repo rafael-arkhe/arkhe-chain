@@ -39,8 +39,8 @@ use arkhe_verify_core::solana_swap::{
     reconcile_solana_confirmation, AddressLookupTableSnapshot, CompiledMessageV0Artifact,
     EvaluationContext, OnChainConfirmationEvidence, OnChainReconciliationReport, Raw0xSwapPayload,
     SolanaSwapEvaluation, SolanaSwapPolicy, RECON_CONFIRMED_WITHIN_POLICY,
-    RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, VERDICT_BLOCKED,
-    VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
+    RECON_INSUFFICIENT_CONFIRMATION, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    TX_PACKET_SIZE_EXCEEDED, VERDICT_BLOCKED, VERDICT_ELIGIBLE, VERDICT_INCONCLUSIVE,
 };
 use arkhe_verify_core::swap_guard_program::{
     build_guard_bracket_instructions, is_trusted_spl_token_program, parse_spl_token_account_full,
@@ -72,6 +72,7 @@ pub const SWAP_RECEIPT_SCHEMA: &str = "arkhe-zerox-decision-receipt/v1";
 pub const SWAP_CHECKPOINT_SCHEMA: &str = "arkhe-solana-swap-checkpoint/v1";
 pub const SWAP_CONFIRMATION_SCHEMA: &str = "arkhe-solana-swap-confirmation/v1";
 pub const RUST_SWAP_AUTHORITY: &str = "arkhe-verify-core/solana_swap/v1";
+pub const SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT: &str = "SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT";
 
 pub type ClockFn = dyn Fn() -> i64 + Send + Sync;
 
@@ -1205,6 +1206,10 @@ fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -
     HttpApiError::new(status, locale, code, key)
 }
 
+fn is_tx_size_exceeded_error(err: &str) -> bool {
+    err.contains(TX_PACKET_SIZE_EXCEEDED) || err.contains("exceeds 1232-byte limit")
+}
+
 fn authenticate(
     headers: &HeaderMap,
     state: &SolanaSwapGatewayState,
@@ -1424,13 +1429,23 @@ async fn evaluate_swap_internal(
                             &normalized_payload,
                             &alts,
                         )
-                        .map_err(|_| {
-                            swap_err(
-                                StatusCode::BAD_REQUEST,
-                                locale,
-                                "SWAP_MESSAGE_V0_COMPILE_FAILED",
-                                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
-                            )
+                        .map_err(|err| {
+                            if is_tx_size_exceeded_error(&err) {
+                                swap_err(
+                                    StatusCode::BAD_REQUEST,
+                                    locale,
+                                    SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+                                    "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+                                )
+                                .with_field("detail", Value::String(err))
+                            } else {
+                                swap_err(
+                                    StatusCode::BAD_REQUEST,
+                                    locale,
+                                    "SWAP_MESSAGE_V0_COMPILE_FAILED",
+                                    "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+                                )
+                            }
                         })?
                         .compiled_message_bytes
                     }
@@ -1450,13 +1465,23 @@ async fn evaluate_swap_internal(
                     swap_instructions_payload: normalized_payload,
                 };
 
-                evaluate_message_v0(&compiled_bytes, &ctx).map_err(|_| {
-                    swap_err(
-                        StatusCode::BAD_REQUEST,
-                        locale,
-                        "SWAP_MESSAGE_V0_EVAL_FAILED",
-                        "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
-                    )
+                evaluate_message_v0(&compiled_bytes, &ctx).map_err(|err| {
+                    if is_tx_size_exceeded_error(&err) {
+                        swap_err(
+                            StatusCode::BAD_REQUEST,
+                            locale,
+                            SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+                            "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
+                        )
+                        .with_field("detail", Value::String(err))
+                    } else {
+                        swap_err(
+                            StatusCode::BAD_REQUEST,
+                            locale,
+                            "SWAP_MESSAGE_V0_EVAL_FAILED",
+                            "http.error.SWAP_MESSAGE_V0_EVAL_FAILED",
+                        )
+                    }
                 })
             })
             .await
@@ -2195,13 +2220,23 @@ async fn compile_message_http(
         &normalized,
         &req.address_lookup_tables,
     )
-    .map_err(|_| {
-        swap_err(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "SWAP_MESSAGE_V0_COMPILE_FAILED",
-            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
-        )
+    .map_err(|err| {
+        if is_tx_size_exceeded_error(&err) {
+            swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+            )
+            .with_field("detail", Value::String(err))
+        } else {
+            swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "SWAP_MESSAGE_V0_COMPILE_FAILED",
+                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+            )
+        }
     })?;
     Ok(Json(artifact))
 }
@@ -3844,13 +3879,23 @@ async fn wrap_with_guard_http(
         &wrapped_payload,
         &req.address_lookup_tables,
     )
-    .map_err(|_| {
-        swap_err(
-            StatusCode::BAD_REQUEST,
-            locale,
-            "SWAP_MESSAGE_V0_COMPILE_FAILED",
-            "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
-        )
+    .map_err(|err| {
+        if is_tx_size_exceeded_error(&err) {
+            swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                SWAP_TX_SIZE_EXCEEDS_SOLANA_LIMIT,
+                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+            )
+            .with_field("detail", Value::String(err))
+        } else {
+            swap_err(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "SWAP_MESSAGE_V0_COMPILE_FAILED",
+                "http.error.SWAP_MESSAGE_V0_COMPILE_FAILED",
+            )
+        }
     })?;
 
     Ok(Json(json!({
@@ -3866,6 +3911,7 @@ async fn wrap_with_guard_http(
         "sha256": artifact.sha256,
         "blake3": artifact.blake3,
         "byteLength": artifact.byte_length,
+        "serializedTxByteLength": artifact.serialized_tx_byte_length,
         "staticAccountCount": artifact.static_account_count,
         "altLookupCount": artifact.alt_lookup_count,
     })))

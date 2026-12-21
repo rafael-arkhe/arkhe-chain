@@ -148,6 +148,9 @@ python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_architecture.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py
+python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+python3 scripts/check_sensitive_port_exposure.py
+python3 scripts/check_sql_migrations_zero_downtime.py
 python3 tools/scripts/check_repo_hygiene.py
 python3 scripts/check_evm_artifacts.py
 python3 scripts/check_feature_backlog.py
@@ -158,6 +161,9 @@ python3 scripts/check_formal_lockfile.py
 python3 scripts/check_python_undefined_names.py
 python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
+python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+python3 scripts/check_sensitive_port_exposure.py
+python3 scripts/check_sql_migrations_zero_downtime.py
 
 # Build local do wheel PyO3 arkhe-native e execução dos testes do runtime cognitivo e conformidade humanoide
 python3 -m pip install maturin pytest numpy blake3 cryptography

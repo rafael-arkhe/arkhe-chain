@@ -142,20 +142,20 @@ def test_attestation_ed25519_and_mldsa65_and_solidity_layer():
         "agent_identity": agent_identity,
         "mmr_root": mmr_root,
         "trust_root_id": trust_root_id,
-        "signatures": [
-            sign_ovb_bundle(
-                agent_identity,
-                mmr_root,
-                trust_root_id,
-                secret_key=ed_sk,
-                public_key=ed_pk,
-                scheme="ed25519",
-            )
-        ],
+        "signatures": ["sig-1"],
     }
-    report = verify_ovb_bundle(ovb, creator_key_id="creator", trusted_keys=[ed_pk])
+    assert verify_ovb_bundle(ovb, creator_key_id="creator")["ok"] is False
+    assert (
+        verify_ovb_bundle(ovb, creator_key_id="creator", allow_unsigned_dryrun=True)["ok"] is True
+    )
+    signed_ovb = dict(ovb)
+    signed_ovb["trust_root_id"] = "rekor:prod:" + arkhe_native.blake3_hex(mmr_root.encode())
+    signed_ovb["signatures"] = [
+        sign_ovb_bundle(signed_ovb, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    ]
+    report = verify_ovb_bundle(signed_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
     assert report["ok"] is True
-    assert report["signatures_ok"] is True
+    assert report["signature_ok"] is True
     assert report["mmr_root_ok"] is True
 
 

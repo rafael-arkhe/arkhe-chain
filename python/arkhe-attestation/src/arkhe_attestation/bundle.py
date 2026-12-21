@@ -14,7 +14,6 @@ try:
     from arkhe_native import (
         MmrV2,
         blake3_hex,
-        derive_ed25519_public_key,
         sign_ed25519,
         sign_mldsa65,
         verify_ed25519,
@@ -23,31 +22,29 @@ try:
 except ImportError:
     MmrV2 = None  # type: ignore[assignment]
     blake3_hex = None  # type: ignore[assignment]
-    derive_ed25519_public_key = None  # type: ignore[assignment]
     sign_ed25519 = None  # type: ignore[assignment]
     sign_mldsa65 = None  # type: ignore[assignment]
     verify_ed25519 = None  # type: ignore[assignment]
     verify_mldsa65 = None  # type: ignore[assignment]
 
 BUNDLE_VERSION = 1
-OVB_SIGNING_DOMAIN = "AKG:OVB:v1"
-_SCHEME_ED25519 = "ed25519"
-_SCHEME_MLDSA65 = "ml-dsa-65"
+DRYRUN_TRUST_ROOT_PREFIX = "rekor:dryrun:"
+OVB_SIGNATURE_DOMAIN = b"AKG:OVB:SIG:v1\0"
 
 
 class OvbSignature(TypedDict):
     """Assinatura criptográfica verificável sobre o domínio canônico do OVB."""
 
-    scheme: str
+    algorithm: str
     public_key: str
     signature: str
 
 
 class OvbVerificationReport(TypedDict):
-    """Contrato canônico tipado retornado por `verify_ovb_bundle()`."""
+    """Contrato estruturado de retorno de `verify_ovb_bundle()`."""
 
     ok: bool
-    errors: list[str]
+    profile: str
     nodes_verified: int
     allows: int
     rejects: int
@@ -58,8 +55,9 @@ class OvbVerificationReport(TypedDict):
     parent_chain_ok: bool
     content_bound_to_chain: bool
     node_ids_recomputed_ok: bool
-    signatures_ok: bool
+    signature_ok: bool
     checks: dict[str, bool]
+    errors: list[str]
 
 
 def _require_blake3():
@@ -74,75 +72,9 @@ def _require_mmr():
     return MmrV2
 
 
-def _require_signature_kernel():
-    if (
-        verify_ed25519 is None
-        or verify_mldsa65 is None
-        or sign_ed25519 is None
-        or sign_mldsa65 is None
-        or derive_ed25519_public_key is None
-    ):
-        raise RuntimeError(
-            "kernel nativo arkhe_native indisponível (verificadores de assinatura ausentes)"
-        )
-    return (
-        derive_ed25519_public_key,
-        sign_ed25519,
-        sign_mldsa65,
-        verify_ed25519,
-        verify_mldsa65,
-    )
-
-
-def _normalize_scheme(scheme: str) -> str:
-    normalized = scheme.strip().lower()
-    if normalized == _SCHEME_ED25519:
-        return _SCHEME_ED25519
-    if normalized in (_SCHEME_MLDSA65, "mldsa65"):
-        return _SCHEME_MLDSA65
-    raise ValueError(f"esquema de assinatura OVB não suportado: {scheme!r}")
-
-
 def _hash_text(value: str | bytes) -> str:
     raw = value.encode("utf-8") if isinstance(value, str) else value
     return _require_blake3()(raw)
-
-
-def ovb_signing_message(
-    agent_identity: str,
-    mmr_root: str,
-    trust_root_id: str,
-) -> bytes:
-    """Constrói o domínio canônico assinado de um OVB (`agent_identity || mmr_root || trust_root_id`)."""
-    return f"{OVB_SIGNING_DOMAIN}|{agent_identity}|{mmr_root}|{trust_root_id}".encode()
-
-
-def sign_ovb_bundle(
-    agent_identity: str,
-    mmr_root: str,
-    trust_root_id: str,
-    *,
-    secret_key: bytes,
-    public_key: bytes | None = None,
-    scheme: str = _SCHEME_ED25519,
-) -> OvbSignature:
-    """Assina o domínio canônico do OVB via `arkhe-native` (Ed25519 ou ML-DSA-65)."""
-    derive_ed_pk, sign_ed, sign_pq, _, _ = _require_signature_kernel()
-    normalized = _normalize_scheme(scheme)
-    message = ovb_signing_message(agent_identity, mmr_root, trust_root_id)
-    if normalized == _SCHEME_ED25519:
-        pk_bytes = derive_ed_pk(secret_key) if public_key is None else public_key
-        sig_bytes = sign_ed(secret_key, message)
-    else:
-        if public_key is None:
-            raise ValueError("public_key é obrigatório para assinaturas ml-dsa-65")
-        pk_bytes = public_key
-        sig_bytes = sign_pq(secret_key, message)
-    return {
-        "scheme": normalized,
-        "public_key": pk_bytes.hex(),
-        "signature": sig_bytes.hex(),
-    }
 
 
 def build_wormgraph_node(
@@ -199,94 +131,212 @@ def compute_ovb_mmr_root(leaves: Sequence[bytes | str]) -> str:
     return mmr.root_hex()
 
 
-def _parse_trusted_keys(trusted_keys: Sequence[bytes | str] | None) -> list[bytes] | None:
+def ovb_signing_message(ovb: Mapping[str, Any]) -> bytes:
+    """Constrói a mensagem canônica com separação de domínio para assinatura de OVB."""
+    payload = json.dumps(
+        {
+            "bundle_version": ovb["bundle_version"],
+            "agent_identity": ovb["agent_identity"],
+            "mmr_root": ovb["mmr_root"],
+            "trust_root_id": ovb["trust_root_id"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return OVB_SIGNATURE_DOMAIN + payload
+
+
+def sign_ovb_bundle(
+    ovb: Mapping[str, Any],
+    *,
+    algorithm: str,
+    secret_key: bytes,
+    public_key: bytes,
+) -> OvbSignature:
+    """Assina um OVB com `arkhe-native` (`ed25519` ou `ml-dsa-65`) e retorna entrada de assinatura."""
+    alg = algorithm.strip().lower()
+    msg = ovb_signing_message(ovb)
+    if alg == "ed25519":
+        if sign_ed25519 is None:
+            raise RuntimeError("kernel nativo arkhe_native indisponível (sign_ed25519 ausente)")
+        sig = sign_ed25519(secret_key, msg)
+        norm_alg = "ed25519"
+    elif alg in ("ml-dsa-65", "mldsa65"):
+        if sign_mldsa65 is None:
+            raise RuntimeError("kernel nativo arkhe_native indisponível (sign_mldsa65 ausente)")
+        sig = sign_mldsa65(secret_key, msg)
+        norm_alg = "ml-dsa-65"
+    else:
+        raise ValueError(f"algoritmo de assinatura OVB não suportado: {algorithm!r}")
+    return {
+        "algorithm": norm_alg,
+        "public_key": public_key.hex(),
+        "signature": sig.hex(),
+    }
+
+
+def _require_verify_ed25519():
+    if verify_ed25519 is None:
+        raise RuntimeError("kernel nativo arkhe_native indisponível (verify_ed25519 ausente)")
+    return verify_ed25519
+
+
+def _require_verify_mldsa65():
+    if verify_mldsa65 is None:
+        raise RuntimeError("kernel nativo arkhe_native indisponível (verify_mldsa65 ausente)")
+    return verify_mldsa65
+
+
+def _decode_bytes_field(value: Any) -> bytes | None:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_trusted_keys(trusted_keys: Sequence[bytes] | None) -> list[bytes] | None:
     if trusted_keys is None:
         return None
-    parsed: list[bytes] = []
+    if isinstance(trusted_keys, (str, bytes, bytearray)) or not isinstance(trusted_keys, Sequence):
+        return None
+    normalized: list[bytes] = []
     for key in trusted_keys:
-        if isinstance(key, bytes):
-            parsed.append(key)
-        elif isinstance(key, str):
-            parsed.append(bytes.fromhex(key))
-        else:
-            raise TypeError(f"chave confiável inválida: {type(key).__name__}")
-    return parsed
+        if not isinstance(key, bytes) or len(key) == 0:
+            return None
+        normalized.append(key)
+    return normalized if normalized else None
 
 
-def _verify_ovb_signatures(
-    signatures: Any,
-    *,
-    agent_identity: str,
-    mmr_root: str,
-    trust_root_id: str,
-    trusted_keys: Sequence[bytes | str] | None = None,
+def _verify_cryptographic_signatures(
+    ovb: Mapping[str, Any],
+    signatures: Sequence[Any],
+    trusted_keys: Sequence[bytes] | None,
 ) -> tuple[bool, list[str]]:
-    """Valida criptograficamente todas as assinaturas do OVB (fail-closed)."""
-    _, _, _, verify_ed, verify_pq = _require_signature_kernel()
-    errors: list[str] = []
-    if (
-        not isinstance(signatures, Sequence)
-        or isinstance(signatures, (str, bytes, bytearray))
-        or len(signatures) == 0
-    ):
-        return False, ["signatures ausentes ou malformadas"]
+    keys = _normalize_trusted_keys(trusted_keys)
+    if keys is None:
+        return (
+            False,
+            ["trusted_keys ausente ou invalido para verificacao criptografica"],
+        )
 
-    try:
-        parsed_trusted = _parse_trusted_keys(trusted_keys)
-    except (ValueError, TypeError) as exc:
-        return False, [f"trusted_keys inválido: {exc}"]
-
-    message = ovb_signing_message(agent_identity, mmr_root, trust_root_id)
+    msg = ovb_signing_message(ovb)
+    sig_errors: list[str] = []
     for idx, entry in enumerate(signatures):
         if not isinstance(entry, Mapping):
-            errors.append(f"assinatura {idx} deve ser objeto estruturado OvbSignature")
+            sig_errors.append(f"assinatura {idx} nao e estruturada/criptografica")
             continue
-        raw_scheme = entry.get("scheme")
-        raw_pk = entry.get("public_key")
-        raw_sig = entry.get("signature")
-        if (
-            not isinstance(raw_scheme, str)
-            or not isinstance(raw_pk, str)
-            or not isinstance(raw_sig, str)
-            or not raw_scheme.strip()
-            or not raw_pk.strip()
-            or not raw_sig.strip()
-        ):
-            errors.append(f"assinatura {idx} incompleta")
+        alg_raw = entry.get("algorithm")
+        if not isinstance(alg_raw, str):
+            sig_errors.append(f"assinatura {idx} sem algoritmo valido")
+            continue
+        alg = alg_raw.strip().lower()
+        pk_bytes = _decode_bytes_field(entry.get("public_key"))
+        sig_bytes = _decode_bytes_field(entry.get("signature"))
+        if not pk_bytes or not sig_bytes:
+            sig_errors.append(f"assinatura {idx} com public_key ou signature invalidos")
             continue
         try:
-            scheme = _normalize_scheme(raw_scheme)
-            pk_bytes = bytes.fromhex(raw_pk)
-            sig_bytes = bytes.fromhex(raw_sig)
-        except ValueError as exc:
-            errors.append(f"assinatura {idx} inválida: {exc}")
+            if alg == "ed25519":
+                valid = bool(_require_verify_ed25519()(pk_bytes, msg, sig_bytes, keys))
+            elif alg in ("ml-dsa-65", "mldsa65"):
+                valid = bool(_require_verify_mldsa65()(pk_bytes, msg, sig_bytes, keys))
+            else:
+                sig_errors.append(f"assinatura {idx} com algoritmo nao suportado: {alg_raw}")
+                continue
+        except (ValueError, TypeError, OverflowError):
+            sig_errors.append(f"assinatura {idx} falhou na verificacao nativa ({alg})")
             continue
-
-        allowed_keys = [pk_bytes] if parsed_trusted is None else parsed_trusted
-        if scheme == _SCHEME_ED25519:
-            valid = bool(verify_ed(pk_bytes, message, sig_bytes, allowed_keys))
-        else:
-            valid = bool(verify_pq(pk_bytes, message, sig_bytes, allowed_keys))
         if not valid:
-            errors.append(f"assinatura {idx} ({scheme}) rejeitada na verificação criptográfica")
+            sig_errors.append(
+                f"assinatura {idx} criptograficamente invalida ou chave nao confiavel"
+            )
 
-    return len(errors) == 0, errors
+    return (len(sig_errors) == 0, sig_errors)
+
+
+def _empty_report(
+    *,
+    profile: str,
+    trust_root_independent: bool,
+    errors: list[str],
+) -> OvbVerificationReport:
+    checks = {
+        "identity_ok": False,
+        "trust_ok": False,
+        "mmr_ok": False,
+        "chain_ok": False,
+        "content_bound": False,
+        "node_ids_ok": False,
+        "signature_ok": False,
+    }
+    return {
+        "ok": False,
+        "profile": profile,
+        "nodes_verified": 0,
+        "allows": 0,
+        "rejects": 0,
+        "identity_ok": False,
+        "mmr_root_ok": False,
+        "trust_root_derivation_ok": False,
+        "trust_root_independent": trust_root_independent,
+        "parent_chain_ok": False,
+        "content_bound_to_chain": False,
+        "node_ids_recomputed_ok": False,
+        "signature_ok": False,
+        "checks": checks,
+        "errors": errors,
+    }
 
 
 def verify_ovb_bundle(
     ovb: Mapping[str, Any],
     *,
     creator_key_id: str,
-    trusted_keys: Sequence[bytes | str] | None = None,
+    allow_unsigned_dryrun: bool = False,
+    trusted_keys: Sequence[bytes] | None = None,
 ) -> OvbVerificationReport:
-    """Verificação fail-closed de Offline Verification Bundle (OVB) via `arkhe-native`."""
+    """Verificação fail-closed de Offline Verification Bundle (OVB) via `arkhe-native`.
+
+    Por padrão (`allow_unsigned_dryrun=False`), exige assinatura criptográfica real
+    verificada via `arkhe-native` contra `trusted_keys`. Quando `trust_root_id` não
+    começa com `rekor:dryrun:`, assinatura criptográfica via `arkhe-native` é sempre
+    obrigatória independentemente de `allow_unsigned_dryrun`.
+    """
     errors: list[str] = []
     if not ovb.get("mmr_root"):
         errors.append("mmr_root ausente")
     if not ovb.get("agent_identity"):
         errors.append("agent_identity ausente")
-    if not ovb.get("trust_root_id"):
+
+    raw_signatures = ovb.get("signatures")
+    if (
+        not isinstance(raw_signatures, Sequence)
+        or isinstance(raw_signatures, (str, bytes, bytearray))
+        or len(raw_signatures) == 0
+    ):
+        errors.append("signatures ausentes")
+        signatures: Sequence[Any] = ()
+    else:
+        signatures = raw_signatures
+
+    trust_root_id = ovb.get("trust_root_id")
+    if not isinstance(trust_root_id, str) or not trust_root_id.strip():
         errors.append("trust_root_id ausente")
+        is_dryrun = False
+        profile = "invalid"
+        trust_root_independent = False
+    else:
+        is_dryrun = trust_root_id.startswith(DRYRUN_TRUST_ROOT_PREFIX)
+        profile = "dryrun" if is_dryrun else "production"
+        trust_root_independent = trust_root_id != creator_key_id
+        if not trust_root_independent:
+            errors.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
+
     nodes = ovb.get("wormgraph_nodes") or []
     if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes, bytearray)) or not nodes:
         errors.append("wormgraph vazio")
@@ -297,40 +347,20 @@ def verify_ovb_bundle(
         if not isinstance(node, Mapping) or not node.get("node_id"):
             errors.append(f"no {idx} malformado")
             break
-    trust_root_independent = ovb.get("trust_root_id") != creator_key_id
-    if not trust_root_independent:
-        errors.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
     if errors:
-        early_checks = {
-            "identity_ok": False,
-            "mmr_root_ok": False,
-            "trust_root_derivation_ok": False,
-            "trust_root_independent": trust_root_independent,
-            "parent_chain_ok": False,
-            "content_bound_to_chain": False,
-            "node_ids_recomputed_ok": False,
-            "signatures_ok": False,
-        }
-        return {
-            "ok": False,
-            "errors": errors,
-            "nodes_verified": 0,
-            "allows": 0,
-            "rejects": 0,
-            "identity_ok": False,
-            "mmr_root_ok": False,
-            "trust_root_derivation_ok": False,
-            "trust_root_independent": trust_root_independent,
-            "parent_chain_ok": False,
-            "content_bound_to_chain": False,
-            "node_ids_recomputed_ok": False,
-            "signatures_ok": False,
-            "checks": early_checks,
-        }
+        return _empty_report(
+            profile=profile,
+            trust_root_independent=trust_root_independent,
+            errors=errors,
+        )
 
     identity_ok = canonical_agent_identity(nodes) == ovb["agent_identity"]
-    expected_trust = "rekor:dryrun:" + _hash_text(ovb["mmr_root"])
-    trust_root_derivation_ok = ovb["trust_root_id"] == expected_trust
+    if is_dryrun:
+        expected_trust = DRYRUN_TRUST_ROOT_PREFIX + _hash_text(ovb["mmr_root"])
+        trust_root_derivation_ok = trust_root_id == expected_trust
+    else:
+        trust_root_derivation_ok = trust_root_independent
+
     mmr_root_ok = compute_ovb_mmr_root([nd["node_id"] for nd in nodes]) == ovb["mmr_root"]
     parent_chain_ok = not nodes[0]["parent_ids"] and all(
         nodes[i]["parent_ids"] == [nodes[i - 1]["node_id"]] for i in range(1, len(nodes))
@@ -350,30 +380,42 @@ def verify_ovb_bundle(
         == nd["node_id"]
         for nd in nodes
     )
-    signatures_ok, sig_errors = _verify_ovb_signatures(
-        ovb.get("signatures"),
-        agent_identity=ovb["agent_identity"],
-        mmr_root=ovb["mmr_root"],
-        trust_root_id=ovb["trust_root_id"],
-        trusted_keys=trusted_keys,
-    )
-    errors.extend(sig_errors)
+
+    if is_dryrun and allow_unsigned_dryrun:
+        signature_ok = all(
+            (isinstance(sig, str) and bool(sig.strip())) or isinstance(sig, Mapping)
+            for sig in signatures
+        )
+        if not signature_ok:
+            errors.append("signatures invalidas em modo dryrun")
+    else:
+        signature_ok, sig_errors = _verify_cryptographic_signatures(ovb, signatures, trusted_keys)
+        errors.extend(sig_errors)
 
     allows = sum(1 for nd in nodes if nd.get("verdict") == "Allow")
     rejects = len(nodes) - allows
     checks = {
         "identity_ok": identity_ok,
-        "mmr_root_ok": mmr_root_ok,
-        "trust_root_derivation_ok": trust_root_derivation_ok,
-        "trust_root_independent": trust_root_independent,
-        "parent_chain_ok": parent_chain_ok,
-        "content_bound_to_chain": content_bound_to_chain,
-        "node_ids_recomputed_ok": node_ids_recomputed_ok,
-        "signatures_ok": signatures_ok,
+        "trust_ok": trust_root_derivation_ok,
+        "mmr_ok": mmr_root_ok,
+        "chain_ok": parent_chain_ok,
+        "content_bound": content_bound_to_chain,
+        "node_ids_ok": node_ids_recomputed_ok,
+        "signature_ok": signature_ok,
     }
+    ok = (
+        identity_ok
+        and trust_root_derivation_ok
+        and trust_root_independent
+        and mmr_root_ok
+        and parent_chain_ok
+        and content_bound_to_chain
+        and node_ids_recomputed_ok
+        and signature_ok
+    )
     return {
-        "ok": all(checks.values()) and not errors,
-        "errors": errors,
+        "ok": ok,
+        "profile": profile,
         "nodes_verified": len(nodes),
         "allows": allows,
         "rejects": rejects,
@@ -384,6 +426,7 @@ def verify_ovb_bundle(
         "parent_chain_ok": parent_chain_ok,
         "content_bound_to_chain": content_bound_to_chain,
         "node_ids_recomputed_ok": node_ids_recomputed_ok,
-        "signatures_ok": signatures_ok,
+        "signature_ok": signature_ok,
         "checks": checks,
+        "errors": errors,
     }

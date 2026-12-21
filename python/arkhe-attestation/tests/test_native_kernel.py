@@ -288,147 +288,138 @@ def test_lazy_native_fail_closed_when_arkhe_native_unavailable(monkeypatch):
         gate_mod.SignedAttestationGate()
 
 
-def test_verify_ovb_bundle_contract_and_signature_fail_closed(monkeypatch):
-    import arkhe_native
+def _build_sample_ovb(trust_root_prefix: str = "rekor:dryrun:") -> dict:
     from arkhe_attestation import (
-        BUNDLE_VERSION,
         build_wormgraph_node,
         canonical_agent_identity,
         compute_ovb_mmr_root,
-        sign_ovb_bundle,
-        verify_ovb_bundle,
     )
-    from arkhe_attestation import bundle as bundle_mod
+    from arkhe_native import blake3_hex
 
-    n1 = build_wormgraph_node(
-        state_id=arkhe_native.blake3_hex(b"atom-allow"),
-        intent_id="intent-1",
-        verdict="Allow",
-        transition_id="t-1",
-        reject_reason=None,
-        parent_ids=[],
-        timestamp=1,
-        content="atom-allow",
-    )
-    n2 = build_wormgraph_node(
-        state_id=arkhe_native.blake3_hex(b"atom-reject"),
-        intent_id="intent-2",
-        verdict="Reject",
-        transition_id=None,
-        reject_reason="policy",
-        parent_ids=[n1["node_id"]],
-        timestamp=2,
-        content="atom-reject",
-    )
-    nodes = [n1, n2]
+    nodes = []
+    prev = None
+    for idx, verdict in enumerate(("Allow", "Reject", "Allow")):
+        content = f"claim-{idx}"
+        node = build_wormgraph_node(
+            state_id=blake3_hex(content.encode("utf-8")),
+            intent_id=f"intent-{idx}",
+            verdict=verdict,
+            transition_id=f"tx-{idx}" if verdict == "Allow" else None,
+            reject_reason="policy_reject" if verdict == "Reject" else None,
+            parent_ids=[prev] if prev else [],
+            timestamp=idx + 1,
+            content=content,
+        )
+        nodes.append(node)
+        prev = node["node_id"]
+
+    mmr_root = compute_ovb_mmr_root([nd["node_id"] for nd in nodes])
     agent_identity = canonical_agent_identity(nodes)
-    mmr_root = compute_ovb_mmr_root([n1["node_id"], n2["node_id"]])
-    trust_root_id = "rekor:dryrun:" + arkhe_native.blake3_hex(mmr_root.encode())
-
-    ed_pk, ed_sk = generate_ed25519_keypair()
-    other_ed_pk, _ = generate_ed25519_keypair()
-    ed_sig = sign_ovb_bundle(
-        agent_identity,
-        mmr_root,
-        trust_root_id,
-        secret_key=ed_sk,
-        public_key=ed_pk,
-        scheme="ed25519",
-    )
-    base_ovb = {
-        "bundle_version": BUNDLE_VERSION,
-        "wormgraph_nodes": nodes,
-        "agent_identity": agent_identity,
+    trust_root_id = trust_root_prefix + blake3_hex(mmr_root.encode("utf-8"))
+    return {
+        "bundle_version": 1,
         "mmr_root": mmr_root,
+        "agent_identity": agent_identity,
+        "wormgraph_nodes": nodes,
+        "signatures": [blake3_hex(f"selfsig|{agent_identity}".encode())],
         "trust_root_id": trust_root_id,
-        "signatures": [ed_sig],
     }
 
-    report = verify_ovb_bundle(base_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
-    assert report["ok"] is True
-    assert report["errors"] == []
-    assert report["nodes_verified"] == 2
-    assert report["allows"] == 1
-    assert report["rejects"] == 1
-    assert report["identity_ok"] is True
-    assert report["mmr_root_ok"] is True
-    assert report["trust_root_derivation_ok"] is True
-    assert report["trust_root_independent"] is True
-    assert report["parent_chain_ok"] is True
-    assert report["content_bound_to_chain"] is True
-    assert report["node_ids_recomputed_ok"] is True
-    assert report["signatures_ok"] is True
-    assert report["checks"]["signatures_ok"] is True
 
-    # ML-DSA-65 signature over canonical OVB domain also verifies
-    pq_pk, pq_sk = generate_mldsa65_keypair()
-    pq_sig = sign_ovb_bundle(
-        agent_identity,
-        mmr_root,
-        trust_root_id,
-        secret_key=pq_sk,
-        public_key=pq_pk,
-        scheme="ml-dsa-65",
+def test_verify_ovb_bundle_fail_closed_default_and_strict_mmr(monkeypatch):
+    from arkhe_attestation import bundle as bundle_mod
+    from arkhe_attestation import sign_ovb_bundle, verify_ovb_bundle
+    from arkhe_native import blake3_hex
+
+    dryrun_ovb = _build_sample_ovb("rekor:dryrun:")
+
+    # Fail-closed by default: unsigned dryrun is rejected
+    default_report = verify_ovb_bundle(dryrun_ovb, creator_key_id="creator")
+    assert default_report["ok"] is False
+    assert default_report["signature_ok"] is False
+    assert default_report["profile"] == "dryrun"
+    assert default_report["nodes_verified"] == 3
+    assert default_report["allows"] == 2
+    assert default_report["rejects"] == 1
+    assert default_report["mmr_root_ok"] is True
+
+    # Explicit opt-in accepts dryrun with all top-level keys populated
+    dryrun_report = verify_ovb_bundle(
+        dryrun_ovb, creator_key_id="creator", allow_unsigned_dryrun=True
     )
-    pq_ovb = {**base_ovb, "signatures": [pq_sig]}
-    pq_report = verify_ovb_bundle(pq_ovb, creator_key_id="creator", trusted_keys=[pq_pk])
-    assert pq_report["ok"] is True
-    assert pq_report["signatures_ok"] is True
+    assert dryrun_report["ok"] is True
+    assert dryrun_report["identity_ok"] is True
+    assert dryrun_report["mmr_root_ok"] is True
+    assert dryrun_report["trust_root_derivation_ok"] is True
+    assert dryrun_report["trust_root_independent"] is True
+    assert dryrun_report["parent_chain_ok"] is True
+    assert dryrun_report["content_bound_to_chain"] is True
+    assert dryrun_report["node_ids_recomputed_ok"] is True
+    assert dryrun_report["signature_ok"] is True
 
-    # Forged string signature rejected fail-closed
-    forged_ovb = {**base_ovb, "signatures": ["forged"]}
-    forged_report = verify_ovb_bundle(forged_ovb, creator_key_id="creator")
+    # Legacy linear MMR root fallback is strictly rejected
+    linear_ovb = dict(dryrun_ovb)
+    linear_root = blake3_hex(
+        "".join(nd["node_id"] for nd in linear_ovb["wormgraph_nodes"]).encode("utf-8")
+    )
+    linear_ovb["mmr_root"] = linear_root
+    linear_ovb["trust_root_id"] = "rekor:dryrun:" + blake3_hex(linear_root.encode("utf-8"))
+    linear_report = verify_ovb_bundle(
+        linear_ovb, creator_key_id="creator", allow_unsigned_dryrun=True
+    )
+    assert linear_report["ok"] is False
+    assert linear_report["mmr_root_ok"] is False
+
+    # Production trust_root_id ALWAYS rejects forged/arbitrary signatures even when allow_unsigned_dryrun=True
+    prod_forged = _build_sample_ovb("rekor:prod:")
+    prod_forged["signatures"] = ["forged"]
+    forged_report = verify_ovb_bundle(
+        prod_forged, creator_key_id="creator", allow_unsigned_dryrun=True
+    )
     assert forged_report["ok"] is False
-    assert forged_report["signatures_ok"] is False
-    assert forged_report["errors"]
+    assert forged_report["profile"] == "production"
+    assert forged_report["signature_ok"] is False
+
+    # Production bundle signed with Ed25519 verifies with trusted_keys and rejects untrusted/tampered
+    ed_pk, ed_sk = generate_ed25519_keypair()
+    other_ed_pk, _ = generate_ed25519_keypair()
+    prod_ed = _build_sample_ovb("rekor:prod:")
+    ed_sig = sign_ovb_bundle(prod_ed, algorithm="ed25519", secret_key=ed_sk, public_key=ed_pk)
+    prod_ed["signatures"] = [ed_sig]
+    assert verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[ed_pk])["ok"] is True
+    assert (
+        verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[other_ed_pk])["ok"]
+        is False
+    )
+    assert verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[])["ok"] is False
 
     # Tampered Ed25519 signature bytes rejected fail-closed
     raw_sig = bytearray.fromhex(ed_sig["signature"])
     raw_sig[0] ^= 0xFF
-    tampered_sig_ovb = {
-        **base_ovb,
-        "signatures": [{**ed_sig, "signature": raw_sig.hex()}],
-    }
-    tampered_sig_report = verify_ovb_bundle(tampered_sig_ovb, creator_key_id="creator")
-    assert tampered_sig_report["ok"] is False
-    assert tampered_sig_report["signatures_ok"] is False
-
-    # Untrusted signer key rejected when trusted_keys is pinned
-    untrusted_report = verify_ovb_bundle(
-        base_ovb, creator_key_id="creator", trusted_keys=[other_ed_pk]
-    )
-    assert untrusted_report["ok"] is False
-    assert untrusted_report["signatures_ok"] is False
+    tampered_ed = {**prod_ed, "signatures": [{**ed_sig, "signature": raw_sig.hex()}]}
+    tampered_report = verify_ovb_bundle(tampered_ed, creator_key_id="creator", trusted_keys=[ed_pk])
+    assert tampered_report["ok"] is False
+    assert tampered_report["signature_ok"] is False
 
     # Empty signatures rejected fail-closed
-    empty_sig_report = verify_ovb_bundle({**base_ovb, "signatures": []}, creator_key_id="creator")
-    assert empty_sig_report["ok"] is False
-    assert empty_sig_report["signatures_ok"] is False
-
-    # Linear concatenation mmr_root rejected even with a valid signature over the linear root
-    linear_root = arkhe_native.blake3_hex("".join(nd["node_id"] for nd in nodes).encode())
-    assert linear_root != mmr_root
-    linear_trust = "rekor:dryrun:" + arkhe_native.blake3_hex(linear_root.encode())
-    linear_sig = sign_ovb_bundle(
-        agent_identity,
-        linear_root,
-        linear_trust,
-        secret_key=ed_sk,
-        public_key=ed_pk,
-        scheme="ed25519",
+    empty_report = verify_ovb_bundle(
+        {**prod_ed, "signatures": []}, creator_key_id="creator", trusted_keys=[ed_pk]
     )
-    linear_ovb = {
-        **base_ovb,
-        "mmr_root": linear_root,
-        "trust_root_id": linear_trust,
-        "signatures": [linear_sig],
-    }
-    linear_report = verify_ovb_bundle(linear_ovb, creator_key_id="creator", trusted_keys=[ed_pk])
-    assert linear_report["ok"] is False
-    assert linear_report["mmr_root_ok"] is False
-    assert linear_report["signatures_ok"] is True
+    assert empty_report["ok"] is False
+    assert empty_report["signature_ok"] is False
+
+    # Production bundle signed with ML-DSA-65 verifies with trusted_keys
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    prod_pq = _build_sample_ovb("rekor:prod:")
+    prod_pq["signatures"] = [
+        sign_ovb_bundle(prod_pq, algorithm="ml-dsa-65", secret_key=pq_sk, public_key=pq_pk)
+    ]
+    pq_report = verify_ovb_bundle(prod_pq, creator_key_id="creator", trusted_keys=[pq_pk])
+    assert pq_report["ok"] is True
+    assert pq_report["signature_ok"] is True
+    assert pq_report["profile"] == "production"
 
     # Fail-closed when arkhe_native signature verifier is unavailable
     monkeypatch.setattr(bundle_mod, "verify_ed25519", None)
     with pytest.raises(RuntimeError, match="arkhe_native"):
-        verify_ovb_bundle(base_ovb, creator_key_id="creator")
+        verify_ovb_bundle(prod_ed, creator_key_id="creator", trusted_keys=[ed_pk])

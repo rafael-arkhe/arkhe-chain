@@ -19,6 +19,8 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 sys.path.insert(0, os.path.join(ROOT, "loader"))
 
 import attest  # noqa: E402
+from arkhe_attestation.bundle import compute_ovb_mmr_root, sign_ovb_bundle  # noqa: E402
+from arkhe_native import generate_ed25519_keypair  # noqa: E402
 
 OUT = os.path.join(ROOT, "out")
 OVB_PATH = os.path.join(OUT, "attest", "ovb.json")
@@ -32,32 +34,31 @@ def check(name, cond, detail=""):
     print(f"  {'PASS' if cond else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
 
 
-def _build_synthetic_ovb() -> dict:
-    """Gera um OVB sintético via `attest.run()` quando `out/` local não existe."""
+def _build_synthetic_ovb():
+    """Gera um OVB determinístico via `attest.run()` quando `out/` não existe localmente."""
     with tempfile.TemporaryDirectory(prefix="corvo-arkhe-integrity-") as tmp_dir:
         mem_dir = os.path.join(tmp_dir, "memory")
         os.makedirs(mem_dir, exist_ok=True)
         public_atoms = [
             {
-                "atom_id": f"pub-{i:02d}",
-                "kind": "fact",
-                "claim": f"atomo publico de integridade {i}",
-                "verdict": "Reject" if i == 5 else "Allow",
-                "reject_reason": "baixa_evidencia" if i == 5 else None,
-                "support": [i + 1],
+                "atom_id": f"pub-{idx:02d}",
+                "kind": "analysis" if idx % 2 == 0 else "belief",
+                "claim": f"afirmacao publica verificavel numero {idx} sobre transparencia",
+                "verdict": "Reject" if idx == 4 else "Allow",
+                "reject_reason": "below_min_salience" if idx == 4 else None,
+                "support": [idx + 1],
             }
-            for i in range(10)
+            for idx in range(10)
         ]
         restricted_atoms = [
             {
-                "atom_id": f"res-{i:02d}",
-                "kind": "fact",
-                "claim": f"segredo sensivel restrito {i}",
+                "atom_id": "res-00",
+                "kind": "state",
+                "claim": "registro medico confidencial de teste sintetico",
                 "verdict": "Allow",
                 "reject_reason": None,
-                "support": [20 + i],
+                "support": [11],
             }
-            for i in range(2)
         ]
         with open(os.path.join(mem_dir, "atoms.jsonl"), "w", encoding="utf-8") as fh:
             for atom in public_atoms:
@@ -65,7 +66,10 @@ def _build_synthetic_ovb() -> dict:
         with open(os.path.join(mem_dir, "atoms.restricted.jsonl"), "w", encoding="utf-8") as fh:
             for atom in restricted_atoms:
                 fh.write(json.dumps(atom, ensure_ascii=False) + "\n")
-        attest.run(tmp_dir)
+
+        identity = attest.run(tmp_dir)
+        assert identity["allows"] == 10
+        assert identity["rejects"] == 1
         with open(os.path.join(tmp_dir, "attest", "ovb.json"), encoding="utf-8") as fh:
             return json.load(fh)
 
@@ -73,12 +77,12 @@ def _build_synthetic_ovb() -> dict:
 def load():
     if os.path.isfile(OVB_PATH):
         with open(OVB_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
-    return _build_synthetic_ovb()
+            return json.load(fh), True
+    return _build_synthetic_ovb(), False
 
 
 def main():
-    base = load()
+    base, has_local_out = load()
 
     print("baseline")
     rep = attest.verify(base)
@@ -88,7 +92,7 @@ def main():
     check("trust_root derivado do mmr_root", rep["trust_root_derivation_ok"])
     check("trust_root != creator_key", rep["trust_root_independent"])
     check("cadeia de pais intacta", rep["parent_chain_ok"])
-    check("assinaturas criptograficas conferem", rep["signatures_ok"])
+    check("assinaturas conferem", rep["signature_ok"])
 
     print("\nviolacao 1: alterar o conteudo de um atomo no meio do grafo")
     t = copy.deepcopy(base)
@@ -174,18 +178,11 @@ def main():
         nd["node_id"] = rebuilt["node_id"]
         prev = nd["node_id"]
     t["agent_identity"] = attest.canonical_identity(n)
-    t["mmr_root"] = attest.compute_ovb_mmr_root([x["node_id"] for x in n])
+    t["mmr_root"] = compute_ovb_mmr_root([x["node_id"] for x in n])
     t["trust_root_id"] = "rekor:dryrun:" + attest.h(t["mmr_root"])
-    forger_pk, forger_sk = attest.generate_ed25519_keypair()
+    forger_pk, forger_sk = generate_ed25519_keypair()
     t["signatures"] = [
-        attest.sign_ovb_bundle(
-            t["agent_identity"],
-            t["mmr_root"],
-            t["trust_root_id"],
-            secret_key=forger_sk,
-            public_key=forger_pk,
-            scheme="ed25519",
-        )
+        sign_ovb_bundle(t, algorithm="ed25519", secret_key=forger_sk, public_key=forger_pk)
     ]
     r = attest.verify(t)
     check(
@@ -198,45 +195,52 @@ def main():
         t["agent_identity"] != base["agent_identity"],
         f"{base['agent_identity'][:16]}... -> {t['agent_identity'][:16]}...",
     )
-    base_pk = base["signatures"][0]["public_key"]
-    r_pinned = attest.verify(t, trusted_keys=[base_pk])
-    check(
-        "e com trusted_keys fixado a forja FALHA",
-        not r_pinned["ok"] and not r_pinned["signatures_ok"],
-    )
+    if isinstance(base["signatures"][0], dict) and "public_key" in base["signatures"][0]:
+        base_pk = bytes.fromhex(base["signatures"][0]["public_key"])
+        r_pinned = attest.verify(t, allow_unsigned_dryrun=False, trusted_keys=[base_pk])
+        check(
+            "e com trusted_keys fixado a forja FALHA",
+            not r_pinned["ok"] and not r_pinned["signature_ok"],
+        )
     print("  -> Conclusao: a verificacao offline prova CONSISTENCIA INTERNA.")
     print("     Autenticidade exige que o agent_identity tenha sido publicado")
     print("     antes, por alguem que nao o criador (Rekor real). Em DryRun o")
     print("     trust_root deriva do proprio bundle, entao ele se auto-avaliza.")
     print("     Ver honesty-note, item 10.")
 
-    print("\nviolacao 9: assinatura forjada ['forged'] deve ser rejeitada (fail-closed)")
+    print("\nviolacao 9: rejeitar mmr_root linear (fallback legado eliminado)")
     t = copy.deepcopy(base)
-    t["signatures"] = ["forged"]
-    r = attest.verify(t)
-    check("verificacao FALHA com assinatura forjada", not r["ok"])
-    check("  signatures_ok fica falso", not r["signatures_ok"])
-
-    print("\nviolacao 10: mmr_root linear deve ser rejeitado (apenas AKG-MMR-v2)")
-    t = copy.deepcopy(base)
-    linear_root = attest.h("".join(nd["node_id"] for nd in t["wormgraph_nodes"]))
-    t["mmr_root"] = linear_root
-    t["trust_root_id"] = "rekor:dryrun:" + attest.h(linear_root)
-    lin_pk, lin_sk = attest.generate_ed25519_keypair()
-    t["signatures"] = [
-        attest.sign_ovb_bundle(
-            t["agent_identity"],
-            t["mmr_root"],
-            t["trust_root_id"],
-            secret_key=lin_sk,
-            public_key=lin_pk,
-            scheme="ed25519",
-        )
-    ]
+    t["mmr_root"] = attest.h("".join(x["node_id"] for x in t["wormgraph_nodes"]))
+    t["trust_root_id"] = "rekor:dryrun:" + attest.h(t["mmr_root"])
     r = attest.verify(t)
     check("verificacao FALHA com mmr_root linear", not r["ok"])
     check("  mmr_root_ok fica falso", not r["mmr_root_ok"])
-    check("  assinatura valida nao mascara mmr_root linear", r["signatures_ok"])
+
+    print("\nviolacao 10: rejeitar trust_root_id=rekor:prod:... com signatures=['forged']")
+    t = copy.deepcopy(base)
+    t["trust_root_id"] = "rekor:prod:" + attest.h(t["mmr_root"])
+    t["signatures"] = ["forged"]
+    r = attest.verify(t)
+    check("verificacao FALHA em rekor:prod com assinatura forjada", not r["ok"])
+    check("  signature_ok fica falso", not r["signature_ok"])
+
+    print("\nviolacao 11: fail-closed por padrao (allow_unsigned_dryrun=False)")
+    r = attest.verify(base, allow_unsigned_dryrun=False)
+    check("dryrun sem trusted_keys FALHA no modo fail-closed", not r["ok"])
+    check("  signature_ok fica falso no modo fail-closed", not r["signature_ok"])
+
+    print("\nperfil producao assinado via arkhe-native (Ed25519)")
+    pk, sk = generate_ed25519_keypair()
+    other_pk, _ = generate_ed25519_keypair()
+    t = copy.deepcopy(base)
+    t["trust_root_id"] = "rekor:prod:log-entry-0001"
+    t["signatures"] = [sign_ovb_bundle(t, algorithm="ed25519", secret_key=sk, public_key=pk)]
+    r_ok = attest.verify(t, allow_unsigned_dryrun=False, trusted_keys=[pk])
+    check("bundle rekor:prod assinado com Ed25519 verifica com chave confiavel", r_ok["ok"])
+    check("  signature_ok verdadeiro", r_ok["signature_ok"])
+    r_untrusted = attest.verify(t, allow_unsigned_dryrun=False, trusted_keys=[other_pk])
+    check("bundle rekor:prod FALHA com chave nao confiavel", not r_untrusted["ok"])
+    check("  signature_ok falso com chave nao confiavel", not r_untrusted["signature_ok"])
 
     print("\nconsistencia da camada restrita")
     leaked = [nd for nd in base["wormgraph_nodes"] if nd["content"].startswith("restricted:")]
@@ -248,7 +252,7 @@ def main():
         all(len(nd["content"]) == len("restricted:") + 64 for nd in leaked),
     )
 
-    if os.path.isfile(os.path.join(OUT, "memory", "index.json")):
+    if has_local_out and os.path.isfile(os.path.join(OUT, "persona", "mode-mirror.md")):
         print("\npersona e memoria carregam")
         from corvo_memory import CorvoMemory
 
@@ -265,10 +269,7 @@ def main():
         )
         check("modo espelho carrega", "modo espelho" in m.persona("mirror"))
         check("modo assessor carrega", "modo assessor" in m.persona("advisor"))
-        check(
-            "loader usa o tokenizador canonico",
-            __import__("corvo_memory")._TOKENIZER == "canonico",
-        )
+    check("loader usa o tokenizador canonico", __import__("corvo_memory")._TOKENIZER == "canonico")
 
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")

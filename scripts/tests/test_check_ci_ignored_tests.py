@@ -37,7 +37,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 11)
+        self.assertEqual(len(allowlisted), 10)
         self.assertIn(
             (
                 "arkhe-spdx-prover",
@@ -54,11 +54,18 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             gate.ALLOWLIST,
         )
+        self.assertNotIn(
+            (
+                "arkhe-kernel",
+                "authenticated_dispatch",
+                "benchmark_sync_baseline_vs_async_worker",
+            ),
+            gate.ALLOWLIST,
+        )
         self.assertEqual(
             {t.function for t in allowlisted},
             {
                 "azure_generate_returns_text",
-                "benchmark_sync_baseline_vs_async_worker",
                 "full_pipeline_real_llm_rejects_hallucination",
                 "process_crash_child",
                 "cg7_cross_process_uds_mcu_child_helper",
@@ -88,7 +95,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 11)
+            self.assertEqual(len(allowlisted), 10)
             self.assertGreaterEqual(len(covered), 41)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
