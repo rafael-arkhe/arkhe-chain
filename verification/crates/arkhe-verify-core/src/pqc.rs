@@ -88,42 +88,64 @@ pub fn verify_mldsa65_with_policy(
     suite: SuiteId,
     policy: &SuitePolicy,
 ) -> Result<(), PqcError> {
-    policy
-        .require_allowed(suite)
-        .map_err(|_| PqcError::PolicyRejected)?;
     if suite != SuiteId::MlDsa65 {
         return Err(PqcError::PolicyRejected);
     }
-    if !Fips204Context::is_registered(ctx) {
-        return Err(PqcError::UnregisteredContext);
-    }
-    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
-        return Err(PqcError::WrongPublicKeyLength {
-            expected: ML_DSA_65_PUBLIC_KEY_LEN,
-            actual: pk_bytes.len(),
-        });
-    }
-    if sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
-        return Err(PqcError::WrongSignatureLength {
-            expected: ML_DSA_65_SIGNATURE_LEN,
-            actual: sig_bytes.len(),
-        });
-    }
-    verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(
-        |err| match err {
-            SignatureError::UnregisteredContext => PqcError::UnregisteredContext,
-            SignatureError::WrongPublicKeyLength { expected, actual } => {
-                PqcError::WrongPublicKeyLength { expected, actual }
+    verify_mldsa_with_policy(pk_bytes, message, sig_bytes, ctx, suite, policy)
+}
+
+/// Verifica uma assinatura ML-DSA (`SuiteId::MlDsa65` ou, quando autorizado pela
+/// [`SuitePolicy`] e habilitada a feature `rbb-pqc`, `SuiteId::MlDsa44`) impondo
+/// política de suíte, registro obrigatório em [`Fips204Context`] e validação
+/// estrita de comprimentos.
+pub fn verify_mldsa_with_policy(
+    pk_bytes: &[u8],
+    message: &[u8],
+    sig_bytes: &[u8],
+    ctx: &[u8],
+    suite: SuiteId,
+    policy: &SuitePolicy,
+) -> Result<(), PqcError> {
+    policy
+        .require_allowed(suite)
+        .map_err(|_| PqcError::PolicyRejected)?;
+    match suite {
+        SuiteId::MlDsa65 => {
+            if !Fips204Context::is_registered(ctx) {
+                return Err(PqcError::UnregisteredContext);
             }
-            SignatureError::WrongSignatureLength { expected, actual } => {
-                PqcError::WrongSignatureLength { expected, actual }
+            if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err(PqcError::WrongPublicKeyLength {
+                    expected: ML_DSA_65_PUBLIC_KEY_LEN,
+                    actual: pk_bytes.len(),
+                });
             }
-            SignatureError::InvalidPublicKey | SignatureError::WeakPublicKey => {
-                PqcError::InvalidPublicKey
+            if sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
+                return Err(PqcError::WrongSignatureLength {
+                    expected: ML_DSA_65_SIGNATURE_LEN,
+                    actual: sig_bytes.len(),
+                });
             }
-            SignatureError::InvalidSignature => PqcError::InvalidSignature,
-        },
-    )
+            verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(|err| {
+                match err {
+                    SignatureError::UnregisteredContext => PqcError::UnregisteredContext,
+                    SignatureError::WrongPublicKeyLength { expected, actual } => {
+                        PqcError::WrongPublicKeyLength { expected, actual }
+                    }
+                    SignatureError::WrongSignatureLength { expected, actual } => {
+                        PqcError::WrongSignatureLength { expected, actual }
+                    }
+                    SignatureError::InvalidPublicKey | SignatureError::WeakPublicKey => {
+                        PqcError::InvalidPublicKey
+                    }
+                    SignatureError::InvalidSignature => PqcError::InvalidSignature,
+                }
+            })
+        }
+        SuiteId::MlDsa44 | SuiteId::Ed25519 | SuiteId::SlhDsaSha2_128s => {
+            Err(PqcError::PolicyRejected)
+        }
+    }
 }
 
 #[cfg(test)]
