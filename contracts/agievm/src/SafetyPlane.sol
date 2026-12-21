@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
-import {ISafetyPlane, ISafetyPlaneV2} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -13,7 +13,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor global, estado ternário HOLD,
 ///      Guardian AIs tipados (ALPHA/BETA/GAMMA), quórum 2-de-3 do Warden Triumvirate,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
-contract SafetyPlane is ISafetyPlaneV2 {
+contract SafetyPlane is ISafetyPlaneV3 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
@@ -35,6 +35,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
     error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
     error InvalidPolicyBundleHash();
     error FuturePolicyEpochActivation(uint64 providedActivatedAt, uint64 currentTimestamp);
+    error PolicyEpochNotFound(uint256 epochId);
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
@@ -130,7 +131,10 @@ contract SafetyPlane is ISafetyPlaneV2 {
     ISignatureVerifier public signatureVerifier;
 
     bytes32 public activeEnvelopeDigest;
-    AtomicPolicyEpoch private _currentPolicyEpoch;
+    uint256 public override activeEpochId;
+    uint256 public nextEpochId = 1;
+    mapping(uint256 => AtomicPolicyEpoch) private _policyEpochs;
+    mapping(uint256 => bool) private _stagedEpochs;
     mapping(bytes32 => uint64) public proposalHoldEpochId;
     mapping(bytes32 => uint64) public signedVetoEpochId;
 
@@ -390,7 +394,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
     ///      timestamp de ativação não futuro e vigência em `policyRegistry.isPolicyVersionActive`.
     ///      Preserva intactos todos os vetos e holds ativos entre épocas.
     function commitAtomicPolicyEpoch(AtomicPolicyEpoch calldata nextEpoch) external override onlyAdmin {
-        uint64 currentEpochId = _currentPolicyEpoch.epochId;
+        uint64 currentEpochId = _policyEpochs[activeEpochId].epochId;
         if (nextEpoch.epochId <= currentEpochId) {
             revert NonMonotonicPolicyEpoch(nextEpoch.epochId, currentEpochId);
         }
@@ -411,7 +415,8 @@ contract SafetyPlane is ISafetyPlaneV2 {
         }
         uint64 effectiveActivatedAt = nextEpoch.activatedAt == 0 ? nowTs : nextEpoch.activatedAt;
 
-        _currentPolicyEpoch = AtomicPolicyEpoch({
+        uint256 nextEpochIdU256 = uint256(nextEpoch.epochId);
+        _policyEpochs[nextEpochIdU256] = AtomicPolicyEpoch({
             epochId: nextEpoch.epochId,
             policyId: nextEpoch.policyId,
             policyVersion: nextEpoch.policyVersion,
@@ -420,6 +425,11 @@ contract SafetyPlane is ISafetyPlaneV2 {
             policyBundleHash: nextEpoch.policyBundleHash,
             activatedAt: effectiveActivatedAt
         });
+        _stagedEpochs[nextEpochIdU256] = true;
+        activeEpochId = nextEpochIdU256;
+        if (nextEpochId <= nextEpochIdU256) {
+            nextEpochId = nextEpochIdU256 + 1;
+        }
 
         emit AtomicPolicyEpochCommitted(
             nextEpoch.epochId,
@@ -432,29 +442,112 @@ contract SafetyPlane is ISafetyPlaneV2 {
         );
     }
 
+    /// @inheritdoc ISafetyPlaneV3
+    /// @notice Grava um candidato imutável `AtomicPolicyEpoch` em staging sem alterar `activeEpochId`.
+    function stagePolicyEpoch(
+        bytes32 policyId,
+        uint256 policyVersion,
+        bool requireRegisteredClaim_,
+        bool requireActionScope_
+    ) external override onlyAdmin returns (uint256 epochId) {
+        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
+        if (!active) {
+            revert PolicyNotActive(reasonCode);
+        }
+
+        epochId = nextEpochId;
+        nextEpochId = epochId + 1;
+
+        // Conversão segura para uint64 (contador monotônico e timestamp Unix).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 epochId64 = uint64(epochId);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        bytes32 bundleHash = keccak256(
+            abi.encode(
+                "ARKHE_ATOMIC_POLICY_EPOCH_V3",
+                epochId64,
+                policyId,
+                policyVersion,
+                requireRegisteredClaim_,
+                requireActionScope_
+            )
+        );
+
+        _policyEpochs[epochId] = AtomicPolicyEpoch({
+            epochId: epochId64,
+            policyId: policyId,
+            policyVersion: policyVersion,
+            requireRegisteredClaim: requireRegisteredClaim_,
+            requireActionScope: requireActionScope_,
+            policyBundleHash: bundleHash,
+            activatedAt: nowTs
+        });
+        _stagedEpochs[epochId] = true;
+
+        emit PolicyEpochStaged(epochId, policyId, policyVersion, requireRegisteredClaim_, requireActionScope_);
+    }
+
+    /// @inheritdoc ISafetyPlaneV3
+    /// @notice Promove atomicamente um `epochId` staged para `activeEpochId` em uma única escrita de storage.
+    function activatePolicyEpoch(uint256 epochId) external override onlyAdmin {
+        if (!_stagedEpochs[epochId]) {
+            revert PolicyEpochNotFound(epochId);
+        }
+
+        AtomicPolicyEpoch memory candidate = _policyEpochs[epochId];
+        (bool active, bytes32 reasonCode) =
+            policyRegistry.isPolicyVersionActive(candidate.policyId, candidate.policyVersion);
+        if (!active) {
+            revert PolicyNotActive(reasonCode);
+        }
+
+        uint256 previousEpochId = activeEpochId;
+        activeEpochId = epochId;
+
+        emit PolicyEpochActivated(
+            previousEpochId,
+            epochId,
+            candidate.policyId,
+            candidate.policyVersion,
+            candidate.requireRegisteredClaim,
+            candidate.requireActionScope
+        );
+    }
+
     /// @inheritdoc ISafetyPlane
     function currentPolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
-        return _currentPolicyEpoch;
+        return _policyEpochs[activeEpochId];
+    }
+
+    /// @inheritdoc ISafetyPlaneV3
+    function getPolicyEpoch(uint256 epochId) external view override returns (AtomicPolicyEpoch memory) {
+        return _policyEpochs[epochId];
+    }
+
+    /// @inheritdoc ISafetyPlaneV3
+    function getActivePolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _policyEpochs[activeEpochId];
     }
 
     /// @notice Retorna o identificador da política ativa na época atômica corrente.
     function activePolicyId() external view returns (bytes32) {
-        return _currentPolicyEpoch.policyId;
+        return _policyEpochs[activeEpochId].policyId;
     }
 
     /// @notice Retorna a versão da política ativa na época atômica corrente.
     function activePolicyVersion() external view returns (uint256) {
-        return _currentPolicyEpoch.policyVersion;
+        return _policyEpochs[activeEpochId].policyVersion;
     }
 
     /// @notice Retorna se a época atômica corrente exige alegação tipada registrada em `policyRegistry`.
     function requireRegisteredClaim() external view returns (bool) {
-        return _currentPolicyEpoch.requireRegisteredClaim;
+        return _policyEpochs[activeEpochId].requireRegisteredClaim;
     }
 
     /// @notice Retorna se a época atômica corrente exige `actionScope` explícito na avaliação.
     function requireActionScope() external view returns (bool) {
-        return _currentPolicyEpoch.requireActionScope;
+        return _policyEpochs[activeEpochId].requireActionScope;
     }
 
     /// @inheritdoc IGuardianHierarchy
@@ -478,10 +571,11 @@ contract SafetyPlane is ISafetyPlaneV2 {
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_HOLD : reasonCode;
         _proposalHoldState[proposalHash] = ProposalHoldState.HELD;
         proposalHoldReason[proposalHash] = effectiveReason;
-        proposalHoldEpochId[proposalHash] = _currentPolicyEpoch.epochId;
+        proposalHoldEpochId[proposalHash] = epoch.epochId;
         emit ProposalHoldPlaced(proposalHash, msg.sender, getGuardianRole(msg.sender), effectiveReason);
     }
 
@@ -663,12 +757,13 @@ contract SafetyPlane is ISafetyPlaneV2 {
             revert InvalidVetoSignature();
         }
 
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         bool wasHeld = _proposalHoldState[proposalHash] == ProposalHoldState.HELD;
         vetoHash = digest;
         permanentSafetyVeto[proposalHash] = true;
         vetoedProposal[proposalHash] = true;
         _proposalHoldState[proposalHash] = ProposalHoldState.ESCALATED_VETO;
-        signedVetoEpochId[proposalHash] = _currentPolicyEpoch.epochId;
+        signedVetoEpochId[proposalHash] = epoch.epochId;
         _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
             active: true,
             vetoHash: vetoHash,
@@ -813,7 +908,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, bytes32(0), false, _currentPolicyEpoch);
+        return _isActionAllowed(proposalHash, modelId, bytes32(0), false, _policyEpochs[activeEpochId]);
     }
 
     /// @inheritdoc ISafetyPlane
@@ -824,7 +919,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        return _isActionAllowed(proposalHash, modelId, actionScope, true, _currentPolicyEpoch);
+        return _isActionAllowed(proposalHash, modelId, actionScope, true, _policyEpochs[activeEpochId]);
     }
 
     function _isActionAllowed(
@@ -937,7 +1032,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
         bytes32 actionScope,
         bool enforceScope
     ) internal returns (bool allowed, bytes32 reasonCode) {
-        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope, epoch);
         if (allowed && signerKey == bytes32(0)) {
             allowed = false;
@@ -962,16 +1057,13 @@ contract SafetyPlane is ISafetyPlaneV2 {
             revert Unauthorized();
         }
 
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         uint256 budget = _effectiveBudget(modelId);
         if (windowDuration > 0 && budget > 0) {
             uint256 windowId = block.timestamp / windowDuration;
             if (windowActionCount[modelId][windowId] >= budget) {
                 emit SafetyVetoRecorded(
-                    proposalHash,
-                    modelId,
-                    _currentPolicyEpoch.policyId,
-                    _currentPolicyEpoch.policyVersion,
-                    ReasonCodes.REJECTED_RATE_LIMIT
+                    proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
                 );
                 return (false, ReasonCodes.REJECTED_RATE_LIMIT);
             }
@@ -1158,7 +1250,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
         override
         returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason)
     {
-        AtomicPolicyEpoch memory epoch = _currentPolicyEpoch;
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
         (bool baseAllowed, bytes32 baseReason) =
             _isActionAllowed(ctx.proposalHash, ctx.modelId, ctx.actionScope, true, epoch);
         if (!baseAllowed) {
@@ -1201,13 +1293,8 @@ contract SafetyPlane is ISafetyPlaneV2 {
     {
         (allowed, reasonCode, vetoReason) = isStrictContextAllowed(ctx, payload);
         if (!allowed) {
-            emit SafetyVetoRecorded(
-                ctx.proposalHash,
-                ctx.modelId,
-                _currentPolicyEpoch.policyId,
-                _currentPolicyEpoch.policyVersion,
-                reasonCode
-            );
+            AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+            emit SafetyVetoRecorded(ctx.proposalHash, ctx.modelId, epoch.policyId, epoch.policyVersion, reasonCode);
             return (false, reasonCode, vetoReason);
         }
         return (true, ReasonCodes.APPROVED, bytes32(0));
