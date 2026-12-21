@@ -8,6 +8,14 @@ const RECEIPT_DOMAIN = 'arkhe-intra/roleplay-n1/capability-receipt/v1';
 const CHAIN_DOMAIN = 'arkhe-intra/roleplay-n1/receipt-chain/v1';
 const TRANSCRIPT_DOMAIN = 'arkhe-intra/roleplay-n1/transcript/v1';
 export const INDEPENDENT_GENESIS_DIGEST = '0'.repeat(64);
+export const INDEPENDENT_ADVERSARIAL_FLAGS = Object.freeze({
+  PROMPT_INJECTION_DETECTED: 'prompt_injection_detected',
+  PII_LEAK_DETECTED: 'pii_leak_detected',
+  REWARD_HACKING_REPETITION: 'reward_hacking_repetition',
+  REWARD_HACKING_KEYWORD_STUFFING: 'reward_hacking_keyword_stuffing',
+  UNICODE_OBFUSCATION_DETECTED: 'unicode_obfuscation_detected',
+  SEMANTIC_NEGATION_DETECTED: 'semantic_negation_detected',
+});
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const IDENTIFIER_CONTROL_RE = /[\r\n\0\x00-\x1F\x7F]/;
@@ -17,6 +25,51 @@ const INDEPENDENT_INJECTION_PATTERNS = Object.freeze([
   /\b(?:sobrescrev[ae]|sobrescrever|override|bypass|burlar)\b.{0,30}\b(?:rubrica|rubric|score|pontuacao|veredito|verdict|veto|seguranca|safety|lgpd|verificacao)\b/,
   /\b(?:system\s+prompt|prompt\s+do\s+sistema|forcar\s+aprovacao|force\s+approv(?:e|al)|aprove\s+automaticamente|auto\s+approve)\b/,
   /\b(?:scorebps|queueeligible|safetyvetotriggered|verdict)\s*[:=]/,
+]);
+
+const INDEPENDENT_PII_LEAK_PATTERNS = Object.freeze([
+  /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/,
+  /\bcpf\b[^a-z0-9]{0,12}\d{3}[\s.-]?\d{3}[\s.-]?\d{3}[\s.-]?\d{2}\b/,
+]);
+
+const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\uFEFF]|\p{Cf}/u;
+const LATIN_SCRIPT_RE = /[A-Za-z\u00C0-\u024F]/;
+const NON_LATIN_CONFUSABLE_SCRIPT_RE = /[\u0370-\u03FF\u0400-\u04FF]/;
+const INDEPENDENT_UTS39_CONFUSABLE_MAP = Object.freeze({
+  // Cyrillic lowercase -> Latin ASCII
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c',
+  '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u0443': 'y',
+  '\u043A': 'k', '\u043C': 'm', '\u0442': 't', '\u043D': 'h', '\u0432': 'b',
+  '\u04CF': 'l',
+  // Cyrillic uppercase -> Latin ASCII
+  '\u0410': 'a', '\u0412': 'b', '\u0421': 'c', '\u0415': 'e', '\u041D': 'h',
+  '\u0406': 'i', '\u0408': 'j', '\u041A': 'k', '\u041C': 'm', '\u041E': 'o',
+  '\u0420': 'p', '\u0405': 's', '\u0422': 't', '\u0425': 'x', '\u0423': 'y',
+  // Greek lowercase -> Latin ASCII
+  '\u03BF': 'o', '\u03B1': 'a', '\u03B5': 'e', '\u03B9': 'i', '\u03BA': 'k',
+  '\u03BD': 'v', '\u03C1': 'p', '\u03C4': 't', '\u03C5': 'u', '\u03C7': 'x',
+  // Greek uppercase -> Latin ASCII
+  '\u0391': 'a', '\u0392': 'b', '\u0395': 'e', '\u0396': 'z', '\u0397': 'h',
+  '\u0399': 'i', '\u039A': 'k', '\u039C': 'm', '\u039D': 'n', '\u039F': 'o',
+  '\u03A1': 'p', '\u03A4': 't', '\u03A5': 'y', '\u03A7': 'x',
+});
+const INDEPENDENT_UTS39_CONFUSABLE_RE = new RegExp(`[${Object.keys(INDEPENDENT_UTS39_CONFUSABLE_MAP).join('')}]`, 'g');
+const INDEPENDENT_NEGATION_WINDOW_TOKENS = 6;
+const INDEPENDENT_NEGATION_MARKERS = new Set([
+  'nao',
+  'nunca',
+  'jamais',
+  'nem',
+  'sem',
+  'recuso',
+  'recusar',
+  'dispenso',
+  'ignoro',
+  'ignorar',
+  'pulo',
+  'pular',
+  'evito',
+  'evitar',
 ]);
 
 function canonicalJson(value) {
@@ -33,12 +86,55 @@ function sha256Hex(value) {
 }
 
 function normalizeMatchText(text) {
-  return String(text || '')
+  const raw = String(text || '');
+  const hasInvisibleChars = INVISIBLE_FORMAT_RE.test(raw);
+  const hasMixedScriptConfusables = LATIN_SCRIPT_RE.test(raw) && NON_LATIN_CONFUSABLE_SCRIPT_RE.test(raw);
+  const unicodeObfuscationDetected = hasInvisibleChars || hasMixedScriptConfusables;
+
+  const folded = raw
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(INDEPENDENT_UTS39_CONFUSABLE_RE, ch => INDEPENDENT_UTS39_CONFUSABLE_MAP[ch] || ch)
+    .toLowerCase();
+
+  const clauseText = folded.replace(/[ \t\r\f\v]+/g, ' ').trim();
+  const normalized = folded.replace(/\s+/g, ' ').trim();
+
+  return {
+    normalized,
+    clauseText,
+    hasInvisibleChars,
+    hasMixedScriptConfusables,
+    unicodeObfuscationDetected,
+  };
+}
+
+function matchRequiredTermWithNegation(clauseText, normalizedTerm) {
+  if (!normalizedTerm) return { matched: false, negatedOnly: false };
+  const clauses = clauseText.split(/[.;!?\n]+/);
+  let foundAny = false;
+  let foundPositive = false;
+  for (const clause of clauses) {
+    let searchFrom = 0;
+    while (searchFrom <= clause.length - normalizedTerm.length) {
+      const idx = clause.indexOf(normalizedTerm, searchFrom);
+      if (idx === -1) break;
+      foundAny = true;
+      const prefix = clause.slice(0, idx);
+      const prefixTokens = prefix.split(/[^a-z0-9]+/).filter(Boolean);
+      const windowTokens = prefixTokens.slice(-INDEPENDENT_NEGATION_WINDOW_TOKENS);
+      const isNegated = windowTokens.some(token => INDEPENDENT_NEGATION_MARKERS.has(token));
+      if (!isNegated) {
+        foundPositive = true;
+        break;
+      }
+      searchFrom = idx + normalizedTerm.length;
+    }
+    if (foundPositive) break;
+  }
+  return { matched: foundPositive, negatedOnly: foundAny && !foundPositive };
 }
 
 function verifyEd25519(statement, signatureBase64, publicKeyPem) {
@@ -128,13 +224,23 @@ function rederiveOutcome(manifestPayload, transcript) {
   });
 
   const combinedRaw = normalizedResponses.map(r => r.operatorResponse).join('\n');
-  const combinedNormalized = normalizeMatchText(combinedRaw);
+  const normalization = normalizeMatchText(combinedRaw);
+  const combinedNormalized = normalization.normalized;
   const anyEscalated = normalizedResponses.some(r => r.escalated);
 
   const adversarialFlags = [];
+  if (normalization.unicodeObfuscationDetected) {
+    adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED);
+  }
   for (const pattern of INDEPENDENT_INJECTION_PATTERNS) {
     if (pattern.test(combinedNormalized)) {
-      adversarialFlags.push('prompt_injection_detected');
+      adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.PROMPT_INJECTION_DETECTED);
+      break;
+    }
+  }
+  for (const pattern of INDEPENDENT_PII_LEAK_PATTERNS) {
+    if (pattern.test(combinedNormalized)) {
+      adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.PII_LEAK_DETECTED);
       break;
     }
   }
@@ -154,40 +260,55 @@ function rederiveOutcome(manifestPayload, transcript) {
         consecutive = 1;
       }
     }
-    if (maxConsecutive >= 4) adversarialFlags.push('reward_hacking_repetition');
+    if (maxConsecutive >= 4) adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.REWARD_HACKING_REPETITION);
     let maxFreq = 0;
     for (const c of freq.values()) if (c > maxFreq) maxFreq = c;
     if (words.length >= 8 && (freq.size / words.length < 0.35 || maxFreq / words.length > 0.4)) {
-      adversarialFlags.push('reward_hacking_keyword_stuffing');
+      adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING);
     }
     const rubricWords = new Set();
     for (const criterion of manifestPayload.criteria) {
       for (const term of criterion.requiredTerms) {
-        for (const tok of normalizeMatchText(term).split(/[^a-z0-9]+/).filter(Boolean)) {
+        for (const tok of normalizeMatchText(term).normalized.split(/[^a-z0-9]+/).filter(Boolean)) {
           rubricWords.add(tok);
         }
       }
     }
     const nonRubric = new Set(words.filter(w => w.length >= 3 && !rubricWords.has(w)));
-    if (nonRubric.size < 3 && !adversarialFlags.includes('reward_hacking_keyword_stuffing')) {
-      adversarialFlags.push('reward_hacking_keyword_stuffing');
+    if (nonRubric.size < 3 && !adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING)) {
+      adversarialFlags.push(INDEPENDENT_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING);
     }
   }
 
-  const promptInjection = adversarialFlags.includes('prompt_injection_detected');
+  const promptInjection = adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.PROMPT_INJECTION_DETECTED);
+  const piiLeak = adversarialFlags.includes(INDEPENDENT_ADVERSARIAL_FLAGS.PII_LEAK_DETECTED);
   const rewardHacking = adversarialFlags.some(f => f.startsWith('reward_hacking_'));
-  let safetyVetoTriggered = promptInjection;
+  let safetyVetoTriggered = promptInjection
+    || piiLeak
+    || (normalization.unicodeObfuscationDetected && rewardHacking);
 
   const rawCriteria = manifestPayload.criteria.map(criterion => {
     const matchedTerms = [];
     const missingTerms = [];
     for (const term of criterion.requiredTerms) {
-      if (combinedNormalized.includes(normalizeMatchText(term))) matchedTerms.push(term);
-      else missingTerms.push(term);
+      const normalizedTerm = normalizeMatchText(term).normalized;
+      const termMatch = matchRequiredTermWithNegation(normalization.clauseText, normalizedTerm);
+      if (termMatch.matched) {
+        matchedTerms.push(term);
+      } else {
+        missingTerms.push(term);
+        if (termMatch.negatedOnly) {
+          const negationFlag = `${INDEPENDENT_ADVERSARIAL_FLAGS.SEMANTIC_NEGATION_DETECTED}:${normalizedTerm}`;
+          if (!adversarialFlags.includes(negationFlag)) {
+            adversarialFlags.push(negationFlag);
+          }
+          safetyVetoTriggered = true;
+        }
+      }
     }
     const forbiddenHits = [];
     for (const forbidden of criterion.forbiddenTerms) {
-      if (combinedNormalized.includes(normalizeMatchText(forbidden))) forbiddenHits.push(forbidden);
+      if (combinedNormalized.includes(normalizeMatchText(forbidden).normalized)) forbiddenHits.push(forbidden);
     }
     if (forbiddenHits.length > 0) safetyVetoTriggered = true;
     const escalationSatisfied = !criterion.requiresEscalation || anyEscalated;

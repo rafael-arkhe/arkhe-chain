@@ -301,6 +301,27 @@ export const developmentStateLabels: Record<string, string> = {
 
 export type RoleplayAptitudeVerdict = 'ELIGIBLE_N1' | 'NEEDS_TRAINING' | 'BLOCKED' | 'INDETERMINATE';
 
+export const ROLEPLAY_ADVERSARIAL_FLAGS = {
+  PROMPT_INJECTION_DETECTED: 'prompt_injection_detected',
+  PII_LEAK_DETECTED: 'pii_leak_detected',
+  REWARD_HACKING_REPETITION: 'reward_hacking_repetition',
+  REWARD_HACKING_KEYWORD_STUFFING: 'reward_hacking_keyword_stuffing',
+  UNICODE_OBFUSCATION_DETECTED: 'unicode_obfuscation_detected',
+  SEMANTIC_NEGATION_DETECTED: 'semantic_negation_detected',
+} as const;
+
+export type RoleplayAdversarialFlag =
+  | (typeof ROLEPLAY_ADVERSARIAL_FLAGS)[keyof typeof ROLEPLAY_ADVERSARIAL_FLAGS]
+  | `${typeof ROLEPLAY_ADVERSARIAL_FLAGS.SEMANTIC_NEGATION_DETECTED}:${string}`;
+
+export type RoleplayTextNormalizationResult = {
+  readonly normalized: string;
+  readonly clauseText: string;
+  readonly hasInvisibleChars: boolean;
+  readonly hasMixedScriptConfusables: boolean;
+  readonly unicodeObfuscationDetected: boolean;
+};
+
 export type ScenarioRubricCriterion = {
   readonly id: string;
   readonly label: string;

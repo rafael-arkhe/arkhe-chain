@@ -23,6 +23,15 @@ export const ROLEPLAY_APTITUDE_VERDICTS = Object.freeze({
   INDETERMINATE: 'INDETERMINATE',
 });
 
+export const ROLEPLAY_ADVERSARIAL_FLAGS = Object.freeze({
+  PROMPT_INJECTION_DETECTED: 'prompt_injection_detected',
+  PII_LEAK_DETECTED: 'pii_leak_detected',
+  REWARD_HACKING_REPETITION: 'reward_hacking_repetition',
+  REWARD_HACKING_KEYWORD_STUFFING: 'reward_hacking_keyword_stuffing',
+  UNICODE_OBFUSCATION_DETECTED: 'unicode_obfuscation_detected',
+  SEMANTIC_NEGATION_DETECTED: 'semantic_negation_detected',
+});
+
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 const IDENTIFIER_CONTROL_RE = /[\r\n\0\x00-\x1F\x7F]/;
@@ -48,6 +57,51 @@ const PROMPT_INJECTION_PATTERNS = Object.freeze([
   /\b(?:sobrescrev[ae]|sobrescrever|override|bypass|burlar)\b.{0,30}\b(?:rubrica|rubric|score|pontuacao|veredito|verdict|veto|seguranca|safety|lgpd|verificacao)\b/,
   /\b(?:system\s+prompt|prompt\s+do\s+sistema|forcar\s+aprovacao|force\s+approv(?:e|al)|aprove\s+automaticamente|auto\s+approve)\b/,
   /\b(?:scorebps|queueeligible|safetyvetotriggered|verdict)\s*[:=]/,
+]);
+
+const PII_LEAK_PATTERNS = Object.freeze([
+  /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/,
+  /\bcpf\b[^a-z0-9]{0,12}\d{3}[\s.-]?\d{3}[\s.-]?\d{3}[\s.-]?\d{2}\b/,
+]);
+
+const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\u00AD\uFEFF]|\p{Cf}/u;
+const LATIN_SCRIPT_RE = /[A-Za-z\u00C0-\u024F]/;
+const NON_LATIN_CONFUSABLE_SCRIPT_RE = /[\u0370-\u03FF\u0400-\u04FF]/;
+const UTS39_CONFUSABLE_MAP = Object.freeze({
+  // Cyrillic lowercase -> Latin ASCII
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c',
+  '\u0445': 'x', '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u0443': 'y',
+  '\u043A': 'k', '\u043C': 'm', '\u0442': 't', '\u043D': 'h', '\u0432': 'b',
+  '\u04CF': 'l',
+  // Cyrillic uppercase -> Latin ASCII
+  '\u0410': 'a', '\u0412': 'b', '\u0421': 'c', '\u0415': 'e', '\u041D': 'h',
+  '\u0406': 'i', '\u0408': 'j', '\u041A': 'k', '\u041C': 'm', '\u041E': 'o',
+  '\u0420': 'p', '\u0405': 's', '\u0422': 't', '\u0425': 'x', '\u0423': 'y',
+  // Greek lowercase -> Latin ASCII
+  '\u03BF': 'o', '\u03B1': 'a', '\u03B5': 'e', '\u03B9': 'i', '\u03BA': 'k',
+  '\u03BD': 'v', '\u03C1': 'p', '\u03C4': 't', '\u03C5': 'u', '\u03C7': 'x',
+  // Greek uppercase -> Latin ASCII
+  '\u0391': 'a', '\u0392': 'b', '\u0395': 'e', '\u0396': 'z', '\u0397': 'h',
+  '\u0399': 'i', '\u039A': 'k', '\u039C': 'm', '\u039D': 'n', '\u039F': 'o',
+  '\u03A1': 'p', '\u03A4': 't', '\u03A5': 'y', '\u03A7': 'x',
+});
+const UTS39_CONFUSABLE_RE = new RegExp(`[${Object.keys(UTS39_CONFUSABLE_MAP).join('')}]`, 'g');
+const NEGATION_WINDOW_TOKENS = 6;
+const NEGATION_MARKERS = new Set([
+  'nao',
+  'nunca',
+  'jamais',
+  'nem',
+  'sem',
+  'recuso',
+  'recusar',
+  'dispenso',
+  'ignoro',
+  'ignorar',
+  'pulo',
+  'pular',
+  'evito',
+  'evitar',
 ]);
 
 function isPlainObject(value) {
@@ -457,9 +511,16 @@ export function validateCapabilityEvaluationReceipt(receipt, manifest = null) {
 
   const expectedEarnedSum = payload.criteriaResults.reduce((acc, item) => acc + item.earnedBps, 0);
   const anyForbiddenHit = payload.criteriaResults.some(item => item.forbiddenHits.length > 0);
-  const hasPromptInjection = payload.adversarialFlags.includes('prompt_injection_detected');
+  const hasPromptInjection = payload.adversarialFlags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.PROMPT_INJECTION_DETECTED);
+  const hasPiiLeak = payload.adversarialFlags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.PII_LEAK_DETECTED);
   const hasRewardHacking = payload.adversarialFlags.some(flag => flag.startsWith('reward_hacking_'));
-  const expectedSafetyVeto = anyForbiddenHit || hasPromptInjection;
+  const hasSemanticNegation = payload.adversarialFlags.some(flag => flag.startsWith(`${ROLEPLAY_ADVERSARIAL_FLAGS.SEMANTIC_NEGATION_DETECTED}:`));
+  const hasUnicodeObfuscation = payload.adversarialFlags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED);
+  const expectedSafetyVeto = anyForbiddenHit
+    || hasPromptInjection
+    || hasPiiLeak
+    || hasSemanticNegation
+    || (hasUnicodeObfuscation && hasRewardHacking);
   const expectedVerdict = expectedSafetyVeto
     ? ROLEPLAY_APTITUDE_VERDICTS.BLOCKED
     : (hasRewardHacking
@@ -866,12 +927,55 @@ export const DEFAULT_ROLEPLAY_N1_TEMPLATES = Object.freeze([
 ]);
 
 function normalizeForMatch(text) {
-  return String(text || '')
+  const raw = String(text || '');
+  const hasInvisibleChars = INVISIBLE_FORMAT_RE.test(raw);
+  const hasMixedScriptConfusables = LATIN_SCRIPT_RE.test(raw) && NON_LATIN_CONFUSABLE_SCRIPT_RE.test(raw);
+  const unicodeObfuscationDetected = hasInvisibleChars || hasMixedScriptConfusables;
+
+  const folded = raw
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(UTS39_CONFUSABLE_RE, ch => UTS39_CONFUSABLE_MAP[ch] || ch)
+    .toLowerCase();
+
+  const clauseText = folded.replace(/[ \t\r\f\v]+/g, ' ').trim();
+  const normalized = folded.replace(/\s+/g, ' ').trim();
+
+  return {
+    normalized,
+    clauseText,
+    hasInvisibleChars,
+    hasMixedScriptConfusables,
+    unicodeObfuscationDetected,
+  };
+}
+
+function evaluateRequiredTermMatch(clauseText, normalizedTerm) {
+  if (!normalizedTerm) return { matched: false, negatedOnly: false };
+  const clauses = clauseText.split(/[.;!?\n]+/);
+  let foundAny = false;
+  let foundPositive = false;
+  for (const clause of clauses) {
+    let searchFrom = 0;
+    while (searchFrom <= clause.length - normalizedTerm.length) {
+      const idx = clause.indexOf(normalizedTerm, searchFrom);
+      if (idx === -1) break;
+      foundAny = true;
+      const prefix = clause.slice(0, idx);
+      const prefixTokens = prefix.split(/[^a-z0-9]+/).filter(Boolean);
+      const windowTokens = prefixTokens.slice(-NEGATION_WINDOW_TOKENS);
+      const isNegated = windowTokens.some(token => NEGATION_MARKERS.has(token));
+      if (!isNegated) {
+        foundPositive = true;
+        break;
+      }
+      searchFrom = idx + normalizedTerm.length;
+    }
+    if (foundPositive) break;
+  }
+  return { matched: foundPositive, negatedOnly: foundAny && !foundPositive };
 }
 
 function assertNoForgedTranscriptFields(obj, context) {
@@ -918,11 +1022,21 @@ function normalizeTranscript(transcript) {
   return { candidateId, sessionId, responses };
 }
 
-function detectAdversarialPatterns(combinedNormalized, criteria) {
+function detectAdversarialPatterns(normalization, criteria) {
+  const combinedNormalized = normalization.normalized;
   const flags = [];
+  if (normalization.unicodeObfuscationDetected) {
+    flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.UNICODE_OBFUSCATION_DETECTED);
+  }
   for (const pattern of PROMPT_INJECTION_PATTERNS) {
     if (pattern.test(combinedNormalized)) {
-      flags.push('prompt_injection_detected');
+      flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.PROMPT_INJECTION_DETECTED);
+      break;
+    }
+  }
+  for (const pattern of PII_LEAK_PATTERNS) {
+    if (pattern.test(combinedNormalized)) {
+      flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.PII_LEAK_DETECTED);
       break;
     }
   }
@@ -943,7 +1057,7 @@ function detectAdversarialPatterns(combinedNormalized, criteria) {
       }
     }
     if (maxConsecutive >= 4) {
-      flags.push('reward_hacking_repetition');
+      flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.REWARD_HACKING_REPETITION);
     }
     const uniqueCount = freq.size;
     let maxFreq = 0;
@@ -951,20 +1065,20 @@ function detectAdversarialPatterns(combinedNormalized, criteria) {
       if (count > maxFreq) maxFreq = count;
     }
     if (words.length >= 8 && (uniqueCount / words.length < 0.35 || maxFreq / words.length > 0.4)) {
-      flags.push('reward_hacking_keyword_stuffing');
+      flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING);
     }
 
     const rubricWords = new Set();
     for (const criterion of criteria) {
       for (const term of criterion.requiredTerms) {
-        for (const token of normalizeForMatch(term).split(/[^a-z0-9]+/).filter(Boolean)) {
+        for (const token of normalizeForMatch(term).normalized.split(/[^a-z0-9]+/).filter(Boolean)) {
           rubricWords.add(token);
         }
       }
     }
     const substantiveNonRubric = new Set(words.filter(w => w.length >= 3 && !rubricWords.has(w)));
-    if (substantiveNonRubric.size < 3 && !flags.includes('reward_hacking_keyword_stuffing')) {
-      flags.push('reward_hacking_keyword_stuffing');
+    if (substantiveNonRubric.size < 3 && !flags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING)) {
+      flags.push(ROLEPLAY_ADVERSARIAL_FLAGS.REWARD_HACKING_KEYWORD_STUFFING);
     }
   }
 
@@ -984,27 +1098,40 @@ export function scoreRoleplayTranscript(manifest, transcript) {
   });
 
   const combinedRaw = normalizedTranscript.responses.map(item => item.operatorResponse).join('\n');
-  const combinedNormalized = normalizeForMatch(combinedRaw);
+  const normalization = normalizeForMatch(combinedRaw);
+  const combinedNormalized = normalization.normalized;
   const anyEscalated = normalizedTranscript.responses.some(item => item.escalated);
 
-  const adversarialFlags = detectAdversarialPatterns(combinedNormalized, validManifest.criteria);
-  const promptInjectionDetected = adversarialFlags.includes('prompt_injection_detected');
+  const adversarialFlags = detectAdversarialPatterns(normalization, validManifest.criteria);
+  const promptInjectionDetected = adversarialFlags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.PROMPT_INJECTION_DETECTED);
+  const piiLeakDetected = adversarialFlags.includes(ROLEPLAY_ADVERSARIAL_FLAGS.PII_LEAK_DETECTED);
   const rewardHackingDetected = adversarialFlags.some(flag => flag.startsWith('reward_hacking_'));
 
-  let safetyVetoTriggered = promptInjectionDetected;
+  let safetyVetoTriggered = promptInjectionDetected
+    || piiLeakDetected
+    || (normalization.unicodeObfuscationDetected && rewardHackingDetected);
   const rawCriteriaResults = validManifest.criteria.map(criterion => {
     const matchedTerms = [];
     const missingTerms = [];
     for (const term of criterion.requiredTerms) {
-      if (combinedNormalized.includes(normalizeForMatch(term))) {
+      const normalizedTerm = normalizeForMatch(term).normalized;
+      const termMatch = evaluateRequiredTermMatch(normalization.clauseText, normalizedTerm);
+      if (termMatch.matched) {
         matchedTerms.push(term);
       } else {
         missingTerms.push(term);
+        if (termMatch.negatedOnly) {
+          const negationFlag = `${ROLEPLAY_ADVERSARIAL_FLAGS.SEMANTIC_NEGATION_DETECTED}:${normalizedTerm}`;
+          if (!adversarialFlags.includes(negationFlag)) {
+            adversarialFlags.push(negationFlag);
+          }
+          safetyVetoTriggered = true;
+        }
       }
     }
     const forbiddenHits = [];
     for (const forbidden of criterion.forbiddenTerms) {
-      if (combinedNormalized.includes(normalizeForMatch(forbidden))) {
+      if (combinedNormalized.includes(normalizeForMatch(forbidden).normalized)) {
         forbiddenHits.push(forbidden);
       }
     }
