@@ -23,6 +23,7 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
     uint256 private constant WARDEN2_PK = 0x2222;
     uint256 private constant WARDEN3_PK = 0x3333;
     address private constant GUARDIAN_ALPHA = address(0x60A2D1A1);
+    address private constant GUARDIAN_BETA = address(0x60A2D1A2);
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-stage3-atomic-epoch-v1");
     bytes32 private constant POLICY_V1 = keccak256("policy-realtime-v1");
@@ -102,7 +103,7 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
-        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(3600, 100);
 
@@ -126,6 +127,7 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_V1);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
     }
 
     function _signV1(bytes32 proposalHash, uint256 nonce) internal view returns (bytes memory sig) {
@@ -159,6 +161,16 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         sig = abi.encodePacked(r, s, v);
     }
 
+    function _approveCommitPolicyEpoch(ISafetyPlane.AtomicPolicyEpoch memory nextEpoch) internal {
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(nextEpoch)), safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(actionHash);
+    }
+
     /// @notice Valida troca de política atômica concorrente com `HOLD`/`SAFETY_VETO` ativo e `ActionGate`.
     /// @dev Garante ausência de estado parcial entre `policyId` e flags (`requireRegisteredClaim`/`requireActionScope`),
     ///      preservação integral de vetos/holds entre épocas e remoção dos setters parciais mutáveis.
@@ -166,8 +178,8 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
-        // 1. Ancora HOLD ativo (Guardian ALPHA) e SAFETY_VETO assinado irreversível (Warden 1) na época 1.
-        vm.prank(GUARDIAN_ALPHA);
+        // 1. Ancora HOLD ativo (Guardian BETA) e SAFETY_VETO assinado irreversível (Warden 1) na época 1.
+        vm.prank(GUARDIAN_BETA);
         safetyPlane.placeProposalHold(PROPOSAL_HELD, ReasonCodes.SAFETY_HOLD);
         assertEq(safetyPlane.proposalHoldEpochId(PROPOSAL_HELD), 1);
 
@@ -226,21 +238,22 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
 
         // 2. Troca atômica em tempo real para época 2 (POLICY_V2 + requireRegisteredClaim=true + requireActionScope=true).
         vm.warp(1_700_000_120);
+        ISafetyPlane.AtomicPolicyEpoch memory epoch2Cfg = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 2,
+            policyId: POLICY_V2,
+            policyVersion: 1,
+            requireRegisteredClaim: true,
+            requireActionScope: true,
+            policyBundleHash: BUNDLE_HASH_V2,
+            activatedAt: 0
+        });
+        _approveCommitPolicyEpoch(epoch2Cfg);
         vm.expectEmit(true, true, true, true, address(safetyPlane));
         emit ISafetyPlane.AtomicPolicyEpochCommitted(
             2, POLICY_V2, 1, true, true, BUNDLE_HASH_V2, uint64(block.timestamp)
         );
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 2,
-                policyId: POLICY_V2,
-                policyVersion: 1,
-                requireRegisteredClaim: true,
-                requireActionScope: true,
-                policyBundleHash: BUNDLE_HASH_V2,
-                activatedAt: 0
-            })
-        );
+        vm.prank(warden2);
+        safetyPlane.commitAtomicPolicyEpoch(epoch2Cfg);
 
         // Snapshot completo e projeções somente-leitura devem refletir época 2 sem dessincronização.
         ISafetyPlane.AtomicPolicyEpoch memory snap = safetyPlane.currentPolicyEpoch();
@@ -325,33 +338,35 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         assertEq(rValidV2.reasonCode, ReasonCodes.APPROVED);
 
         // 5. Tentativas inválidas de transição revertem sem mutar a época 2 nem relaxar HOLD/SAFETY_VETO.
+        ISafetyPlane.AtomicPolicyEpoch memory nonMonoEpoch = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 2,
+            policyId: POLICY_V1,
+            policyVersion: 1,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: BUNDLE_HASH_V1,
+            activatedAt: 0
+        });
+        _approveCommitPolicyEpoch(nonMonoEpoch);
+        vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.NonMonotonicPolicyEpoch.selector, uint64(2), uint64(2)));
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 2,
-                policyId: POLICY_V1,
-                policyVersion: 1,
-                requireRegisteredClaim: false,
-                requireActionScope: false,
-                policyBundleHash: BUNDLE_HASH_V1,
-                activatedAt: 0
-            })
-        );
+        safetyPlane.commitAtomicPolicyEpoch(nonMonoEpoch);
 
+        ISafetyPlane.AtomicPolicyEpoch memory revokedEpoch = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 3,
+            policyId: POLICY_REVOKED,
+            policyVersion: 1,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: keccak256("bundle:revoked"),
+            activatedAt: 0
+        });
+        _approveCommitPolicyEpoch(revokedEpoch);
+        vm.prank(warden2);
         vm.expectRevert(
             abi.encodeWithSelector(SafetyPlane.PolicyNotActive.selector, ReasonCodes.REJECTED_POLICY_REVOKED)
         );
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 3,
-                policyId: POLICY_REVOKED,
-                policyVersion: 1,
-                requireRegisteredClaim: false,
-                requireActionScope: false,
-                policyBundleHash: keccak256("bundle:revoked"),
-                activatedAt: 0
-            })
-        );
+        safetyPlane.commitAtomicPolicyEpoch(revokedEpoch);
 
         assertEq(safetyPlane.currentPolicyEpoch().epochId, 2);
         assertEq(safetyPlane.activePolicyId(), POLICY_V2);
@@ -371,36 +386,38 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
         assertFalse(okSetScope);
     }
 
-    /// @notice Garante que `commitAtomicPolicyEpoch` rejeita `policyBundleHash` nulo, timestamp futuro e não-admin.
+    /// @notice Garante que `commitAtomicPolicyEpoch` rejeita `policyBundleHash` nulo, timestamp futuro e não-Warden pós-bootstrap.
     function testCommitAtomicPolicyEpochRejectsInvalidInputsAndUnauthorizedCaller() public {
+        ISafetyPlane.AtomicPolicyEpoch memory zeroHashEpoch = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 2,
+            policyId: POLICY_V2,
+            policyVersion: 1,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: bytes32(0),
+            activatedAt: 0
+        });
+        _approveCommitPolicyEpoch(zeroHashEpoch);
+        vm.prank(warden2);
         vm.expectRevert(SafetyPlane.InvalidPolicyBundleHash.selector);
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 2,
-                policyId: POLICY_V2,
-                policyVersion: 1,
-                requireRegisteredClaim: false,
-                requireActionScope: false,
-                policyBundleHash: bytes32(0),
-                activatedAt: 0
-            })
-        );
+        safetyPlane.commitAtomicPolicyEpoch(zeroHashEpoch);
 
         uint64 futureTs = uint64(block.timestamp + 60);
+        ISafetyPlane.AtomicPolicyEpoch memory futureEpoch = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: 2,
+            policyId: POLICY_V2,
+            policyVersion: 1,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: BUNDLE_HASH_V2,
+            activatedAt: futureTs
+        });
+        _approveCommitPolicyEpoch(futureEpoch);
+        vm.prank(warden2);
         vm.expectRevert(
             abi.encodeWithSelector(SafetyPlane.FuturePolicyEpochActivation.selector, futureTs, uint64(block.timestamp))
         );
-        safetyPlane.commitAtomicPolicyEpoch(
-            ISafetyPlane.AtomicPolicyEpoch({
-                epochId: 2,
-                policyId: POLICY_V2,
-                policyVersion: 1,
-                requireRegisteredClaim: false,
-                requireActionScope: false,
-                policyBundleHash: BUNDLE_HASH_V2,
-                activatedAt: futureTs
-            })
-        );
+        safetyPlane.commitAtomicPolicyEpoch(futureEpoch);
 
         vm.prank(address(0xBEEF));
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
@@ -420,7 +437,7 @@ contract SafetyPlaneRealtimeRuleShiftTest is Test {
     /// @notice Valida transição two-phase (`stagePolicyEpoch` + `activatePolicyEpoch`) com 1 escrita de storage
     ///         e preservação integral de `HOLD` e `SAFETY_VETO` pendentes.
     function testTwoPhaseStageAndActivatePolicyEpochPreservesVetosAndSingleSlotWrite() public {
-        vm.prank(GUARDIAN_ALPHA);
+        vm.prank(GUARDIAN_BETA);
         safetyPlane.placeProposalHold(PROPOSAL_HELD, ReasonCodes.SAFETY_HOLD);
 
         bytes memory vetoSig = _signVeto(PROPOSAL_VETOED, ReasonCodes.SAFETY_VETO);

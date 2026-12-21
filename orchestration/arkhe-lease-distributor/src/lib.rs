@@ -1808,4 +1808,83 @@ mod tests {
         );
         assert_eq!(&calldata[196..228], &grant.prereg_refutation_hash);
     }
+
+    #[test]
+    fn test_safety_plane_l7_selectors_and_calldata_match_canonical_abi() {
+        let abi_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agievm/abi/SafetyPlane.json");
+        let abi_raw = std::fs::read_to_string(&abi_path)
+            .unwrap_or_else(|e| panic!("falha ao ler ABI canônico em {}: {e}", abi_path.display()));
+        let abi_json: serde_json::Value =
+            serde_json::from_str(&abi_raw).expect("JSON válido em SafetyPlane.json");
+        let entries = abi_json["abi"]
+            .as_array()
+            .expect("campo 'abi' deve ser um array JSON");
+
+        let canonical_sig_for = |name: &str| -> String {
+            let fn_entry = entries
+                .iter()
+                .find(|item| {
+                    item["type"].as_str() == Some("function") && item["name"].as_str() == Some(name)
+                })
+                .unwrap_or_else(|| {
+                    panic!("função {name} ausente no ABI canônico SafetyPlane.json")
+                });
+            let inputs = fn_entry["inputs"]
+                .as_array()
+                .expect("campo 'inputs' deve ser um array JSON");
+            let input_types: Vec<String> = inputs.iter().map(format_canonical_abi_param).collect();
+            format!("{name}({})", input_types.join(","))
+        };
+
+        let hold_sig = canonical_sig_for("placeProposalHold");
+        let approve_sig = canonical_sig_for("approveRecoveryAction");
+        let release_sig = canonical_sig_for("releaseProposalHold");
+        let disarm_sig = canonical_sig_for("disarmCircuitBreaker");
+
+        assert_eq!(hold_sig, "placeProposalHold(bytes32,bytes32)");
+        assert_eq!(approve_sig, "approveRecoveryAction(bytes32)");
+        assert_eq!(
+            release_sig,
+            "releaseProposalHold(bytes32,(bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+        );
+        assert_eq!(
+            disarm_sig,
+            "disarmCircuitBreaker((bytes32,bytes32,uint64,bytes,bytes,bytes32))"
+        );
+
+        let proposal = [0x11u8; 32];
+        let reason = [0x22u8; 32];
+        let action_hash = [0x33u8; 32];
+        let proof = OnChainEnvelopeRecoveryProof {
+            envelope_digest: [0x44u8; 32],
+            recovery_evidence_digest: [0x55u8; 32],
+            measured_at: 1_700_000_123,
+            signature: vec![0xAA; 65],
+            pubkey: vec![0xBB; 20],
+            signature_scheme: [0x66u8; 32],
+        };
+
+        let hold_cd = encode_place_proposal_hold_calldata(proposal, reason);
+        assert_eq!(&hold_cd[0..4], &solidity_selector(&hold_sig));
+        assert_eq!(hold_cd.len(), 68);
+        assert_eq!(&hold_cd[4..36], &proposal);
+        assert_eq!(&hold_cd[36..68], &reason);
+
+        let approve_cd = encode_approve_recovery_action_calldata(action_hash);
+        assert_eq!(&approve_cd[0..4], &solidity_selector(&approve_sig));
+        assert_eq!(approve_cd.len(), 36);
+        assert_eq!(&approve_cd[4..36], &action_hash);
+
+        let release_cd = encode_release_proposal_hold_calldata(proposal, &proof);
+        assert_eq!(&release_cd[0..4], &solidity_selector(&release_sig));
+        assert_eq!(&release_cd[4..36], &proposal);
+        // Offset da tupla dinâmica no 2º parâmetro: 0x40 (64 bytes).
+        assert_eq!(release_cd[67], 64);
+
+        let disarm_cd = encode_disarm_circuit_breaker_calldata(&proof);
+        assert_eq!(&disarm_cd[0..4], &solidity_selector(&disarm_sig));
+        // Offset da tupla dinâmica no 1º parâmetro: 0x20 (32 bytes).
+        assert_eq!(disarm_cd[35], 32);
+    }
 }

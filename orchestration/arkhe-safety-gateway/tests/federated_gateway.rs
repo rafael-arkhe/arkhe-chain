@@ -32,9 +32,11 @@ use arkhe_safety_gateway::{
         MAX_IPC_FRAME_BYTES,
     },
     relayer::{
-        derive_evm_proof_hash, DistributorError, EvmSafetyPlaneState, HeartbeatRelayer,
-        RelayerConfig, RelayerTickOutcome, SafetyPlaneEvmClient, XClockHeartbeatState,
-        XClockObserver,
+        derive_evm_proof_hash, encode_approve_recovery_action_calldata,
+        encode_disarm_circuit_breaker_calldata, encode_place_proposal_hold_calldata,
+        encode_release_proposal_hold_calldata, DistributorError, EvmJsonRpcSafetyPlaneClient,
+        EvmSafetyPlaneState, HeartbeatRelayer, OnChainEnvelopeRecoveryProof, RelayerConfig,
+        RelayerTickOutcome, SafetyPlaneEvmClient, XClockHeartbeatState, XClockObserver,
     },
 };
 use async_trait::async_trait;
@@ -198,6 +200,36 @@ impl SafetyPlaneEvmClient for MockSafetyPlaneOnChain {
         st.last_heartbeat_block_height = juno_height;
         st.is_heartbeat_fresh = true;
         Ok(format!("0xtx-{juno_height}"))
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        _proposal_hash: [u8; 32],
+        _reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Ok("0xtx-hold".into())
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        _action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Ok("0xtx-approve".into())
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        _proposal_hash: [u8; 32],
+        _proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        Ok("0xtx-release".into())
+    }
+
+    async fn disarm_circuit_breaker(
+        &self,
+        _proof: &OnChainEnvelopeRecoveryProof,
+    ) -> Result<String, DistributorError> {
+        Ok("0xtx-disarm".into())
     }
 }
 
@@ -1801,5 +1833,161 @@ async fn federated_quarantine_broadcast_enforces_max_concurrent_peers_cap() {
     for handle in handles {
         handle.abort();
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Garante que o gateway (`HeartbeatRelayer`) e o cliente JSON-RPC (`EvmJsonRpcSafetyPlaneClient`)
+/// despacham corretamente as 4 operações L7 de contenção/recuperação (`placeProposalHold`,
+/// `approveRecoveryAction`, `releaseProposalHold`, `disarmCircuitBreaker`) com calldata ABI canônico.
+#[tokio::test]
+async fn test_gateway_dispatches_l7_hold_and_recovery_via_safety_plane_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let proposal_hash = [0x11u8; 32];
+    let reason_code = [0x22u8; 32];
+    let action_hash = [0x33u8; 32];
+    let proof = OnChainEnvelopeRecoveryProof {
+        envelope_digest: [0x44u8; 32],
+        recovery_evidence_digest: [0x55u8; 32],
+        measured_at: 1_700_000_123,
+        signature: vec![0xAA; 65],
+        pubkey: vec![0xBB; 20],
+        signature_scheme: [0x66u8; 32],
+    };
+
+    // 1. Sobe servidor JSON-RPC mock local capturando as 4 chamadas eth_sendTransaction.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    let captured_txs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured_txs);
+
+    let rpc_handle = tokio::spawn(async move {
+        for idx in 0..4usize {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let mut total = 0usize;
+            loop {
+                let n = socket.read(&mut buf[total..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if total >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf[..total]);
+            let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let req_json: serde_json::Value = serde_json::from_str(body).unwrap();
+            captured_bg.lock().unwrap().push(req_json);
+
+            let tx_hash = format!("0x{:064x}", idx + 1);
+            let resp_body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{tx_hash}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    // 2. Instancia EvmJsonRpcSafetyPlaneClient + HeartbeatRelayer e executa as 4 operações L7.
+    let evm_client = Arc::new(EvmJsonRpcSafetyPlaneClient::new(
+        format!("http://{rpc_addr}"),
+        "0x1111111111111111111111111111111111111111",
+        "0x2222222222222222222222222222222222222222",
+    ));
+    let dir = unique_dir("l7-dispatch");
+    let daemon_client =
+        SafetyDaemonClient::new(dir.join("unused.sock"), Duration::from_millis(200));
+    let xclock = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Err("unused".into())),
+    });
+    let relayer =
+        HeartbeatRelayer::new(xclock, evm_client, daemon_client, RelayerConfig::default());
+
+    let tx1 = relayer
+        .place_proposal_hold(proposal_hash, reason_code)
+        .await
+        .expect("place_proposal_hold deve despachar via eth_sendTransaction");
+    let tx2 = relayer
+        .approve_recovery_action(action_hash)
+        .await
+        .expect("approve_recovery_action deve despachar via eth_sendTransaction");
+    let tx3 = relayer
+        .release_proposal_hold(proposal_hash, &proof)
+        .await
+        .expect("release_proposal_hold deve despachar via eth_sendTransaction");
+    let tx4 = relayer
+        .disarm_circuit_breaker(&proof)
+        .await
+        .expect("disarm_circuit_breaker deve despachar via eth_sendTransaction");
+
+    assert_eq!(tx1, format!("0x{:064x}", 1));
+    assert_eq!(tx2, format!("0x{:064x}", 2));
+    assert_eq!(tx3, format!("0x{:064x}", 3));
+    assert_eq!(tx4, format!("0x{:064x}", 4));
+
+    rpc_handle.await.unwrap();
+
+    // 3. Verifica método JSON-RPC, endereço destino/remetente e calldata exato de cada chamada.
+    let captured = captured_txs.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+
+    let expected_calldatas = [
+        format!(
+            "0x{}",
+            hex::encode(encode_place_proposal_hold_calldata(
+                proposal_hash,
+                reason_code
+            ))
+        ),
+        format!(
+            "0x{}",
+            hex::encode(encode_approve_recovery_action_calldata(action_hash))
+        ),
+        format!(
+            "0x{}",
+            hex::encode(encode_release_proposal_hold_calldata(proposal_hash, &proof))
+        ),
+        format!(
+            "0x{}",
+            hex::encode(encode_disarm_circuit_breaker_calldata(&proof))
+        ),
+    ];
+
+    for (idx, (req, expected_data)) in captured.iter().zip(expected_calldatas.iter()).enumerate() {
+        assert_eq!(
+            req["method"].as_str(),
+            Some("eth_sendTransaction"),
+            "chamada {idx} deve usar eth_sendTransaction"
+        );
+        let tx_obj = &req["params"][0];
+        assert_eq!(
+            tx_obj["from"].as_str(),
+            Some("0x2222222222222222222222222222222222222222")
+        );
+        assert_eq!(
+            tx_obj["to"].as_str(),
+            Some("0x1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            tx_obj["data"].as_str(),
+            Some(expected_data.as_str()),
+            "calldata L7 da chamada {idx} diverge do encoder canônico"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
