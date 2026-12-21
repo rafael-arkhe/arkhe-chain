@@ -39,6 +39,11 @@ KNOWN_WAIVER_RULES = frozenset(
 CONNECTOR_BLUEPRINTS_CONTRACT = "ConnectorBlueprintContractV1"
 CONNECTOR_BLUEPRINTS_SCHEMA_VERSION = 1
 CONNECTOR_BLUEPRINTS_REL_PATH = "docs/architecture/connectors-blueprints.json"
+SLO_BUDGETS_CONTRACT = "SloBudgetsContractV1"
+SLO_BUDGETS_SCHEMA_VERSION = 1
+SLO_BUDGETS_REL_PATH = "scripts/load/slo-budgets.json"
+REQUIRED_SLO_SERVICES = ("arkhe-ask", "arkhe-runtime", "solana-swap-gateway", "arkhe-intra")
+REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
 REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
 REQUIRED_CONNECTOR_SLA_FIELDS = (
     "p95_ms",
@@ -1165,6 +1170,147 @@ def function_body(text, name):
     return None
 
 
+def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None):
+    """Fail closed if scripts/load/slo-budgets.json is missing or more permissive than connectors-blueprints.json."""
+    errors = []
+    root_resolved = Path(root).resolve()
+    resolved_budgets = (
+        Path(budgets_path) if budgets_path is not None else root_resolved / SLO_BUDGETS_REL_PATH
+    )
+    resolved_blueprints = (
+        Path(blueprints_path)
+        if blueprints_path is not None
+        else root_resolved / CONNECTOR_BLUEPRINTS_REL_PATH
+    )
+
+    if not resolved_budgets.is_file():
+        return [
+            f"slo_budgets: missing budget file {SLO_BUDGETS_REL_PATH} (resolved: {resolved_budgets})"
+        ]
+    if not resolved_blueprints.is_file():
+        return [
+            f"slo_budgets: missing blueprints file {CONNECTOR_BLUEPRINTS_REL_PATH} (resolved: {resolved_blueprints})"
+        ]
+
+    try:
+        budgets = json.loads(resolved_budgets.read_text(encoding="utf-8"))
+        blueprints = json.loads(resolved_blueprints.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"slo_budgets: invalid JSON: {exc}"]
+
+    if not isinstance(budgets, dict):
+        return ["slo_budgets: root must be a JSON object"]
+    if budgets.get("contract") != SLO_BUDGETS_CONTRACT:
+        errors.append(
+            f"slo_budgets: contract must be {SLO_BUDGETS_CONTRACT!r}, got {budgets.get('contract')!r}"
+        )
+    if (
+        isinstance(budgets.get("schema_version"), bool)
+        or budgets.get("schema_version") != SLO_BUDGETS_SCHEMA_VERSION
+    ):
+        errors.append(
+            f"slo_budgets: schema_version must be {SLO_BUDGETS_SCHEMA_VERSION}, got {budgets.get('schema_version')!r}"
+        )
+
+    bp_connectors = blueprints.get("connectors") if isinstance(blueprints, dict) else {}
+    if not isinstance(bp_connectors, dict) or not bp_connectors:
+        return ["slo_budgets: connectors-blueprints.json has no connectors"]
+
+    slo_connectors = budgets.get("connectors")
+    if not isinstance(slo_connectors, dict):
+        errors.append("slo_budgets: missing 'connectors' object")
+        slo_connectors = {}
+
+    for conn_name, bp_entry in bp_connectors.items():
+        bp_sla = bp_entry.get("sla", {}) if isinstance(bp_entry, dict) else {}
+        slo_entry = slo_connectors.get(conn_name)
+        if not isinstance(slo_entry, dict):
+            errors.append(f"slo_budgets: missing connector '{conn_name}'")
+            continue
+        for field in ("p95_ms", "p99_ms", "timeout_ms"):
+            val = slo_entry.get(field)
+            bp_val = bp_sla.get(field)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+                errors.append(f"slo_budgets[connectors.{conn_name}]: {field} must be > 0")
+            elif isinstance(bp_val, (int, float)) and not isinstance(bp_val, bool) and val > bp_val:
+                errors.append(
+                    f"slo_budgets[connectors.{conn_name}]: {field}={val} exceeds blueprint SLA {bp_val}"
+                )
+        p95, p99 = slo_entry.get("p95_ms"), slo_entry.get("p99_ms")
+        if (
+            isinstance(p95, (int, float))
+            and isinstance(p99, (int, float))
+            and not isinstance(p95, bool)
+            and not isinstance(p99, bool)
+            and p95 > p99
+        ):
+            errors.append(f"slo_budgets[connectors.{conn_name}]: p95_ms ({p95}) > p99_ms ({p99})")
+        err_rate = slo_entry.get("max_error_rate")
+        if (
+            isinstance(err_rate, bool)
+            or not isinstance(err_rate, (int, float))
+            or err_rate <= 0
+            or err_rate > 0.01
+        ):
+            errors.append(
+                f"slo_budgets[connectors.{conn_name}]: max_error_rate must be in (0, 0.01]"
+            )
+
+    services = budgets.get("services")
+    if not isinstance(services, dict):
+        errors.append("slo_budgets: missing 'services' object")
+        services = {}
+    for svc_name in REQUIRED_SLO_SERVICES:
+        svc = services.get(svc_name)
+        if not isinstance(svc, dict):
+            errors.append(f"slo_budgets: missing required service '{svc_name}'")
+            continue
+        bp_ref = svc.get("blueprint_ref")
+        if bp_ref not in bp_connectors:
+            errors.append(f"slo_budgets[services.{svc_name}]: invalid blueprint_ref {bp_ref!r}")
+            continue
+        bp_sla = bp_connectors[bp_ref].get("sla", {})
+        for field in ("p95_ms", "p99_ms", "timeout_ms"):
+            val = svc.get(field)
+            bp_val = bp_sla.get(field)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+                errors.append(f"slo_budgets[services.{svc_name}]: {field} must be > 0")
+            elif isinstance(bp_val, (int, float)) and not isinstance(bp_val, bool) and val > bp_val:
+                errors.append(
+                    f"slo_budgets[services.{svc_name}]: {field}={val} exceeds blueprint '{bp_ref}' SLA {bp_val}"
+                )
+        p95, p99 = svc.get("p95_ms"), svc.get("p99_ms")
+        if (
+            isinstance(p95, (int, float))
+            and isinstance(p99, (int, float))
+            and not isinstance(p95, bool)
+            and not isinstance(p99, bool)
+            and p95 > p99
+        ):
+            errors.append(f"slo_budgets[services.{svc_name}]: p95_ms ({p95}) > p99_ms ({p99})")
+        err_rate = svc.get("max_error_rate")
+        if (
+            isinstance(err_rate, bool)
+            or not isinstance(err_rate, (int, float))
+            or err_rate <= 0
+            or err_rate > 0.01
+        ):
+            errors.append(f"slo_budgets[services.{svc_name}]: max_error_rate must be in (0, 0.01]")
+        routes = svc.get("routes")
+        if not isinstance(routes, list) or not routes:
+            errors.append(f"slo_budgets[services.{svc_name}]: routes must be a non-empty list")
+
+    profiles = budgets.get("profiles")
+    if not isinstance(profiles, dict):
+        errors.append("slo_budgets: missing 'profiles' object")
+    else:
+        for profile in REQUIRED_SLO_PROFILES:
+            if not isinstance(profiles.get(profile), dict):
+                errors.append(f"slo_budgets: missing required profile '{profile}'")
+
+    return errors
+
+
 def main():
     architecture = json.loads((ROOT / "config/architecture.json").read_text())
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
@@ -1660,6 +1806,7 @@ def main():
     errors.extend(check_container_rust_toolchain_parity(ROOT))
     errors.extend(check_preflight_verifier(ROOT))
     errors.extend(check_connector_blueprints(ROOT))
+    errors.extend(check_slo_budgets_parity(ROOT))
     errors.extend(check_adr_catalog(ROOT))
     if errors:
         for error in errors:

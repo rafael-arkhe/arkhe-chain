@@ -21,6 +21,8 @@
     "verify:vectors": "python verification/scripts/verify-vectors.py",
     "test": "pnpm ensure:wasm && pnpm -r test",
     "test:e02": "node --test scripts/e02_memo_commitment.test.mjs scripts/e02_mmr.test.mjs scripts/e02_verify.test.mjs scripts/e02_anchor.test.mjs",
+    "test:load:budgets": "node --test apps/arkhe-intra/tests/observability.test.mjs",
+    "test:load:smoke": "k6 run -e TARGET_SERVICE=arkhe-ask -e PROFILE=smoke scripts/load/http-slo.k6.js",
     "dev:preflight": "pnpm --filter @arkhe/preflight-ui dev",
     "dev:melodic": "pnpm --filter @arkhe/melodic-lab dev",
     "build:melodic": "node scripts/ensure_workspace_deps.mjs --exec pnpm --filter @arkhe/melodic-lab... build",

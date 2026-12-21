@@ -1,0 +1,160 @@
+{
+  "contract": "SloBudgetsContractV1",
+  "schema_version": 1,
+  "source_blueprints": "docs/architecture/connectors-blueprints.json",
+  "connectors": {
+    "agievm": {
+      "p95_ms": 80,
+      "p99_ms": 100,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01
+    },
+    "juno": {
+      "p95_ms": 1500,
+      "p99_ms": 3000,
+      "timeout_ms": 10000,
+      "max_error_rate": 0.01
+    },
+    "mcp": {
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01
+    },
+    "salesforce-crm-bridge": {
+      "p95_ms": 1200,
+      "p99_ms": 2500,
+      "timeout_ms": 10000,
+      "max_error_rate": 0.01
+    }
+  },
+  "services": {
+    "arkhe-ask": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8080",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "healthz",
+          "method": "GET",
+          "path": "/healthz",
+          "expected_status": 200
+        },
+        {
+          "name": "readyz",
+          "method": "GET",
+          "path": "/readyz",
+          "expected_status": 200
+        },
+        {
+          "name": "ask",
+          "method": "POST",
+          "path": "/v1/ask",
+          "requires_auth": true,
+          "body": {
+            "query": "Qual é o orçamento de latência p99 do ActionGate?"
+          },
+          "expected_status": 200
+        }
+      ]
+    },
+    "arkhe-runtime": {
+      "blueprint_ref": "agievm",
+      "default_base_url": "http://127.0.0.1:8080",
+      "p95_ms": 80,
+      "p99_ms": 100,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "health",
+          "method": "GET",
+          "path": "/health",
+          "expected_status": 200
+        },
+        {
+          "name": "v1_health",
+          "method": "GET",
+          "path": "/v1/health",
+          "expected_status": 200
+        }
+      ]
+    },
+    "solana-swap-gateway": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8081",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "health",
+          "method": "GET",
+          "path": "/v1/solana/swap/health",
+          "expected_status": 200
+        },
+        {
+          "name": "public_keys",
+          "method": "GET",
+          "path": "/v1/solana/swap/public-keys",
+          "expected_status": 200
+        },
+        {
+          "name": "policy",
+          "method": "GET",
+          "path": "/v1/solana/swap/policy",
+          "expected_status": 200
+        }
+      ]
+    },
+    "arkhe-intra": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:3003",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "health",
+          "method": "GET",
+          "path": "/api/health",
+          "expected_status": 200
+        },
+        {
+          "name": "ready",
+          "method": "GET",
+          "path": "/api/ready",
+          "expected_status": 200
+        }
+      ]
+    }
+  },
+  "profiles": {
+    "smoke": {
+      "vus": 1,
+      "duration": "10s",
+      "sleep_s": 0.2
+    },
+    "load": {
+      "stages": [
+        { "duration": "30s", "target": 10 },
+        { "duration": "1m", "target": 10 },
+        { "duration": "15s", "target": 0 }
+      ],
+      "sleep_s": 0.2
+    },
+    "stress": {
+      "stages": [
+        { "duration": "30s", "target": 25 },
+        { "duration": "1m", "target": 50 },
+        { "duration": "30s", "target": 0 }
+      ],
+      "sleep_s": 0.1
+    }
+  }
+}
