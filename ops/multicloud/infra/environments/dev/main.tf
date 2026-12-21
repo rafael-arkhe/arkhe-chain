@@ -47,5 +47,7 @@ module "evidence" {
   location             = "westeurope"
 }
 output "eks_endpoint" { value = module.eks.endpoint }
+output "eks_network_layer" { value = module.eks.network_layer }
 output "aks_id" { value = module.aks.cluster_id }
+output "aks_network_layer" { value = module.aks.network_layer }
 output "evidence_blob_url" { value = module.evidence.blob_url }
