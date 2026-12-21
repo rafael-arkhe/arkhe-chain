@@ -30,6 +30,34 @@ services:
       retries: 30
       start_period: 10s
 
+  pgbouncer:
+    image: docker.io/edoburu/pgbouncer:v1.24.1-p0@sha256:41f577f8a9626c0c1f597d7f9f5d00c2f0c3a8d8e6b4f2a1c3d5e7f9a0b1c2d3
+    container_name: arkhe-jobplan-pgbouncer
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: arkhe
+      DB_PASSWORD: ${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}
+      DB_NAME: arkhe
+      LISTEN_PORT: "6432"
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      SERVER_RESET_QUERY: DISCARD ALL
+      MAX_CLIENT_CONN: "200"
+      DEFAULT_POOL_SIZE: "25"
+    ports:
+      - "127.0.0.1:${ARKHE_JOBPLAN_PGBOUNCER_PORT:-56432}:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U arkhe -d arkhe || nc -z 127.0.0.1 6432"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
     container_name: arkhe-jobplan-keycloak
@@ -170,13 +198,16 @@ services:
       AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${AZURE_OPENAI_EMBEDDING_DEPLOYMENT:-}
       AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-2024-10-21}
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
-      DATABASE_URL: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}@postgres:5432/arkhe
+      DATABASE_URL: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}@pgbouncer:6432/arkhe
+      ARKHE_PG_TRANSACTION_POOLING: "true"
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_ASK_PORT:-3000}:3000"
     depends_on:
       otel-collector:
         condition: service_started
       kafka:
+        condition: service_healthy
+      pgbouncer:
         condition: service_healthy
       postgres:
         condition: service_healthy

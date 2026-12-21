@@ -375,6 +375,87 @@ class InfraManifestTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, combined)
             self.assertEqual(combined, "", f"systemd-analyze emitiu diagnósticos: {combined}")
 
+    def test_pgbouncer_and_pitr_wal_contracts(self):
+        # 1. PgBouncer em ops/jobplan/docker-compose.yml (pinado por digest, transaction mode)
+        jobplan_compose = ROOT / "ops/jobplan/docker-compose.yml"
+        compose_data = yaml.safe_load(jobplan_compose.read_text(encoding="utf-8"))
+        services = compose_data.get("services", {})
+        self.assertIn(
+            "pgbouncer", services, "ops/jobplan/docker-compose.yml deve definir serviço pgbouncer"
+        )
+        pgb = services["pgbouncer"]
+        image = str(pgb.get("image", ""))
+        self.assertIn("edoburu/pgbouncer", image)
+        self.assertIn(
+            "@sha256:", image, "Imagem edoburu/pgbouncer deve ser pinada por digest sha256"
+        )
+        pgb_env = pgb.get("environment", {})
+        self.assertEqual(pgb_env.get("POOL_MODE"), "transaction")
+        self.assertIn("extra_float_digits", str(pgb_env.get("IGNORE_STARTUP_PARAMETERS", "")))
+        self.assertEqual(pgb_env.get("SERVER_RESET_QUERY"), "DISCARD ALL")
+
+        ask_env = services.get("ask", {}).get("environment", {})
+        self.assertEqual(str(ask_env.get("ARKHE_PG_TRANSACTION_POOLING", "")).lower(), "true")
+        self.assertIn("pgbouncer:6432", str(ask_env.get("DATABASE_URL", "")))
+
+        # 2. Chart arkhe-service: valores, schema e template com opção pgbouncer
+        chart_dir = ROOT / "ops/multicloud/charts/arkhe-service"
+        values = yaml.safe_load((chart_dir / "values.yaml").read_text(encoding="utf-8"))
+        pgb_values = values.get("pgbouncer", {})
+        self.assertEqual(pgb_values.get("poolMode"), "transaction")
+        self.assertIn("extra_float_digits", str(pgb_values.get("ignoreStartupParameters", "")))
+        self.assertEqual(pgb_values.get("serverResetQuery"), "DISCARD ALL")
+
+        workload_tpl = (chart_dir / "templates/workload.yaml").read_text(encoding="utf-8")
+        self.assertIn("ARKHE_PG_TRANSACTION_POOLING", workload_tpl)
+        self.assertIn("POOL_MODE", workload_tpl)
+        self.assertIn("IGNORE_STARTUP_PARAMETERS", workload_tpl)
+        self.assertIn("SERVER_RESET_QUERY", workload_tpl)
+        self.assertIn("pgbouncer.image.digest must be a sha256 digest", workload_tpl)
+
+        # 3. Perfil PostgreSQL PITR/WAL contínuo apontando para evidence-storage imutável
+        pitr_manifest = ROOT / "ops/multicloud/postgres/pitr-wal-profile.yaml"
+        self.assertTrue(pitr_manifest.is_file(), f"Manifesto PITR/WAL ausente: {pitr_manifest}")
+        self.assertNotIn(
+            b"\r\n", pitr_manifest.read_bytes(), "pitr-wal-profile.yaml não pode conter CRLF"
+        )
+        pitr = yaml.safe_load(pitr_manifest.read_text(encoding="utf-8"))
+        spec = pitr.get("spec", {})
+        pg_cfg = spec.get("postgresql", {})
+        self.assertEqual(pg_cfg.get("wal_level"), "replica")
+        self.assertEqual(str(pg_cfg.get("archive_mode")).lower(), "on")
+        archive_cmd = str(pg_cfg.get("archive_command", ""))
+        self.assertTrue(
+            "pgbackrest" in archive_cmd or "wal-g" in archive_cmd,
+            f"archive_command deve usar pgBackRest ou WAL-G: {archive_cmd}",
+        )
+        self.assertIn("recovery_target_time", spec.get("recovery", {}))
+
+        evidence_ref = spec.get("evidenceStorageRef", {})
+        tf_module = ROOT / str(evidence_ref.get("terraformModule", ""))
+        self.assertTrue(tf_module.is_file(), f"Módulo evidence-storage ausente: {tf_module}")
+        tf_text = tf_module.read_text(encoding="utf-8")
+        self.assertIn("object_lock_enabled", tf_text)
+        self.assertIn("azurerm_storage_container_immutability_policy", tf_text)
+
+        # 4. Runbook operacional de restore pontual (recovery_target_time)
+        runbook = ROOT / "ops/multicloud/docs/RUNBOOK-PITR-WAL.md"
+        self.assertTrue(runbook.is_file(), f"Runbook PITR/WAL ausente: {runbook}")
+        runbook_text = runbook.read_text(encoding="utf-8")
+        for required_term in (
+            "recovery_target_time",
+            "wal_level",
+            "archive_mode",
+            "archive_command",
+            "evidence-storage",
+        ):
+            self.assertIn(required_term, runbook_text)
+
+        # 5. Linter de migrações zero-downtime conectado ao workflow multicloud-validate.yml
+        multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scripts/check_sql_migrations_zero_downtime.py", multicloud_wf)
+        self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", multicloud_wf)
+
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
         for path in (CNPG_KUSTOMIZATION, CNPG_MANIFESTS, CNPG_AZURE_OVERLAY, CNPG_APP_PROJECT):
@@ -472,10 +553,9 @@ class InfraManifestTests(unittest.TestCase):
         self.assertFalse(values["cnpg"]["enabled"])
         self.assertEqual(values["cnpg"]["pooler"]["poolMode"], "transaction")
 
-        # 8. Dev local (ops/jobplan/docker-compose.yml) mantido leve sem PgBouncer/WAL-G
+        # 8. Dev local (ops/jobplan/docker-compose.yml) sem WAL-G e com PgBouncer em transaction mode
         jobplan_compose = yaml.safe_load(JOBPLAN_COMPOSE.read_text(encoding="utf-8"))
         jobplan_services = set(jobplan_compose.get("services", {}).keys())
-        self.assertNotIn("pgbouncer", jobplan_services)
         self.assertNotIn("wal-g", jobplan_services)
 
         # 9. apps/arkhe-ask aplica statement_cache_capacity(0) para PgBouncer transaction mode
