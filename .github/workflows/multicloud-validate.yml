@@ -144,10 +144,35 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
+            if grep -q -E "kind: (PeerAuthentication|AuthorizationPolicy)" "/tmp/arkhe-$cloud.yaml"; then
+              echo "FAIL: Service Mesh mTLS policies unexpectedly rendered when serviceMesh.enabled=false" >&2
+              exit 1
+            fi
             if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud.yaml"; then
               echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
               exit 1
             fi
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway'
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway' \
+              > "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: PeerAuthentication" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "mode: STRICT" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: AuthorizationPolicy" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "cluster.local/ns/arkhe-edge/sa/envoy-gateway" "/tmp/arkhe-$cloud-mesh.yaml"
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
               --set image.repository=example/arkhe \
               --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -259,6 +284,16 @@ jobs:
           # Negative check: disabling NetworkPolicy without allowUnsafeDisable=true MUST fail helm template
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set networkPolicy.enabled=false >/dev/null 2>&1; then
             echo "FAIL: helm template unexpectedly accepted networkPolicy.enabled=false without allowUnsafeDisable=true" >&2
+            exit 1
+          fi
+          # Negative check: relaxing serviceMesh.mtlsMode to PERMISSIVE without allowUnsafePermissive=true MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set serviceMesh.mtlsMode=PERMISSIVE >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted serviceMesh.mtlsMode=PERMISSIVE without allowUnsafePermissive=true" >&2
+            exit 1
+          fi
+          # Negative check: wildcard principal in serviceMesh.allowedPrincipals MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-azure.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/default/sa/*' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted wildcard principal in serviceMesh.allowedPrincipals" >&2
             exit 1
           fi
       - name: Validate arkhe-ray-cluster GPU and CPU Helm chart profiles

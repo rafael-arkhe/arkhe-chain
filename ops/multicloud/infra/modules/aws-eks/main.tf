@@ -131,16 +131,133 @@ module "eks" {
     }
   }
 }
+
+resource "aws_security_group" "workload_plane" {
+  name        = "${var.name}-workload-plane-sg"
+  description = "Segmentacao inter-planos: trafego autorizado da sub-rede publica para workloads privados EKS."
+  vpc_id      = var.vpc_id
+
+  ingress {
+    description = "HTTPS da borda publica (ALB) para o plano de workloads privados"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = var.public_subnet_cidrs
+  }
+
+  egress {
+    description = "Conexao do plano de workloads privados para o plano isolado de dados (PostgreSQL)"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = var.data_subnet_cidrs
+  }
+
+  egress {
+    description = "Comunicacao mTLS interna entre workloads privados"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = var.private_subnet_cidrs
+  }
+}
+
+resource "aws_security_group" "data_plane" {
+  name        = "${var.name}-data-plane-sg"
+  description = "Segmentacao isolada do plano de dados: acesso restrito exclusivamente ao plano de workloads privados."
+  vpc_id      = var.vpc_id
+
+  ingress {
+    description     = "PostgreSQL exclusivamente a partir do Security Group de workloads privados"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.workload_plane.id]
+  }
+
+  egress {
+    description = "Replicacao intra-plano de dados sem rota de saida a internet"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = var.data_subnet_cidrs
+  }
+}
+
+resource "aws_cloudwatch_log_group" "vpc_flow_logs" {
+  count             = var.enable_flow_logs ? 1 : 0
+  name              = "/aws/vpc/flow-logs/${var.name}"
+  retention_in_days = 90
+}
+
+resource "aws_iam_role" "vpc_flow_logs" {
+  count = var.enable_flow_logs ? 1 : 0
+  name  = "${var.name}-vpc-flow-logs-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Principal = {
+          Service = "vpc-flow-logs.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "vpc_flow_logs" {
+  count = var.enable_flow_logs ? 1 : 0
+  name  = "${var.name}-vpc-flow-logs-policy"
+  role  = aws_iam_role.vpc_flow_logs[0].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+          "logs:DescribeLogGroups",
+          "logs:DescribeLogStreams",
+        ]
+        Resource = [
+          aws_cloudwatch_log_group.vpc_flow_logs[0].arn,
+          "${aws_cloudwatch_log_group.vpc_flow_logs[0].arn}:*",
+        ]
+      }
+    ]
+  })
+}
+
+resource "aws_flow_log" "this" {
+  count                = var.enable_flow_logs ? 1 : 0
+  vpc_id               = var.vpc_id
+  traffic_type         = "ALL"
+  log_destination_type = "cloud-watch-logs"
+  log_destination      = aws_cloudwatch_log_group.vpc_flow_logs[0].arn
+  iam_role_arn         = aws_iam_role.vpc_flow_logs[0].arn
+}
+
 output "cluster_name" { value = module.eks.cluster_name }
 output "endpoint" { value = module.eks.cluster_endpoint }
 output "private_subnet_cidrs" { value = var.private_subnet_cidrs }
 output "data_subnet_cidrs" { value = var.data_subnet_cidrs }
 output "enable_flow_logs" { value = var.enable_flow_logs }
+output "workload_security_group_id" { value = aws_security_group.workload_plane.id }
+output "data_security_group_id" { value = aws_security_group.data_plane.id }
+output "flow_log_id" { value = var.enable_flow_logs ? aws_flow_log.this[0].id : null }
 output "network_segmentation" {
   value = {
-    public_subnet_cidrs  = var.public_subnet_cidrs
-    private_subnet_cidrs = var.private_subnet_cidrs
-    data_subnet_cidrs    = var.data_subnet_cidrs
-    enable_flow_logs     = var.enable_flow_logs
+    public_subnet_cidrs        = var.public_subnet_cidrs
+    private_subnet_cidrs       = var.private_subnet_cidrs
+    data_subnet_cidrs          = var.data_subnet_cidrs
+    enable_flow_logs           = var.enable_flow_logs
+    workload_security_group_id = aws_security_group.workload_plane.id
+    data_security_group_id     = aws_security_group.data_plane.id
+    flow_log_id                = var.enable_flow_logs ? aws_flow_log.this[0].id : null
   }
 }

@@ -147,16 +147,139 @@ resource "azurerm_kubernetes_cluster" "this" {
     ignore_changes = [default_node_pool[0].node_count]
   }
 }
+
+resource "azurerm_network_security_group" "workload_plane" {
+  name                = "${var.name}-workload-plane-nsg"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+
+  security_rule {
+    name                         = "AllowPublicToWorkloadHttps"
+    priority                     = 100
+    direction                    = "Inbound"
+    access                       = "Allow"
+    protocol                     = "Tcp"
+    source_port_range            = "*"
+    destination_port_range       = "443"
+    source_address_prefixes      = var.public_subnet_cidrs
+    destination_address_prefixes = var.private_subnet_cidrs
+  }
+
+  security_rule {
+    name                       = "DenyAllInbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_network_security_group" "data_plane" {
+  name                = "${var.name}-data-plane-nsg"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+
+  security_rule {
+    name                         = "AllowWorkloadToDataPostgres"
+    priority                     = 100
+    direction                    = "Inbound"
+    access                       = "Allow"
+    protocol                     = "Tcp"
+    source_port_range            = "*"
+    destination_port_range       = "5432"
+    source_address_prefixes      = var.private_subnet_cidrs
+    destination_address_prefixes = var.data_subnet_cidrs
+  }
+
+  security_rule {
+    name                         = "DenyPublicToData"
+    priority                     = 200
+    direction                    = "Inbound"
+    access                       = "Deny"
+    protocol                     = "*"
+    source_port_range            = "*"
+    destination_port_range       = "*"
+    source_address_prefixes      = var.public_subnet_cidrs
+    destination_address_prefixes = var.data_subnet_cidrs
+  }
+
+  security_rule {
+    name                       = "DenyAllInbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "DenyInternetOutbound"
+    priority                   = 4096
+    direction                  = "Outbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefixes    = var.data_subnet_cidrs
+    destination_address_prefix = "Internet"
+  }
+}
+
+resource "azurerm_network_watcher_flow_log" "workload_plane" {
+  count                = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0
+  name                 = "${var.name}-workload-flow-log"
+  network_watcher_name = var.network_watcher_name
+  resource_group_name  = var.resource_group_name
+  target_resource_id   = azurerm_network_security_group.workload_plane.id
+  storage_account_id   = var.flow_logs_storage_account_id
+  enabled              = true
+  version              = 2
+
+  retention_policy {
+    enabled = true
+    days    = 90
+  }
+}
+
+resource "azurerm_network_watcher_flow_log" "data_plane" {
+  count                = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0
+  name                 = "${var.name}-data-flow-log"
+  network_watcher_name = var.network_watcher_name
+  resource_group_name  = var.resource_group_name
+  target_resource_id   = azurerm_network_security_group.data_plane.id
+  storage_account_id   = var.flow_logs_storage_account_id
+  enabled              = true
+  version              = 2
+
+  retention_policy {
+    enabled = true
+    days    = 90
+  }
+}
+
 output "cluster_id" { value = azurerm_kubernetes_cluster.this.id }
 output "oidc_issuer_url" { value = azurerm_kubernetes_cluster.this.oidc_issuer_url }
 output "private_subnet_cidrs" { value = var.private_subnet_cidrs }
 output "data_subnet_cidrs" { value = var.data_subnet_cidrs }
 output "enable_flow_logs" { value = var.enable_flow_logs }
+output "workload_nsg_id" { value = azurerm_network_security_group.workload_plane.id }
+output "data_nsg_id" { value = azurerm_network_security_group.data_plane.id }
+output "workload_flow_log_id" { value = length(azurerm_network_watcher_flow_log.workload_plane) > 0 ? azurerm_network_watcher_flow_log.workload_plane[0].id : null }
+output "data_flow_log_id" { value = length(azurerm_network_watcher_flow_log.data_plane) > 0 ? azurerm_network_watcher_flow_log.data_plane[0].id : null }
 output "network_segmentation" {
   value = {
     public_subnet_cidrs  = var.public_subnet_cidrs
     private_subnet_cidrs = var.private_subnet_cidrs
     data_subnet_cidrs    = var.data_subnet_cidrs
     enable_flow_logs     = var.enable_flow_logs
+    workload_nsg_id      = azurerm_network_security_group.workload_plane.id
+    data_nsg_id          = azurerm_network_security_group.data_plane.id
   }
 }
