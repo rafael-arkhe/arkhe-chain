@@ -162,7 +162,10 @@ cnpg:
   enabled: false
   clusterName: arkhe-postgres
   instances: 3
-  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  imageName: ghcr.io/tensorchord/cloudnative-pgvector:16.4-0.8.0
+  postgresql:
+    parameters:
+      archive_timeout: "60s"
   storage:
     size: 50Gi
   backup:

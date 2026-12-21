@@ -759,6 +759,21 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Composição aditiva fail-closed: allow policies excluem quarentena e Service é desconectado."""
         _verify_quarantined_pod_excluded_from_allow_policies_and_service_endpoints()
 
+    def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
+        """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
+        self.assertEqual(
+            ir.PLAYBOOK_CONTAINMENT_CEILING_SECONDS,
+            {"SEV-1": 300.0, "SEV-2": 900.0, "SEV-3": 1800.0},
+        )
+        self.assertIs(ir.PLAYBOOK_MTTR_CEILING_SECONDS, ir.PLAYBOOK_CONTAINMENT_CEILING_SECONDS)
+        self.assertEqual(ir.validate_playbook_containment_alignment(), [])
+
+        with tempfile.TemporaryDirectory(prefix="arkhe-ir-align-") as tmp:
+            drifted = Path(tmp) / "ir-playbooks.md"
+            drifted.write_text("# Playbook sem tabela alinhada\n", encoding="utf-8")
+            errors = ir.validate_playbook_containment_alignment(drifted)
+            self.assertGreaterEqual(len(errors), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

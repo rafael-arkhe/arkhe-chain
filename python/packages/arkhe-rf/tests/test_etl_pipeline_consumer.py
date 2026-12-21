@@ -113,3 +113,35 @@ def test_pipeline_stages_satisfy_contract_protocol_and_reject_invalid_manifest()
 
     with pytest.raises(ValueError, match="ao menos um estágio"):
         DeterministicFeatureETLPipeline(stages=())
+
+
+def test_etl_manifest_sha256_links_upstream_to_elt_contract(tmp_path: Path) -> None:
+    """Verifica paridade entre `manifest_sha256()`, `manifest.json` e contrato ELT downstream."""
+    from arkhe_rf.elt_contract import (
+        ELTContractError,
+        TabularFeatureSpec,
+        compute_file_sha256,
+    )
+
+    fixture = _make_deterministic_iq_fixture()
+    pipeline = build_default_rf_etl_pipeline()
+    out_dir = tmp_path / "etl_out"
+    result = pipeline.run_and_write_manifest(fixture, out_dir)
+
+    manifest_file_sha = compute_file_sha256(out_dir / "manifest.json")
+    assert result.manifest.manifest_sha256() == manifest_file_sha
+
+    spec = TabularFeatureSpec(
+        feature_columns=("snr_db", "noise_floor_db"),
+        order_by=("record_id",),
+        parent_manifest_sha256=result.manifest.manifest_sha256(),
+        upstream_stage=result.manifest.stage_names[-1],
+    )
+    assert spec.parent_manifest_sha256 == manifest_file_sha
+    assert spec.upstream_stage == FeatureValidationStage.name
+
+    with pytest.raises(ELTContractError, match="parent_manifest_sha256"):
+        TabularFeatureSpec(
+            feature_columns=("snr_db",),
+            upstream_stage=FeatureValidationStage.name,
+        )

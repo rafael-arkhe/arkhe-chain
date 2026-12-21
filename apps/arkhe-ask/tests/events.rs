@@ -1942,3 +1942,121 @@ async fn concurrent_custody_anchors_retry_on_head_advance_without_rescan() {
     server.abort();
     cleanup(&base_journal, admin, schema).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn outbox_saga_partial_indexes_cover_claim_and_compensation_queries() {
+    let (journal, admin, schema) = fixture().await;
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef \
+         FROM pg_indexes \
+         WHERE schemaname = $1 AND tablename = 'ask_verified_outbox' \
+         ORDER BY indexname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+
+    let find_index = |name: &str| -> Option<&str> {
+        indexes
+            .iter()
+            .find(|(idx_name, _)| idx_name == name)
+            .map(|(_, def)| def.as_str())
+    };
+
+    let compensation_def = find_index("ask_verified_saga_compensation_idx").unwrap_or_else(|| {
+        panic!("índice parcial ask_verified_saga_compensation_idx ausente: {indexes:?}")
+    });
+    assert!(
+        compensation_def.contains("(created_at, event_id)")
+            && compensation_def.contains("saga_state = 'compensation_required'"),
+        "definição inesperada de ask_verified_saga_compensation_idx: {compensation_def}"
+    );
+
+    let claimable_custody_def =
+        find_index("ask_verified_claimable_custody_idx").unwrap_or_else(|| {
+            panic!("índice parcial ask_verified_claimable_custody_idx ausente: {indexes:?}")
+        });
+    assert!(
+        claimable_custody_def.contains("(created_at, event_id)")
+            && claimable_custody_def.contains("published_at IS NULL")
+            && claimable_custody_def.contains("saga_state = 'custody_committed'"),
+        "definição inesperada de ask_verified_claimable_custody_idx: {claimable_custody_def}"
+    );
+
+    // Verifica via EXPLAIN (FORMAT JSON) com enable_seqscan = off que o planejador do PostgreSQL
+    // consegue utilizar os índices parciais dedicados para as três consultas críticas de events.rs:
+    // 1. claim_next_pending (events.rs:2248-2257)
+    // 2. claim_next_compensation_required (events.rs:3673-3681)
+    // 3. pending_saga_compensation_count (events.rs:3767)
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL search_path TO {schema}, public"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let (claim_plan,): (serde_json::Value,) = sqlx::query_as(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT event_id \
+         FROM ask_verified_outbox \
+         WHERE published_at IS NULL \
+           AND saga_state = 'custody_committed' \
+           AND (claimed_until IS NULL OR claimed_until <= now()) \
+         ORDER BY created_at, event_id \
+         FOR UPDATE SKIP LOCKED \
+         LIMIT 1",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let claim_plan_str = claim_plan.to_string();
+    assert!(
+        claim_plan_str.contains("ask_verified_claimable_custody_idx"),
+        "claim_next_pending deve ser coberta por ask_verified_claimable_custody_idx; plano: {claim_plan_str}"
+    );
+
+    let (comp_claim_plan,): (serde_json::Value,) = sqlx::query_as(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT event_id \
+         FROM ask_verified_outbox \
+         WHERE saga_state = 'compensation_required' \
+           AND (claimed_until IS NULL OR claimed_until <= now()) \
+         ORDER BY created_at, event_id \
+         FOR UPDATE SKIP LOCKED \
+         LIMIT 1",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let comp_claim_plan_str = comp_claim_plan.to_string();
+    assert!(
+        comp_claim_plan_str.contains("ask_verified_saga_compensation_idx"),
+        "claim_next_compensation_required deve ser coberta por ask_verified_saga_compensation_idx; plano: {comp_claim_plan_str}"
+    );
+
+    let (comp_count_plan,): (serde_json::Value,) = sqlx::query_as(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT COUNT(*) \
+         FROM ask_verified_outbox \
+         WHERE saga_state = 'compensation_required'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let comp_count_plan_str = comp_count_plan.to_string();
+    assert!(
+        comp_count_plan_str.contains("ask_verified_saga_compensation_idx"),
+        "pending_saga_compensation_count deve ser coberta por ask_verified_saga_compensation_idx; plano: {comp_count_plan_str}"
+    );
+
+    tx.rollback().await.unwrap();
+    cleanup(&journal, admin, schema).await;
+}
