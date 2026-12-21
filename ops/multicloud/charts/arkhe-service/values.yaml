@@ -59,6 +59,12 @@ externalSecrets:
     name: ""
   targetSecretName: ""
   data: []
+gpu:
+  enabled: false
+  count: 1
+  runtimeClassName: "nvidia"
+  nodeSelector: {}
+  tolerations: []
 networkPolicy:
   enabled: true
   allowUnsafeDisable: false
