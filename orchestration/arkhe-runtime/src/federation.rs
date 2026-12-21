@@ -239,6 +239,7 @@ pub struct FederationConfig {
     pub quarantine_allowed_peers: Vec<String>,
     pub correlated_audit_path: Option<PathBuf>,
     pub emergent_policy_budget: EmergentPolicyBudget,
+    pub seam_s7: Option<SeamS7PublisherConfig>,
 }
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
@@ -713,6 +714,81 @@ impl Default for SeamS7EnvelopeConfig {
     }
 }
 
+/// Configuração do publicador off-chain L9 -> Seam S7 (`SeamS7AuthorityVerifier.sol`)
+/// vinculada ao protocolo de refutação pré-registrado (`prereg_refutation_hash != [0u8; 32]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeamS7PublisherConfig {
+    pub rpc_url: String,
+    pub contract_address: String,
+    pub governance_from: String,
+    pub strict: bool,
+    pub envelope: SeamS7EnvelopeConfig,
+    pub prereg_refutation_hash: [u8; 32],
+}
+
+fn is_valid_non_zero_evm_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    let Some(hex_part) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) else {
+        return false;
+    };
+    if hex_part.len() != 40 {
+        return false;
+    }
+    match hex::decode(hex_part) {
+        Ok(bytes) if bytes.len() == 20 => bytes.iter().any(|&b| b != 0),
+        _ => false,
+    }
+}
+
+impl SeamS7PublisherConfig {
+    /// Valida em modo fail-closed os parâmetros de conexão, endereços EVM, envelope e
+    /// `prereg_refutation_hash` não nulo do publicador Seam S7.
+    pub fn validate(&self) -> Result<(), FederationError> {
+        let rpc = self.rpc_url.trim();
+        if !(rpc.starts_with("http://") || rpc.starts_with("https://")) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.rpc_url deve iniciar com http:// ou https://".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.contract_address) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.contract_address deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if !is_valid_non_zero_evm_address(&self.governance_from) {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.governance_from deve ser um endereço EVM hex de 20 bytes não nulo".into(),
+            ));
+        }
+        if self.prereg_refutation_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.prereg_refutation_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.chain_id == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.chain_id deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.max_latency_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.max_latency_ms deve ser maior que zero".into(),
+            ));
+        }
+        if self.envelope.hardware_profile_hash == [0u8; 32] {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.hardware_profile_hash não pode ser nulo ([0u8; 32])".into(),
+            ));
+        }
+        if self.envelope.token_ttl_secs == 0 {
+            return Err(FederationError::InvalidConfig(
+                "seam_s7.envelope.token_ttl_secs deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Registro em memória de um `AuthorityToken` L8/S7 publicado on-chain e elegível para
 /// revogação em cascata sob quarentena L10 ou revogação L9.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -724,6 +800,7 @@ pub struct PublishedSeamS7Authority {
     pub signer_key: [u8; 32],
     pub commit_certificate_digest: [u8; 32],
     pub expires_at: u64,
+    pub prereg_refutation_hash: [u8; 32],
     pub envelope: OnChainOperationalEnvelope,
     pub tx_hash: String,
 }
@@ -1469,6 +1546,7 @@ pub struct FederationCoordinator {
     seam_s7_publisher: Option<Arc<dyn SeamS7AuthorityPublisher>>,
     require_seam_s7_publisher: bool,
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
+    seam_s7_prereg_refutation_hash: [u8; 32],
     active_seam_s7_authorities: Mutex<Vec<PublishedSeamS7Authority>>,
 }
 
@@ -1534,6 +1612,7 @@ impl FederationCoordinator {
             seam_s7_publisher: None,
             require_seam_s7_publisher: false,
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
+            seam_s7_prereg_refutation_hash: [0u8; 32],
             active_seam_s7_authorities: Mutex::new(Vec::new()),
         })
     }
@@ -1558,6 +1637,17 @@ impl FederationCoordinator {
     #[must_use]
     pub fn with_seam_s7_envelope_config(mut self, cfg: SeamS7EnvelopeConfig) -> Self {
         self.seam_s7_envelope_config = cfg;
+        self
+    }
+
+    /// Define o digest `prereg_refutation_hash` (nunca nulo) propagado nos registros
+    /// `ISeamS7.AuthorityGrant` enviados ao contrato `SeamS7AuthorityVerifier.sol`.
+    #[must_use]
+    pub fn with_seam_s7_prereg_refutation_hash(
+        mut self,
+        prereg_refutation_hash: [u8; 32],
+    ) -> Self {
+        self.seam_s7_prereg_refutation_hash = prereg_refutation_hash;
         self
     }
 

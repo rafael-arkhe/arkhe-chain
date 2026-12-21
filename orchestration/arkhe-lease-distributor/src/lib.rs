@@ -79,6 +79,33 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
     ) -> Result<String, DistributorError>;
 }
 
+/// Concessão canônica de autoridade (`ISeamS7.AuthorityGrant`) vinculada ao protocolo
+/// de refutação pré-registrado (`prereg_refutation_hash != [0u8; 32]`) no contrato
+/// `SeamS7AuthorityVerifier.sol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainAuthorityGrant {
+    pub proposal_hash: [u8; 32],
+    pub model_id: [u8; 32],
+    pub message_hash: [u8; 32],
+    pub signer_key: [u8; 32],
+    pub token_digest: [u8; 32],
+    pub expires_at: u64,
+    pub prereg_refutation_hash: [u8; 32],
+}
+
+impl OnChainAuthorityGrant {
+    /// Valida em modo fail-closed que `prereg_refutation_hash` não é nulo (`[0u8; 32]`).
+    pub fn validate(&self) -> Result<(), DistributorError> {
+        if self.prereg_refutation_hash == [0u8; 32] {
+            return Err(DistributorError::Config(
+                "prereg_refutation_hash não pode ser nulo ([0u8; 32]) em OnChainAuthorityGrant"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Envelope operacional on-chain (`ISeamS7OperationalEnvelope.OperationalEnvelope`) vinculado
 /// aos atestados `AuthorityToken` L8/L9 no contrato `SeamS7AuthorityVerifier.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,16 +129,10 @@ pub struct OnChainOperationalContext {
 /// Interface de publicação off-chain L9 -> Seam S7 para `SeamS7AuthorityVerifier.sol`.
 #[async_trait]
 pub trait SeamS7AuthorityPublisher: Send + Sync {
-    /// Invoca `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(...)`.
-    #[allow(clippy::too_many_arguments)]
+    /// Invoca `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(AuthorityGrant, OperationalEnvelope)`.
     async fn register_authority_token_with_envelope(
         &self,
-        proposal_hash: [u8; 32],
-        model_id: [u8; 32],
-        message_hash: [u8; 32],
-        signer_key: [u8; 32],
-        commit_certificate_digest: [u8; 32],
-        expires_at: u64,
+        grant: &OnChainAuthorityGrant,
         envelope: &OnChainOperationalEnvelope,
     ) -> Result<String, DistributorError>;
 
