@@ -15,13 +15,18 @@ Regras invariantes (`INV-ARKHE-MLOPS-01`):
 
 from __future__ import annotations
 
+import importlib
+import json
 import math
+import os
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
 from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifest,
     is_mutable_model_alias,
@@ -543,6 +548,315 @@ class ExperimentTracker(Protocol):
         ...
 
 
+def evaluate_drift_envelope(
+    record: EvalRunRecord,
+    envelope: DriftEnvelope,
+    *,
+    checked_at: int | None = None,
+) -> DriftCheckVerdict:
+    """Avalia um `EvalRunRecord` contra `DriftEnvelope` em modo estritamente fail-closed."""
+    if not isinstance(record, EvalRunRecord):
+        raise MlopsTrackingError(
+            "record deve ser instância válida de EvalRunRecord.",
+            reason="invalid_eval_run_record",
+        )
+    if not isinstance(envelope, DriftEnvelope):
+        raise MlopsTrackingError(
+            "envelope deve ser instância válida de DriftEnvelope.",
+            reason="invalid_drift_envelope",
+        )
+
+    canonical_record = record.to_canonical_dict()
+    record_digest = sha256_canonical(canonical_record)
+    canonical_envelope = envelope.to_canonical_dict()
+    envelope_digest = sha256_canonical(canonical_envelope)
+    effective_checked_at = int(time.time()) if checked_at is None else checked_at
+    _require_strict_pos_int(effective_checked_at, "checked_at")
+
+    metrics: dict[str, float] = canonical_record["metrics"]
+    reasons: list[str] = []
+    has_missing = False
+    has_drift_violation = False
+    has_latency_violation = False
+
+    latency_p99_ms = metrics.get("latency_p99_ms")
+    if latency_p99_ms is None:
+        reasons.append("missing_latency_p99_ms")
+        has_missing = True
+    else:
+        if latency_p99_ms > canonical_envelope["max_latency_p99_ms"]:
+            reasons.append("latency_p99_exceeds_envelope")
+            has_latency_violation = True
+        baseline_latency = canonical_envelope["baseline_latency_p99_ms"]
+        if baseline_latency is not None:
+            regression_pct = ((latency_p99_ms - baseline_latency) / baseline_latency) * 100.0
+            if regression_pct > canonical_envelope["max_latency_regression_pct"]:
+                reasons.append("latency_regression_exceeds_envelope")
+                has_latency_violation = True
+
+    embedding_drift_psi = metrics.get("embedding_drift_psi")
+    if embedding_drift_psi is None:
+        reasons.append("missing_embedding_drift_psi")
+        has_missing = True
+    elif embedding_drift_psi > canonical_envelope["max_embedding_drift_psi"]:
+        reasons.append("embedding_drift_psi_exceeds_envelope")
+        has_drift_violation = True
+
+    rag_faithfulness = metrics.get("rag_faithfulness")
+    if (
+        rag_faithfulness is not None
+        and rag_faithfulness < canonical_envelope["min_rag_faithfulness"]
+    ):
+        reasons.append("rag_faithfulness_below_envelope")
+
+    baseline_refusal = canonical_envelope["baseline_refusal_rate"]
+    refusal_rate = metrics.get("fail_closed_refusal_rate")
+    if baseline_refusal is not None:
+        if refusal_rate is None:
+            reasons.append("missing_fail_closed_refusal_rate")
+            has_missing = True
+        elif abs(refusal_rate - baseline_refusal) > canonical_envelope["max_refusal_rate_delta"]:
+            reasons.append("refusal_rate_delta_exceeds_envelope")
+            has_drift_violation = True
+
+    max_cost = canonical_envelope["max_cost_per_request_usd"]
+    if max_cost is not None:
+        cost_usd = metrics.get("cost_per_request_usd")
+        if cost_usd is None:
+            reasons.append("missing_cost_per_request_usd")
+            has_missing = True
+        elif cost_usd > max_cost:
+            reasons.append("cost_per_request_exceeds_envelope")
+
+    if not reasons:
+        status = DriftVerdictStatus.PASS
+        passed = True
+    elif has_missing:
+        status = DriftVerdictStatus.REJECTED_INVALID_RECORD
+        passed = False
+    elif has_drift_violation:
+        status = DriftVerdictStatus.REJECTED_DRIFT_REGRESSION
+        passed = False
+    elif has_latency_violation:
+        status = DriftVerdictStatus.REJECTED_LATENCY_REGRESSION
+        passed = False
+    else:
+        status = DriftVerdictStatus.REJECTED_QUALITY_REGRESSION
+        passed = False
+
+    return DriftCheckVerdict(
+        run_id=canonical_record["run_id"],
+        record_digest=record_digest,
+        passed=passed,
+        status=status,
+        reasons=tuple(reasons),
+        observed_metrics=dict(metrics),
+        envelope_digest=envelope_digest,
+        checked_at=effective_checked_at,
+    ).verify_fail_closed()
+
+
+class MlflowOrLocalTracker:
+    """Implementação de `ExperimentTracker` com MLflow opt-in e ledger local determinístico.
+
+    Quando `MLFLOW_TRACKING_URI` (ou `tracking_uri`) e o pacote `mlflow` (ou `mlflow_module`)
+    estão presentes, registra parâmetros, métricas e tags no MLflow além de persistir o evento
+    no ledger local JSONL. Em CI offline (sem MLflow configurado), opera de forma determinística
+    usando apenas o ledger local.
+    """
+
+    def __init__(
+        self,
+        ledger_path: str | Path,
+        *,
+        tracking_uri: str | None = None,
+        mlflow_module: Any | None = None,
+        require_mlflow: bool = False,
+    ) -> None:
+        path = Path(ledger_path)
+        if path.is_dir():
+            path = path / MLOPS_LEDGER_FILENAME
+        self._ledger_path = path
+
+        env_uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+        resolved_uri = (tracking_uri.strip() if tracking_uri is not None else env_uri) or None
+        self._tracking_uri = resolved_uri
+        self._mlflow: Any | None = None
+
+        if resolved_uri is not None:
+            if mlflow_module is not None:
+                self._mlflow = mlflow_module
+            else:
+                try:
+                    self._mlflow = importlib.import_module("mlflow")
+                except ImportError as exc:
+                    if require_mlflow:
+                        raise MlopsTrackingError(
+                            "Pacote 'mlflow' ausente com require_mlflow=True.",
+                            reason="mlflow_unavailable",
+                        ) from exc
+                    self._mlflow = None
+        elif require_mlflow:
+            raise MlopsTrackingError(
+                "MLFLOW_TRACKING_URI não definido com require_mlflow=True.",
+                reason="mlflow_tracking_uri_missing",
+            )
+
+    @property
+    def ledger_path(self) -> Path:
+        """Caminho do arquivo JSONL determinístico do ledger local."""
+        return self._ledger_path
+
+    @property
+    def backend_name(self) -> str:
+        """Retorna `mlflow+local` quando MLflow está ativo ou `local_ledger` em CI offline."""
+        return "mlflow+local" if self._mlflow is not None else "local_ledger"
+
+    def _append_ledger_entry(self, entry: Mapping[str, Any]) -> None:
+        self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        line = canonical_json_bytes(entry).decode("utf-8") + "\n"
+        with self._ledger_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+
+    def _log_to_mlflow(self, canonical_record: Mapping[str, Any], record_digest: str) -> None:
+        assert self._mlflow is not None
+        assert self._tracking_uri is not None
+        self._mlflow.set_tracking_uri(self._tracking_uri)
+        self._mlflow.set_experiment(canonical_record["experiment_name"])
+
+        mlflow_params: dict[str, Any] = {
+            "commit_sha": canonical_record["commit_sha"],
+            "dataset_manifest_blake3": canonical_record["dataset_manifest_blake3"],
+            "model_id": canonical_record["model_id"],
+            "model_version": canonical_record["model_version"],
+            "record_digest": record_digest,
+            "weights_sha256": canonical_record["weights_sha256"],
+        }
+        for key, value in canonical_record["params"].items():
+            mlflow_params[f"param.{key}"] = value
+        for key, digest in canonical_record["artifact_digests"].items():
+            mlflow_params[f"artifact_digest.{key}"] = digest
+
+        mlflow_tags: dict[str, str] = {
+            "arkhe.schema_version": canonical_record["schema_version"],
+            "arkhe.invariant": MLOPS_TRACKING_INVARIANT,
+        }
+        if canonical_record["manifest_digest"] is not None:
+            mlflow_tags["arkhe.manifest_digest"] = canonical_record["manifest_digest"]
+        for key, value in canonical_record["tags"].items():
+            mlflow_tags[key] = value
+
+        with self._mlflow.start_run(run_name=canonical_record["run_id"]):
+            self._mlflow.log_params(mlflow_params)
+            self._mlflow.log_metrics(dict(canonical_record["metrics"]))
+            self._mlflow.set_tags(mlflow_tags)
+
+    def log_run(self, record: EvalRunRecord) -> str:
+        """Valida e registra `EvalRunRecord` em MLflow (se ativo) e no ledger local JSONL."""
+        if not isinstance(record, EvalRunRecord):
+            raise MlopsTrackingError(
+                "log_run exige instância válida de EvalRunRecord.",
+                reason="invalid_eval_run_record",
+            )
+        canonical_record = record.to_canonical_dict()
+        record_digest = sha256_canonical(canonical_record)
+
+        if self._mlflow is not None:
+            self._log_to_mlflow(canonical_record, record_digest)
+
+        self._append_ledger_entry(
+            {
+                "backend": self.backend_name,
+                "entry_kind": "eval_run",
+                "record": canonical_record,
+                "record_digest": record_digest,
+            }
+        )
+        return record_digest
+
+    def evaluate_drift(
+        self,
+        record: EvalRunRecord,
+        envelope: DriftEnvelope,
+        *,
+        checked_at: int | None = None,
+    ) -> DriftCheckVerdict:
+        """Avalia regressão de drift/latência fail-closed e persiste o veredito no ledger local."""
+        verdict = evaluate_drift_envelope(record, envelope, checked_at=checked_at)
+        canonical_verdict = verdict.to_canonical_dict()
+        verdict_digest = sha256_canonical(canonical_verdict)
+        self._append_ledger_entry(
+            {
+                "backend": self.backend_name,
+                "entry_kind": "drift_verdict",
+                "verdict": canonical_verdict,
+                "verdict_digest": verdict_digest,
+            }
+        )
+        return verdict
+
+    def read_records(self) -> tuple[EvalRunRecord, ...]:
+        """Lê registros `eval_run` do ledger local e verifica `record_digest` em modo fail-closed."""
+        if not self._ledger_path.exists():
+            return ()
+
+        records: list[EvalRunRecord] = []
+        raw_lines = self._ledger_path.read_text(encoding="utf-8").splitlines()
+        for line_number, raw_line in enumerate(raw_lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise MlopsTrackingError(
+                    f"Linha {line_number} do ledger local contém JSON inválido: {exc}",
+                    reason="invalid_ledger_entry",
+                ) from exc
+            if not isinstance(entry, Mapping):
+                raise MlopsTrackingError(
+                    f"Linha {line_number} do ledger local deve ser um objeto JSON.",
+                    reason="invalid_ledger_entry",
+                )
+            if entry.get("entry_kind") != "eval_run":
+                continue
+
+            payload = entry.get("record")
+            expected_digest = entry.get("record_digest")
+            if not isinstance(payload, Mapping) or not isinstance(expected_digest, str):
+                raise MlopsTrackingError(
+                    f"Linha {line_number} do ledger local não contém record/record_digest válidos.",
+                    reason="invalid_ledger_entry",
+                )
+            computed_digest = sha256_canonical(payload)
+            if computed_digest != expected_digest:
+                raise MlopsTrackingError(
+                    f"Adulteração detectada na linha {line_number} do ledger local: "
+                    f"record_digest esperado {expected_digest}, calculado {computed_digest}.",
+                    reason="ledger_integrity_mismatch",
+                )
+
+            record = EvalRunRecord(
+                run_id=payload["run_id"],
+                experiment_name=payload["experiment_name"],
+                commit_sha=payload["commit_sha"],
+                model_id=payload["model_id"],
+                model_version=payload["model_version"],
+                dataset_manifest_blake3=payload["dataset_manifest_blake3"],
+                weights_sha256=payload["weights_sha256"],
+                manifest_digest=payload.get("manifest_digest"),
+                params=dict(payload["params"]),
+                metrics=dict(payload["metrics"]),
+                recorded_at=payload["recorded_at"],
+                artifact_digests=dict(payload.get("artifact_digests", {})),
+                tags=dict(payload.get("tags", {})),
+                schema_version=payload.get("schema_version", MLOPS_TRACKING_SCHEMA_VERSION),
+            )
+            record.to_canonical_dict()
+            records.append(record)
+        return tuple(records)
+
+
 __all__ = [
     "ALLOWED_COMMIT_SHA_LENGTHS",
     "DEFAULT_MAX_EMBEDDING_DRIFT_PSI",
@@ -560,5 +874,7 @@ __all__ = [
     "DriftVerdictStatus",
     "EvalRunRecord",
     "ExperimentTracker",
+    "MlflowOrLocalTracker",
     "MlopsTrackingError",
+    "evaluate_drift_envelope",
 ]
