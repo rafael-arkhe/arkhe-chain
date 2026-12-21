@@ -6,6 +6,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+
 from arkhe_rf.elt_contract import (
     ELT_MANIFEST_SCHEMA_VERSION,
     ELTContractError,

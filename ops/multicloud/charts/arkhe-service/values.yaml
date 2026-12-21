@@ -1,4 +1,11 @@
 replicaCount: 3
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationWindowSeconds: 300
 cloud: local
 image:
   repository: ""
@@ -52,4 +59,10 @@ externalSecrets:
     name: ""
   targetSecretName: ""
   data: []
+gpu:
+  enabled: false
+  count: 1
+  runtimeClassName: "nvidia"
+  nodeSelector: {}
+  tolerations: []
 

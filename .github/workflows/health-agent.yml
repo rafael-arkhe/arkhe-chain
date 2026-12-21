@@ -6,6 +6,8 @@ on:
       - 'ops/health-agent/**'
       - 'ops/multicloud/charts/arkhe-service/**'
       - 'ops/multicloud/tests/test_health_sidecar.py'
+      - 'ops/multicloud/tests/test_infra_manifests.py'
+      - 'ops/enterprise/**'
       - 'docker-compose.yml'
       - 'testnet/systemd/**'
       - '.github/workflows/health-agent.yml'
@@ -76,6 +78,30 @@ jobs:
         run: |
           python -m unittest discover -s ops/multicloud/tests -p 'test_health_sidecar.py' -v
           ARKHE_POSTGRES_PASSWORD=ci ARKHE_RUNTIME_DATABASE_URL=postgres://u:p@postgres/arkhe ARKHE_API_TOKEN=ci ARKHE_GRAFANA_PASSWORD=ci docker compose -f docker-compose.yml config -q
-      - name: Validate systemd sidecar units
+      - name: Validate systemd sidecar and enterprise units
+        shell: bash
         run: |
-          systemd-analyze verify testnet/systemd/arkhe-node@.service testnet/systemd/arkhe-health-agent@.service || true
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          units=(
+            testnet/systemd/arkhe-node@.service
+            testnet/systemd/arkhe-health-agent@.service
+            ops/enterprise/arkhe-backup.service
+            ops/enterprise/arkhe-backup.timer
+          )
+          staged=()
+          for unit in "${units[@]}"; do
+            dest="$tmpdir/$(basename "$unit")"
+            # Substitui apenas executáveis ainda não instalados em /usr/local/bin no runner CI.
+            sed \
+              -e 's|^ExecStart=/usr/local/bin/arkhe-chain|ExecStart=/bin/true|' \
+              -e 's|^ExecStart=/usr/local/bin/arkhe-health-agent|ExecStart=/bin/true|' \
+              "$unit" > "$dest"
+            staged+=("$dest")
+          done
+          output=$(systemd-analyze verify --man=no "${staged[@]}" 2>&1)
+          if [ -n "$output" ]; then
+            echo "$output" >&2
+            exit 1
+          fi

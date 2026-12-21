@@ -34,6 +34,7 @@ else:
 
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+
 from arkhe_rf.autoencoder import ReconstructionAnomalyDetector  # noqa: E402
 from arkhe_rf.capture import AntSDRCapture  # noqa: E402
 from arkhe_rf.config import AE_LATENT_DIM, ELF_FEATURE_DIM, RF_FEATURE_DIM  # noqa: E402
