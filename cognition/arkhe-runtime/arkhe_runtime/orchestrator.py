@@ -63,7 +63,7 @@ from arkhe_runtime.metacognition.interrupt import (
     MetacognitiveProfile,
 )
 from arkhe_runtime.metacognition.rollback import RollbackManager
-from arkhe_runtime.metalearning import MetaController
+from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
@@ -704,6 +704,9 @@ class AgenticCognitiveCycle:
             "replay_capacity": int(self.meta.replay_capacity),
             "high_error_streak": int(self.meta._high_error_streak),
             "proposal_seq": int(self.meta._proposal_seq),
+            "gate_rejection_penalties": {
+                str(k): float(v) for k, v in self.meta.gate_rejection_penalties.items()
+            },
         }
 
     def _restore_meta(self, state: dict[str, Any]) -> None:
@@ -714,6 +717,13 @@ class AgenticCognitiveCycle:
         self.meta.replay_capacity = int(state["replay_capacity"])
         self.meta._high_error_streak = int(state["high_error_streak"])
         self.meta._proposal_seq = int(state["proposal_seq"])
+        raw_penalties = state.get("gate_rejection_penalties")
+        if isinstance(raw_penalties, dict):
+            self.meta._gate_rejection_penalties = {
+                str(k): float(v) for k, v in raw_penalties.items()
+            }
+        else:
+            self.meta._gate_rejection_penalties = {}
 
     def _capture_self_model(self) -> dict[str, Any]:
         return self.self_model.capture_state()
@@ -1118,6 +1128,7 @@ class AgenticCognitiveCycle:
             recalled_receipts=recalled_receipts,
             anchored_episodes=anchored_episodes,
             strict_onchain_finality=self.strict_onchain_finality,
+            action_penalties=self.meta.gate_rejection_penalties,
             social_context=social_context,
             task_embedding=task_embedding,
         )
@@ -1558,6 +1569,53 @@ class AgenticCognitiveCycle:
                     halt_payload["action_gate_receipt"] = action_gate_receipt_dict
                     return halt_payload
 
+                # Trilha explícita pós-rollback (B3): preserva o bloqueio físico e a restauração
+                # das camadas mutáveis, mas retroalimenta episodic_memory e MetaController com
+                # o sinal negativo de rejeição do ActionGate.
+                rejection_reason = str(
+                    (action_gate_payload or {}).get("reason_code")
+                    or (action_gate_payload or {}).get("metadata", {}).get("cause_code")
+                    or "REJECTED_BY_ACTION_GATE"
+                )
+                raw_receipt_hash = (
+                    getattr(ag_result, "receipt_hash", None) if ag_result is not None else None
+                )
+                if not _is_empty_or_zero_hex(raw_receipt_hash):
+                    veto_receipt_key = str(raw_receipt_hash)
+                else:
+                    veto_receipt_key = keccak256_hex(
+                        (
+                            f"REJECTED_BY_ACTION_GATE:{self.step_index}:{self._checkpoint_seq}:"
+                            f"{anchor}:{drive['goal']}:{action}:{rejection_reason}"
+                        ).encode()
+                    )
+                rejection_reward = -1.0
+                if self.episodic_memory is not None and action:
+                    self.episodic_memory.record_local_metadata(
+                        veto_receipt_key,
+                        action=action,
+                        goal=drive["goal"],
+                        anchor_state=anchor,
+                        outcome="REJECTED_BY_ACTION_GATE",
+                        reward=rejection_reward,
+                        gate_rejection_reason=rejection_reason,
+                    )
+                rejection_regret = max(0.0, self._last_value - hierarchy["selected_value"]) + 10.0
+                rejection_feedback = GateRejectionFeedback(
+                    action=action,
+                    goal=drive["goal"],
+                    anchor=anchor,
+                    reason_code=rejection_reason,
+                    step_index=self.step_index,
+                    prediction_error=float(prediction_error),
+                    regret=float(rejection_regret),
+                    receipt_hash=veto_receipt_key,
+                    penalty_delta=1.0,
+                )
+                meta_feedback = self.meta.record_gate_rejection(rejection_feedback)
+                self.projector.lr = meta_feedback["lr"]
+                self.projector.replay_capacity = meta_feedback["replay_capacity"]
+
                 meu, purge, probs = self.causal.evaluate_decisions(
                     float(telemetry.get("cpu_usage", 0.0)),
                     float(telemetry.get("network_latency", 0.0)),
@@ -1599,6 +1657,15 @@ class AgenticCognitiveCycle:
                     "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
                     "action_gate": action_gate_payload,
                     "action_gate_receipt": action_gate_receipt_dict,
+                    "gate_rejection_feedback": {
+                        "action": rejection_feedback.action,
+                        "goal": rejection_feedback.goal,
+                        "anchor": rejection_feedback.anchor,
+                        "reason_code": rejection_feedback.reason_code,
+                        "step_index": rejection_feedback.step_index,
+                        "receipt_hash": rejection_feedback.receipt_hash,
+                        "penalty_delta": rejection_feedback.penalty_delta,
+                    },
                     "episodic_recall": {
                         "episodes_count": len(decision.get("anchored_episodes") or []),
                         "strict_onchain_finality": self.strict_onchain_finality,
@@ -1630,18 +1697,13 @@ class AgenticCognitiveCycle:
                         "topology_action_gate": None,
                         "topology_receipt": None,
                     },
-                    "cycle_reward": 0.0,
+                    "cycle_reward": rejection_reward,
                     "lifelong": {
                         "applied": False,
                         "status": "REJECTED_BY_ACTION_GATE",
                         "consolidated": False,
                     },
-                    "meta": {
-                        "alpha": self.meta.alpha,
-                        "lr": self.meta.lr,
-                        "horizon": self.meta.horizon,
-                        "replay_capacity": self.meta.replay_capacity,
-                    },
+                    "meta": meta_feedback,
                     "self_model": {
                         "identity": self.self_model.identity,
                         "capabilities": list(self.self_model.capabilities),

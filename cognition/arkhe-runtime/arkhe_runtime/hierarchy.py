@@ -63,6 +63,7 @@ class EpisodicRecordView:
     sequence: int = 0
     causal_parents: tuple[str, ...] = ()
     is_onchain_finalized: bool = False
+    gate_rejection_reason: str | None = None
 
 
 def normalize_episodic_record(record: Any) -> EpisodicRecordView:
@@ -99,6 +100,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             sequence=int(record.sequence),
             causal_parents=parents,
             is_onchain_finalized=is_finalized,
+            gate_rejection_reason=record.gate_rejection_reason,
         )
     if isinstance(record, Mapping):
         evm_tx = record.get("evm_tx_hash") or record.get("tx_hash")
@@ -127,6 +129,11 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             sequence=int(record.get("sequence") or record.get("mmr_leaf_count") or 0),
             causal_parents=tuple(str(p) for p in raw_parents),
             is_onchain_finalized=is_finalized,
+            gate_rejection_reason=(
+                None
+                if record.get("gate_rejection_reason") is None
+                else str(record["gate_rejection_reason"])
+            ),
         )
     evm_tx = getattr(record, "evm_tx_hash", None) or getattr(record, "tx_hash", None)
     mmr_root = getattr(record, "mmr_root", None)
@@ -152,6 +159,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
         ),
         causal_parents=tuple(str(p) for p in raw_parents),
         is_onchain_finalized=is_finalized,
+        gate_rejection_reason=getattr(record, "gate_rejection_reason", None),
     )
 
 
@@ -752,6 +760,7 @@ class HierarchicalPlanner:
         anchored_episodes: Sequence[AnchoredEpisode | AnchoredReceipt | Mapping[str, Any]]
         | None = None,
         strict_onchain_finality: bool = True,
+        action_penalties: Mapping[str, float] | None = None,
         social_context: Mapping[str, Any] | None = None,
         task_embedding: Any | None = None,
         schema_digest: str | None = None,
@@ -944,6 +953,9 @@ class HierarchicalPlanner:
                     },
                     *cont_trajectory,
                 ]
+                gate_penalty = (
+                    float(action_penalties.get(action, 0.0)) * 50.0 if action_penalties else 0.0
+                )
                 value = (
                     utility.get(action, 0.0)
                     + relief
@@ -951,6 +963,7 @@ class HierarchicalPlanner:
                     + continuation
                     + social_bonus
                     - ethics["penalty"]
+                    - gate_penalty
                 )
                 scored.append(
                     {

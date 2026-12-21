@@ -337,6 +337,60 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         self.assertIsNone(report["action_gate"]["receipt_hash"])
         self.assertEqual(len(memory.recall_for_planning()), 0)
 
+    def test_htn_avoids_repeated_gate_rejected_plan(self):
+        """B3: após veto do ActionGate no passo t, o HTN evita repetir a ação vetada no passo t+1."""
+        probe_cycle = AgenticCognitiveCycle(
+            body=SimulatedBody(),
+            require_authority_token=False,
+        )
+        initial_action = probe_cycle.decide(NOMINAL, external_goal="VIABILITY", mutate=False)[
+            "action"
+        ]
+        self.assertIsNotNone(initial_action)
+        assert initial_action is not None
+
+        sim = LocalActionGateSimulator(veto_actions={initial_action})
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_gate_client = ActionGateClient(executor=sim.execute)
+        gate_client = EvmActionGateAdapter(raw_gate_client, episodic_memory=memory)
+        body = SimulatedBody()
+        cycle = AgenticCognitiveCycle(
+            body=body,
+            episodic_memory=memory,
+            wormgraph_client=wormgraph,
+            action_gate_client=gate_client,
+            strict_onchain_finality=True,
+            require_authority_token=False,
+        )
+
+        with mock.patch.object(body, "apply", wraps=body.apply) as apply_spy:
+            # Passo t: HTN propõe initial_action -> ActionGate veta e faz rollback da atuação.
+            report1 = cycle.step(NOMINAL, external_goal="VIABILITY")
+            self.assertFalse(report1["halted"])
+            self.assertFalse(report1["actuation_allowed"])
+            self.assertEqual(report1["plan"]["selected_action"], initial_action)
+            self.assertEqual(apply_spy.call_count, 0)
+            self.assertGreater(cycle.meta.action_rejection_penalty(initial_action), 0.0)
+
+            recalled_after_t = memory.recall_for_planning()
+            self.assertEqual(len(recalled_after_t), 1)
+            self.assertEqual(recalled_after_t[0].action, initial_action)
+            self.assertEqual(recalled_after_t[0].outcome, "REJECTED_BY_ACTION_GATE")
+            self.assertEqual(
+                recalled_after_t[0].gate_rejection_reason,
+                keccak256_hex(b"REJECTED_SAFETY_PLANE"),
+            )
+
+            # Passo t+1: mesma telemetria e meta -> HTN evita a ação vetada e executa alternativa aprovada.
+            report2 = cycle.step(NOMINAL, external_goal="VIABILITY")
+            self.assertFalse(report2["halted"])
+            self.assertTrue(report2["actuation_allowed"])
+            self.assertNotEqual(report2["plan"]["selected_action"], initial_action)
+            self.assertEqual(apply_spy.call_count, 1)
+            self.assertTrue(report2["action_gate"]["approved"])
+            self.assertGreaterEqual(report2["recalled_receipt_count"], 1)
+
     def test_unverified_tx_receipt_blocks_actuation_and_memory(self):
         gate_addr = "0x000000000000000000000000000000000000beef"
         anchor_addr = "0x000000000000000000000000000000000000a11c"
