@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateRecoveryPasswordPair } from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -858,5 +859,80 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
   assert.ok(
     govBorderRatio >= 3.0,
     `WCAG 2.2 SC 1.4.11: GovTech offline border (#5c6e52 vs #fcfdfb) must be >= 3.0:1, got ${govBorderRatio.toFixed(2)}:1`,
+  );
+});
+
+test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input', () => {
+  // 1. Contrato puro validateRecoveryPasswordPair: mínimo de 12 caracteres e igualdade exata
+  const tooShort = validateRecoveryPasswordPair('curta123456', 'curta123456');
+  assert.equal(tooShort.ok, false, 'senhas com menos de 12 caracteres devem ser rejeitadas');
+  assert.ok(tooShort.error.includes('12'), 'mensagem de erro deve informar o mínimo de 12 caracteres');
+
+  const mismatch = validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-456');
+  assert.equal(mismatch.ok, false, 'senhas divergentes devem ser rejeitadas');
+  assert.ok(mismatch.error.length > 0, 'mensagem de erro de confirmação não pode ser vazia');
+
+  const whitespaceMismatch = validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-123 ');
+  assert.equal(whitespaceMismatch.ok, false, 'igualdade deve ser exata sem trim implícito');
+
+  assert.deepEqual(
+    validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-123'),
+    { ok: true },
+    'senhas idênticas com pelo menos 12 caracteres devem ser aceitas',
+  );
+  assert.deepEqual(
+    validateRecoveryPasswordPair('123456789012', '123456789012'),
+    { ok: true },
+    'senhas idênticas com exatamente 12 caracteres devem ser aceitas',
+  );
+
+  // 2. Superfície /recuperar deve reutilizar PasswordField (sem input cru), exigir confirmação e limpar o input .pem
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar PasswordField de @/components/ui',
+  );
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bvalidateRecoveryPasswordPair\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/recuperar deve importar validateRecoveryPasswordPair de @/lib/client',
+  );
+  assert.equal(
+    /<input\b[^>]*name=["']password["'][^>]*type=["']password["']/.test(recoverySrc),
+    false,
+    '/recuperar não deve renderizar <input name="password" type="password"> cru',
+  );
+  assert.ok(
+    (recoverySrc.match(/<PasswordField\b/g) || []).length >= 2,
+    '/recuperar deve renderizar PasswordField para Nova senha e Confirmar nova senha',
+  );
+  assert.ok(
+    recoverySrc.includes('label="Nova senha"'),
+    '/recuperar deve rotular o campo principal como "Nova senha"',
+  );
+  assert.ok(
+    recoverySrc.includes('Mínimo de 12 caracteres.'),
+    '/recuperar deve exibir dica visível "Mínimo de 12 caracteres."',
+  );
+  assert.ok(
+    recoverySrc.includes('label="Confirmar nova senha"'),
+    '/recuperar deve renderizar o campo "Confirmar nova senha"',
+  );
+
+  const validateIndex = recoverySrc.indexOf('validateRecoveryPasswordPair(');
+  const inspectIndex = recoverySrc.indexOf("api<");
+  assert.ok(validateIndex !== -1, '/recuperar deve validar o par de senhas com validateRecoveryPasswordPair');
+  assert.ok(inspectIndex !== -1, '/recuperar deve chamar api de recovery/inspect');
+  assert.ok(
+    validateIndex < inspectIndex,
+    '/recuperar deve validar validateRecoveryPasswordPair antes de chamar api(\'recovery/inspect\', ...)',
+  );
+
+  assert.match(
+    recoverySrc,
+    /accept=["']\.pem["'][\s\S]*?finally\s*\{[^}]*event\.target\.value\s*=\s*['"]['"]/,
+    '/recuperar deve limpar event.target.value = \'\' no bloco finally do onChange do input .pem',
   );
 });
