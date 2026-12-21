@@ -107,6 +107,8 @@ jobs:
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
       - run: python scripts/record_gate.py pt-br-locale -- python scripts/check_pt_br_locale.py
+      - run: python scripts/record_gate.py sensitive-port-exposure -- python scripts/check_sensitive_port_exposure.py
+      - run: python scripts/record_gate.py sensitive-port-exposure-tests -- uv run --frozen --no-sync pytest tests/test_sensitive_port_exposure.py -v
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py agi-params-sync -- python scripts/sync_agi_params.py --check
@@ -197,6 +199,7 @@ jobs:
       - run: python scripts/record_gate.py broker-predicates -- cargo test --locked -p arkhe-kernel --features sqlite-broker --test formal_predicates --test broker_durable --test action_broker
       - run: python scripts/record_gate.py activation-durable -- cargo test --locked -p arkhe-kernel --features sqlite-activation --test activation_i5b --test end_to_end_cycle -- --nocapture
       - run: python scripts/record_gate.py governed-gateway-http -- cargo test --locked -p arkhe-runtime --features sqlite-activation --test governed_gateway_http --test c1_contestation --test c2_contestation_blocking --test c3_correction_supersession --test c5_resolution_and_resumption -- --nocapture
+      - run: python scripts/record_gate.py rag-eval-gate -- cargo test --locked -p arkhe-ask --test rag_eval_gate
       - run: python scripts/record_gate.py cargo-test -- cargo test --workspace --locked
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
       - run: python scripts/record_gate.py release-vectors -- python scripts/generate_release_manifest_vectors.py --check

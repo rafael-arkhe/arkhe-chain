@@ -1,5 +1,151 @@
 //! Deterministic, immutable lexical index. No stemming or language model.
+use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Comprimento padrão máximo de sequência para modelos cross-encoder.
+pub const DEFAULT_RERANKER_MAX_SEQ_LEN: usize = 256;
+
+/// Erros fail-closed do contrato de reranking e verificação de artefatos pinados por SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerankerError {
+    /// Falha de leitura do artefato de modelo local.
+    Io(String),
+    /// Digest SHA-256 esperado fora do formato hexadecimal de 64 caracteres.
+    InvalidSha256Format(String),
+    /// Digest SHA-256 calculado diverge do digest pinado.
+    Sha256Mismatch { expected: String, actual: String },
+    /// Feature `cross-encoder-onnx` ativa sem artefato ONNX pinado fornecido.
+    MissingPinnedModel,
+    /// Documento presente nos `hits` não pertence ao snapshot imutável (`Bm25Index`).
+    UnknownDocument(String),
+    /// Falha na inicialização ou inferência do runtime ONNX (`ort`).
+    Inference(String),
+    /// Score retornado pelo reranker não é finito (`NaN` ou infinito).
+    NonFiniteScore { doc_id: String },
+}
+
+impl fmt::Display for RerankerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "falha ao ler artefato ONNX do reranker: {msg}"),
+            Self::InvalidSha256Format(val) => {
+                write!(
+                    f,
+                    "digest SHA-256 inválido para modelo de reranker (esperados 64 hex): {val}"
+                )
+            }
+            Self::Sha256Mismatch { expected, actual } => write!(
+                f,
+                "divergência de SHA-256 no modelo ONNX do reranker: esperado {expected}, obtido {actual}"
+            ),
+            Self::MissingPinnedModel => write!(
+                f,
+                "feature cross-encoder-onnx exige artefato ONNX externo pinado por SHA-256"
+            ),
+            Self::UnknownDocument(id) => {
+                write!(f, "reranker recebeu documento desconhecido: {id}")
+            }
+            Self::Inference(msg) => write!(f, "falha de inferência ONNX no reranker: {msg}"),
+            Self::NonFiniteScore { doc_id } => {
+                write!(
+                    f,
+                    "reranker produziu score não finito para o documento {doc_id}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RerankerError {}
+
+impl From<RerankerError> for String {
+    fn from(err: RerankerError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Valida e normaliza um digest SHA-256 hexadecimal de 64 caracteres (minúsculo).
+pub fn normalize_sha256_hex(expected_sha256: &str) -> Result<String, RerankerError> {
+    let normalized = expected_sha256.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RerankerError::InvalidSha256Format(
+            expected_sha256.to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Especificação de artefato ONNX local pinado por digest SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRerankerModel {
+    model_path: PathBuf,
+    expected_sha256: String,
+    max_seq_len: usize,
+}
+
+impl PinnedRerankerModel {
+    /// Cria uma especificação validada de modelo ONNX pinado por SHA-256.
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        expected_sha256: impl AsRef<str>,
+    ) -> Result<Self, RerankerError> {
+        let normalized = normalize_sha256_hex(expected_sha256.as_ref())?;
+        Ok(Self {
+            model_path: model_path.into(),
+            expected_sha256: normalized,
+            max_seq_len: DEFAULT_RERANKER_MAX_SEQ_LEN,
+        })
+    }
+
+    /// Define o comprimento máximo de sequência para modelos cross-encoder baseados em tokens.
+    pub fn with_max_seq_len(mut self, max_seq_len: usize) -> Result<Self, RerankerError> {
+        if max_seq_len == 0 {
+            return Err(RerankerError::Inference(
+                "max_seq_len deve ser maior que zero".into(),
+            ));
+        }
+        self.max_seq_len = max_seq_len;
+        Ok(self)
+    }
+
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    /// Verifica em modo fail-closed o digest SHA-256 de `bytes` contra `expected_sha256`.
+    pub fn verify_bytes(&self, bytes: &[u8]) -> Result<String, RerankerError> {
+        let actual = crate::citation::sha256_hex(bytes);
+        if actual != self.expected_sha256 {
+            return Err(RerankerError::Sha256Mismatch {
+                expected: self.expected_sha256.clone(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+
+    /// Lê o artefato local do disco e valida seu digest SHA-256 antes de qualquer uso.
+    pub fn read_and_verify(&self) -> Result<(Vec<u8>, String), RerankerError> {
+        let bytes =
+            std::fs::read(&self.model_path).map_err(|err| RerankerError::Io(err.to_string()))?;
+        let digest = self.verify_bytes(&bytes)?;
+        Ok((bytes, digest))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
@@ -58,6 +204,23 @@ pub trait Reranker: Send + Sync {
     fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String>;
 }
 
+/// Contrato assíncrono de reranking com rastreabilidade opcional de digest SHA-256 do modelo pinado.
+#[async_trait]
+pub trait AsyncReranker: Send + Sync {
+    /// Retorna o digest SHA-256 hexadecimal do artefato ONNX pinado, quando aplicável.
+    fn model_sha256(&self) -> Option<&str> {
+        None
+    }
+
+    /// Reordena `hits` para `query` de forma assíncrona contra o snapshot imutável `index`.
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String>;
+}
+
 /// Query-token coverage heuristic, not a cross-encoder or semantic verifier.
 /// Stable ties preserve fused order; scores remain RRF scores.
 pub struct OverlapReranker;
@@ -76,6 +239,455 @@ impl Reranker for OverlapReranker {
         scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         Ok(scored.into_iter().map(|(hit, _)| hit).collect())
     }
+}
+
+/// Reranker determinístico calibrado em `[0.0, 1.0]` que combina:
+/// - cobertura ponderada por IDF de Robertson (penalizando termos genéricos),
+/// - alinhamento de bigramas ordenados da consulta (resistente a keyword stuffing),
+/// - densidade lexical cosseno binária (penalizando distratores longos e ruidosos),
+/// - prior RRF normalizado para desempate estável entre candidatos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibratedScoreReranker {
+    idf_weight: f64,
+    bigram_weight: f64,
+    density_weight: f64,
+    rrf_weight: f64,
+}
+
+impl Default for CalibratedScoreReranker {
+    fn default() -> Self {
+        Self {
+            idf_weight: 0.45,
+            bigram_weight: 0.25,
+            density_weight: 0.15,
+            rrf_weight: 0.15,
+        }
+    }
+}
+
+impl CalibratedScoreReranker {
+    pub fn new(
+        idf_weight: f64,
+        bigram_weight: f64,
+        density_weight: f64,
+        rrf_weight: f64,
+    ) -> Result<Self, String> {
+        let weights = [idf_weight, bigram_weight, density_weight, rrf_weight];
+        if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err("pesos do CalibratedScoreReranker devem ser finitos e >= 0.0".into());
+        }
+        let sum: f64 = weights.iter().sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err("soma dos pesos do CalibratedScoreReranker deve ser > 0.0".into());
+        }
+        Ok(Self {
+            idf_weight: idf_weight / sum,
+            bigram_weight: bigram_weight / sum,
+            density_weight: density_weight / sum,
+            rrf_weight: rrf_weight / sum,
+        })
+    }
+}
+
+impl Reranker for CalibratedScoreReranker {
+    fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String> {
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        for hit in &hits {
+            if !hit.score.is_finite() {
+                return Err("reranker received non-finite score".into());
+            }
+            if index.document(&hit.id).is_none() {
+                return Err("reranker received unknown document".into());
+            }
+        }
+
+        let query_tokens = tokenize(query);
+        let query_unique: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
+        let query_bigrams: BTreeSet<(&str, &str)> = query_tokens
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+
+        let doc_count = index.doc_count() as f64;
+        let term_idf = |term: &str| -> f64 {
+            let df = index.term_df(term) as f64;
+            (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln()
+        };
+        let total_query_idf: f64 = query_unique.iter().map(|t| term_idf(t)).sum();
+
+        let max_rrf = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+
+        let mut scored: Vec<(Hit, f64)> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let document = index
+                .document(&hit.id)
+                .ok_or("reranker received unknown document")?;
+            let doc_tokens = tokenize(&document.text);
+            let doc_unique: BTreeSet<&str> = doc_tokens.iter().map(String::as_str).collect();
+
+            let idf_coverage = if total_query_idf > 0.0 {
+                let matched_idf: f64 = query_unique
+                    .iter()
+                    .filter(|t| doc_unique.contains(*t))
+                    .map(|t| term_idf(t))
+                    .sum();
+                (matched_idf / total_query_idf).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let bigram_coverage = if !query_bigrams.is_empty() {
+                let doc_bigrams: BTreeSet<(&str, &str)> = doc_tokens
+                    .windows(2)
+                    .map(|w| (w[0].as_str(), w[1].as_str()))
+                    .collect();
+                let matched = query_bigrams.intersection(&doc_bigrams).count();
+                (matched as f64 / query_bigrams.len() as f64).clamp(0.0, 1.0)
+            } else {
+                idf_coverage
+            };
+
+            let lexical_density = if !query_unique.is_empty() && !doc_unique.is_empty() {
+                let overlap = query_unique.intersection(&doc_unique).count() as f64;
+                (overlap / ((query_unique.len() as f64) * (doc_unique.len() as f64)).sqrt())
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let rrf_norm = if max_rrf > 0.0 && hit.score > 0.0 {
+                (hit.score / max_rrf).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let calibrated = (self.idf_weight * idf_coverage
+                + self.bigram_weight * bigram_coverage
+                + self.density_weight * lexical_density
+                + self.rrf_weight * rrf_norm)
+                .clamp(0.0, 1.0);
+
+            let original_rrf = hit.score;
+            scored.push((
+                Hit {
+                    id: hit.id,
+                    score: calibrated,
+                },
+                original_rrf,
+            ));
+        }
+
+        scored.sort_by(|(a, a_rrf), (b, b_rrf)| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b_rrf.total_cmp(a_rrf))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(scored.into_iter().map(|(hit, _)| hit).collect())
+    }
+}
+
+/// Documento enviado ao serviço HTTP de cross-encoder para reordenação.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CrossEncoderDocument {
+    pub id: String,
+    pub text: String,
+}
+
+/// Requisição JSON para o adaptador [`CrossEncoderHttpReranker`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CrossEncoderRequest {
+    pub query: String,
+    pub documents: Vec<CrossEncoderDocument>,
+}
+
+/// Pontuação individual retornada pelo serviço cross-encoder.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossEncoderScoredDoc {
+    pub id: String,
+    pub score: f64,
+}
+
+/// Resposta JSON esperada do serviço cross-encoder.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossEncoderResponse {
+    pub results: Vec<CrossEncoderScoredDoc>,
+}
+
+/// Abstração de transporte HTTP para permitir injeção de clientes TLS (ex.: `reqwest`)
+/// ou testes determinísticos sem dependência externa em `arkhe-rag`.
+pub trait CrossEncoderTransport: Send + Sync {
+    fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String>;
+}
+
+/// Reranker HTTP opcional para serviços cross-encoder.
+///
+/// Por padrão opera em modo **fail-closed** (`fallback: None`): qualquer erro de rede,
+/// timeout, HTTP != 2xx, JSON inválido, pontuação não-finita ou ID forjado/ausente
+/// retorna `Err(...)`. Opcionalmente aceita um fallback determinístico (como
+/// [`CalibratedScoreReranker`]) via [`Self::with_fallback`] ou
+/// [`Self::with_calibrated_fallback`].
+pub struct CrossEncoderHttpReranker {
+    endpoint: String,
+    timeout: Duration,
+    bearer_token: Option<String>,
+    transport: Option<Arc<dyn CrossEncoderTransport>>,
+    fallback: Option<Arc<dyn Reranker>>,
+}
+
+impl CrossEncoderHttpReranker {
+    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+            return Err(
+                "endpoint do CrossEncoderHttpReranker deve iniciar com http:// ou https://".into(),
+            );
+        }
+        if timeout.is_zero() {
+            return Err("timeout do CrossEncoderHttpReranker deve ser > 0".into());
+        }
+        Ok(Self {
+            endpoint,
+            timeout,
+            bearer_token: None,
+            transport: None,
+            fallback: None,
+        })
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into().trim().to_string();
+        if !token.is_empty() {
+            self.bearer_token = Some(token);
+        }
+        self
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn CrossEncoderTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: Arc<dyn Reranker>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    pub fn with_calibrated_fallback(self) -> Self {
+        self.with_fallback(Arc::new(CalibratedScoreReranker::default()))
+    }
+
+    fn post_http_json(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String> {
+        let Some(rest) = self.endpoint.strip_prefix("http://") else {
+            return Err(
+                "endpoint https:// exige transporte TLS explícito via with_transport".into(),
+            );
+        };
+        let (host_port, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if host_port.is_empty() {
+            return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
+        }
+        let addr_str = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:80")
+        };
+        let addr = addr_str
+            .to_socket_addrs()
+            .map_err(|e| format!("falha ao resolver endpoint cross-encoder: {e}"))?
+            .next()
+            .ok_or_else(|| "nenhum endereço resolvido para endpoint cross-encoder".to_string())?;
+
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("falha ao serializar requisição cross-encoder: {e}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
+            .map_err(|e| format!("falha ao conectar ao cross-encoder: {e}"))?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| format!("falha ao configurar read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| format!("falha ao configurar write timeout: {e}"))?;
+
+        let mut req_head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(token) = &self.bearer_token {
+            req_head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        req_head.push_str("\r\n");
+
+        stream
+            .write_all(req_head.as_bytes())
+            .and_then(|()| stream.write_all(&body))
+            .map_err(|e| format!("falha ao enviar requisição cross-encoder: {e}"))?;
+
+        const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+        let mut raw = Vec::new();
+        stream
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("falha ao ler resposta cross-encoder: {e}"))?;
+        if raw.len() > MAX_RESPONSE_BYTES {
+            return Err("resposta cross-encoder excedeu limite de 2 MiB".into());
+        }
+
+        let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("resposta HTTP inválida do cross-encoder".into());
+        };
+        let header_str = std::str::from_utf8(&raw[..sep])
+            .map_err(|_| "cabeçalho HTTP não UTF-8 do cross-encoder".to_string())?;
+        let status_code = header_str
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| "status HTTP inválido do cross-encoder".to_string())?;
+        if !(200..300).contains(&status_code) {
+            return Err(format!("cross-encoder retornou HTTP {status_code}"));
+        }
+
+        let response_body = &raw[sep + 4..];
+        serde_json::from_slice(response_body)
+            .map_err(|e| format!("JSON inválido retornado pelo cross-encoder: {e}"))
+    }
+
+    fn call_and_apply(
+        &self,
+        query: &str,
+        hits: &[Hit],
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        let mut documents = Vec::with_capacity(hits.len());
+        let mut rrf_by_id = BTreeMap::<&str, f64>::new();
+        for hit in hits {
+            let doc = index
+                .document(&hit.id)
+                .ok_or("reranker received unknown document")?;
+            documents.push(CrossEncoderDocument {
+                id: doc.id.clone(),
+                text: doc.text.clone(),
+            });
+            rrf_by_id.insert(hit.id.as_str(), hit.score);
+        }
+
+        let req = CrossEncoderRequest {
+            query: query.to_string(),
+            documents,
+        };
+        let resp = match &self.transport {
+            Some(transport) => transport.score(&req)?,
+            None => self.post_http_json(&req)?,
+        };
+
+        let mut scores_by_id = BTreeMap::<String, f64>::new();
+        for entry in resp.results {
+            if !entry.score.is_finite() {
+                return Err("cross-encoder retornou pontuação não finita".into());
+            }
+            if !rrf_by_id.contains_key(entry.id.as_str()) {
+                return Err("cross-encoder retornou documento fora dos candidatos".into());
+            }
+            if scores_by_id.insert(entry.id, entry.score).is_some() {
+                return Err("cross-encoder retornou ID duplicado".into());
+            }
+        }
+        if scores_by_id.len() != rrf_by_id.len() {
+            return Err("cross-encoder omitiu candidatos da resposta".into());
+        }
+
+        let mut ranked: Vec<(Hit, f64)> = hits
+            .iter()
+            .map(|hit| {
+                let score = scores_by_id[&hit.id];
+                (
+                    Hit {
+                        id: hit.id.clone(),
+                        score,
+                    },
+                    hit.score,
+                )
+            })
+            .collect();
+        ranked.sort_by(|(a, a_rrf), (b, b_rrf)| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b_rrf.total_cmp(a_rrf))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(ranked.into_iter().map(|(hit, _)| hit).collect())
+    }
+}
+
+impl Reranker for CrossEncoderHttpReranker {
+    fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String> {
+        for hit in &hits {
+            if !hit.score.is_finite() {
+                return Err("reranker received non-finite score".into());
+            }
+            if index.document(&hit.id).is_none() {
+                return Err("reranker received unknown document".into());
+            }
+        }
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.call_and_apply(query, &hits, index) {
+            Ok(ranked) => Ok(ranked),
+            Err(err) => match &self.fallback {
+                Some(fallback) => fallback.rerank(query, hits, index),
+                None => Err(err),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AsyncReranker for OverlapReranker {
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        self.rerank(query, hits, index)
+    }
+}
+
+/// Seleciona o reranker ativo conforme as feature flags compiladas.
+///
+/// Quando `cross-encoder-onnx` está desabilitada, retorna [`OverlapReranker`].
+/// Quando `cross-encoder-onnx` está ativa, **substitui** [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`], exigindo um [`PinnedRerankerModel`]
+/// válido e falhando fechado (`MissingPinnedModel`) caso ausente.
+#[cfg(not(feature = "cross-encoder-onnx"))]
+pub fn default_reranker(
+    _pin: Option<&PinnedRerankerModel>,
+) -> Result<Box<dyn AsyncReranker>, RerankerError> {
+    Ok(Box::new(OverlapReranker))
+}
+
+/// Seleciona o reranker ativo conforme as feature flags compiladas.
+///
+/// Sob `--features cross-encoder-onnx`, substitui [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`] e exige artefato ONNX pinado por SHA-256.
+#[cfg(feature = "cross-encoder-onnx")]
+pub fn default_reranker(
+    pin: Option<&PinnedRerankerModel>,
+) -> Result<Box<dyn AsyncReranker>, RerankerError> {
+    let pin = pin.ok_or(RerankerError::MissingPinnedModel)?;
+    let reranker = crate::onnx_reranker::OnnxCrossEncoderReranker::from_pin(pin)?;
+    Ok(Box::new(reranker))
 }
 
 impl HybridRetriever {
@@ -120,6 +732,89 @@ impl HybridRetriever {
 pub struct Hit {
     pub id: String,
     pub score: f64,
+}
+
+/// Relatório determinístico de avaliação RAG sobre um conjunto congelado de consultas.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RagEvalReport {
+    pub recall_at_k: f64,
+    pub mrr: f64,
+    pub ndcg: f64,
+    pub faithfulness_rate: f64,
+}
+
+impl RagEvalReport {
+    /// Verifica de forma fail-closed se todas as métricas são finitas e atendem
+    /// aos limiares mínimos exigidos.
+    pub fn meets_thresholds(&self, min_recall: f64, min_mrr: f64, min_faithfulness: f64) -> bool {
+        self.recall_at_k.is_finite()
+            && self.mrr.is_finite()
+            && self.ndcg.is_finite()
+            && self.faithfulness_rate.is_finite()
+            && min_recall.is_finite()
+            && min_mrr.is_finite()
+            && min_faithfulness.is_finite()
+            && self.recall_at_k >= min_recall
+            && self.mrr >= min_mrr
+            && self.faithfulness_rate >= min_faithfulness
+    }
+}
+
+/// Calcula Recall@k para uma única consulta (fração de IDs relevantes presentes no top-k).
+/// Retorna `0.0` quando `relevant_ids` está vazio ou `k == 0`.
+pub fn compute_recall_at_k(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    let mut hits = 0usize;
+    let mut seen = BTreeSet::new();
+    for id in retrieved_ids.iter().take(k) {
+        if seen.insert(id.as_str()) && relevant.contains(id.as_str()) {
+            hits += 1;
+        }
+    }
+    hits as f64 / relevant.len() as f64
+}
+
+/// Calcula o Reciprocal Rank (1 / posição_base_1 do primeiro ID relevante) até `k`.
+/// Retorna `0.0` quando nenhum documento relevante aparece no top-k.
+pub fn compute_reciprocal_rank(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    for (idx, id) in retrieved_ids.iter().take(k).enumerate() {
+        if relevant.contains(id.as_str()) {
+            return 1.0 / (idx + 1) as f64;
+        }
+    }
+    0.0
+}
+
+/// Calcula NDCG@k binário (ganho 1 para documento relevante, 0 caso contrário).
+/// Retorna `0.0` quando `relevant_ids` está vazio ou `k == 0`.
+pub fn compute_ndcg_at_k(retrieved_ids: &[String], relevant_ids: &[String], k: usize) -> f64 {
+    if relevant_ids.is_empty() || k == 0 {
+        return 0.0;
+    }
+    let relevant: BTreeSet<&str> = relevant_ids.iter().map(String::as_str).collect();
+    let mut dcg = 0.0;
+    let mut seen = BTreeSet::new();
+    for (idx, id) in retrieved_ids.iter().take(k).enumerate() {
+        if seen.insert(id.as_str()) && relevant.contains(id.as_str()) {
+            dcg += 1.0 / ((idx + 2) as f64).log2();
+        }
+    }
+    let ideal_count = relevant.len().min(k);
+    let idcg: f64 = (0..ideal_count)
+        .map(|idx| 1.0 / ((idx + 2) as f64).log2())
+        .sum();
+    if idcg == 0.0 {
+        0.0
+    } else {
+        dcg / idcg
+    }
 }
 
 /// Unicode alphanumeric runs, lowercased; accents are preserved.
@@ -186,6 +881,12 @@ impl Bm25Index {
     }
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
         self.documents.values()
+    }
+    pub fn doc_count(&self) -> usize {
+        self.documents.len()
+    }
+    pub fn term_df(&self, term: &str) -> usize {
+        self.postings.get(term).map_or(0, Vec::len)
     }
 
     /// Positive Robertson IDF: ln(1 + (N - df + .5)/(df + .5)).

@@ -1,0 +1,121 @@
+{{- $rollout := .Values.rollout | default dict -}}
+{{- $strategy := default "deployment" $rollout.strategy -}}
+{{- if and (ne $strategy "deployment") (ne $strategy "canary") (ne $strategy "blueGreen") }}
+{{- fail (printf "rollout.strategy must be one of deployment, canary, blueGreen (got %q)" $strategy) }}
+{{- end }}
+{{- if ne $strategy "deployment" }}
+{{- $name := .Release.Name -}}
+{{- $analysis := $rollout.analysis | default dict -}}
+{{- $promAddr := trim (default "" $analysis.prometheusAddress) -}}
+{{- $interval := default "1m" $analysis.interval -}}
+{{- $count := default 5 $analysis.count -}}
+{{- $failureLimit := default 1 $analysis.failureLimit -}}
+{{- $errThreshold := default 0.0144 $analysis.errorRatioThreshold -}}
+{{- $slowThreshold := default 0.144 $analysis.slowRatio250msThreshold -}}
+{{- $p99Threshold := default 0.25 $analysis.p99LatencySecondsThreshold -}}
+{{- $canary := $rollout.canary | default dict -}}
+{{- $blueGreen := $rollout.blueGreen | default dict -}}
+{{- $autoPromote := default false $blueGreen.autoPromotionEnabled -}}
+{{- if eq $strategy "canary" }}
+  {{- if not $promAddr }}
+    {{- fail "rollout.analysis.prometheusAddress is required when rollout.strategy=canary" }}
+  {{- end }}
+  {{- if or (not $canary.steps) (eq (len $canary.steps) 0) }}
+    {{- fail "rollout.canary.steps must not be empty when rollout.strategy=canary" }}
+  {{- end }}
+{{- end }}
+{{- if and (eq $strategy "blueGreen") $autoPromote (not $promAddr) }}
+  {{- fail "rollout.analysis.prometheusAddress is required when rollout.blueGreen.autoPromotionEnabled=true" }}
+{{- end }}
+{{- if $promAddr }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: {{ printf "%s-slo-gate" $name }}
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: http-5xx-error-ratio
+      interval: {{ $interval | quote }}
+      count: {{ $count }}
+      failureLimit: {{ $failureLimit }}
+      successCondition: {{ printf "result[0] <= %v" $errThreshold | quote }}
+      provider:
+        prometheus:
+          address: {{ $promAddr | quote }}
+          query: |
+            arkhe:http_request_error_ratio:rate5m{service_name="{{ "{{args.service-name}}" }}"}
+    - name: http-p99-latency-seconds
+      interval: {{ $interval | quote }}
+      count: {{ $count }}
+      failureLimit: {{ $failureLimit }}
+      successCondition: {{ printf "result[0] <= %v" $p99Threshold | quote }}
+      provider:
+        prometheus:
+          address: {{ $promAddr | quote }}
+          query: |
+            histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket{service_name="{{ "{{args.service-name}}" }}"}[5m])))
+    - name: http-slow-ratio-250ms
+      interval: {{ $interval | quote }}
+      count: {{ $count }}
+      failureLimit: {{ $failureLimit }}
+      successCondition: {{ printf "result[0] <= %v" $slowThreshold | quote }}
+      provider:
+        prometheus:
+          address: {{ $promAddr | quote }}
+          query: |
+            arkhe:http_request_slow_ratio_250ms:rate5m{service_name="{{ "{{args.service-name}}" }}"}
+{{- end }}
+{{- if eq $strategy "blueGreen" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-preview" $name }}
+spec:
+  selector: { app.kubernetes.io/name: {{ $name }} }
+  ports: [{ name: http, port: 80, targetPort: http }]
+{{- end }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: {{ $name }} }
+  {{- include "arkhe-service.podTemplate" . | nindent 2 }}
+  strategy:
+    {{- if eq $strategy "canary" }}
+    canary:
+      maxSurge: {{ default "25%" $canary.maxSurge | quote }}
+      maxUnavailable: {{ default 0 $canary.maxUnavailable }}
+      analysis:
+        templates:
+          - templateName: {{ printf "%s-slo-gate" $name }}
+        startingStep: 1
+        args:
+          - name: service-name
+            value: {{ $name | quote }}
+      steps:
+        {{- toYaml $canary.steps | nindent 8 }}
+    {{- else if eq $strategy "blueGreen" }}
+    blueGreen:
+      activeService: {{ $name }}
+      previewService: {{ printf "%s-preview" $name }}
+      autoPromotionEnabled: {{ $autoPromote }}
+      previewReplicaCount: {{ default 1 $blueGreen.previewReplicaCount }}
+      scaleDownDelaySeconds: {{ default 30 $blueGreen.scaleDownDelaySeconds }}
+      {{- if $promAddr }}
+      prePromotionAnalysis:
+        templates:
+          - templateName: {{ printf "%s-slo-gate" $name }}
+        args:
+          - name: service-name
+            value: {{ $name | quote }}
+      {{- end }}
+    {{- end }}
+{{- end }}

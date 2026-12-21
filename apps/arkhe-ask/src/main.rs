@@ -10,10 +10,10 @@
 use arkhe_ask::custody_client::{CustodyClient, HttpCustodyClient};
 use arkhe_ask::events::AskCustodyConfig;
 use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
-use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
+use arkhe_ask::providers::local_serving::select_llm_from_env;
 use arkhe_ask::providers::pgvector::PgVectorStore;
-use arkhe_ask::providers::{EchoProvider, InMemoryStore};
+use arkhe_ask::providers::InMemoryStore;
 use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
     RekorSubmitter, RekorWitnessStore,
@@ -171,17 +171,7 @@ fn dev_corpus() -> Vec<StoredChunk> {
 }
 
 fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
-    match AzureOpenAiProvider::from_env() {
-        Ok(provider) => {
-            tracing::info!(provider = "azure-openai", "configured LLM provider");
-            let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
-            (Box::new(provider), Some(embedder))
-        }
-        Err(reason) => {
-            tracing::warn!(provider = "grounded-echo", %reason, "falling back to grounded echo provider");
-            (Box::new(EchoProvider), None)
-        }
-    }
+    select_llm_from_env()
 }
 
 fn select_store(
@@ -195,7 +185,7 @@ fn select_store(
     {
         "default" => {}
         "hybrid-invariants" => {
-            use arkhe_ask::providers::invariant::InvariantRetriever;
+            use arkhe_ask::providers::invariant::{reranker_from_env, InvariantRetriever};
             use std::io::Read;
             assert!(
                 !database_url.trim().is_empty(),
@@ -216,6 +206,7 @@ fn select_store(
             );
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
+            let reranker = reranker_from_env()?;
             let store = InvariantRetriever::new(
                 PgVectorStore::lazy(database_url, embedder),
                 corpus,
@@ -224,10 +215,11 @@ fn select_store(
                 60,
                 32,
             )
-            .expect("valid invariant snapshot");
+            .expect("valid invariant snapshot")
+            .with_reranker(reranker);
             tracing::info!(
                 store = "hybrid-invariants",
-                "configured BM25 + pgvector + RRF + overlap retriever"
+                "configured BM25 + pgvector + RRF + calibrated/HTTP reranker retriever"
             );
             return Ok(Box::new(store));
         }

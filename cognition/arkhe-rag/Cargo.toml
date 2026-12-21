@@ -9,6 +9,7 @@ arkhe-agi-invariant-plane = { workspace = true }
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -18,16 +19,25 @@ llguidance = "1.2"
 # (and WASM) never needs CMake/C++. Compilation budget guard against
 # CVE-2025-57809-style blowups lives in `decoder.rs`.
 xgrammar = { version = "0.5", optional = true }
+# ONNX Runtime local para reranker cross-encoder atrás de feature flag dedicada.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs"], optional = true }
 
 [features]
 default = []
 server = ["dep:xgrammar"]
+cross-encoder-onnx = ["dep:ort"]
+
+[[example]]
+name = "nightly_rag_eval"
+path = "examples/nightly_rag_eval.rs"
+required-features = ["cross-encoder-onnx"]
 
 [dev-dependencies]
 # e2e: the verified PolicyBinding from governance is the policy_digest the
 # NCM harness anchors under. No cycle: governance does not depend on rag.
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 ed25519-dalek.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [lints.rust]
 # `cargo kani` sets this cfg; registered per-crate as elsewhere in the workspace.

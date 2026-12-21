@@ -17,6 +17,8 @@ Módulos:
     dpdm_reference    Benchmark DPDM (fóton escuro) — referência física
     qpe_estimator     QPE + ruído de frequência de plasma (saturação DPDM)
     elf_saturation_monitor  Monitor de saturação ionosférica (razão de modos)
+    elt_contract      Contrato `TabularFeatureExtractor` e manifesto Parquet SHA-256
+    elt_duckdb        Backend ELT tabular DuckDB (Parquet → features normalizadas)
     dashboard         Visualização (Streamlit quando disponível; CLI fallback)
 """
 
@@ -32,6 +34,15 @@ from .doppler import (
 from .dpdm_reference import DPDMReference
 from .elf_loop import ELFLoop, schumann_feature_vector_size
 from .elf_saturation_monitor import IonosphericSaturationMonitor
+from .elt_contract import (
+    ELT_MANIFEST_SCHEMA_VERSION,
+    ELTContractError,
+    ParquetFeatureManifest,
+    TabularFeatureExtractor,
+    TabularFeatureSpec,
+    compute_file_sha256,
+)
+from .elt_duckdb import DuckDBTabularFeatureExtractor
 from .etl_contract import (
     ETL_MANIFEST_SCHEMA_VERSION,
     FeatureDatasetManifest,
@@ -83,7 +94,10 @@ __all__ = [
     "DeterministicFeatureETLPipeline",
     "DopplerState",
     "DopplerTracker",
+    "DuckDBTabularFeatureExtractor",
     "ELFLoop",
+    "ELTContractError",
+    "ELT_MANIFEST_SCHEMA_VERSION",
     "ETL_MANIFEST_SCHEMA_VERSION",
     "FeatureDatasetManifest",
     "FeaturePipelineResult",
@@ -91,10 +105,14 @@ __all__ = [
     "FeatureValidationStage",
     "GPSSync",
     "IonosphericSaturationMonitor",
+    "ParquetFeatureManifest",
     "SpectralFeatureExtractStage",
+    "TabularFeatureExtractor",
+    "TabularFeatureSpec",
     "build_default_rf_etl_pipeline",
     "canonical_json_bytes",
     "compute_canonical_sha256",
+    "compute_file_sha256",
     "compute_spectrum",
     "config",
     "doppler",
