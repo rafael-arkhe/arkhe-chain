@@ -15,5 +15,19 @@ datasources:
     jsonData:
       tracesToMetrics:
         datasourceUid: arkhe-prometheus
+      tracesToLogsV2:
+        datasourceUid: arkhe-loki
       nodeGraph:
         enabled: true
+  - name: Loki
+    uid: arkhe-loki
+    type: loki
+    url: ${ARKHE_LOKI_URL:-http://loki:3100}
+    access: proxy
+    isDefault: false
+    jsonData:
+      derivedFields:
+        - datasourceUid: arkhe-tempo
+          matcherRegex: "(?:trace_id|traceID)=(\\w+)"
+          name: TraceID
+          url: "$${__value.raw}"
