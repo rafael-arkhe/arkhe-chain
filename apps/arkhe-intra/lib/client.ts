@@ -258,6 +258,7 @@ export function resolveRoleplayVerificationFeedback(
 }
 
 export const MAX_GOVERNANCE_PEM_BYTES = 2048;
+export const PEM_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
 
 export type GovernancePemFileLike = {
   size: number;
@@ -268,11 +269,25 @@ export type GovernancePemReadResult =
   | { ok: true; pem: string }
   | { ok: false; error: string };
 
+export async function readValidatedPemFile(
+  file: GovernancePemFileLike | null | undefined,
+  maxBytes = MAX_GOVERNANCE_PEM_BYTES,
+): Promise<string> {
+  if (!file || !Number.isFinite(file.size) || file.size < 0 || file.size > maxBytes) {
+    throw new Error(PEM_KEY_MAX_BYTES_ERROR);
+  }
+  try {
+    return await file.text();
+  } catch {
+    throw new Error(PEM_KEY_MAX_BYTES_ERROR);
+  }
+}
+
 export async function readGovernancePemFile(
   file: GovernancePemFileLike | null | undefined,
 ): Promise<GovernancePemReadResult> {
   if (!file || file.size > MAX_GOVERNANCE_PEM_BYTES) {
-    return { ok: false, error: 'Selecione uma chave PEM de até 2 KiB.' };
+    return { ok: false, error: PEM_KEY_MAX_BYTES_ERROR };
   }
   try {
     const pem = await file.text();
