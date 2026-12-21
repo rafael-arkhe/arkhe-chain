@@ -26,12 +26,16 @@ contract RegistryFixture {
     error FixtureChainOnly();
 
     function setOrg(bytes32 id, address operator, uint8 power, bool active) external {
+        if (block.chainid != FIXTURE_CHAIN_ID) revert FixtureChainOnly();
+        if (msg.sender != admin) revert Unauthorized();
         organization[id] = Org(operator, power, active);
     }
 
     function setKeys(bytes32 id, uint64 version, bytes32 ed, bytes32 ml, uint64 from, uint64 until, bool active)
         external
     {
+        if (block.chainid != FIXTURE_CHAIN_ID) revert FixtureChainOnly();
+        if (msg.sender != admin) revert Unauthorized();
         keyset[id][version] = Keys(ed, ml, from, until, active);
     }
 }
