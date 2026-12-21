@@ -148,6 +148,9 @@ python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_architecture.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py
+python3 scripts/check_binary_hardening.py --cargo-config .cargo/config.toml --profile rust-stable
+python3 scripts/check_sensitive_port_exposure.py
+python3 scripts/check_sql_migrations_zero_downtime.py
 python3 tools/scripts/check_repo_hygiene.py
 python3 scripts/check_evm_artifacts.py
 python3 scripts/check_feature_backlog.py
