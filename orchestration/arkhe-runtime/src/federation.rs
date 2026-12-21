@@ -852,12 +852,17 @@ fn normalize_peer_ids(peer_ids: Vec<String>) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Limite padrão de concorrência para operações de escrita + `sync_data` no WAL de quarentena.
+pub const DEFAULT_WAL_FSYNC_CONCURRENCY: usize = 1;
+
 /// Implementação durável em disco/WAL (NDJSON append-only com `flush` + `sync_data` / `fsync`)
 /// da interface [`QuarantineLedgerStore`].
 pub struct WalQuarantineLedgerStore {
     path: PathBuf,
     remove_on_drop: bool,
     entries: Mutex<BTreeMap<String, QuarantineLedgerEntry>>,
+    fsync_semaphore: Arc<tokio::sync::Semaphore>,
+    max_fsync_concurrency: usize,
 }
 
 impl WalQuarantineLedgerStore {
@@ -905,6 +910,8 @@ impl WalQuarantineLedgerStore {
             path,
             remove_on_drop,
             entries: Mutex::new(entries),
+            fsync_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_WAL_FSYNC_CONCURRENCY)),
+            max_fsync_concurrency: DEFAULT_WAL_FSYNC_CONCURRENCY,
         })
     }
 
@@ -912,6 +919,18 @@ impl WalQuarantineLedgerStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna o limite máximo de concorrência configurado no semáforo de `fsync` do WAL.
+    #[must_use]
+    pub fn max_fsync_concurrency(&self) -> usize {
+        self.max_fsync_concurrency
+    }
+
+    /// Retorna a quantidade atual de permissões disponíveis no semáforo de `fsync` do WAL.
+    #[must_use]
+    pub fn available_fsync_permits(&self) -> usize {
+        self.fsync_semaphore.available_permits()
     }
 
     fn replay_wal(
@@ -1059,6 +1078,7 @@ impl Drop for WalQuarantineLedgerStore {
     }
 }
 
+#[async_trait::async_trait]
 impl QuarantineLedgerStore for WalQuarantineLedgerStore {
     fn prepare(
         &self,
@@ -1850,7 +1870,7 @@ impl FederationCoordinator {
         if entry.state == EffectLedgerState::Prepare {
             entry = self
                 .quarantine_ledger
-                .transition(
+                .transition_async(
                     &entry.order_id,
                     EffectLedgerState::Execute,
                     entry.pending_peer_hub_ids.clone(),
@@ -1859,6 +1879,7 @@ impl FederationCoordinator {
                     None,
                     now,
                 )
+                .await
                 .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
         }
 
@@ -1873,7 +1894,7 @@ impl FederationCoordinator {
         if entry.pending_peer_hub_ids.is_empty() {
             return self
                 .quarantine_ledger
-                .transition(
+                .transition_async(
                     &entry.order_id,
                     EffectLedgerState::Commit,
                     Vec::new(),
@@ -1882,6 +1903,7 @@ impl FederationCoordinator {
                     None,
                     now,
                 )
+                .await
                 .map_err(|e| FederationError::AuditSinkFailed(e.to_string()));
         }
 
@@ -1968,7 +1990,7 @@ impl FederationCoordinator {
         if remaining_pending.is_empty() {
             return self
                 .quarantine_ledger
-                .transition(
+                .transition_async(
                     &entry.order_id,
                     EffectLedgerState::Commit,
                     Vec::new(),
@@ -1977,6 +1999,7 @@ impl FederationCoordinator {
                     None,
                     now,
                 )
+                .await
                 .map_err(|e| FederationError::AuditSinkFailed(e.to_string()));
         }
 
@@ -1988,17 +2011,18 @@ impl FederationCoordinator {
         );
         if entry.state == EffectLedgerState::ReconciliationRequired {
             self.quarantine_ledger
-                .record_reconciliation_progress(
+                .record_reconciliation_progress_async(
                     &entry.order_id,
                     remaining_pending,
                     acked_list,
                     reason.clone(),
                     now,
                 )
+                .await
                 .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
         } else {
             self.quarantine_ledger
-                .transition(
+                .transition_async(
                     &entry.order_id,
                     EffectLedgerState::ReconciliationRequired,
                     remaining_pending,
@@ -2007,6 +2031,7 @@ impl FederationCoordinator {
                     Some(reason.clone()),
                     now,
                 )
+                .await
                 .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
         }
 
@@ -2071,10 +2096,11 @@ impl FederationCoordinator {
                 let snapshot = quarantine_order_to_snapshot(&order);
                 let digest_hex = hex::encode(order_digest);
                 self.quarantine_ledger
-                    .prepare(snapshot, Vec::new(), now_unix)
+                    .prepare_async(snapshot, Vec::new(), now_unix)
+                    .await
                     .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
                 self.quarantine_ledger
-                    .transition(
+                    .transition_async(
                         &order.order_id,
                         EffectLedgerState::Execute,
                         Vec::new(),
@@ -2083,9 +2109,10 @@ impl FederationCoordinator {
                         None,
                         now_unix,
                     )
+                    .await
                     .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
                 self.quarantine_ledger
-                    .transition(
+                    .transition_async(
                         &order.order_id,
                         EffectLedgerState::Commit,
                         Vec::new(),
@@ -2094,6 +2121,7 @@ impl FederationCoordinator {
                         None,
                         now_unix,
                     )
+                    .await
                     .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
             }
         }
@@ -2985,27 +3013,34 @@ impl FederationCoordinator {
             let snapshot = quarantine_order_to_snapshot(&order);
             if self
                 .quarantine_ledger
-                .prepare(snapshot, Vec::new(), now_unix)
+                .prepare_async(snapshot, Vec::new(), now_unix)
+                .await
                 .is_ok()
             {
-                let _ = self.quarantine_ledger.transition(
-                    &order.order_id,
-                    EffectLedgerState::Execute,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    None,
-                    now_unix,
-                );
-                let _ = self.quarantine_ledger.transition(
-                    &order.order_id,
-                    EffectLedgerState::ReconciliationRequired,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Some(format!("acal_epistemic_failure:{detail}")),
-                    now_unix,
-                );
+                let _ = self
+                    .quarantine_ledger
+                    .transition_async(
+                        &order.order_id,
+                        EffectLedgerState::Execute,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        now_unix,
+                    )
+                    .await;
+                let _ = self
+                    .quarantine_ledger
+                    .transition_async(
+                        &order.order_id,
+                        EffectLedgerState::ReconciliationRequired,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Some(format!("acal_epistemic_failure:{detail}")),
+                        now_unix,
+                    )
+                    .await;
             }
             let err = FederationError::ContractRejected {
                 stage: "acal_monitor",
@@ -3890,11 +3925,12 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
             // 1. Prepare durável (fsync) ANTES de disparar qualquer RPC de fan-out.
             self.coordinator
                 .quarantine_ledger
-                .prepare(
+                .prepare_async(
                     quarantine_order_to_snapshot(&order),
                     required_peer_hub_ids.clone(),
                     now,
                 )
+                .await
                 .map_err(|e| Status::internal(e.to_string()))?;
 
             self.coordinator
@@ -3916,7 +3952,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
             // 2. Avança para Execute ao iniciar o despacho / RPCs de propagação.
             self.coordinator
                 .quarantine_ledger
-                .transition(
+                .transition_async(
                     &order.order_id,
                     EffectLedgerState::Execute,
                     required_peer_hub_ids.clone(),
@@ -3925,13 +3961,14 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     None,
                     now,
                 )
+                .await
                 .map_err(|e| Status::internal(e.to_string()))?;
 
             if quarantine_peers.is_empty() {
                 // Sem peers configurados: confirma Commit local imediatamente.
                 self.coordinator
                     .quarantine_ledger
-                    .transition(
+                    .transition_async(
                         &order.order_id,
                         EffectLedgerState::Commit,
                         Vec::new(),
@@ -3940,6 +3977,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                         None,
                         now,
                     )
+                    .await
                     .map_err(|e| Status::internal(e.to_string()))?;
             } else {
                 // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os peers obrigatórios.
@@ -4012,7 +4050,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     // 3a. Commit somente com QuarantineAck verificado de TODOS os peers obrigatórios.
                     self.coordinator
                         .quarantine_ledger
-                        .transition(
+                        .transition_async(
                             &order.order_id,
                             EffectLedgerState::Commit,
                             Vec::new(),
@@ -4021,6 +4059,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                             None,
                             now,
                         )
+                        .await
                         .map_err(|e| Status::internal(e.to_string()))?;
                 } else {
                     // 3b. Falha parcial ou total: grava RECONCILIATION_REQUIRED duravelmente (fsync)
@@ -4037,7 +4076,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     );
                     self.coordinator
                         .quarantine_ledger
-                        .transition(
+                        .transition_async(
                             &order.order_id,
                             EffectLedgerState::ReconciliationRequired,
                             missing_peer_hub_ids,
@@ -4046,6 +4085,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                             Some(failure_reason.clone()),
                             now,
                         )
+                        .await
                         .map_err(|e| Status::internal(e.to_string()))?;
                     return Err(Status::unavailable(format!(
                         "FAIL_CLOSED: RECONCILIATION_REQUIRED: {failure_reason}"
