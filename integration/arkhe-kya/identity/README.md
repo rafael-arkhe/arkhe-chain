@@ -38,4 +38,4 @@ npm audit aponta node-forge 1.4.0 transitivo com severidade alta (também atribu
 
 ## TTL e estado
 
-O perfil existente de status permanece independente. Na [Recommendation W3C Bitstring Status List v1.0 de 2025-05-15](https://www.w3.org/TR/2025/REC-vc-bitstring-status-list-20250515/), credentialSubject.ttl é opcional, em milissegundos; não há padrão normativo de 300000 ms quando ausente. Cache TTL não substitui validade assinada, relógio confiável nem piso de sequência. O high-water mark permanece estado local do verificador conforme ADR-007.
+O perfil existente de status permanece independente. Na [Recommendation W3C Bitstring Status List v1.0 de 2025-05-15](https://www.w3.org/TR/2025/REC-vc-bitstring-status-list-20250515/), credentialSubject.ttl é opcional, em milissegundos; não há padrão normativo de 300000 ms quando ausente. Cache TTL não substitui validade assinada, relógio confiável nem piso de sequência. O high-water mark permanece estado local do verificador conforme [ADR-008](../../../docs/adr/ADR-008-presentation-and-state.md).

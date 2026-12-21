@@ -1,4 +1,6 @@
-# ADR-007 — Contêiner de apresentação e estado do consumidor
+# ADR-008 — Contêiner de apresentação e estado do consumidor
+
+Origem legada: `integration/arkhe-kya/docs/adr/ADR-007-presentation-and-state.md`.
 
 Data: 2026-10-23. Estado: implementado no PoC.
 
@@ -28,17 +30,17 @@ autenticada revoga a credencial: esse resultado rejeitado não deve permitir
 um downgrade posterior para uma lista antiga limpa. Falhas de assinatura não
 elevam o piso. Não se reduz a sequência e não se aprende trust material do bundle.
 
-`state-init` cria ficheiro novo, recusando overwrite. Verificação não reinicializa
+`state-init` cria arquivo novo, recusando overwrite. Verificação não reinicializa
 estado ausente, vazio ou corrompido. Há lock exclusivo entre processos durante
 a verificação/atualização e `sync_all` antes do retorno. Escrita interrompida
-pode tornar o ficheiro ilegível; a próxima execução rejeita, em vez de reiniciar
+pode tornar o arquivo ilegível; a próxima execução rejeita, em vez de reiniciar
 em zero. O operador deve recuperar um backup confiável nesses casos.
 
 É armazenamento **local confiável**, limitado a 4096 escopos e 1 MiB de leitura,
 sem garantia contra rollback por administrador/disco comprometido. Não é ledger
 distribuído, storage à prova de adulteração ou garantia do estado mais recente.
 Não apaga nem rotaciona automaticamente estado. O operador conserva cópias e
-controla permissões do diretório/ficheiro.
+controla permissões do diretório/arquivo.
 
 O comando antigo `verify` permanece stateless por compatibilidade, mas declara
 `status_state.persisted = false`. Bibliotecas/WASM também não persistem estado

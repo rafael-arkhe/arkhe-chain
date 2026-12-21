@@ -1,4 +1,6 @@
-# ADR-004: Limites de Escala do Consenso BFT em Governança Multi-Agente
+# ADR-017: Limites de Escala do Consenso BFT em Governança Multi-Agente
+
+Origem legada: `p2p/docs/adr/ADR-004-bft-limits.md`.
 
 ## Contexto
 O algoritmo BFT (OpenCLAW-P2P) é excelente para quórum em enxames locais (ex: 20 nós finalizam em 60s com até 20% de nós bizantinos), mas degrada quadraticamente em escala global.

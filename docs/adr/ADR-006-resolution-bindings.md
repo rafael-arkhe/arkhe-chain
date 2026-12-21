@@ -1,8 +1,10 @@
-# ADR-0003 — Seis bindings de auditoria no registro de resolução
+# ADR-006 — Seis bindings de auditoria no registro de resolução
+
+Origem legada: `governance/arkhe-governance/docs/ADR-0003-resolution-bindings.md`.
 
 Status: Frente A implementada. Perfil do grafo completo (Frente B), armazenamento
 durável e executor de replay continuam pendentes. Este ADR sucede as pendências
-de bindings descritas no ADR-0002; não altera seu perfil de snapshot.
+de bindings descritas no [ADR-005](ADR-005-ontology-snapshot.md); não altera seu perfil de snapshot.
 
 ## Contrato
 

@@ -1,9 +1,11 @@
-# ADR-0002 — Identidade de snapshot imutável de invariantes
+# ADR-005 — Identidade de snapshot imutável de invariantes
+
+Origem legada: `governance/arkhe-governance/docs/ADR-0002-ontology-snapshot.md`.
 
 Status: implementado para o perfil de invariantes; replay completo e snapshot de
 ConstitutionGraph com arestas/cobertura continuam pendentes.
 
-Atualização: ADR-0003-resolution-bindings.md implementou posteriormente os seis
+Atualização: [ADR-006-resolution-bindings.md](ADR-006-resolution-bindings.md) implementou posteriormente os seis
 bindings, os parâmetros e as versões no registro/LogFailure. Este documento
 preserva a descrição do perfil de snapshot e registra essa evolução abaixo.
 
@@ -11,7 +13,7 @@ preserva a descrição do perfil de snapshot e registra essa evolução abaixo.
 
 O anexo propõe definir um OntologySnapshot canônico antes de acrescentar seis
 bindings ao ResolutionRecord. A etapa original deste ADR implementou essa base;
-o ADR-0003 alterou posteriormente o schema do log, mantendo resolve(candidate, existing).
+o ADR-006 alterou posteriormente o schema do log, mantendo resolve(candidate, existing).
 Há uma entrada adicional
 resolve_snapshot(candidate, &OntologySnapshot), que usa o contrato atual.
 
@@ -97,11 +99,11 @@ um invariante de outra ação pode alterar o snapshot sem alterar o corpus.
 | Snapshot digest | Implementado para o perfil de invariantes; grafo completo pendente |
 | Candidate digest | Disponível por Invariant::object_digest, sobre CBOR canônico |
 | Corpus digest | Disponível com filtro versionado e ordem estável |
-| Params digest | Implementado no ADR-0003; parâmetros exatos também anexados ao registro |
-| Algorithm version | Enum versionado e digest de descritor no registro, conforme ADR-0003 |
-| Comparison version | Enum versionado para blocking/comparação e digest no registro, conforme ADR-0003 |
+| Params digest | Implementado no ADR-006; parâmetros exatos também anexados ao registro |
+| Algorithm version | Enum versionado e digest de descritor no registro, conforme ADR-006 |
+| Comparison version | Enum versionado para blocking/comparação e digest no registro, conforme ADR-006 |
 
-ResolutionRecord e ResolverError::LogFailure receberam esses bindings no ADR-0003.
+ResolutionRecord e ResolverError::LogFailure receberam esses bindings no ADR-006.
 reason e partial_digest pertencem ao erro LogFailure, não ao ResolutionRecord.
 O registro atual ainda não basta para replay sem artefatos preservados e executor.
 

@@ -1,4 +1,6 @@
-# ADR-001: AFiR como Mecanismo Padrão de Proveniência em L2
+# ADR-014: AFiR como Mecanismo Padrão de Proveniência em L2
+
+Origem legada: `p2p/docs/adr/ADR-001-afir-as-default.md`.
 
 ## Contexto
 A proveniência de inferência em redes P2P tradicionalmente requer ZKML (computacionalmente proibitivo para mobile, ~1000x overhead) ou TEE (dependência estrita do fabricante como Intel/AMD).
