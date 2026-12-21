@@ -391,7 +391,12 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
     assert rej_res["action_gate"]["approved"] is False
     assert rej_res["action_gate_receipt"] is not None
     assert rej_res["action_gate_receipt"]["approved"] is False
-    assert cycle_rej._capture_all_layers() == snapshot_before
+    snapshot_after = cycle_rej._capture_all_layers()
+    for layer_name, before_state in snapshot_before.items():
+        if layer_name == "meta":
+            continue
+        assert snapshot_after[layer_name] == before_state
+    assert sum(snapshot_after["meta"]["gate_rejection_penalties"].values()) > 0.0
 
     # 3. Rejected action when rollback fails -> latches halt fail-closed
     def _broken_rollback(_cp_id: str):

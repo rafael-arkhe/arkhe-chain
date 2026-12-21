@@ -557,10 +557,19 @@ class EtherCatHumanoidBody:
             else:
                 simulation_opt_in = bool(simulation)
 
-            self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(
-                discovered,
-                socket_path=socket_path,
-            )
+            try:
+                self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(
+                    discovered,
+                    socket_path=socket_path,
+                )
+            except EtherCatTransportError:
+                if fallback_opted_in and socket_path is None:
+                    self._bridge = _InMemory33DofFallback()
+                    self.backend = "in-memory-fallback"
+                    self.transport_mode = "simulation"
+                    self.last_snapshot = None
+                    return
+                raise
             self.backend = "rust-ethercat-bridge"
             self.socket_path = self._bridge._socket_path
             try:
