@@ -23,6 +23,14 @@ agi-n1 = [
 pretrain = [
     "torch>=2.2",
 ]
+tokenizer = [
+    "tokenizers>=0.20,<1.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+    "tokenizers>=0.20,<1.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["arkhe_runtime*"]

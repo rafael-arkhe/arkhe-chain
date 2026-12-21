@@ -1337,16 +1337,78 @@ class TokenizerFertilityEntry:
     tokenizer_path: str | None = None
     supported_domains: tuple[str, ...] = ("pt-BR", "code")
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+    fertility_report_digest: str | None = None
+    corpus_sha256: str | None = None
+    single_digit_split_rate: float | None = None
+
+    def _build_measured_report(self) -> TokenizerFertilityReport | None:
+        has_any = (
+            self.fertility_report_digest is not None
+            or self.corpus_sha256 is not None
+            or self.single_digit_split_rate is not None
+        )
+        if not has_any:
+            return None
+        if (
+            self.fertility_report_digest is None
+            or self.corpus_sha256 is None
+            or self.single_digit_split_rate is None
+        ):
+            raise ExperimentContractError(
+                "Relatório medido incompleto em TokenizerFertilityEntry; "
+                "corpus_sha256, single_digit_split_rate e fertility_report_digest "
+                "são obrigatórios em conjunto.",
+                reason="incomplete_measured_fertility_report",
+                invariant="F0-I03",
+            )
+        return TokenizerFertilityReport(
+            corpus_sha256=self.corpus_sha256,
+            pt_br_fertility=self.pt_br_fertility,
+            code_fertility=self.code_fertility,
+            single_digit_split_rate=self.single_digit_split_rate,
+            vocab_size=self.vocab_size,
+            report_digest=self.fertility_report_digest,
+        )
 
     def to_frozen_spec(
         self,
         *,
         max_pt_br_fertility: float | None = None,
+        require_measured: bool = False,
+        require_single_digit_split: bool = True,
     ) -> FrozenBpeTokenizerSpec:
         """Converte o candidato avaliado em `FrozenBpeTokenizerSpec` validado fail-closed."""
+        if not isinstance(require_measured, bool):
+            raise ExperimentContractError(
+                f"require_measured deve ser booleano explícito: {require_measured!r}",
+                reason="invalid_require_measured_tokenizer_fertility",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
         resolved_max = (
             self.max_pt_br_fertility if max_pt_br_fertility is None else max_pt_br_fertility
         )
+        measured_report = self._build_measured_report()
+        if measured_report is not None:
+            return FrozenBpeTokenizerSpec.from_measured_report(
+                measured_report,
+                frozen_sha256=self.frozen_sha256,
+                supported_domains=self.supported_domains,
+                max_pt_br_fertility=resolved_max,
+                require_single_digit_split=require_single_digit_split,
+            )
+        if require_measured:
+            raise ExperimentContractError(
+                "TokenizerFertilityEntry exige relatório medido (corpus_sha256, "
+                "single_digit_split_rate e fertility_report_digest) quando require_measured=True.",
+                reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
+                invariant="F0-I03",
+            )
         spec = FrozenBpeTokenizerSpec(
             kind=REQUIRED_TOKENIZER_KIND,
             vocab_size=self.vocab_size,
@@ -1416,6 +1478,12 @@ class TokenizerFertilityEntry:
             "vocab_label": vocab_label,
             "vocab_size": vocab_size,
         }
+        measured_report = self._build_measured_report()
+        if measured_report is not None:
+            verified = measured_report.to_canonical_dict()
+            payload["corpus_sha256"] = verified["corpus_sha256"]
+            payload["fertility_report_digest"] = verified["report_digest"]
+            payload["single_digit_split_rate"] = verified["single_digit_split_rate"]
         if self.tokenizer_path is not None:
             payload["tokenizer_path"] = _require_non_empty_str(
                 self.tokenizer_path, "tokenizer_path"
@@ -1453,13 +1521,19 @@ class TokenizerFertilityBenchmarkReport:
         self,
         *,
         max_pt_br_fertility: float | None = None,
+        require_measured: bool = False,
+        require_single_digit_split: bool = True,
     ) -> FrozenBpeTokenizerSpec:
         """Emite `FrozenBpeTokenizerSpec` validado e compatível com a faixa de escala do modelo."""
         model_scale = _require_finite_number(
             self.model_scale_billions, "model_scale_billions", strictly_positive=True
         )
         entry = self.selected_entry()
-        spec = entry.to_frozen_spec(max_pt_br_fertility=max_pt_br_fertility)
+        spec = entry.to_frozen_spec(
+            max_pt_br_fertility=max_pt_br_fertility,
+            require_measured=require_measured,
+            require_single_digit_split=require_single_digit_split,
+        )
         min_vocab, max_vocab = (
             PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
         )
@@ -1546,6 +1620,16 @@ class TokenizerFertilityBenchmarkReport:
                     invariant="F0-I03",
                 )
             entry_dict = entry.to_canonical_dict()
+            if (
+                "corpus_sha256" in entry_dict
+                and entry_dict["corpus_sha256"] != corpus_sha256
+            ):
+                raise ExperimentContractError(
+                    f"corpus_sha256 da entrada {entry_dict['vocab_label']!r} diverge "
+                    f"do corpus_sha256 do relatório ({corpus_sha256}).",
+                    reason="fertility_corpus_sha256_mismatch",
+                    invariant="F0-I03",
+                )
             if entry_dict["vocab_size"] in seen_vocab_sizes:
                 raise ExperimentContractError(
                     f"vocab_size duplicado no relatório: {entry_dict['vocab_size']}",
