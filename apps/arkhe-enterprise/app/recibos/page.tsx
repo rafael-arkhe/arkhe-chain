@@ -1,8 +1,15 @@
+import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { PageTitle } from '@arkhe/ui';
 import { PixVerifier } from '@intra/components/pix-verifier';
 
 export const dynamic = 'force-dynamic';
+
+export const metadata: Metadata = {
+  title: 'Verificação de recibos',
+  description: 'Verificação criptográfica de assinaturas de recibos no Arkhe Enterprise.',
+  alternates: { canonical: '/recibos' },
+};
 
 export default function Page() {
   if (process.env.ARKHE_PIX_RECEIPTS !== '1') notFound();

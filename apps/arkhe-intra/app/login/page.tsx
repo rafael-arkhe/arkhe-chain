@@ -1,6 +1,13 @@
+import type { Metadata } from 'next';
 import { LoginForm } from './login-form';
 
 export const dynamic = 'force-dynamic';
+
+export const metadata: Metadata = {
+  title: 'Entrar',
+  description: 'Autenticação no workplace verificável Arkhe-Intra.',
+  alternates: { canonical: '/login' },
+};
 
 export default function LoginPage() {
   const surfaceOverrides = {

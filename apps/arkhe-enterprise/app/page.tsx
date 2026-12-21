@@ -1,7 +1,14 @@
+import type { Metadata } from 'next';
 import Link from 'next/link';
 import { EnterpriseDashboard } from '@/components/enterprise-dashboard';
 
 export const dynamic = 'force-dynamic';
+
+export const metadata: Metadata = {
+  title: 'Painel corporativo',
+  description: 'Resumo executivo de evidências, trilhas verificáveis e conformidade corporativa.',
+  alternates: { canonical: '/' },
+};
 
 export default function EnterprisePage() {
   return (

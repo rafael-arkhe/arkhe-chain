@@ -11,9 +11,29 @@ import './editor-drafts.css';
 import { Providers } from '@/components/providers';
 import { Shell } from '@/components/shell';
 
+const INTRA_BASE_URL =
+  process.env.ARKHE_INTRA_ORIGIN ||
+  process.env.NEXT_PUBLIC_ARKHE_CORE_URL ||
+  'https://intra.arkhe.chain';
+
 export const metadata: Metadata = {
+  metadataBase: new URL(INTRA_BASE_URL),
   title: { default: 'Arkhe-Intra | Governança verificável', template: '%s | Arkhe-Intra' },
   description: 'Documentos, assinaturas e evidências em um workplace verificável.',
+  alternates: { canonical: '/' },
+  openGraph: {
+    type: 'website',
+    locale: 'pt_BR',
+    siteName: 'Arkhe-Intra',
+    title: 'Arkhe-Intra | Governança verificável',
+    description: 'Documentos, assinaturas e evidências em um workplace verificável.',
+    url: '/',
+  },
+  twitter: {
+    card: 'summary',
+    title: 'Arkhe-Intra | Governança verificável',
+    description: 'Documentos, assinaturas e evidências em um workplace verificável.',
+  },
 };
 
 export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

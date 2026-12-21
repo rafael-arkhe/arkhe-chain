@@ -90,13 +90,18 @@ function scanHtml(
     }
   }
 
-  if (/<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i.test(content)) {
-    violations.push({
-      rule: "no-external-html-link",
-      file: relPath,
-      message: "Tag <link> com href HTTP(S) externo encontrada em HTML.",
-      severity: "error",
-    });
+  const linkTags = content.match(/<link\b[^>]*>/gi) ?? [];
+  for (const tag of linkTags) {
+    if (/\brel\s*=\s*["']canonical["']/i.test(tag)) continue;
+    if (/\bhref\s*=\s*["']https?:\/\//i.test(tag)) {
+      violations.push({
+        rule: "no-external-html-link",
+        file: relPath,
+        message: "Tag <link> com href HTTP(S) externo encontrada em HTML.",
+        severity: "error",
+      });
+      break;
+    }
   }
 
   if (/<script\b[^>]*\bsrc\s*=\s*["']https?:\/\//i.test(content)) {

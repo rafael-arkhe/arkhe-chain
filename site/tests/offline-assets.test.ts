@@ -39,7 +39,12 @@ function extractMetaCsp(html: string): string | null {
 test('site/index.html and site/src/index.css block external font CDNs and bundle local fonts', () => {
   assert.doesNotMatch(indexHtml, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexHtml, /fonts\.gstatic\.com/i);
-  assert.doesNotMatch(indexHtml, /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i);
+  const nonCanonicalLinkTags = (indexHtml.match(/<link\b[^>]*>/gi) ?? []).filter(
+    (tag) => !/\brel\s*=\s*["']canonical["']/i.test(tag),
+  );
+  for (const tag of nonCanonicalLinkTags) {
+    assert.doesNotMatch(tag, /\bhref\s*=\s*["']https?:\/\//i);
+  }
 
   assert.doesNotMatch(indexCss, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexCss, /fonts\.gstatic\.com/i);
