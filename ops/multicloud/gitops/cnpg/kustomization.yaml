@@ -6,7 +6,8 @@ labels:
     pairs:
       app.kubernetes.io/part-of: arkhe-data-plane
       app.kubernetes.io/managed-by: cloudnative-pg
-resources: []
+resources:
+  - cluster-and-pooler.yaml
 configMapGenerator:
   - name: arkhe-cnpg-contract
     literals:

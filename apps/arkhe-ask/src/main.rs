@@ -346,13 +346,11 @@ async fn main() {
 
         let http_pool_cfg = DbPoolConfig::http_from_env();
         let http_pool = http_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("HTTP proof journal database connection");
         let worker_pool_cfg = DbPoolConfig::worker_from_env();
         let worker_pool = worker_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("background worker proof journal database connection");

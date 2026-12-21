@@ -4445,6 +4445,45 @@ mod unit_tests {
         assert!(worker.max_connections >= 2);
         assert!(http.acquire_timeout > Duration::ZERO);
         assert!(worker.acquire_timeout > Duration::ZERO);
+        assert_eq!(
+            http.statement_cache_capacity, 0,
+            "HTTP pool deve desabilitar statement cache por padrão para PgBouncer transaction mode"
+        );
+        assert_eq!(
+            worker.statement_cache_capacity, 0,
+            "Worker pool deve desabilitar statement cache por padrão para PgBouncer transaction mode"
+        );
+        assert_eq!(PgPoolConfig::default().statement_cache_capacity, 0);
+    }
+
+    #[test]
+    fn db_pool_config_connect_options_applies_statement_cache_capacity() {
+        let cfg = DbPoolConfig::http_default();
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:5432/arkhe")
+            .expect("URL PostgreSQL válida deve gerar PgConnectOptions");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve conter statement_cache_capacity: 0, obtido: {opts:?}"
+        );
+
+        let custom = cfg.with_statement_cache_capacity(32);
+        let custom_opts = custom
+            .connect_options("postgres://arkhe:secret@127.0.0.1:5432/arkhe")
+            .expect("URL PostgreSQL válida com cache explícito deve gerar PgConnectOptions");
+        assert!(
+            format!("{custom_opts:?}").contains("statement_cache_capacity: 32"),
+            "PgConnectOptions deve refletir statement_cache_capacity: 32, obtido: {custom_opts:?}"
+        );
+
+        let pg_cfg = PgPoolConfig::default();
+        let pg_opts = pg_cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:5432/arkhe")
+            .expect("PgPoolConfig deve gerar PgConnectOptions com statement_cache_capacity(0)");
+        assert!(
+            format!("{pg_opts:?}").contains("statement_cache_capacity: 0"),
+            "PgPoolConfig deve configurar statement_cache_capacity: 0, obtido: {pg_opts:?}"
+        );
     }
 
     struct StubCursorStore {
