@@ -513,16 +513,22 @@ class WormGraphEpisodicMemoryAdapter:
         *,
         action: str,
         goal: str | None = None,
+        anchor_state: str | None = None,
         outcome: str = "APPROVED",
         reward: float | None = None,
+        gate_rejection_reason: str | None = None,
     ) -> None:
-        """Associa metadados cognitivos locais a um `receipt_hash` ancorado."""
+        """Associa metadados cognitivos locais (incluindo rejeições do ActionGate) a um `receipt_hash`."""
         key = _normalize_bytes32(receipt_hash)
         self._local_metadata[key] = {
             "action": str(action),
             "goal": None if goal is None else str(goal),
+            "anchor_state": None if anchor_state is None else str(anchor_state),
             "outcome": str(outcome),
             "reward": None if reward is None else float(reward),
+            "gate_rejection_reason": (
+                None if gate_rejection_reason is None else str(gate_rejection_reason)
+            ),
         }
 
     def _episode_to_receipt(
@@ -548,6 +554,7 @@ class WormGraphEpisodicMemoryAdapter:
             else (meta["outcome"] if meta else "APPROVED")
         )
         reward = meta["reward"] if meta else None
+        gate_rejection_reason = meta.get("gate_rejection_reason") if meta else None
 
         return AnchoredReceipt(
             receipt_hash=receipt_hash,
@@ -560,8 +567,10 @@ class WormGraphEpisodicMemoryAdapter:
             tx_hash=episode.evm_tx_hash.lower() if episode.evm_tx_hash else None,
             action=action,
             goal=goal,
+            anchor_state=episode.anchor_state or (meta.get("anchor_state") if meta else None),
             outcome=outcome,
             reward=reward,
+            gate_rejection_reason=gate_rejection_reason,
         )
 
     def recall_for_planning(
@@ -595,9 +604,6 @@ class WormGraphEpisodicMemoryAdapter:
         finalized = [
             ep for ep in episodes if isinstance(ep, AnchoredEpisode) and ep.is_onchain_finalized
         ]
-        if not finalized:
-            return []
-
         # InMemoryWormGraphClient retorna mais recente primeiro; ordena cronologicamente
         # para manter compatibilidade com `EpisodicMemoryAdapter.recall_for_planning()`.
         ordered = list(reversed(finalized))
@@ -606,4 +612,31 @@ class WormGraphEpisodicMemoryAdapter:
             for index, ep in enumerate(ordered, start=1)
         ]
         receipts.sort(key=lambda item: (item.sequence, item.block_number or 0))
+        existing_hashes = {item.receipt_hash for item in receipts}
+        for key, meta in self._local_metadata.items():
+            if key in existing_hashes:
+                continue
+            outcome = str(meta.get("outcome") or "")
+            if (
+                outcome == "REJECTED_BY_ACTION_GATE"
+                or meta.get("gate_rejection_reason") is not None
+            ):
+                receipts.append(
+                    AnchoredReceipt(
+                        receipt_hash=key,
+                        parent_hash=ZERO_BYTES32_HEX,
+                        model_id=ZERO_BYTES32_HEX,
+                        chat_seed=ZERO_BYTES32_HEX,
+                        sequence=0,
+                        mmr_root=ZERO_BYTES32_HEX,
+                        block_number=None,
+                        tx_hash=None,
+                        action=meta.get("action"),
+                        goal=meta.get("goal"),
+                        anchor_state=meta.get("anchor_state"),
+                        outcome=outcome or "REJECTED_BY_ACTION_GATE",
+                        reward=meta.get("reward"),
+                        gate_rejection_reason=meta.get("gate_rejection_reason"),
+                    )
+                )
         return receipts[-int(limit) :]

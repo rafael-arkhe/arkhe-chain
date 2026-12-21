@@ -20,7 +20,14 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
-from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
+from arkhe_runtime.lifelong import (
+    CanonicalTaskEmbedding,
+    InfraTelemetryTaskEncoder,
+    LifelongProjector,
+    TaskStateEncoder,
+    compute_task_schema_digest,
+    measure_trunk_transfer,
+)
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.social import TheoryOfMind
@@ -300,6 +307,234 @@ class CycleTests(unittest.TestCase):
         engine = CausalDecisionEngine()
         _, best, _ = engine.evaluate_decisions(99.0, 450.0)
         self.assertEqual(best, "AGRESSIVA")
+
+    def test_multiagent_topology_adaptation_beats_static_baseline(self):
+        """Cenário multiagente (>= 4 nós sem centralizador): topologia adaptativa supera baseline estático."""
+        node_ids = ("node-0", "node-1", "node-2", "node-3")
+        faulty_node = "node-3"
+        healthy_nodes = ("node-0", "node-1", "node-2")
+
+        # Cada instância gerencia seu próprio TheoryOfMind e ActionGate localmente (sem centralizador).
+        nodes = {
+            node_id: AgenticCognitiveCycle(
+                identity=node_id,
+                body=SimulatedBody(),
+                action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+                strict_onchain_finality=False,
+                require_authority_token=False,
+            )
+            for node_id in node_ids
+        }
+
+        rounds = 10
+        adaptive_successes = 0
+        adaptive_total = 0
+        adaptive_late_successes = 0
+        adaptive_late_total = 0
+        static_successes = 0
+        static_total = 0
+        static_late_successes = 0
+        static_late_total = 0
+
+        for round_idx in range(rounds):
+            for node_idx, node_id in enumerate(healthy_nodes):
+                cycle = nodes[node_id]
+                candidate_peers = [pid for pid in node_ids if pid != node_id]
+
+                # Baseline estático: rotação fixa sobre todos os pares sem adaptação de topologia.
+                static_target = candidate_peers[(round_idx + node_idx) % len(candidate_peers)]
+                static_ok = static_target != faulty_node
+                static_total += 1
+                static_successes += int(static_ok)
+                if round_idx >= 3:
+                    static_late_total += 1
+                    static_late_successes += int(static_ok)
+
+                # Malha adaptativa: cada nó escolhe o melhor par local segundo sua tabela de pesos.
+                chosen_peer = cycle.social.select_delegation_peer(candidate_peers=candidate_peers)
+                if chosen_peer is None:
+                    chosen_peer = candidate_peers[(round_idx + node_idx) % len(candidate_peers)]
+                adaptive_ok = chosen_peer != faulty_node
+                adaptive_total += 1
+                adaptive_successes += int(adaptive_ok)
+                if round_idx >= 3:
+                    adaptive_late_total += 1
+                    adaptive_late_successes += int(adaptive_ok)
+
+                # Observação local dos pares na rodada (par degradado apresenta contenção/falha).
+                peer_obs = []
+                peer_outcomes = []
+                for pid in candidate_peers:
+                    if pid == faulty_node:
+                        peer_obs.append({"id": pid, "load": 0.94, "action": "CONSUME"})
+                        if pid == chosen_peer or round_idx < 2:
+                            peer_outcomes.append({"peer_id": pid, "outcome": "FAILURE"})
+                    else:
+                        peer_obs.append({"id": pid, "load": 0.30, "action": "COOPERATE"})
+                        if pid == chosen_peer:
+                            peer_outcomes.append({"peer_id": pid, "outcome": "SUCCESS"})
+
+                report = cycle.step(
+                    NOMINAL,
+                    peers=peer_obs,
+                    peer_outcomes=peer_outcomes,
+                )
+                self.assertFalse(report["halted"])
+                self.assertTrue(report["actuation_allowed"])
+
+        # Todos os nós saudáveis isolaram localmente o par falho com recibo verificável do ActionGate.
+        for node_id in healthy_nodes:
+            cycle = nodes[node_id]
+            faulty_edge = cycle.social.topology_edges[faulty_node]
+            self.assertTrue(faulty_edge.isolated)
+            self.assertEqual(faulty_edge.cooperation_weight, 0.0)
+            self.assertIsNotNone(faulty_edge.last_receipt_hash)
+            self.assertGreaterEqual(len(cycle.social.topology_receipts), 1)
+            next_peer = cycle.social.select_delegation_peer(
+                candidate_peers=[pid for pid in node_ids if pid != node_id]
+            )
+            self.assertNotEqual(next_peer, faulty_node)
+
+        adaptive_rate = adaptive_successes / adaptive_total
+        static_rate = static_successes / static_total
+        adaptive_late_rate = adaptive_late_successes / adaptive_late_total
+        static_late_rate = static_late_successes / static_late_total
+
+        self.assertGreater(adaptive_rate, static_rate)
+        self.assertEqual(adaptive_late_rate, 1.0)
+        self.assertLess(static_late_rate, 0.75)
+
+    def test_cross_task_representation_shared_between_projector_self_model_and_planner(self):
+        """Mesmo LifelongProjector + SelfModel + HierarchicalPlanner em 2 domínios distintos."""
+
+        class SymbolicHtnTaskEncoder:
+            _DOMAIN_ID = "symbolic.htn.planning"
+            _FEATURES = (
+                "goal_depth",
+                "branch_factor",
+                "precondition_ratio",
+                "symbolic_urgency",
+            )
+            _DIGEST = compute_task_schema_digest(_DOMAIN_ID, _FEATURES, input_dim=4, version="v1")
+
+            @property
+            def domain_id(self) -> str:
+                return self._DOMAIN_ID
+
+            @property
+            def input_dim(self) -> int:
+                return 4
+
+            @property
+            def schema_digest(self) -> str:
+                return self._DIGEST
+
+            def encode(self, observation) -> CanonicalTaskEmbedding:
+                if isinstance(observation, CanonicalTaskEmbedding):
+                    return observation
+                vector = (
+                    float(observation["goal_depth"]) / 10.0,
+                    float(observation["branch_factor"]) / 8.0,
+                    float(observation["precondition_ratio"]),
+                    float(observation["symbolic_urgency"]),
+                )
+                return CanonicalTaskEmbedding(
+                    domain_id=self._DOMAIN_ID,
+                    vector=vector,
+                    schema_digest=self._DIGEST,
+                )
+
+        symbolic_encoder = SymbolicHtnTaskEncoder()
+        self.assertIsInstance(symbolic_encoder, TaskStateEncoder)
+        infra_encoder = InfraTelemetryTaskEncoder()
+        self.assertNotEqual(infra_encoder.domain_id, symbolic_encoder.domain_id)
+        self.assertNotEqual(infra_encoder.schema_digest, symbolic_encoder.schema_digest)
+
+        cycle = self._make_cycle()
+        projector_id_before = id(cycle.projector)
+
+        # 1. Domínio de infraestrutura (encoder padrão retrocompatível)
+        infra_report = cycle.step(NOMINAL)
+        self.assertFalse(infra_report["halted"])
+        self.assertEqual(infra_report["domain_id"], infra_encoder.domain_id)
+        self.assertEqual(infra_report["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(
+            infra_report["task_representation"]["schema_digest"], infra_encoder.schema_digest
+        )
+        self.assertEqual(infra_report["lifelong"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(infra_report["plan"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(infra_report["plan"]["htn"]["schema_digest"], infra_encoder.schema_digest)
+        self.assertEqual(
+            infra_report["self_model"]["task_representation"]["schema_digest"],
+            infra_encoder.schema_digest,
+        )
+
+        # 2. Segundo domínio simbólico/HTN sem chaves de infra, no mesmo ciclo e mesmo projetor
+        symbolic_obs = {
+            "goal_depth": 4,
+            "branch_factor": 3,
+            "precondition_ratio": 0.75,
+            "symbolic_urgency": 0.60,
+        }
+        symbolic_report = cycle.step(
+            symbolic_obs,
+            external_goal="COMPETENCE",
+            task_encoder=symbolic_encoder,
+        )
+        self.assertEqual(id(cycle.projector), projector_id_before)
+        self.assertFalse(symbolic_report["halted"])
+        sym_latent = np.asarray(symbolic_report["latent_state_vector"], dtype=float)
+        self.assertEqual(sym_latent.shape, (2,))
+        self.assertAlmostEqual(float(np.linalg.norm(sym_latent)), 1.0, places=5)
+
+        self.assertEqual(symbolic_report["domain_id"], symbolic_encoder.domain_id)
+        self.assertEqual(symbolic_report["schema_digest"], symbolic_encoder.schema_digest)
+        self.assertEqual(
+            symbolic_report["task_representation"]["domain_id"], symbolic_encoder.domain_id
+        )
+        self.assertEqual(
+            symbolic_report["lifelong"]["schema_digest"], symbolic_encoder.schema_digest
+        )
+        self.assertEqual(symbolic_report["plan"]["task_domain_id"], symbolic_encoder.domain_id)
+        self.assertEqual(symbolic_report["plan"]["schema_digest"], symbolic_encoder.schema_digest)
+        self.assertEqual(
+            symbolic_report["plan"]["htn"]["schema_digest"], symbolic_encoder.schema_digest
+        )
+        self.assertEqual(
+            symbolic_report["self_model"]["task_representation"]["schema_digest"],
+            symbolic_encoder.schema_digest,
+        )
+
+        # Ambos os domínios permanecem rastreados no projetor e no SelfModel
+        self.assertEqual(
+            cycle.projector.seen_schema_digests,
+            {
+                infra_encoder.domain_id: infra_encoder.schema_digest,
+                symbolic_encoder.domain_id: symbolic_encoder.schema_digest,
+            },
+        )
+        self.assertEqual(
+            cycle.self_model.observed_task_schemas,
+            {
+                infra_encoder.domain_id: infra_encoder.schema_digest,
+                symbolic_encoder.domain_id: symbolic_encoder.schema_digest,
+            },
+        )
+
+        # Controle negativo fail-closed: embedding malformado ou dimensão incompatível falha
+        with self.assertRaises(ValueError):
+            CanonicalTaskEmbedding(domain_id="bad", vector=(0.1, 0.2), schema_digest="")
+        with self.assertRaises(ValueError):
+            CanonicalTaskEmbedding(
+                domain_id="bad", vector=(float("nan"), 0.2), schema_digest="sha256:abc"
+            )
+        wrong_dim = CanonicalTaskEmbedding(
+            domain_id="wrong.dim",
+            vector=(0.1, 0.2, 0.3),
+            schema_digest=compute_task_schema_digest("wrong.dim", ("a", "b", "c"), input_dim=3),
+        )
+        with self.assertRaises(ValueError):
+            cycle.projector.encode_state(wrong_dim)
 
 
 if __name__ == "__main__":

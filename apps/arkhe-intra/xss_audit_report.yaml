@@ -1,5 +1,5 @@
 xss_audit:
-  commit: "b7aadf54d"
+  commit: "e9ea3b2c4"
   gate_version: "1.0"
   gate_mode: "ratchet"
   framework:
@@ -33,7 +33,7 @@ xss_audit:
   csp:
     header_present_in_next_config: true
     policies_count: 1
-    strict_dynamic: false
+    strict_dynamic: true
     script_src_attr: "none"
     trusted_types_eval: false
     shared_nonce_script_style: false
@@ -43,8 +43,8 @@ xss_audit:
     frame_ancestors_restricted: true
     x_content_type_options_nosniff: true
     unsafe_inline_with_nonce: false
-    cache_control_no_store: false
-    vary_cookie_or_auth: false
+    cache_control_no_store: true
+    vary_cookie_or_auth: true
     reporting_endpoints: true
     report_sample: true
     regex_csp_rewrites: 0

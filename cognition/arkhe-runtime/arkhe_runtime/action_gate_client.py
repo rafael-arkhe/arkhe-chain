@@ -71,7 +71,7 @@ _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
     "string,bytes32,bytes32,bytes,bytes32[],bytes,"
     "(uint256[2],uint256[2][2],uint256[2],uint256[2],bytes32,bytes),"
-    "bytes32,bytes32,uint256,bytes32,uint64)"
+    "bytes32,bytes32,uint256,bytes32,uint64,bytes32)"
 )
 _BITLLM_INFERENCE_RECEIPT_TYPE = (
     "(bytes32,bytes,bytes32,uint64,uint64,uint64,address,address,bytes,bytes)"
@@ -342,8 +342,9 @@ def _encode_action_request_v2_struct(
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
     policy_epoch: int = 0,
+    prereg_manifest_digest: str = ZERO_BYTES32_HEX,
 ) -> bytes:
-    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 23 campos)."""
+    """Codifica o argumento único `ActionRequestV2` (tupla dinâmica de 24 campos)."""
     prompt_enc = _encode_dynamic_bytes(prompt)
     sig_enc = _encode_dynamic_bytes(signature)
     pubkey_enc = _encode_dynamic_bytes(pubkey)
@@ -355,7 +356,7 @@ def _encode_action_request_v2_struct(
     tee_enc = _encode_dynamic_bytes(tee_attestation)
     dual_factor_enc = _encode_empty_dual_factor_proof()
 
-    head_size = 32 * 23
+    head_size = 32 * 24
     prompt_offset = head_size
     sig_offset = prompt_offset + len(prompt_enc)
     pubkey_offset = sig_offset + len(sig_enc)
@@ -389,6 +390,7 @@ def _encode_action_request_v2_struct(
         + _encode_uint256(step_index)
         + _encode_bytes32(parent_receipt_hash)
         + _encode_uint256(policy_epoch)
+        + _encode_bytes32(prereg_manifest_digest)
     )
     tail = (
         prompt_enc

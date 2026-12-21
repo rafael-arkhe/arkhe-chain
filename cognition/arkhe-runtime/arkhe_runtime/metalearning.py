@@ -9,6 +9,7 @@ still passes through the metacognitive gate.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,21 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
+
+
+@dataclass(frozen=True)
+class GateRejectionFeedback:
+    """Sinal estruturado de rejeição do ActionGate emitido após rollback da atuação."""
+
+    action: str | None
+    goal: str
+    anchor: str
+    reason_code: str
+    step_index: int
+    prediction_error: float = 0.0
+    regret: float = 0.0
+    receipt_hash: str | None = None
+    penalty_delta: float = 1.0
 
 
 class MetaController:
@@ -73,10 +89,10 @@ class MetaController:
         self.high_error_threshold = float(high_error_threshold)
         self._high_error_streak = 0
         self._proposal_seq = 0
+        self._gate_rejection_penalties: dict[str, float] = {}
+        self._gate_rejection_history: list[GateRejectionFeedback] = []
         self._receipt_issuer = receipt_issuer
-        effective_profile = (
-            gate_profile if gate_profile is not None else GateProfile.PRODUCTION
-        )
+        effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
             evaluator_key_registry is None
@@ -124,6 +140,43 @@ class MetaController:
 
     def _capacity_vector(self, capacity: int | None = None) -> np.ndarray:
         return self._state_vector(capacity=capacity)
+
+    @property
+    def gate_rejection_penalties(self) -> dict[str, float]:
+        """Retorna cópia das penalidades acumuladas por rejeição do ActionGate."""
+        return dict(self._gate_rejection_penalties)
+
+    def action_rejection_penalty(self, action: str) -> float:
+        """Retorna a penalidade acumulada para uma ação vetada pelo ActionGate."""
+        return float(self._gate_rejection_penalties.get(action, 0.0))
+
+    def record_gate_rejection(self, feedback: GateRejectionFeedback) -> dict[str, Any]:
+        """Registra rejeição do ActionGate após rollback e executa `reflect()` com sinal negativo."""
+        penalty_delta = max(0.0, float(feedback.penalty_delta))
+        if not np.isfinite(penalty_delta):
+            penalty_delta = 1.0
+        if feedback.action:
+            current = self._gate_rejection_penalties.get(feedback.action, 0.0)
+            self._gate_rejection_penalties[feedback.action] = current + penalty_delta
+        self._gate_rejection_history.append(feedback)
+
+        raw_error = float(feedback.prediction_error)
+        safe_error = raw_error if np.isfinite(raw_error) else 0.0
+        raw_regret = float(feedback.regret)
+        safe_regret = raw_regret if np.isfinite(raw_regret) else 0.0
+        negative_regret = max(
+            safe_regret,
+            self.TARGET_REGRET + 5.0 * max(1.0, penalty_delta),
+        )
+        reflection = self.reflect(safe_error, negative_regret)
+        return {
+            **reflection,
+            "gate_rejection_recorded": True,
+            "gate_rejection_reason": feedback.reason_code,
+            "gate_rejection_action": feedback.action,
+            "action_penalties": dict(self._gate_rejection_penalties),
+            "rejection_count": len(self._gate_rejection_history),
+        }
 
     def reflect(self, prediction_error: float, action_regret: float) -> dict:
         raw_error = float(prediction_error)

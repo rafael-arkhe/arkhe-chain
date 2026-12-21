@@ -134,6 +134,7 @@ class AnchoredReceipt:
     anchor_state: str | None = None
     outcome: str = "APPROVED"
     reward: float | None = None
+    gate_rejection_reason: str | None = None
 
 
 def _normalize_hex32(value: str) -> str:
@@ -309,8 +310,9 @@ class EpisodicMemoryAdapter:
         anchor_state: str | None = None,
         outcome: str = "APPROVED",
         reward: float | None = None,
+        gate_rejection_reason: str | None = None,
     ) -> None:
-        """Associa metadados cognitivos locais (ação, meta, âncora, recompensa) a um `receiptHash` ancorado."""
+        """Associa metadados cognitivos locais (ação, meta, âncora, recompensa e veto) a um `receiptHash`."""
         key = _normalize_hex32(receipt_hash)
         self._local_metadata[key] = {
             "action": str(action),
@@ -318,6 +320,9 @@ class EpisodicMemoryAdapter:
             "anchor_state": None if anchor_state is None else str(anchor_state),
             "outcome": str(outcome),
             "reward": None if reward is None else float(reward),
+            "gate_rejection_reason": (
+                None if gate_rejection_reason is None else str(gate_rejection_reason)
+            ),
         }
 
     def fetch_receipts(
@@ -366,6 +371,7 @@ class EpisodicMemoryAdapter:
                         anchor_state=meta.get("anchor_state"),
                         outcome=meta["outcome"],
                         reward=meta["reward"],
+                        gate_rejection_reason=meta.get("gate_rejection_reason"),
                     )
                 )
         return enriched
@@ -378,10 +384,37 @@ class EpisodicMemoryAdapter:
         to_block: int | str = "latest",
         verify: bool = True,
     ) -> list[AnchoredReceipt]:
-        """Interface de leitura para o planejador HTN retornar os recibos ancorados mais recentes."""
+        """Interface de leitura para o planejador HTN retornar os recibos ancorados e vetos locais recentes."""
         receipts = self.fetch_receipts(from_block=from_block, to_block=to_block, verify=verify)
         if limit <= 0:
             return []
+        existing_hashes = {item.receipt_hash for item in receipts}
+        for key, meta in self._local_metadata.items():
+            if key in existing_hashes:
+                continue
+            outcome = str(meta.get("outcome") or "")
+            if (
+                outcome == "REJECTED_BY_ACTION_GATE"
+                or meta.get("gate_rejection_reason") is not None
+            ):
+                receipts.append(
+                    AnchoredReceipt(
+                        receipt_hash=key,
+                        parent_hash=ZERO_BYTES32_HEX,
+                        model_id=ZERO_BYTES32_HEX,
+                        chat_seed=ZERO_BYTES32_HEX,
+                        sequence=0,
+                        mmr_root=ZERO_BYTES32_HEX,
+                        block_number=None,
+                        tx_hash=None,
+                        action=meta.get("action"),
+                        goal=meta.get("goal"),
+                        anchor_state=meta.get("anchor_state"),
+                        outcome=outcome or "REJECTED_BY_ACTION_GATE",
+                        reward=meta.get("reward"),
+                        gate_rejection_reason=meta.get("gate_rejection_reason"),
+                    )
+                )
         return receipts[-limit:]
 
     @staticmethod
