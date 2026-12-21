@@ -27,6 +27,9 @@ on:
       - 'storage/sql/migrations/**'
       - 'verification/crates/arkhe-spdx-eval/**'
       - 'verification/crates/arkhe-verify-core/**'
+      - 'docs/SECURITY-MODEL.md'
+      - 'docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:
