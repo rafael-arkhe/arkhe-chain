@@ -14,7 +14,7 @@ variable "active_active_reads" {
 }
 variable "health_path" {
   type    = string
-  default = "/healthz"
+  default = "/readyz"
   validation {
     condition     = can(regex("^/[^\\s]+$", var.health_path))
     error_message = "health_path must start with '/' and contain no whitespace."
@@ -22,7 +22,7 @@ variable "health_path" {
 }
 variable "steering_policy" {
   type    = string
-  default = "random"
+  default = "dynamic_latency"
   validation {
     condition     = contains(["off", "geo", "dynamic_latency", "random", "proximity", "least_outstanding_requests", "least_connections"], var.steering_policy)
     error_message = "steering_policy must be a valid Cloudflare Load Balancer steering policy."
@@ -70,5 +70,8 @@ resource "cloudflare_load_balancer" "data" {
   default_pool_ids = [cloudflare_load_balancer_pool.cloud["aws"].id, cloudflare_load_balancer_pool.cloud["azure"].id]
   fallback_pool_id = cloudflare_load_balancer_pool.cloud["azure"].id
   steering_policy  = var.active_active_reads ? var.steering_policy : "off"
+  adaptive_routing {
+    failover_across_pools = true
+  }
 }
 # This is HTTP availability only; it must never be used as a writer election.
