@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import sys
 import tempfile
@@ -13,98 +11,19 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+for _path in (str(SCRIPTS_DIR), str(TESTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
+import release_envelope_helpers as reh  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
-COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
-ARTIFACT_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
-REPORT_SHA256 = "b7a1f3e0d94c2c1284a6e77f9417d9a1c55d08e2c11b0c9f44d2a1b6e3f09876"
+COMMIT_SHA = reh.DEFAULT_COMMIT_SHA
+ARTIFACT_SHA256 = reh.DEFAULT_ARTIFACT_SHA256
+REPORT_SHA256 = reh.DEFAULT_REPORT_SHA256
 ATTESTATION_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-TEST_ED25519_SEED = bytes(range(11, 43))
-
-
-def _ed25519_point_compress(point: tuple[int, int, int, int]) -> bytes:
-    x, y, z, _ = point
-    z_inv = pow(z, -1, ev._ED25519_P)
-    x_aff = (x * z_inv) % ev._ED25519_P
-    y_aff = (y * z_inv) % ev._ED25519_P
-    return (y_aff | ((x_aff & 1) << 255)).to_bytes(32, "little")
-
-
-def _ed25519_sign_digest(seed: bytes, payload_sha256: str) -> tuple[str, str]:
-    h = hashlib.sha512(seed).digest()
-    a = int.from_bytes(h[:32], "little")
-    a &= (1 << 254) - 8
-    a |= 1 << 254
-    prefix = h[32:]
-    pubkey = _ed25519_point_compress(ev._ed25519_scalar_mult(a, ev._ED25519_B))
-    message = payload_sha256.encode("ascii")
-    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % ev._ED25519_L
-    r_bytes = _ed25519_point_compress(ev._ed25519_scalar_mult(r, ev._ED25519_B))
-    k = (
-        int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little")
-        % ev._ED25519_L
-    )
-    s = (r + k * a) % ev._ED25519_L
-    return pubkey.hex(), (r_bytes + s.to_bytes(32, "little")).hex()
-
-
-def _sign_envelope(
-    payload: dict[str, Any],
-    *,
-    signer_identity: str = "auditor@independent-lab.org",
-    scheme: str = "cosign-oidc-bundle-v0.3",
-    cosign_bundle_path: str = "bundle.json.sigstore.json",
-    ed25519_seed: bytes = TEST_ED25519_SEED,
-    public_key_id: str = "independent-lab-ed25519-01",
-) -> dict[str, Any]:
-    bundle = dict(payload)
-    digest = ev.compute_canonical_payload_sha256(bundle)
-    sig: dict[str, Any] = {
-        "schema": ev.SIGNATURE_SCHEMA,
-        "signature_scheme": scheme,
-        "payload_sha256": digest,
-        "signer_identity": signer_identity,
-        "signed_at_utc": "2026-12-19T12:00:00Z",
-    }
-    if scheme == "cosign-oidc-bundle-v0.3":
-        sig["oidc_issuer"] = "https://token.actions.githubusercontent.com"
-        sig["certificate_identity"] = (
-            "https://github.com/independent-lab/replication/.github/workflows/replicate.yml@refs/heads/main"
-        )
-        sig["cosign_bundle_path"] = cosign_bundle_path
-    else:
-        sig["public_key_id"] = public_key_id
-        _, sig["signature_hex"] = _ed25519_sign_digest(ed25519_seed, digest)
-    bundle["signature"] = sig
-    return bundle
-
-
-def _make_replication_bundle(
-    *,
-    scheme: str = "cosign-oidc-bundle-v0.3",
-    signer_identity: str = "lead-replicator@independent-lab.org",
-    cosign_bundle_path: str = "replication.json.sigstore.json",
-    **overrides: Any,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "replicator_org": "Independent Empirical Verification Lab",
-        "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
-        "no_coi_attestation": True,
-        "replicated_artifact_sha256": ARTIFACT_SHA256,
-        "reproduction_report_sha256": REPORT_SHA256,
-    }
-    payload.update(overrides)
-    if "signature" in overrides:
-        return payload
-    return _sign_envelope(
-        payload,
-        signer_identity=signer_identity,
-        scheme=scheme,
-        cosign_bundle_path=cosign_bundle_path,
-    )
+TEST_ED25519_SEED = reh.DEFAULT_ED25519_SEED
 
 
 def _make_acal_payload(*, include_replication: bool = True, **overrides: Any) -> dict[str, Any]:
@@ -137,7 +56,7 @@ def _make_acal_payload(*, include_replication: bool = True, **overrides: Any) ->
         "executed_at_utc": "2026-12-19T11:55:00Z",
     }
     if include_replication:
-        base[ev.REPLICATION_BUNDLE_FIELD] = _make_replication_bundle()
+        base[ev.REPLICATION_BUNDLE_FIELD] = reh.build_independent_replication_bundle()
     base.update(overrides)
     return base
 
@@ -199,42 +118,23 @@ def _make_cognitive_m1_payload(
         },
     }
     if include_replication:
-        base[ev.REPLICATION_BUNDLE_FIELD] = _make_replication_bundle()
+        base[ev.REPLICATION_BUNDLE_FIELD] = reh.build_independent_replication_bundle()
     base.update(overrides)
     return base
-
-
-def _write_cosign_dsse(directory: Path, cosign_name: str, subject_name: str, digest: str) -> None:
-    statement = {
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [{"name": subject_name, "digest": {"sha256": digest}}],
-        "predicateType": "https://slsa.dev/provenance/v1",
-        "predicate": {},
-    }
-    cosign = {
-        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-        "verificationMaterial": {"certificate": {"rawBytes": ""}},
-        "dsseEnvelope": {
-            "payloadType": "application/vnd.in-toto+json",
-            "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
-            "signatures": [],
-        },
-    }
-    (directory / cosign_name).write_text(json.dumps(cosign), encoding="utf-8")
 
 
 def test_release_gate_requires_independent_replication_attestation() -> None:
     """Portão de release deve bloquear fail-closed sem replicação independente ou com COI declarado."""
     # 1. Ausência de independent_replication_bundle bloqueia com EVIDENCE_REPLICATION_BUNDLE_MISSING
-    missing_bundle = _sign_envelope(_make_acal_payload(include_replication=False))
+    missing_bundle = reh.build_signed_ledger_envelope(_make_acal_payload(include_replication=False))
     res_missing = ev.verify_evidence_bundle(missing_bundle)
     assert not res_missing["ok"], "Bundle ACAL sem independent_replication_bundle deveria falhar"
     assert ev.EVIDENCE_REPLICATION_BUNDLE_MISSING in res_missing["error_codes"], res_missing
 
     # 2. COI declarado (coi_declaration_status != "NO_CONFLICT") bloqueia com EVIDENCE_REPLICATION_COI_CONFLICT
-    coi_conflict_bundle = _sign_envelope(
+    coi_conflict_bundle = reh.build_signed_ledger_envelope(
         _make_acal_payload(
-            independent_replication_bundle=_make_replication_bundle(
+            independent_replication_bundle=reh.build_independent_replication_bundle(
                 coi_declaration_status="CONFLICT_DECLARED"
             )
         )
@@ -244,9 +144,11 @@ def test_release_gate_requires_independent_replication_attestation() -> None:
     assert ev.EVIDENCE_REPLICATION_COI_CONFLICT in res_coi["error_codes"], res_coi
 
     # 3. no_coi_attestation=False bloqueia com EVIDENCE_REPLICATION_COI_CONFLICT
-    no_coi_false_bundle = _sign_envelope(
+    no_coi_false_bundle = reh.build_signed_ledger_envelope(
         _make_acal_payload(
-            independent_replication_bundle=_make_replication_bundle(no_coi_attestation=False)
+            independent_replication_bundle=reh.build_independent_replication_bundle(
+                no_coi_attestation=False
+            )
         )
     )
     res_no_coi_false = ev.verify_evidence_bundle(no_coi_false_bundle)
@@ -254,9 +156,11 @@ def test_release_gate_requires_independent_replication_attestation() -> None:
     assert ev.EVIDENCE_REPLICATION_COI_CONFLICT in res_no_coi_false["error_codes"], res_no_coi_false
 
     # 4. Auto-replicação pelo autor (rafael-arkhe) bloqueia por COI e independência
-    self_repl_bundle = _sign_envelope(
+    self_repl_bundle = reh.build_signed_ledger_envelope(
         _make_acal_payload(
-            independent_replication_bundle=_make_replication_bundle(replicator_org="rafael-arkhe")
+            independent_replication_bundle=reh.build_independent_replication_bundle(
+                replicator_org="rafael-arkhe"
+            )
         )
     )
     res_self = ev.verify_evidence_bundle(self_repl_bundle)
@@ -265,9 +169,9 @@ def test_release_gate_requires_independent_replication_attestation() -> None:
     assert "EVIDENCE_INDEPENDENCE_VIOLATION" in res_self["error_codes"], res_self
 
     # 5. Hashes SHA-256 truncados ou zerados bloqueiam com EVIDENCE_REPLICATION_HASH_INVALID
-    bad_hash_bundle = _sign_envelope(
+    bad_hash_bundle = reh.build_signed_ledger_envelope(
         _make_acal_payload(
-            independent_replication_bundle=_make_replication_bundle(
+            independent_replication_bundle=reh.build_independent_replication_bundle(
                 replicated_artifact_sha256="deadbeef",
                 reproduction_report_sha256=ev.ZERO_SHA256,
             )
@@ -279,7 +183,7 @@ def test_release_gate_requires_independent_replication_attestation() -> None:
     assert ev.EVIDENCE_ZERO_SHA256_FORBIDDEN in res_hash["error_codes"], res_hash
 
     # 6. Bundle válido com replicação independente sem COI e hashes SHA-256 completos passa
-    valid_bundle = _sign_envelope(_make_acal_payload(include_replication=True))
+    valid_bundle = reh.build_signed_ledger_envelope(_make_acal_payload(include_replication=True))
     res_valid = ev.verify_evidence_bundle(valid_bundle)
     assert res_valid["ok"], f"Bundle válido deveria passar: {res_valid['errors']}"
     assert res_valid["error_codes"] == []
@@ -301,22 +205,26 @@ class ReleaseReplicationGateTests(unittest.TestCase):
         test_release_gate_requires_independent_replication_attestation()
 
     def test_cognitive_m1_requires_independent_replication_and_closes_when_valid(self) -> None:
-        missing = _sign_envelope(_make_cognitive_m1_payload(include_replication=False))
+        missing = reh.build_signed_ledger_envelope(
+            _make_cognitive_m1_payload(include_replication=False)
+        )
         res_missing = ev.verify_evidence_bundle(missing)
         self.assertFalse(res_missing["ok"])
         self.assertIn(ev.EVIDENCE_REPLICATION_BUNDLE_MISSING, res_missing["error_codes"])
 
-        valid = _sign_envelope(_make_cognitive_m1_payload(include_replication=True))
+        valid = reh.build_signed_ledger_envelope(
+            _make_cognitive_m1_payload(include_replication=True)
+        )
         res_valid = ev.verify_evidence_bundle(valid)
         self.assertTrue(res_valid["ok"], msg=res_valid["errors"])
 
     def test_ed25519_independent_replication_signature_verified_cryptographically(self) -> None:
-        repl = _make_replication_bundle(scheme="ed25519-detached-v1")
+        repl = reh.build_independent_replication_bundle(scheme="ed25519-detached-v1")
         repl_digest = repl["signature"]["payload_sha256"]
-        pubkey_hex, _ = _ed25519_sign_digest(TEST_ED25519_SEED, repl_digest)
+        pubkey_hex, _ = reh.ed25519_sign_digest(TEST_ED25519_SEED, repl_digest)
         trusted = {"independent-lab-ed25519-01": pubkey_hex}
 
-        bundle = _sign_envelope(
+        bundle = reh.build_signed_ledger_envelope(
             _make_acal_payload(independent_replication_bundle=repl),
             scheme="ed25519-detached-v1",
         )
@@ -341,11 +249,11 @@ class ReleaseReplicationGateTests(unittest.TestCase):
             ledger.mkdir(parents=True)
 
             # M1 cognitivo sem replicação independente bloqueia technical_preview
-            m1_no_repl = _sign_envelope(
+            m1_no_repl = reh.build_signed_ledger_envelope(
                 _make_cognitive_m1_payload(include_replication=False),
                 cosign_bundle_path="m1.json.sigstore.json",
             )
-            _write_cosign_dsse(
+            reh.write_cosign_dsse(
                 ledger,
                 "m1.json.sigstore.json",
                 "m1.json",
@@ -360,18 +268,20 @@ class ReleaseReplicationGateTests(unittest.TestCase):
             self.assertIn(ev.EVIDENCE_REPLICATION_BUNDLE_MISSING, blocked["error_codes"])
 
             # M1 cognitivo com replicação independente sem COI válida desbloqueia technical_preview
-            repl = _make_replication_bundle(cosign_bundle_path="m1.repl.sigstore.json")
-            _write_cosign_dsse(
+            repl = reh.build_independent_replication_bundle(
+                cosign_bundle_path="m1.repl.sigstore.json"
+            )
+            reh.write_cosign_dsse(
                 ledger,
                 "m1.repl.sigstore.json",
                 "m1.repl.json",
                 repl["signature"]["payload_sha256"],
             )
-            m1_valid = _sign_envelope(
+            m1_valid = reh.build_signed_ledger_envelope(
                 _make_cognitive_m1_payload(independent_replication_bundle=repl),
                 cosign_bundle_path="m1.json.sigstore.json",
             )
-            _write_cosign_dsse(
+            reh.write_cosign_dsse(
                 ledger, "m1.json.sigstore.json", "m1.json", m1_valid["signature"]["payload_sha256"]
             )
             (ledger / "m1.json").write_text(json.dumps(m1_valid), encoding="utf-8")
