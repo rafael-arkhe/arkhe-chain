@@ -72,11 +72,6 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "bench_16_writers_16_readers_solana_swap_gateway",
     ): "Manual multi-threaded SQLite throughput benchmark, not a PostgreSQL integration test",
     (
-        "arkhe-runtime",
-        "async_dispatch_e2e",
-        "postgres_concurrent_enqueue_and_work_status_e2e",
-    ): "Requires dedicated PostgreSQL async dispatch harness; tracked for ci.yml postgres job wiring",
-    (
         "arkhe-spdx-prover",
         "lib",
         "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
