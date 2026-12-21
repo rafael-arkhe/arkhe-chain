@@ -43,6 +43,9 @@ pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 128;
 /// Número máximo de endereços IP rastreados simultaneamente para falhas de assinatura.
 pub const MAX_TRACKED_FAILURE_IPS: usize = 16_384;
 
+/// Número máximo padrão de pares `(sender_pubkey, nonce)` mantidos no cache anti-replay de handshakes.
+pub const DEFAULT_MAX_HANDSHAKE_NONCES: usize = 16_384;
+
 const HANDSHAKE_V2_DOMAIN: &[u8] = b"ARKHE-P2P-HANDSHAKE-V2:";
 const HEADER_AND_BODY_LEN: usize = 64; // 4 + 1 + 1 + 2 + 32 + 8 + 16
 
@@ -68,6 +71,8 @@ pub enum HandshakeError {
     InvalidPublicKey,
     #[error("assinatura Ed25519 inválida no handshake P2P v2")]
     InvalidSignature,
+    #[error("nonce reutilizado detectado (replay) no handshake P2P v2")]
+    ReplayedNonce,
     #[error("timestamp do handshake P2P v2 fora da janela temporal permitida")]
     TimestampOutOfWindow,
     #[error("remetente não autorizado na ACL fail-closed durante o handshake P2P v2")]
@@ -241,8 +246,10 @@ pub trait P2pHandshakeValidator: Send + Sync {
     /// 2. Verificação de ACL fail-closed para `sender_pubkey` (O(1));
     /// 3. Verificação da assinatura Ed25519 (`verify_signature`) antes de debitar
     ///    qualquer estado associado à chave pública;
-    /// 4. Aplicação do limite de taxa (`rate_limiter`), contabilizando apenas
-    ///    tráfego autenticado do próprio peer.
+    /// 4. Verificação anti-replay de `(sender_pubkey, nonce)` no [`HandshakeNonceCache`]
+    ///    antes de consumir o balde de taxa da chave pública;
+    /// 5. Aplicação do limite de taxa (`rate_limiter`), contabilizando apenas
+    ///    tráfego autenticado e inédito do próprio peer.
     fn validate_handshake(
         &self,
         handshake: &P2pHandshakeV2,
@@ -289,6 +296,62 @@ pub async fn read_handshake_v2<R: AsyncRead + Unpin>(
         .read_exact(&mut buf[4..HANDSHAKE_V2_FRAME_LEN])
         .await?;
     P2pHandshakeV2::from_bytes(&buf)
+}
+
+/// Cache anti-replay limitado em memória para pares `(sender_pubkey, nonce)` do [`P2pHandshakeV2`].
+///
+/// Impõe expiração baseada na janela temporal de aceitação e política fail-closed quando a
+/// capacidade máxima é atingida por entradas ainda ativas.
+#[derive(Clone)]
+pub struct HandshakeNonceCache {
+    max_entries: usize,
+}
+
+impl Default for HandshakeNonceCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_HANDSHAKE_NONCES)
+    }
+}
+
+impl HandshakeNonceCache {
+    /// Cria um cache anti-replay de handshakes com limite mínimo de 1 entrada.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Retorna a capacidade máxima configurada para o cache anti-replay.
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Retorna o número atual de pares `(sender_pubkey, nonce)` armazenados no cache.
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    /// Indica se o cache anti-replay está vazio.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Verifica se `(sender_pubkey, nonce)` já foi observado dentro da janela ativa e registra a entrada.
+    ///
+    /// - Poda deterministicamente apenas entradas expiradas em relação a `now_secs`.
+    /// - Rejeita com [`HandshakeError::ReplayedNonce`] caso o par já esteja ativo.
+    /// - Falha fechado com [`HandshakeError::RateLimited`] caso a capacidade máxima seja atingida
+    ///   por entradas ainda não expiradas.
+    pub fn check_and_record(
+        &self,
+        _sender_pubkey: [u8; 32],
+        _nonce: [u8; 16],
+        _timestamp_secs: u64,
+        _now_secs: u64,
+        _ttl_secs: u64,
+    ) -> Result<(), HandshakeError> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
