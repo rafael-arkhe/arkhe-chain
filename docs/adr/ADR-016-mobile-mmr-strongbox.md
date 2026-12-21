@@ -1,4 +1,6 @@
-# ADR-003: MMR Local Selado no StrongBox com Assinatura Híbrida Distribuída
+# ADR-016: MMR Local Selado no StrongBox com Assinatura Híbrida Distribuída
+
+Origem legada: `p2p/docs/adr/ADR-003-mobile-mmr-strongbox.md`.
 
 ## Contexto
 O hardware Android StrongBox (como o Titan M2 no Pixel) suporta ML-DSA a partir do Android 17, mas não suporta Ed25519 (TEE/software only).

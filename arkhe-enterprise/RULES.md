@@ -31,7 +31,7 @@ As 17 migrações SQL do workspace são imutáveis e verificadas pelo gate de ar
 
 ## Registro de decisões e execução
 
-Manter PRD, arquitetura, design, tarefas e progresso coerentes com maturidade e evidências. Decisões transversais usam [specs/adr](specs/adr/); os limites ADR-008/009/011 também estão resumidos na arquitetura, enquanto ADR-010 tem arquivo próprio. Registrar pendências e regressões sem apagar evidência histórica. Atualizar maturidade para cima somente com evidência nova e escopo explícito, e para baixo quando houver regressão.
+Manter PRD, arquitetura, design, tarefas e progresso coerentes com maturidade e evidências. Decisões transversais usam [docs/adr](../docs/adr/README.md); os limites ADR-008/009/011 também estão resumidos na arquitetura, enquanto [ADR-009](../docs/adr/ADR-009-onboarding-preview-before-commit.md) *(legado: ADR-010)* tem arquivo próprio. Registrar pendências e regressões sem apagar evidência histórica. Atualizar maturidade para cima somente com evidência nova e escopo explícito, e para baixo quando houver regressão.
 
 Não adicionar infraestrutura distribuída sem requisito e decisão de escopo. A matriz dos 50 tópicos é [RESILIENCE-REVIEW.md](RESILIENCE-REVIEW.md), não uma divisão imutável de “39 irrelevantes”.
 

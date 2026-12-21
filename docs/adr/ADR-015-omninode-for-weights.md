@@ -1,4 +1,6 @@
-# ADR-002: OmniNode para Endereçamento de Pesos por Conteúdo
+# ADR-015: OmniNode para Endereçamento de Pesos por Conteúdo
+
+Origem legada: `p2p/docs/adr/ADR-002-omninode-for-weights.md`.
 
 ## Contexto
 Em redes P2P descentralizadas, pesos de modelos de IA não podem depender de URLs estáticas ou hosts centralizados.

@@ -46,9 +46,9 @@ Os **25 documentos em inglês selados por `MANIFEST.sha256`** listados abaixo s�
    - `storage/sql/docs/LIVE-EXECUTION-STATUS.md`
    - `storage/sql/docs/POSTGRES16-GATE-PLAN.md`
    - `storage/sql/docs/SOURCE-RECONCILIATION.md`
-   - `storage/sql/docs/adr/ADR-0001-append-only-via-revoke-and-trigger.md`
-   - `storage/sql/docs/adr/ADR-0003-partitioning-deferred.md`
-   - `storage/sql/docs/adr/ADR-0005-cqrs-materialized-views.md`
+   - `docs/adr/ADR-022-append-only-via-revoke-and-trigger.md` *(migrado byte a byte de `storage/sql/docs/adr/ADR-0001-append-only-via-revoke-and-trigger.md`, selo mantido no `MANIFEST.sha256` raiz)*
+   - `docs/adr/ADR-024-partitioning-deferred.md` *(migrado byte a byte de `storage/sql/docs/adr/ADR-0003-partitioning-deferred.md`, selo mantido no `MANIFEST.sha256` raiz)*
+   - `docs/adr/ADR-026-cqrs-materialized-views.md` *(migrado byte a byte de `storage/sql/docs/adr/ADR-0005-cqrs-materialized-views.md`, selo mantido no `MANIFEST.sha256` raiz)*
    - `storage/sql/schema/mmr-profile-v1.md`
 5. **Documentação de Verificação (`verification/MANIFEST.sha256` e `MANIFEST.sha256` raiz — 4 arquivos):**
    - `verification/docs/ARCHITECTURE.md`

@@ -4,8 +4,8 @@ Release pública de código: [arkhe-kya-poc-v0.1.1](docs/PUBLICATION.md), com
 dependências locais resolvidas e clone público reproduzido. A v0.1.0 incompleta
 foi substituída por nova tag, preservando o histórico.
 
-Estado atual: [MATURITY](docs/MATURITY.md), [decisão sobre VERIFIED](docs/adr/ADR-006-verified-path.md)
-e [apresentação com estado persistente](docs/adr/ADR-007-presentation-and-state.md).
+Estado atual: [MATURITY](docs/MATURITY.md), [decisão sobre VERIFIED](../../docs/adr/ADR-007-verified-path.md)
+e [apresentação com estado persistente](../../docs/adr/ADR-008-presentation-and-state.md).
 O novo contêiner agrupa recibo e status; contexto e policy ficam separados.
 [Migração e comandos](docs/MIGRATION.md).
 

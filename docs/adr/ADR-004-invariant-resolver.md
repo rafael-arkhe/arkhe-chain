@@ -1,10 +1,12 @@
-# ADR-0001 — InvariantResolver
+# ADR-004 — InvariantResolver
+
+Origem legada: `governance/arkhe-governance/docs/ADR-0001-invariant-resolver.md`.
 
 Status: implementação local; adequação a produção depende de validação empírica e integração.
 
-Incremento posterior: ADR-0002-ontology-snapshot.md define um snapshot imutável
+Incremento posterior: [ADR-005-ontology-snapshot.md](ADR-005-ontology-snapshot.md) define um snapshot imutável
 content-addressed do perfil de invariantes e a entrada adicional resolve_snapshot.
-ADR-0003-resolution-bindings.md acrescenta os seis bindings ao registro e ao
+[ADR-006-resolution-bindings.md](ADR-006-resolution-bindings.md) acrescenta os seis bindings ao registro e ao
 LogFailure; o executor de replay completo permanece pendente.
 
 ## Contrato implementado
@@ -61,7 +63,7 @@ contém somente InvariantId e Modality: não implementa um banco de grafos.
   backends, coerente com eq_ignore_ascii_case; não é normalização Unicode/NLP.
 - A versão inicial do hash usava discriminante de Option e comprimento da tag.
   O registro atual usa CBOR tipado no domínio v2, incluindo os seis bindings
-  (ADR-0003). Não é uma cadeia de hashes ou prova de persistência.
+  (ADR-006). Não é uma cadeia de hashes ou prova de persistência.
 - Os três testes positivos de corpora minúsculos do anexo retornavam Novel com
   seu próprio algoritmo. Foram preservados como regressão; casos positivos usam
   corpus sintético com evidência suficiente, sem reduzir thresholds.

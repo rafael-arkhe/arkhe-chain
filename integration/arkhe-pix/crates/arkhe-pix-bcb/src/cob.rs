@@ -3,7 +3,7 @@
 //! These wire types are authoritative for both the key-free delegated client (`arkhe-pix-bcb`)
 //! and the native ICP-Brasil / mTLS PSP adapter (`arkhe-pix-bcb-native`).
 //!
-//! Per `ADR-001-receipt-not-settlement.md`, PSP charge responses (`CobResponse`) remain
+//! Per `docs/adr/ADR-011-receipt-not-settlement.md`, PSP charge responses (`CobResponse`) remain
 //! strictly distinct from synthetic Ed25519 receipts (`arkhe-pix-receipt`) and do not by
 //! themselves constitute final settlement proofs.
 

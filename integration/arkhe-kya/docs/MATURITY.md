@@ -16,7 +16,7 @@ externa, aceitação comercial ou interoperabilidade com serviços não exercita
 | ICP-Brasil/KYA Brasil | ADR-010 e pacote/repositório identificados | Sem credential/certificado real; utilizador escolheu fixtures sintéticas |
 | SafeTensors/ONNX/GGUF real KYA | Não implementado neste PoC | Hash declarado não prova validade do formato/proveniência |
 | Quote TEE | Não implementada | `Observed` ou root pin não bastam |
-| `VERIFIED` de produção | ADR-006 define caminho e tabela normativa | Integrações/evidências reais pendentes; não há teste positivo fictício |
+| `VERIFIED` de produção | [ADR-007](../../../docs/adr/ADR-007-verified-path.md) define caminho e tabela normativa | Integrações/evidências reais pendentes; não há teste positivo fictício |
 | Consumidor | Operador da CLI no PoC | Provider externo, piloto pago e aceitação de formato não demonstrados |
 | Publicação | Release v0.1.1 no Hashtree, clone público conferido | v0.1.0 incompleta preservada; dependências de registry no primeiro build; sem aprovação de produção |
 

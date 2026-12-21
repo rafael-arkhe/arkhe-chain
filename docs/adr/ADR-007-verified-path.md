@@ -1,7 +1,9 @@
-# ADR-006 — VERIFIED é um objetivo condicionado por evidência real
+# ADR-007 — VERIFIED é um objetivo condicionado por evidência real
+
+Origem legada: `integration/arkhe-kya/docs/adr/ADR-006-verified-path.md`.
 
 Data: 2026-10-23. Estado: aceite como direção de produto; implementação de
-`VERIFIED` de produção pendente. Nesta ronda o utilizador pediu **apenas fixtures
+`VERIFIED` de produção pendente. Nesta ronda o usuário pediu **apenas fixtures
 sintéticas**. Elas não validam identidade legal, TEE ou implantação pública.
 
 ## Decisão e tabela de decisão
@@ -28,7 +30,7 @@ Eles não são decorativos e não serão removidos por esse motivo.
 |---|---|---|
 | Chaves, mandato e contexto | Assinaturas estritas, vínculo agente/principal/mandato, audiência/ação, desafio fresco consumido pelo host | Checks criptográficos sintéticos implementados; consumo de desafio operacional pendente |
 | Principal ICP-Brasil | Posse da chave sobre contexto/mandato, cadeia/uso/validade, estado de certificado e confiança de issuer explícitos; cadastro separado e fresco se exigido | Apenas principal de teste. ADR-010 orienta integração; ICP real não executado |
-| Artefacto do modelo | Bytes identificados, parser próprio do formato e digests/proveniência validados sob policy | Hash declarado/vínculo assinado; modelo real não validado nesta etapa |
+| Artefato do modelo | Bytes identificados, parser próprio do formato e digests/proveniência validados sob policy | Hash declarado/vínculo assinado; modelo real não validado nesta etapa |
 | Runtime | Quote e endorsements de uma plataforma escolhida, medições, vínculo agente/modelo/contexto, nonce e avaliação por verificador adequado | `NOT_ATTESTED`. Nome de observer ou digest de trust root não bastam |
 | Estado da credencial | Binding assinado, lista autenticada, propósito/índice corretos, validade, idade local e piso persistente | Perfil local assinado implementado; VC interoperável/estado live pendentes |
 | Ancoragem | Inclusão e checkpoint autenticados sob trust distribuído, quórum/política de witnesses e premissas de consistência explícitas | Composição local Sigstore/C2SP testada; publicação KYA e operadores reais pendentes |

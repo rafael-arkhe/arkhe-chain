@@ -1,4 +1,6 @@
-# ADR-010 — Preview por usuário e commit único por instalação
+# ADR-009 — Preview por usuário e commit único por instalação
+
+Origem legada: `arkhe-enterprise/specs/adr/ADR-010-onboarding-preview-before-commit.md`.
 
 Data: 2026-10-23. Estado: implementado e testado localmente.
 
