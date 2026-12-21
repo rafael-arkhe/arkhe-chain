@@ -60,8 +60,8 @@ jobs:
 
       - name: Verify arkhe-verify-core (ML-DSA-65 default + legacy gating)
         run: |
-          cargo test -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test unified_golden_vectors
-          cargo test -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test unified_golden_vectors
+          cargo test --locked -p arkhe-verify-core --features rbb-pqc --test rbb_protocol --test rbb_trust --test multi_suite_rbb --test unified_golden_vectors
+          cargo test --locked -p arkhe-verify-core --features rbb-legacy-mldsa44 --test rbb_protocol --test rbb_trust --test multi_suite_rbb --test unified_golden_vectors
 
       - name: Verify arkhe-provenance-mcp (sqlx 0.9 + arkhe-verify-core + arkhe-wormgraph)
         run: cargo test -p arkhe-provenance-mcp --test unified_pqc_wormgraph

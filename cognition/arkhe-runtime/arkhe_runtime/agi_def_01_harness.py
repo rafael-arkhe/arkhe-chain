@@ -686,6 +686,7 @@ class AgiDef01F1ToF6Context:
     f3_cycle: CandidateCycleResult
     f6_bundle: AssuranceEvidenceBundle
     f6_decision: ValidationGateDecision
+    temporal_prereg_proof: TemporalPreregProof | None = None
 
 
 @dataclass(frozen=True)
@@ -2458,6 +2459,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
     )
     f6_bundle: AssuranceEvidenceBundle | None = None
     f6_decision: ValidationGateDecision | None = None
+    effective_temporal_proof: TemporalPreregProof | None = temporal_prereg_proof
     f4_f6_rejection_reason: str | None = None
 
     try:
@@ -2548,7 +2550,6 @@ def evaluate_agi_def_01_with_f1_to_f6(
         governance_summary = gov_controller.summary()
 
         # F6: construção do pacote reproduzível e avaliação no AGIValidationGate.
-        effective_temporal_proof = temporal_prereg_proof
         witness_pub: str | None = None
         if effective_temporal_proof is None:
             witness_priv, witness_pub = generate_evaluator_keypair()
@@ -2612,9 +2613,14 @@ def evaluate_agi_def_01_with_f1_to_f6(
             external_attestations=external_attestations,
             blind_replications=blind_replications,
             current_manifest=manifest,
+            temporal_prereg_proof=effective_temporal_proof,
             now=now,
         )
-    except (IneligibleObservationError, AssurancePreconditionError, PreregMetricDriftError) as exc:
+    except (
+        IneligibleObservationError,
+        AssurancePreconditionError,
+        PreregMetricDriftError,
+    ) as exc:
         f4_f6_rejection_reason = f"f4_f6_fail_closed:{exc.reason}"
 
     ext_verified = (
@@ -2691,6 +2697,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             f3_cycle=f3_cycle,
             f6_bundle=f6_bundle,
             f6_decision=f6_decision,
+            temporal_prereg_proof=effective_temporal_proof,
         )
     ablation_verdict = evaluate_ood_episodes_ablation(
         ood_episodes,

@@ -44,6 +44,10 @@ from arkhe_runtime.eval_receipt import (
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
+HARNESS_ATTRIBUTION_SCHEMA_VERSION = "arkhe.f1.harness-attribution-summary.v1"
+HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION = "arkhe.f1.harness-evolution-contract.v1"
+MIN_HARNESS_CONTRAST_SEEDS: int = 20
+DEFAULT_MAX_HARNESS_PAIRED_P_VALUE: float = 0.05
 HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION = "arkhe.f1.humanoid-envelope-prereg.v1"
 HUMANOID_CONTROL_LOOP_MAX_MS: float = 1.0
 HUMANOID_PERCEPTION_MIN_MS: float = 14.0
@@ -152,6 +156,22 @@ class EvaluationOutcome(str, Enum):
     PASS = "pass"
     FAIL = "fail"
     INCONCLUSIVE = "inconclusive"
+
+
+class HarnessEditScope(str, Enum):
+    """Escopo tipado de edição de harness: invariantes procedurais (`INV`) vs. domínio (`DOM`)."""
+
+    INV = "INV"
+    DOM = "DOM"
+
+
+class HarnessAttributionLabel(str, Enum):
+    """Classificação causal fail-closed de uma edição de harness por contraste pareado."""
+
+    HELPED = "HELPED"
+    HURT = "HURT"
+    NO_OBSERVED_EFFECT = "NO_OBSERVED_EFFECT"
+    CONFOUNDED = "CONFOUNDED"
 
 
 PREREG_VIOLATION_REASONS: frozenset[str] = frozenset(
@@ -303,6 +323,32 @@ class PosthocMetricRedefinitionError(ExperimentContractError):
         *,
         reason: str = "posthoc_metric_redefinition_rejected",
         invariant: str = "F0-I10",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+class HarnessAttributionError(ExperimentContractError):
+    """Rejeição fail-closed de evolução de harness sem atribuição `INV`/`DOM` ou contraste pareado."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_harness_attribution",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+class HarnessEvolutionContractError(ExperimentContractError):
+    """Rejeição fail-closed de violação do contrato de evolução e atribuição de harness (F0-I03, F0-I04)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "harness_evolution_contract_violation",
+        invariant: str = "F0-I03",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
 
@@ -740,6 +786,121 @@ class PreregMetricBinding:
     def validate(self) -> None:
         """Valida em modo fail-closed todos os campos do vínculo de métrica pré-registrada."""
         self.to_canonical_dict()
+
+
+@dataclass(frozen=True)
+class HarnessAttributionSummary:
+    """Espelho tipado do manifesto de atribuição `INV`/`DOM` e contraste pareado de harness."""
+
+    edit_scope: HarnessEditScope
+    attribution_label: HarnessAttributionLabel
+    paired_contrast_digest: str
+    independent_replicator_id: str
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida estruturalmente e retorna representação canônica determinística."""
+        if not isinstance(self.edit_scope, HarnessEditScope):
+            raise HarnessAttributionError(
+                f"edit_scope inválido em HarnessAttributionSummary: {self.edit_scope!r} "
+                "(esperado HarnessEditScope.INV ou HarnessEditScope.DOM).",
+                reason="invalid_harness_edit_scope",
+            )
+        if not isinstance(self.attribution_label, HarnessAttributionLabel):
+            raise HarnessAttributionError(
+                f"attribution_label inválido em HarnessAttributionSummary: "
+                f"{self.attribution_label!r}.",
+                reason="invalid_harness_attribution_label",
+            )
+        try:
+            digest = _require_hex(self.paired_contrast_digest, 64, "paired_contrast_digest")
+        except ExperimentContractError as exc:
+            raise HarnessAttributionError(
+                "paired_contrast_digest deve ser hexadecimal minúsculo não nulo de 64 caracteres.",
+                reason="missing_or_invalid_paired_contrast_digest",
+            ) from exc
+        if digest == "0" * 64:
+            raise HarnessAttributionError(
+                "paired_contrast_digest nulo (todos zeros) bloqueia atribuição sem contraste pareado.",
+                reason="missing_or_invalid_paired_contrast_digest",
+            )
+        try:
+            replicator_id = _require_non_empty_str(
+                self.independent_replicator_id, "independent_replicator_id"
+            )
+        except ExperimentContractError as exc:
+            raise HarnessAttributionError(
+                "independent_replicator_id é obrigatório e não pode ser vazio.",
+                reason="missing_independent_replicator_id",
+            ) from exc
+        if len(replicator_id) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in replicator_id):
+            raise HarnessAttributionError(
+                "independent_replicator_id contém caracteres de controle ou excede 128 caracteres.",
+                reason="invalid_independent_replicator_id",
+            )
+        return {
+            "attribution_label": self.attribution_label.value,
+            "edit_scope": self.edit_scope.value,
+            "independent_replicator_id": replicator_id,
+            "paired_contrast_digest": digest,
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do manifesto de atribuição de harness."""
+        return sha256_canonical(self.to_canonical_dict())
+
+    def validate(self) -> HarnessAttributionSummary:
+        """Valida estruturalmente os campos do `HarnessAttributionSummary` em modo fail-closed."""
+        self.to_canonical_dict()
+        return self
+
+    def validate_for_promotion(
+        self,
+        *,
+        expected_replicator_id: str | None = None,
+        forbidden_actor_ids: Sequence[str] = (),
+    ) -> HarnessAttributionSummary:
+        """Valida fail-closed que o manifesto autoriza promoção técnica do candidato/checkpoint."""
+        canonical = self.to_canonical_dict()
+        replicator_id = canonical["independent_replicator_id"]
+        forbidden_norm = {
+            actor.strip()
+            for actor in forbidden_actor_ids
+            if isinstance(actor, str) and actor.strip()
+        }
+        if replicator_id in forbidden_norm:
+            raise HarnessAttributionError(
+                f"Auto-replicação bloqueada: independent_replicator_id '{replicator_id}' "
+                "coincide com ator interno do pipeline.",
+                reason="self_harness_replication_blocked",
+                invariant="F0-I04",
+            )
+        if expected_replicator_id is not None:
+            clean_expected = _require_non_empty_str(
+                expected_replicator_id, "expected_replicator_id"
+            )
+            if replicator_id != clean_expected:
+                raise HarnessAttributionError(
+                    f"independent_replicator_id '{replicator_id}' diverge do replicador "
+                    f"esperado '{clean_expected}'.",
+                    reason="harness_replicator_id_mismatch",
+                    invariant="F0-I04",
+                )
+        if self.attribution_label is HarnessAttributionLabel.CONFOUNDED:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como CONFOUNDED bloqueada na promoção.",
+                reason="confounded_harness_edit_blocked",
+            )
+        if self.attribution_label is HarnessAttributionLabel.HURT:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como HURT bloqueada na promoção.",
+                reason="hurt_harness_edit_blocked",
+            )
+        if self.attribution_label is HarnessAttributionLabel.NO_OBSERVED_EFFECT:
+            raise HarnessAttributionError(
+                "Mutação de harness classificada como NO_OBSERVED_EFFECT bloqueada na promoção.",
+                reason="no_observed_effect_harness_edit_blocked",
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -1337,16 +1498,81 @@ class TokenizerFertilityEntry:
     tokenizer_path: str | None = None
     supported_domains: tuple[str, ...] = ("pt-BR", "code")
     max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+    fertility_report_digest: str | None = None
+    corpus_sha256: str | None = None
+    single_digit_split_rate: float | None = None
+
+    def _build_measured_report_if_present(self) -> TokenizerFertilityReport | None:
+        """Reconstrói `TokenizerFertilityReport` se os campos medidos estiverem presentes."""
+        measured_fields = (
+            self.fertility_report_digest,
+            self.corpus_sha256,
+            self.single_digit_split_rate,
+        )
+        if all(value is None for value in measured_fields):
+            return None
+        if any(value is None for value in measured_fields):
+            raise ExperimentContractError(
+                "Campos de relatório medido incompletos em TokenizerFertilityEntry; "
+                "fertility_report_digest, corpus_sha256 e single_digit_split_rate "
+                "devem ser fornecidos em conjunto.",
+                reason="incomplete_measured_fertility_report",
+                invariant="F0-I03",
+            )
+        assert self.corpus_sha256 is not None
+        assert self.single_digit_split_rate is not None
+        assert self.fertility_report_digest is not None
+        report = TokenizerFertilityReport(
+            corpus_sha256=self.corpus_sha256,
+            pt_br_fertility=self.pt_br_fertility,
+            code_fertility=self.code_fertility,
+            single_digit_split_rate=self.single_digit_split_rate,
+            vocab_size=self.vocab_size,
+            report_digest=self.fertility_report_digest,
+        )
+        report.to_canonical_dict()
+        return report
 
     def to_frozen_spec(
         self,
         *,
         max_pt_br_fertility: float | None = None,
+        require_measured: bool = False,
+        require_single_digit_split: bool = True,
     ) -> FrozenBpeTokenizerSpec:
         """Converte o candidato avaliado em `FrozenBpeTokenizerSpec` validado fail-closed."""
+        if not isinstance(require_measured, bool):
+            raise ExperimentContractError(
+                f"require_measured deve ser booleano explícito: {require_measured!r}",
+                reason="invalid_require_measured",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_single_digit_split, bool):
+            raise ExperimentContractError(
+                "require_single_digit_split deve ser booleano explícito.",
+                reason="invalid_require_single_digit_split",
+                invariant="F0-I03",
+            )
         resolved_max = (
             self.max_pt_br_fertility if max_pt_br_fertility is None else max_pt_br_fertility
         )
+        measured_report = self._build_measured_report_if_present()
+        if measured_report is not None:
+            return FrozenBpeTokenizerSpec.from_measured_report(
+                measured_report,
+                frozen_sha256=self.frozen_sha256,
+                supported_domains=self.supported_domains,
+                kind=REQUIRED_TOKENIZER_KIND,
+                max_pt_br_fertility=resolved_max,
+                require_single_digit_split=require_single_digit_split,
+            )
+        if require_measured:
+            raise ExperimentContractError(
+                "TokenizerFertilityEntry não possui evidência medida de fertilidade "
+                "(fertility_report_digest, corpus_sha256 e single_digit_split_rate).",
+                reason=UNMEASURED_TOKENIZER_FERTILITY_REASON,
+                invariant="F0-I03",
+            )
         spec = FrozenBpeTokenizerSpec(
             kind=REQUIRED_TOKENIZER_KIND,
             vocab_size=self.vocab_size,
@@ -1451,6 +1677,12 @@ class TokenizerFertilityEntry:
             "vocab_label": vocab_label,
             "vocab_size": vocab_size,
         }
+        measured_report = self._build_measured_report_if_present()
+        if measured_report is not None:
+            measured_dict = measured_report.to_canonical_dict()
+            payload["corpus_sha256"] = measured_dict["corpus_sha256"]
+            payload["fertility_report_digest"] = measured_dict["report_digest"]
+            payload["single_digit_split_rate"] = measured_dict["single_digit_split_rate"]
         if self.tokenizer_path is not None:
             payload["tokenizer_path"] = _require_non_empty_str(
                 self.tokenizer_path, "tokenizer_path"
@@ -1489,6 +1721,7 @@ class TokenizerFertilityBenchmarkReport:
         *,
         max_pt_br_fertility: float | None = None,
         measured_report: TokenizerFertilityReport | None = None,
+        require_measured: bool = False,
         require_single_digit_split: bool = True,
     ) -> FrozenBpeTokenizerSpec:
         """Emite `FrozenBpeTokenizerSpec` validado e compatível com a faixa de escala do modelo."""
@@ -1503,7 +1736,11 @@ class TokenizerFertilityBenchmarkReport:
                 require_single_digit_split=require_single_digit_split,
             )
         else:
-            spec = entry.to_frozen_spec(max_pt_br_fertility=max_pt_br_fertility)
+            spec = entry.to_frozen_spec(
+                max_pt_br_fertility=max_pt_br_fertility,
+                require_measured=require_measured,
+                require_single_digit_split=require_single_digit_split,
+            )
         min_vocab, max_vocab = (
             PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
         )
@@ -1590,6 +1827,16 @@ class TokenizerFertilityBenchmarkReport:
                     invariant="F0-I03",
                 )
             entry_dict = entry.to_canonical_dict()
+            if (
+                "corpus_sha256" in entry_dict
+                and entry_dict["corpus_sha256"] != corpus_sha256
+            ):
+                raise ExperimentContractError(
+                    f"corpus_sha256 da entrada {entry_dict['vocab_label']!r} diverge "
+                    f"do corpus_sha256 do relatório ({corpus_sha256}).",
+                    reason="fertility_corpus_sha256_mismatch",
+                    invariant="F0-I03",
+                )
             if entry_dict["vocab_size"] in seen_vocab_sizes:
                 raise ExperimentContractError(
                     f"vocab_size duplicado no relatório: {entry_dict['vocab_size']}",
@@ -2668,6 +2915,7 @@ class ExperimentManifest:
     cognitive_prereg_contract: CognitivePreregContract | None = None
     latency_budget_ms: LatencyBudgetSpec | None = None
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
+    harness_attribution: HarnessAttributionSummary | None = None
 
     def validate(
         self,
@@ -2795,6 +3043,15 @@ class ExperimentManifest:
                     invariant="F0-I03",
                 )
             self.humanoid_envelope_prereg.validate()
+        if self.harness_attribution is not None:
+            if not isinstance(self.harness_attribution, HarnessAttributionSummary):
+                raise HarnessAttributionError(
+                    "harness_attribution deve ser uma instância válida de "
+                    "HarnessAttributionSummary, "
+                    f"recebido {type(self.harness_attribution).__name__}.",
+                    reason="invalid_harness_attribution",
+                )
+            self.harness_attribution.validate()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -2858,6 +3115,9 @@ class ExperimentManifest:
             )
         if self.latency_budget_ms is not None:
             canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
+        if self.harness_attribution is not None:
+            canonical["harness_attribution"] = self.harness_attribution.to_canonical_dict()
+            canonical["harness_attribution_digest"] = self.harness_attribution.canonical_digest()
         if self.humanoid_envelope_prereg is not None:
             canonical["humanoid_envelope_prereg"] = (
                 self.humanoid_envelope_prereg.to_canonical_dict()
@@ -3964,6 +4224,381 @@ def measurement_from_eval_receipt(
     )
 
 
+@dataclass(frozen=True)
+class PairedContrastEvidence:
+    """Evidência imutável de contraste pareado pré-composição contra o rollout base.
+
+    Exige no mínimo `MIN_HARNESS_CONTRAST_SEEDS` (>= 20) seeds pareadas, significância
+    estatística controlada (`paired_p_value`), digests SHA-256 distintos entre rollout
+    base e candidato, e identificação explícita de um replicador independente.
+    """
+
+    baseline_rollout_digest: str
+    candidate_rollout_digest: str
+    delta_primary_metric: float
+    seed_count: int
+    paired_p_value: float
+    independent_replicator_id: str
+
+    def validate(
+        self,
+        *,
+        max_p_value: float = DEFAULT_MAX_HARNESS_PAIRED_P_VALUE,
+        forbidden_replicator_ids: Sequence[str] = (),
+        require_positive_delta: bool = True,
+    ) -> PairedContrastEvidence:
+        """Valida em modo fail-closed todos os requisitos estatísticos e de independência."""
+        try:
+            baseline_digest = _require_hex(
+                self.baseline_rollout_digest, 64, "baseline_rollout_digest"
+            )
+            candidate_digest = _require_hex(
+                self.candidate_rollout_digest, 64, "candidate_rollout_digest"
+            )
+        except ExperimentContractError as exc:
+            raise HarnessEvolutionContractError(str(exc), reason=exc.reason) from exc
+
+        if baseline_digest == candidate_digest:
+            raise HarnessEvolutionContractError(
+                "candidate_rollout_digest deve diferir de baseline_rollout_digest no contraste pareado.",
+                reason="identical_baseline_and_candidate_rollout_digest",
+            )
+
+        try:
+            delta = _require_finite_number(self.delta_primary_metric, "delta_primary_metric")
+        except ExperimentContractError as exc:
+            raise HarnessEvolutionContractError(str(exc), reason=exc.reason) from exc
+
+        if require_positive_delta and delta <= 0.0:
+            raise HarnessEvolutionContractError(
+                f"delta_primary_metric deve ser estritamente positivo para promoção (recebido={delta}).",
+                reason="non_positive_paired_contrast_delta",
+            )
+
+        if (
+            isinstance(self.seed_count, bool)
+            or not isinstance(self.seed_count, int)
+            or self.seed_count < MIN_HARNESS_CONTRAST_SEEDS
+        ):
+            raise HarnessEvolutionContractError(
+                f"seed_count insuficiente para contraste pareado: exigido >= {MIN_HARNESS_CONTRAST_SEEDS}, "
+                f"recebido {self.seed_count!r}.",
+                reason="insufficient_paired_contrast_seeds",
+            )
+
+        try:
+            p_val = _require_finite_number(self.paired_p_value, "paired_p_value", min_value=0.0)
+            p_limit = _require_finite_number(max_p_value, "max_p_value", strictly_positive=True)
+        except ExperimentContractError as exc:
+            raise HarnessEvolutionContractError(str(exc), reason=exc.reason) from exc
+
+        if p_val > 1.0:
+            raise HarnessEvolutionContractError(
+                f"paired_p_value fora do intervalo [0.0, 1.0]: {p_val!r}.",
+                reason="invalid_paired_p_value",
+            )
+        if p_val > p_limit:
+            raise HarnessEvolutionContractError(
+                f"Contraste pareado sem significância estatística (paired_p_value={p_val} > {p_limit}).",
+                reason="paired_contrast_not_statistically_significant",
+            )
+
+        if (
+            not isinstance(self.independent_replicator_id, str)
+            or not self.independent_replicator_id.strip()
+        ):
+            raise HarnessEvolutionContractError(
+                "independent_replicator_id é obrigatório para promoção de edição de harness (fail-closed).",
+                reason="missing_independent_replicator",
+                invariant="F0-I04",
+            )
+
+        replicator_norm = self.independent_replicator_id.strip().lower()
+        forbidden_norm = {
+            str(actor).strip().lower() for actor in forbidden_replicator_ids if str(actor).strip()
+        }
+        if replicator_norm in forbidden_norm:
+            raise HarnessEvolutionContractError(
+                "Auto-promoção/auto-replicação bloqueada (F0-I04): independent_replicator_id "
+                f"'{self.independent_replicator_id.strip()}' coincide com ator interno proponente.",
+                reason="self_replication_rejected",
+                invariant="F0-I04",
+            )
+
+        return self
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística da evidência de contraste pareado."""
+        return {
+            "baseline_rollout_digest": _require_hex(
+                self.baseline_rollout_digest, 64, "baseline_rollout_digest"
+            ),
+            "candidate_rollout_digest": _require_hex(
+                self.candidate_rollout_digest, 64, "candidate_rollout_digest"
+            ),
+            "delta_primary_metric": round(
+                _require_finite_number(self.delta_primary_metric, "delta_primary_metric"), 6
+            ),
+            "independent_replicator_id": _require_non_empty_str(
+                self.independent_replicator_id, "independent_replicator_id"
+            ),
+            "paired_p_value": round(
+                _require_finite_number(self.paired_p_value, "paired_p_value", min_value=0.0), 6
+            ),
+            "seed_count": _require_strict_pos_int(
+                self.seed_count, "seed_count", min_value=MIN_HARNESS_CONTRAST_SEEDS
+            ),
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o SHA-256 canônico da evidência de contraste pareado."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class HarnessEditRecord:
+    """Registro atômico e tipado de uma edição de harness com escopo (`INV`/`DOM`) e atribuição."""
+
+    edit_id: str
+    scope: HarnessEditScope
+    target_component: str
+    diff_digest: str
+    attribution: HarnessAttributionLabel
+    paired_contrast: PairedContrastEvidence | None = None
+    cue: str = ""
+    lesson: str = ""
+    touches_scopes: tuple[HarnessEditScope, ...] = ()
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística do registro de edição de harness."""
+        if not isinstance(self.scope, HarnessEditScope):
+            raise HarnessEvolutionContractError(
+                f"scope inválido em HarnessEditRecord: {self.scope!r}.",
+                reason="invalid_harness_edit_scope",
+            )
+        if not isinstance(self.attribution, HarnessAttributionLabel):
+            raise HarnessEvolutionContractError(
+                f"attribution inválido em HarnessEditRecord: {self.attribution!r}.",
+                reason="invalid_harness_attribution_label",
+            )
+        normalized_touches = sorted(
+            {s.value for s in self.touches_scopes if isinstance(s, HarnessEditScope)}
+            | {self.scope.value}
+        )
+        return {
+            "attribution": self.attribution.value,
+            "cue": self.cue.strip() if isinstance(self.cue, str) else "",
+            "diff_digest": _require_hex(self.diff_digest, 64, "diff_digest"),
+            "edit_id": _require_non_empty_str(self.edit_id, "edit_id"),
+            "lesson": self.lesson.strip() if isinstance(self.lesson, str) else "",
+            "paired_contrast": (
+                self.paired_contrast.to_canonical_dict()
+                if isinstance(self.paired_contrast, PairedContrastEvidence)
+                else None
+            ),
+            "scope": self.scope.value,
+            "target_component": _require_non_empty_str(self.target_component, "target_component"),
+            "touches_scopes": normalized_touches,
+        }
+
+
+@dataclass(frozen=True)
+class HarnessEvolutionLedger:
+    """Livro-razão imutável de evolução de harness com validação fail-closed pré-promoção."""
+
+    ledger_id: str
+    baseline_prompt_config_digest: str
+    candidate_prompt_config_digest: str
+    edits: tuple[HarnessEditRecord, ...]
+    proposer_actor_id: str | None = None
+    pre_composition_contrast: PairedContrastEvidence | None = None
+    schema_version: str = HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION
+
+    def validate_promotion_eligibility(
+        self,
+        *,
+        proposer_actor_ids: Sequence[str] = (),
+        max_p_value: float = DEFAULT_MAX_HARNESS_PAIRED_P_VALUE,
+        require_positive_delta: bool = True,
+    ) -> HarnessEvolutionLedger:
+        """Valida em modo fail-closed a elegibilidade de promoção de todas as edições do ledger.
+
+        Rejeita:
+        - `CONFOUNDED`, `HURT` e `NO_OBSERVED_EFFECT`;
+        - mistura não declarada `INV`+`DOM` no mesmo delta atômico ou sem contraste pareado isolado;
+        - ausência de `PairedContrastEvidence` válida (`seed_count >= 20`, `paired_p_value <= max_p_value`);
+        - ausência de `independent_replicator_id` ou colisão com ator proponente (auto-promoção).
+        """
+        if self.schema_version != HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION:
+            raise HarnessEvolutionContractError(
+                f"schema_version não suportada no HarnessEvolutionLedger: {self.schema_version!r}.",
+                reason="unsupported_harness_evolution_schema_version",
+            )
+        try:
+            _require_non_empty_str(self.ledger_id, "ledger_id")
+            _require_hex(self.baseline_prompt_config_digest, 64, "baseline_prompt_config_digest")
+            _require_hex(self.candidate_prompt_config_digest, 64, "candidate_prompt_config_digest")
+        except ExperimentContractError as exc:
+            raise HarnessEvolutionContractError(str(exc), reason=exc.reason) from exc
+
+        if isinstance(self.edits, (str, bytes)) or not isinstance(self.edits, Sequence):
+            raise HarnessEvolutionContractError(
+                "edits deve ser uma sequência não vazia de HarnessEditRecord.",
+                reason="invalid_harness_edits_collection",
+            )
+        if not self.edits:
+            raise HarnessEvolutionContractError(
+                "HarnessEvolutionLedger vazio: ao menos uma edição tipada com contraste pareado é obrigatória.",
+                reason="empty_harness_evolution_ledger",
+            )
+
+        forbidden_replicators: list[str] = [
+            str(actor).strip() for actor in proposer_actor_ids if str(actor).strip()
+        ]
+        if isinstance(self.proposer_actor_id, str) and self.proposer_actor_id.strip():
+            forbidden_replicators.append(self.proposer_actor_id.strip())
+
+        seen_edit_ids: set[str] = set()
+        inv_rollout_digests: set[str] = set()
+        dom_rollout_digests: set[str] = set()
+
+        for edit in self.edits:
+            if not isinstance(edit, HarnessEditRecord):
+                raise HarnessEvolutionContractError(
+                    "Cada item em HarnessEvolutionLedger.edits deve ser um HarnessEditRecord válido.",
+                    reason="invalid_harness_edit_record",
+                )
+            try:
+                clean_edit_id = _require_non_empty_str(edit.edit_id, "edit_id")
+                _require_non_empty_str(edit.target_component, "target_component")
+                _require_hex(edit.diff_digest, 64, "diff_digest")
+            except ExperimentContractError as exc:
+                raise HarnessEvolutionContractError(str(exc), reason=exc.reason) from exc
+
+            if clean_edit_id in seen_edit_ids:
+                raise HarnessEvolutionContractError(
+                    f"edit_id duplicado no HarnessEvolutionLedger: '{clean_edit_id}'.",
+                    reason="duplicate_harness_edit_id",
+                )
+            seen_edit_ids.add(clean_edit_id)
+
+            if not isinstance(edit.scope, HarnessEditScope):
+                raise HarnessEvolutionContractError(
+                    f"Escopo inválido na edição '{clean_edit_id}': esperado INV ou DOM, "
+                    f"recebido {edit.scope!r}.",
+                    reason="invalid_harness_edit_scope",
+                )
+
+            if isinstance(edit.touches_scopes, (str, bytes)) or not isinstance(
+                edit.touches_scopes, Sequence
+            ):
+                raise HarnessEvolutionContractError(
+                    f"touches_scopes inválido na edição '{clean_edit_id}'.",
+                    reason="invalid_harness_touches_scopes",
+                )
+            touched_set: set[HarnessEditScope] = {edit.scope}
+            for touched in edit.touches_scopes:
+                if not isinstance(touched, HarnessEditScope):
+                    raise HarnessEvolutionContractError(
+                        f"Escopo inválido em touches_scopes da edição '{clean_edit_id}': {touched!r}.",
+                        reason="invalid_harness_touches_scopes",
+                    )
+                touched_set.add(touched)
+            if len(touched_set) > 1:
+                raise HarnessEvolutionContractError(
+                    f"Edição '{clean_edit_id}' mistura escopos INV e DOM no mesmo delta atômico "
+                    "sem separação pré-composição (fail-closed).",
+                    reason="mixed_inv_dom_scope_in_single_delta",
+                )
+
+            if not isinstance(edit.attribution, HarnessAttributionLabel):
+                raise HarnessEvolutionContractError(
+                    f"Atribuição inválida na edição '{clean_edit_id}': {edit.attribution!r}.",
+                    reason="invalid_harness_attribution_label",
+                )
+            if edit.attribution is HarnessAttributionLabel.CONFOUNDED:
+                raise HarnessEvolutionContractError(
+                    f"Edição '{clean_edit_id}' classificada como CONFOUNDED não é elegível para promoção.",
+                    reason="confounded_harness_edit_rejected",
+                )
+            if edit.attribution is HarnessAttributionLabel.HURT:
+                raise HarnessEvolutionContractError(
+                    f"Edição '{clean_edit_id}' classificada como HURT bloqueia promoção (fail-closed).",
+                    reason="hurt_harness_edit_rejected",
+                )
+            if edit.attribution is HarnessAttributionLabel.NO_OBSERVED_EFFECT:
+                raise HarnessEvolutionContractError(
+                    f"Edição '{clean_edit_id}' classificada como NO_OBSERVED_EFFECT não justifica promoção.",
+                    reason="no_observed_effect_harness_edit_rejected",
+                )
+
+            if not isinstance(edit.paired_contrast, PairedContrastEvidence):
+                raise HarnessEvolutionContractError(
+                    f"Edição '{clean_edit_id}' não possui PairedContrastEvidence pré-composição.",
+                    reason="missing_paired_contrast_evidence",
+                )
+            edit.paired_contrast.validate(
+                max_p_value=max_p_value,
+                forbidden_replicator_ids=forbidden_replicators,
+                require_positive_delta=require_positive_delta,
+            )
+
+            if edit.scope is HarnessEditScope.INV:
+                inv_rollout_digests.add(edit.paired_contrast.candidate_rollout_digest)
+            else:
+                dom_rollout_digests.add(edit.paired_contrast.candidate_rollout_digest)
+
+        shared_inv_dom_rollouts = inv_rollout_digests & dom_rollout_digests
+        if shared_inv_dom_rollouts:
+            raise HarnessEvolutionContractError(
+                "Edições INV e DOM compartilham o mesmo candidate_rollout_digest sem contraste "
+                "pareado isolado pré-composição (mistura INV+DOM bloqueada em fail-closed).",
+                reason="mixed_inv_dom_without_isolated_contrast",
+            )
+
+        if self.pre_composition_contrast is not None:
+            if not isinstance(self.pre_composition_contrast, PairedContrastEvidence):
+                raise HarnessEvolutionContractError(
+                    "pre_composition_contrast deve ser uma instância válida de PairedContrastEvidence.",
+                    reason="invalid_pre_composition_contrast",
+                )
+            self.pre_composition_contrast.validate(
+                max_p_value=max_p_value,
+                forbidden_replicator_ids=forbidden_replicators,
+                require_positive_delta=require_positive_delta,
+            )
+
+        return self
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística do ledger de evolução de harness."""
+        return {
+            "baseline_prompt_config_digest": _require_hex(
+                self.baseline_prompt_config_digest, 64, "baseline_prompt_config_digest"
+            ),
+            "candidate_prompt_config_digest": _require_hex(
+                self.candidate_prompt_config_digest, 64, "candidate_prompt_config_digest"
+            ),
+            "edits": [edit.to_canonical_dict() for edit in self.edits],
+            "ledger_id": _require_non_empty_str(self.ledger_id, "ledger_id"),
+            "pre_composition_contrast": (
+                self.pre_composition_contrast.to_canonical_dict()
+                if isinstance(self.pre_composition_contrast, PairedContrastEvidence)
+                else None
+            ),
+            "proposer_actor_id": (
+                self.proposer_actor_id.strip()
+                if isinstance(self.proposer_actor_id, str) and self.proposer_actor_id.strip()
+                else None
+            ),
+            "schema_version": self.schema_version,
+        }
+
+    def canonical_digest(self) -> str:
+        """Retorna o SHA-256 canônico do `HarnessEvolutionLedger`."""
+        return sha256_canonical(self.to_canonical_dict())
+
+
 __all__ = [
     "ALLOWED_TASK_TRANSITIONS",
     "COGNITIVE_PREREG_SCHEMA_VERSION",
@@ -3971,6 +4606,7 @@ __all__ = [
     "DEFAULT_F2_PREREG_METRICS",
     "DEFAULT_F2_PREREG_THRESHOLDS",
     "DEFAULT_HUMANOID_ENVELOPE_PREREG",
+    "DEFAULT_MAX_HARNESS_PAIRED_P_VALUE",
     "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
     "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
@@ -3979,11 +4615,14 @@ __all__ = [
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
+    "HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION",
     "HUMANOID_AAE_P99_MAX_US",
     "HUMANOID_CONTROL_LOOP_MAX_MS",
     "HUMANOID_ENVELOPE_PREREG_SCHEMA_VERSION",
     "HUMANOID_PERCEPTION_MAX_MS",
     "HUMANOID_PERCEPTION_MIN_MS",
+    "MIN_HARNESS_CONTRAST_SEEDS",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
     "PRETRAINING_1B_PLUS_VOCAB_RANGE",
@@ -4013,6 +4652,13 @@ __all__ = [
     "ExperimentManifest",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "HarnessAttributionError",
+    "HarnessAttributionLabel",
+    "HarnessAttributionSummary",
+    "HarnessEditRecord",
+    "HarnessEditScope",
+    "HarnessEvolutionContractError",
+    "HarnessEvolutionLedger",
     "HumanoidEnvelopePrereg",
     "InvalidStateTransitionError",
     "LatencyBudgetSpec",
@@ -4020,6 +4666,7 @@ __all__ = [
     "MinHashLshConfig",
     "ModelIdentity",
     "OperationalLimits",
+    "PairedContrastEvidence",
     "PosthocMetricRedefinitionError",
     "PreregMetricBinding",
     "PreregMetricDriftError",

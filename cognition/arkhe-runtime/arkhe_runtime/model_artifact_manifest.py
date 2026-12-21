@@ -6,8 +6,8 @@ interface do adaptador de ciclo de vida `pin / promote / resolve` do `ModelRegis
 
 Regras invariantes:
 - Todos os digests (`weights_sha256`, `dataset_manifest_blake3`, `mup_coordinate_digest`,
-  `shard_report_digest`, `arch_contract_digest`, `qat_profile.export_digest`) devem ser
-  hexadecimais minúsculos de 64 caracteres e estritamente não nulos.
+  `shard_report_digest`, `arch_contract_digest`, `tokenizer_digest`, `qat_profile.export_digest`)
+  devem ser hexadecimais minúsculos de 64 caracteres e estritamente não nulos.
 - Aliases mutáveis (`latest`, `current`, `stable`, `prod`, `production`, `default`,
   `canary`, `staging`, `head`, `main`) são rejeitados em `model_id` e `model_version`,
   em paridade com `contracts/agievm/src/ModelRegistry.sol`.
@@ -43,6 +43,7 @@ from arkhe_runtime.experiment_contract import (
 )
 
 if TYPE_CHECKING:
+    from arkhe_runtime.experiment_contract import ExperimentManifest
     from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
 
 MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION = "arkhe.w3.model-artifact-manifest.v1"
@@ -439,6 +440,7 @@ class ModelArtifactManifest:
     mup_coordinate_digest: str
     shard_report_digest: str
     arch_contract_digest: str
+    tokenizer_digest: str
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
@@ -487,6 +489,9 @@ class ModelArtifactManifest:
         arch_contract_digest = _require_non_zero_hex(
             self.arch_contract_digest, "arch_contract_digest", length=64
         )
+        tokenizer_digest = _require_non_zero_hex(
+            self.tokenizer_digest, "tokenizer_digest", length=64
+        )
         seed = _require_strict_non_neg_int(self.seed, "seed")
         return {
             "arch_contract_digest": arch_contract_digest,
@@ -500,6 +505,7 @@ class ModelArtifactManifest:
             "schema_version": self.schema_version,
             "seed": seed,
             "shard_report_digest": shard_report_digest,
+            "tokenizer_digest": tokenizer_digest,
             "weights_sha256": weights_sha256,
         }
 
@@ -711,6 +717,7 @@ class ModelRegistryLifecycleAdapter(Protocol):
         actor_id: str,
         weights_bytes: bytes | None = None,
         expected_manifest: ModelArtifactManifest | None = None,
+        f1_manifest: ExperimentManifest | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:

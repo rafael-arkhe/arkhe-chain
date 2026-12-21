@@ -165,9 +165,154 @@ def test_cilium_l7_and_encryption_contract() -> None:
     _verify_cilium_l7_and_encryption_contract()
 
 
+def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
+    """Valida anexo real de SG/NSG em EKS/AKS e ativação de mTLS STRICT + Cilium L7 em produção."""
+    # 1. AWS EKS: aws_security_group.workload_plane anexado ao node group arkhe + egress/ingress PgBouncer 6432
+    aws_tf = AWS_EKS_MAIN_TF.read_text(encoding="utf-8")
+    arkhe_ng_match = re.search(
+        r"eks_managed_node_groups\s*=\s*\{(?P<body>.*?)\n\s{2}\}",
+        aws_tf,
+        flags=re.DOTALL,
+    )
+    assert arkhe_ng_match is not None, (
+        "aws-eks/main.tf deve declarar eks_managed_node_groups.arkhe."
+    )
+    arkhe_ng_body = arkhe_ng_match.group("body")
+    assert re.search(
+        r"vpc_security_group_ids\s*=\s*\[\s*aws_security_group\.workload_plane\.id\s*\]",
+        arkhe_ng_body,
+    ), (
+        "module.eks.eks_managed_node_groups.arkhe deve anexar "
+        "vpc_security_group_ids = [aws_security_group.workload_plane.id]."
+    )
+
+    workload_sg_match = re.search(
+        r'resource\s+"aws_security_group"\s+"workload_plane"\s*\{(?P<body>.*?)\n\}',
+        aws_tf,
+        flags=re.DOTALL,
+    )
+    assert workload_sg_match is not None
+    assert re.search(
+        r"egress\s*\{[^}]*from_port\s*=\s*6432[^}]*to_port\s*=\s*6432[^}]*cidr_blocks\s*=\s*var\.data_subnet_cidrs",
+        workload_sg_match.group("body"),
+        flags=re.DOTALL,
+    ), "aws_security_group.workload_plane deve permitir egress TCP 6432 (PgBouncer) para data_subnet_cidrs."
+
+    data_sg_match = re.search(
+        r'resource\s+"aws_security_group"\s+"data_plane"\s*\{(?P<body>.*?)\n\}',
+        aws_tf,
+        flags=re.DOTALL,
+    )
+    assert data_sg_match is not None
+    assert re.search(
+        r"ingress\s*\{[^}]*from_port\s*=\s*6432[^}]*to_port\s*=\s*6432[^}]*security_groups\s*=\s*\[\s*aws_security_group\.workload_plane\.id\s*\]",
+        data_sg_match.group("body"),
+        flags=re.DOTALL,
+    ), "aws_security_group.data_plane deve restringir ingress TCP 6432 a aws_security_group.workload_plane.id."
+
+    # 2. Azure AKS: variable data_subnet_id + azurerm_subnet_network_security_group_association para workload_plane e data_plane
+    azure_tf = AZURE_AKS_MAIN_TF.read_text(encoding="utf-8")
+    assert re.search(r'variable\s+"data_subnet_id"\s*\{', azure_tf), (
+        "azure-aks/main.tf deve declarar variable 'data_subnet_id'."
+    )
+
+    workload_assoc = re.search(
+        r'resource\s+"azurerm_subnet_network_security_group_association"\s+"workload_plane"\s*\{(?P<body>.*?)\n\}',
+        azure_tf,
+        flags=re.DOTALL,
+    )
+    assert workload_assoc is not None, (
+        "azure-aks/main.tf deve declarar azurerm_subnet_network_security_group_association.workload_plane."
+    )
+    assert re.search(r"subnet_id\s*=\s*var\.subnet_id\b", workload_assoc.group("body")), (
+        "azurerm_subnet_network_security_group_association.workload_plane deve associar var.subnet_id."
+    )
+    assert re.search(
+        r"network_security_group_id\s*=\s*azurerm_network_security_group\.workload_plane\.id\b",
+        workload_assoc.group("body"),
+    ), (
+        "azurerm_subnet_network_security_group_association.workload_plane deve referenciar "
+        "azurerm_network_security_group.workload_plane.id."
+    )
+
+    data_assoc = re.search(
+        r'resource\s+"azurerm_subnet_network_security_group_association"\s+"data_plane"\s*\{(?P<body>.*?)\n\}',
+        azure_tf,
+        flags=re.DOTALL,
+    )
+    assert data_assoc is not None, (
+        "azure-aks/main.tf deve declarar azurerm_subnet_network_security_group_association.data_plane."
+    )
+    assert re.search(r"subnet_id\s*=\s*var\.data_subnet_id\b", data_assoc.group("body")), (
+        "azurerm_subnet_network_security_group_association.data_plane deve associar var.data_subnet_id."
+    )
+    assert re.search(
+        r"network_security_group_id\s*=\s*azurerm_network_security_group\.data_plane\.id\b",
+        data_assoc.group("body"),
+    ), (
+        "azurerm_subnet_network_security_group_association.data_plane deve referenciar "
+        "azurerm_network_security_group.data_plane.id."
+    )
+
+    dev_tf = DEV_MAIN_TF.read_text(encoding="utf-8")
+    assert re.search(r'variable\s+"azure_data_subnet_id"\s*\{', dev_tf), (
+        "environments/dev/main.tf deve declarar variable 'azure_data_subnet_id'."
+    )
+    assert re.search(r"data_subnet_id\s*=\s*var\.azure_data_subnet_id\b", dev_tf), (
+        "environments/dev/main.tf deve propagar data_subnet_id = var.azure_data_subnet_id para module.aks."
+    )
+
+    # 3. Overlays de produção (values-aws.yaml e values-azure.yaml): serviceMesh mTLS STRICT + ciliumL7 ativos
+    helm = shutil.which("helm")
+    for cloud in ("aws", "azure"):
+        overlay_path = CHART / f"values-{cloud}.yaml"
+        overlay = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+        sm = overlay.get("serviceMesh")
+        assert isinstance(sm, dict) and sm.get("enabled") is True, (
+            f"values-{cloud}.yaml deve ativar serviceMesh.enabled: true em produção."
+        )
+        assert sm.get("mtlsMode") == "STRICT", (
+            f"values-{cloud}.yaml deve exigir serviceMesh.mtlsMode: STRICT em produção."
+        )
+        cilium = overlay.get("ciliumL7")
+        assert isinstance(cilium, dict) and cilium.get("enabled") is True, (
+            f"values-{cloud}.yaml deve ativar ciliumL7.enabled: true em produção."
+        )
+
+        if helm:
+            tpl_res = subprocess.run(
+                _helm_cmd("template", cloud, []),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert tpl_res.returncode == 0, tpl_res.stderr
+            docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
+            peer_auths = [d for d in docs if d.get("kind") == "PeerAuthentication"]
+            authz_policies = [d for d in docs if d.get("kind") == "AuthorizationPolicy"]
+            cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
+            assert len(peer_auths) == 1 and peer_auths[0]["spec"]["mtls"]["mode"] == "STRICT", (
+                f"values-{cloud}.yaml deve renderizar PeerAuthentication STRICT por padrão."
+            )
+            assert len(authz_policies) >= 1, (
+                f"values-{cloud}.yaml deve renderizar AuthorizationPolicy default-deny por padrão."
+            )
+            assert len(cilium_docs) == 1, (
+                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy por padrão."
+            )
+
+
+def test_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
+    """Ponto de entrada direto para pytest."""
+    _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled()
+
+
 class NetworkZeroTrustMeshTests(unittest.TestCase):
     def test_cilium_l7_and_encryption_contract(self) -> None:
         _verify_cilium_l7_and_encryption_contract()
+
+    def test_terraform_sg_nsg_attachment_and_prod_mesh_enabled(self) -> None:
+        _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled()
 
     def test_helm_omits_cilium_network_policy_by_default(self) -> None:
         helm = shutil.which("helm")
@@ -176,7 +321,7 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
 
         for cloud in ("aws", "azure"):
             res = subprocess.run(
-                _helm_cmd("template", cloud, []),
+                _helm_cmd("template", cloud, ["--set", "ciliumL7.enabled=false"]),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -187,7 +332,7 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
             self.assertEqual(
                 cilium_docs,
                 [],
-                f"CiliumNetworkPolicy não deve ser renderizado por padrão ({cloud}).",
+                f"CiliumNetworkPolicy não deve ser renderizado quando ciliumL7.enabled=false ({cloud}).",
             )
 
     def test_helm_renders_cilium_l7_and_enforces_fail_closed_guards(self) -> None:

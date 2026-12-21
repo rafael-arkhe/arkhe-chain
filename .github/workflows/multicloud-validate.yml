@@ -113,8 +113,11 @@ jobs:
           done < <(find ops deploy -type f -name '*.sh' | sort)
           if command -v envoy >/dev/null 2>&1; then
             envoy --mode validate -c ops/otel/envoy.yaml
+            envoy --mode validate -c ops/otel/envoy-mtls.yaml
           else
-            python -m unittest ops.multicloud.tests.test_infra_manifests.InfraManifestTests.test_envoy_config_structure_and_cluster_references -v
+            python -m unittest \
+              ops.multicloud.tests.test_infra_manifests.InfraManifestTests.test_envoy_config_structure_and_cluster_references \
+              ops.multicloud.tests.test_infra_manifests.InfraManifestTests.test_envoy_mtls_upstream_transport_socket_configured -v
           fi
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with: { toolchain: "1.100.1", components: rustfmt }
@@ -168,10 +171,10 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
-            if grep -q -E "kind: (PeerAuthentication|AuthorizationPolicy)" "/tmp/arkhe-$cloud-deployment.yaml"; then
-              echo "FAIL: Service Mesh mTLS policies unexpectedly rendered when serviceMesh.enabled=false" >&2
-              exit 1
-            fi
+            grep -q "kind: PeerAuthentication" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "mode: STRICT" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "kind: AuthorizationPolicy" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "kind: CiliumNetworkPolicy" "/tmp/arkhe-$cloud-deployment.yaml"
             if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud-deployment.yaml"; then
               echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
               exit 1
