@@ -111,4 +111,25 @@ networkPolicy:
     dnsPodSelector:
       k8s-app: kube-dns
     extraRules: []
+pgbouncer:
+  enabled: false
+  image:
+    repository: "docker.io/edoburu/pgbouncer"
+    digest: ""
+  port: 6432
+  poolMode: "transaction"
+  ignoreStartupParameters: "extra_float_digits"
+  serverResetQuery: "DISCARD ALL"
+  authType: "scram-sha-256"
+  maxClientConn: 200
+  defaultPoolSize: 25
+  dbHost: ""
+  dbPort: 5432
+  dbName: "arkhe"
+  dbSecretName: ""
+  dbUserKey: "POSTGRES_USER"
+  dbPasswordKey: "POSTGRES_PASSWORD"
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits: { cpu: 100m, memory: 64Mi }
 

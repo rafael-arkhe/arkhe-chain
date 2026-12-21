@@ -345,15 +345,21 @@ async fn main() {
         use std::sync::atomic::AtomicBool;
 
         let http_pool_cfg = DbPoolConfig::http_from_env();
+        let http_connect_opts = http_pool_cfg
+            .connect_options(&database_url)
+            .expect("HTTP proof journal DATABASE_URL parse");
         let http_pool = http_pool_cfg
             .options()
-            .connect(&database_url)
+            .connect_with(http_connect_opts)
             .await
             .expect("HTTP proof journal database connection");
         let worker_pool_cfg = DbPoolConfig::worker_from_env();
+        let worker_connect_opts = worker_pool_cfg
+            .connect_options(&database_url)
+            .expect("background worker proof journal DATABASE_URL parse");
         let worker_pool = worker_pool_cfg
             .options()
-            .connect(&database_url)
+            .connect_with(worker_connect_opts)
             .await
             .expect("background worker proof journal database connection");
 

@@ -51,6 +51,9 @@ template:
         env:
           - { name: ARKHE_LISTEN, value: {{ printf "0.0.0.0:%v" .Values.port | quote }} }
           - { name: ARKHE_CLOUD, value: {{ .Values.cloud | quote }} }
+          {{- if and .Values.pgbouncer .Values.pgbouncer.enabled }}
+          - { name: ARKHE_PG_TRANSACTION_POOLING, value: "true" }
+          {{- end }}
         envFrom:
           - secretRef:
               name: {{ required "configSecret is required" .Values.configSecret }}
@@ -133,6 +136,56 @@ template:
           {{- if .Values.healthSidecar.sharedRunVolume }}
           - { name: arkhe-run, mountPath: {{ .Values.healthSidecar.sharedRunMountPath | quote }}, readOnly: true }
           {{- end }}
+      {{- end }}
+      {{- if and .Values.pgbouncer .Values.pgbouncer.enabled }}
+      {{- $pgbRepo := required "pgbouncer.image.repository is required when pgbouncer.enabled=true" .Values.pgbouncer.image.repository -}}
+      {{- $pgbDigest := required "pgbouncer.image.digest is required when pgbouncer.enabled=true" .Values.pgbouncer.image.digest -}}
+      {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $pgbDigest) }}
+      {{- fail "pgbouncer.image.digest must be a sha256 digest" }}
+      {{- end }}
+      {{- $pgbHost := required "pgbouncer.dbHost is required when pgbouncer.enabled=true" .Values.pgbouncer.dbHost -}}
+      {{- $pgbSecret := required "pgbouncer.dbSecretName is required when pgbouncer.enabled=true" .Values.pgbouncer.dbSecretName -}}
+      - name: pgbouncer
+        image: {{ printf "%s@%s" $pgbRepo $pgbDigest | quote }}
+        ports: [{ name: pgbouncer, containerPort: {{ .Values.pgbouncer.port | default 6432 }} }]
+        env:
+          - { name: DB_HOST, value: {{ $pgbHost | quote }} }
+          - { name: DB_PORT, value: {{ printf "%v" (.Values.pgbouncer.dbPort | default 5432) | quote }} }
+          - { name: DB_NAME, value: {{ .Values.pgbouncer.dbName | default "arkhe" | quote }} }
+          - name: DB_USER
+            valueFrom:
+              secretKeyRef:
+                name: {{ $pgbSecret | quote }}
+                key: {{ .Values.pgbouncer.dbUserKey | default "POSTGRES_USER" | quote }}
+          - name: DB_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ $pgbSecret | quote }}
+                key: {{ .Values.pgbouncer.dbPasswordKey | default "POSTGRES_PASSWORD" | quote }}
+          - { name: LISTEN_PORT, value: {{ printf "%v" (.Values.pgbouncer.port | default 6432) | quote }} }
+          - { name: AUTH_TYPE, value: {{ .Values.pgbouncer.authType | default "scram-sha-256" | quote }} }
+          - { name: POOL_MODE, value: {{ .Values.pgbouncer.poolMode | default "transaction" | quote }} }
+          - { name: IGNORE_STARTUP_PARAMETERS, value: {{ .Values.pgbouncer.ignoreStartupParameters | default "extra_float_digits" | quote }} }
+          - { name: SERVER_RESET_QUERY, value: {{ .Values.pgbouncer.serverResetQuery | default "DISCARD ALL" | quote }} }
+          - { name: MAX_CLIENT_CONN, value: {{ printf "%v" (.Values.pgbouncer.maxClientConn | default 200) | quote }} }
+          - { name: DEFAULT_POOL_SIZE, value: {{ printf "%v" (.Values.pgbouncer.defaultPoolSize | default 25) | quote }} }
+        readinessProbe:
+          tcpSocket: { port: pgbouncer }
+          periodSeconds: 5
+          timeoutSeconds: 2
+        livenessProbe:
+          tcpSocket: { port: pgbouncer }
+          initialDelaySeconds: 10
+          periodSeconds: 15
+          timeoutSeconds: 2
+        resources:
+          {{- toYaml .Values.pgbouncer.resources | nindent 10 }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+        volumeMounts:
+          - { name: tmp, mountPath: /tmp }
       {{- end }}
     volumes:
       - { name: tmp, emptyDir: {} }
