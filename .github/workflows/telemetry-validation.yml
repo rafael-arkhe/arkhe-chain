@@ -99,6 +99,7 @@ jobs:
           promtool check config ops/jobplan/telemetry/prometheus.yml
           promtool check config --syntax-only ops/solana-swap-firewall/prometheus.yml
           promtool check rules ops/prometheus/slo-rules.yml
+          promtool check rules ops/prometheus/soc-security-rules.yml
           promtool test rules ops/prometheus/slo-rules.test.yml
 
       - name: Validate Alertmanager configuration

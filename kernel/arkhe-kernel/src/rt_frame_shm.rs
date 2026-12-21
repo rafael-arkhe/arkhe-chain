@@ -148,6 +148,18 @@ fn encode_shm_header(slot_count: u32, completed_ticket: u64) -> [u8; RT_FRAME_SH
     buf
 }
 
+/// Decodifica e valida um cabeçalho binário bruto (`64` bytes) de `RtFrameShm`
+/// verificando magic `ARKHRT01`, versão canônica, `CRC32C` e capacidade de slots.
+pub fn decode_shm_header_bytes(buf: &[u8]) -> Result<(u32, u64), RtFrameShmError> {
+    let header: &[u8; RT_FRAME_SHM_HEADER_BYTES] = buf.try_into().map_err(|_| {
+        RtFrameShmError::Corrupted(format!(
+            "cabeçalho RtFrameShm com comprimento inválido: esperado {RT_FRAME_SHM_HEADER_BYTES}, obtido {}",
+            buf.len()
+        ))
+    })?;
+    decode_shm_header(header)
+}
+
 fn decode_shm_header(buf: &[u8; RT_FRAME_SHM_HEADER_BYTES]) -> Result<(u32, u64), RtFrameShmError> {
     if &buf[0..8] != RT_FRAME_SHM_MAGIC {
         return Err(RtFrameShmError::Corrupted(

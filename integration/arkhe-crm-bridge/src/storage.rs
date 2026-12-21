@@ -5,6 +5,14 @@ use ed25519_dalek::SigningKey;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
+/// Avança a MMR incrementalmente com `hash` e verifica se a raiz corresponde a `expected_root`.
+pub fn advance_and_verify_mmr(mmr: &mut Mmr, hash: &[u8; 32], expected_root: &str) -> Result<()> {
+    mmr.append(*hash);
+    let root = mmr.root();
+    ensure!(hex::encode(root) == expected_root, "journal root mismatch");
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct VerifiedJournalState {
     pub(crate) mmr: Mmr,
@@ -15,7 +23,7 @@ pub(crate) struct VerifiedJournalState {
     pub(crate) data_version: i64,
 }
 
-/// Valida integralmente o journal persistido em `O(N)` incremental via `mmr.append`.
+/// Valida integralmente o journal persistido em `O(N)` incremental via `advance_and_verify_mmr`.
 pub(crate) fn verify_full_journal(
     tx: &Transaction<'_>,
     policy: &Policy,
@@ -57,12 +65,7 @@ pub(crate) fn verify_full_journal(
                     && saved.checkpoint.issued_at >= last_issued_at,
                 "broken checkpoint chain"
             );
-            mmr.append(v2::bytes32(&hash)?);
-            let root = mmr.root();
-            ensure!(
-                hex::encode(root) == saved.checkpoint.root,
-                "journal root mismatch"
-            );
+            advance_and_verify_mmr(&mut mmr, &v2::bytes32(&hash)?, &saved.checkpoint.root)?;
             leaf_count = sequence;
             last_checkpoint_hash = saved.checkpoint.hash()?;
             last_issued_at = saved.checkpoint.issued_at;

@@ -158,6 +158,9 @@ members = [
   "contracts/cosmwasm/proof-scheme-router",
   "contracts/cosmwasm/receipt-anchor",
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
+
+  # OSEE Continuous Fuzzing Targets
+  "fuzz",
 ]
 
 # Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), os provers RISC Zero isolados (`prover/Cargo.toml`) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
