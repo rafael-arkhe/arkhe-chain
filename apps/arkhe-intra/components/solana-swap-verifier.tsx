@@ -36,6 +36,49 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+export type GatewayResponseResult = {
+  data: unknown;
+  nonJson: boolean;
+};
+
+const MAX_NON_JSON_SNIPPET_CHARS = 180;
+
+function sanitizeGatewaySnippet(raw: string): string {
+  const withoutTags = raw.replace(/<[^>]*>/g, ' ');
+  const collapsed = withoutTags.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= MAX_NON_JSON_SNIPPET_CHARS) return collapsed;
+  return `${collapsed.slice(0, MAX_NON_JSON_SNIPPET_CHARS).trimEnd()}…`;
+}
+
+export async function readGatewayResponse(
+  resp: Pick<Response, 'status' | 'ok' | 'text'>,
+): Promise<GatewayResponseResult> {
+  const raw = await resp.text();
+  if (raw.trim()) {
+    try {
+      return { data: JSON.parse(raw), nonJson: false };
+    } catch {
+      // Fallback estruturado para respostas HTML/texto do proxy/gateway (ex.: 502/504)
+    }
+  }
+
+  const snippet = sanitizeGatewaySnippet(raw);
+  const error = snippet
+    ? `HTTP ${resp.status}: resposta não-JSON do gateway (${snippet})`
+    : `HTTP ${resp.status}: resposta não-JSON do gateway`;
+
+  return {
+    data: {
+      error,
+      status: resp.status,
+      nonJson: true,
+      snippet,
+    },
+    nonJson: true,
+  };
+}
+
 export function SolanaSwapVerifier() {
   const [tab, setTab] = useState<Tab>('evaluate');
   const [busy, setBusy] = useState(false);
