@@ -363,6 +363,97 @@ fn policy_changes_and_corrupt_history_are_rejected() {
 }
 
 #[test]
+fn anchors_over_200_events_with_reopen_proofs_and_corruption_detection() {
+    let (policy, bridge, producer, base_request) = setup();
+    let db = Database::new();
+    let mut store = db.open();
+
+    let mut previous_hash = "00".repeat(32);
+    let mut saved_bundles = Vec::new();
+    let mut req_42 = None;
+
+    for i in 0u64..205 {
+        let mut event = base_request.event.clone();
+        event.event_id = format!("evt-bulk-{i}");
+        event.record.record_id = format!("00Q000000000{i:06}");
+        event.record.value = serde_json::json!(format!("val-{i}"));
+        let req = Request::sign(event, &producer).unwrap();
+        if i == 42 {
+            req_42 = Some(req.clone());
+        }
+        let bundle = store.anchor(req, &policy, &bridge, 1001 + i).unwrap();
+        v2::verify(&bundle, &policy).unwrap();
+        assert_eq!(bundle.checkpoint.leaf_count, i + 1);
+        assert_eq!(bundle.checkpoint.previous_checkpoint_hash, previous_hash);
+        previous_hash = bundle.checkpoint.hash().unwrap();
+        saved_bundles.push(bundle);
+    }
+
+    // Reabre o store em nova conexão e ancora mais eventos verificando continuidade da cadeia e provas.
+    let mut reopened = db.open();
+    for i in 205u64..210 {
+        let mut event = base_request.event.clone();
+        event.event_id = format!("evt-bulk-{i}");
+        event.record.record_id = format!("00Q000000000{i:06}");
+        event.record.value = serde_json::json!(format!("val-{i}"));
+        let req = Request::sign(event, &producer).unwrap();
+        let bundle = reopened.anchor(req, &policy, &bridge, 1001 + i).unwrap();
+        v2::verify(&bundle, &policy).unwrap();
+        assert_eq!(bundle.checkpoint.leaf_count, i + 1);
+        assert_eq!(bundle.checkpoint.previous_checkpoint_hash, previous_hash);
+        previous_hash = bundle.checkpoint.hash().unwrap();
+        saved_bundles.push(bundle);
+    }
+
+    // Verifica exportação e integridade das provas históricas após reabertura.
+    for idx in [0usize, 42, 100, 204, 209] {
+        let exported = reopened
+            .export(&format!("evt-bulk-{idx}"), &policy)
+            .unwrap();
+        v2::verify(&exported, &policy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&exported).unwrap(),
+            serde_json::to_value(&saved_bundles[idx]).unwrap()
+        );
+    }
+
+    // Retry idempotente e conflito de replay sobre evento histórico.
+    let retry_42 = reopened
+        .anchor(req_42.unwrap(), &policy, &bridge, 9999)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&retry_42).unwrap(),
+        serde_json::to_value(&saved_bundles[42]).unwrap()
+    );
+    let mut conflicting = base_request.event.clone();
+    conflicting.event_id = "evt-bulk-42".into();
+    conflicting.record.value = serde_json::json!("forged-replay");
+    assert!(reopened
+        .anchor(
+            Request::sign(conflicting, &producer).unwrap(),
+            &policy,
+            &bridge,
+            1250
+        )
+        .is_err());
+
+    // Corrupção em linha histórica intermediária por conexão externa deve ser rejeitada (fail-closed).
+    let external = rusqlite::Connection::open(&db.0).unwrap();
+    external
+        .execute(
+            "UPDATE bridge_events SET event_hash = ?1 WHERE sequence = 100",
+            ["ff".repeat(32)],
+        )
+        .unwrap();
+
+    let mut next_event = base_request.event;
+    next_event.event_id = "evt-bulk-210".into();
+    next_event.record.value = serde_json::json!("val-210");
+    let next_req = Request::sign(next_event, &producer).unwrap();
+    assert!(reopened.anchor(next_req, &policy, &bridge, 1251).is_err());
+}
+
+#[test]
 fn incremental_mmr_matches_from_raw_leaves_root_parity() {
     let mut leaves: Vec<Vec<u8>> = Vec::new();
     let mut incremental = Mmr::new();
@@ -386,4 +477,125 @@ fn incremental_mmr_matches_from_raw_leaves_root_parity() {
             expected.generate_proof(leaves.len() - 1).unwrap()
         );
     }
+}
+
+#[test]
+fn test_store_rejects_full_sqlite_rollback_against_external_witness() {
+    use arkhe_crm_bridge_cli::witness::{
+        ExternalCheckpointWitness, FileCheckpointWitness, InMemoryCheckpointWitness,
+        RollbackDetected, WitnessCheckpoint, ERR_ROLLBACK_DETECTED,
+    };
+
+    let (policy, bridge, producer, request_1) = setup();
+    let db = Database::new();
+    let snapshot = Database::new();
+    let witness_path = db.0.with_extension("witness.json");
+    let witness = Arc::new(FileCheckpointWitness::new(&witness_path));
+
+    // 1. Ancora evt-1 (época 1) e fecha o Store para descarregar o WAL no arquivo principal.
+    let first = {
+        let mut store = Store::open_with_witness(&db.0, witness.clone()).unwrap();
+        store
+            .anchor(request_1.clone(), &policy, &bridge, 1001)
+            .unwrap()
+    };
+    assert_eq!(first.checkpoint.leaf_count, 1);
+    assert_eq!(
+        witness.latest_checkpoint().unwrap(),
+        Some(WitnessCheckpoint::from_checkpoint(&first.checkpoint))
+    );
+
+    // Captura snapshot físico do SQLite na época 1 (antes de evt-2).
+    std::fs::copy(&db.0, &snapshot.0).unwrap();
+
+    // 2. Avança o banco vivo para evt-2 (época 2), atualizando a testemunha externa.
+    let mut evt_2 = request_1.event.clone();
+    evt_2.event_id = "evt-2".into();
+    let request_2 = Request::sign(evt_2, &producer).unwrap();
+    let second = {
+        let mut store = Store::open_with_witness(&db.0, witness.clone()).unwrap();
+        store
+            .anchor(request_2.clone(), &policy, &bridge, 1002)
+            .unwrap()
+    };
+    assert_eq!(second.checkpoint.leaf_count, 2);
+    assert_eq!(
+        witness.latest_checkpoint().unwrap(),
+        Some(WitnessCheckpoint::from_checkpoint(&second.checkpoint))
+    );
+
+    // 3. Simula rollback completo do SQLite restaurando o snapshot da época 1.
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.0.display()));
+    }
+    std::fs::copy(&snapshot.0, &db.0).unwrap();
+
+    // 4. Inicialização com testemunha externa DEVE falhar fechado com ERR_ROLLBACK_DETECTED.
+    let open_err = Store::open_with_witness(&db.0, witness.clone())
+        .err()
+        .expect("rollback completo do SQLite deve ser rejeitado na inicialização");
+    let rollback = open_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro deve ser RollbackDetected");
+    assert_eq!(rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(rollback.witnessed_epoch, 2);
+    assert_eq!(rollback.local_epoch, 1);
+    assert!(open_err.to_string().contains(ERR_ROLLBACK_DETECTED));
+
+    // 5. Ancoragem em um Store aberto cujo witness avançou externamente também DEVE falhar fechado.
+    let mut evt_3 = request_1.event.clone();
+    evt_3.event_id = "evt-3".into();
+    let request_3 = Request::sign(evt_3, &producer).unwrap();
+    let mem_witness = Arc::new(InMemoryCheckpointWitness::with_checkpoint(
+        WitnessCheckpoint::from_checkpoint(&first.checkpoint),
+    ));
+    let mut store_at_epoch_1 = Store::open_with_witness(&db.0, mem_witness.clone()).unwrap();
+    // Outra réplica ou testemunha externa avança para época 2.
+    mem_witness
+        .record_checkpoint(&WitnessCheckpoint::from_checkpoint(&second.checkpoint))
+        .unwrap();
+    let anchor_err = store_at_epoch_1
+        .anchor(request_3, &policy, &bridge, 1003)
+        .expect_err("ancoragem após rollback/defasagem deve falhar fechado");
+    let anchor_rollback = anchor_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de ancoragem deve ser RollbackDetected");
+    assert_eq!(anchor_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(anchor_rollback.witnessed_epoch, 2);
+    assert_eq!(anchor_rollback.local_epoch, 1);
+
+    // 6. Banco completamente zerado (vazio) contra testemunha na época 2 DEVE falhar fechado.
+    let wiped_db = Database::new();
+    let wipe_err = Store::open_with_witness(&wiped_db.0, witness.clone())
+        .err()
+        .expect("banco SQLite zerado deve ser rejeitado contra testemunha");
+    let wipe_rollback = wipe_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de wipe deve ser RollbackDetected");
+    assert_eq!(wipe_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(wipe_rollback.witnessed_epoch, 2);
+    assert_eq!(wipe_rollback.local_epoch, 0);
+    assert_eq!(wipe_rollback.local_root_hash, None);
+
+    // 7. Fork na mesma época (época 2 com root_hash divergente) DEVE falhar fechado.
+    let mut fork_evt_2 = request_1.event;
+    fork_evt_2.event_id = "evt-2-fork".into();
+    let fork_req_2 = Request::sign(fork_evt_2, &producer).unwrap();
+    {
+        let mut forked = Store::open(&snapshot.0).unwrap();
+        let forked_bundle = forked.anchor(fork_req_2, &policy, &bridge, 1002).unwrap();
+        assert_eq!(forked_bundle.checkpoint.leaf_count, 2);
+        assert_ne!(forked_bundle.checkpoint.root, second.checkpoint.root);
+    }
+    let fork_err = Store::open_with_witness(&snapshot.0, witness)
+        .err()
+        .expect("divergência de raiz na mesma época deve falhar fechado");
+    let fork_rollback = fork_err
+        .downcast_ref::<RollbackDetected>()
+        .expect("erro de fork deve ser RollbackDetected");
+    assert_eq!(fork_rollback.code, ERR_ROLLBACK_DETECTED);
+    assert_eq!(fork_rollback.witnessed_epoch, 2);
+    assert_eq!(fork_rollback.local_epoch, 2);
+
+    let _ = std::fs::remove_file(&witness_path);
 }

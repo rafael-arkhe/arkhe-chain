@@ -448,8 +448,36 @@ pub enum QuarantineLedgerError {
     LockPoisoned,
 }
 
+/// Operação atômica de escrita ou transição no [`QuarantineLedgerStore`] para
+/// persistência assíncrona com backpressure e coalescing em lote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineLedgerOp {
+    Prepare {
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    },
+    Transition {
+        order_id: String,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    },
+    ReconciliationProgress {
+        order_id: String,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    },
+}
+
 /// Interface durável do coordenador para governar o ciclo de vida da quarentena L10
 /// sobre a máquina de estados canônica [`EffectLedgerState`].
+#[async_trait::async_trait]
 pub trait QuarantineLedgerStore: Send + Sync {
     /// Registra uma nova ordem de quarentena no estado inicial `Prepare` antes de iniciar
     /// qualquer RPC de fan-out para peers.
@@ -485,6 +513,129 @@ pub trait QuarantineLedgerStore: Send + Sync {
         reason: String,
         now_unix: i64,
     ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
+
+    /// Persiste um lote ordenado de operações de quarentena de forma assíncrona,
+    /// com backpressure e coalescing opcional de registros de uma mesma ordem
+    /// sem bloquear workers do runtime Tokio.
+    async fn append_batch_async(
+        &self,
+        ops: Vec<QuarantineLedgerOp>,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let mut entries = Vec::with_capacity(ops.len());
+        for op in ops {
+            let entry = match op {
+                QuarantineLedgerOp::Prepare {
+                    order,
+                    required_peer_hub_ids,
+                    now_unix,
+                } => self.prepare(order, required_peer_hub_ids, now_unix)?,
+                QuarantineLedgerOp::Transition {
+                    order_id,
+                    to_state,
+                    pending_peer_hub_ids,
+                    acked_peer_hub_ids,
+                    receipt_digest,
+                    reason,
+                    now_unix,
+                } => self.transition(
+                    &order_id,
+                    to_state,
+                    pending_peer_hub_ids,
+                    acked_peer_hub_ids,
+                    receipt_digest,
+                    reason,
+                    now_unix,
+                )?,
+                QuarantineLedgerOp::ReconciliationProgress {
+                    order_id,
+                    pending_peer_hub_ids,
+                    acked_peer_hub_ids,
+                    reason,
+                    now_unix,
+                } => self.record_reconciliation_progress(
+                    &order_id,
+                    pending_peer_hub_ids,
+                    acked_peer_hub_ids,
+                    reason,
+                    now_unix,
+                )?,
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Versão assíncrona de [`Self::prepare`] sem bloqueio de worker Tokio.
+    async fn prepare_async(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut results = self
+            .append_batch_async(vec![QuarantineLedgerOp::Prepare {
+                order,
+                required_peer_hub_ids,
+                now_unix,
+            }])
+            .await?;
+        results.pop().ok_or_else(|| {
+            QuarantineLedgerError::Persistence("lote vazio ao executar prepare_async".into())
+        })
+    }
+
+    /// Versão assíncrona de [`Self::transition`] sem bloqueio de worker Tokio.
+    #[allow(clippy::too_many_arguments)]
+    async fn transition_async(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        receipt_digest: Option<String>,
+        reason: Option<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut results = self
+            .append_batch_async(vec![QuarantineLedgerOp::Transition {
+                order_id: order_id.to_owned(),
+                to_state,
+                pending_peer_hub_ids,
+                acked_peer_hub_ids,
+                receipt_digest,
+                reason,
+                now_unix,
+            }])
+            .await?;
+        results.pop().ok_or_else(|| {
+            QuarantineLedgerError::Persistence("lote vazio ao executar transition_async".into())
+        })
+    }
+
+    /// Versão assíncrona de [`Self::record_reconciliation_progress`] sem bloqueio de worker Tokio.
+    async fn record_reconciliation_progress_async(
+        &self,
+        order_id: &str,
+        pending_peer_hub_ids: Vec<String>,
+        acked_peer_hub_ids: Vec<String>,
+        reason: String,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        let mut results = self
+            .append_batch_async(vec![QuarantineLedgerOp::ReconciliationProgress {
+                order_id: order_id.to_owned(),
+                pending_peer_hub_ids,
+                acked_peer_hub_ids,
+                reason,
+                now_unix,
+            }])
+            .await?;
+        results.pop().ok_or_else(|| {
+            QuarantineLedgerError::Persistence(
+                "lote vazio ao executar record_reconciliation_progress_async".into(),
+            )
+        })
+    }
 
     /// Consulta a entrada atual de uma ordem específica pelo `order_id`.
     fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError>;

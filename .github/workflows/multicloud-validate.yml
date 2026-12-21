@@ -15,6 +15,10 @@ on:
       - 'docker-compose.yml'
       - 'testnet/docker-compose.yml'
       - 'scripts/check_sensitive_port_exposure.py'
+      - 'scripts/check_sql_migrations_zero_downtime.py'
+      - 'scripts/tests/test_sql_migrations_zero_downtime.py'
+      - 'apps/arkhe-ask/migrations/**'
+      - 'scripts/security_recovery_drill.py'
       - 'tests/test_sensitive_port_exposure.py'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
@@ -27,6 +31,9 @@ on:
       - 'storage/sql/migrations/**'
       - 'verification/crates/arkhe-spdx-eval/**'
       - 'verification/crates/arkhe-verify-core/**'
+      - 'docs/SECURITY-MODEL.md'
+      - 'docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:
@@ -71,10 +78,16 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
+      - name: Incident Response Tabletop & Chaos Simulation (Quarantine, Forensics SHA-256, MTTD/MTTR)
+        run: python -m unittest discover -s ops/multicloud/tests -p "test_ir_tabletop_chaos.py" -v
       - name: Audit Cloud Security & SOC (NetworkPolicy, IAM/SG, Falco/SIEM)
         run: python ops/multicloud/scripts/check_cloud_security_soc.py
       - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure
         run: python scripts/check_sensitive_port_exposure.py
+      - name: Validate zero-downtime PostgreSQL SQL migrations
+        run: |
+          python scripts/check_sql_migrations_zero_downtime.py
+          python -m unittest scripts/tests/test_sql_migrations_zero_downtime.py -v
       - name: Validate Compose manifests, shell scripts, and Envoy config
         shell: bash
         run: |
@@ -121,11 +134,13 @@ jobs:
           cargo test --locked -p arkhe-wormgraph --test fencing_postgres -- --ignored
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with: { version: v3.17.3 }
-      - name: Render both clouds with validation-only image and verify fail-closed empty authorities
+      - run: python -m unittest ops/multicloud/tests/test_rollout_strategy.py -v
+      - name: Render both clouds across deployment, canary, and blueGreen modes and verify fail-closed guards
         shell: bash
         run: |
           set -euo pipefail
           chart=ops/multicloud/charts/arkhe-service
+          prom_addr=http://prometheus-operated.monitoring.svc.cluster.local:9090
           # Fail-closed check: rendering without authorities MUST exit non-zero.
           if helm template arkhe-ask "$chart" \
             --set image.repository=example/arkhe \
@@ -136,18 +151,73 @@ jobs:
           fi
           grep -q "admissionPolicy.authorities must not be empty" /tmp/should-fail.err
           for cloud in aws azure; do
-            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime
-            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime > "/tmp/arkhe-$cloud.yaml"
-            grep -q "kind: ClusterImagePolicy" "/tmp/arkhe-$cloud.yaml"
-            grep -q "kind: NetworkPolicy" "/tmp/arkhe-$cloud.yaml"
-            if grep -q "kind: ExternalSecret" "/tmp/arkhe-$cloud.yaml"; then
+            # 1) deployment (default)
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=deployment
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=deployment > "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "kind: ClusterImagePolicy" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "kind: NetworkPolicy" "/tmp/arkhe-$cloud-deployment.yaml"
+            grep -q "^kind: Deployment$" "/tmp/arkhe-$cloud-deployment.yaml"
+            if grep -q "^kind: Rollout$" "/tmp/arkhe-$cloud-deployment.yaml"; then
+              echo "ERROR: duplicate Rollout rendered in deployment mode ($cloud)" >&2
+              exit 1
+            fi
+            if grep -q "kind: ExternalSecret" "/tmp/arkhe-$cloud-deployment.yaml"; then
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
-            if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud.yaml"; then
+            if grep -q -E "kind: (PeerAuthentication|AuthorizationPolicy)" "/tmp/arkhe-$cloud-deployment.yaml"; then
+              echo "FAIL: Service Mesh mTLS policies unexpectedly rendered when serviceMesh.enabled=false" >&2
+              exit 1
+            fi
+            if grep -q -E "nvidia\.com/gpu|runtimeClassName:" "/tmp/arkhe-$cloud-deployment.yaml"; then
               echo "FAIL: GPU fields unexpectedly rendered when gpu.enabled=false" >&2
               exit 1
             fi
+
+            # 2) canary (with SLO AnalysisTemplate)
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=canary --set "rollout.analysis.prometheusAddress=$prom_addr"
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=canary --set "rollout.analysis.prometheusAddress=$prom_addr" > "/tmp/arkhe-$cloud-canary.yaml"
+            grep -q "^kind: Rollout$" "/tmp/arkhe-$cloud-canary.yaml"
+            grep -q "^kind: AnalysisTemplate$" "/tmp/arkhe-$cloud-canary.yaml"
+            if grep -q "^kind: Deployment$" "/tmp/arkhe-$cloud-canary.yaml"; then
+              echo "ERROR: duplicate Deployment rendered in canary mode ($cloud)" >&2
+              exit 1
+            fi
+
+            # 3) blueGreen (manual promotion by default)
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=blueGreen
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=blueGreen > "/tmp/arkhe-$cloud-bluegreen.yaml"
+            grep -q "^kind: Rollout$" "/tmp/arkhe-$cloud-bluegreen.yaml"
+            grep -q "autoPromotionEnabled: false" "/tmp/arkhe-$cloud-bluegreen.yaml"
+            if grep -q "^kind: Deployment$" "/tmp/arkhe-$cloud-bluegreen.yaml"; then
+              echo "ERROR: duplicate Deployment rendered in blueGreen mode ($cloud)" >&2
+              exit 1
+            fi
+
+            # 3b) Service Mesh mTLS STRICT enabled
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway'
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" \
+              --set image.repository=example/arkhe \
+              --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              --set configSecret=arkhe-runtime \
+              --set serviceMesh.enabled=true \
+              --set serviceMesh.provider=istio \
+              --set serviceMesh.mtlsMode=STRICT \
+              --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/arkhe-edge/sa/envoy-gateway' \
+              > "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: PeerAuthentication" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "mode: STRICT" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "kind: AuthorizationPolicy" "/tmp/arkhe-$cloud-mesh.yaml"
+            grep -q "cluster.local/ns/arkhe-edge/sa/envoy-gateway" "/tmp/arkhe-$cloud-mesh.yaml"
+
+            # 4) GPU enabled (count=1 and count=2)
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
               --set image.repository=example/arkhe \
               --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -176,9 +246,13 @@ jobs:
               > "/tmp/arkhe-$cloud-gpu2.yaml"
             grep -q 'nvidia\.com/gpu: "2"' "/tmp/arkhe-$cloud-gpu2.yaml"
             grep -q "runtimeClassName: nvidia" "/tmp/arkhe-$cloud-gpu2.yaml"
+
+            # 5) HPA enabled
             helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true
             helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true > "/tmp/arkhe-$cloud-hpa.yaml"
             grep -q "kind: HorizontalPodAutoscaler" "/tmp/arkhe-$cloud-hpa.yaml"
+
+            # 6) ExternalSecrets enabled
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
               --set image.repository=example/arkhe \
               --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -203,6 +277,12 @@ jobs:
             grep -q "creationPolicy: Owner" "/tmp/arkhe-$cloud-eso.yaml"
             grep -q "deletionPolicy: Retain" "/tmp/arkhe-$cloud-eso.yaml"
           done
+          # Negative check: canary without analysis.prometheusAddress MUST fail closed
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set rollout.strategy=canary >/tmp/canary-fail.yaml 2>/tmp/canary-fail.err; then
+            echo "FAIL: helm template unexpectedly allowed canary without prometheusAddress" >&2
+            exit 1
+          fi
+          grep -q "rollout.analysis.prometheusAddress is required" /tmp/canary-fail.err
           # Negative check: ExternalSecrets enabled with empty secretStoreRef.name MUST fail
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" \
             --set image.repository=example/arkhe \
@@ -259,6 +339,16 @@ jobs:
           # Negative check: disabling NetworkPolicy without allowUnsafeDisable=true MUST fail helm template
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set networkPolicy.enabled=false >/dev/null 2>&1; then
             echo "FAIL: helm template unexpectedly accepted networkPolicy.enabled=false without allowUnsafeDisable=true" >&2
+            exit 1
+          fi
+          # Negative check: relaxing serviceMesh.mtlsMode to PERMISSIVE without allowUnsafePermissive=true MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set serviceMesh.mtlsMode=PERMISSIVE >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted serviceMesh.mtlsMode=PERMISSIVE without allowUnsafePermissive=true" >&2
+            exit 1
+          fi
+          # Negative check: wildcard principal in serviceMesh.allowedPrincipals MUST fail
+          if helm template arkhe-ask "$chart" -f "$chart/values-azure.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set serviceMesh.enabled=true --set 'serviceMesh.allowedPrincipals[0]=cluster.local/ns/default/sa/*' >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted wildcard principal in serviceMesh.allowedPrincipals" >&2
             exit 1
           fi
       - name: Validate arkhe-ray-cluster GPU and CPU Helm chart profiles

@@ -9,8 +9,7 @@ instala governança de produção nem estabelece conformidade AGI.
 
 ## Iniciar e verificar
 
-Requisitos: Rust `1.96.0` fixado, `cargo-nextest`, Python 3 e um motor Docker ou Podman em
-execução. Execute os comandos a partir da raiz do repositório. Os crates Rust compartilham o
+Requisitos: Rust `1.100.1` fixado (`rust-toolchain.toml`), `cargo-nextest`, Python 3 (`>=3.11,<3.14`), `uv`, `pnpm` e um motor Docker ou Podman em execução. Valide o ambiente com `make doctor` e sincronize dependências travadas com `make bootstrap`. Execute os comandos a partir da raiz do repositório. Os crates Rust compartilham o
 workspace Cargo raiz e o lockfile; as fontes SQL autoritativas ficam em `storage/sql`.
 O contexto de build Docker é essa mesma raiz. `.dockerignore` exclui arquivos compactados,
 aplicações, saídas de build e credenciais locais do build da imagem do runtime.
@@ -146,3 +145,35 @@ A prontidão HTTP tenta novamente interrupções limitadas de transporte durante
 de propostas nunca são reexecutadas por esse auxiliar. Execute regressões com
 `python -m unittest discover -s scripts/tests -v`.
 Evidências de execução remota estão vinculadas em [REMOTE-CI](REMOTE-CI.md).
+
+## Matriz Dev-Prod Parity
+
+Esta matriz resume onde cada componente executa localmente e em CI para manter paridade determinística entre desenvolvimento e produção:
+
+| Camada / Serviço | Execução | Observações |
+|---|---|---|
+| `postgres` / `pgvector` (PostgreSQL 16) | Contêiner (`docker` / `podman`) | Volume persistente `arkhe-live-pgdata`, migrações SQLx de `storage/sql`, RLS forçada |
+| `runtime` (`arkhe-runtime`, HTTP `:8788`) | Contêiner (`docker` / `podman`) | Construído a partir da raiz com `rust-toolchain.toml` (`1.100.1`) e `Cargo.lock` travado |
+| `redis`, `mcp`, `prometheus`, `grafana` | Contêiner (`docker-compose.yml`) | Provisionados via `python3 scripts/full_stack.py --engine docker` |
+| Diagnóstico e bootstrap (`make doctor`, `make bootstrap`) | Host | Validação fail-closed (`scripts/dev_doctor.py`) + `uv sync --frozen`, `pnpm install --frozen-lockfile`, `cargo fetch --locked` |
+| Compilação e testes (`cargo`, `uv`/`pytest`, `pnpm`) | Host | Lockfiles imutáveis (`Cargo.lock`, `uv.lock`, `pnpm-lock.yaml`) idênticos aos workflows de CI |
+| Contratos Solidity (`forge` / `anvil`) | Host (opcional) | Validado com `python3 scripts/dev_doctor.py --require-foundry` |
+| Ollama local (`ARKHE_OLLAMA_EXE`) | Host (opcional) | Detectado via `PATH` quando `ARKHE_OLLAMA_EXE` permanece vazio em `.env` |
+
+### Reproduzindo o ambiente de CI localmente
+
+```bash
+# 1. Diagnóstico fail-closed de toolchain e bootstrap travado
+make doctor
+make bootstrap
+
+# 2. Portões estáticos, Rust e testes Python do workspace
+make verify-static
+make fmt
+make test
+python3 -m unittest discover -s scripts/tests -v
+
+# 3. Runtime persistente em contêiner (Linux/Docker)
+make up RUNTIME_ARGS="--engine docker"
+make live-verify RUNTIME_ARGS="--engine docker"
+```

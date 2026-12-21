@@ -4,7 +4,7 @@
 //! locally and enforce CERTPIC/CERTPIA segregation before delegating HSM message signing
 //! and BCB Pix API v2.10.0 `POST /cob` calls to an operator-managed internal gateway.
 //!
-//! Per `ADR-001-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
+//! Per `docs/adr/ADR-011-receipt-not-settlement.md`, synthetic Ed25519 receipts produced by
 //! `arkhe-pix-receipt` remain strictly distinct from PSP settlement proofs.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -1,6 +1,6 @@
 # Proposta de repositório: implementação consolidada — 2026-10-23
 
-Evolução posterior: [MATURITY](docs/MATURITY.md), [ADR-006](docs/adr/ADR-006-verified-path.md)
+Evolução posterior: [MATURITY](docs/MATURITY.md), [ADR-007](../../docs/adr/ADR-007-verified-path.md)
 e [MIGRATION](docs/MIGRATION.md) são o estado atual. Acrescentaram apresentação
 e estado persistente na CLI e removeram os cinco testes repetidos. Os números
 de execução abaixo descrevem a consolidação anterior, preservada como histórico.

@@ -33,3 +33,15 @@ Na raiz: `pnpm --filter @arkhe/mcp-server build` e
 `pnpm --filter @arkhe/mcp-server test`. Os testes usam o WASM real e vetores
 versionados. A disponibilidade dos exports do WASM é pré-condição; reconstrua-o
 com `pnpm verify:wasm` quando houver mudança no verificador Rust.
+
+## Fluxo E2E MCP
+
+```mermaid
+flowchart LR
+    CLI[Cliente MCP stdio] -->|JSON-RPC <= 64 KiB| SRV[integrations/verify-mcp]
+    SRV -->|Schema inválido ou payload > 64 KiB| REJ1[FAIL_CLOSED / REJECTED_INVALID_SCHEMA / REJECTED_PAYLOAD_TOO_LARGE]
+    SRV -->|verify_artifact / verify_mmr| WASM[arkhe-verify-wasm puro]
+    WASM -->|Prova divergente| REJ2[PROOF_INVALID]
+    WASM -->|Resultado sem autoridade de execução| OUT[status + authority=false + NOT_PERFORMED]
+```
+

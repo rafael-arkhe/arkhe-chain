@@ -38,4 +38,4 @@ E2E: exatamente 32 caracteres ASCII alfanuméricos segundo [API Pix BCB 2.10.0, 
 
 Golden vectors em tests/fixtures fixam recibo, bytes JCS, assinatura, chave e resultado. Foram gerados pelo próprio código Rust, não constituem validação por implementação independente. Não mudar silenciosamente vetores para mascarar regressão.
 
-Consulte docs/MATURITY.md, docs/THREAT_MODEL.md e docs/adr/. O freeze E02 e a release KYA não foram alterados. Código não publicado no Hashtree nesta execução.
+Consulte docs/MATURITY.md, docs/THREAT_MODEL.md e [docs/adr/README.md](../../docs/adr/README.md) (`ADR-011` a `ADR-013`). O freeze E02 e a release KYA não foram alterados. Código não publicado no Hashtree nesta execução.

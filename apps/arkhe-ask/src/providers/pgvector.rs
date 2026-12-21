@@ -320,8 +320,11 @@ impl LazyPgVectorStore {
         let pool = self
             .pool
             .get_or_try_init(|| async {
-                let raw = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(5)
+                let pool_cfg = crate::events::DbPoolConfig {
+                    max_connections: 5,
+                    ..crate::events::DbPoolConfig::http_from_env()
+                };
+                let raw = pool_cfg
                     .connect(&self.database_url)
                     .await
                     .map_err(|e| format!("connect: {e}"))?;

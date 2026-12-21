@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
-    serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
-    AttestationLedger, EvidentialService, EvidentialSigningKey, FileAnchorStore,
-    IsolatedAttestationService, PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT,
-    DEFAULT_WINDOW_SECS,
+    parse_expected_model_digest, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
+    serve_unix_socket_with_shutdown, AttestationLedger, EvidentialService, EvidentialSigningKey,
+    FileAnchorStore, IsolatedAttestationService, PeerAuthPolicy, PersistedFormalState,
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
@@ -70,6 +70,10 @@ struct Args {
     /// Endereço loopback opcional para expor `/metrics` Prometheus (ex.: `127.0.0.1:9107`; env `ARKHE_ATTESTATION_METRICS_BIND`).
     #[arg(long)]
     metrics_bind: Option<String>,
+    /// Resumo SHA-256 esperado do modelo base (64 caracteres hexadecimais, opcionalmente com prefixo `sha256:` ou `0x`).
+    /// Quando informado, exige `ModelAttestation` válido em modo fail-closed em toda requisição.
+    #[arg(long = "expected-model-digest")]
+    expected_model_digest: Option<String>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -172,11 +176,16 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let service = Arc::new(IsolatedAttestationService::new(
-        signing_key,
-        ledger,
-        args.window_secs,
-    ));
+    let mut service_inner = IsolatedAttestationService::new(signing_key, ledger, args.window_secs);
+    if let Some(raw_digest) = args.expected_model_digest.as_deref() {
+        let expected_digest = parse_expected_model_digest(raw_digest)?;
+        service_inner = service_inner.with_expected_model_digest(expected_digest)?;
+        tracing::info!(
+            expected_model_digest = %expected_digest.to_hex(),
+            "verificação fail-closed de ModelAttestation habilitada via --expected-model-digest"
+        );
+    }
+    let service = Arc::new(service_inner);
     let vk_hex = hex::encode(service.verifying_key().to_bytes());
     tracing::info!(
         socket = %args.socket.display(),

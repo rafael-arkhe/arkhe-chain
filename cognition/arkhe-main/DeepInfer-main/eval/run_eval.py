@@ -47,6 +47,11 @@ parser = argparse.ArgumentParser(description="eval benchmark")
 # benchmark setting
 parser.add_argument("--bench", default="aime", choices=list(SUPPORTED))
 parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME, help="HF model id or HF ckpt directory")
+parser.add_argument(
+    "--expected-model-digest",
+    default=None,
+    help="Digest SHA-256 esperado do checkpoint do modelo para verificação estática no boot (fail-closed)",
+)
 parser.add_argument("--data-file", required=True, help="problem jsonl")
 parser.add_argument("--limit", type=int, default=None, help="run only the first N problems")
 parser.add_argument("--out-dir", default=None)
@@ -187,6 +192,7 @@ def run_rank(dp_size: int, dp_rank: int) -> None:
         gpu_memory_utilization=args.gpu_memory_utilization,
         lookahead_tokens=min(1, int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", "0"))),
         decode_sequence=False,
+        expected_model_digest=args.expected_model_digest,
     )
 
     try:

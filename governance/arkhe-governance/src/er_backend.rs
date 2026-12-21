@@ -2,7 +2,7 @@
 //!
 //! ACTION is **not** an FS attribute: it is the blocking key. Under blocking
 //! by action, every training pair has `gamma[ACTION] = 1`, so the attribute
-//! has no variance in training and degenerates (see ADR-0001).
+//! has no variance in training and degenerates (see `docs/adr/ADR-004-invariant-resolver.md`).
 //! The informative FS attributes are `(condition, modality)`.
 
 use std::collections::HashMap;

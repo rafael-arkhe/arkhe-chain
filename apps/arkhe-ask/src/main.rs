@@ -185,7 +185,7 @@ fn select_store(
     {
         "default" => {}
         "hybrid-invariants" => {
-            use arkhe_ask::providers::invariant::InvariantRetriever;
+            use arkhe_ask::providers::invariant::{reranker_from_env, InvariantRetriever};
             use std::io::Read;
             assert!(
                 !database_url.trim().is_empty(),
@@ -207,6 +207,7 @@ fn select_store(
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
             let search_config = PgVectorSearchConfig::from_env()?;
+            let reranker = reranker_from_env()?;
             let store = InvariantRetriever::new(
                 PgVectorStore::lazy_with_config(database_url, embedder, search_config)?,
                 corpus,
@@ -215,12 +216,13 @@ fn select_store(
                 60,
                 32,
             )
-            .expect("valid invariant snapshot");
+            .expect("valid invariant snapshot")
+            .with_reranker(reranker);
             tracing::info!(
                 store = "hybrid-invariants",
                 hnsw_ef_search = search_config.ef_search,
                 hnsw_iterative_scan = search_config.iterative_scan.as_sql_value(),
-                "configured BM25 + pgvector + RRF + overlap retriever"
+                "configured BM25 + pgvector + RRF + calibrated/HTTP reranker retriever"
             );
             return Ok(Box::new(store));
         }
@@ -357,13 +359,11 @@ async fn main() {
 
         let http_pool_cfg = DbPoolConfig::http_from_env();
         let http_pool = http_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("HTTP proof journal database connection");
         let worker_pool_cfg = DbPoolConfig::worker_from_env();
         let worker_pool = worker_pool_cfg
-            .options()
             .connect(&database_url)
             .await
             .expect("background worker proof journal database connection");

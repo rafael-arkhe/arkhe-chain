@@ -6,6 +6,10 @@ pub mod ipc;
 pub mod ledger;
 pub mod verifier;
 
+pub use arkhe_tee::{
+    parse_expected_model_digest, Digest32 as TeeDigest32, ModelAttestation, ModelAttestationError,
+    ModelAttestationPolicy, SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+};
 pub use evidential::{
     preview_incremental_mmr_root, send_evidential_ipc_command_pinned,
     serve_evidential_unix_socket_with_shutdown, AnchorPersistence, EvidentialError,

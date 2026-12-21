@@ -3,6 +3,7 @@
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
@@ -35,6 +36,278 @@ KNOWN_WAIVER_RULES = frozenset(
         "workspace_membership",
     }
 )
+CONNECTOR_BLUEPRINTS_CONTRACT = "ConnectorBlueprintContractV1"
+CONNECTOR_BLUEPRINTS_SCHEMA_VERSION = 1
+CONNECTOR_BLUEPRINTS_REL_PATH = "docs/architecture/connectors-blueprints.json"
+REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
+REQUIRED_CONNECTOR_SLA_FIELDS = (
+    "p95_ms",
+    "p99_ms",
+    "timeout_ms",
+    "rpo_seconds",
+    "rto_seconds",
+    "max_retries",
+)
+FAIL_CLOSED_MODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
+
+
+def _slugify_markdown_heading(text):
+    """Compute a GFM-compatible anchor slug from a Markdown heading title."""
+    cleaned = re.sub(r"\s*\{#[^}]+\}\s*$", "", text.strip())
+    cleaned = cleaned.lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    cleaned = re.sub(r"\s+", "-", cleaned.strip())
+    return cleaned
+
+
+def _section_has_mermaid_or_ascii_diagram(markdown_text, anchor):
+    """Return (section_found, has_diagram) for the target Markdown anchor."""
+    lines = markdown_text.splitlines()
+    in_fence = False
+    section_level = None
+    section_lines = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            if section_level is not None:
+                section_lines.append(raw_line)
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            heading = MARKDOWN_HEADING_RE.match(raw_line)
+            if heading:
+                level = len(heading.group(1))
+                title = heading.group(2)
+                if section_level is None:
+                    if _slugify_markdown_heading(title) == anchor:
+                        section_level = level
+                        continue
+                else:
+                    if level <= section_level:
+                        break
+        if section_level is not None:
+            section_lines.append(raw_line)
+
+    if section_level is None:
+        return False, False
+
+    in_block = False
+    block_lang = ""
+    block_lines = []
+    for raw_line in section_lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            if not in_block:
+                in_block = True
+                block_lang = stripped[3:].strip().lower()
+                block_lines = []
+            else:
+                non_empty = [ln for ln in block_lines if ln.strip()]
+                if block_lang == "mermaid" and non_empty:
+                    return True, True
+                if any(token in ln for ln in non_empty for token in ASCII_DIAGRAM_TOKENS):
+                    return True, True
+                in_block = False
+                block_lang = ""
+                block_lines = []
+        elif in_block:
+            block_lines.append(raw_line)
+    return True, False
+
+
+def check_connector_blueprints(root=ROOT, catalog_path=None):
+    """Fail closed if docs/architecture/connectors-blueprints.json is missing, incomplete, or stale."""
+    errors = []
+    root_resolved = Path(root).resolve()
+    if catalog_path is not None:
+        resolved_catalog = Path(catalog_path)
+    else:
+        env_override = os.environ.get("ARKHE_CONNECTOR_BLUEPRINTS_PATH", "").strip()
+        if env_override:
+            override_path = Path(env_override)
+            resolved_catalog = (
+                override_path if override_path.is_absolute() else root_resolved / override_path
+            )
+        else:
+            resolved_catalog = root_resolved / CONNECTOR_BLUEPRINTS_REL_PATH
+
+    if not resolved_catalog.is_file():
+        return [
+            f"connector_blueprints: missing catalog file {CONNECTOR_BLUEPRINTS_REL_PATH} "
+            f"(resolved: {resolved_catalog})"
+        ]
+
+    try:
+        catalog = json.loads(resolved_catalog.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"connector_blueprints: invalid JSON in {resolved_catalog}: {exc}"]
+
+    if not isinstance(catalog, dict):
+        return ["connector_blueprints: catalog root must be a JSON object"]
+
+    if catalog.get("contract") != CONNECTOR_BLUEPRINTS_CONTRACT:
+        errors.append(
+            f"connector_blueprints: contract must be {CONNECTOR_BLUEPRINTS_CONTRACT!r}, "
+            f"got {catalog.get('contract')!r}"
+        )
+
+    schema_version = catalog.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != CONNECTOR_BLUEPRINTS_SCHEMA_VERSION:
+        errors.append(
+            f"connector_blueprints: schema_version must be {CONNECTOR_BLUEPRINTS_SCHEMA_VERSION}, "
+            f"got {schema_version!r}"
+        )
+
+    connectors = catalog.get("connectors")
+    if not isinstance(connectors, dict) or not connectors:
+        errors.append("connector_blueprints: missing or empty 'connectors' mapping")
+        return errors
+
+    for required in REQUIRED_EXTERNAL_CONNECTORS:
+        if required not in connectors:
+            errors.append(f"connector_blueprints: missing required external connector '{required}'")
+
+    for name in sorted(set(REQUIRED_EXTERNAL_CONNECTORS) | set(connectors.keys())):
+        if name not in connectors:
+            continue
+        entry = connectors[name]
+        prefix = f"connector_blueprints[{name}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{prefix}: connector entry must be a JSON object")
+            continue
+
+        # 1. diagram_ref: <relative-markdown-file>#<section-anchor> with Mermaid/ASCII diagram.
+        diagram_ref = entry.get("diagram_ref")
+        if not isinstance(diagram_ref, str) or not diagram_ref.strip() or "#" not in diagram_ref:
+            errors.append(
+                f"{prefix}: missing or invalid 'diagram_ref' (expected '<relative_path>#<section_anchor>')"
+            )
+        else:
+            rel_doc, anchor = diagram_ref.strip().split("#", 1)
+            rel_doc = rel_doc.strip()
+            anchor = anchor.strip().lower()
+            rel_doc_path = Path(rel_doc)
+            if (
+                not rel_doc
+                or not anchor
+                or rel_doc_path.is_absolute()
+                or ".." in rel_doc_path.parts
+                or rel_doc.startswith("/")
+            ):
+                errors.append(f"{prefix}: invalid relative 'diagram_ref' path {diagram_ref!r}")
+            else:
+                doc_file = (root_resolved / rel_doc_path).resolve()
+                if not doc_file.is_relative_to(root_resolved) or not doc_file.is_file():
+                    errors.append(f"{prefix}: diagram_ref target file does not exist: {rel_doc}")
+                else:
+                    doc_text = doc_file.read_text(encoding="utf-8")
+                    section_found, has_diagram = _section_has_mermaid_or_ascii_diagram(
+                        doc_text, anchor
+                    )
+                    if not section_found:
+                        errors.append(
+                            f"{prefix}: diagram_ref section '#{anchor}' not found in {rel_doc}"
+                        )
+                    elif not has_diagram:
+                        errors.append(
+                            f"{prefix}: diagram_ref section '{diagram_ref}' lacks a Mermaid or ASCII diagram"
+                        )
+
+        # 2. sla: mandatory numeric fields with coherent bounds.
+        sla = entry.get("sla")
+        if not isinstance(sla, dict):
+            errors.append(f"{prefix}: missing or invalid 'sla' object")
+        else:
+            sla_values = {}
+            for field in REQUIRED_CONNECTOR_SLA_FIELDS:
+                val = sla.get(field)
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(val)
+                ):
+                    errors.append(f"{prefix}: sla.{field} must be a finite number, got {val!r}")
+                    continue
+                sla_values[field] = val
+            if "p95_ms" in sla_values and sla_values["p95_ms"] <= 0:
+                errors.append(f"{prefix}: sla.p95_ms must be > 0")
+            if "p99_ms" in sla_values and sla_values["p99_ms"] <= 0:
+                errors.append(f"{prefix}: sla.p99_ms must be > 0")
+            if "timeout_ms" in sla_values and sla_values["timeout_ms"] <= 0:
+                errors.append(f"{prefix}: sla.timeout_ms must be > 0")
+            if (
+                "p95_ms" in sla_values
+                and "p99_ms" in sla_values
+                and sla_values["p95_ms"] > sla_values["p99_ms"]
+            ):
+                errors.append(f"{prefix}: sla.p95_ms must be <= sla.p99_ms")
+            if (
+                "p99_ms" in sla_values
+                and "timeout_ms" in sla_values
+                and sla_values["p99_ms"] > sla_values["timeout_ms"]
+            ):
+                errors.append(f"{prefix}: sla.p99_ms must be <= sla.timeout_ms")
+            if "rpo_seconds" in sla_values and sla_values["rpo_seconds"] < 0:
+                errors.append(f"{prefix}: sla.rpo_seconds must be >= 0")
+            if "rto_seconds" in sla_values and sla_values["rto_seconds"] < 0:
+                errors.append(f"{prefix}: sla.rto_seconds must be >= 0")
+            if "max_retries" in sla_values:
+                if not isinstance(sla_values["max_retries"], int) or sla_values["max_retries"] < 0:
+                    errors.append(f"{prefix}: sla.max_retries must be an integer >= 0")
+
+        # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
+        modes = entry.get("fail_closed_modes")
+        if not isinstance(modes, list) or not modes:
+            errors.append(f"{prefix}: 'fail_closed_modes' must be a non-empty list")
+        else:
+            seen_modes = set()
+            for idx, mode in enumerate(modes):
+                if (
+                    not isinstance(mode, str)
+                    or not mode.strip()
+                    or mode != mode.strip()
+                    or not FAIL_CLOSED_MODE_RE.match(mode)
+                ):
+                    errors.append(
+                        f"{prefix}: fail_closed_modes[{idx}] must be a valid error/rejection code, got {mode!r}"
+                    )
+                    continue
+                if mode in seen_modes:
+                    errors.append(f"{prefix}: duplicate fail_closed_modes entry {mode!r}")
+                seen_modes.add(mode)
+
+        # 4. integration_test_refs: non-empty list of existing relative test file paths.
+        test_refs = entry.get("integration_test_refs")
+        if not isinstance(test_refs, list) or not test_refs:
+            errors.append(f"{prefix}: 'integration_test_refs' must be a non-empty list")
+        else:
+            seen_refs = set()
+            for idx, raw_ref in enumerate(test_refs):
+                if not isinstance(raw_ref, str) or not raw_ref.strip():
+                    errors.append(
+                        f"{prefix}: integration_test_refs[{idx}] must be a non-empty path string"
+                    )
+                    continue
+                norm_ref = raw_ref.strip()
+                ref_path = Path(norm_ref)
+                if ref_path.is_absolute() or ".." in ref_path.parts or norm_ref.startswith("/"):
+                    errors.append(
+                        f"{prefix}: invalid relative integration_test_refs path {norm_ref!r}"
+                    )
+                    continue
+                if norm_ref in seen_refs:
+                    errors.append(f"{prefix}: duplicate integration_test_refs path {norm_ref!r}")
+                    continue
+                seen_refs.add(norm_ref)
+                resolved_test = (root_resolved / ref_path).resolve()
+                if not resolved_test.is_relative_to(root_resolved) or not resolved_test.is_file():
+                    errors.append(
+                        f"{prefix}: integration_test_refs target does not exist: {norm_ref}"
+                    )
+
+    return errors
 
 
 def check_container_rust_toolchain_parity(root=ROOT):
@@ -1046,6 +1319,7 @@ def main():
                     )
     errors.extend(check_container_rust_toolchain_parity(ROOT))
     errors.extend(check_preflight_verifier(ROOT))
+    errors.extend(check_connector_blueprints(ROOT))
     if errors:
         for error in errors:
             print("FAIL " + error)
