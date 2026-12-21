@@ -59,15 +59,22 @@ def _sign_envelope(
     cosign_bundle_path: str = "bundle.json.sigstore.json",
     ed25519_seed: bytes = TEST_ED25519_SEED,
     public_key_id: str = "independent-lab-ed25519-01",
+    git_commit: str | None = None,
+    workload_id: str = ARTIFACT_SHA256,
+    trusted_base_manifest_sha256: str = ATTESTATION_DIGEST,
 ) -> dict[str, Any]:
     bundle = dict(payload)
     digest = ev.compute_canonical_payload_sha256(bundle)
+    resolved_git_commit = git_commit or str(bundle.get("commit_sha") or COMMIT_SHA)
     sig: dict[str, Any] = {
         "schema": ev.SIGNATURE_SCHEMA,
         "signature_scheme": scheme,
         "payload_sha256": digest,
         "signer_identity": signer_identity,
         "signed_at_utc": "2026-12-19T12:00:00Z",
+        "git_commit": resolved_git_commit,
+        "workload_id": workload_id,
+        "trusted_base_manifest_sha256": trusted_base_manifest_sha256,
     }
     if scheme == "cosign-oidc-bundle-v0.3":
         sig["oidc_issuer"] = "https://token.actions.githubusercontent.com"
