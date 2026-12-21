@@ -28,7 +28,7 @@ test.describe('Arkhe-Intra core routes and document flow', () => {
 
     if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
       await page.goto('/');
-      await page.waitForLoadState('networkidle');
+      await expect(page.getByRole('main')).toBeVisible();
       await page.screenshot({ path: '/tmp/e2e-intra-home.png', fullPage: true });
     }
 

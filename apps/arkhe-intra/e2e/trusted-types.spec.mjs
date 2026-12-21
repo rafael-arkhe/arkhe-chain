@@ -107,7 +107,8 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
       expect(response, `Resposta ausente na rota ${route}`).not.toBeNull();
       expect(response.status(), `Rota ${route} retornou erro HTTP`).toBeLessThan(400);
       await expect(page.locator('body')).toBeVisible();
-      await page.waitForLoadState('networkidle').catch(() => {});
+      await expect(page.getByRole('main')).toBeVisible();
+      await page.waitForLoadState('load');
 
       const headers = response.headers();
       const enforceCsp = headers['content-security-policy'] || '';
@@ -207,7 +208,7 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
     // 3. Prova de isolamento cross-realm em iframe about:blank e bloqueio de Worker sem TrustedScriptURL
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('main')).toBeVisible();
-    await page.waitForLoadState('networkidle').catch(() => {});
+    await page.waitForLoadState('load');
 
     if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
       await page.screenshot({ path: '/tmp/trusted-types-e2e-chromium.png', fullPage: true });

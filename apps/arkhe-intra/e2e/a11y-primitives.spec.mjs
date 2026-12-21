@@ -109,7 +109,10 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
   });
 
   test('PIX verifier exposes a single <main> landmark on /verificar/pix', async ({ page }) => {
-    test.skip(process.env.ARKHE_PIX_RECEIPTS !== '1', 'ARKHE_PIX_RECEIPTS=1 not enabled');
+    expect(
+      process.env.ARKHE_PIX_RECEIPTS,
+      'ARKHE_PIX_RECEIPTS=1 deve estar propagado pelo contrato E2E',
+    ).toBe('1');
 
     await page.goto('/verificar/pix');
     await expect(page.locator('main#conteudo')).toHaveCount(1);
