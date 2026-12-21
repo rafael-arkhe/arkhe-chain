@@ -174,3 +174,97 @@ tests:
       - eval_time: 6m
         alertname: ArkheSocFalcoExporterDown
         exp_alerts: []
+
+  # Cenário positivo: disparo dos 3 alertas SOC de quarentena L10 e Safety Sidecar (PB-IR-05)
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_jules_daemon_l10_quarantine_active{instance="arkhe-jules-daemon:9100"}'
+        values: '0 1 1 1 1 1 1'
+      - series: 'arkhe_safety_sidecar_health_ready{instance="arkhe-safety-sidecar:9101"}'
+        values: '1 0 0 0 0 0 0'
+      - series: 'arkhe_safety_sidecar_decisions_total{decision="veto",instance="arkhe-safety-sidecar:9101"}'
+        values: '0 2 4 6 6 6 6'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheSocL10QuarantineActive
+        exp_alerts:
+          - exp_labels:
+              instance: "arkhe-jules-daemon:9100"
+              severity: critical
+              soc: "true"
+              siem: arkhe-jules
+              category: l10-quarantine
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Quarentena L10 ativa no arkhe-jules-daemon (arkhe-jules-daemon:9100)"
+              description: "A métrica arkhe_jules_daemon_l10_quarantine_active permaneceu igual a 1 por 1 minuto. Executar triagem PB-IR-05, preservar recibos/logs e validar quarentena fail-closed."
+              runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 3m
+        alertname: ArkheSocSafetySidecarUnhealthy
+        exp_alerts:
+          - exp_labels:
+              instance: "arkhe-safety-sidecar:9101"
+              severity: critical
+              soc: "true"
+              siem: arkhe-safety-sidecar
+              category: safety-sidecar-availability
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Safety Sidecar indisponível/não pronto (arkhe-safety-sidecar:9101)"
+              description: "A métrica arkhe_safety_sidecar_health_ready permaneceu igual a 0 por 1 minuto, comprometendo o portão de contenção fail-closed. Seguir PB-IR-05 imediatamente."
+              runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 5m
+        alertname: ArkheSocSafetySidecarVetoSpike
+        exp_alerts:
+          - exp_labels:
+              decision: veto
+              instance: "arkhe-safety-sidecar:9101"
+              severity: warning
+              soc: "true"
+              siem: arkhe-safety-sidecar
+              category: safety-sidecar-veto
+              pager: oncall-soc
+            exp_annotations:
+              summary: "Pico de vetos/erros no Safety Sidecar (veto / arkhe-safety-sidecar:9101)"
+              description: "O Safety Sidecar registrou >=5 decisões veto ou error nos últimos 5 minutos. Investigar abuso, falha de validação ou tentativa de contorno seguindo PB-IR-05."
+              runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+              mttd_slo: "15m"
+              mttr_slo: "2h"
+              mttd_target: "15m"
+              mttr_target: "2h"
+
+  # Cenário negativo: pulso transitório < 1m, vetos abaixo do limiar ou decisões allow não devem disparar
+  - interval: 1m
+    input_series:
+      - series: 'arkhe_jules_daemon_l10_quarantine_active{instance="arkhe-jules-daemon:9100"}'
+        values: '0 1 0 0 0 0 0 0'
+      - series: 'arkhe_safety_sidecar_health_ready{instance="arkhe-safety-sidecar:9101"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'arkhe_safety_sidecar_decisions_total{decision="veto",instance="arkhe-safety-sidecar:9101"}'
+        values: '0 1 2 2 2 2 2 2'
+      - series: 'arkhe_safety_sidecar_decisions_total{decision="allow",instance="arkhe-safety-sidecar:9101"}'
+        values: '0 10 20 30 40 50 60 70'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocL10QuarantineActive
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocSafetySidecarUnhealthy
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocSafetySidecarVetoSpike
+        exp_alerts: []
