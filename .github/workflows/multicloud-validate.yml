@@ -14,6 +14,8 @@ on:
       - 'deploy/**/*.sh'
       - 'docker-compose.yml'
       - 'testnet/docker-compose.yml'
+      - 'scripts/check_sensitive_port_exposure.py'
+      - 'tests/test_sensitive_port_exposure.py'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
       - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
@@ -69,6 +71,8 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
+      - name: Validate Compose and Kubernetes/Helm manifests against sensitive port exposure
+        run: python scripts/check_sensitive_port_exposure.py
       - name: Validate Compose manifests, shell scripts, and Envoy config
         shell: bash
         run: |

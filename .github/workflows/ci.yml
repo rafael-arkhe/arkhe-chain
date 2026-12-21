@@ -107,6 +107,8 @@ jobs:
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
       - run: python scripts/record_gate.py pt-br-locale -- python scripts/check_pt_br_locale.py
+      - run: python scripts/record_gate.py sensitive-port-exposure -- python scripts/check_sensitive_port_exposure.py
+      - run: python scripts/record_gate.py sensitive-port-exposure-tests -- uv run --frozen --no-sync pytest tests/test_sensitive_port_exposure.py -v
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py agi-params-sync -- python scripts/sync_agi_params.py --check
