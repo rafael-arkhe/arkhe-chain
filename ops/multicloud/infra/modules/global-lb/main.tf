@@ -129,6 +129,58 @@ resource "cloudflare_record" "caa" {
     value = each.value
   }
 }
+resource "cloudflare_ruleset" "cdn_cache" {
+  count       = var.enable_cdn_cache_rules ? 1 : 0
+  zone_id     = var.zone_id
+  name        = "arkhe-cdn-cache-rules"
+  description = "Regras declarativas de cache CDN alinhadas a ops/enterprise/Caddyfile (bypass fail-closed /api/* e cache imutável apenas /assets/*)."
+  kind        = "zone"
+  phase       = "http_request_cache_settings"
+
+  rules {
+    action      = "set_cache_settings"
+    description = "Fallback fail-closed (eligible=false) para rotas fora de cdn_immutable_prefixes."
+    enabled     = true
+    expression  = format("(http.host eq %q)", var.hostname)
+    action_parameters {
+      cache = false
+      browser_ttl {
+        mode = "respect_origin"
+      }
+    }
+  }
+
+  rules {
+    action      = "set_cache_settings"
+    description = "Cache imutável (public, max-age=31536000, immutable) exclusivamente para prefixos versionados /assets/*."
+    enabled     = true
+    expression  = join(" or ", [for prefix in var.cdn_immutable_prefixes : format("(http.host eq %q and starts_with(http.request.uri.path, %q))", var.hostname, prefix)])
+    action_parameters {
+      cache = true
+      edge_ttl {
+        mode    = "override_origin"
+        default = 31536000
+      }
+      browser_ttl {
+        mode    = "override_origin"
+        default = 31536000
+      }
+    }
+  }
+
+  rules {
+    action      = "set_cache_settings"
+    description = "Bypass fail-closed (no-store / eligible=false) para /api/* e caminhos dinâmicos sensíveis."
+    enabled     = true
+    expression  = join(" or ", [for prefix in var.cdn_bypass_paths : format("(http.host eq %q and (starts_with(http.request.uri.path, %q) or http.request.uri.path eq %q))", var.hostname, prefix, trimsuffix(prefix, "/"))])
+    action_parameters {
+      cache = false
+      browser_ttl {
+        mode = "respect_origin"
+      }
+    }
+  }
+}
 output "cdn_cache_policy" {
   description = "Contrato declarativo de cache CDN e procedimento determinístico de purge por tag/prefixo."
   value = {
@@ -144,6 +196,6 @@ output "cdn_cache_policy" {
 }
 output "cdn_cache_ruleset_id" {
   description = "ID do ruleset Cloudflare http_request_cache_settings quando enable_cdn_cache_rules=true."
-  value       = null
+  value       = var.enable_cdn_cache_rules ? cloudflare_ruleset.cdn_cache[0].id : null
 }
 # This is HTTP availability only; it must never be used as a writer election.

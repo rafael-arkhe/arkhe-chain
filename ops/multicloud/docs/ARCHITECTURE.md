@@ -143,6 +143,62 @@ defensivas explícitas de `Cache-Control`, cabeçalhos de segurança, limites de
 corpo/cabeçalhos, timeouts de rota e bloqueio de endpoints internos de métricas
 verificados pela suíte de contratos em `ops/multicloud/tests/`.
 
+### Política Declarativa de Cache CDN e Procedimento Determinístico de Purge
+
+O módulo `ops/multicloud/infra/modules/global-lb/main.tf` (consumido por
+`ops/multicloud/infra/environments/routing/main.tf`) declara o ruleset Cloudflare
+`resource "cloudflare_ruleset" "cdn_cache"` na fase `http_request_cache_settings`
+(`enable_cdn_cache_rules=true` por padrão), alinhado às diretivas de borda de
+`ops/enterprise/Caddyfile`:
+
+1. **Fallback fail-closed:** qualquer rota do `hostname` fora de
+   `cdn_immutable_prefixes` recebe `cache = false` (`eligible=false`) com
+   `browser_ttl.mode = "respect_origin"`.
+2. **Ativos estáticos imutáveis (`/assets/*`):** apenas os prefixos declarados em
+   `cdn_immutable_prefixes` recebem `cache = true` com `edge_ttl` e `browser_ttl`
+   de `31536000` segundos (`Cache-Control: public, max-age=31536000, immutable`).
+   A validação Terraform bloqueia qualquer prefixo sobreposto a `/api`.
+3. **Bypass obrigatório para APIs (`/api/*`):** avaliado por último no
+   Cloudflare Ruleset Engine para prevalecer sobre regras anteriores, aplicando
+   `cache = false` (`eligible=false`) e respeitando `Cache-Control: no-store` da
+   origem.
+
+**Procedimento determinístico de purge por tag ou prefixo (sem `purge_everything` cego):**
+
+1. Obter o contrato ativo a partir do output Terraform `cdn_cache_policy`:
+   ```bash
+   terraform -chdir=ops/multicloud/infra/environments/routing output -json cdn_cache_policy
+   ```
+2. Executar purge seletivo por **prefixo** (`prefixes`) ou por **tag** (`tags`,
+   em planos Enterprise com cabeçalho `Cache-Tag`) usando token com permissão
+   mínima `Zone:Cache Purge:Purge` no endpoint
+   `POST https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/purge_cache`:
+   ```bash
+   # Purge determinístico por prefixo de ativos imutáveis
+   curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
+     -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+     -H "Content-Type: application/json" \
+     --data '{"prefixes":["'"${ARKHE_HOSTNAME}"'/assets/"]}'
+
+   # Purge determinístico por tag de release (quando Cache-Tag estiver habilitado)
+   curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
+     -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+     -H "Content-Type: application/json" \
+     --data '{"tags":["arkhe-assets","arkhe-release"]}'
+   ```
+3. **Verificação pós-purge obrigatória:** confirmar `Cache-Control: no-store` e
+   `CF-Cache-Status: DYNAMIC` (ou `BYPASS`) em `/api/*`, e revalidação controlada
+   (`MISS` seguido de `HIT`) apenas em `/assets/*`.
+
+### Roteamento Estável de Shards/Workers (Consistent Hashing)
+
+Para distribuição determinística de chaves entre shards ou workers sem
+rebalanceamento em cascata (típico de `hash(key) % N`), o utilitário enxuto
+`ops/multicloud/scripts/consistent_hash.py` disponibiliza **Rendezvous Hashing
+(HRW)** (`ConsistentHashRouter`, `rendezvous_select`) e **Jump Consistent
+Hashing** (`jump_consistent_hash`), garantindo zero migração lateral entre nós
+pré-existentes e redistribuição proporcional a `1/(N+1)` ao adicionar um nó.
+
 ## Referências primárias consultadas em 26/10/2026
 
 * [Argo CD Cluster Generator](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/)
