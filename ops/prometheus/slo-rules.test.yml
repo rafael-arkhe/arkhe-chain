@@ -234,3 +234,35 @@ tests:
       - eval_time: 8m
         alertname: ArkheRuntimeSloEnvelopeBreach
         exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # chunks acima de 5M linhas por > 15m dispara gatilho de particionamento HASH(tenant_id)
+      - series: 'arkhe_ask_chunks_table_rows{job="arkhe-postgres"}'
+        values: '5000001x25'
+
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArkheAskChunksPartitionThresholdExceeded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: storage-capacity
+              service: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Tabela chunks do arkhe-ask ultrapassou 5M linhas (gatilho de particionamento HASH(tenant_id))"
+              description: "A estimativa de linhas ativas da tabela chunks (arkhe_ask_chunks_table_rows) superou 5.000.000 linhas por >15m. Inicie o particionamento planejado por HASH(tenant_id) e revise hnsw.ef_search."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskchunkspartitionthresholdexceeded"
+
+  - interval: 1m
+    input_series:
+      # chunks no limiar exato (5M linhas): não deve disparar
+      - series: 'arkhe_ask_chunks_table_rows{job="arkhe-postgres"}'
+        values: '5000000x25'
+
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArkheAskChunksPartitionThresholdExceeded
+        exp_alerts: []
+

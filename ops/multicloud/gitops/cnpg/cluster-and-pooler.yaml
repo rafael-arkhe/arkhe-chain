@@ -1,0 +1,84 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: arkhe-postgres
+  namespace: arkhe-system
+  labels:
+    app.kubernetes.io/name: arkhe-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: arkhe-data-plane
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+  storage:
+    size: 50Gi
+  postgresql:
+    parameters:
+      max_connections: "200"
+      shared_buffers: "256MB"
+      effective_cache_size: "768MB"
+      archive_timeout: "5min"
+      log_min_duration_statement: "250ms"
+  backup:
+    retentionPolicy: "30d"
+    barmanObjectStore:
+      destinationPath: s3://arkhe-postgres-wal-pitr/aws
+      s3Credentials:
+        inheritFromIAMRole: true
+      wal:
+        compression: gzip
+        maxParallel: 4
+      data:
+        compression: gzip
+        jobs: 2
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: arkhe-postgres-daily-pitr
+  namespace: arkhe-system
+  labels:
+    app.kubernetes.io/name: arkhe-postgres
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: arkhe-data-plane
+spec:
+  schedule: "0 0 2 * * *"
+  backupOwnerReference: self
+  method: barmanObjectStore
+  cluster:
+    name: arkhe-postgres
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: arkhe-postgres-pooler-rw
+  namespace: arkhe-system
+  labels:
+    app.kubernetes.io/name: arkhe-postgres-pooler-rw
+    app.kubernetes.io/component: pgbouncer
+    app.kubernetes.io/part-of: arkhe-data-plane
+spec:
+  cluster:
+    name: arkhe-postgres
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "1000"
+      default_pool_size: "25"
+      reserve_pool_size: "5"
+      ignore_startup_parameters: "extra_float_digits"
+  template:
+    spec:
+      containers:
+        - name: pgbouncer
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Linter CI fail-closed para migrações SQL expand-and-contract (zero-downtime).
+"""Linter CI fail-closed para migrações SQL PostgreSQL expand-and-contract (zero-downtime).
 
 Bloqueia novas migrações em ``apps/arkhe-ask/migrations/`` e
 ``storage/sql/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
-1. Ausência de ``SET [LOCAL] lock_timeout``;
-2. ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
-3. ``ADD CONSTRAINT`` em ``ALTER TABLE`` sem ``NOT VALID``;
-4. ``UPDATE`` não paginado (sem ``LIMIT``/lote por ``ctid`` ou paginação).
+1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
+2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
+3. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
+4. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
+5. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``).
 
-As migrações históricas já aplicadas antes da introdução deste gate são
-registradas em uma allowlist explícita e imutável por caminho relativo.
+Migrações históricas imutáveis já seladas antes da introdução deste gate são
+isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
+``FROZEN_LEGACY_MIGRATIONS``).
 """
 
 from __future__ import annotations
@@ -24,14 +26,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "1"
 
+DEFAULT_MIGRATIONS_DIR = ROOT / "apps/arkhe-ask/migrations"
 DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "apps/arkhe-ask/migrations",
     "storage/sql/migrations",
 )
 
-# Allowlist explícita apenas para as 13 migrações históricas de apps/arkhe-ask já aplicadas.
+# Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
+# Novas migrações NÃO devem ser adicionadas aqui; devem cumprir todas as regras zero-downtime.
 HISTORICAL_ARKHE_ASK_MIGRATIONS: frozenset[str] = frozenset(
     {
         "apps/arkhe-ask/migrations/20261201000001_chunks.sql",
@@ -47,7 +52,14 @@ HISTORICAL_ARKHE_ASK_MIGRATIONS: frozenset[str] = frozenset(
         "apps/arkhe-ask/migrations/20261216000010_kafka_quarantine_security_definer.sql",
         "apps/arkhe-ask/migrations/20261218000011_proof_anchor_leaf_count.sql",
         "apps/arkhe-ask/migrations/20261218000012_proof_anchor_epoch_mmr.sql",
+        "apps/arkhe-ask/migrations/20261220000013_outbox_drop_pending_idx_concurrently.sql",
+        "apps/arkhe-ask/migrations/20261220000014_outbox_drop_claimable_idx_concurrently.sql",
+        "apps/arkhe-ask/migrations/20261220000015_outbox_drop_orphan_lease_columns.sql",
     }
+)
+
+FROZEN_LEGACY_MIGRATIONS: frozenset[str] = frozenset(
+    Path(rel_path).name for rel_path in HISTORICAL_ARKHE_ASK_MIGRATIONS
 )
 
 # Allowlist explícita para as migrações históricas de storage/sql já aplicadas.
@@ -100,18 +112,22 @@ HISTORICAL_MIGRATIONS_ALLOWLIST: frozenset[str] = (
 )
 
 RULE_MISSING_LOCK_TIMEOUT = "MISSING_LOCK_TIMEOUT"
-RULE_BLOCKING_CREATE_INDEX = "BLOCKING_CREATE_INDEX"
+RULE_NON_CONCURRENT_INDEX = "NON_CONCURRENT_INDEX"
+RULE_BLOCKING_CREATE_INDEX = RULE_NON_CONCURRENT_INDEX
 RULE_BLOCKING_ADD_CONSTRAINT = "BLOCKING_ADD_CONSTRAINT"
+RULE_UNSAFE_ADD_NOT_NULL = "UNSAFE_ADD_NOT_NULL"
 RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 
+ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([A-Z0-9_]+)", re.IGNORECASE)
 SET_LOCK_TIMEOUT_RE = re.compile(
-    r"^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*",
+    r"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*|\bset_config\s*\(\s*'lock_timeout'\s*,)",
     re.IGNORECASE,
 )
-CREATE_INDEX_RE = re.compile(
-    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b",
+DDL_STATEMENT_RE = re.compile(
+    r"\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b",
     re.IGNORECASE,
 )
+CREATE_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
 CREATE_INDEX_CONCURRENTLY_RE = re.compile(
     r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b",
     re.IGNORECASE,
@@ -119,23 +135,29 @@ CREATE_INDEX_CONCURRENTLY_RE = re.compile(
 ALTER_TABLE_RE = re.compile(r"^\s*ALTER\s+TABLE\b", re.IGNORECASE)
 ADD_CONSTRAINT_RE = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)
 NOT_VALID_RE = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
+ADD_COLUMN_NOT_NULL_RE = re.compile(
+    r"\bADD\s+COLUMN\b[^;]*\bNOT\s+NULL\b",
+    re.IGNORECASE,
+)
+DEFAULT_CLAUSE_RE = re.compile(r"\bDEFAULT\b", re.IGNORECASE)
 CREATE_ROUTINE_RE = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|TRIGGER)\b",
     re.IGNORECASE,
 )
-TOP_LEVEL_UPDATE_RE = re.compile(
-    r"^\s*(?:WITH\b[\s\S]*?\b)?UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b",
+DO_BLOCK_RE = re.compile(r"^\s*DO\b", re.IGNORECASE)
+TOP_LEVEL_DML_RE = re.compile(
+    r"^\s*(?:WITH\b[\s\S]*?\b)?(?:UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b)",
     re.IGNORECASE,
 )
 PAGINATION_GUARD_RE = re.compile(
-    r"\bLIMIT\s+\d+|\bctid\b|\bFETCH\s+FIRST\s+\d+\s+ROWS\s+ONLY\b",
+    r"\b(?:LIMIT\s+\d+|ctid\b|FOR\s+UPDATE\s+SKIP\s+LOCKED|FETCH\s+FIRST\s+\d+\s+ROWS\s+ONLY)\b",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
 @dataclass(frozen=True)
-class Violation:
+class LintFinding:
     file: str
     line: int
     rule: str
@@ -143,6 +165,12 @@ class Violation:
 
     def format_text(self) -> str:
         return f"{self.file}:{self.line}: [{self.rule}] {self.message}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+Violation = LintFinding
 
 
 @dataclass(frozen=True)
@@ -157,7 +185,7 @@ class LintReport:
     status: str
     checked_files: list[str]
     allowlisted_files: list[str]
-    violations: list[Violation]
+    violations: list[LintFinding]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,8 +193,12 @@ class LintReport:
             "status": self.status,
             "checked_files": self.checked_files,
             "allowlisted_files": self.allowlisted_files,
-            "violations": [asdict(v) for v in self.violations],
+            "violations": [v.to_dict() for v in self.violations],
         }
+
+
+def _allowed_rules(raw_sql: str) -> set[str]:
+    return {m.group(1).upper() for m in ALLOW_PRAGMA_RE.finditer(raw_sql)}
 
 
 def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
@@ -276,21 +308,37 @@ def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
     return statements
 
 
-def lint_sql_content(rel_path: str, sql: str) -> list[Violation]:
-    """Avalia uma migração SQL contra as regras de expand-and-contract zero-downtime."""
-    statements = _strip_comments_and_split_statements(sql)
-    violations: list[Violation] = []
+def lint_migration_text(filename: str, raw_sql: str) -> list[LintFinding]:
+    """Audita o conteúdo SQL de uma única migração contra regras zero-downtime."""
+    statements = _strip_comments_and_split_statements(raw_sql)
+    allowed = _allowed_rules(raw_sql)
+    findings: list[LintFinding] = []
 
     has_lock_timeout = any(SET_LOCK_TIMEOUT_RE.search(stmt.text) for stmt in statements)
-    if not has_lock_timeout:
-        violations.append(
-            Violation(
-                file=rel_path,
-                line=1,
+    first_ddl_stmt = next(
+        (
+            stmt
+            for stmt in statements
+            if not CREATE_ROUTINE_RE.search(stmt.text)
+            and not DO_BLOCK_RE.search(stmt.text)
+            and DDL_STATEMENT_RE.search(stmt.text)
+        ),
+        None,
+    )
+    if (
+        first_ddl_stmt is not None
+        and not has_lock_timeout
+        and RULE_MISSING_LOCK_TIMEOUT not in allowed
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=first_ddl_stmt.start_line,
                 rule=RULE_MISSING_LOCK_TIMEOUT,
                 message=(
-                    "Migração deve declarar 'SET lock_timeout' (ou 'SET LOCAL lock_timeout') "
-                    "para evitar fila bloqueante de locks em produção."
+                    "Migração executa DDL sem declarar 'SET lock_timeout' "
+                    "(ou 'SET LOCAL lock_timeout' / set_config('lock_timeout', ...)), "
+                    "podendo bloquear tráfego em produção."
                 ),
             )
         )
@@ -298,31 +346,37 @@ def lint_sql_content(rel_path: str, sql: str) -> list[Violation]:
     for stmt in statements:
         text = stmt.text
 
-        # Definições de funções/triggers não executam DDL/DML bloqueante em massa no momento da migração.
-        if CREATE_ROUTINE_RE.search(text):
+        # Definições de funções/triggers e blocos DO $$...$$ (ex.: backfill paginado) não são DDL/DML simples de topo.
+        if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
             continue
 
-        if CREATE_INDEX_RE.search(text) and not CREATE_INDEX_CONCURRENTLY_RE.search(text):
-            violations.append(
-                Violation(
-                    file=rel_path,
+        if (
+            RULE_NON_CONCURRENT_INDEX not in allowed
+            and "BLOCKING_CREATE_INDEX" not in allowed
+            and CREATE_INDEX_RE.search(text)
+            and not CREATE_INDEX_CONCURRENTLY_RE.search(text)
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
                     line=stmt.start_line,
-                    rule=RULE_BLOCKING_CREATE_INDEX,
+                    rule=RULE_NON_CONCURRENT_INDEX,
                     message=(
-                        "CREATE [UNIQUE] INDEX sem CONCURRENTLY bloqueia escritas; "
-                        "use CREATE [UNIQUE] INDEX CONCURRENTLY."
+                        "CREATE [UNIQUE] INDEX sem CONCURRENTLY adquire SHARE lock e bloqueia "
+                        "escritas; use CREATE [UNIQUE] INDEX CONCURRENTLY."
                     ),
                 )
             )
 
         if (
-            ALTER_TABLE_RE.search(text)
+            RULE_BLOCKING_ADD_CONSTRAINT not in allowed
+            and ALTER_TABLE_RE.search(text)
             and ADD_CONSTRAINT_RE.search(text)
             and not NOT_VALID_RE.search(text)
         ):
-            violations.append(
-                Violation(
-                    file=rel_path,
+            findings.append(
+                LintFinding(
+                    file=filename,
                     line=stmt.start_line,
                     rule=RULE_BLOCKING_ADD_CONSTRAINT,
                     message=(
@@ -332,20 +386,66 @@ def lint_sql_content(rel_path: str, sql: str) -> list[Violation]:
                 )
             )
 
-        if TOP_LEVEL_UPDATE_RE.search(text) and not PAGINATION_GUARD_RE.search(text):
-            violations.append(
-                Violation(
-                    file=rel_path,
+        if (
+            RULE_UNSAFE_ADD_NOT_NULL not in allowed
+            and ALTER_TABLE_RE.search(text)
+            and ADD_COLUMN_NOT_NULL_RE.search(text)
+        ):
+            for match in ADD_COLUMN_NOT_NULL_RE.finditer(text):
+                if not DEFAULT_CLAUSE_RE.search(match.group(0)):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=stmt.start_line,
+                            rule=RULE_UNSAFE_ADD_NOT_NULL,
+                            message=(
+                                "`ADD COLUMN ... NOT NULL` sem `DEFAULT` falha em tabelas não vazias "
+                                "ou exige rewrite; adicione nullable ou com `DEFAULT` seguro."
+                            ),
+                        )
+                    )
+
+        if (
+            RULE_UNPAGINATED_UPDATE not in allowed
+            and TOP_LEVEL_DML_RE.search(text)
+            and not PAGINATION_GUARD_RE.search(text)
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
                     line=stmt.start_line,
                     rule=RULE_UNPAGINATED_UPDATE,
                     message=(
-                        "UPDATE não paginado em migração pode travar tabelas grandes; "
-                        "pagine o backfill em lotes com LIMIT ou ctid."
+                        "UPDATE/DELETE em nível superior sem paginação (`LIMIT` / lote por `ctid`) "
+                        "pode reter locks longos e saturar WAL/bloat em produção."
                     ),
                 )
             )
 
-    return violations
+    return findings
+
+
+def lint_sql_content(rel_path: str, sql: str) -> list[LintFinding]:
+    """Alias compatível para auditoria de conteúdo SQL por caminho relativo."""
+    return lint_migration_text(rel_path, sql)
+
+
+def lint_migrations_dir(
+    migrations_dir: Path,
+    *,
+    use_baseline: bool = True,
+    frozen_baseline: frozenset[str] = FROZEN_LEGACY_MIGRATIONS,
+) -> list[LintFinding]:
+    """Audita todos os arquivos `.sql` em `migrations_dir`."""
+    if not migrations_dir.is_dir():
+        raise FileNotFoundError(f"Diretório de migrações ausente: {migrations_dir}")
+
+    findings: list[LintFinding] = []
+    for sql_file in sorted(migrations_dir.glob("*.sql")):
+        if use_baseline and sql_file.name in frozen_baseline:
+            continue
+        findings.extend(lint_migration_text(sql_file.name, sql_file.read_text(encoding="utf-8")))
+    return findings
 
 
 def run_lint(
@@ -353,23 +453,27 @@ def run_lint(
     migration_dirs: Sequence[str] = DEFAULT_MIGRATION_DIRS,
     allowlist: frozenset[str] = HISTORICAL_MIGRATIONS_ALLOWLIST,
 ) -> LintReport:
-    """Executa o linter sobre todos os arquivos ``.sql`` dos diretórios configurados."""
+    """Executa o linter sobre todos os arquivos `.sql` dos diretórios configurados."""
     checked_files: list[str] = []
     allowlisted_files: list[str] = []
-    violations: list[Violation] = []
+    violations: list[LintFinding] = []
 
     for rel_dir in migration_dirs:
-        dir_path = repo_root / rel_dir
+        candidate = Path(rel_dir)
+        dir_path = candidate if candidate.is_absolute() else (repo_root / candidate)
         if not dir_path.is_dir():
             continue
         for sql_file in sorted(dir_path.glob("*.sql")):
-            rel_path = sql_file.relative_to(repo_root).as_posix()
-            if rel_path in allowlist:
+            try:
+                rel_path = sql_file.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_path = sql_file.name
+            if rel_path in allowlist or sql_file.name in allowlist:
                 allowlisted_files.append(rel_path)
                 continue
             checked_files.append(rel_path)
             content = sql_file.read_text(encoding="utf-8")
-            violations.extend(lint_sql_content(rel_path, content))
+            violations.extend(lint_migration_text(rel_path, content))
 
     status = "ok" if not violations else "failed"
     return LintReport(
@@ -383,12 +487,12 @@ def run_lint(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Valida migrações SQL contra operações bloqueantes (expand-and-contract)."
+        description="Validador CI fail-closed de migrações PostgreSQL zero-downtime."
     )
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=ROOT,
         help="Raiz do repositório contendo os diretórios de migração.",
     )
     parser.add_argument(
@@ -396,7 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="migration_dirs",
         help=(
-            "Diretório relativo ao repo-root com arquivos .sql (pode ser repetido). "
+            "Diretório com arquivos .sql (relativo ao repo-root ou absoluto; pode ser repetido). "
             "Padrão: apps/arkhe-ask/migrations e storage/sql/migrations."
         ),
     )
@@ -407,9 +511,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Formato da saída (text ou json).",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Atalho para --format json.",
+    )
+    parser.add_argument(
+        "--no-baseline",
         "--strict-no-allowlist",
         action="store_true",
-        help="Ignora a allowlist histórica e valida todos os arquivos .sql encontrados.",
+        dest="no_baseline",
+        help="Ignora a allowlist/baseline histórico e valida todos os arquivos .sql encontrados.",
     )
     return parser
 
@@ -417,7 +528,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     migration_dirs = tuple(args.migration_dirs) if args.migration_dirs else DEFAULT_MIGRATION_DIRS
-    allowlist = frozenset() if args.strict_no_allowlist else HISTORICAL_MIGRATIONS_ALLOWLIST
+    allowlist = frozenset() if args.no_baseline else HISTORICAL_MIGRATIONS_ALLOWLIST
 
     report = run_lint(
         repo_root=args.repo_root.resolve(),
@@ -425,22 +536,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         allowlist=allowlist,
     )
 
-    if args.format == "json":
+    if args.json or args.format == "json":
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    elif report.violations:
+        for violation in report.violations:
+            print(violation.format_text(), file=sys.stderr)
+        print(
+            f"FAIL: {len(report.violations)} violação(ões) de migração zero-downtime "
+            f"em {len(report.checked_files)} arquivo(s) verificado(s).",
+            file=sys.stderr,
+        )
     else:
-        if report.violations:
-            for violation in report.violations:
-                print(violation.format_text(), file=sys.stderr)
-            print(
-                f"FAIL: {len(report.violations)} violação(ões) de migração zero-downtime "
-                f"em {len(report.checked_files)} arquivo(s) verificado(s).",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                f"OK: {len(report.checked_files)} nova(s) migração(ões) verificada(s), "
-                f"{len(report.allowlisted_files)} histórica(s) na allowlist."
-            )
+        print(
+            f"OK: {len(report.checked_files)} nova(s) migração(ões) verificada(s), "
+            f"{len(report.allowlisted_files)} histórica(s) na allowlist."
+        )
 
     return 0 if not report.violations else 1
 

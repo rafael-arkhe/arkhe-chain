@@ -183,3 +183,19 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   1. Mantenha o rebaixamento epistêmico *fail-closed* em `HOLD` bloqueando promoções ou decisões `CONFIRMADO` enquanto `arkhe_acal_ood_distance` permanecer acima da banda de histerese configurada.
   2. Isole ou corrija a fonte de entrada fora de distribuição/não finita (ou reverta o `workload_id` / versão recém-promovida) e aguarde o evento auditável `acal_ood_regime_recovered` confirmando retorno seguro ao regime nominal (`DERIVADO`).
 - **Escalonamento:** Equipe `oncall-sre` e responsáveis de segurança/governança ACAL imediatamente.
+
+---
+
+## ArkheAskChunksPartitionThresholdExceeded
+
+- **Grupo:** `arkhe_ask_storage_capacity_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_ask_chunks_table_rows) > 5000000` sustentado por mais de `15m`, indicando que a tabela `chunks` do `arkhe-ask` ultrapassou o gatilho objetivo de `5.000.000` linhas ativas estimadas para particionamento por `HASH(tenant_id)`.
+- **Diagnóstico:**
+  1. Consulte `pg_stat_user_tables` (`n_live_tup`, `n_dead_tup`, `last_autovacuum`) e o tamanho do índice HNSW `chunks_embedding_idx` via `pg_size_pretty(pg_relation_size('chunks_embedding_idx'))`.
+  2. Verifique a distribuição de linhas por `tenant_id` e a latência `p95`/`p99` das consultas vetoriais com o valor atual de `ARKHE_ASK_PGVECTOR_EF_SEARCH` (`hnsw.ef_search`).
+- **Mitigação:**
+  1. Como ajuste imediato sem backfill, calibre `ARKHE_ASK_PGVECTOR_EF_SEARCH` dentro dos limites `[1, 1000]` balanceando *recall* e latência enquanto o índice global ainda comporta o volume.
+  2. Agende a fase de particionamento declarativo `PARTITION BY HASH (tenant_id)` com backfill online e validação de *recall* HNSW por tenant antes da virada de tráfego.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de armazenamento/`arkhe-ask` em horário comercial (abrir plano de migração de particionamento).
+

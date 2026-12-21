@@ -16,7 +16,7 @@ import { overview as developmentOverview, startRun, readRun, reviewChallenge, de
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
-import { roleplayOverview, roleplayManifestChallenge, registerSignedScenarioManifest, evaluateRoleplayN1, verifyRoleplayReceipt } from './roleplay-n1.mjs';
+import { roleplayOverview, roleplayMetricsReport, roleplayChainStatus, roleplayEligibilityCheck, roleplayManifestChallenge, registerSignedScenarioManifest, evaluateRoleplayN1, verifyRoleplayReceipt, MAX_ROLEPLAY_BODY_BYTES } from './roleplay-n1.mjs';
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
@@ -41,11 +41,11 @@ export const SECURITY_HEADERS = Object.freeze({
   'Cache-Control': 'no-store',
 });
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
-async function body(request) {
+async function body(request, maxBytes = 262144) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
   const reader = request.body?.getReader(); demand(reader, 400, 'Corpo ausente.');
   const chunks = []; let length = 0;
-  for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.length; if (length > 262144) { await reader.cancel(); throw new Fault(413, 'Requisição maior que 256 KiB.'); } chunks.push(value); }
+  for (;;) { const { done, value } = await reader.read(); if (done) break; length += value.length; if (length > maxBytes) { await reader.cancel(); throw new Fault(413, `Requisição maior que ${Math.round(maxBytes / 1024)} KiB.`); } chunks.push(value); }
   let value;
   try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Fault(400, 'JSON inválido.'); }
   demand(value && typeof value === 'object' && !Array.isArray(value), 400, 'Envie um objeto JSON.');
@@ -57,7 +57,10 @@ async function dispatch(request, segments = []) {
     demand(['GET', 'POST', 'PUT', 'DELETE'].includes(method), 405, 'Método não permitido.');
     if (path === 'metrics' && method === 'GET' && metricsAuthorized(request)) return metricsResponse();
     if (path === 'billing/webhook' && method === 'POST') return json(await stripeWebhook(request));
-    if (method !== 'GET') demand(allowedOrigins().has((request.headers.get('origin') || '').replace(/\/$/, '')), 403, 'Origem inválida. Reabra o endereço local configurado.');
+    if (method !== 'GET') {
+      const rawOrigin = request.headers.get('origin') || '';
+      demand(!/[\r\n\0]/.test(rawOrigin) && allowedOrigins().has(rawOrigin.replace(/\/$/, '')), 403, 'Origem inválida. Reabra o endereço local configurado.');
+    }
     if (path === 'ready' && method === 'GET') {
       const ready = !(process.env.ARKHE_DRAIN_FILE && existsSync(process.env.ARKHE_DRAIN_FILE)) && readiness();
       return json({ status: ready ? 'ready' : 'not-ready' }, ready ? 200 : 503);
@@ -128,10 +131,13 @@ async function dispatch(request, segments = []) {
     if (path === 'evaluations/challenge' && method === 'POST') return json(evaluationChallenge(user,await body(request)));
     if (path === 'evaluations/decide' && method === 'POST') return json(decideEvaluation(user,await body(request)));
     if (path === 'evaluations/roleplay' && method === 'GET') return json(roleplayOverview(user));
-    if (path === 'evaluations/roleplay/manifest/challenge' && method === 'POST') return json(roleplayManifestChallenge(user, await body(request)));
-    if (path === 'evaluations/roleplay/manifests' && method === 'POST') return json(registerSignedScenarioManifest(user, await body(request)), 201);
-    if (path === 'evaluations/roleplay/evaluate' && method === 'POST') return json(evaluateRoleplayN1(user, await body(request)));
-    if (path === 'evaluations/roleplay/verify' && method === 'POST') return json(verifyRoleplayReceipt(user, await body(request)));
+    if (path === 'evaluations/roleplay/metrics' && method === 'GET') return json(roleplayMetricsReport(user));
+    if (path === 'evaluations/roleplay/chain' && method === 'GET') return json(roleplayChainStatus(user));
+    if (path === 'evaluations/roleplay/eligibility' && method === 'GET') return json(roleplayEligibilityCheck(user, new URL(request.url).searchParams));
+    if (path === 'evaluations/roleplay/manifest/challenge' && method === 'POST') return json(roleplayManifestChallenge(user, await body(request, MAX_ROLEPLAY_BODY_BYTES)));
+    if (path === 'evaluations/roleplay/manifests' && method === 'POST') return json(registerSignedScenarioManifest(user, await body(request, MAX_ROLEPLAY_BODY_BYTES)), 201);
+    if (path === 'evaluations/roleplay/evaluate' && method === 'POST') return json(evaluateRoleplayN1(user, await body(request, MAX_ROLEPLAY_BODY_BYTES)));
+    if (path === 'evaluations/roleplay/verify' && method === 'POST') return json(verifyRoleplayReceipt(user, await body(request, MAX_ROLEPLAY_BODY_BYTES)));
     if (segments[0] === 'evaluations' && segments[1] === 'studies' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'GET') return json(readEvaluation(user,segments[2]),200,{'Content-Disposition':`attachment; filename="arkhe-evaluation-${segments[2]}.json"`});
     if (path === 'development' && method === 'GET') return json(developmentOverview(user));
     if (path === 'development/runs' && method === 'POST') return json(await startRun(user, await body(request)), 202);

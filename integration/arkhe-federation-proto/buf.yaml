@@ -1,0 +1,11 @@
+# Configuração canônica Buf para o contrato Protobuf de federação Arkhe.
+# Validação pré-merge fail-closed de compatibilidade retroativa (WIRE_JSON).
+version: v2
+modules:
+  - path: proto
+breaking:
+  use:
+    - WIRE_JSON
+lint:
+  use:
+    - STANDARD

@@ -40,8 +40,8 @@ pub const DEFAULT_PG_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_HTTP_PG_MAX_CONNECTIONS: u32 = 5;
 /// Default maximum connections for the isolated background outbox worker Postgres pool.
 pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
-/// Default `sqlx` prepared statement cache capacity when not behind a transaction pooler.
-pub const DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 100;
+/// Default SQLx prepared statement cache capacity (`0` for PgBouncer transaction pooling compatibility).
+pub const DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0;
 /// Environment variable enabling PgBouncer transaction pooling compatibility (`statement_cache_capacity = 0`).
 pub const ENV_PG_TRANSACTION_POOLING: &str = "ARKHE_PG_TRANSACTION_POOLING";
 /// Default bounded timeout for external KMS, RFC 3161 TSA, and Rekor HTTP calls.
@@ -66,6 +66,12 @@ fn parse_env_u32(name: &str) -> Option<u32> {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n > 0)
+}
+
+fn parse_env_usize_allow_zero(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
 }
 
 fn parse_env_duration_ms(name: &str) -> Option<Duration> {
@@ -146,8 +152,22 @@ impl PgPoolConfig {
                 .unwrap_or(DEFAULT_WORKER_PG_MAX_CONNECTIONS),
             worker_acquire_timeout: parse_env_duration_ms("ARKHE_WORKER_PG_ACQUIRE_TIMEOUT_MS")
                 .unwrap_or(shared_timeout),
-            statement_cache_capacity: default_statement_cache_capacity(),
+            statement_cache_capacity: if pg_transaction_pooling_enabled() {
+                0
+            } else {
+                parse_env_usize_allow_zero("ARKHE_PG_STATEMENT_CACHE_CAPACITY")
+                    .unwrap_or_else(default_statement_cache_capacity)
+            },
         }
+    }
+
+    pub fn connect_options(
+        &self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        Ok(database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .statement_cache_capacity(self.statement_cache_capacity))
     }
 
     pub fn http_pool_options(&self) -> sqlx::postgres::PgPoolOptions {
@@ -162,15 +182,22 @@ impl PgPoolConfig {
             .acquire_timeout(self.worker_acquire_timeout)
     }
 
-    pub fn connect_options(
-        &self,
-        database_url: &str,
-    ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-        parse_pg_connect_options(database_url, self.statement_cache_capacity)
+    pub async fn connect_http(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.http_pool_options().connect_with(connect_options).await
+    }
+
+    pub async fn connect_worker(&self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.worker_pool_options()
+            .connect_with(connect_options)
+            .await
     }
 }
 
-/// Configurable PostgreSQL connection pool sizing and acquire timeout.
+/// Configurable PostgreSQL connection pool sizing, acquire timeout, and
+/// prepared statement cache capacity (defaults to `0` for PgBouncer
+/// transaction pooling compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbPoolConfig {
     pub max_connections: u32,
@@ -226,7 +253,8 @@ impl DbPoolConfig {
         let statement_cache_capacity = if pg_transaction_pooling_enabled() {
             0
         } else {
-            default.statement_cache_capacity
+            parse_env_usize_allow_zero("ARKHE_ASK_DB_STATEMENT_CACHE_CAPACITY")
+                .unwrap_or(default.statement_cache_capacity)
         };
         Self {
             max_connections,
@@ -235,17 +263,29 @@ impl DbPoolConfig {
         }
     }
 
-    pub fn options(self) -> sqlx::postgres::PgPoolOptions {
-        sqlx::postgres::PgPoolOptions::new()
-            .max_connections(self.max_connections)
-            .acquire_timeout(self.acquire_timeout)
+    pub const fn with_statement_cache_capacity(mut self, statement_cache_capacity: usize) -> Self {
+        self.statement_cache_capacity = statement_cache_capacity;
+        self
     }
 
     pub fn connect_options(
         self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-        parse_pg_connect_options(database_url, self.statement_cache_capacity)
+        Ok(database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .statement_cache_capacity(self.statement_cache_capacity))
+    }
+
+    pub fn options(self) -> sqlx::postgres::PgPoolOptions {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+    }
+
+    pub async fn connect(self, database_url: &str) -> Result<PgPool, sqlx::Error> {
+        let connect_options = self.connect_options(database_url)?;
+        self.options().connect_with(connect_options).await
     }
 }
 
@@ -4440,6 +4480,45 @@ mod unit_tests {
         assert!(worker.max_connections >= 2);
         assert!(http.acquire_timeout > Duration::ZERO);
         assert!(worker.acquire_timeout > Duration::ZERO);
+        assert_eq!(
+            http.statement_cache_capacity, 0,
+            "HTTP pool deve desabilitar statement cache por padrão para PgBouncer transaction mode"
+        );
+        assert_eq!(
+            worker.statement_cache_capacity, 0,
+            "Worker pool deve desabilitar statement cache por padrão para PgBouncer transaction mode"
+        );
+        assert_eq!(PgPoolConfig::default().statement_cache_capacity, 0);
+    }
+
+    #[test]
+    fn db_pool_config_connect_options_applies_statement_cache_capacity() {
+        let cfg = DbPoolConfig::http_default();
+        let opts = cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:5432/arkhe")
+            .expect("URL PostgreSQL válida deve gerar PgConnectOptions");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve conter statement_cache_capacity: 0, obtido: {opts:?}"
+        );
+
+        let custom = cfg.with_statement_cache_capacity(32);
+        let custom_opts = custom
+            .connect_options("postgres://arkhe:secret@127.0.0.1:5432/arkhe")
+            .expect("URL PostgreSQL válida com cache explícito deve gerar PgConnectOptions");
+        assert!(
+            format!("{custom_opts:?}").contains("statement_cache_capacity: 32"),
+            "PgConnectOptions deve refletir statement_cache_capacity: 32, obtido: {custom_opts:?}"
+        );
+
+        let pg_cfg = PgPoolConfig::default();
+        let pg_opts = pg_cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:5432/arkhe")
+            .expect("PgPoolConfig deve gerar PgConnectOptions com statement_cache_capacity(0)");
+        assert!(
+            format!("{pg_opts:?}").contains("statement_cache_capacity: 0"),
+            "PgPoolConfig deve configurar statement_cache_capacity: 0, obtido: {pg_opts:?}"
+        );
     }
 
     struct StubCursorStore {

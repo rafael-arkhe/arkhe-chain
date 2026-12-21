@@ -12,9 +12,79 @@ use pgvector::Vector;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+/// Valor padrão do parâmetro `hnsw.ef_search` no `pgvector`.
+pub const DEFAULT_HNSW_EF_SEARCH: u32 = 40;
+
+/// Limite mínimo aceito pelo `pgvector` para `hnsw.ef_search`.
+pub const MIN_HNSW_EF_SEARCH: u32 = 1;
+
+/// Limite máximo aceito pelo `pgvector` para `hnsw.ef_search`.
+pub const MAX_HNSW_EF_SEARCH: u32 = 1000;
+
+/// Variável de ambiente que parametriza `hnsw.ef_search` no `PgVectorStore`.
+pub const ENV_PGVECTOR_EF_SEARCH: &str = "ARKHE_ASK_PGVECTOR_EF_SEARCH";
+
+/// Gatilho objetivo de tamanho da tabela `chunks` (> 5M linhas) para iniciar
+/// o particionamento por `HASH(tenant_id)`.
+pub const CHUNKS_PARTITION_ROW_THRESHOLD: u64 = 5_000_000;
+
+/// Configuração de busca vetorial HNSW aplicada por transação no `PgVectorStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgVectorSearchConfig {
+    pub ef_search: u32,
+}
+
+impl Default for PgVectorSearchConfig {
+    fn default() -> Self {
+        Self {
+            ef_search: DEFAULT_HNSW_EF_SEARCH,
+        }
+    }
+}
+
+impl PgVectorSearchConfig {
+    /// Valida e constrói a configuração em modo *fail-closed* dentro dos limites
+    /// `[MIN_HNSW_EF_SEARCH, MAX_HNSW_EF_SEARCH]` suportados pelo `pgvector`.
+    pub fn new(ef_search: u32) -> Result<Self, String> {
+        if !(MIN_HNSW_EF_SEARCH..=MAX_HNSW_EF_SEARCH).contains(&ef_search) {
+            return Err(format!(
+                "hnsw.ef_search inválido ({ef_search}): valor deve estar entre \
+                 {MIN_HNSW_EF_SEARCH} e {MAX_HNSW_EF_SEARCH}"
+            ));
+        }
+        Ok(Self { ef_search })
+    }
+
+    /// Carrega `ARKHE_ASK_PGVECTOR_EF_SEARCH` do ambiente; ausente ou vazio usa o padrão (40).
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(ENV_PGVECTOR_EF_SEARCH) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(Self::default());
+                }
+                let parsed: u32 = trimmed.parse().map_err(|_| {
+                    format!(
+                        "{ENV_PGVECTOR_EF_SEARCH} inválido ({trimmed:?}): informe um inteiro \
+                         entre {MIN_HNSW_EF_SEARCH} e {MAX_HNSW_EF_SEARCH}"
+                    )
+                })?;
+                Self::new(parsed)
+            }
+            Err(_) => Ok(Self::default()),
+        }
+    }
+
+    /// Retorna o valor configurado para `hnsw.ef_search`.
+    pub fn ef_search(&self) -> u32 {
+        self.ef_search
+    }
+}
+
 pub struct PgVectorStore {
     pool: RlsPool,
     embedder: Arc<dyn Embedder>,
+    search_config: PgVectorSearchConfig,
 }
 
 /// Run embedded SQLx migrations when connected as a privileged role.
@@ -69,6 +139,7 @@ impl PgVectorStore {
             database_url,
             embedder,
             pool: tokio::sync::OnceCell::new(),
+            search_config: PgVectorSearchConfig::default(),
         }
     }
 
@@ -76,7 +147,49 @@ impl PgVectorStore {
         Self {
             pool: pool.into(),
             embedder,
+            search_config: PgVectorSearchConfig::default(),
         }
+    }
+
+    /// Define a configuração HNSW (`hnsw.ef_search`) aplicada em cada transação de busca.
+    pub fn with_search_config(mut self, search_config: PgVectorSearchConfig) -> Self {
+        self.search_config = search_config;
+        self
+    }
+
+    /// Retorna a configuração HNSW ativa neste `PgVectorStore`.
+    pub fn search_config(&self) -> PgVectorSearchConfig {
+        self.search_config
+    }
+
+    /// Aplica os parâmetros locais de transação HNSW (`hnsw.iterative_scan` e `hnsw.ef_search`).
+    pub async fn apply_search_settings(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
+        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("iterative scan: {e}"))?;
+        sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
+            .bind(self.search_config.ef_search.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("hnsw.ef_search: {e}"))?;
+        Ok(())
+    }
+
+    /// Amostra a estimativa de linhas vivas da tabela `chunks` e publica a métrica
+    /// Prometheus `arkhe_ask_chunks_table_rows` (gatilho de particionamento > 5M linhas).
+    pub async fn sample_chunks_row_estimate(&self) -> Result<u64, String> {
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(SUM(n_live_tup), 0)::bigint \
+             FROM pg_stat_user_tables \
+             WHERE relname = 'chunks'",
+        )
+        .fetch_one(self.pool.raw_pool())
+        .await
+        .map_err(|e| format!("chunks row estimate: {e}"))?;
+        let estimate = u64::try_from(rows.max(0)).unwrap_or(0);
+        crate::telemetry::record_chunks_table_rows(estimate);
+        Ok(estimate)
     }
 
     /// Idempotent: safe on every boot, with or without the initdb script.
@@ -132,10 +245,7 @@ impl ChunkStore for PgVectorStore {
         let embedding = self.embedder.embed(query).await?;
         let vector = Vector::from(embedding);
         let mut tx = self.pool.begin_tenant(tenant_id).await?;
-        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            .execute(tx.conn())
-            .await
-            .map_err(|e| format!("iterative scan: {e}"))?;
+        self.apply_search_settings(tx.conn()).await?;
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "WITH nearest AS MATERIALIZED (
                 SELECT tenant_id, id, text, embedding <=> $2 AS distance
@@ -167,6 +277,7 @@ pub struct LazyPgVectorStore {
     database_url: String,
     embedder: Arc<dyn Embedder>,
     pool: tokio::sync::OnceCell<RlsPool>,
+    search_config: PgVectorSearchConfig,
 }
 
 /// Parses `database_url` into [`sqlx::postgres::PgConnectOptions`] for pgvector connections,
@@ -181,18 +292,32 @@ pub fn pgvector_connect_options(
 }
 
 impl LazyPgVectorStore {
+    /// Define a configuração HNSW (`hnsw.ef_search`) propagada ao `PgVectorStore`.
+    pub fn with_search_config(mut self, search_config: PgVectorSearchConfig) -> Self {
+        self.search_config = search_config;
+        self
+    }
+
+    /// Retorna a configuração HNSW ativa neste `LazyPgVectorStore`.
+    pub fn search_config(&self) -> PgVectorSearchConfig {
+        self.search_config
+    }
+
     async fn connected(&self) -> Result<RlsPool, String> {
         let pool = self
             .pool
             .get_or_try_init(|| async {
-                let connect_opts = pgvector_connect_options(&self.database_url)?;
-                let raw = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(5)
-                    .connect_with(connect_opts)
+                let pool_cfg = crate::events::DbPoolConfig {
+                    max_connections: 5,
+                    ..crate::events::DbPoolConfig::http_from_env()
+                };
+                let raw = pool_cfg
+                    .connect(&self.database_url)
                     .await
                     .map_err(|e| format!("connect: {e}"))?;
                 let pool = RlsPool::new(raw);
                 PgVectorStore::new(pool.clone(), Arc::clone(&self.embedder))
+                    .with_search_config(self.search_config)
                     .migrate()
                     .await?;
                 Ok::<RlsPool, String>(pool)
@@ -215,6 +340,7 @@ impl ChunkStore for LazyPgVectorStore {
         }
         let pool = self.connected().await?;
         PgVectorStore::new(pool, Arc::clone(&self.embedder))
+            .with_search_config(self.search_config)
             .retrieve(tenant_id, query, k)
             .await
     }

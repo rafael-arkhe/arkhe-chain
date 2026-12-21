@@ -1,3 +1,4 @@
+import json
 import re
 import shutil
 import subprocess
@@ -17,6 +18,17 @@ ROUTING_ENV_TF = ROOT / "ops/multicloud/infra/environments/routing/main.tf"
 PROMETHEUS_DIR = ROOT / "ops/prometheus"
 ENTERPRISE_DIR = ROOT / "ops/enterprise"
 TESTNET_SYSTEMD_DIR = ROOT / "testnet/systemd"
+CNPG_GITOPS_DIR = ROOT / "ops/multicloud/gitops/cnpg"
+CNPG_KUSTOMIZATION = CNPG_GITOPS_DIR / "kustomization.yaml"
+CNPG_MANIFESTS = CNPG_GITOPS_DIR / "cluster-and-pooler.yaml"
+CNPG_AZURE_OVERLAY = CNPG_GITOPS_DIR / "overlays/azure/kustomization.yaml"
+CNPG_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
+ARKHE_SERVICE_SCHEMA = ROOT / "ops/multicloud/charts/arkhe-service/values.schema.json"
+ARKHE_SERVICE_VALUES = ROOT / "ops/multicloud/charts/arkhe-service/values.yaml"
+JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
+ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
+ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
+ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 
 COMPOSE_FILES = (
     ROOT / "docker-compose.yml",
@@ -443,6 +455,117 @@ class InfraManifestTests(unittest.TestCase):
         multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", multicloud_wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", multicloud_wf)
+
+    def test_cnpg_cluster_pitr_and_pooler_contract(self):
+        # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
+        for path in (CNPG_KUSTOMIZATION, CNPG_MANIFESTS, CNPG_AZURE_OVERLAY, CNPG_APP_PROJECT):
+            self.assertTrue(path.is_file(), f"Manifesto CNPG ausente: {path.relative_to(ROOT)}")
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Manifesto CNPG contém CRLF: {path.relative_to(ROOT)}",
+            )
+
+        kustomization = yaml.safe_load(CNPG_KUSTOMIZATION.read_text(encoding="utf-8"))
+        self.assertEqual(kustomization.get("kind"), "Kustomization")
+        self.assertIn("cluster-and-pooler.yaml", kustomization.get("resources", []))
+
+        docs = [
+            doc
+            for doc in yaml.safe_load_all(CNPG_MANIFESTS.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        by_kind = {doc.get("kind"): doc for doc in docs}
+        self.assertEqual(set(by_kind.keys()), {"Cluster", "ScheduledBackup", "Pooler"})
+
+        # 2. Cluster CNPG com PITR contínuo via barmanObjectStore (S3)
+        cluster = by_kind["Cluster"]
+        self.assertEqual(cluster.get("apiVersion"), "postgresql.cnpg.io/v1")
+        cluster_spec = cluster.get("spec", {})
+        self.assertGreaterEqual(cluster_spec.get("instances", 0), 2)
+        backup = cluster_spec.get("backup", {})
+        self.assertTrue(backup.get("retentionPolicy"))
+        barman = backup.get("barmanObjectStore", {})
+        self.assertTrue(str(barman.get("destinationPath", "")).startswith("s3://"))
+        self.assertIn("s3Credentials", barman)
+        self.assertEqual(barman.get("wal", {}).get("compression"), "gzip")
+
+        # 3. ScheduledBackup vinculado ao Cluster via barmanObjectStore
+        sched = by_kind["ScheduledBackup"]
+        self.assertEqual(sched.get("apiVersion"), "postgresql.cnpg.io/v1")
+        self.assertEqual(sched.get("spec", {}).get("method"), "barmanObjectStore")
+        self.assertEqual(
+            sched.get("spec", {}).get("cluster", {}).get("name"),
+            cluster.get("metadata", {}).get("name"),
+        )
+
+        # 4. Pooler CNPG com PgBouncer em poolMode: transaction
+        pooler = by_kind["Pooler"]
+        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
+        pooler_spec = pooler.get("spec", {})
+        self.assertEqual(
+            pooler_spec.get("cluster", {}).get("name"),
+            cluster.get("metadata", {}).get("name"),
+        )
+        self.assertEqual(pooler_spec.get("type"), "rw")
+        pgbouncer = pooler_spec.get("pgbouncer", {})
+        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
+        self.assertIn("max_client_conn", pgbouncer.get("parameters", {}))
+        self.assertIn("default_pool_size", pgbouncer.get("parameters", {}))
+
+        # 5. Overlay Azure Blob PITR via azureCredentials
+        azure_overlay = yaml.safe_load(CNPG_AZURE_OVERLAY.read_text(encoding="utf-8"))
+        self.assertEqual(azure_overlay.get("kind"), "Kustomization")
+        patches = azure_overlay.get("patches", [])
+        self.assertGreater(len(patches), 0)
+        patch_text = str(patches[0].get("patch", ""))
+        self.assertIn("blob.core.windows.net", patch_text)
+        self.assertIn("azureCredentials", patch_text)
+
+        # 6. AppProject ArgoCD libera recursos postgresql.cnpg.io
+        app_project = yaml.safe_load(CNPG_APP_PROJECT.read_text(encoding="utf-8"))
+        wl = {
+            (item.get("group"), item.get("kind"))
+            for item in app_project.get("spec", {}).get("namespaceResourceWhitelist", [])
+        }
+        self.assertTrue(
+            {
+                ("postgresql.cnpg.io", "Cluster"),
+                ("postgresql.cnpg.io", "Pooler"),
+                ("postgresql.cnpg.io", "ScheduledBackup"),
+            }.issubset(wl)
+        )
+
+        # 7. Schema Helm e values.yaml preservam contrato CNPG fail-closed
+        schema = json.loads(ARKHE_SERVICE_SCHEMA.read_text(encoding="utf-8"))
+        cnpg_schema = schema["properties"]["cnpg"]
+        then_clause = cnpg_schema["allOf"][0]["then"]
+        self.assertEqual(then_clause["properties"]["instances"]["minimum"], 2)
+        self.assertEqual(
+            then_clause["properties"]["pooler"]["properties"]["poolMode"]["const"],
+            "transaction",
+        )
+        self.assertEqual(
+            set(then_clause["properties"]["backup"]["properties"]["provider"]["enum"]),
+            {"s3", "azure"},
+        )
+        values = yaml.safe_load(ARKHE_SERVICE_VALUES.read_text(encoding="utf-8"))
+        self.assertFalse(values["cnpg"]["enabled"])
+        self.assertEqual(values["cnpg"]["pooler"]["poolMode"], "transaction")
+
+        # 8. Dev local (ops/jobplan/docker-compose.yml) sem WAL-G e com PgBouncer em transaction mode
+        jobplan_compose = yaml.safe_load(JOBPLAN_COMPOSE.read_text(encoding="utf-8"))
+        jobplan_services = set(jobplan_compose.get("services", {}).keys())
+        self.assertNotIn("wal-g", jobplan_services)
+
+        # 9. apps/arkhe-ask aplica statement_cache_capacity(0) para PgBouncer transaction mode
+        events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
+        main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
+        pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
+        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_src)
+        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_src)
+        self.assertIn("http_pool_cfg\n            .connect(&database_url)", main_src)
+        self.assertIn("DbPoolConfig::http_from_env()", pgvector_src)
 
 
 if __name__ == "__main__":

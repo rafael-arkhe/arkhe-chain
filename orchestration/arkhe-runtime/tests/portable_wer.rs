@@ -4,7 +4,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime::portable_wer::{
-    append, append_with_signer, append_worm, append_worm_production, read_log,
+    append, append_with_signer, append_worm, append_worm_production, read_log, read_log_verified,
     validate_seal_tee_production_env, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
     InMemoryPortableWerIndex, KmsHsmSigner, PortableWerIndex, ReplicatedWormObjectStore,
     Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormObjectStore,
@@ -1020,4 +1020,90 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
 
     proxy_server.abort();
     backend_server.abort();
+}
+
+#[test]
+fn append_with_signer_and_worm_put_immutable_run_on_current_thread_with_100_plus_appends() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current_thread tokio runtime");
+
+    rt.block_on(async {
+        let mut f = Fixture::new();
+        f.trust.checkpoint.maximum_leaf_count = 200;
+
+        let path = f.dir.join("scale-journal.jsonl");
+        let ws = InMemoryEd25519Signer::new(f.worker_key.clone());
+        let ls = InMemoryEd25519Signer::new(f.log_key.clone());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_bg = Arc::clone(&done);
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            while !done_bg.load(Ordering::Relaxed) {
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        const APPEND_COUNT: usize = 105;
+        let mut last_bundle = None;
+        for idx in 0..APPEND_COUNT {
+            let (intent, worker) = f.objects(&format!("scale-run-{idx}"));
+            let bundle = append_with_signer(
+                &path,
+                intent,
+                worker,
+                &ws,
+                &ls,
+                &f.trust,
+                1500 + idx as u64,
+                Some(&f.tsa),
+            )
+            .await
+            .expect("append_with_signer must succeed on current_thread");
+            assert_eq!(bundle.leaf_index, idx);
+            last_bundle = Some(bundle);
+        }
+
+        // Verify ReplicatedWormObjectStore::put_immutable and get_verified on current_thread.
+        let replica_a = f.dir.join("worm-ct-a");
+        let replica_b = f.dir.join("worm-ct-b");
+        let store = ReplicatedWormObjectStore::new(vec![replica_a, replica_b]).unwrap();
+        for idx in 0..8usize {
+            let key = format!("tenant-ct/stream-ct/{idx:08}.json");
+            let payload = format!(r#"{{"seq":{idx}}}"#);
+            let receipt = store
+                .put_immutable(&key, payload.as_bytes())
+                .await
+                .expect("put_immutable must succeed on current_thread");
+            assert_eq!(receipt.replica_uris.len(), 2);
+            let loaded = store
+                .get_verified(&key, &receipt.sha256)
+                .await
+                .expect("get_verified must succeed on current_thread");
+            assert_eq!(loaded, payload.as_bytes());
+        }
+
+        done.store(true, Ordering::Relaxed);
+        ticker.await.unwrap();
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "background task on current_thread runtime must make progress"
+        );
+
+        let verified = read_log_verified(&path, &f.trust).expect("read_log_verified must pass");
+        assert_eq!(verified.entries.len(), APPEND_COUNT);
+        let last = last_bundle.unwrap();
+        assert_eq!(verified.mmr.len(), APPEND_COUNT);
+        assert_eq!(verified.mmr.root(), last.checkpoint.root);
+        assert_eq!(verified.mmr.peaks(), last.checkpoint.peaks);
+    });
 }

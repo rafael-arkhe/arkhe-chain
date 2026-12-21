@@ -43,6 +43,9 @@ jobs:
             orchestration/arkhe-runtime/Cargo.toml
           extra-paths: |
             scripts/sync_agi_params.py
+            scripts/verify_federation_contract.py
+            scripts/tests/test_verify_federation_contract.py
+            integration/arkhe-federation-proto/buf.yaml
             .github/workflows/cognition-lean-ffi.yml
 
   cognition-lean-ffi-tests:
@@ -55,6 +58,7 @@ jobs:
       - name: Checkout arkhe-chain
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout pinned rafael-arkhe/arkhe for AGIKernel Lean library
@@ -91,6 +95,19 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/sync_agi_params.py --check
+
+      - name: Verify Protobuf breaking-change compatibility (federation.proto)
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          ALLOW_BREAKING: ${{ contains(github.event.pull_request.labels.*.name, 'contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts/tests/test_verify_federation_contract.py -v
+          args=(--check-breaking "${BASE_REF}")
+          if [ "${ALLOW_BREAKING}" = "true" ]; then
+            args+=(--allow-breaking)
+          fi
+          python3 scripts/verify_federation_contract.py "${args[@]}"
 
       - name: Build Lean 4 AGIKernel shared library
         working-directory: external/arkhe/lean-llm-agi

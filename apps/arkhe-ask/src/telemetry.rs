@@ -67,6 +67,10 @@ fn describe_ask_metrics() {
             "arkhe_kafka_consumer_halted",
             "1 when the Kafka proof consumer is latched halted due to a permanent poison-pill error, 0 otherwise"
         );
+        metrics::describe_gauge!(
+            "arkhe_ask_chunks_table_rows",
+            "Estimated live row count in chunks table (partitioning trigger at 5,000,000 rows)"
+        );
         metrics::gauge!("arkhe_kafka_consumer_halted").set(0.0);
     });
 }
@@ -146,6 +150,20 @@ pub fn record_kafka_quarantine_rows(rows: u64) {
 
 pub fn set_kafka_consumer_halted(halted: bool) {
     metrics::gauge!("arkhe_kafka_consumer_halted").set(if halted { 1.0 } else { 0.0 });
+}
+
+/// Publica a estimativa de linhas vivas da tabela `chunks` (gatilho de
+/// particionamento `HASH(tenant_id)` em `CHUNKS_PARTITION_ROW_THRESHOLD`).
+pub fn record_chunks_table_rows(rows: u64) {
+    describe_ask_metrics();
+    metrics::gauge!("arkhe_ask_chunks_table_rows").set(rows as f64);
+    arkhe_telemetry::meter("arkhe-ask")
+        .u64_gauge("arkhe.ask.chunks.table_rows")
+        .with_description(
+            "Estimated live row count in chunks table (partitioning trigger at 5,000,000 rows)",
+        )
+        .build()
+        .record(rows, &[]);
 }
 
 pub fn instrument(app: Router) -> Router {

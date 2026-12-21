@@ -5,7 +5,7 @@ use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{
     Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker, CrossEncoderRequest,
-    CrossEncoderResponse, CrossEncoderTransport, Document, HybridRetriever, OverlapReranker,
+    CrossEncoderResponse, CrossEncoderTransport, Document, Hit, HybridRetriever, OverlapReranker,
     Reranker,
 };
 use arkhe_verify_core::mmr::{
@@ -193,6 +193,46 @@ impl ChunkEvidence {
     }
 }
 
+fn build_chunk_evidence(
+    snapshot: &TenantSnapshot,
+    tenant: &str,
+    hit: Hit,
+) -> Result<(StoredChunk, ChunkEvidence), String> {
+    let document = snapshot
+        .retriever
+        .lexical
+        .document(&hit.id)
+        .ok_or("unknown fused document")?;
+    let position = snapshot
+        .positions
+        .get(&hit.id)
+        .copied()
+        .ok_or("unknown fused document")?;
+    let proof = snapshot
+        .mmr
+        .generate_proof(position)
+        .map_err(|e| format!("inclusion: {e:?}"))?;
+    let chunk = StoredChunk {
+        tenant_id: tenant.into(),
+        id: hit.id.clone(),
+        text: document.text.clone(),
+    };
+    let evidence = ChunkEvidence {
+        tenant_id: tenant.into(),
+        id: hit.id,
+        text: document.text.clone(),
+        content_digest: snapshot.content_digests[position],
+        inclusion_proof: InclusionProof {
+            root: snapshot.root,
+            leaf_index: position,
+            leaf_count: snapshot.leaf_count,
+            proof,
+        },
+        snapshot_checkpoint: snapshot.checkpoint.clone(),
+    };
+    Ok((chunk, evidence))
+}
+
 struct TenantSnapshot {
     retriever: HybridRetriever,
     leaf_count: usize,
@@ -357,35 +397,13 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             .reranker
             .rerank(query, fused, &snapshot.retriever.lexical)?;
         ranked.truncate(k);
+        if ranked.is_empty() {
+            return Ok(batch);
+        }
         for hit in ranked {
-            let document = snapshot
-                .retriever
-                .lexical
-                .document(&hit.id)
-                .ok_or("unknown fused document")?;
-            let position = snapshot.positions[&hit.id];
-            let proof = snapshot
-                .mmr
-                .generate_proof(position)
-                .map_err(|e| format!("inclusion: {e:?}"))?;
-            batch.chunks.push(StoredChunk {
-                tenant_id: tenant.into(),
-                id: hit.id.clone(),
-                text: document.text.clone(),
-            });
-            batch.evidence.push(ChunkEvidence {
-                tenant_id: tenant.into(),
-                id: hit.id,
-                text: document.text.clone(),
-                content_digest: snapshot.content_digests[position],
-                inclusion_proof: InclusionProof {
-                    root: snapshot.root,
-                    leaf_index: position,
-                    leaf_count: snapshot.leaf_count,
-                    proof,
-                },
-                snapshot_checkpoint: snapshot.checkpoint.clone(),
-            });
+            let (chunk, evidence) = build_chunk_evidence(snapshot, tenant, hit)?;
+            batch.chunks.push(chunk);
+            batch.evidence.push(evidence);
         }
         Ok(batch)
     }
