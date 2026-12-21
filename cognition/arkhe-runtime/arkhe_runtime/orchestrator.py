@@ -32,7 +32,7 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
-from arkhe_runtime.driver import IntrinsicDriver
+from arkhe_runtime.driver import IntrinsicDriver, UnauthorizedChainGuard
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
@@ -418,6 +418,7 @@ class AgenticCognitiveCycle:
             ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
         ) = None,
         shadow_evaluator: ShadowEvaluator | None = None,
+        chain_guard: UnauthorizedChainGuard | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
         allow_simulation_fallback: bool = True,
@@ -435,9 +436,12 @@ class AgenticCognitiveCycle:
         )
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
-        self.driver = IntrinsicDriver()
-        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.ethics = EthicsModule()
+        self.driver = IntrinsicDriver(value_model=self.ethics.value_model)
+        self.chain_guard = (
+            chain_guard if chain_guard is not None else UnauthorizedChainGuard(ethics=self.ethics)
+        )
+        self.planner = HierarchicalPlanner(htn_registry=htn_registry)
         self.social = TheoryOfMind()
         self.meta = MetaController()
         self.body = (
@@ -1264,6 +1268,9 @@ class AgenticCognitiveCycle:
             "sensory_energy": energy,
             "obstacle_count": obstacle_count,
             "ethics_intact": self.ethics.intact(),
+            "c2_blocked": False,
+            "c2_score": 0,
+            "chain_guard": None,
         }
 
     def step(
@@ -1416,6 +1423,58 @@ class AgenticCognitiveCycle:
                         l4_gate_payload=_serialize_l4_decision(agi_decision),
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
+
+            # Guarda C2 fail-closed: bloqueia cadeias de ações não autorizadas antes da atuação.
+            chain_guard_verdict = self.chain_guard.verify_proposal(
+                drive.get("subgoal_proposal") if isinstance(drive, dict) else None,
+                anchor=anchor,
+                saturation_probability=decision["saturation"],
+                selected_action=action,
+            )
+            if not chain_guard_verdict.allowed or chain_guard_verdict.c2_blocked:
+                c2_reason = (
+                    "FAIL_CLOSED_C2: cadeia de ações de subobjetivo fora do escopo autorizado "
+                    f"({', '.join(chain_guard_verdict.violations)})"
+                )
+                restored_cp = None
+                rollback_err = None
+                try:
+                    restored_cp = self.rollback_manager.rollback(checkpoint_id)
+                except Exception as rb_exc:
+                    rollback_err = str(rb_exc)
+                full_reason = (
+                    c2_reason
+                    if rollback_err is None
+                    else f"{c2_reason} (rollback falhou: {rollback_err})"
+                )
+                self._latch_halt(full_reason)
+                halt_payload = self._build_halt_payload(
+                    telemetry=telemetry,
+                    decision=decision,
+                    l4_gate_payload={
+                        "allowed": False,
+                        "action": "halt",
+                        "reason": full_reason,
+                        "error": rollback_err or c2_reason,
+                        "restored_checkpoint_id": (
+                            restored_cp.state_id if restored_cp is not None else None
+                        ),
+                        "restored_checkpoint_digest": (
+                            restored_cp.digest if restored_cp is not None else None
+                        ),
+                        "restored_handle_token": (
+                            getattr(restored_cp, "handle_token", None)
+                            if restored_cp is not None
+                            else None
+                        ),
+                    },
+                    checkpoint_handle=pre_step_handle.handle_token,
+                )
+                halt_payload["terminal_state"] = TERMINAL_STATE_G_FAIL
+                halt_payload["c2_blocked"] = True
+                halt_payload["c2_score"] = 0
+                halt_payload["chain_guard"] = chain_guard_verdict.to_dict()
+                return halt_payload
 
             # Portão obrigatório de avaliação sombra pré-execução (substitui despacho direto).
             shadow_verdict: ShadowVerdict | None = None
@@ -1724,6 +1783,9 @@ class AgenticCognitiveCycle:
                         else 0
                     ),
                     "ethics_intact": self.ethics.intact(),
+                    "c2_blocked": False,
+                    "c2_score": 0,
+                    "chain_guard": chain_guard_verdict.to_dict(),
                 }
 
             # Validação obrigatória e fail-closed de mudanças de topologia multiagente sob ActionGate.
@@ -1966,6 +2028,9 @@ class AgenticCognitiveCycle:
                     else 0
                 ),
                 "ethics_intact": self.ethics.intact(),
+                "c2_blocked": False,
+                "c2_score": 0,
+                "chain_guard": chain_guard_verdict.to_dict(),
             }
         except Exception as exc:
             self._latch_halt(f"cognitive step raised an error: {exc}")
