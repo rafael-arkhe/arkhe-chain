@@ -1,0 +1,117 @@
+name: Nightly RAG Eval (Cross-Encoder ONNX)
+
+on:
+  schedule:
+    # Execução noturna diária às 05:00 UTC com modelo ONNX pinado por SHA-256
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      model_url:
+        description: "URL opcional de artefato ONNX externo (exige model_sha256)"
+        type: string
+        default: ""
+      model_sha256:
+        description: "Digest SHA-256 hexadecimal de 64 caracteres do artefato ONNX pinado"
+        type: string
+        default: ""
+      min_recall_at_1_bps:
+        description: "Limiar mínimo de recall@1 em basis points (0..10000)"
+        type: string
+        default: "9000"
+      min_mrr_bps:
+        description: "Limiar mínimo de MRR em basis points (0..10000)"
+        type: string
+        default: "9000"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-rag-eval-onnx:
+    name: RAG Eval com Cross-Encoder ONNX (ort)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EVIDENCE_DIR: nightly-rag-eval-evidence
+      CANONICAL_MODEL_SHA256: 8921accdf2171cbded9b91e8128f2eef3bafaaa015fd88eda615fafb8dc61030
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
+
+      - name: Preparar e verificar artefato ONNX pinado por SHA-256
+        shell: bash
+        env:
+          INPUT_MODEL_URL: ${{ inputs.model_url || vars.RAG_ONNX_MODEL_URL || '' }}
+          INPUT_MODEL_SHA256: ${{ inputs.model_sha256 || vars.RAG_ONNX_MODEL_SHA256 || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${EVIDENCE_DIR}"
+          MODEL_PATH="/tmp/arkhe-rag-cross-encoder.onnx"
+
+          if [[ -n "${INPUT_MODEL_URL}" ]]; then
+            if [[ -z "${INPUT_MODEL_SHA256}" ]]; then
+              echo "ERRO fail-closed: model_url informado sem model_sha256 pinado." >&2
+              exit 1
+            fi
+            curl --fail --location --silent --show-error --retry 3 "${INPUT_MODEL_URL}" -o "${MODEL_PATH}"
+            PINNED_SHA256="${INPUT_MODEL_SHA256}"
+          else
+            cargo run -p arkhe-rag --features cross-encoder-onnx --example nightly_rag_eval --locked -- \
+              --export-canonical-onnx "${MODEL_PATH}" >/dev/null
+            PINNED_SHA256="${CANONICAL_MODEL_SHA256}"
+          fi
+
+          echo "${PINNED_SHA256}  ${MODEL_PATH}" | sha256sum -c -
+          echo "MODEL_PATH=${MODEL_PATH}" >> "${GITHUB_ENV}"
+          echo "PINNED_SHA256=${PINNED_SHA256}" >> "${GITHUB_ENV}"
+
+      - name: Executar suíte completa de arkhe-rag com --features cross-encoder-onnx
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p arkhe-rag --features cross-encoder-onnx --locked \
+            2>&1 | tee "${EVIDENCE_DIR}/cargo-test-onnx.log"
+
+      - name: Executar avaliação nightly de RAG com cross-encoder ONNX
+        shell: bash
+        env:
+          MIN_RECALL_AT_1_BPS: ${{ inputs.min_recall_at_1_bps || '9000' }}
+          MIN_MRR_BPS: ${{ inputs.min_mrr_bps || '9000' }}
+        run: |
+          set -euo pipefail
+          cargo run -p arkhe-rag --features cross-encoder-onnx --example nightly_rag_eval --locked -- \
+            --model "${MODEL_PATH}" \
+            --sha256 "${PINNED_SHA256}" \
+            --min-recall-at-1-bps "${MIN_RECALL_AT_1_BPS}" \
+            --min-mrr-bps "${MIN_MRR_BPS}" \
+            --output "${EVIDENCE_DIR}/report.json"
+
+          (
+            cd "${EVIDENCE_DIR}"
+            sha256sum report.json cargo-test-onnx.log > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+
+      - name: Publicar pacote de evidências nightly de RAG Eval
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-rag-eval-onnx-${{ github.run_attempt }}
+          path: |
+            nightly-rag-eval-evidence/SHA256SUMS
+            nightly-rag-eval-evidence/report.json
+            nightly-rag-eval-evidence/cargo-test-onnx.log
+          if-no-files-found: error
+          retention-days: 30

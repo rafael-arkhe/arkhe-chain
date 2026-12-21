@@ -6,6 +6,8 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 pub mod citation;
 pub mod decoder;
 pub mod ncm_harness;
+#[cfg(feature = "cross-encoder-onnx")]
+pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
 
