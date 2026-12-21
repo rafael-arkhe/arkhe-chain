@@ -12,7 +12,9 @@ from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
     RUST_CRATE_ROOTS,
+    SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
+    check_slo_budgets_parity,
     discover_adr_files,
     discover_crates,
     parse_adr_catalog,
@@ -173,6 +175,42 @@ class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("PASS unified architecture", proc.stdout)
+
+
+class SloBudgetsParityTests(unittest.TestCase):
+    def test_slo_budgets_parity_passes_on_real_repo(self):
+        """scripts/load/slo-budgets.json deve manter paridade estrita com connectors-blueprints.json."""
+        self.assertEqual(check_slo_budgets_parity(ROOT), [])
+
+    def test_slo_budgets_parity_fails_closed_when_missing_or_permissive(self):
+        """Ausência de slo-budgets.json ou relaxamento de p95/p99 acima do blueprint deve falhar fechado."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            missing_errors = check_slo_budgets_parity(
+                ROOT, budgets_path=tmp_root / "missing-slo-budgets.json"
+            )
+            self.assertTrue(
+                any("missing budget file" in err for err in missing_errors),
+                msg=f"expected missing budget file error, got: {missing_errors}",
+            )
+
+            budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
+            budgets["connectors"]["agievm"]["p95_ms"] = 999
+            budgets["services"]["arkhe-ask"]["p99_ms"] = 9999
+            mutated = tmp_root / "slo-budgets.json"
+            mutated.write_text(json.dumps(budgets), encoding="utf-8")
+
+            errors = check_slo_budgets_parity(ROOT, budgets_path=mutated)
+            self.assertTrue(
+                any(
+                    "connectors.agievm" in err and "exceeds blueprint SLA" in err for err in errors
+                ),
+                msg=f"expected connector SLA breach error, got: {errors}",
+            )
+            self.assertTrue(
+                any("services.arkhe-ask" in err and "exceeds blueprint" in err for err in errors),
+                msg=f"expected service SLA breach error, got: {errors}",
+            )
 
 
 def test_adr_catalog_check():
