@@ -14,6 +14,9 @@ use std::{
     sync::Arc,
 };
 
+const WITNESS_ENV_VAR: &str = "ARKHE_CRM_WITNESS_PATH";
+const ERR_WITNESS_REQUIRED: &str = "ERR_WITNESS_REQUIRED";
+
 #[derive(Parser)]
 #[command(about = "Signed CRM provenance bridge, protocol v2")]
 struct Cli {
@@ -66,9 +69,12 @@ enum Command {
         policy: PathBuf,
         #[arg(long)]
         secret: PathBuf,
-        /// Caminho do arquivo de testemunha externa contra rollback do SQLite.
-        #[arg(long, env = "ARKHE_CRM_WITNESS_PATH", value_name = "PATH")]
+        /// Caminho do arquivo de testemunha externa de checkpoint (ou variável ARKHE_CRM_WITNESS_PATH).
+        #[arg(long, env = WITNESS_ENV_VAR, value_name = "PATH")]
         witness: Option<PathBuf>,
+        /// Permite abrir o SQLite sem testemunha externa apenas em desenvolvimento local.
+        #[arg(long)]
+        allow_unwitnessed_dev: bool,
     },
     /// Offline verification using an independently distributed trust policy.
     Verify {
@@ -85,9 +91,12 @@ enum Command {
         database: PathBuf,
         #[arg(long)]
         policy: PathBuf,
-        /// Caminho do arquivo de testemunha externa contra rollback do SQLite.
-        #[arg(long, env = "ARKHE_CRM_WITNESS_PATH", value_name = "PATH")]
+        /// Caminho do arquivo de testemunha externa de checkpoint (ou variável ARKHE_CRM_WITNESS_PATH).
+        #[arg(long, env = WITNESS_ENV_VAR, value_name = "PATH")]
         witness: Option<PathBuf>,
+        /// Permite abrir o SQLite sem testemunha externa apenas em desenvolvimento local.
+        #[arg(long)]
+        allow_unwitnessed_dev: bool,
     },
 }
 fn read<T: DeserializeOwned>(path: PathBuf) -> Result<T> {
@@ -100,29 +109,49 @@ fn print<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
-fn open_store(database: &Path, witness: Option<&Path>, command: &str) -> Result<Store> {
-    match witness {
-        Some(path) => {
-            anyhow::ensure!(
-                !path.as_os_str().is_empty(),
-                "caminho da testemunha externa (--witness) não pode ser vazio"
-            );
-            let witness = Arc::new(FileCheckpointWitness::new(path));
-            Store::open_with_witness(database, witness)
-        }
-        None => {
-            let warning = serde_json::json!({
-                "level": "WARN",
-                "code": "WARN_WITNESS_OMITTED",
-                "command": command,
-                "database": database.display().to_string(),
-                "env": "ARKHE_CRM_WITNESS_PATH",
-                "message": "Executando sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
-            });
-            eprintln!("{warning}");
-            Store::open(database)
-        }
+fn resolve_witness_path(cli_witness: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(path) = cli_witness {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty(),
+            "{ERR_WITNESS_REQUIRED}: caminho da testemunha externa (--witness) não pode ser vazio"
+        );
+        return Ok(Some(path));
     }
+    match std::env::var_os(WITNESS_ENV_VAR) {
+        Some(value) => {
+            anyhow::ensure!(
+                !value.is_empty() && !value.to_string_lossy().trim().is_empty(),
+                "{ERR_WITNESS_REQUIRED}: variável {WITNESS_ENV_VAR} não pode ser vazia"
+            );
+            Ok(Some(PathBuf::from(value)))
+        }
+        None => Ok(None),
+    }
+}
+fn open_store_with_policy(
+    database: &Path,
+    witness_path: Option<PathBuf>,
+    allow_unwitnessed: bool,
+    command: &str,
+) -> Result<Store> {
+    if let Some(path) = resolve_witness_path(witness_path)? {
+        let witness = Arc::new(FileCheckpointWitness::new(path));
+        return Store::open_with_witness(database, witness);
+    }
+    anyhow::ensure!(
+        allow_unwitnessed,
+        "{ERR_WITNESS_REQUIRED}: --witness ou {WITNESS_ENV_VAR} é obrigatório em modo fail-closed (use --allow-unwitnessed-dev apenas em desenvolvimento local)"
+    );
+    let warning = serde_json::json!({
+        "level": "WARN",
+        "code": "WARN_WITNESS_OMITTED",
+        "command": command,
+        "database": database.display().to_string(),
+        "env": WITNESS_ENV_VAR,
+        "message": "Executando em modo --allow-unwitnessed-dev sem testemunha externa (--witness / ARKHE_CRM_WITNESS_PATH); rollback completo do banco SQLite não será detectado."
+    });
+    eprintln!("{warning}");
+    Store::open(database)
 }
 fn main() -> Result<()> {
     match Cli::parse().command {
@@ -188,19 +217,15 @@ fn main() -> Result<()> {
             policy,
             secret,
             witness,
+            allow_unwitnessed_dev,
         } => {
             let policy: Policy = read(policy)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            print(
-                &open_store(&database, witness.as_deref(), "anchor")?.anchor(
-                    read(input)?,
-                    &policy,
-                    &key(secret)?,
-                    now,
-                )?,
-            )?;
+            let mut store =
+                open_store_with_policy(&database, witness, allow_unwitnessed_dev, "anchor")?;
+            print(&store.anchor(read(input)?, &policy, &key(secret)?, now)?)?;
         }
         Command::Verify { proof, policy } => {
             v2::verify(&read::<Bundle>(proof)?, &read::<Policy>(policy)?)?;
@@ -211,10 +236,12 @@ fn main() -> Result<()> {
             database,
             policy,
             witness,
-        } => print(
-            &open_store(&database, witness.as_deref(), "export")?
-                .export(&event_id, &read::<Policy>(policy)?)?,
-        )?,
+            allow_unwitnessed_dev,
+        } => {
+            let store =
+                open_store_with_policy(&database, witness, allow_unwitnessed_dev, "export")?;
+            print(&store.export(&event_id, &read::<Policy>(policy)?)?)?;
+        }
     }
     Ok(())
 }

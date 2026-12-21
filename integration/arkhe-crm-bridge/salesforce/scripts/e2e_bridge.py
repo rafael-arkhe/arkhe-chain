@@ -93,6 +93,8 @@ def main():
                     request,
                     "--database",
                     root / "bridge.db",
+                    "--witness",
+                    root / "bridge.witness.json",
                     "--policy",
                     policy,
                     "--secret",
