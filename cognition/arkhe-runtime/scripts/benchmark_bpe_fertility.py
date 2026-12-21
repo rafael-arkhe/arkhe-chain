@@ -326,14 +326,13 @@ def run_bpe_fertility_benchmark(
         selected_vocab_size=chosen_vocab,
         model_scale_billions=model_scale_billions,
     )
-    canonical_report = report.to_canonical_dict()
     winner_measured_report = measured_reports_by_vocab[chosen_vocab]
     spec = report.selected_tokenizer_spec(
         max_pt_br_fertility=max_pt_br_fertility,
         require_measured=True,
-        measured_report=winner_measured_report,
         require_single_digit_split=require_single_digit_split,
     )
+    canonical_report = report.to_canonical_dict()
     canonical_report["selected_tokenizer_spec"] = spec.to_canonical_dict()
     canonical_report["measured_fertility_report"] = winner_measured_report.to_canonical_dict()
 
@@ -386,8 +385,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ci-check",
         action="store_true",
         help=(
-            "Executa verificação rápida de CI em diretório temporário, validando "
-            "measured_from_report=True, fertility_report_digest e single_digit_split_rate."
+            "Executa verificação autocontida de CI em diretório temporário (quando --output-dir "
+            "não é informado) e valida o FrozenBpeTokenizerSpec medido fail-closed."
         ),
     )
     parser.add_argument(
@@ -419,7 +418,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--min-frequency",
         type=int,
         default=None,
-        help="Frequência mínima de fusão BPE passada ao BpeTrainer (padrão: 2; 1 em --ci-check).",
+        help="Frequência mínima de fusão BPE passada ao BpeTrainer (padrão: 2; em --ci-check: 1).",
     )
     return parser
 
@@ -428,50 +427,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do benchmark comparativo de fertilidade BPE."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if not args.ci_check and args.output_dir is None:
-        parser.error("Informe --output-dir ou execute com --ci-check.")
+    if args.output_dir is None and not args.ci_check:
+        parser.error("--output-dir é obrigatório quando --ci-check não é informado.")
 
     vocab_sizes = (
         tuple(args.vocab_sizes)
         if args.vocab_sizes is not None
         else ((32_000, 64_000) if args.ci_check else DEFAULT_BENCHMARK_VOCAB_SIZES)
     )
-    min_frequency = (
+    resolved_min_frequency = (
         args.min_frequency if args.min_frequency is not None else (1 if args.ci_check else 2)
     )
 
-    if args.ci_check and args.output_dir is None:
-        with tempfile.TemporaryDirectory(prefix="arkhe_bpe_ci_check_") as tmp_dir:
-            report, spec, _artifacts = run_bpe_fertility_benchmark(
-                shard_paths=args.shards,
-                output_dir=Path(tmp_dir),
-                corpus_path=args.corpus,
-                corpus_id=args.corpus_id,
-                vocab_sizes=vocab_sizes,
-                model_scale_billions=args.model_scale_billions,
-                selected_vocab_size=args.selected_vocab_size,
-                max_pt_br_fertility=args.max_pt_br_fertility,
-                min_frequency=min_frequency,
-            )
-    else:
+    def _run_with_dir(target_dir: Path) -> TokenizerFertilityBenchmarkReport:
         report, spec, _artifacts = run_bpe_fertility_benchmark(
             shard_paths=args.shards,
-            output_dir=args.output_dir,
+            output_dir=target_dir,
             corpus_path=args.corpus,
             corpus_id=args.corpus_id,
             vocab_sizes=vocab_sizes,
             model_scale_billions=args.model_scale_billions,
             selected_vocab_size=args.selected_vocab_size,
             max_pt_br_fertility=args.max_pt_br_fertility,
-            min_frequency=min_frequency,
+            min_frequency=resolved_min_frequency,
         )
+        if not spec.measured_from_report or spec.fertility_report_digest is None:
+            raise ExperimentContractError(
+                "Spec emitido pelo benchmark deve conter relatório medido íntegro.",
+                reason="unmeasured_tokenizer_fertility",
+                invariant="F0-I03",
+            )
+        return report
 
-    if not spec.measured_from_report or spec.fertility_report_digest is None:
-        raise ExperimentContractError(
-            "Spec emitido pelo benchmark deve conter relatório medido íntegro.",
-            reason="unmeasured_tokenizer_fertility",
-            invariant="F0-I03",
-        )
+    if args.output_dir is None:
+        with tempfile.TemporaryDirectory(prefix="arkhe-bpe-fertility-ci-") as tmp_dir:
+            report = _run_with_dir(Path(tmp_dir))
+    else:
+        report = _run_with_dir(args.output_dir)
     print(json.dumps(report.to_canonical_dict(), sort_keys=True, ensure_ascii=False, indent=2))
     return 0
 

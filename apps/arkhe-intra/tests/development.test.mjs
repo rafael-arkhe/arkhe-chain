@@ -217,3 +217,90 @@ test('desenvolvimento page formats native challenge expiration with explicit pt-
     'desenvolvimento/page.tsx must not call toLocale*String without locale or with en-US',
   );
 });
+
+test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value', async () => {
+  const { readValidatedPemFile } = await import('../lib/client.ts');
+
+  // 1. Contrato puro readValidatedPemFile: aceita até 2 KiB, rejeita excesso, ausência e erro de leitura
+  const pemContent = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n';
+  assert.equal(
+    await readValidatedPemFile({ size: 2048, text: async () => pemContent }),
+    pemContent,
+    'arquivo PEM de exatamente 2048 bytes deve ser aceito',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile({ size: 2049, text: async () => pemContent }),
+    /Selecione uma chave PEM de até 2 KiB\./,
+    'arquivo PEM acima de 2048 bytes deve ser rejeitado com erro explícito',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile({ size: 129, text: async () => pemContent }, 128),
+    /Selecione uma chave PEM de até 2 KiB\./,
+    'limite customizado maxBytes deve ser respeitado',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile(null),
+    /Selecione uma chave PEM de até 2 KiB\./,
+    'arquivo ausente deve ser rejeitado com erro explícito',
+  );
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: 64,
+        text: async () => {
+          throw new Error('EIO');
+        },
+      }),
+    /Selecione uma chave PEM de até 2 KiB\./,
+    'falha de leitura do arquivo PEM deve ser rejeitada com erro explícito',
+  );
+
+  // 2. Consumidor app/desenvolvimento/page.tsx: handler único handlePemFileChange com try/catch/finally e reset do input
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/desenvolvimento/page.tsx deve importar readValidatedPemFile de @/lib/client',
+  );
+
+  const handlerMatch = pageSource.match(
+    /async function handlePemFileChange\s*\([\s\S]*?\n  \}/,
+  );
+  assert.ok(handlerMatch, 'app/desenvolvimento/page.tsx deve definir async function handlePemFileChange(event, onLoaded)');
+  const handlerSource = handlerMatch[0];
+  assert.match(handlerSource, /\breadValidatedPemFile\s*\(/, 'handlePemFileChange deve delegar validação/leitura para readValidatedPemFile');
+  assert.match(handlerSource, /\btry\s*\{/, 'handlePemFileChange deve usar try');
+  assert.match(handlerSource, /\bcatch\b/, 'handlePemFileChange deve tratar erros em catch');
+  assert.match(handlerSource, /\bfinally\s*\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]\s*;/, "handlePemFileChange deve sempre resetar event.target.value = '' em finally");
+  assert.match(handlerSource, /setError\(['"]['"]\)/, "handlePemFileChange deve limpar erro anterior com setError('') em sucesso");
+  assert.match(
+    handlerSource,
+    /setError\(['"]Selecione uma chave PEM de até 2 KiB\.['"]\)/,
+    "handlePemFileChange deve reportar setError('Selecione uma chave PEM de até 2 KiB.') em falha",
+  );
+  assert.match(handlerSource, /onLoaded\(['"]['"]\)/, "handlePemFileChange deve limpar a chave carregada com onLoaded('') em falha");
+
+  // Ambos os inputs devem usar handlePemFileChange
+  assert.match(
+    pageSource,
+    /id="development-key"[\s\S]{0,220}onChange=\{event => void handlePemFileChange\(event,\s*setGovernancePem\)\}/,
+    '#development-key deve usar handlePemFileChange(event, setGovernancePem)',
+  );
+  assert.match(
+    pageSource,
+    /id="native-preview-key"[\s\S]{0,220}onChange=\{event => void handlePemFileChange\(event,\s*setReviewerPem\)\}/,
+    '#native-preview-key deve usar handlePemFileChange(event, setReviewerPem)',
+  );
+
+  // Handlers inline divergentes antigos devem ter sido removidos
+  assert.doesNotMatch(
+    pageSource,
+    /file\.text\(\)\.then\(setGovernancePem\)/,
+    'handler inline antigo de #development-key deve ser removido',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /file\.text\(\)\.then\(setReviewerPem\)/,
+    'handler inline antigo de #native-preview-key deve ser removido',
+  );
+});

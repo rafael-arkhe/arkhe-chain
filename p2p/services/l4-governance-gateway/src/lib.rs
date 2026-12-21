@@ -4,7 +4,10 @@ pub mod keystore;
 pub mod replay_store;
 pub mod service;
 
-pub use arkhe_governance_journal::SlhDsaContingencyEntry;
+pub use arkhe_governance_journal::{
+    SlhDsaContingencyCanonicalPayload, SlhDsaContingencyEntry, SlhDsaContingencyTrustPolicy,
+    SlhDsaEmergencyRotationParams, SLH_DSA_CONTINGENCY_PAYLOAD_DOMAIN,
+};
 pub use http::{build_router, ErrorResponse, HealthResponse, HttpGatewayState};
 pub use journal_actor::{
     JournalActorError, RecordGatewayEventRequest, RecordSlhDsaEmergencyRotationRequest,

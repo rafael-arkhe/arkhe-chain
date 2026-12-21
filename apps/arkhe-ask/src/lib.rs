@@ -278,11 +278,18 @@ async fn orchestrate_outbox_and_custody(
     // eliminando commits órfãos em caso de indisponibilidade do PostgreSQL.
     let mut outbox_event_id: Option<String> = None;
     if let Some(journal) = &state.journal {
-        match journal
-            .record_with_receipt_and_custody(&response.citation_proof)
-            .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
-            .await
-        {
+        let enqueue_res = if let Some((_, _, saga_id)) = custody_plan.as_ref() {
+            journal
+                .record_pending_saga_with_receipt(&response.citation_proof, saga_id)
+                .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
+                .await
+        } else {
+            journal
+                .record_with_receipt_and_custody(&response.citation_proof)
+                .instrument(tracing::info_span!("arkhe.ask.proof.enqueue"))
+                .await
+        };
+        match enqueue_res {
             Ok((receipt_id, proof)) => {
                 if !receipt_id.is_empty() {
                     outbox_event_id = Some(receipt_id.clone());
@@ -292,30 +299,6 @@ async fn orchestrate_outbox_and_custody(
             }
             Err(err) => {
                 tracing::error!(error = %err, "verified outbox persistence failed");
-                return Err(("proof_journal_unavailable", None));
-            }
-        }
-
-        if let (Some(event_id), Some((_, _, saga_id))) =
-            (outbox_event_id.as_deref(), custody_plan.as_ref())
-        {
-            if let Err(err) = journal
-                .record_saga_transition(
-                    tenant,
-                    event_id,
-                    saga_id,
-                    events::SagaState::PendingCustody,
-                    None,
-                    None,
-                )
-                .await
-            {
-                tracing::error!(
-                    saga_id = %saga_id,
-                    event_id = %event_id,
-                    error = %err,
-                    "failed to record PendingCustody Saga intent before custody commit"
-                );
                 return Err(("proof_journal_unavailable", None));
             }
         }
@@ -343,7 +326,7 @@ async fn orchestrate_outbox_and_custody(
                 if let (Some(journal), Some(event_id)) =
                     (&state.journal, outbox_event_id.as_deref())
                 {
-                    let _ = journal
+                    if let Err(persist_err) = journal
                         .record_saga_transition(
                             tenant,
                             event_id,
@@ -352,7 +335,25 @@ async fn orchestrate_outbox_and_custody(
                             None,
                             Some("custody_commit_failed"),
                         )
-                        .await;
+                        .await
+                    {
+                        events::record_saga_persistence_error(
+                            "ask_custody_commit",
+                            events::SagaState::CompensationRequired,
+                        );
+                        tracing::error!(
+                            saga_id = %saga_id,
+                            event_id = %event_id,
+                            target_state = %events::SagaState::CompensationRequired,
+                            traceparent = %traceparent,
+                            error = %persist_err,
+                            "falha ao persistir transição Saga compensation_required após erro em custody.commit"
+                        );
+                        return Err((
+                            "custody_service_unavailable",
+                            Some(format!("saga_transition_persist_failed: {persist_err}")),
+                        ));
+                    }
                 }
                 return Err(("custody_service_unavailable", None));
             }
@@ -405,7 +406,7 @@ async fn orchestrate_outbox_and_custody(
                         events::SagaState::CompensationRequired
                     }
                 };
-                let _ = journal
+                if let Err(persist_err) = journal
                     .record_saga_transition(
                         tenant,
                         event_id,
@@ -414,7 +415,23 @@ async fn orchestrate_outbox_and_custody(
                         Some(&receipt.receipt_id),
                         Some("outbox_commit_update_failed"),
                     )
-                    .await;
+                    .await
+                {
+                    events::record_saga_persistence_error("ask_outbox_reconcile", terminal_state);
+                    tracing::error!(
+                        saga_id = %saga_id,
+                        event_id = %event_id,
+                        custody_receipt_id = %receipt.receipt_id,
+                        target_state = %terminal_state,
+                        traceparent = %traceparent,
+                        error = %persist_err,
+                        "falha ao persistir transição Saga terminal após reconciliação de compensação"
+                    );
+                    return Err((
+                        "proof_journal_unavailable",
+                        Some(format!("saga_transition_persist_failed: {persist_err}")),
+                    ));
+                }
                 return Err(("proof_journal_unavailable", None));
             }
         }
@@ -1044,5 +1061,144 @@ mod probe_tests {
         assert_eq!(body["postgres"], "unavailable");
         // Ensure no credentials or connection strings leak in the response body.
         assert!(!body.to_string().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn saga_transition_persistence_failure_is_propagated_and_counted() {
+        use crate::custody_client::CustodyClient;
+        use crate::events::{ProofJournal, SagaState, SAGA_PERSISTENCE_ERRORS_METRIC};
+        use crate::pipeline::{AskResponse, CitationProof};
+        use crate::providers::invariant::{
+            ChunkEvidence, InclusionProof, SignedSnapshotCheckpoint,
+        };
+        use arkhe_core::Digest32;
+        use arkhe_custody::bundle::{
+            CustodyCommitRequest, CustodyCommitResponse, CustodyCompensateRequest,
+            CustodyCompensateResponse, MultiRailCustodyBundle,
+        };
+        use async_trait::async_trait;
+
+        struct FailingSagaTransitionJournal;
+
+        #[async_trait]
+        impl ProofJournal for FailingSagaTransitionJournal {
+            async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
+                Ok("evt-saga-persist-fail".into())
+            }
+
+            async fn record_saga_transition(
+                &self,
+                _tenant_id: &str,
+                _event_id: &str,
+                _saga_id: &str,
+                state: SagaState,
+                _custody_receipt_id: Option<&str>,
+                _compensation_reason: Option<&str>,
+            ) -> Result<(), String> {
+                if state == SagaState::CompensationRequired {
+                    return Err("pg write timeout during compensation_required".into());
+                }
+                Ok(())
+            }
+        }
+
+        struct FailingCustodyCommitClient;
+
+        #[async_trait]
+        impl CustodyClient for FailingCustodyCommitClient {
+            async fn commit(
+                &self,
+                _req: &CustodyCommitRequest,
+            ) -> Result<CustodyCommitResponse, String> {
+                Err("custody unavailable".into())
+            }
+
+            async fn get_proof(
+                &self,
+                _tenant_id: &str,
+                _receipt_id: &str,
+            ) -> Result<Option<MultiRailCustodyBundle>, String> {
+                Ok(None)
+            }
+
+            async fn compensate(
+                &self,
+                _tenant_id: &str,
+                _receipt_id: &str,
+                _req: &CustodyCompensateRequest,
+            ) -> Result<CustodyCompensateResponse, String> {
+                Err("not expected".into())
+            }
+        }
+
+        let state = AppState {
+            journal: Some(Arc::new(FailingSagaTransitionJournal)),
+            receipt_store: None,
+            custody: Some(Arc::new(FailingCustodyCommitClient)),
+            pipeline: Arc::new(AskPipeline::new(
+                Box::new(crate::providers::InMemoryStore { chunks: vec![] }),
+                Box::new(crate::providers::EchoProvider),
+            )),
+            stream_concurrency: Arc::new(Semaphore::new(1)),
+            stream_queue_timeout: Duration::from_secs(1),
+        };
+        let mut response = AskResponse {
+            answer: "Grounded answer".into(),
+            claims: vec![],
+            citation_proof: CitationProof {
+                tenant_id: "tenant-a".into(),
+                evidence_ids: vec!["e1".into()],
+                record_digest: Digest32::blake3(b"AKG:TEST\0", b"saga-persist-err"),
+            },
+            chunk_evidence: vec![ChunkEvidence {
+                tenant_id: "tenant-a".into(),
+                id: "e1".into(),
+                text: "Grounded evidence".into(),
+                content_digest: Digest32::blake3(b"AKG:TEST\0", b"e1"),
+                inclusion_proof: InclusionProof {
+                    root: [7u8; 32],
+                    leaf_index: 0,
+                    leaf_count: 1,
+                    proof: arkhe_wormgraph::akg_mmr::InclusionProof {
+                        profile: arkhe_wormgraph::akg_mmr::PROFILE_ID.to_string(),
+                        leaf_index: 0,
+                        total_leaves: 1,
+                        hashes: vec![],
+                        directions: vec![],
+                    },
+                },
+                snapshot_checkpoint: Some(SignedSnapshotCheckpoint {
+                    version: 1,
+                    tenant_id: "tenant-a".into(),
+                    snapshot_id: "snap-1".into(),
+                    mmr_root: [7u8; 32],
+                    leaf_count: 1,
+                    issued_at: 1_770_000_000,
+                    key_id: "k1".into(),
+                    signature_hex: "00".repeat(64),
+                }),
+            }],
+            custody_proof: None,
+            custody_receipt_id: None,
+            custody_receipt: None,
+        };
+
+        let err = orchestrate_outbox_and_custody(&state, "tenant-a", "query", &mut response)
+            .await
+            .expect_err("falha de persistência Saga deve propagar erro explícito");
+        assert_eq!(err.0, "custody_service_unavailable");
+        let detail = err
+            .1
+            .expect("erro de persistência Saga não pode ser descartado silenciosamente");
+        assert!(
+            detail.contains("saga_transition_persist_failed"),
+            "detalhe esperado mencionando saga_transition_persist_failed, obtido: {detail}"
+        );
+
+        let rendered = arkhe_observability::render_metrics();
+        assert!(
+            rendered.contains(SAGA_PERSISTENCE_ERRORS_METRIC),
+            "métrica {SAGA_PERSISTENCE_ERRORS_METRIC} deve ser incrementada:\n{rendered}"
+        );
     }
 }

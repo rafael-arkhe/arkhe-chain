@@ -345,3 +345,57 @@ fn test_fips204_lengths_and_forgery_rejection() {
     };
     assert_eq!(verify(&signed, &long_pk, &expect), Err(Error::PublicKey));
 }
+
+#[test]
+fn test_afir_retrieval_vectors_example_matches_golden_vector() {
+    let expected =
+        include_str!("../../../../../tests/vectors/afir_retrieval_v1.json").replace("\r\n", "\n");
+
+    let output = std::process::Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "run",
+            "--locked",
+            "--offline",
+            "--quiet",
+            "-p",
+            "arkhe-afir",
+            "--example",
+            "afir_retrieval_vectors",
+        ])
+        .output()
+        .expect("failed to execute afir_retrieval_vectors example");
+
+    assert!(
+        output.status.success(),
+        "afir_retrieval_vectors exited with {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let actual = String::from_utf8(output.stdout).expect("example output must be valid UTF-8");
+    assert_eq!(
+        actual, expected,
+        "afir_retrieval_vectors output drifted from canonical tests/vectors/afir_retrieval_v1.json"
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&actual).expect("golden vector must be valid JSON");
+    assert_eq!(parsed["status"], "PASS");
+    assert_eq!(parsed["profile"], "AFIR_RETRIEVAL_MLDSA65_V1");
+    assert_eq!(parsed["signed_wire_bytes"], SIGNED_LEN);
+
+    let seed_hex = parsed["seed_hex"]
+        .as_str()
+        .expect("seed_hex must be a string");
+    let seed_bytes: [u8; 32] = hex::decode(seed_hex)
+        .expect("seed_hex must be valid hex")
+        .try_into()
+        .expect("seed_hex must decode to 32 bytes");
+    let expected_pk_hex = hex::encode(&MlDsa65KeyPair::from_seed(&seed_bytes).public.key_bytes);
+    let actual_pk_hex = parsed["public_key_hex"]
+        .as_str()
+        .expect("public_key_hex must be a string");
+    assert_eq!(actual_pk_hex.len(), PUBLIC_KEY_LEN * 2);
+    assert_eq!(actual_pk_hex, expected_pk_hex);
+}
