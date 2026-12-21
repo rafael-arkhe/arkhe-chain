@@ -2657,6 +2657,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-governance",
  "arkhe-verify-core",
+ "async-trait",
  "ed25519-dalek",
  "hex",
  "llguidance",

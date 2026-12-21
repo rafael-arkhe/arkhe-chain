@@ -9,6 +9,7 @@ arkhe-agi-invariant-plane = { workspace = true }
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
