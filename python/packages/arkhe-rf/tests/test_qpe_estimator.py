@@ -1,6 +1,7 @@
 """Testes do QPE com ruído de frequência de plasma (DPDM)."""
 
 import pytest
+
 from arkhe_rf import QISKIT_OK
 from arkhe_rf.qpe_estimator import (  # noqa: E402
     add_plasma_phase_noise,

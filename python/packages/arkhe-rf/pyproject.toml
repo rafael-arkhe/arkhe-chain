@@ -20,13 +20,12 @@ quantum = ["qiskit>=2.0", "scikit-learn>=1.3"]
 dashboard = ["streamlit>=1.30"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 scripts = []
-[tool.setuptools]
-packages = ["arkhe_rf"]
-package-dir = { "arkhe_rf" = "." }
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src"]
 addopts = "-q"
 
 [tool.ruff]

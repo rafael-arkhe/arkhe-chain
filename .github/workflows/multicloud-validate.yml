@@ -4,6 +4,16 @@ on:
     paths:
       - 'ops/multicloud/**'
       - 'ops/verification/kubernetes/admission-policy/**'
+      - 'ops/enterprise/**'
+      - 'ops/otel/**'
+      - 'ops/prometheus/**'
+      - 'ops/jobplan/docker-compose.yml'
+      - 'ops/solana-swap-firewall/docker-compose.yml'
+      - 'ops/**/*.sh'
+      - 'deploy/federation/docker-compose.yml'
+      - 'deploy/**/*.sh'
+      - 'docker-compose.yml'
+      - 'testnet/docker-compose.yml'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
       - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
@@ -59,6 +69,31 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install -r ops/multicloud/evidence/requirements.txt
       - run: python -m unittest discover -s ops/multicloud/tests -v
+      - name: Validate Compose manifests, shell scripts, and Envoy config
+        shell: bash
+        run: |
+          set -euo pipefail
+          for compose_file in \
+            docker-compose.yml \
+            ops/jobplan/docker-compose.yml \
+            deploy/federation/docker-compose.yml \
+            ops/solana-swap-firewall/docker-compose.yml \
+            testnet/docker-compose.yml; do
+            ARKHE_POSTGRES_PASSWORD=ci \
+            ARKHE_RUNTIME_DATABASE_URL=postgres://u:p@postgres/arkhe \
+            ARKHE_API_TOKEN=ci \
+            ARKHE_GRAFANA_PASSWORD=ci \
+            ARKHE_SOLANA_SWAP_TOKEN=ci \
+            docker compose -f "$compose_file" config -q
+          done
+          while IFS= read -r script; do
+            sh -n "$script"
+          done < <(find ops deploy -type f -name '*.sh' | sort)
+          if command -v envoy >/dev/null 2>&1; then
+            envoy --mode validate -c ops/otel/envoy.yaml
+          else
+            python -m unittest ops.multicloud.tests.test_infra_manifests.InfraManifestTests.test_envoy_config_structure_and_cluster_references -v
+          fi
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with: { toolchain: "1.100.1", components: rustfmt }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -102,6 +137,9 @@ jobs:
               echo "FAIL: ExternalSecret unexpectedly rendered when externalSecrets.enabled=false" >&2
               exit 1
             fi
+            helm lint "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true
+            helm template arkhe-ask "$chart" -f "$chart/values-$cloud.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true > "/tmp/arkhe-$cloud-hpa.yaml"
+            grep -q "kind: HorizontalPodAutoscaler" "/tmp/arkhe-$cloud-hpa.yaml"
             helm lint "$chart" -f "$chart/values-$cloud.yaml" \
               --set image.repository=example/arkhe \
               --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -172,6 +210,11 @@ jobs:
           # Negative check: wildcard identity MUST fail helm template
           if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set 'admissionPolicy.authorities[0].keyless.identities[0].subject=https://github.com/rafael-arkhe/*' >/dev/null 2>&1; then
             echo "FAIL: helm template unexpectedly accepted wildcard identity" >&2
+            exit 1
+          fi
+          # Negative check: autoscaling with maxReplicas < minReplicas MUST fail helm template
+          if helm template arkhe-ask "$chart" -f "$chart/values-aws.yaml" --set image.repository=example/arkhe --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set configSecret=arkhe-runtime --set autoscaling.enabled=true --set autoscaling.minReplicas=5 --set autoscaling.maxReplicas=3 >/dev/null 2>&1; then
+            echo "FAIL: helm template unexpectedly accepted maxReplicas < minReplicas" >&2
             exit 1
           fi
       - name: Validate arkhe-ray-cluster GPU and CPU Helm chart profiles

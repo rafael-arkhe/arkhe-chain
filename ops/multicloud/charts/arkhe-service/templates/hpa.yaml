@@ -1,0 +1,55 @@
+{{- if .Values.autoscaling.enabled }}
+{{- $name := .Release.Name -}}
+{{- $minReplicas := int .Values.autoscaling.minReplicas -}}
+{{- $maxReplicas := int .Values.autoscaling.maxReplicas -}}
+{{- if lt $minReplicas 1 }}
+{{- fail (printf "autoscaling.minReplicas must be >= 1 when autoscaling.enabled=true (got %d)" $minReplicas) }}
+{{- end }}
+{{- if lt $maxReplicas $minReplicas }}
+{{- fail (printf "autoscaling.maxReplicas (%d) must be >= autoscaling.minReplicas (%d)" $maxReplicas $minReplicas) }}
+{{- end }}
+{{- $hasCpu := not (empty .Values.autoscaling.targetCPUUtilizationPercentage) -}}
+{{- $hasMemory := not (empty .Values.autoscaling.targetMemoryUtilizationPercentage) -}}
+{{- if and (not $hasCpu) (not $hasMemory) }}
+{{- fail "autoscaling requires at least one of targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage" }}
+{{- end }}
+{{- $stabilizationWindow := 300 -}}
+{{- if hasKey .Values.autoscaling "scaleDownStabilizationWindowSeconds" -}}
+  {{- if not (kindIs "invalid" .Values.autoscaling.scaleDownStabilizationWindowSeconds) -}}
+    {{- $stabilizationWindow = int .Values.autoscaling.scaleDownStabilizationWindowSeconds -}}
+  {{- end -}}
+{{- end }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $minReplicas }}
+  maxReplicas: {{ $maxReplicas }}
+  metrics:
+    {{- if $hasCpu }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ int .Values.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if $hasMemory }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ int .Values.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: {{ $stabilizationWindow }}
+{{- end }}
