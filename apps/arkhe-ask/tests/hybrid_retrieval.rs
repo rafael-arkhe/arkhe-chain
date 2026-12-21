@@ -282,3 +282,223 @@ async fn pipeline_enforces_signed_snapshot_checkpoint_before_trusting_mmr_root()
         .verify_with_checkpoint("a", &trust)
         .unwrap();
 }
+
+#[test]
+fn test_pgvector_hnsw_ef_search_bound_and_applied() {
+    use arkhe_ask::pipeline::Embedder;
+    use arkhe_ask::providers::pgvector::{
+        PgVectorSearchConfig, PgVectorStore, CHUNKS_PARTITION_ROW_THRESHOLD,
+        DEFAULT_HNSW_EF_SEARCH, ENV_PGVECTOR_EF_SEARCH, MAX_HNSW_EF_SEARCH, MIN_HNSW_EF_SEARCH,
+    };
+    use std::sync::{Arc, Mutex};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct DummyEmbedder;
+    #[async_trait]
+    impl Embedder for DummyEmbedder {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, String> {
+            Ok(vec![0.0; 1536])
+        }
+    }
+
+    // Limites fail-closed de hnsw.ef_search.
+    assert_eq!(
+        PgVectorSearchConfig::default().ef_search(),
+        DEFAULT_HNSW_EF_SEARCH
+    );
+    assert_eq!(DEFAULT_HNSW_EF_SEARCH, 40);
+    assert!(PgVectorSearchConfig::new(0).is_err());
+    assert!(PgVectorSearchConfig::new(MAX_HNSW_EF_SEARCH + 1).is_err());
+    assert_eq!(
+        PgVectorSearchConfig::new(MIN_HNSW_EF_SEARCH)
+            .unwrap()
+            .ef_search(),
+        1
+    );
+    assert_eq!(
+        PgVectorSearchConfig::new(MAX_HNSW_EF_SEARCH)
+            .unwrap()
+            .ef_search(),
+        1000
+    );
+
+    let cfg_128 = PgVectorSearchConfig::new(128).unwrap();
+    let lazy = PgVectorStore::lazy(
+        "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe".into(),
+        Arc::new(DummyEmbedder),
+    )
+    .with_search_config(cfg_128);
+    assert_eq!(lazy.search_config(), cfg_128);
+
+    // Parsing via variável de ambiente ARKHE_ASK_PGVECTOR_EF_SEARCH.
+    {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var(ENV_PGVECTOR_EF_SEARCH).ok();
+
+        std::env::remove_var(ENV_PGVECTOR_EF_SEARCH);
+        assert_eq!(
+            PgVectorSearchConfig::from_env().unwrap().ef_search(),
+            DEFAULT_HNSW_EF_SEARCH
+        );
+
+        std::env::set_var(ENV_PGVECTOR_EF_SEARCH, " 128 ");
+        assert_eq!(PgVectorSearchConfig::from_env().unwrap().ef_search(), 128);
+
+        for invalid in ["0", "1001", "-10", "nao-numerico"] {
+            std::env::set_var(ENV_PGVECTOR_EF_SEARCH, invalid);
+            assert!(
+                PgVectorSearchConfig::from_env().is_err(),
+                "esperado erro fail-closed para {ENV_PGVECTOR_EF_SEARCH}={invalid:?}"
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var(ENV_PGVECTOR_EF_SEARCH, v),
+            None => std::env::remove_var(ENV_PGVECTOR_EF_SEARCH),
+        }
+    }
+
+    // Gatilho objetivo de particionamento HASH(tenant_id) > 5M linhas e métrica Prometheus.
+    assert_eq!(CHUNKS_PARTITION_ROW_THRESHOLD, 5_000_000);
+    arkhe_ask::telemetry::record_chunks_table_rows(CHUNKS_PARTITION_ROW_THRESHOLD + 1);
+    let rendered = arkhe_observability::render_metrics();
+    assert!(
+        rendered.contains("arkhe_ask_chunks_table_rows"),
+        "métrica arkhe_ask_chunks_table_rows ausente em /metrics: {rendered}"
+    );
+
+    // Verificação estática do contrato de limpeza de schema (sem índices redundantes e colunas órfãs).
+    let drop_pending =
+        include_str!("../migrations/20261220000013_outbox_drop_pending_idx_concurrently.sql");
+    let drop_claimable =
+        include_str!("../migrations/20261220000014_outbox_drop_claimable_idx_concurrently.sql");
+    let drop_columns =
+        include_str!("../migrations/20261220000015_outbox_drop_orphan_lease_columns.sql");
+    assert_eq!(
+        drop_pending.lines().next(),
+        Some("-- no-transaction"),
+        "migração 013 com DROP INDEX CONCURRENTLY deve iniciar com `-- no-transaction`"
+    );
+    assert_eq!(
+        drop_claimable.lines().next(),
+        Some("-- no-transaction"),
+        "migração 014 com DROP INDEX CONCURRENTLY deve iniciar com `-- no-transaction`"
+    );
+    assert!(drop_pending.contains("DROP INDEX CONCURRENTLY IF EXISTS ask_verified_pending_idx"));
+    assert!(drop_claimable
+        .contains("DROP INDEX CONCURRENTLY IF EXISTS ask_verified_outbox_claimable_idx"));
+    assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_expires_at"));
+    assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_owner"));
+}
+
+#[tokio::test]
+#[ignore = "requires live pgvector PostgreSQL via DATABASE_URL; uses an isolated temporary schema"]
+async fn pgvector_hnsw_ef_search_and_outbox_schema_cleanup_live() {
+    use arkhe_ask::pipeline::Embedder;
+    use arkhe_ask::providers::pgvector::{PgVectorSearchConfig, PgVectorStore};
+    use std::sync::Arc;
+
+    struct FixtureEmbedder;
+    #[async_trait]
+    impl Embedder for FixtureEmbedder {
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, String> {
+            let mut vector = vec![0.0; 1536];
+            vector[0] = 1.0;
+            Ok(vector)
+        }
+    }
+
+    let (journal, admin, schema) = support::fixture().await;
+
+    // 1. Verifica no catálogo real do PostgreSQL que os 2 índices redundantes foram removidos
+    //    e apenas ask_verified_claimable_idx permanece ativo em ask_verified_outbox.
+    let indexes: Vec<(String,)> = sqlx::query_as(
+        "SELECT indexname FROM pg_indexes \
+         WHERE schemaname = $1 AND tablename = 'ask_verified_outbox' \
+         ORDER BY indexname",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let index_names: Vec<&str> = indexes.iter().map(|(n,)| n.as_str()).collect();
+    assert!(
+        !index_names.contains(&"ask_verified_pending_idx"),
+        "índice redundante ask_verified_pending_idx ainda presente: {index_names:?}"
+    );
+    assert!(
+        !index_names.contains(&"ask_verified_outbox_claimable_idx"),
+        "índice redundante ask_verified_outbox_claimable_idx ainda presente: {index_names:?}"
+    );
+    assert!(
+        index_names.contains(&"ask_verified_claimable_idx"),
+        "índice canônico ask_verified_claimable_idx ausente: {index_names:?}"
+    );
+
+    // 2. Verifica que as colunas órfãs lease_expires_at e lease_owner foram removidas,
+    //    mantendo claimed_until e claim_token.
+    let columns: Vec<(String,)> = sqlx::query_as(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'ask_verified_outbox' \
+         ORDER BY column_name",
+    )
+    .bind(&schema)
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let col_names: Vec<&str> = columns.iter().map(|(c,)| c.as_str()).collect();
+    assert!(
+        !col_names.contains(&"lease_expires_at"),
+        "coluna órfã lease_expires_at ainda presente: {col_names:?}"
+    );
+    assert!(
+        !col_names.contains(&"lease_owner"),
+        "coluna órfã lease_owner ainda presente: {col_names:?}"
+    );
+    assert!(
+        col_names.contains(&"claimed_until") && col_names.contains(&"claim_token"),
+        "colunas canônicas claimed_until/claim_token ausentes: {col_names:?}"
+    );
+
+    // 3. Verifica aplicação transacional (SET LOCAL) e restauração de hnsw.ef_search = 128.
+    let custom_cfg = PgVectorSearchConfig::new(128).unwrap();
+    let store = PgVectorStore::new(journal.pool().clone(), Arc::new(FixtureEmbedder))
+        .with_search_config(custom_cfg);
+    store
+        .insert("a", "chunk-1", "Pagamentos exigem aprovação humana.")
+        .await
+        .unwrap();
+
+    {
+        let mut tx = store.rls_pool().begin_tenant("a").await.unwrap();
+        store.apply_search_settings(tx.conn()).await.unwrap();
+        let (ef_search, iter_scan): (String, String) = sqlx::query_as(
+            "SELECT current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan')",
+        )
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+        assert_eq!(ef_search, "128");
+        assert_eq!(iter_scan, "relaxed_order");
+        tx.commit().await.unwrap();
+    }
+
+    // Fora da transação, o parâmetro local não vaza para a sessão.
+    let (after_ef,): (Option<String>,) =
+        sqlx::query_as("SELECT current_setting('hnsw.ef_search', true)")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_ne!(
+        after_ef.as_deref(),
+        Some("128"),
+        "hnsw.ef_search local não deve vazar fora da transação"
+    );
+
+    let retrieved = store.retrieve("a", "pagamentos", 2).await.unwrap();
+    assert_eq!(retrieved.len(), 1);
+    assert_eq!(retrieved[0].id, "chunk-1");
+
+    let _estimate = store.sample_chunks_row_estimate().await.unwrap();
+    support::cleanup(&journal, admin, schema).await;
+}
