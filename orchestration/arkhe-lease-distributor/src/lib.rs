@@ -190,8 +190,7 @@ pub fn compute_operational_envelope_digest(envelope: &OnChainOperationalEnvelope
 }
 
 /// Assinatura canônica Solidity de `registerAuthorityTokenWithEnvelope`.
-pub const REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG: &str =
-    "registerAuthorityTokenWithEnvelope(bytes32,bytes32,bytes32,bytes32,bytes32,uint64,(bytes32,uint256,uint64,bytes32))";
+pub const REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG: &str = "registerAuthorityTokenWithEnvelope((bytes32,bytes32,bytes32,bytes32,bytes32,uint64,bytes32),(bytes32,uint256,uint64,bytes32))";
 
 /// Assinatura canônica Solidity de `enforceSeamS7WithEnvelope`.
 pub const ENFORCE_SEAM_S7_WITH_ENVELOPE_SIG: &str =
@@ -201,33 +200,30 @@ pub const ENFORCE_SEAM_S7_WITH_ENVELOPE_SIG: &str =
 pub const REVOKE_AUTHORITY_TOKEN_SIG: &str =
     "revokeAuthorityToken(bytes32,bytes32,bytes32,bytes32)";
 
-/// Codifica em ABI determinístico o calldata de
-/// `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(...)`.
-#[allow(clippy::too_many_arguments)]
+/// Codifica em ABI determinístico o calldata (356 bytes = 4 + 32 * 11) de
+/// `SeamS7AuthorityVerifier.sol::registerAuthorityTokenWithEnvelope(AuthorityGrant, OperationalEnvelope)`.
+/// Falha fechado se `grant.prereg_refutation_hash == [0u8; 32]`.
 pub fn encode_register_authority_token_with_envelope_calldata(
-    proposal_hash: [u8; 32],
-    model_id: [u8; 32],
-    message_hash: [u8; 32],
-    signer_key: [u8; 32],
-    commit_certificate_digest: [u8; 32],
-    expires_at: u64,
+    grant: &OnChainAuthorityGrant,
     envelope: &OnChainOperationalEnvelope,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + 32 * 10);
+) -> Result<Vec<u8>, DistributorError> {
+    grant.validate()?;
+    let mut out = Vec::with_capacity(4 + 32 * 11);
     out.extend_from_slice(&solidity_selector(
         REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG,
     ));
-    out.extend_from_slice(&proposal_hash);
-    out.extend_from_slice(&model_id);
-    out.extend_from_slice(&message_hash);
-    out.extend_from_slice(&signer_key);
-    out.extend_from_slice(&commit_certificate_digest);
-    out.extend_from_slice(&encode_u64_abi_word(expires_at));
+    out.extend_from_slice(&grant.proposal_hash);
+    out.extend_from_slice(&grant.model_id);
+    out.extend_from_slice(&grant.message_hash);
+    out.extend_from_slice(&grant.signer_key);
+    out.extend_from_slice(&grant.token_digest);
+    out.extend_from_slice(&encode_u64_abi_word(grant.expires_at));
+    out.extend_from_slice(&grant.prereg_refutation_hash);
     out.extend_from_slice(&envelope.model_id);
     out.extend_from_slice(&encode_u64_abi_word(envelope.chain_id));
     out.extend_from_slice(&encode_u64_abi_word(envelope.max_latency_ms));
     out.extend_from_slice(&envelope.hardware_profile_hash);
-    out
+    Ok(out)
 }
 
 /// Codifica em ABI determinístico o calldata de
@@ -564,23 +560,10 @@ impl EvmJsonRpcSeamS7AuthorityPublisher {
 impl SeamS7AuthorityPublisher for EvmJsonRpcSeamS7AuthorityPublisher {
     async fn register_authority_token_with_envelope(
         &self,
-        proposal_hash: [u8; 32],
-        model_id: [u8; 32],
-        message_hash: [u8; 32],
-        signer_key: [u8; 32],
-        commit_certificate_digest: [u8; 32],
-        expires_at: u64,
+        grant: &OnChainAuthorityGrant,
         envelope: &OnChainOperationalEnvelope,
     ) -> Result<String, DistributorError> {
-        let calldata = encode_register_authority_token_with_envelope_calldata(
-            proposal_hash,
-            model_id,
-            message_hash,
-            signer_key,
-            commit_certificate_digest,
-            expires_at,
-            envelope,
-        );
+        let calldata = encode_register_authority_token_with_envelope_calldata(grant, envelope)?;
         self.send_tx("registerAuthorityTokenWithEnvelope", calldata)
             .await
     }
@@ -1466,11 +1449,21 @@ mod tests {
         let signer_key = [0x44u8; 32];
         let commit_cert = [0x55u8; 32];
         let hw_profile = [0x66u8; 32];
+        let prereg_refutation_hash = [0x77u8; 32];
         let expires_at = 1_900_000_000u64;
         let chain_id = 421_614u64;
         let max_latency_ms = 250u64;
         let observed_latency_ms = 42u64;
 
+        let grant = OnChainAuthorityGrant {
+            proposal_hash,
+            model_id,
+            message_hash,
+            signer_key,
+            token_digest: commit_cert,
+            expires_at,
+            prereg_refutation_hash,
+        };
         let envelope = OnChainOperationalEnvelope {
             model_id,
             chain_id,
@@ -1484,16 +1477,9 @@ mod tests {
             hardware_profile_hash: hw_profile,
         };
 
-        let reg = encode_register_authority_token_with_envelope_calldata(
-            proposal_hash,
-            model_id,
-            message_hash,
-            signer_key,
-            commit_cert,
-            expires_at,
-            &envelope,
-        );
-        assert_eq!(reg.len(), 4 + 32 * 10);
+        let reg = encode_register_authority_token_with_envelope_calldata(&grant, &envelope)
+            .expect("grant válido com prereg_refutation_hash não nulo deve codificar");
+        assert_eq!(reg.len(), 4 + 32 * 11);
         assert_eq!(
             &reg[0..4],
             &solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG)
@@ -1504,10 +1490,20 @@ mod tests {
         assert_eq!(&reg[100..132], &signer_key);
         assert_eq!(&reg[132..164], &commit_cert);
         assert_eq!(&reg[164..196], &encode_u64_abi_word(expires_at));
-        assert_eq!(&reg[196..228], &model_id);
-        assert_eq!(&reg[228..260], &encode_u64_abi_word(chain_id));
-        assert_eq!(&reg[260..292], &encode_u64_abi_word(max_latency_ms));
-        assert_eq!(&reg[292..324], &hw_profile);
+        assert_eq!(&reg[196..228], &prereg_refutation_hash);
+        assert_eq!(&reg[228..260], &model_id);
+        assert_eq!(&reg[260..292], &encode_u64_abi_word(chain_id));
+        assert_eq!(&reg[292..324], &encode_u64_abi_word(max_latency_ms));
+        assert_eq!(&reg[324..356], &hw_profile);
+
+        let zero_grant = OnChainAuthorityGrant {
+            prereg_refutation_hash: [0u8; 32],
+            ..grant
+        };
+        assert!(
+            encode_register_authority_token_with_envelope_calldata(&zero_grant, &envelope).is_err(),
+            "prereg_refutation_hash nulo deve falhar fechado"
+        );
 
         let enf = encode_enforce_seam_s7_with_envelope_calldata(
             proposal_hash,
@@ -1541,5 +1537,83 @@ mod tests {
         let digest_b = compute_operational_envelope_digest(&envelope);
         assert_eq!(digest_a, digest_b);
         assert_ne!(digest_a, [0u8; 32]);
+    }
+
+    fn format_canonical_abi_param(param: &serde_json::Value) -> String {
+        let ty = param["type"]
+            .as_str()
+            .expect("campo 'type' obrigatório no ABI JSON");
+        if let Some(suffix) = ty.strip_prefix("tuple") {
+            let components = param["components"]
+                .as_array()
+                .expect("parâmetro tuple deve conter 'components' no ABI JSON");
+            let inner: Vec<String> = components.iter().map(format_canonical_abi_param).collect();
+            format!("({}){suffix}", inner.join(","))
+        } else {
+            ty.to_string()
+        }
+    }
+
+    #[test]
+    fn test_seam_s7_register_selector_matches_canonical_abi() {
+        let abi_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agievm/abi/SeamS7AuthorityVerifier.json");
+        let abi_raw = std::fs::read_to_string(&abi_path)
+            .unwrap_or_else(|e| panic!("falha ao ler ABI canônico em {}: {e}", abi_path.display()));
+        let abi_json: serde_json::Value =
+            serde_json::from_str(&abi_raw).expect("JSON válido em SeamS7AuthorityVerifier.json");
+        let entries = abi_json["abi"]
+            .as_array()
+            .expect("campo 'abi' deve ser um array JSON");
+        let fn_entry = entries
+            .iter()
+            .find(|item| {
+                item["type"].as_str() == Some("function")
+                    && item["name"].as_str() == Some("registerAuthorityTokenWithEnvelope")
+            })
+            .expect("função registerAuthorityTokenWithEnvelope ausente no ABI canônico");
+
+        let inputs = fn_entry["inputs"]
+            .as_array()
+            .expect("campo 'inputs' deve ser um array JSON");
+        let input_types: Vec<String> = inputs.iter().map(format_canonical_abi_param).collect();
+        let canonical_sig = format!(
+            "registerAuthorityTokenWithEnvelope({})",
+            input_types.join(",")
+        );
+        assert_eq!(
+            REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG, canonical_sig,
+            "assinatura Rust diverge do ABI canônico SeamS7AuthorityVerifier.json"
+        );
+
+        let expected_selector = solidity_selector(&canonical_sig);
+        let grant = OnChainAuthorityGrant {
+            proposal_hash: [0x11u8; 32],
+            model_id: [0x22u8; 32],
+            message_hash: [0x33u8; 32],
+            signer_key: [0x44u8; 32],
+            token_digest: [0x55u8; 32],
+            expires_at: 1_900_000_000,
+            prereg_refutation_hash: [0x99u8; 32],
+        };
+        let envelope = OnChainOperationalEnvelope {
+            model_id: [0x22u8; 32],
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: [0x66u8; 32],
+        };
+        let calldata = encode_register_authority_token_with_envelope_calldata(&grant, &envelope)
+            .expect("calldata canônico deve codificar com sucesso");
+        assert_eq!(
+            &calldata[0..4],
+            &expected_selector,
+            "seletor de 4 bytes diverge do ABI canônico"
+        );
+        assert_eq!(
+            calldata.len(),
+            356,
+            "calldata deve conter exatamente 356 bytes (4 + 32 * 11)"
+        );
+        assert_eq!(&calldata[196..228], &grant.prereg_refutation_hash);
     }
 }

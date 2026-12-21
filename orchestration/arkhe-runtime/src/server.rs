@@ -3685,6 +3685,7 @@ mod probe_tests {
                 quarantine_allowed_peers: Vec::new(),
                 correlated_audit_path: None,
                 emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
+                seam_s7: None,
             })
             .expect("valid test federation config"),
         )
