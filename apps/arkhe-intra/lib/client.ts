@@ -225,3 +225,59 @@ export function validateRecoveryPasswordPair(
   }
   return { ok: true };
 }
+
+export type RoleplayVerificationFeedbackKind = 'receipt' | 'chain';
+
+export type RoleplayVerificationFeedback = {
+  channel: 'success' | 'error';
+  message: string;
+  liveMessage: string;
+};
+
+export function resolveRoleplayVerificationFeedback(
+  kind: RoleplayVerificationFeedbackKind,
+  result: { valid: boolean; reason: string },
+): RoleplayVerificationFeedback {
+  const reason = typeof result?.reason === 'string' && result.reason.trim()
+    ? result.reason.trim()
+    : 'Motivo não informado.';
+  if (kind === 'receipt') {
+    if (result?.valid === true) {
+      const message = 'Recibo pré-fila N1 verificado com assinatura e encadeamento válidos.';
+      return { channel: 'success', message, liveMessage: message };
+    }
+    const message = 'Verificação falhou: ' + reason;
+    return { channel: 'error', message, liveMessage: 'Erro: ' + message };
+  }
+  if (result?.valid === true) {
+    const message = 'Cadeia de recibos íntegra: ' + reason;
+    return { channel: 'success', message, liveMessage: message };
+  }
+  const message = 'Falha na integridade da cadeia: ' + reason;
+  return { channel: 'error', message, liveMessage: 'Erro: ' + message };
+}
+
+export const MAX_GOVERNANCE_PEM_BYTES = 2048;
+
+export type GovernancePemFileLike = {
+  size: number;
+  text: () => Promise<string>;
+};
+
+export type GovernancePemReadResult =
+  | { ok: true; pem: string }
+  | { ok: false; error: string };
+
+export async function readGovernancePemFile(
+  file: GovernancePemFileLike | null | undefined,
+): Promise<GovernancePemReadResult> {
+  if (!file || file.size > MAX_GOVERNANCE_PEM_BYTES) {
+    return { ok: false, error: 'Selecione uma chave PEM de até 2 KiB.' };
+  }
+  try {
+    const pem = await file.text();
+    return { ok: true, pem };
+  } catch {
+    return { ok: false, error: 'Não foi possível ler a chave PEM selecionada.' };
+  }
+}
