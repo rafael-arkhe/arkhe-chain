@@ -299,7 +299,7 @@ export const developmentStateLabels: Record<string, string> = {
   interrupted: 'Interrompida',
 };
 
-export type RoleplayAptitudeVerdict = 'ELIGIBLE_N1' | 'NEEDS_TRAINING' | 'BLOCKED';
+export type RoleplayAptitudeVerdict = 'ELIGIBLE_N1' | 'NEEDS_TRAINING' | 'BLOCKED' | 'INDETERMINATE';
 
 export type ScenarioRubricCriterion = {
   readonly id: string;
@@ -373,9 +373,12 @@ export type CapabilityEvaluationReceiptPayload = {
   readonly evaluatorId: string;
   readonly evaluatorVersion: string;
   readonly evaluatorDigest: string;
+  readonly prevReceiptDigest: string;
+  readonly chainSeq: number;
   readonly scoreBps: number;
   readonly minPassScoreBps: number;
   readonly safetyVetoTriggered: boolean;
+  readonly adversarialFlags: readonly string[];
   readonly verdict: RoleplayAptitudeVerdict;
   readonly queueEligible: boolean;
   readonly criteriaResults: readonly RoleplayCriterionResult[];
@@ -385,6 +388,7 @@ export type CapabilityEvaluationReceiptPayload = {
 
 export type CapabilityEvaluationReceipt = CapabilityEvaluationReceiptPayload & {
   readonly receiptDigest: string;
+  readonly chainHash: string;
   readonly signature: string;
 };
 
@@ -399,6 +403,8 @@ export interface CapabilityEvaluator {
     options?: {
       readonly receiptId?: string;
       readonly issuedAt?: string;
+      readonly prevReceiptDigest?: string;
+      readonly chainSeq?: number;
       readonly issuerPublicKey?: string;
       readonly signStatement?: (statement: string) => string;
     },
@@ -412,8 +418,46 @@ export type RoleplayVerificationResult = {
   readonly reason: string;
   readonly manifestDigest: string | null;
   readonly receiptDigest: string | null;
+  readonly prevReceiptDigest: string | null;
+  readonly chainHash: string | null;
   readonly verdict: RoleplayAptitudeVerdict | null;
   readonly queueEligible: boolean;
+};
+
+export type RoleplayChainVerificationResult = {
+  readonly valid: boolean;
+  readonly status: number;
+  readonly code: string;
+  readonly reason: string;
+  readonly length: number;
+  readonly headReceiptDigest: string | null;
+  readonly headChainHash: string | null;
+  readonly brokenAtIndex: number | null;
+  readonly brokenReceiptId: string | null;
+};
+
+export type RoleplayQueueEligibilityDecision = {
+  readonly queueEligible: boolean;
+  readonly status: number;
+  readonly code: string;
+  readonly reason: string;
+  readonly candidateId: string | null;
+  readonly receiptId: string | null;
+  readonly receiptDigest: string | null;
+  readonly chainHash: string | null;
+  readonly verdict: RoleplayAptitudeVerdict | null;
+  readonly chainValid: boolean;
+  readonly safetyVetoTriggered: boolean;
+};
+
+export type RoleplayMetrics = {
+  readonly total: number;
+  readonly approved: number;
+  readonly needsTraining: number;
+  readonly safetyVeto: number;
+  readonly indeterminate: number;
+  readonly verificationFailures: number;
+  readonly queueEligible: number;
 };
 
 export type RoleplayOverview = {
@@ -426,5 +470,7 @@ export type RoleplayOverview = {
   readonly templates: readonly Omit<ScenarioManifestPayload, 'createdAt' | 'signerPublicKey'>[];
   readonly manifests: readonly ScenarioManifest[];
   readonly receipts: readonly CapabilityEvaluationReceipt[];
+  readonly metrics: RoleplayMetrics;
+  readonly chain: RoleplayChainVerificationResult;
 };
 
