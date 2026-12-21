@@ -3,6 +3,8 @@
 **Status:** proposta de evolução; não altera `arkhe-e02@1`, não é implementação
 de uma rede nova nem prova de resistência a Sybil/eclipse.
 
+**Threat model STRIDE canônico (verificado em CI):** [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md) (validado por `ops/multicloud/scripts/check_stride_threat_models.py`, cobrindo `p2p/crates/*`, `kernel/arkhe-chain`, bridges/contratos e signatários).
+
 ## Estado demonstrado
 
 - E02 verifica compromissos, datasets e inclusão MMR localmente. Os scripts E02

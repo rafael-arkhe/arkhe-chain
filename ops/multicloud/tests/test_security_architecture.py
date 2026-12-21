@@ -62,12 +62,29 @@ def _build_synthetic_repo(base: Path) -> None:
         )
 
 
+def _stage_real_repo_copy(dst: Path) -> Path:
+    """Espelha o repositório real em diretório temporário com cópia mutável de `docs/security/`."""
+    for entry in ROOT.iterdir():
+        if entry.name == ".git":
+            continue
+        target = dst / entry.name
+        if entry.name == "docs":
+            (target / "security").mkdir(parents=True, exist_ok=True)
+            for rel_doc in stride.REQUIRED_THREAT_MODELS:
+                src_doc = ROOT / rel_doc
+                dst_doc = dst / rel_doc
+                dst_doc.parent.mkdir(parents=True, exist_ok=True)
+                dst_doc.write_text(src_doc.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            target.symlink_to(entry, target_is_directory=entry.is_dir())
+    return dst
+
+
 def test_deleting_stride_threat_model_or_dropping_category_fails_audit() -> None:
     """Teste negativo: remover um threat model ou uma categoria STRIDE deve falhar o auditor."""
-    # Caso 1: remoção de um dos arquivos obrigatórios de threat model
+    # Caso 1: remoção de um dos arquivos obrigatórios de threat model (cópia do repo real)
     with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp)
-        _build_synthetic_repo(repo)
+        repo = _stage_real_repo_copy(Path(tmp))
         assert stride.run_stride_audit(repo) == []
 
         (repo / stride.REQUIRED_THREAT_MODELS[0]).unlink()
@@ -76,10 +93,9 @@ def test_deleting_stride_threat_model_or_dropping_category_fails_audit() -> None
         assert "STRIDE_DOC_MISSING" in codes, f"Esperado STRIDE_DOC_MISSING, obtido: {findings}"
         assert stride.main(["--root", str(repo)]) == 1
 
-    # Caso 2: remoção de uma categoria STRIDE (ex.: Elevation of Privilege)
+    # Caso 2: remoção de uma categoria STRIDE (ex.: Elevation of Privilege) na cópia do repo real
     with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp)
-        _build_synthetic_repo(repo)
+        repo = _stage_real_repo_copy(Path(tmp))
         target_doc = repo / stride.REQUIRED_THREAT_MODELS[1]
         text = target_doc.read_text(encoding="utf-8")
         match = stride.STRIDE_FENCE_RE.search(text)
@@ -104,6 +120,15 @@ def test_deleting_stride_threat_model_or_dropping_category_fails_audit() -> None
 
 
 class SecurityArchitectureTests(unittest.TestCase):
+    def test_real_repository_passes_stride_threat_model_audit(self) -> None:
+        findings = stride.run_stride_audit(ROOT)
+        self.assertEqual(
+            findings,
+            [],
+            f"Auditoria STRIDE encontrou violações no repositório real: {findings}",
+        )
+        self.assertEqual(stride.main(["--root", str(ROOT)]), 0)
+
     def test_deleting_stride_threat_model_or_dropping_category_fails_audit(self) -> None:
         test_deleting_stride_threat_model_or_dropping_category_fails_audit()
 
