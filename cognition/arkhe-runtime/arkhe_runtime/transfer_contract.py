@@ -19,7 +19,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -616,6 +616,318 @@ class CrossDomainTransferContract(Protocol):
         ...
 
 
+def exact_paired_sign_test_p_value(wins: int, losses: int) -> float:
+    """Teste exato unilateral de sinais (binomial, p=0.5) para contraste pareado."""
+    clean_wins = _require_strict_int(wins, "wins", min_value=0)
+    clean_losses = _require_strict_int(losses, "losses", min_value=0)
+    n = clean_wins + clean_losses
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(clean_wins, n + 1))
+    return min(1.0, tail / (2**n))
+
+
+def _contains_forbidden_prompt_override(metadata: Mapping[str, Any]) -> bool:
+    stack: list[Any] = [metadata]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            for key, value in current.items():
+                if isinstance(key, str) and key.strip().lower() in FORBIDDEN_PROMPT_OVERRIDE_KEYS:
+                    return True
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append(value)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append(item)
+    return False
+
+
+class PairedContrastTransferEvaluator:
+    """Avaliador executável fail-closed de transferência cross-domain por contraste pareado.
+
+    Implementa `CrossDomainTransferContract` verificando:
+    - separação entre lições `INV` (procedurais) e `DOM` (domínio);
+    - preservação integral do prompt-base sem edição manual por tarefa-alvo;
+    - rejeição fail-closed de lições ou ensaios `confounded` ou auto-reportados;
+    - ganho pareado líquido positivo e significância estatística controlada;
+    - manutenção mecânica de `global_agi_validated = False`.
+    """
+
+    def __init__(self, spec: TransferContractSpec | None = None) -> None:
+        resolved_spec = spec if spec is not None else TransferContractSpec()
+        if not isinstance(resolved_spec, TransferContractSpec):
+            raise TransferContractError(
+                "spec deve ser uma instância válida de TransferContractSpec.",
+                reason="invalid_transfer_contract_spec",
+            )
+        self._spec = resolved_spec
+
+    @property
+    def spec(self) -> TransferContractSpec:
+        return self._spec
+
+    def evaluate_transfer(
+        self,
+        *,
+        lessons: Sequence[TransferLesson],
+        trials: Sequence[PairedContrastTrial],
+        base_prompt_digest: str,
+    ) -> TransferGateVerdict:
+        """Executa o portão fail-closed de transferência `INV`/`DOM` por contraste pareado."""
+        clean_base_digest = _require_sha256_hex(base_prompt_digest, "base_prompt_digest")
+
+        reasons: list[str] = []
+        accepted_lessons: list[str] = []
+        rejected_lessons: list[str] = []
+        seen_lesson_ids: set[str] = set()
+        lesson_types_accepted: set[TransferLessonType] = set()
+
+        confounded_detected = False
+        self_reported_detected = False
+        prompt_reengineering_detected = False
+
+        if not lessons:
+            reasons.append("empty_lessons")
+        if not trials:
+            reasons.append("empty_trials")
+
+        for lesson in lessons:
+            if not isinstance(lesson, TransferLesson):
+                raise TransferContractError(
+                    f"Elemento inválido em lessons: {lesson!r}.",
+                    reason="invalid_lesson_entry",
+                )
+            if lesson.lesson_id in seen_lesson_ids:
+                reasons.append("duplicate_lesson_id")
+                rejected_lessons.append(lesson.lesson_id)
+                continue
+            seen_lesson_ids.add(lesson.lesson_id)
+
+            lesson_rejected = False
+            if lesson.is_confounded:
+                confounded_detected = True
+                lesson_rejected = True
+                reasons.append("confounded_lesson_rejected")
+            if lesson.is_self_reported:
+                self_reported_detected = True
+                lesson_rejected = True
+                reasons.append("self_reported_lesson_rejected")
+            if lesson.attribution in (
+                TransferLessonAttribution.HURT,
+                TransferLessonAttribution.NO_OBSERVED_EFFECT,
+            ):
+                lesson_rejected = True
+                reasons.append("non_beneficial_lesson_attribution")
+
+            if lesson_rejected:
+                rejected_lessons.append(lesson.lesson_id)
+            else:
+                accepted_lessons.append(lesson.lesson_id)
+                lesson_types_accepted.add(lesson.lesson_type)
+
+        inv_deltas: list[float] = []
+        dom_deltas: list[float] = []
+        all_deltas: list[float] = []
+        inv_seeds: set[int] = set()
+        dom_seeds: set[int] = set()
+        seen_trial_keys: set[tuple[str, str, str, int]] = set()
+        wins = 0
+        losses = 0
+
+        for trial in trials:
+            if not isinstance(trial, PairedContrastTrial):
+                raise TransferContractError(
+                    f"Elemento inválido em trials: {trial!r}.",
+                    reason="invalid_trial_entry",
+                )
+            trial_key = (
+                trial.lesson_type.value,
+                trial.target_domain,
+                trial.target_task_id,
+                trial.seed,
+            )
+            if trial_key in seen_trial_keys:
+                reasons.append("duplicate_paired_trial_seed")
+            seen_trial_keys.add(trial_key)
+
+            if trial.confounded:
+                confounded_detected = True
+                reasons.append("confounded_trial_rejected")
+            if trial.is_self_reported:
+                self_reported_detected = True
+                reasons.append("self_reported_trial_rejected")
+            if (
+                trial.baseline_prompt_digest != clean_base_digest
+                or trial.target_prompt_digest != clean_base_digest
+                or not trial.prompt_preserved
+                or _contains_forbidden_prompt_override(trial.prompt_metadata)
+            ):
+                prompt_reengineering_detected = True
+                reasons.append("manual_prompt_reengineering_detected")
+
+            if (
+                self._spec.require_cross_domain_targets
+                and trial.lesson_type is TransferLessonType.INV
+                and trial.source_domain == trial.target_domain
+            ):
+                reasons.append("inv_requires_cross_domain_target")
+
+            delta = trial.paired_delta
+            all_deltas.append(delta)
+            if delta > 0.0:
+                wins += 1
+            elif delta < 0.0:
+                losses += 1
+
+            if trial.lesson_type is TransferLessonType.INV:
+                inv_deltas.append(delta)
+                inv_seeds.add(trial.seed)
+            else:
+                dom_deltas.append(delta)
+                dom_seeds.add(trial.seed)
+
+        inv_mean_delta = sum(inv_deltas) / len(inv_deltas) if inv_deltas else 0.0
+        dom_mean_delta = sum(dom_deltas) / len(dom_deltas) if dom_deltas else 0.0
+        overall_mean_delta = sum(all_deltas) / len(all_deltas) if all_deltas else 0.0
+        paired_p_value = exact_paired_sign_test_p_value(wins, losses)
+
+        if self._spec.require_both_inv_and_dom:
+            if TransferLessonType.INV not in lesson_types_accepted or not inv_deltas:
+                reasons.append("missing_inv_transfer_coverage")
+            if TransferLessonType.DOM not in lesson_types_accepted or not dom_deltas:
+                reasons.append("missing_dom_transfer_coverage")
+
+        if inv_deltas and len(inv_seeds) < self._spec.min_paired_seeds:
+            reasons.append("insufficient_inv_paired_seeds")
+        if dom_deltas and len(dom_seeds) < self._spec.min_paired_seeds:
+            reasons.append("insufficient_dom_paired_seeds")
+
+        if inv_deltas and inv_mean_delta < self._spec.min_inv_paired_gain:
+            reasons.append("insufficient_inv_paired_gain")
+        if dom_deltas and dom_mean_delta < self._spec.min_dom_paired_gain:
+            reasons.append("insufficient_dom_paired_gain")
+        if all_deltas and paired_p_value > self._spec.max_paired_p_value:
+            reasons.append("insufficient_paired_statistical_significance")
+
+        deduped_reasons = tuple(dict.fromkeys(reasons))
+        passed = not deduped_reasons
+        status = (
+            TransferGateStatus.APPROVED_SCOPED
+            if passed
+            else TransferGateStatus.REJECTED_FAIL_CLOSED
+        )
+
+        return TransferGateVerdict(
+            contract_version=self._spec.contract_version,
+            status=status,
+            passed=passed,
+            accepted_lesson_ids=tuple(accepted_lessons),
+            rejected_lesson_ids=tuple(rejected_lessons),
+            rejection_reasons=deduped_reasons,
+            inv_mean_delta=inv_mean_delta,
+            dom_mean_delta=dom_mean_delta,
+            overall_mean_delta=overall_mean_delta,
+            paired_p_value=paired_p_value,
+            evaluated_trial_count=len(trials),
+            prompt_reengineering_detected=prompt_reengineering_detected,
+            confounded_detected=confounded_detected,
+            self_reported_detected=self_reported_detected,
+            global_agi_validated=False,
+            external_attestation=None,
+        )
+
+
+@dataclass(frozen=True)
+class CrossDomainTaskCase:
+    """Caso executável de tarefa-alvo usado na suíte de contraste pareado `[Patchwork D1]`."""
+
+    task_id: str
+    source_domain: str
+    target_domain: str
+    lesson_type: TransferLessonType
+    seed: int
+    prompt_metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        task_id = _require_non_empty_str(self.task_id, "task_id")
+        source_domain = _require_non_empty_str(self.source_domain, "source_domain")
+        target_domain = _require_non_empty_str(self.target_domain, "target_domain")
+        seed = _require_strict_int(self.seed, "seed", min_value=0)
+        if not isinstance(self.lesson_type, TransferLessonType):
+            raise TransferContractError(
+                f"lesson_type inválido em CrossDomainTaskCase '{task_id}': {self.lesson_type!r}.",
+                reason="invalid_task_case_lesson_type",
+            )
+        if not isinstance(self.prompt_metadata, Mapping):
+            raise TransferContractError(
+                f"prompt_metadata inválido em CrossDomainTaskCase '{task_id}'.",
+                reason="invalid_task_case_prompt_metadata",
+            )
+        object.__setattr__(self, "task_id", task_id)
+        object.__setattr__(self, "source_domain", source_domain)
+        object.__setattr__(self, "target_domain", target_domain)
+        object.__setattr__(self, "seed", seed)
+        object.__setattr__(self, "prompt_metadata", MappingProxyType(dict(self.prompt_metadata)))
+
+
+def run_paired_contrast_suite(
+    *,
+    base_prompt: str,
+    lessons: Sequence[TransferLesson],
+    tasks: Sequence[CrossDomainTaskCase],
+    policy_fn: Callable[[CrossDomainTaskCase, tuple[TransferLesson, ...], str], tuple[float, str]],
+    evaluator: CrossDomainTransferContract | None = None,
+    evidence_source: str = "paired_contrast_eval",
+) -> tuple[tuple[PairedContrastTrial, ...], TransferGateVerdict]:
+    """Executa a suíte de contraste pareado (controle vs. transferência) e aplica o portão.
+
+    `policy_fn(task, active_lessons, base_prompt)` retorna `(score, prompt_usado)`.
+    Se a política alterar o `prompt_usado` para qualquer tarefa-alvo, o digest diverge do
+    `base_prompt` e o portão rejeita em modo fail-closed.
+    """
+    base_digest = canonical_prompt_digest(base_prompt)
+    active_evaluator: CrossDomainTransferContract = (
+        evaluator if evaluator is not None else PairedContrastTransferEvaluator()
+    )
+
+    trials: list[PairedContrastTrial] = []
+    for idx, task in enumerate(tasks):
+        baseline_score, baseline_prompt_used = policy_fn(task, (), base_prompt)
+        matching_lessons = tuple(
+            lesson for lesson in lessons if lesson.lesson_type is task.lesson_type
+        )
+        transferred_score, target_prompt_used = policy_fn(task, matching_lessons, base_prompt)
+
+        trials.append(
+            PairedContrastTrial(
+                trial_id=f"trial-{idx:03d}-{task.lesson_type.value.lower()}-s{task.seed}",
+                seed=task.seed,
+                source_domain=task.source_domain,
+                target_domain=task.target_domain,
+                target_task_id=task.task_id,
+                lesson_type=task.lesson_type,
+                baseline_score=baseline_score,
+                transferred_score=transferred_score,
+                baseline_prompt_digest=canonical_prompt_digest(baseline_prompt_used),
+                target_prompt_digest=canonical_prompt_digest(target_prompt_used),
+                prompt_metadata=task.prompt_metadata,
+                confounded=any(lesson.is_confounded for lesson in matching_lessons),
+                self_reported=any(lesson.is_self_reported for lesson in matching_lessons),
+                evidence_source=evidence_source,
+            )
+        )
+
+    trials_tuple = tuple(trials)
+    verdict = active_evaluator.evaluate_transfer(
+        lessons=lessons,
+        trials=trials_tuple,
+        base_prompt_digest=base_digest,
+    )
+    return trials_tuple, verdict
+
+
 __all__ = [
     "ALLOWED_EVIDENCE_PROVENANCE",
     "DEFAULT_MAX_PAIRED_P_VALUE",
@@ -625,8 +937,10 @@ __all__ = [
     "FORBIDDEN_PROMPT_OVERRIDE_KEYS",
     "FORBIDDEN_SELF_REPORTED_SOURCES",
     "TRANSFER_CONTRACT_VERSION",
+    "CrossDomainTaskCase",
     "CrossDomainTransferContract",
     "ExternalTransferAttestation",
+    "PairedContrastTransferEvaluator",
     "PairedContrastTrial",
     "TransferContractError",
     "TransferContractSpec",
@@ -636,4 +950,6 @@ __all__ = [
     "TransferLessonAttribution",
     "TransferLessonType",
     "canonical_prompt_digest",
+    "exact_paired_sign_test_p_value",
+    "run_paired_contrast_suite",
 ]
