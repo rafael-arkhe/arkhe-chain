@@ -1,6 +1,7 @@
 # Shared Alertmanager configuration for the optional `local-observability` profile.
-# Routes critical and warning SLO burn-rate alerts from ops/prometheus/slo-rules.yml
-# to configurable webhook receivers instead of a silent null sink.
+# Routes SOC/Falco security alerts (`soc="true"`, `pager="oncall-soc"`) to dedicated
+# SOC webhook receivers, and routes critical and warning SLO burn-rate alerts from
+# ops/prometheus/slo-rules.yml to configurable SLO webhook receivers.
 
 global:
   resolve_timeout: 5m
@@ -12,6 +13,24 @@ route:
   group_interval: 5m
   repeat_interval: 4h
   routes:
+    - matchers:
+        - soc="true"
+        - pager="oncall-soc"
+      receiver: soc-webhook-critical
+      group_by: ["alertname", "category", "siem", "k8s_ns_name", "k8s_pod_name"]
+      group_wait: 5s
+      group_interval: 1m
+      repeat_interval: 30m
+      continue: false
+      routes:
+        - matchers:
+            - severity="critical"
+          receiver: soc-webhook-critical
+          continue: false
+        - matchers:
+            - severity="warning"
+          receiver: soc-webhook-warning
+          continue: false
     - matchers:
         - severity="critical"
       receiver: slo-webhook-critical
@@ -35,6 +54,14 @@ inhibit_rules:
     equal: ["service_name", "slo"]
 
 receivers:
+  - name: soc-webhook-critical
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts/soc/critical
+        send_resolved: true
+  - name: soc-webhook-warning
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts/soc/warning
+        send_resolved: true
   - name: slo-webhook-default
     webhook_configs:
       - url: http://127.0.0.1:5001/alerts/default

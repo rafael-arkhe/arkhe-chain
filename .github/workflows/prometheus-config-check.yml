@@ -53,11 +53,15 @@ jobs:
       - name: Check Prometheus config
         run: promtool check config ops/prometheus/prometheus.yml
 
-      - name: Check Prometheus SLO rules
-        run: promtool check rules ops/prometheus/slo-rules.yml
+      - name: Check Prometheus SLO and SOC rules
+        run: |
+          promtool check rules ops/prometheus/slo-rules.yml
+          promtool check rules ops/prometheus/soc-security-rules.yml
 
-      - name: Test Prometheus SLO rules
-        run: promtool test rules ops/prometheus/slo-rules.test.yml
+      - name: Test Prometheus SLO and SOC rules
+        run: |
+          promtool test rules ops/prometheus/slo-rules.test.yml
+          promtool test rules ops/prometheus/soc-security-rules.test.yml
 
       - name: Check Prometheus scrape adherence with ACAL SLO rules
         run: python3 scripts/check_telemetry_deps.py

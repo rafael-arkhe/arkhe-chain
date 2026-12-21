@@ -147,6 +147,8 @@ class envs:
     # -- Model Loading --
     DEEPINFER_ENGRAM_PAD_TOKEN = EnvVar.int(default=2)
     DEEPINFER_ENGRAM_FORCE_GPU_STORAGE = EnvVar(lambda v: _bool(v) or envs.DEEPINFER_ACCELERATOR == "ascend")
+    DEEPINFER_EXPECTED_MODEL_DIGEST = EnvVar.str_or_none()
+    """Digest SHA-256 esperado do checkpoint HF verificado estaticamente no boot (--expected-model-digest)."""
 
     # -- Sampling --
     DEEPINFER_SAMPLER_FORCE_TOPK = EnvVar.int()

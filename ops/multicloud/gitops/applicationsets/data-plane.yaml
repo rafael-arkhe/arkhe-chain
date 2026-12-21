@@ -35,6 +35,10 @@ spec:
               value: '{{ index .metadata.annotations "arkhe.io/image-digest" }}'
             - name: configSecret
               value: '{{ index .metadata.annotations "arkhe.io/config-secret" }}'
+            - name: rollout.strategy
+              value: '{{ $env := get .metadata.labels "arkhe.io/environment" | default "" }}{{ $defaultStrategy := ternary "canary" "deployment" (or (eq $env "staging") (eq $env "prod")) }}{{ get .metadata.annotations "arkhe.io/rollout-strategy" | default $defaultStrategy }}'
+            - name: rollout.analysis.prometheusAddress
+              value: '{{ get .metadata.annotations "arkhe.io/prometheus-address" | default "" }}'
       destination:
         server: '{{ .server }}'
         namespace: arkhe-system

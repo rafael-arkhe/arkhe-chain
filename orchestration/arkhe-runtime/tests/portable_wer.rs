@@ -4,13 +4,14 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime::portable_wer::{
-    append, append_with_signer, append_worm, append_worm_production,
+    append, append_with_signer, append_worm, append_worm_production, read_log,
     validate_seal_tee_production_env, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
     InMemoryPortableWerIndex, KmsHsmSigner, PortableWerIndex, ReplicatedWormObjectStore,
     Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormObjectStore,
     WormProductionSealContext, WormSealContext,
 };
 use arkhe_verify_core::{
+    mmr::Mmr,
     rfc3161::{
         build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
         build_rfc3161_cms_token_from_seed,
@@ -167,6 +168,32 @@ async fn roundtrip_and_multi_peak_mmr_verify_offline() {
         b.verify(&f.trust).unwrap();
         assert_eq!(b.leaf_index, n);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_log_and_incremental_mmr_match_multi_peak_checkpoints() {
+    let f = Fixture::new();
+    let path = f.dir.join("journal.jsonl");
+    assert!(read_log(&path, &f.trust).unwrap().is_empty());
+
+    let mut expected_mmr = Mmr::new();
+    for n in 0..11 {
+        let bundle = f.add(&format!("parity-{n}")).await;
+        expected_mmr.append(bundle.record_hash.0);
+        let (expected_root, expected_proof) = expected_mmr.root_and_proof(n).unwrap();
+        assert_eq!(bundle.leaf_index, n);
+        assert_eq!(bundle.checkpoint.leaf_count, expected_mmr.leaf_count());
+        assert_eq!(bundle.checkpoint.mmr_size, expected_mmr.node_count() as u64);
+        assert_eq!(bundle.checkpoint.root, expected_root);
+        assert_eq!(bundle.checkpoint.peaks, expected_mmr.peaks());
+        assert_eq!(bundle.proof, expected_proof);
+    }
+
+    let rows = read_log(&path, &f.trust).unwrap();
+    assert_eq!(rows.len(), 11);
+    let last = rows.last().unwrap();
+    assert_eq!(last.checkpoint.root, expected_mmr.root());
+    assert_eq!(last.checkpoint.peaks, expected_mmr.peaks());
 }
 #[tokio::test(flavor = "current_thread")]
 async fn altered_worker_intent_signature_and_position_are_rejected() {
