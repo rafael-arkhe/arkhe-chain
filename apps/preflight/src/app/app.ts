@@ -1194,15 +1194,14 @@ export class App {
     return lines.join('\n');
   }
 
-  copyCliText() {
-    const text = this.generateCliOutput();
-    navigator.clipboard.writeText(text);
-    this.notifications.success('Saída do terminal CLI copiada!');
+  async copyCliText(): Promise<boolean> {
+    return this.copyText(this.generateCliOutput(), 'Saída do terminal CLI');
   }
 
-  copyText(text: string, label: string) {
+  async copyText(text: string, label: string): Promise<boolean> {
     navigator.clipboard.writeText(text);
     this.notifications.success(`${label} copiado!`);
+    return true;
   }
 
   downloadPythonScript() {
