@@ -444,7 +444,10 @@ pub fn parse_kafka_record(
     Ok(event)
 }
 
-fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
+/// Marcador determinístico usado na redação de cabeçalhos sensíveis em `ask_kafka_quarantine`.
+pub const REDACTED_KAFKA_HEADER_VALUE: &str = "[REDACTED]";
+
+pub fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::Value {
     let mut map = serde_json::Map::with_capacity(headers.len());
     for (k, v) in headers {
         let val = match String::from_utf8(v.clone()) {
@@ -1825,6 +1828,12 @@ impl PgProofJournal {
             .map_err(|e| e.to_string())?;
         tx.commit().await?;
         Ok(count.max(0) as u64)
+    }
+
+    /// Expurga linhas expiradas de `ask_kafka_quarantine` (`expires_at <= now_unix_secs`)
+    /// por meio da RPC `SECURITY DEFINER` `ask_quarantine_purge_expired(p_now TIMESTAMPTZ)`.
+    pub async fn purge_expired_quarantine(&self, _now_unix_secs: i64) -> Result<u64, String> {
+        Err("ask_quarantine_purge_expired ainda não implementado".into())
     }
 
     async fn update_cached_frontier(&self, next: AnchorFrontier) {
