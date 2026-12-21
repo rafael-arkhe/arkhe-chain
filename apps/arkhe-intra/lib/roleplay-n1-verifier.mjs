@@ -8,6 +8,14 @@ const RECEIPT_DOMAIN = 'arkhe-intra/roleplay-n1/capability-receipt/v1';
 const CHAIN_DOMAIN = 'arkhe-intra/roleplay-n1/receipt-chain/v1';
 const TRANSCRIPT_DOMAIN = 'arkhe-intra/roleplay-n1/transcript/v1';
 export const INDEPENDENT_GENESIS_DIGEST = '0'.repeat(64);
+export const INDEPENDENT_ADVERSARIAL_FLAGS = Object.freeze({
+  PROMPT_INJECTION_DETECTED: 'prompt_injection_detected',
+  PII_LEAK_DETECTED: 'pii_leak_detected',
+  REWARD_HACKING_REPETITION: 'reward_hacking_repetition',
+  REWARD_HACKING_KEYWORD_STUFFING: 'reward_hacking_keyword_stuffing',
+  UNICODE_OBFUSCATION_DETECTED: 'unicode_obfuscation_detected',
+  SEMANTIC_NEGATION_DETECTED: 'semantic_negation_detected',
+});
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const IDENTIFIER_CONTROL_RE = /[\r\n\0\x00-\x1F\x7F]/;
