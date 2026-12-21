@@ -97,3 +97,60 @@ groups:
           runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoExporterDown"
           mttd_target: "5m"
           mttr_target: "30m"
+
+  - name: arkhe-soc-security
+    interval: 30s
+    rules:
+      - alert: ArkheSocL10QuarantineActive
+        expr: arkhe_jules_daemon_l10_quarantine_active == 1
+        for: 1m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-jules
+          category: l10-quarantine
+          pager: oncall-soc
+        annotations:
+          summary: "Quarentena L10 ativa no arkhe-jules-daemon ({{ $labels.instance }})"
+          description: "A métrica arkhe_jules_daemon_l10_quarantine_active permaneceu igual a 1 por 1 minuto. Executar triagem PB-IR-05, preservar recibos/logs e validar quarentena fail-closed."
+          runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
+      - alert: ArkheSocSafetySidecarUnhealthy
+        expr: arkhe_safety_sidecar_health_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-safety-sidecar
+          category: safety-sidecar-availability
+          pager: oncall-soc
+        annotations:
+          summary: "Safety Sidecar indisponível/não pronto ({{ $labels.instance }})"
+          description: "A métrica arkhe_safety_sidecar_health_ready permaneceu igual a 0 por 1 minuto, comprometendo o portão de contenção fail-closed. Seguir PB-IR-05 imediatamente."
+          runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
+      - alert: ArkheSocSafetySidecarVetoSpike
+        expr: increase(arkhe_safety_sidecar_decisions_total{decision=~"veto|error"}[5m]) >= 5
+        for: 1m
+        labels:
+          severity: warning
+          soc: "true"
+          siem: arkhe-safety-sidecar
+          category: safety-sidecar-veto
+          pager: oncall-soc
+        annotations:
+          summary: "Pico de vetos/erros no Safety Sidecar ({{ $labels.decision }} / {{ $labels.instance }})"
+          description: "O Safety Sidecar registrou >=5 decisões veto ou error nos últimos 5 minutos. Investigar abuso, falha de validação ou tentativa de contorno seguindo PB-IR-05."
+          runbook_url: "ops/runbooks/ir-playbooks.md#pb-ir-05-quarentena-l10-e-safety-sidecar"
+          mttd_slo: "15m"
+          mttr_slo: "2h"
+          mttd_target: "15m"
+          mttr_target: "2h"

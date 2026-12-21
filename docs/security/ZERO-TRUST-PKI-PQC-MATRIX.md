@@ -32,7 +32,7 @@ Este documento é a **fonte canônica única** das fronteiras de confiança **Ze
 3. **Rotação e Revogação sem Ruptura Histórica:**
    - **Separação entre emissão e verificação histórica:** revogar ou rotacionar uma chave impede imediatamente novas assinaturas/propostas (`NotProposer`, `BadProposerSignature` ou recusa de admissão), mas preserva o registro imutável das chaves públicas anteriores vinculadas a altura de bloco, `epoch` ou timestamp de âncora.
    - **Continuidade de auditoria:** arquivos históricos (`AKGCHNS5`, `AKGCHNS6`, `AKGCHNS7`), árvores MMR do WormGraph e recibos AFiR/C2PA continuam verificáveis contra o conjunto de chaves vigente no momento da emissão, sem reescrever histórico nem exigir re-assinatura retroativa.
-   - **Resposta a comprometimento:** revogação imediata da permissão `kms:Sign` / `ExternalSecret`, ativação de `emergency.halt=true` (fail-closed) quando houver suspeita de comprometimento de consenso, e registro de incidente seguindo `ops/runbooks/slo-alerts.md` e alertas `ops/prometheus/soc-security-rules.yml`.
+   - **Resposta a comprometimento:** revogação imediata da permissão `kms:Sign` / `ExternalSecret`, ativação de `emergency.halt=true` (fail-closed) quando houver suspeita de comprometimento de consenso, e registro de incidente seguindo `ops/runbooks/ir-playbooks.md` e alertas `ops/prometheus/soc-security-rules.yml`.
 
 ---
 
