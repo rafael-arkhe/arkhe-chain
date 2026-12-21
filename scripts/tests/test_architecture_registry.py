@@ -1734,6 +1734,88 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 )
                 self.assertEqual(ok_errors, [], msg=(repo_name, ok_errors))
 
+    def test_arkhe_cli_and_arkhe_safe_cli_disambiguation(self) -> None:
+        """Valida desambiguação de arkhe-cli (arkhe-os) e arkhe-safe-cli (arkhe) sem colisão global."""
+        registry = guard.load_registry(self.registry_path)
+        domain_crates = registry.get("domain_crates", {})
+
+        arkhe_cli_spec = domain_crates.get("arkhe-cli")
+        self.assertIsNotNone(arkhe_cli_spec, "Seção [domain_crates.arkhe-cli] ausente no registro")
+        assert isinstance(arkhe_cli_spec, dict)
+        self.assertEqual(arkhe_cli_spec["owner_repo"], "rafael-arkhe/arkhe-os")
+        self.assertEqual(arkhe_cli_spec["canonical_path"], "crates/arkhe-cli")
+
+        arkhe_safe_cli_spec = domain_crates.get("arkhe-safe-cli")
+        self.assertIsNotNone(
+            arkhe_safe_cli_spec, "Seção [domain_crates.arkhe-safe-cli] ausente no registro"
+        )
+        assert isinstance(arkhe_safe_cli_spec, dict)
+        self.assertEqual(arkhe_safe_cli_spec["owner_repo"], "rafael-arkhe/arkhe")
+        self.assertEqual(arkhe_safe_cli_spec["canonical_path"], "safe-core-monorepo/crates/arkhe-cli")
+
+        # 1. Comparação cruzada com pacotes desambiguados não produz colisão global para arkhe-cli.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os_root = base / "arkhe-os"
+            arkhe_root = base / "arkhe"
+
+            (os_root / "crates/arkhe-cli").mkdir(parents=True)
+            (os_root / "crates/arkhe-cli/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-cli"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (os_root / "crates/arkhe-os-wormgraph").mkdir(parents=True)
+            (os_root / "crates/arkhe-os-wormgraph/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-os-wormgraph"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            (arkhe_root / "safe-core-monorepo/crates/arkhe-cli").mkdir(parents=True)
+            (arkhe_root / "safe-core-monorepo/crates/arkhe-cli/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-safe-cli"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            cross_errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-os": os_root,
+                    "rafael-arkhe/arkhe": arkhe_root,
+                },
+                self.registry_path,
+            )
+            self.assertFalse(
+                any("Colisão global de nome de crate 'arkhe-cli'" in err for err in cross_errors),
+                cross_errors,
+            )
+            self.assertFalse(
+                any("arkhe-safe-cli" in err for err in cross_errors),
+                cross_errors,
+            )
+
+            # 2. Regressão: manter name = "arkhe-cli" em rafael-arkhe/arkhe falha fechado.
+            (arkhe_root / "safe-core-monorepo/crates/arkhe-cli/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-cli"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            collision_errors = guard.validate_ecosystem(
+                {
+                    "rafael-arkhe/arkhe-os": os_root,
+                    "rafael-arkhe/arkhe": arkhe_root,
+                },
+                self.registry_path,
+            )
+            self.assertTrue(
+                any("Colisão global de nome de crate 'arkhe-cli'" in err for err in collision_errors),
+                collision_errors,
+            )
+            self.assertTrue(
+                any(
+                    "Crate de domínio canônico" in err and "'arkhe-cli'" in err
+                    for err in collision_errors
+                ),
+                collision_errors,
+            )
+
 
 def test_juno_cw_hooks_allows_negative_parity_test_in_quadratic_agi() -> None:
     """Wrapper de nível de módulo para execução direta via pytest nodeid."""

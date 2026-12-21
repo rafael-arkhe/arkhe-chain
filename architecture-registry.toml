@@ -289,6 +289,20 @@ min_rev = "ccb69d11b11fd0dcfb0fa86d9299bf7db98d94df"
 license = "Apache-2.0"
 description = "Camada proprietária de evidência institucional RBB / Hyperledger Besu QBFT (codec v3, MMR e verificação híbrida offline de checkpoints)"
 
+[domain_crates.arkhe-cli]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-cli"
+min_rev = "4a248aa3d26417aaf0c1e7d2a3c79cf32adae0ab"
+license = "AGPL-3.0-only"
+description = "Interface de linha de comando unificada do Arkhe OS (publicada em ghcr.io/<owner>/arkhe-cli)"
+
+[domain_crates.arkhe-safe-cli]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-cli"
+min_rev = "5d519c460c4cec5cd91ed66116b518ccf7957bd8"
+license = "MIT OR Apache-2.0"
+description = "CLI nativo de auditoria/oráculo e verificação offline (acoplado a arkhe-verify e arkhe-safe-verify-wasm) desambiguado de arkhe-cli"
+
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
 ci_workflows = [".github/workflows/arkhe-tests.yml"]
