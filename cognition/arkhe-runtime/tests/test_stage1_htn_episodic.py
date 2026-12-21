@@ -898,8 +898,8 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         )
 
         # Valida seletores ABI canônicos alinhados a `forge inspect ActionGate methodIdentifiers`.
-        self.assertEqual(_COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR.hex(), "e294eabb")
-        self.assertEqual(_EXECUTE_REQUEST_V2_SELECTOR.hex(), "be5aeac5")
+        self.assertEqual(_COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR.hex(), "08bc3299")
+        self.assertEqual(_EXECUTE_REQUEST_V2_SELECTOR.hex(), "3ea77de4")
 
         sim = LocalActionGateSimulator()
         memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
@@ -952,7 +952,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             step_index=2,
             parent_receipt_hash=parent_receipt,
         )
-        self.assertTrue(calldata.startswith("0xbe5aeac5"))
+        self.assertTrue(calldata.startswith("0x3ea77de4"))
         self.assertIn(DEFAULT_ACTION_SCOPE_HEX[2:], calldata)
         self.assertIn(plan_id[2:], calldata)
         self.assertIn(parent_receipt[2:], calldata)

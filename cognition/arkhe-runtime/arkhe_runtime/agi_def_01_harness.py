@@ -124,6 +124,7 @@ from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     ExternalCriteriaSpec,
     ExternalEvaluatorAttestation,
+    TemporalPreregProof,
     ValidationGateDecision,
     build_assurance_evidence_bundle,
 )
@@ -2150,6 +2151,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
     external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
     blind_replications: Sequence[BlindReplicationAttestation] = (),
     external_key_registry: EvaluatorKeyRegistry | None = None,
+    temporal_prereg_proof: TemporalPreregProof | None = None,
     candidate_budget_multiplier: float = 1.0,
     corrupt_sqlite_before_reload: bool = False,
     omit_candidate_telemetry: bool = False,
