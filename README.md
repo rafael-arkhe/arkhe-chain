@@ -142,3 +142,7 @@ Aplicação local em `/govtech`: processos, revisão assinada, políticas por ó
 ## Oferta
 
 A frase de produto, o que a demo do Intra sustenta, o deck com lacunas explícitas e o piloto de uma conversa estão em [docs/mercado](docs/mercado/README.md). Preço, tração e tamanho de mercado continuam em aberto. Esse pacote prepara a primeira conversa. Não qualifica produção nem uma rodada.
+
+## DevContainer Unificado Multi-Toolchain
+
+Para paridade completa de sistema operacional Linux com os runners de CI, abra o repositório em um DevContainer compatível (`.devcontainer/devcontainer.json`). A imagem padronizada inclui `rustc 1.100.1` (`rustfmt`, `clippy`, `wasm32-unknown-unknown`), `uv 0.13.10` + Python `3.12`, `Node.js 24.x` + `pnpm 11.25.0` e `Foundry v1.10.1` (com verificação `SHA-256`). Na criação do contêiner, `.devcontainer/post-create.sh` valida os toolchains, inicializa `.env` a partir de `.env.example` (quando ausente), sincroniza `uv` e `pnpm` com lockfiles travados e verifica o workspace Cargo. O uso do DevContainer é complementar ao fluxo local nativo.
