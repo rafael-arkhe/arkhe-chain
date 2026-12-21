@@ -1,0 +1,521 @@
+"""Testes de integração httpx/WebSocket do gateway FastAPI de serving (`arkhe_serving_gateway`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+from arkhe_serving_gateway import (
+    ArkheAskCitationVerifier,
+    ArkheNativeCitationVerifier,
+    CitationGateMode,
+    GatewayConfig,
+    InMemoryJobQueue,
+    JobStatus,
+    RedisJobQueue,
+    ServingBackend,
+    StreamEventType,
+    create_serving_gateway_app,
+)
+from starlette.testclient import TestClient
+
+
+def _parse_sse_events(body: str) -> list[dict[str, Any]]:
+    """Extrai blocos `event:` / `data:` de uma resposta `text/event-stream`."""
+    events: list[dict[str, Any]] = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = None
+        data_raw = None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_raw = line[len("data:") :].strip()
+        assert event_name is not None and data_raw is not None, f"Bloco SSE inválido: {block!r}"
+        parsed = json.loads(data_raw)
+        assert parsed["event"] == event_name
+        events.append(parsed)
+    return events
+
+
+def _vllm_sse_bytes(tokens: list[str]) -> bytes:
+    lines: list[str] = []
+    for tok in tokens:
+        chunk = json.dumps({"choices": [{"delta": {"content": tok}}]})
+        lines.append(f"data: {chunk}\n\n")
+    lines.append("data: [DONE]\n\n")
+    return "".join(lines).encode("utf-8")
+
+
+def _ollama_ndjson_bytes(tokens: list[str]) -> bytes:
+    lines = [
+        json.dumps({"message": {"role": "assistant", "content": tok}, "done": False})
+        for tok in tokens
+    ]
+    lines.append(json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def test_sse_stream_proxies_vllm_and_enforces_citation_gate() -> None:
+    """Testa proxy SSE para vLLM + aplicação fail-closed do gate de citações `arkhe-ask`."""
+    captured_requests: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((str(request.url), body))
+        if request.url.path == "/v1/chat/completions":
+            if "unsupported" in body["messages"][0]["content"]:
+                return httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes(["O protocolo ", "usa ", "RSA-1024."]),
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["O protocolo ", "usa ", "ML-DSA-65."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/ask":
+            assert request.headers.get("X-Tenant-Id") == "tenant-br"
+            if "RSA-1024" in body.get("answer", ""):
+                return httpx.Response(
+                    422,
+                    json={
+                        "error": "unsupported_claim",
+                        "entity": "RSA-1024",
+                        "chunk": "ev-1",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "answer": body["answer"],
+                    "claims": body.get("claims", []),
+                    "citation_proof": {
+                        "tenant_id": "tenant-br",
+                        "evidence_ids": ["ev-1"],
+                        "record_digest": "ab" * 32,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        config = GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            arkhe_ask_url="http://arkhe-ask.local",
+            citation_gate_mode=CitationGateMode.ARKHE_ASK,
+        )
+        app = create_serving_gateway_app(
+            config,
+            upstream_client=mock_client,
+            verifier=ArkheAskCitationVerifier("http://arkhe-ask.local", client=mock_client),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 1) Caminho feliz: proxy SSE vLLM -> gate arkhe-ask aprova e emite citation_verified + done.
+            ok_resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-br",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": ServingBackend.VLLM.value,
+                    "prompt": "Qual assinatura pós-quântica o Arkhe usa?",
+                    "evidence": [{"id": "ev-1", "text": "O protocolo Arkhe usa ML-DSA-65."}],
+                    "claims": [{"text": "O protocolo usa ML-DSA-65.", "evidence_id": "ev-1"}],
+                },
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.headers["content-type"].startswith("text/event-stream")
+            events = _parse_sse_events(ok_resp.text)
+            token_events = [e for e in events if e["event"] == StreamEventType.TOKEN.value]
+            assert [e["delta"] for e in token_events] == ["O protocolo ", "usa ", "ML-DSA-65."]
+            assert events[-2]["event"] == StreamEventType.CITATION_VERIFIED.value
+            assert events[-2]["citation_proof"]["record_digest"] == "ab" * 32
+            assert events[-1]["event"] == StreamEventType.DONE.value
+            assert events[-1]["answer"] == "O protocolo usa ML-DSA-65."
+
+            # 2) Caminho fail-closed (SSE live): gate rejeita e emite citation_rejected (422), sem done.
+            rej_resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-br",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": ServingBackend.VLLM.value,
+                    "prompt": "Caso unsupported para testar recusa.",
+                    "evidence": [{"id": "ev-1", "text": "O protocolo Arkhe usa ML-DSA-65."}],
+                },
+            )
+            assert rej_resp.status_code == 200
+            rej_events = _parse_sse_events(rej_resp.text)
+            assert rej_events[-1]["event"] == StreamEventType.CITATION_REJECTED.value
+            assert rej_events[-1]["error_code"] == "unsupported_claim"
+            assert rej_events[-1]["http_status"] == 422
+            assert rej_events[-1]["fail_closed"] is True
+            assert all(e["event"] != StreamEventType.DONE.value for e in rej_events)
+
+            # 3) Caminho fail-closed com buffer_until_verified=True: retorna HTTP 422 direto, zero tokens.
+            buffered_rej = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-br",
+                    "model": "qwen2.5-7b-instruct",
+                    "backend": ServingBackend.VLLM.value,
+                    "prompt": "Caso unsupported com buffer.",
+                    "evidence": [{"id": "ev-1", "text": "O protocolo Arkhe usa ML-DSA-65."}],
+                    "buffer_until_verified": True,
+                },
+            )
+            assert buffered_rej.status_code == 422
+            assert buffered_rej.json()["error"] == "unsupported_claim"
+            assert buffered_rej.json()["fail_closed"] is True
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+    assert any("/v1/chat/completions" in url for url, _ in captured_requests)
+    assert any("/v1/ask" in url for url, _ in captured_requests)
+
+
+def test_sse_stream_proxies_ollama_and_verifies_via_arkhe_native() -> None:
+    """Valida proxy NDJSON do Ollama e gate local `ArkheNativeCitationVerifier`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert request.url.path == "/api/chat"
+        prompt = body["messages"][0]["content"]
+        if "negacao" in prompt:
+            return httpx.Response(
+                200,
+                content=_ollama_ndjson_bytes(["O protocolo não usa BLAKE3."]),
+            )
+        return httpx.Response(
+            200,
+            content=_ollama_ndjson_bytes(["O protocolo ", "usa BLAKE3 ", "e ML-DSA-65."]),
+        )
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                ollama_base_url="http://ollama.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            ok_resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-local",
+                    "model": "llama3.1:8b-instruct-q4_K_M",
+                    "backend": ServingBackend.OLLAMA.value,
+                    "quantization": "q4_K_M",
+                    "prompt": "Qual hash canônico o protocolo usa?",
+                    "evidence": [
+                        {
+                            "id": "chunk-42",
+                            "tenant_id": "tenant-local",
+                            "text": "O protocolo Arkhe usa BLAKE3 e ML-DSA-65 para recibos.",
+                        }
+                    ],
+                },
+            )
+            assert ok_resp.status_code == 200
+            events = _parse_sse_events(ok_resp.text)
+            assert events[-1]["event"] == StreamEventType.DONE.value
+            proof = events[-1]["citation_proof"]
+            assert proof["verifier_backend"] == CitationGateMode.ARKHE_NATIVE.value
+            assert proof["evidence_ids"] == ["chunk-42"]
+            assert len(proof["record_digest"]) == 64
+
+            # Polaridade invertida ("não") deve ser recusada fail-closed com 422.
+            contradiction_resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-local",
+                    "model": "llama3.1:8b-instruct-q4_K_M",
+                    "backend": ServingBackend.OLLAMA.value,
+                    "prompt": "Teste negacao invertida.",
+                    "evidence": [
+                        {
+                            "id": "chunk-42",
+                            "tenant_id": "tenant-local",
+                            "text": "O protocolo Arkhe usa BLAKE3.",
+                        }
+                    ],
+                    "buffer_until_verified": True,
+                },
+            )
+            assert contradiction_resp.status_code == 422
+            assert contradiction_resp.json()["error"] == "semantic_contradiction"
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_websocket_stream_proxies_tokens_and_enforces_citation_gate() -> None:
+    """Valida streaming WebSocket com aprovação verificada e recusa fail-closed."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "alucinacao" in body["messages"][0]["content"]:
+            return httpx.Response(200, content=_vllm_sse_bytes(["Usa MD5."]))
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa ", "BLAKE3."]))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            api_bearer_token="segredo-ws",
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/serving/ws?token=segredo-ws") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-ws",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Qual hash?",
+                    "evidence": [{"id": "ev-ws", "text": "O sistema usa BLAKE3."}],
+                }
+            )
+            frames = [ws.receive_json() for _ in range(4)]
+            assert [f["event"] for f in frames] == [
+                "token",
+                "token",
+                "citation_verified",
+                "done",
+            ]
+            assert frames[-1]["answer"] == "Usa BLAKE3."
+
+        with client.websocket_connect("/v1/serving/ws?token=segredo-ws") as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-ws",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Teste alucinacao",
+                    "evidence": [{"id": "ev-ws", "text": "O sistema usa BLAKE3."}],
+                }
+            )
+            frames = [ws.receive_json() for _ in range(2)]
+            assert frames[0]["event"] == "token"
+            assert frames[1]["event"] == "citation_rejected"
+            assert frames[1]["http_status"] == 422
+            assert frames[1]["error_code"] == "unsupported_claim"
+
+    asyncio.run(mock_client.aclose())
+
+
+def test_async_jobs_enqueue_poll_redis_celery_and_fail_closed_503() -> None:
+    """Valida fila assíncrona em memória, adaptador Redis/Celery e erro 503 fail-closed."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        queue = InMemoryJobQueue()
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=queue,
+            run_background_worker=True,
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            health = await client.get("/healthz")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+
+            enqueue_resp = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "queue_name": "arkhe.serving.batch",
+                    "priority": 7,
+                    "idempotency_key": "idem-1",
+                    "request": {
+                        "tenant_id": "tenant-job",
+                        "model": "qwen2.5",
+                        "backend": "vllm",
+                        "prompt": "Resumo",
+                        "evidence": [{"id": "ev-j", "text": "O sistema usa BLAKE3."}],
+                    },
+                },
+            )
+            assert enqueue_resp.status_code == 202
+            job_id = enqueue_resp.json()["job_id"]
+
+            # Aguarda conclusão do worker assíncrono em background.
+            final_status: dict[str, Any] | None = None
+            for _ in range(20):
+                poll = await client.get(f"/v1/serving/jobs/{job_id}")
+                assert poll.status_code == 200
+                final_status = poll.json()
+                if final_status["status"] == JobStatus.COMPLETED.value:
+                    break
+                await asyncio.sleep(0.01)
+            assert final_status is not None
+            assert final_status["status"] == JobStatus.COMPLETED.value
+            assert final_status["answer"] == "Usa BLAKE3."
+            assert final_status["citation_proof"]["evidence_ids"] == ["ev-j"]
+
+        # Testa RedisJobQueue + Celery dispatcher simulado e falha 503 fail-closed.
+        class FakeRedis:
+            def __init__(self, fail: bool = False) -> None:
+                self.store: dict[str, str] = {}
+                self.lists: dict[str, list[str]] = {}
+                self.fail = fail
+
+            async def set(self, key: str, value: str, ex: int | None = None) -> None:
+                del ex
+                if self.fail:
+                    raise ConnectionError("redis down")
+                self.store[key] = value
+
+            async def rpush(self, queue_name: str, value: str) -> None:
+                if self.fail:
+                    raise ConnectionError("redis down")
+                self.lists.setdefault(queue_name, []).append(value)
+
+            async def get(self, key: str) -> str | None:
+                if self.fail:
+                    raise ConnectionError("redis down")
+                return self.store.get(key)
+
+            async def ping(self) -> bool:
+                if self.fail:
+                    raise ConnectionError("redis down")
+                return True
+
+        dispatched: list[tuple[str, dict[str, Any]]] = []
+
+        def fake_celery_send_task(name: str, **kwargs: Any) -> str:
+            dispatched.append((name, kwargs))
+            return "celery-task-99"
+
+        fake_redis = FakeRedis()
+        redis_queue = RedisJobQueue(
+            "redis://127.0.0.1:6379/0",
+            redis_client=fake_redis,
+            celery_dispatcher=fake_celery_send_task,
+        )
+        redis_app = create_serving_gateway_app(
+            GatewayConfig(vllm_base_url="http://vllm.local"),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=redis_queue,
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=redis_app), base_url="http://gateway.test"
+        ) as client:
+            r = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "tenant-r",
+                        "model": "qwen2.5",
+                        "prompt": "Teste fila",
+                        "evidence": [{"id": "e1", "text": "BLAKE3"}],
+                    }
+                },
+            )
+            assert r.status_code == 202
+            assert r.json()["celery_task_id"] == "celery-task-99"
+            assert len(dispatched) == 1
+
+            fake_redis.fail = True
+            fail_resp = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "tenant-r",
+                        "model": "qwen2.5",
+                        "prompt": "Teste fila indisponível",
+                        "evidence": [{"id": "e1", "text": "BLAKE3"}],
+                    }
+                },
+            )
+            assert fail_resp.status_code == 503
+            assert fail_resp.json()["fail_closed"] is True
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_gateway_auth_rate_limit_and_upstream_503_fail_closed() -> None:
+    """Valida autenticação 401, rate limit 429, validação 422 e falha upstream 503."""
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("upstream offline", request=request)
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(failing_handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                api_bearer_token="token-secreto",
+                rate_limit_requests=1,
+                rate_limit_window_seconds=60.0,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            # 1) Sem token -> 401
+            unauth = await client.post(
+                "/v1/serving/stream",
+                json={"tenant_id": "t1", "model": "m1", "prompt": "oi"},
+            )
+            assert unauth.status_code == 401
+
+            # 2) Com token válido, mas upstream offline -> 503 fail-closed
+            headers = {"Authorization": "Bearer token-secreto"}
+            down = await client.post(
+                "/v1/serving/stream",
+                headers=headers,
+                json={"tenant_id": "t1", "model": "m1", "prompt": "oi"},
+            )
+            assert down.status_code == 503
+            assert down.json()["fail_closed"] is True
+
+            # 3) Segunda requisição na mesma janela -> 429
+            limited = await client.post(
+                "/v1/serving/stream",
+                headers=headers,
+                json={"tenant_id": "t1", "model": "m1", "prompt": "oi"},
+            )
+            assert limited.status_code == 429
+
+            # 4) Payload inválido (sem prompt e sem messages) -> 422
+            invalid = await client.post(
+                "/v1/serving/stream",
+                headers=headers,
+                json={"tenant_id": "t2", "model": "m1"},
+            )
+            assert invalid.status_code == 422
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())

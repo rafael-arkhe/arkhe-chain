@@ -422,3 +422,106 @@ fn cross_encoder_http_reranker_local_http_fail_closed_and_fallback() {
     fb_handle.join().unwrap();
     assert_eq!(fallback_ranked[0].id, "pay");
 }
+
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
+fn onnx_reranker_scores_query_document_pairs() {
+    use arkhe_rag::onnx_reranker::{
+        build_canonical_cross_encoder_onnx_bytes, canonical_cross_encoder_onnx_sha256,
+        OnnxCrossEncoderReranker,
+    };
+    use arkhe_rag::retrieval::{default_reranker, PinnedRerankerModel, RerankerError};
+
+    let index = Bm25Index::new(corpus(), 1.2, 0.75).unwrap();
+    let onnx_bytes = build_canonical_cross_encoder_onnx_bytes();
+    let expected_sha256 = canonical_cross_encoder_onnx_sha256();
+
+    // 1. Fail-closed: sob `--features cross-encoder-onnx`, default_reranker(None) substitui
+    // OverlapReranker e recusa operar sem artefato ONNX pinado por SHA-256.
+    assert!(matches!(
+        default_reranker(None),
+        Err(RerankerError::MissingPinnedModel)
+    ));
+
+    // 2. Fail-closed: digest SHA-256 divergente deve ser rejeitado antes da carga no `ort`.
+    let bad_digest = "0".repeat(64);
+    assert!(matches!(
+        OnnxCrossEncoderReranker::from_bytes(&onnx_bytes, &bad_digest, 256),
+        Err(RerankerError::Sha256Mismatch { .. })
+    ));
+
+    // 3. Persistir artefato ONNX temporário e carregar via PinnedRerankerModel + default_reranker.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "arkhe-rag-cross-encoder-{}.onnx",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &onnx_bytes).expect("gravar artefato ONNX temporário");
+    let pin = PinnedRerankerModel::new(&tmp_path, &expected_sha256).expect("pin SHA-256 válido");
+    let reranker = default_reranker(Some(&pin)).expect("carregar reranker ONNX via ort");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_eq!(reranker.model_sha256(), Some(expected_sha256.as_str()));
+
+    // 4. Inferência cross-encoder real via `ort` pontua pares (query, documento) relevantes acima
+    // de documentos irrelevantes, elevando MRR e nDCG via AsyncReranker.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime tokio single-thread");
+    let pairs = [
+        ("pagamento aprovação", "logs", "pay"),
+        ("consentimento exportação", "pay", "export"),
+        ("logs evidência", "export", "logs"),
+    ];
+    let mut mrr_before = 0.0;
+    let mut mrr_after = 0.0;
+    let mut ndcg_before = 0.0;
+    let mut ndcg_after = 0.0;
+
+    for (query, wrong, relevant) in pairs {
+        let hits = vec![
+            Hit {
+                id: wrong.into(),
+                score: 0.02,
+            },
+            Hit {
+                id: relevant.into(),
+                score: 0.01,
+            },
+        ];
+        let ranked = rt
+            .block_on(reranker.rerank_async(query, hits.clone(), &index))
+            .expect("rerank_async ONNX deve suceder");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, relevant);
+        assert!(
+            ranked[0].score > ranked[1].score,
+            "score ONNX do par relevante ({}) deve superar o irrelevante ({})",
+            ranked[0].score,
+            ranked[1].score
+        );
+        assert!(ranked.iter().all(|h| h.score.is_finite()));
+
+        let rank_before = hits.iter().position(|h| h.id == relevant).unwrap() + 1;
+        let rank_after = ranked.iter().position(|h| h.id == relevant).unwrap() + 1;
+        mrr_before += 1.0 / rank_before as f64;
+        mrr_after += 1.0 / rank_after as f64;
+        ndcg_before += 1.0 / ((rank_before + 1) as f64).log2();
+        ndcg_after += 1.0 / ((rank_after + 1) as f64).log2();
+    }
+
+    assert_eq!(mrr_before / 3.0, 0.5);
+    assert_eq!(mrr_after / 3.0, 1.0);
+    assert!(ndcg_after > ndcg_before);
+
+    // 5. Fail-closed: documento fora do snapshot imutável é rejeitado.
+    assert!(rt
+        .block_on(reranker.rerank_async(
+            "pagamento",
+            vec![Hit {
+                id: "desconhecido".into(),
+                score: 0.0
+            }],
+            &index
+        ))
+        .is_err());
+}

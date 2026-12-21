@@ -1,0 +1,54 @@
+# Configuração declarativa do subchart arkhe-ray-cluster (KubeRay ray.io/v1).
+# Requer o KubeRay Operator instalado previamente no cluster Kubernetes.
+rayVersion: "2.40.0"
+enableInTreeAutoscaling: false
+
+image:
+  repository: "rayproject/ray"
+  tag: "2.40.0-py311-gpu"
+  # Opcional: quando informado, substitui image.tag por referência imutável @sha256:...
+  digest: ""
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podLabels: {}
+
+# Atalho para o perfil GPU do grupo primário de workers (0 = perfil CPU padrão).
+worker:
+  gpuCount: 0
+
+headGroupSpec:
+  serviceType: ClusterIP
+  rayStartParams:
+    dashboard-host: "0.0.0.0"
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  nodeSelector: {}
+  tolerations: []
+
+workerGroupSpecs:
+  - groupName: gpu-workers
+    replicas: 1
+    minReplicas: 0
+    maxReplicas: 4
+    # Quantidade de GPUs nvidia.com/gpu por réplica deste grupo (0 herda worker.gpuCount no grupo primário).
+    gpuCount: 0
+    rayStartParams: {}
+    resources:
+      requests:
+        cpu: "2"
+        memory: "4Gi"
+      limits:
+        cpu: "4"
+        memory: "8Gi"
+    nodeSelector: {}
+    tolerations: []

@@ -1,9 +1,151 @@
 //! Deterministic, immutable lexical index. No stemming or language model.
+use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Comprimento padrão máximo de sequência para modelos cross-encoder.
+pub const DEFAULT_RERANKER_MAX_SEQ_LEN: usize = 256;
+
+/// Erros fail-closed do contrato de reranking e verificação de artefatos pinados por SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerankerError {
+    /// Falha de leitura do artefato de modelo local.
+    Io(String),
+    /// Digest SHA-256 esperado fora do formato hexadecimal de 64 caracteres.
+    InvalidSha256Format(String),
+    /// Digest SHA-256 calculado diverge do digest pinado.
+    Sha256Mismatch { expected: String, actual: String },
+    /// Feature `cross-encoder-onnx` ativa sem artefato ONNX pinado fornecido.
+    MissingPinnedModel,
+    /// Documento presente nos `hits` não pertence ao snapshot imutável (`Bm25Index`).
+    UnknownDocument(String),
+    /// Falha na inicialização ou inferência do runtime ONNX (`ort`).
+    Inference(String),
+    /// Score retornado pelo reranker não é finito (`NaN` ou infinito).
+    NonFiniteScore { doc_id: String },
+}
+
+impl fmt::Display for RerankerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "falha ao ler artefato ONNX do reranker: {msg}"),
+            Self::InvalidSha256Format(val) => {
+                write!(
+                    f,
+                    "digest SHA-256 inválido para modelo de reranker (esperados 64 hex): {val}"
+                )
+            }
+            Self::Sha256Mismatch { expected, actual } => write!(
+                f,
+                "divergência de SHA-256 no modelo ONNX do reranker: esperado {expected}, obtido {actual}"
+            ),
+            Self::MissingPinnedModel => write!(
+                f,
+                "feature cross-encoder-onnx exige artefato ONNX externo pinado por SHA-256"
+            ),
+            Self::UnknownDocument(id) => {
+                write!(f, "reranker recebeu documento desconhecido: {id}")
+            }
+            Self::Inference(msg) => write!(f, "falha de inferência ONNX no reranker: {msg}"),
+            Self::NonFiniteScore { doc_id } => {
+                write!(
+                    f,
+                    "reranker produziu score não finito para o documento {doc_id}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RerankerError {}
+
+impl From<RerankerError> for String {
+    fn from(err: RerankerError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Valida e normaliza um digest SHA-256 hexadecimal de 64 caracteres (minúsculo).
+pub fn normalize_sha256_hex(expected_sha256: &str) -> Result<String, RerankerError> {
+    let normalized = expected_sha256.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RerankerError::InvalidSha256Format(
+            expected_sha256.to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Especificação de artefato ONNX local pinado por digest SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRerankerModel {
+    model_path: PathBuf,
+    expected_sha256: String,
+    max_seq_len: usize,
+}
+
+impl PinnedRerankerModel {
+    /// Cria uma especificação validada de modelo ONNX pinado por SHA-256.
+    pub fn new(
+        model_path: impl Into<PathBuf>,
+        expected_sha256: impl AsRef<str>,
+    ) -> Result<Self, RerankerError> {
+        let normalized = normalize_sha256_hex(expected_sha256.as_ref())?;
+        Ok(Self {
+            model_path: model_path.into(),
+            expected_sha256: normalized,
+            max_seq_len: DEFAULT_RERANKER_MAX_SEQ_LEN,
+        })
+    }
+
+    /// Define o comprimento máximo de sequência para modelos cross-encoder baseados em tokens.
+    pub fn with_max_seq_len(mut self, max_seq_len: usize) -> Result<Self, RerankerError> {
+        if max_seq_len == 0 {
+            return Err(RerankerError::Inference(
+                "max_seq_len deve ser maior que zero".into(),
+            ));
+        }
+        self.max_seq_len = max_seq_len;
+        Ok(self)
+    }
+
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    /// Verifica em modo fail-closed o digest SHA-256 de `bytes` contra `expected_sha256`.
+    pub fn verify_bytes(&self, bytes: &[u8]) -> Result<String, RerankerError> {
+        let actual = crate::citation::sha256_hex(bytes);
+        if actual != self.expected_sha256 {
+            return Err(RerankerError::Sha256Mismatch {
+                expected: self.expected_sha256.clone(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+
+    /// Lê o artefato local do disco e valida seu digest SHA-256 antes de qualquer uso.
+    pub fn read_and_verify(&self) -> Result<(Vec<u8>, String), RerankerError> {
+        let bytes =
+            std::fs::read(&self.model_path).map_err(|err| RerankerError::Io(err.to_string()))?;
+        let digest = self.verify_bytes(&bytes)?;
+        Ok((bytes, digest))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
@@ -60,6 +202,23 @@ pub struct HybridRetriever {
 
 pub trait Reranker: Send + Sync {
     fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String>;
+}
+
+/// Contrato assíncrono de reranking com rastreabilidade opcional de digest SHA-256 do modelo pinado.
+#[async_trait]
+pub trait AsyncReranker: Send + Sync {
+    /// Retorna o digest SHA-256 hexadecimal do artefato ONNX pinado, quando aplicável.
+    fn model_sha256(&self) -> Option<&str> {
+        None
+    }
+
+    /// Reordena `hits` para `query` de forma assíncrona contra o snapshot imutável `index`.
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String>;
 }
 
 /// Query-token coverage heuristic, not a cross-encoder or semantic verifier.
@@ -491,6 +650,44 @@ impl Reranker for CrossEncoderHttpReranker {
             },
         }
     }
+}
+
+#[async_trait]
+impl AsyncReranker for OverlapReranker {
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        self.rerank(query, hits, index)
+    }
+}
+
+/// Seleciona o reranker ativo conforme as feature flags compiladas.
+///
+/// Quando `cross-encoder-onnx` está desabilitada, retorna [`OverlapReranker`].
+/// Quando `cross-encoder-onnx` está ativa, **substitui** [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`], exigindo um [`PinnedRerankerModel`]
+/// válido e falhando fechado (`MissingPinnedModel`) caso ausente.
+#[cfg(not(feature = "cross-encoder-onnx"))]
+pub fn default_reranker(
+    _pin: Option<&PinnedRerankerModel>,
+) -> Result<Box<dyn AsyncReranker>, RerankerError> {
+    Ok(Box::new(OverlapReranker))
+}
+
+/// Seleciona o reranker ativo conforme as feature flags compiladas.
+///
+/// Sob `--features cross-encoder-onnx`, substitui [`OverlapReranker`] por
+/// [`crate::onnx_reranker::OnnxCrossEncoderReranker`] e exige artefato ONNX pinado por SHA-256.
+#[cfg(feature = "cross-encoder-onnx")]
+pub fn default_reranker(
+    pin: Option<&PinnedRerankerModel>,
+) -> Result<Box<dyn AsyncReranker>, RerankerError> {
+    let pin = pin.ok_or(RerankerError::MissingPinnedModel)?;
+    let reranker = crate::onnx_reranker::OnnxCrossEncoderReranker::from_pin(pin)?;
+    Ok(Box::new(reranker))
 }
 
 impl HybridRetriever {

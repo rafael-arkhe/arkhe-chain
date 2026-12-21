@@ -7,6 +7,7 @@
 
 pub mod azure;
 pub mod invariant;
+pub mod local_serving;
 pub mod pgvector;
 
 use crate::pipeline::{ChunkStore, GeneratedAnswer, LlmProvider, StoredChunk};

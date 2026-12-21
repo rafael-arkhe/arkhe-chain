@@ -1,6 +1,7 @@
 """Testes do monitor de saturação ionosférica (DPDM)."""
 
 import numpy as np
+
 from arkhe_rf.elf_loop import ELFLoop
 from arkhe_rf.elf_saturation_monitor import IonosphericSaturationMonitor
 

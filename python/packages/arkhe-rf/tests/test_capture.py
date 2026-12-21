@@ -1,6 +1,7 @@
 """Testes de captura (modo simulação) e do protocolo de caça completo."""
 
 import numpy as np
+
 from arkhe_rf.capture import AntSDRCapture
 from arkhe_rf.config import DETECTION, STARLINK_DTC_TARGETS
 from arkhe_rf.doppler import DopplerTracker
