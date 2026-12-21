@@ -213,6 +213,19 @@ export function formatIssuedInvitesBulkCopy(
   return lines.join('\n');
 }
 
+export function validateRecoveryPasswordPair(
+  password: string,
+  confirmPassword: string,
+): { ok: true } | { ok: false; error: string } {
+  if (password.length < 12) {
+    return { ok: false, error: 'A nova senha deve ter pelo menos 12 caracteres.' };
+  }
+  if (password !== confirmPassword) {
+    return { ok: false, error: 'A confirmação da senha deve ser igual à nova senha informada.' };
+  }
+  return { ok: true };
+}
+
 export type RoleplayVerificationFeedbackKind = 'receipt' | 'chain';
 
 export type RoleplayVerificationFeedback = {

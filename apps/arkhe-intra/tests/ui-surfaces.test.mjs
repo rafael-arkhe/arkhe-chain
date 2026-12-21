@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateRecoveryPasswordPair } from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -436,6 +437,94 @@ test('assistant_exposes_tau_hypothesis_status', () => {
   assert.ok(assistantPage.includes('Saída não calibrada'), 'app/assistente/page.tsx must render explicit uncalibrated output notice');
 });
 
+test('test_assistant_rolls_back_optimistic_user_message_on_error', () => {
+  const assistantPage = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+
+  // 1. Contrato de tipos e função pura de rollback
+  assert.match(
+    assistantPage,
+    /type\s+AssistantMessage\s*=\s*\{[\s\S]*?\bid:\s*string;/,
+    'AssistantMessage deve declarar id: string para rastrear cada turno otimista',
+  );
+  const fnMatch = assistantPage.match(
+    /function\s+rollbackFailedUserTurn\s*\(\s*messages:\s*AssistantMessage\[\]\s*,\s*turnId:\s*string\s*\)\s*:\s*AssistantMessage\[\]\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(
+    fnMatch,
+    'app/assistente/page.tsx deve declarar rollbackFailedUserTurn(messages: AssistantMessage[], turnId: string): AssistantMessage[]',
+  );
+
+  // 2. Comportamento executável da função pura de rollback
+  const rollbackFailedUserTurn = new Function('messages', 'turnId', fnMatch[1]);
+  const priorHistory = [
+    { id: 'turn-1', role: 'user', text: 'Explique integridade.' },
+    { id: 'turn-1-assistant', role: 'assistant', text: 'Integridade garante que dados não foram alterados.' },
+  ];
+  const withFailedAttempt1 = [...priorHistory, { id: 'turn-2', role: 'user', text: 'Explique integridade.' }];
+  const afterRollback1 = rollbackFailedUserTurn(withFailedAttempt1, 'turn-2');
+  assert.deepEqual(
+    afterRollback1,
+    priorHistory,
+    'rollbackFailedUserTurn deve remover apenas o turno otimista falho preservando mensagens anteriores de texto idêntico',
+  );
+  assert.equal(
+    withFailedAttempt1.length,
+    3,
+    'rollbackFailedUserTurn não deve mutar o array de entrada',
+  );
+
+  // Simular segunda falha consecutiva e retentativa sem acúmulo de bolhas duplicadas
+  const withFailedAttempt2 = [...afterRollback1, { id: 'turn-3', role: 'user', text: 'Explique integridade.' }];
+  const afterRollback2 = rollbackFailedUserTurn(withFailedAttempt2, 'turn-3');
+  assert.deepEqual(
+    afterRollback2,
+    priorHistory,
+    'múltiplas falhas consecutivas não devem acumular mensagens órfãs ou duplicadas do usuário',
+  );
+  assert.deepEqual(
+    rollbackFailedUserTurn(priorHistory, 'turn-1-assistant'),
+    priorHistory,
+    'rollbackFailedUserTurn não deve remover mensagens do assistente',
+  );
+
+  // 3. Integração no consumidor send() e renderização com key={message.id}
+  assert.equal(
+    assistantPage.includes("setMessages(old => [...old, { role: 'user', text: question }])"),
+    false,
+    'send() não deve inserir mensagem otimista do usuário sem turnId',
+  );
+  assert.match(
+    assistantPage,
+    /setMessages\(old => \[\.\.\.old,\s*\{\s*id:\s*turnId,\s*role:\s*'user',\s*text:\s*question\s*\}\]\)/,
+    'send() deve marcar a mensagem otimista do usuário com id: turnId',
+  );
+  const catchMatch = assistantPage.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
+  assert.ok(catchMatch, 'send() deve possuir bloco catch seguido de finally');
+  const catchBody = catchMatch[1];
+  assert.match(
+    catchBody,
+    /setMessages\(old => rollbackFailedUserTurn\(old,\s*turnId\)\)/,
+    'bloco catch de send() deve reverter a mensagem otimista via rollbackFailedUserTurn(old, turnId)',
+  );
+  assert.ok(
+    catchBody.includes('setPrompt(question)'),
+    'bloco catch deve preservar setPrompt(question) para retentativa',
+  );
+  assert.ok(
+    catchBody.includes('setError('),
+    'bloco catch deve manter setError(...) para informar a falha ao usuário',
+  );
+  assert.ok(
+    assistantPage.includes('key={message.id}'),
+    'renderização de mensagens deve usar key={message.id}',
+  );
+  assert.equal(
+    assistantPage.includes('key={index}'),
+    false,
+    'renderização de mensagens não deve usar key={index}',
+  );
+});
+
 test('faturamento_skips_tenant_queries_in_offline_bypass', () => {
   const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
 
@@ -858,5 +947,80 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
   assert.ok(
     govBorderRatio >= 3.0,
     `WCAG 2.2 SC 1.4.11: GovTech offline border (#5c6e52 vs #fcfdfb) must be >= 3.0:1, got ${govBorderRatio.toFixed(2)}:1`,
+  );
+});
+
+test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input', () => {
+  // 1. Contrato puro validateRecoveryPasswordPair: mínimo de 12 caracteres e igualdade exata
+  const tooShort = validateRecoveryPasswordPair('curta123456', 'curta123456');
+  assert.equal(tooShort.ok, false, 'senhas com menos de 12 caracteres devem ser rejeitadas');
+  assert.ok(tooShort.error.includes('12'), 'mensagem de erro deve informar o mínimo de 12 caracteres');
+
+  const mismatch = validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-456');
+  assert.equal(mismatch.ok, false, 'senhas divergentes devem ser rejeitadas');
+  assert.ok(mismatch.error.length > 0, 'mensagem de erro de confirmação não pode ser vazia');
+
+  const whitespaceMismatch = validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-123 ');
+  assert.equal(whitespaceMismatch.ok, false, 'igualdade deve ser exata sem trim implícito');
+
+  assert.deepEqual(
+    validateRecoveryPasswordPair('senha-forte-123', 'senha-forte-123'),
+    { ok: true },
+    'senhas idênticas com pelo menos 12 caracteres devem ser aceitas',
+  );
+  assert.deepEqual(
+    validateRecoveryPasswordPair('123456789012', '123456789012'),
+    { ok: true },
+    'senhas idênticas com exatamente 12 caracteres devem ser aceitas',
+  );
+
+  // 2. Superfície /recuperar deve reutilizar PasswordField (sem input cru), exigir confirmação e limpar o input .pem
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar PasswordField de @/components/ui',
+  );
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bvalidateRecoveryPasswordPair\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/recuperar deve importar validateRecoveryPasswordPair de @/lib/client',
+  );
+  assert.equal(
+    /<input\b[^>]*name=["']password["'][^>]*type=["']password["']/.test(recoverySrc),
+    false,
+    '/recuperar não deve renderizar <input name="password" type="password"> cru',
+  );
+  assert.ok(
+    (recoverySrc.match(/<PasswordField\b/g) || []).length >= 2,
+    '/recuperar deve renderizar PasswordField para Nova senha e Confirmar nova senha',
+  );
+  assert.ok(
+    recoverySrc.includes('label="Nova senha"'),
+    '/recuperar deve rotular o campo principal como "Nova senha"',
+  );
+  assert.ok(
+    recoverySrc.includes('Mínimo de 12 caracteres.'),
+    '/recuperar deve exibir dica visível "Mínimo de 12 caracteres."',
+  );
+  assert.ok(
+    recoverySrc.includes('label="Confirmar nova senha"'),
+    '/recuperar deve renderizar o campo "Confirmar nova senha"',
+  );
+
+  const validateIndex = recoverySrc.indexOf('validateRecoveryPasswordPair(');
+  const inspectIndex = recoverySrc.indexOf("api<");
+  assert.ok(validateIndex !== -1, '/recuperar deve validar o par de senhas com validateRecoveryPasswordPair');
+  assert.ok(inspectIndex !== -1, '/recuperar deve chamar api de recovery/inspect');
+  assert.ok(
+    validateIndex < inspectIndex,
+    '/recuperar deve validar validateRecoveryPasswordPair antes de chamar api(\'recovery/inspect\', ...)',
+  );
+
+  assert.match(
+    recoverySrc,
+    /accept=["']\.pem["'][\s\S]*?finally\s*\{[^}]*event\.target\.value\s*=\s*['"]['"]/,
+    '/recuperar deve limpar event.target.value = \'\' no bloco finally do onChange do input .pem',
   );
 });

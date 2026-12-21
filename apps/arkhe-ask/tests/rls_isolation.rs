@@ -692,3 +692,94 @@ async fn sqlx_migrate_applies_all_migrations_on_clean_schema() {
         .unwrap();
     admin.close().await;
 }
+
+#[test]
+fn test_rls_pool_transaction_pooling_disables_statement_cache() {
+    use arkhe_ask::events::{
+        DbPoolConfig, PgPoolConfig, DEFAULT_PG_STATEMENT_CACHE_CAPACITY, ENV_PG_TRANSACTION_POOLING,
+    };
+    use arkhe_ask::providers::pgvector::pgvector_connect_options;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+
+    struct EnvRestore(Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var(ENV_PG_TRANSACTION_POOLING, v),
+                None => std::env::remove_var(ENV_PG_TRANSACTION_POOLING),
+            }
+        }
+    }
+    let _restore = EnvRestore(std::env::var(ENV_PG_TRANSACTION_POOLING).ok());
+    let url = "postgres://arkhe:arkhe-dev@pgbouncer:6432/arkhe";
+
+    let assert_cache_capacity =
+        |opts: &sqlx::postgres::PgConnectOptions, expected: usize, ctx: &str| {
+            let debug = format!("{opts:?}");
+            let expected_field = format!("statement_cache_capacity: {expected}");
+            assert!(
+                debug.contains(&expected_field),
+                "{ctx}: expected `{expected_field}` in PgConnectOptions debug output, got: {debug}"
+            );
+        };
+
+    // Without transaction pooling enabled, prepared statement cache stays active.
+    std::env::remove_var(ENV_PG_TRANSACTION_POOLING);
+    let http_default = DbPoolConfig::http_from_env();
+    let worker_default = DbPoolConfig::worker_from_env();
+    let pg_default = PgPoolConfig::from_env();
+    assert_eq!(
+        http_default.statement_cache_capacity,
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY
+    );
+    assert_eq!(
+        worker_default.statement_cache_capacity,
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY
+    );
+    assert_eq!(
+        pg_default.statement_cache_capacity,
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY
+    );
+    assert_cache_capacity(
+        &http_default.connect_options(url).unwrap(),
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
+        "HTTP DbPoolConfig default",
+    );
+    assert_cache_capacity(
+        &pgvector_connect_options(url).unwrap(),
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
+        "LazyPgVectorStore default",
+    );
+
+    // With ARKHE_PG_TRANSACTION_POOLING=true (PgBouncer pool_mode = transaction),
+    // statement_cache_capacity MUST be 0 on all pools and pgvector connections.
+    std::env::set_var(ENV_PG_TRANSACTION_POOLING, "true");
+    let http_pooled = DbPoolConfig::http_from_env();
+    let worker_pooled = DbPoolConfig::worker_from_env();
+    let pg_pooled = PgPoolConfig::from_env();
+    assert_eq!(http_pooled.statement_cache_capacity, 0);
+    assert_eq!(worker_pooled.statement_cache_capacity, 0);
+    assert_eq!(pg_pooled.statement_cache_capacity, 0);
+    assert_cache_capacity(
+        &http_pooled.connect_options(url).unwrap(),
+        0,
+        "HTTP DbPoolConfig under PgBouncer transaction pooling",
+    );
+    assert_cache_capacity(
+        &worker_pooled.connect_options(url).unwrap(),
+        0,
+        "worker DbPoolConfig under PgBouncer transaction pooling",
+    );
+    assert_cache_capacity(
+        &pg_pooled.connect_options(url).unwrap(),
+        0,
+        "PgPoolConfig under PgBouncer transaction pooling",
+    );
+    assert_cache_capacity(
+        &pgvector_connect_options(url).unwrap(),
+        0,
+        "LazyPgVectorStore under PgBouncer transaction pooling",
+    );
+}

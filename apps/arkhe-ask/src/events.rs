@@ -42,6 +42,8 @@ pub const DEFAULT_HTTP_PG_MAX_CONNECTIONS: u32 = 5;
 pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
 /// Default SQLx prepared statement cache capacity (`0` for PgBouncer transaction pooling compatibility).
 pub const DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0;
+/// Environment variable enabling PgBouncer transaction pooling compatibility (`statement_cache_capacity = 0`).
+pub const ENV_PG_TRANSACTION_POOLING: &str = "ARKHE_PG_TRANSACTION_POOLING";
 /// Default bounded timeout for external KMS, RFC 3161 TSA, and Rekor HTTP calls.
 pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
@@ -78,6 +80,34 @@ fn parse_env_duration_ms(name: &str) -> Option<Duration> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
+}
+
+/// Returns `true` when `ARKHE_PG_TRANSACTION_POOLING` is set to `"true"` or `"1"` (case-insensitive).
+pub fn pg_transaction_pooling_enabled() -> bool {
+    std::env::var(ENV_PG_TRANSACTION_POOLING)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
+}
+
+/// Returns `0` when `ARKHE_PG_TRANSACTION_POOLING=true` (required for PgBouncer `pool_mode = transaction`),
+/// otherwise [`DEFAULT_PG_STATEMENT_CACHE_CAPACITY`].
+pub fn default_statement_cache_capacity() -> usize {
+    if pg_transaction_pooling_enabled() {
+        0
+    } else {
+        DEFAULT_PG_STATEMENT_CACHE_CAPACITY
+    }
+}
+
+/// Parses `database_url` into [`sqlx::postgres::PgConnectOptions`] applying the configured
+/// `statement_cache_capacity`.
+pub fn parse_pg_connect_options(
+    database_url: &str,
+    statement_cache_capacity: usize,
+) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+    let opts: sqlx::postgres::PgConnectOptions = database_url.parse()?;
+    Ok(opts.statement_cache_capacity(statement_cache_capacity))
 }
 
 /// Resolve a bounded timeout for an external custody/transparency client from environment variables.
@@ -122,10 +152,12 @@ impl PgPoolConfig {
                 .unwrap_or(DEFAULT_WORKER_PG_MAX_CONNECTIONS),
             worker_acquire_timeout: parse_env_duration_ms("ARKHE_WORKER_PG_ACQUIRE_TIMEOUT_MS")
                 .unwrap_or(shared_timeout),
-            statement_cache_capacity: parse_env_usize_allow_zero(
-                "ARKHE_PG_STATEMENT_CACHE_CAPACITY",
-            )
-            .unwrap_or(DEFAULT_PG_STATEMENT_CACHE_CAPACITY),
+            statement_cache_capacity: if pg_transaction_pooling_enabled() {
+                0
+            } else {
+                parse_env_usize_allow_zero("ARKHE_PG_STATEMENT_CACHE_CAPACITY")
+                    .unwrap_or_else(default_statement_cache_capacity)
+            },
         }
     }
 
@@ -218,9 +250,12 @@ impl DbPoolConfig {
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
             .unwrap_or(default.acquire_timeout);
-        let statement_cache_capacity =
+        let statement_cache_capacity = if pg_transaction_pooling_enabled() {
+            0
+        } else {
             parse_env_usize_allow_zero("ARKHE_ASK_DB_STATEMENT_CACHE_CAPACITY")
-                .unwrap_or(default.statement_cache_capacity);
+                .unwrap_or(default.statement_cache_capacity)
+        };
         Self {
             max_connections,
             acquire_timeout,

@@ -1,0 +1,64 @@
+# Perfil declarativo de PostgreSQL para arquivamento contínuo de WAL e PITR.
+# Complementa (sem duplicar) ops/enterprise/backup-daily.sh, direcionando
+# segmentos WAL e basebackups para o armazenamento imutável provisionado por
+# ops/multicloud/infra/modules/evidence-storage/main.tf.
+apiVersion: arkhe.io/v1alpha1
+kind: PostgresPitrWalProfile
+metadata:
+  name: arkhe-postgres-pitr-wal
+  labels:
+    app.kubernetes.io/part-of: arkhe-multicloud
+    arkhe.io/storage-module: evidence-storage
+spec:
+  evidenceStorageRef:
+    terraformModule: ops/multicloud/infra/modules/evidence-storage/main.tf
+    awsBucketOutput: bucket
+    azureBlobUrlOutput: blob_url
+    immutabilityMode: COMPLIANCE
+    minRetentionDays: 30
+  postgresql:
+    wal_level: replica
+    archive_mode: "on"
+    archive_timeout: "60s"
+    max_wal_senders: 10
+    wal_keep_size: "1GB"
+    # Provedor primário: pgBackRest (alternativa suportada: WAL-G).
+    archive_command: "pgbackrest --stanza=arkhe-pg archive-push %p"
+    restore_command: "pgbackrest --stanza=arkhe-pg archive-get %f %p"
+  archiver:
+    primaryTool: pgbackrest
+    alternativeTool: wal-g
+    walGAlternative:
+      archive_command: "wal-g wal-push %p"
+      restore_command: "wal-g wal-fetch %f %p"
+    pgbackrest:
+      stanza: arkhe-pg
+      processMax: 4
+      startFast: true
+      compressType: zst
+      repositories:
+        - name: repo1-aws-s3
+          type: s3
+          bucketRef: module.evidence_storage.bucket
+          prefix: /postgres/pitr-wal/arkhe-pg
+          cipherType: aes-256-cbc
+          verifyTls: true
+          objectLockMode: COMPLIANCE
+          retentionFull: 14
+          retentionDiff: 7
+        - name: repo2-azure-blob
+          type: azure
+          container: evidence
+          endpointRef: module.evidence_storage.blob_url
+          prefix: /postgres/pitr-wal/arkhe-pg
+          authType: oauth-entra-id
+          verifyTls: true
+          immutabilityPolicy: enabled
+          retentionFull: 14
+          retentionDiff: 7
+  recovery:
+    recovery_target_time: "YYYY-MM-DDTHH:MM:SSZ"
+    recovery_target_inclusive: true
+    recovery_target_timeline: latest
+    recovery_target_action: promote
+    runbookPath: ops/multicloud/docs/RUNBOOK-PITR-WAL.md
