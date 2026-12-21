@@ -5,6 +5,13 @@ import { parseGovTechTab } from '@/lib/govtech-tabs';
 
 export const metadata: Metadata = {
   title: 'Arkhe GovTech | Operações públicas verificáveis',
+  description: 'Operações públicas verificáveis com governança, revisão independente e evidência exportável.',
+  alternates: { canonical: '/' },
+  openGraph: {
+    title: 'Arkhe GovTech | Operações públicas verificáveis',
+    description: 'Operações públicas verificáveis com governança, revisão independente e evidência exportável.',
+    url: '/',
+  },
 };
 
 type GovtechPageProps = {

@@ -6,9 +6,32 @@ import './govtech-a11y.css';
 import { Providers } from '@/components/providers';
 import { GovtechShell } from '@/components/govtech-shell';
 
+const GOVTECH_BASE_URL =
+  process.env.ARKHE_GOVTECH_ORIGIN ||
+  process.env.NEXT_PUBLIC_ARKHE_GOVTECH_URL ||
+  'https://govtech.arkhe.chain';
+
 export const metadata: Metadata = {
-  title: 'Arkhe GovTech | Operações públicas verificáveis',
+  metadataBase: new URL(GOVTECH_BASE_URL),
+  title: {
+    default: 'Arkhe GovTech | Operações públicas verificáveis',
+    template: '%s | Arkhe GovTech',
+  },
   description: 'Operações públicas verificáveis com governança, revisão independente e evidência exportável.',
+  alternates: { canonical: '/' },
+  openGraph: {
+    type: 'website',
+    locale: 'pt_BR',
+    siteName: 'Arkhe GovTech',
+    title: 'Arkhe GovTech | Operações públicas verificáveis',
+    description: 'Operações públicas verificáveis com governança, revisão independente e evidência exportável.',
+    url: '/',
+  },
+  twitter: {
+    card: 'summary',
+    title: 'Arkhe GovTech | Operações públicas verificáveis',
+    description: 'Operações públicas verificáveis com governança, revisão independente e evidência exportável.',
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
