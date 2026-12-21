@@ -11,7 +11,10 @@ license = { text = "Apache-2.0 OR MIT" }
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
