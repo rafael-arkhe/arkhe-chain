@@ -44,4 +44,12 @@ healthSidecar:
   resources:
     requests: { cpu: 10m, memory: 16Mi }
     limits: { cpu: 50m, memory: 32Mi }
+externalSecrets:
+  enabled: false
+  refreshInterval: "1h"
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  targetSecretName: ""
+  data: []
 
