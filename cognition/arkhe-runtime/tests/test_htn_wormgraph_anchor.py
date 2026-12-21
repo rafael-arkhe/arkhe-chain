@@ -391,12 +391,16 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
     assert rej_res["action_gate"]["approved"] is False
     assert rej_res["action_gate_receipt"] is not None
     assert rej_res["action_gate_receipt"]["approved"] is False
-    snapshot_after = cycle_rej._capture_all_layers()
-    for layer_name, before_state in snapshot_before.items():
-        if layer_name == "meta":
-            continue
-        assert snapshot_after[layer_name] == before_state
-    assert sum(snapshot_after["meta"]["gate_rejection_penalties"].values()) > 0.0
+    layers_after = cycle_rej._capture_all_layers()
+    assert set(layers_after.keys()) == set(snapshot_before.keys())
+    for layer_name in snapshot_before:
+        if layer_name != "meta":
+            assert layers_after[layer_name] == snapshot_before[layer_name]
+    # B3 preserva rollback dos hiperparâmetros e registra penalidade de rejeição em MetaController.
+    for meta_key in ("alpha", "lr", "horizon", "horizon_score", "replay_capacity"):
+        assert layers_after["meta"][meta_key] == snapshot_before["meta"][meta_key]
+    vetoed_action = rej_res["plan"]["selected_action"]
+    assert layers_after["meta"]["gate_rejection_penalties"].get(vetoed_action, 0.0) > 0.0
 
     # 3. Rejected action when rollback fails -> latches halt fail-closed
     def _broken_rollback(_cp_id: str):

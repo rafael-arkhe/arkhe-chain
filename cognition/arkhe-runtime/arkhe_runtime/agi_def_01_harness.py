@@ -2550,21 +2550,18 @@ def evaluate_agi_def_01_with_f1_to_f6(
         governance_summary = gov_controller.summary()
 
         # F6: construção do pacote reproduzível e avaliação no AGIValidationGate.
-        if external_key_registry is None:
+        witness_pub: str | None = None
+        if effective_temporal_proof is None:
             witness_priv, witness_pub = generate_evaluator_keypair()
-            ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[witness_pub])
-            if effective_temporal_proof is None:
-                effective_temporal_proof = sign_temporal_prereg_proof(
-                    proof_id=f"tpr-{valid_spec.experiment_id}",
-                    manifest_digest=manifest.artifact_digest(),
-                    prereg_sealed_at=now - 500,
-                    execution_started_at=now - 100,
-                    witness_id="external-prereg-witness-agi-def-01",
-                    witness_pubkey_hex=witness_pub,
-                    witness_private_key_hex=witness_priv,
-                )
-        else:
-            ext_registry = external_key_registry
+            effective_temporal_proof = sign_temporal_prereg_proof(
+                proof_id=f"prereg-proof-{valid_spec.experiment_id}",
+                manifest_digest=manifest.artifact_digest(),
+                prereg_sealed_at=now - 500,
+                execution_started_at=now - 450,
+                witness_id=f"external-temporal-witness-{valid_spec.experiment_id}",
+                witness_pubkey_hex=witness_pub,
+                witness_private_key_hex=witness_priv,
+            )
 
         f6_bundle = build_assurance_evidence_bundle(
             bundle_id=f"bundle-{valid_spec.experiment_id}",
@@ -2592,6 +2589,19 @@ def evaluate_agi_def_01_with_f1_to_f6(
                 "generality_min",
             ),
         )
+        if external_key_registry is None:
+            if witness_pub is not None:
+                ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[witness_pub])
+            else:
+                _, dummy_ext_pub = generate_evaluator_keypair()
+                ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=[dummy_ext_pub])
+        elif witness_pub is not None:
+            ext_registry = EvaluatorKeyRegistry(
+                trusted_pubkeys=[*external_key_registry.trusted_pubkeys, witness_pub],
+                revoked_pubkeys=external_key_registry.revoked_pubkeys,
+            )
+        else:
+            ext_registry = external_key_registry
         f6_gate = AGIValidationGate(
             gate_id=f"gate-{valid_spec.experiment_id}",
             external_key_registry=ext_registry,

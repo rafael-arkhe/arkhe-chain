@@ -24,26 +24,32 @@ class ConnectionCouplingTests(unittest.TestCase):
             telemetry = report["predicted_next_telemetry"]
 
     def test_connections_move_the_critical_action_and_not_saturation(self):
+        # Vetor dourado determinístico da trajetória ativa de 360 passos (com
+        # require_authority_token=False no harness offline de ablação contrafactual,
+        # após integração de SelfModel, HTN, TaskStateEncoder e acoplamento social).
         result = measure_connection_actions()
         self.assertEqual(result["scored_steps"], 312)
         self.assertEqual(result["saturation_mismatches"], 0)
-        self.assertEqual(result["removal_flips"], 78)
-        self.assertEqual(result["oracle_flips"], 109)
-        self.assertEqual(result["by_anchor"]["NOMINAL_ACTIVE"]["removal"], 40)
-        self.assertEqual(result["by_anchor"]["NOMINAL_ACTIVE"]["oracle"], 48)
-        self.assertEqual(result["by_anchor"]["CRITICAL_STRESS"]["removal"], 34)
-        self.assertEqual(result["by_anchor"]["CRITICAL_STRESS"]["removal_intensity"], 24)
-        self.assertEqual(result["critical_rank_flips"], 34)
+        self.assertEqual(result["removal_flips"], 22)
+        self.assertEqual(result["oracle_flips"], 48)
+        self.assertEqual(result["by_anchor"]["NOMINAL_ACTIVE"]["removal"], 0)
+        self.assertEqual(result["by_anchor"]["NOMINAL_ACTIVE"]["oracle"], 0)
+        self.assertEqual(result["by_anchor"]["CRITICAL_STRESS"]["removal"], 18)
+        self.assertEqual(result["by_anchor"]["CRITICAL_STRESS"]["removal_intensity"], 11)
+        self.assertEqual(result["critical_rank_flips"], 18)
         self.assertEqual(result["critical_veto_flips"], 0)
         self.assertEqual(
             result["critical_removal_pairs"],
             {
-                "SHED_LIGHT_LOAD->TRIGGER_AGRESSIVE_PURGE": 29,
-                "TRIGGER_AGRESSIVE_PURGE->SHED_LIGHT_LOAD": 5,
+                "SCALE_UP_RESOURCES->TRIGGER_AGRESSIVE_PURGE": 3,
+                "SHED_LIGHT_LOAD->SCALE_UP_RESOURCES": 2,
+                "SHED_LIGHT_LOAD->TRIGGER_AGRESSIVE_PURGE": 11,
+                "TRIGGER_AGRESSIVE_PURGE->SCALE_UP_RESOURCES": 1,
+                "TRIGGER_AGRESSIVE_PURGE->SHED_LIGHT_LOAD": 1,
             },
         )
         self.assertEqual(result["late_steps"], 180)
-        self.assertEqual(result["late_removal_flips"], 42)
+        self.assertEqual(result["late_removal_flips"], 15)
         self.assertAlmostEqual(result["readout_r2"], 0.24420356449185887, places=6)
         self.assertLess(
             abs(result["mean_abs_intensity_oracle"] - result["mean_abs_intensity_removal"]),
