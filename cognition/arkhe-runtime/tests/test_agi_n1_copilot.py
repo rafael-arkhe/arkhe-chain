@@ -75,11 +75,6 @@ def _enc_bool(val: bool) -> bytes:
     return _enc_uint(1 if val else 0)
 
 
-def _enc_address(addr: str) -> bytes:
-    cleaned = addr[2:] if addr.startswith("0x") else addr
-    return (b"\x00" * 12) + bytes.fromhex(cleaned)
-
-
 def _enc_bytes32(hex_val: str) -> bytes:
     cleaned = hex_val[2:] if hex_val.startswith("0x") else hex_val
     return bytes.fromhex(cleaned)
@@ -165,24 +160,48 @@ class _StubJsonRpcGateServer:
         """Retorna o último nonce registrado para `signer_key` (0 se inédito)."""
         return self._last_nonces.get(signer_key.lower(), 0)
 
+    def _extract_signer_key_from_tx(self, tx: dict[str, Any]) -> str:
+        raw_data = str(tx.get("data", "0x"))
+        cleaned = raw_data[2:] if raw_data.startswith("0x") else raw_data
+        if cleaned:
+            calldata = bytes.fromhex(cleaned)
+            if calldata[:4] == self.evaluate_selector and len(calldata) >= 4 + 32:
+                body = calldata[4:]
+                proposal_offset = int.from_bytes(body[0:32], "big")
+                prop_buf = body[proposal_offset:]
+                if len(prop_buf) >= 14 * 32:
+                    pubkey_offset = int.from_bytes(prop_buf[11 * 32 : 12 * 32], "big")
+                    if pubkey_offset + 32 <= len(prop_buf):
+                        pubkey_len = int.from_bytes(
+                            prop_buf[pubkey_offset : pubkey_offset + 32], "big"
+                        )
+                        pubkey_start = pubkey_offset + 32
+                        pubkey_bytes = prop_buf[pubkey_start : pubkey_start + pubkey_len]
+                        sig_scheme_bytes = prop_buf[12 * 32 : 13 * 32]
+                        return keccak256_hex(
+                            encode_tuple(
+                                [
+                                    (False, sig_scheme_bytes),
+                                    (True, _enc_bytes(pubkey_bytes)),
+                                ]
+                            )
+                        ).lower()
+        sender = str(tx.get("from", "")).strip().lower()
+        return sender or ZERO_ADDRESS
+
     def _encode_gate_decision(
         self, decision_code: str, safety_approved: bool, veto_hash: str
     ) -> tuple[str, str]:
+        proposal_hash = keccak256_hex(f"prop:stub:{self._block}".encode())
+        model_id = keccak256_hex(b"model:arkhe-n1-copilot:1.0.0")
         context_hash = keccak256_hex(b"ctx:stub")
         receipt_hash = keccak256_hex(
             f"receipt:{decision_code}:{safety_approved}:{veto_hash}:{self._block}".encode()
         )
-        safety_enc = encode_tuple(
-            [
-                (False, _enc_bool(safety_approved)),
-                (False, _enc_bytes32(REASON_APPROVED if safety_approved else decision_code)),
-                (False, _enc_bytes32(veto_hash)),
-                (True, _enc_bytes(b"" if safety_approved else b"VETO_SIG")),
-                (False, _enc_address(SAFETY_SIGNER)),
-            ]
-        )
         sealed_enc = encode_tuple(
             [
+                (False, _enc_bytes32(proposal_hash)),
+                (False, _enc_bytes32(model_id)),
                 (True, _enc_string("arkhe-n1-copilot")),
                 (True, _enc_string("1.0.0")),
                 (False, _enc_bytes32(self.policy_id)),
@@ -190,9 +209,15 @@ class _StubJsonRpcGateServer:
                 (False, _enc_bytes32(context_hash)),
                 (False, _enc_uint(9200)),
                 (False, _enc_uint(1200)),
-                (True, safety_enc),
+                (False, _enc_bool(safety_approved)),
+                (False, _enc_bytes32(REASON_APPROVED if safety_approved else decision_code)),
+                (False, _enc_bytes32(veto_hash)),
                 (False, _enc_bytes32(decision_code)),
                 (False, _enc_bytes32(receipt_hash)),
+                (False, _enc_bytes32(ZERO_BYTES32)),
+                (False, _enc_bytes32(ZERO_BYTES32)),
+                (False, _enc_bytes32(ZERO_BYTES32)),
+                (False, _enc_bytes32(model_id)),
             ]
         )
         gate_enc = encode_tuple(
@@ -210,17 +235,30 @@ class _StubJsonRpcGateServer:
         if method == "eth_call":
             raw_data = str(params[0].get("data", "0x"))
             calldata = bytes.fromhex(raw_data[2:] if raw_data.startswith("0x") else raw_data)
-            if calldata[:4] == self.compute_digest_selector:
+            selector = calldata[:4]
+            if selector == self.last_nonce_selector:
+                if len(calldata) < 36:
+                    raise ValueError("Calldata truncado para lastNonce(bytes32)")
+                signer_key = "0x" + calldata[4:36].hex()
+                return "0x" + _enc_uint(self.get_last_nonce(signer_key)).hex()
+            if selector == self.policy_id_selector:
+                return self.policy_id
+            if selector == self.policy_version_selector:
+                return "0x" + (_enc_uint(32) + _enc_string(self.policy_version)).hex()
+            if selector == self.compute_digest_selector:
                 return keccak256_hex(calldata)
-            if calldata[:4] == self.evaluate_selector:
+            if selector == self.evaluate_selector:
                 encoded, _ = self._encode_gate_decision(
                     self.next_decision_code,
                     self.next_safety_approved,
                     self.next_veto_hash,
                 )
                 return encoded
-            raise ValueError(f"Seletor desconhecido: 0x{calldata[:4].hex()}")
+            raise ValueError(f"Seletor desconhecido: 0x{selector.hex()}")
         if method == "eth_sendTransaction":
+            tx = params[0] if params and isinstance(params[0], dict) else {}
+            signer_key = self._extract_signer_key_from_tx(tx)
+            self._last_nonces[signer_key] = self.get_last_nonce(signer_key) + 1
             _, receipt_hash = self._encode_gate_decision(
                 self.next_decision_code,
                 self.next_safety_approved,
