@@ -43,11 +43,10 @@ jobs:
           done
       - name: Run governance, release gate, architecture registry, and evidence unit tests
         run: |
+          python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
           python3 -m unittest \
-            scripts/tests/test_release_gates.py \
             scripts/tests/test_check_gate0_report.py \
             scripts/tests/test_gate0_report_verify.py \
-            scripts/tests/test_verify_release_evidence.py \
             scripts/tests/test_governance_meta_gate.py \
             scripts/tests/test_architecture_registry.py \
             scripts/tests/test_check_architecture_registry.py \
